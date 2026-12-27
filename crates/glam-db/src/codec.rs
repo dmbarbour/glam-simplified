@@ -10,7 +10,8 @@ use glam_hash::{
 };
 use glam_kernel::{Term, Usage};
 use glam_obj::{
-    ClauseKind, ParentEdge, PathMap, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode,
+    ClauseKind, EdgeMap, ParentEdge, PathMap, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta,
+    SpecNode,
 };
 use glam_verify::{Pred, SymExpr, VerificationCondition};
 
@@ -70,32 +71,77 @@ fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, DbError> {
     Ok(SlotPath(segs))
 }
 
-fn write_path_map(w: &mut WireWriter, pm: &PathMap) {
-    w.write_u32(pm.prefix.len() as u32);
-    for seg in &pm.prefix {
+fn write_str_vec(w: &mut WireWriter, segs: &[String]) {
+    w.write_u32(segs.len() as u32);
+    for seg in segs {
         w.write_str(seg);
     }
-    w.write_u32(pm.remaps.len() as u32);
-    for (k, v) in &pm.remaps {
-        write_slot_path(w, k);
-        write_slot_path(w, v);
+}
+
+fn read_str_vec(r: &mut WireReader<'_>) -> Result<Vec<String>, DbError> {
+    let len = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(len.min(128));
+    for _ in 0..len {
+        out.push(r.read_str()?);
+    }
+    Ok(out)
+}
+
+fn write_path_map(w: &mut WireWriter, pm: &PathMap) {
+    w.write_u32(pm.rules.len() as u32);
+    for (lhs, rhs) in &pm.rules {
+        write_str_vec(w, lhs);
+        match rhs {
+            None => {
+                w.write_u8(0);
+            }
+            Some(target) => {
+                w.write_u8(1);
+                write_str_vec(w, target);
+            }
+        }
     }
 }
 
 fn read_path_map(r: &mut WireReader<'_>) -> Result<PathMap, DbError> {
-    let plen = r.read_u32()? as usize;
-    let mut prefix = Vec::with_capacity(plen.min(64));
-    for _ in 0..plen {
-        prefix.push(r.read_str()?);
+    let len = r.read_u32()? as usize;
+    let mut rules = BTreeMap::new();
+    for _ in 0..len {
+        let lhs = read_str_vec(r)?;
+        let rhs = match r.read_u8()? {
+            0 => None,
+            1 => Some(read_str_vec(r)?),
+            b => return Err(glam_hash::HashError::InvalidWireTag("PathMapRhs", b).into()),
+        };
+        rules.insert(lhs, rhs);
     }
-    let rlen = r.read_u32()? as usize;
-    let mut remaps = BTreeMap::new();
-    for _ in 0..rlen {
-        let k = read_slot_path(r)?;
-        let v = read_slot_path(r)?;
-        remaps.insert(k, v);
+    PathMap::from_rules(rules).map_err(|msg| DbError::InvalidInput(msg.to_string()))
+}
+
+fn write_edge_map(w: &mut WireWriter, em: &EdgeMap) {
+    match em {
+        EdgeMap::Unified(pm) => {
+            w.write_u8(0);
+            write_path_map(w, pm);
+        }
+        EdgeMap::Split { defs, refs } => {
+            w.write_u8(1);
+            write_path_map(w, defs);
+            write_path_map(w, refs);
+        }
     }
-    Ok(PathMap { prefix, remaps })
+}
+
+fn read_edge_map(r: &mut WireReader<'_>) -> Result<EdgeMap, DbError> {
+    match r.read_u8()? {
+        0 => Ok(EdgeMap::unified(read_path_map(r)?)),
+        1 => {
+            let defs = read_path_map(r)?;
+            let refs = read_path_map(r)?;
+            Ok(EdgeMap::split(defs, refs))
+        }
+        b => Err(glam_hash::HashError::InvalidWireTag("EdgeMap", b).into()),
+    }
 }
 
 fn write_usage(w: &mut WireWriter, u: Usage) {
@@ -392,18 +438,18 @@ where
     F: FnMut(SpecHash) -> Option<ContentHash>,
 {
     match edge {
-        ParentEdge::Static { spec, path_map } => {
+        ParentEdge::Static { spec, edge_map } => {
             w.write_u8(0);
             write_spec_ref(w, refs, *spec, lookup);
-            write_path_map(w, path_map);
+            write_edge_map(w, edge_map);
         }
         ParentEdge::LateBound {
             target_slot,
-            path_map,
+            edge_map,
         } => {
             w.write_u8(1);
             write_slot_path(w, target_slot);
-            write_path_map(w, path_map);
+            write_edge_map(w, edge_map);
         }
     }
 }
@@ -419,15 +465,15 @@ where
     match r.read_u8()? {
         0 => {
             let spec = read_spec_ref(r, refs, lookup)?;
-            let path_map = read_path_map(r)?;
-            Ok(ParentEdge::Static { spec, path_map })
+            let edge_map = read_edge_map(r)?;
+            Ok(ParentEdge::Static { spec, edge_map })
         }
         1 => {
             let target_slot = read_slot_path(r)?;
-            let path_map = read_path_map(r)?;
+            let edge_map = read_edge_map(r)?;
             Ok(ParentEdge::LateBound {
                 target_slot,
-                path_map,
+                edge_map,
             })
         }
         b => Err(glam_hash::HashError::InvalidWireTag("ParentEdge", b).into()),
@@ -647,11 +693,6 @@ where
     for c in &spec.clauses {
         write_slot_clause(w, refs, c, lookup);
     }
-    w.write_u32(spec.bindings.len() as u32);
-    for (k, v) in &spec.bindings {
-        write_slot_path(w, k);
-        write_slot_path(w, v);
-    }
 }
 
 fn read_spec_node_body<F>(
@@ -672,18 +713,7 @@ where
     for _ in 0..clen {
         clauses.push(read_slot_clause(r, refs, lookup)?);
     }
-    let blen = r.read_u32()? as usize;
-    let mut bindings = BTreeMap::new();
-    for _ in 0..blen {
-        let k = read_slot_path(r)?;
-        let v = read_slot_path(r)?;
-        bindings.insert(k, v);
-    }
-    Ok(SpecNode {
-        parents,
-        clauses,
-        bindings,
-    })
+    Ok(SpecNode { parents, clauses })
 }
 
 /// Pack a `SpecNode` into a crypto-agile `CasEnvelope` (`NodeKind::Spec`) with `RefIdx` refs.

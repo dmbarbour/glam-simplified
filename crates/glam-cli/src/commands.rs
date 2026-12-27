@@ -611,9 +611,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             println!("C3 MRO for {proj}/{ref_name}:");
             for (i, ms) in obj.mro.iter().enumerate() {
                 println!(
-                    "  [{i}] spec={} prefix={:?}",
+                    "  [{i}] spec={} edge_map={:?}",
                     ms.spec.short_hex(),
-                    ms.path_map.prefix
+                    ms.edge_map
                 );
             }
             Ok(())

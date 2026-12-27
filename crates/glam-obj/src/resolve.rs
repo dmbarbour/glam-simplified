@@ -8,7 +8,7 @@ use glam_kernel::{Term, Usage};
 
 use crate::ObjError;
 use crate::c3::{MappedSpec, linearize};
-use crate::path::{PathMap, SlotPath};
+use crate::path::{EdgeMap, SlotPath};
 use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SpecDelta, SpecNode, SpecStore};
 
 /// One layer in a concrete slot's C3 `base`-chaining stack (layer 0 = root concrete impl,
@@ -225,7 +225,8 @@ pub struct ResolvedObject {
 /// Origin-tagged clause collected in base-to-derived order for one slot path.
 struct AppliedClause<'a> {
     source_spec: SpecHash,
-    path_map: &'a PathMap,
+    raw_path: &'a SlotPath,
+    edge_map: &'a EdgeMap,
     kind: &'a ClauseKind,
 }
 
@@ -234,9 +235,8 @@ struct AppliedClause<'a> {
 pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedObject, ObjError> {
     let mro = linearize(store, root)?;
 
-    let mut clauses_by_path: BTreeMap<SlotPath, Vec<(SpecHash, PathMap, ClauseKind)>> =
+    let mut clauses_by_path: BTreeMap<SlotPath, Vec<(SpecHash, SlotPath, EdgeMap, ClauseKind)>> =
         BTreeMap::new();
-    let mut bindings: BTreeMap<SlotPath, SlotPath> = BTreeMap::new();
     let mut ancestor_map: BTreeMap<SpecHash, HashSet<SpecHash>> = BTreeMap::new();
     for ms in &mro {
         let mut anc = HashSet::new();
@@ -249,33 +249,19 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             .get(&ms.spec)
             .ok_or(ObjError::UnknownSpec(ms.spec))?
             .clone();
-        for (target, source) in &node.bindings {
-            bindings.insert(ms.path_map.apply(target), ms.path_map.apply(source));
-        }
         for clause in node.clauses {
-            let mapped_path = ms.path_map.apply(&clause.path);
+            let mapped_path = ms.edge_map.defs().apply_leaf(&clause.path).map_err(|f| {
+                ObjError::ForbiddenPath {
+                    path: f.path,
+                    matched_prefix: f.matched_prefix,
+                    role: "define",
+                }
+            })?;
             clauses_by_path.entry(mapped_path).or_default().push((
                 ms.spec,
-                ms.path_map.clone(),
+                clause.path,
+                ms.edge_map.clone(),
                 clause.kind,
-            ));
-        }
-    }
-
-    // Apply `bind target = source` (wires an `abstract` slot to a host `self` slot).
-    for (target, source) in &bindings {
-        if let Some(target_clauses) = clauses_by_path.get_mut(target) {
-            target_clauses.push((
-                root,
-                PathMap::identity(),
-                ClauseKind::Override {
-                    contract: None,
-                    body: SlotBody::Term {
-                        term: Term::Global(source.to_dotted()),
-                        deps: vec![ReadDep::Impl(source.clone())],
-                    },
-                    uses_base: false,
-                },
             ));
         }
     }
@@ -288,9 +274,10 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     for (path, raw_clauses) in &clauses_by_path {
         let applied: Vec<AppliedClause<'_>> = raw_clauses
             .iter()
-            .map(|(spec, pm, kind)| AppliedClause {
+            .map(|(spec, raw_path, em, kind)| AppliedClause {
                 source_spec: *spec,
-                path_map: pm,
+                raw_path,
+                edge_map: em,
                 kind,
             })
             .collect();
@@ -317,7 +304,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         for edge in &mut spec.parents {
             if let ParentEdge::LateBound {
                 target_slot,
-                path_map,
+                edge_map,
             } = edge
             {
                 let target_hash = resolved_nested_hashes
@@ -326,7 +313,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     .ok_or_else(|| ObjError::UnresolvedLateBoundParent(target_slot.clone()))?;
                 *edge = ParentEdge::Static {
                     spec: target_hash,
-                    path_map: path_map.clone(),
+                    edge_map: edge_map.clone(),
                 };
             }
         }
@@ -478,7 +465,7 @@ fn resolve_single_slot_clauses(
                     match body {
                         SlotBody::Term { term, deps } => {
                             let (mapped_term, mapped_deps) =
-                                map_term_and_deps(term, deps, path, cl.path_map);
+                                map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
                             let layer_ct = contract.clone().unwrap_or(Term::Type(0));
                             active_layers = vec![PendingLayer {
                                 source_spec: cl.source_spec,
@@ -490,7 +477,7 @@ fn resolve_single_slot_clauses(
                             is_default_only = true;
                         }
                         SlotBody::NestedSpec(spec) => {
-                            active_nested = Some(spec.clone());
+                            active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
                             is_default_only = true;
                         }
                     }
@@ -511,7 +498,7 @@ fn resolve_single_slot_clauses(
                 match body {
                     SlotBody::Term { term, deps } => {
                         let (mapped_term, mapped_deps) =
-                            map_term_and_deps(term, deps, path, cl.path_map);
+                            map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
                         active_layers = vec![PendingLayer {
                             source_spec: cl.source_spec,
                             contract: c.clone(),
@@ -522,7 +509,7 @@ fn resolve_single_slot_clauses(
                         active_nested = None;
                     }
                     SlotBody::NestedSpec(spec) => {
-                        active_nested = Some(spec.clone());
+                        active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
                         active_layers.clear();
                     }
                 }
@@ -566,7 +553,7 @@ fn resolve_single_slot_clauses(
                             return Err(ObjError::BaseUndefined(path.clone()));
                         }
                         let (mapped_term, mapped_deps) =
-                            map_term_and_deps(term, deps, path, cl.path_map);
+                            map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
                         let layer_ct = contract.clone().unwrap_or(Term::Type(0));
                         let layer = PendingLayer {
                             source_spec: cl.source_spec,
@@ -583,7 +570,7 @@ fn resolve_single_slot_clauses(
                         active_nested = None;
                     }
                     SlotBody::NestedSpec(spec) => {
-                        active_nested = Some(spec.clone());
+                        active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
                         active_layers.clear();
                     }
                 }
@@ -592,7 +579,7 @@ fn resolve_single_slot_clauses(
                 let Some(nested) = active_nested.as_mut() else {
                     return Err(ObjError::ExtendNonObject(path.clone()));
                 };
-                apply_spec_delta(nested, delta, cl.path_map);
+                apply_spec_delta(nested, delta, cl.edge_map)?;
             }
             ClauseKind::Replace { contract: c, body } => {
                 if !declared {
@@ -610,7 +597,7 @@ fn resolve_single_slot_clauses(
                 match body {
                     SlotBody::Term { term, deps } => {
                         let (mapped_term, mapped_deps) =
-                            map_term_and_deps(term, deps, path, cl.path_map);
+                            map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
                         active_layers = vec![PendingLayer {
                             source_spec: cl.source_spec,
                             contract: c.clone(),
@@ -621,7 +608,7 @@ fn resolve_single_slot_clauses(
                         active_nested = None;
                     }
                     SlotBody::NestedSpec(spec) => {
-                        active_nested = Some(spec.clone());
+                        active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
                         active_layers.clear();
                     }
                 }
@@ -655,16 +642,27 @@ fn resolve_single_slot_clauses(
 fn map_term_and_deps(
     term: &Term,
     deps: &[ReadDep],
+    raw_slot_path: &SlotPath,
     mapped_slot_path: &SlotPath,
-    pm: &PathMap,
-) -> (Term, Vec<ReadDep>) {
-    if pm.is_identity() {
-        return (term.clone(), deps.to_vec());
+    edge_map: &EdgeMap,
+) -> Result<(Term, Vec<ReadDep>), ObjError> {
+    if edge_map.is_identity() {
+        return Ok((term.clone(), deps.to_vec()));
     }
     let mut rewrites = BTreeMap::new();
     let mut mapped_deps = Vec::with_capacity(deps.len());
     for d in deps {
-        let new_dep = d.map_path(pm);
+        let new_dep = d
+            .map_edge(edge_map)
+            .map_err(|(is_base, f)| ObjError::ForbiddenPath {
+                path: f.path,
+                matched_prefix: f.matched_prefix,
+                role: if is_base {
+                    "base-reference"
+                } else {
+                    "reference"
+                },
+            })?;
         match (d, &new_dep) {
             (
                 ReadDep::Interface(old_p) | ReadDep::Impl(old_p),
@@ -690,20 +688,139 @@ fn map_term_and_deps(
         }
         mapped_deps.push(new_dep);
     }
-    // Also ensure an unprefixed `@base.<local_path>` targeting this mounted slot gets rewritten
+    // Always wire `@base.<raw_slot_path>` -> `@base.<mapped_slot_path>` (mapped via `defs`),
     // even if `deps` omitted an explicit `BaseInterface` entry.
-    if !pm.prefix.is_empty() && mapped_slot_path.0.starts_with(&pm.prefix) {
-        let unprefixed = SlotPath(mapped_slot_path.0[pm.prefix.len()..].to_vec());
+    if raw_slot_path != mapped_slot_path {
         rewrites
-            .entry(unprefixed.base_symbol())
+            .entry(raw_slot_path.base_symbol())
             .or_insert_with(|| mapped_slot_path.base_symbol());
     }
+    // Enforce hard-forbid `None` rules against any direct `Term::Global` reference too!
+    check_forbidden_globals(term, edge_map)?;
     let mapped_term = if rewrites.is_empty() {
         term.clone()
     } else {
         rewrite_globals(term, &rewrites)
     };
-    (mapped_term, mapped_deps)
+    Ok((mapped_term, mapped_deps))
+}
+
+fn check_forbidden_globals(term: &Term, edge_map: &EdgeMap) -> Result<(), ObjError> {
+    match term {
+        Term::Global(name) => {
+            if let Some(base_dotted) = name.strip_prefix("@base.") {
+                let sp = SlotPath::from_dotted(base_dotted);
+                if let Some(pfx) = edge_map.defs().explicit_forbid_match(&sp) {
+                    return Err(ObjError::ForbiddenPath {
+                        path: sp,
+                        matched_prefix: pfx,
+                        role: "base-reference",
+                    });
+                }
+            } else {
+                let sp = SlotPath::from_dotted(name);
+                if let Some(pfx) = edge_map.refs().explicit_forbid_match(&sp) {
+                    return Err(ObjError::ForbiddenPath {
+                        path: sp,
+                        matched_prefix: pfx,
+                        role: "reference",
+                    });
+                }
+            }
+            Ok(())
+        }
+        Term::Pi {
+            param_ty, body_ty, ..
+        } => {
+            check_forbidden_globals(param_ty, edge_map)?;
+            check_forbidden_globals(body_ty, edge_map)
+        }
+        Term::Lam { param_ty, body, .. } => {
+            check_forbidden_globals(param_ty, edge_map)?;
+            check_forbidden_globals(body, edge_map)
+        }
+        Term::App { fun, arg } => {
+            check_forbidden_globals(fun, edge_map)?;
+            check_forbidden_globals(arg, edge_map)
+        }
+        Term::Let { ty, val, body, .. } => {
+            check_forbidden_globals(ty, edge_map)?;
+            check_forbidden_globals(val, edge_map)?;
+            check_forbidden_globals(body, edge_map)
+        }
+        Term::Sigma { fst_ty, snd_ty, .. } => {
+            check_forbidden_globals(fst_ty, edge_map)?;
+            check_forbidden_globals(snd_ty, edge_map)
+        }
+        Term::Pair {
+            fst, snd, sigma_ty, ..
+        } => {
+            check_forbidden_globals(fst, edge_map)?;
+            check_forbidden_globals(snd, edge_map)?;
+            check_forbidden_globals(sigma_ty, edge_map)
+        }
+        Term::LetPair { pair, body } => {
+            check_forbidden_globals(pair, edge_map)?;
+            check_forbidden_globals(body, edge_map)
+        }
+        Term::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            check_forbidden_globals(cond, edge_map)?;
+            check_forbidden_globals(then_br, edge_map)?;
+            check_forbidden_globals(else_br, edge_map)
+        }
+        Term::Eq { ty, lhs, rhs } => {
+            check_forbidden_globals(ty, edge_map)?;
+            check_forbidden_globals(lhs, edge_map)?;
+            check_forbidden_globals(rhs, edge_map)
+        }
+        Term::Refl { ty, val } => {
+            check_forbidden_globals(ty, edge_map)?;
+            check_forbidden_globals(val, edge_map)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn map_nested_spec(spec: &SpecNode, edge_map: &EdgeMap) -> Result<SpecNode, ObjError> {
+    if edge_map.is_identity() {
+        return Ok(spec.clone());
+    }
+    let mut out = SpecNode {
+        parents: Vec::with_capacity(spec.parents.len()),
+        clauses: spec.clauses.clone(),
+    };
+    for edge in &spec.parents {
+        match edge {
+            ParentEdge::Static {
+                spec: sh,
+                edge_map: em,
+            } => out.parents.push(ParentEdge::Static {
+                spec: *sh,
+                edge_map: em.clone(),
+            }),
+            ParentEdge::LateBound {
+                target_slot,
+                edge_map: em,
+            } => {
+                let mapped_target = edge_map.refs().apply_leaf(target_slot).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "late-bound-parent",
+                    }
+                })?;
+                out.parents.push(ParentEdge::LateBound {
+                    target_slot: mapped_target,
+                    edge_map: em.clone(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn rewrite_globals(term: &Term, rewrites: &BTreeMap<String, String>) -> Term {
@@ -790,7 +907,11 @@ fn rewrite_globals(term: &Term, rewrites: &BTreeMap<String, String>) -> Term {
     }
 }
 
-fn apply_spec_delta(target: &mut SpecNode, delta: &SpecDelta, pm: &PathMap) {
+fn apply_spec_delta(
+    target: &mut SpecNode,
+    delta: &SpecDelta,
+    edge_map: &EdgeMap,
+) -> Result<(), ObjError> {
     if let Some(repl) = &delta.replace_parents {
         target.parents = repl.clone();
     }
@@ -802,23 +923,33 @@ fn apply_spec_delta(target: &mut SpecNode, delta: &SpecDelta, pm: &PathMap) {
     }
     for edge in &delta.add_parents {
         let mapped_edge = match edge {
-            ParentEdge::Static { spec, path_map } => ParentEdge::Static {
+            ParentEdge::Static { spec, edge_map: em } => ParentEdge::Static {
                 spec: *spec,
-                path_map: path_map.clone(),
+                edge_map: em.clone(),
             },
             ParentEdge::LateBound {
                 target_slot,
-                path_map,
-            } => ParentEdge::LateBound {
-                target_slot: pm.apply(target_slot),
-                path_map: path_map.clone(),
-            },
+                edge_map: em,
+            } => {
+                let mapped_target = edge_map.refs().apply_leaf(target_slot).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "late-bound-parent",
+                    }
+                })?;
+                ParentEdge::LateBound {
+                    target_slot: mapped_target,
+                    edge_map: em.clone(),
+                }
+            }
         };
         target.parents.push(mapped_edge);
     }
     for clause in &delta.clauses {
         target.clauses.push(clause.clone());
     }
+    Ok(())
 }
 
 fn topo_sort_nested(nested: &BTreeMap<SlotPath, SpecNode>) -> Result<Vec<SlotPath>, ObjError> {

@@ -1,5 +1,6 @@
-//! Deterministic structured slot paths (`List Segment`) and unified `PathMap`
-//! transformations (`mount` prefixing and `remap` bijections).
+//! Deterministic structured slot paths (`List Segment`), greedy longest-prefix
+//! `PathMap` (`Prefix -> Option<Prefix>`) with implicit terminal `""` leaf suffix,
+//! and split `EdgeMap` (`Unified` vs. `Split { defs, refs }`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -7,6 +8,11 @@ use std::fmt;
 use glam_hash::CanonicalHasher;
 
 /// Deterministic, edit-stable canonical slot key (zero minted UUIDs).
+///
+/// Ordinary path segments are non-empty; the empty string `""` is reserved exclusively
+/// as the implicit terminal leaf marker during `PathMap` matching so directory-style
+/// prefix rewrites move `foo` together with `foo.doc.*` while leaf-exact rules
+/// (`["foo", ""]`) target only the definition `foo`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SlotPath(pub Vec<String>);
 
@@ -17,6 +23,14 @@ impl SlotPath {
 
     pub fn single(name: impl Into<String>) -> Self {
         Self(vec![name.into()])
+    }
+
+    pub fn from_dotted(dotted: &str) -> Self {
+        if dotted.is_empty() {
+            Self(Vec::new())
+        } else {
+            Self(dotted.split('.').map(String::from).collect())
+        }
     }
 
     pub fn join(&self, suffix: &SlotPath) -> SlotPath {
@@ -31,6 +45,14 @@ impl SlotPath {
         out.extend(prefix.iter().cloned());
         out.extend(self.0.iter().cloned());
         SlotPath(out)
+    }
+
+    /// Expand this concrete slot path to its implicit terminal-`""` leaf key for `PathMap` matching.
+    pub fn to_leaf_key(&self) -> Vec<String> {
+        let mut key = Vec::with_capacity(self.0.len() + 1);
+        key.extend(self.0.iter().cloned());
+        key.push(String::new());
+        key
     }
 
     pub fn is_empty(&self) -> bool {
@@ -58,16 +80,28 @@ impl fmt::Display for SlotPath {
     }
 }
 
-/// Unified slot-path transformation on inheritance edges.
+/// Error returned when a path matches a `None` (hard-forbid) rule in a `PathMap`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForbiddenPath {
+    pub path: SlotPath,
+    pub matched_prefix: Vec<String>,
+}
+
+/// Canonical greedy longest-prefix rewrite table: `Prefix -> Option<Prefix>`.
 ///
-/// Unifies normal inheritance (`Identity`), hierarchical mounting (`Prefix`),
-/// and collision-resolving edge remapping (`Remap`).
+/// - Unmatched keys fall back to the implicit identity rule `[] -> Some([])`.
+/// - Keys without a trailing `""` are **directory prefixes** matching both the slot
+///   itself (`foo` = `["foo", ""]`) and any sub-attributes (`foo.doc.*`).
+/// - Keys with a single trailing `""` are **leaf-exact rules** matching only that
+///   concrete slot definition (`["foo", ""]`).
+/// - Well-formedness invariant: `""` may appear only as the final element, and
+///   a rule's LHS ends in `""` iff its `Some(rhs)` ends in `""`.
+/// - `None` on the RHS shunts the matching prefix into an invalid space (hard error
+///   to define or reference).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathMap {
-    /// Optional prefix prepended to every path (mounting).
-    pub prefix: Vec<String>,
-    /// Explicit per-path remaps applied before prefixing.
-    pub remaps: BTreeMap<SlotPath, SlotPath>,
+    /// Canonical pruned rule table (`[] -> Some([])` omitted as implicit default).
+    pub rules: BTreeMap<Vec<String>, Option<Vec<String>>>,
 }
 
 impl PathMap {
@@ -75,35 +109,156 @@ impl PathMap {
         Self::default()
     }
 
+    /// Mount an entire namespace under `prefix`: `{ [] -> Some(prefix) }`.
     pub fn mount(prefix: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self {
-            prefix: prefix.into_iter().map(Into::into).collect(),
-            remaps: BTreeMap::new(),
-        }
+        let p: Vec<String> = prefix.into_iter().map(Into::into).collect();
+        Self::identity().with_prefix_rule(Vec::<String>::new(), Some(p))
     }
 
+    /// Strip a leading prefix (unmount): `{ prefix -> Some([]) }`.
+    pub fn strip_prefix(prefix: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let p: Vec<String> = prefix.into_iter().map(Into::into).collect();
+        Self::identity().with_prefix_rule(p, Some(Vec::<String>::new()))
+    }
+
+    /// Directory-style subtree remaps (`foo` moves both `foo` and `foo.doc.*`).
     pub fn remap(entries: impl IntoIterator<Item = (SlotPath, SlotPath)>) -> Self {
-        Self {
-            prefix: Vec::new(),
-            remaps: entries.into_iter().collect(),
+        let mut pm = Self::identity();
+        for (from, to) in entries {
+            pm = pm.with_prefix_rule(from.0, Some(to.0));
         }
+        pm
+    }
+
+    /// Leaf-exact slot remaps (`foo` moves ONLY `["foo", ""]`, leaving `foo.doc.*` untouched).
+    pub fn remap_leaf(entries: impl IntoIterator<Item = (SlotPath, SlotPath)>) -> Self {
+        let mut pm = Self::identity();
+        for (from, to) in entries {
+            pm = pm.with_leaf_rule(&from, Some(&to));
+        }
+        pm
+    }
+
+    /// Build from raw rules, validating the terminal-`""` well-formedness invariant and pruning.
+    pub fn from_rules(
+        rules: BTreeMap<Vec<String>, Option<Vec<String>>>,
+    ) -> Result<Self, &'static str> {
+        for (lhs, rhs) in &rules {
+            if !is_valid_key(lhs) {
+                return Err("PathMap LHS may contain empty segment only as terminal leaf marker");
+            }
+            if let Some(target) = rhs {
+                if !is_valid_key(target) {
+                    return Err(
+                        "PathMap RHS may contain empty segment only as terminal leaf marker",
+                    );
+                }
+                if is_leaf_key(lhs) != is_leaf_key(target) {
+                    return Err(
+                        "PathMap rule must map directory-prefix to directory-prefix or leaf-exact to leaf-exact",
+                    );
+                }
+            }
+        }
+        Ok(prune_rules(rules))
+    }
+
+    /// Add/update a directory-prefix rule (`lhs -> rhs`), returning the canonical pruned `PathMap`.
+    pub fn with_prefix_rule(
+        mut self,
+        lhs: impl IntoIterator<Item = impl Into<String>>,
+        rhs: Option<impl IntoIterator<Item = impl Into<String>>>,
+    ) -> Self {
+        let l: Vec<String> = lhs.into_iter().map(Into::into).collect();
+        debug_assert!(is_valid_key(&l) && !is_leaf_key(&l));
+        let r = rhs.map(|it| {
+            let v: Vec<String> = it.into_iter().map(Into::into).collect();
+            debug_assert!(is_valid_key(&v) && !is_leaf_key(&v));
+            v
+        });
+        self.rules.insert(l, r);
+        prune_rules(self.rules)
+    }
+
+    /// Add/update a leaf-exact rule (`lhs + [""] -> rhs + [""]` or `None`).
+    pub fn with_leaf_rule(mut self, lhs: &SlotPath, rhs: Option<&SlotPath>) -> Self {
+        let l = lhs.to_leaf_key();
+        let r = rhs.map(SlotPath::to_leaf_key);
+        self.rules.insert(l, r);
+        prune_rules(self.rules)
+    }
+
+    /// Hard-forbid a directory prefix (`prefix -> None`).
+    pub fn forbid_prefix(self, prefix: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.with_prefix_rule(prefix, Option::<Vec<String>>::None)
+    }
+
+    /// Hard-forbid an exact concrete leaf slot (`slot + [""] -> None`).
+    pub fn forbid_leaf(self, slot: &SlotPath) -> Self {
+        self.with_leaf_rule(slot, None)
     }
 
     pub fn is_identity(&self) -> bool {
-        self.prefix.is_empty() && self.remaps.is_empty()
+        self.rules.is_empty()
     }
 
-    /// Apply this `PathMap` to a slot path: remap first, then prepend `prefix`.
-    pub fn apply(&self, path: &SlotPath) -> SlotPath {
-        let remapped = self.remaps.get(path).unwrap_or(path);
-        if self.prefix.is_empty() {
-            remapped.clone()
-        } else {
-            remapped.with_prefix(&self.prefix)
+    /// Apply this `PathMap` to a concrete leaf slot (`path + [""]`).
+    ///
+    /// Returns `Err(ForbiddenPath)` if the longest matching rule maps to `None`.
+    pub fn apply_leaf(&self, path: &SlotPath) -> Result<SlotPath, ForbiddenPath> {
+        let key = path.to_leaf_key();
+        match self.apply_key_raw(&key) {
+            Ok(mut mapped) => {
+                debug_assert!(mapped.last().is_some_and(String::is_empty));
+                mapped.pop();
+                Ok(SlotPath(mapped))
+            }
+            Err(matched_prefix) => Err(ForbiddenPath {
+                path: path.clone(),
+                matched_prefix,
+            }),
         }
     }
 
-    /// Associative composition: `outer.compose(inner).apply(p) == outer.apply(&inner.apply(p))`.
+    /// Check if `path` matches an explicit non-root `None` rule (used to catch undeclared
+    /// forbidden global references without blocking ambient kernel builtins under `[] -> None`).
+    pub fn explicit_forbid_match(&self, path: &SlotPath) -> Option<Vec<String>> {
+        let key = path.to_leaf_key();
+        for len in (1..=key.len()).rev() {
+            if let Some(rhs) = self.rules.get(&key[..len]) {
+                return if rhs.is_none() {
+                    Some(key[..len].to_vec())
+                } else {
+                    None
+                };
+            }
+        }
+        None
+    }
+
+    fn apply_key_raw(&self, key: &[String]) -> Result<Vec<String>, Vec<String>> {
+        for len in (0..=key.len()).rev() {
+            let prefix = &key[..len];
+            if let Some(rhs) = self.rules.get(prefix) {
+                return match rhs {
+                    None => Err(prefix.to_vec()),
+                    Some(target) => {
+                        let rem = &key[len..];
+                        let mut out = Vec::with_capacity(target.len() + rem.len());
+                        out.extend(target.iter().cloned());
+                        out.extend(rem.iter().cloned());
+                        Ok(out)
+                    }
+                };
+            }
+        }
+        // Implicit default `[] -> Some([])`.
+        Ok(key.to_vec())
+    }
+
+    /// Exact associative composition:
+    /// `outer.compose(inner).apply_leaf(p) == inner.apply_leaf(p).and_then(|q| outer.apply_leaf(&q))`
+    /// for every concrete `SlotPath` `p`, returning a canonical pruned `PathMap`.
     pub fn compose(&self, inner: &PathMap) -> PathMap {
         if self.is_identity() {
             return inner.clone();
@@ -111,59 +266,192 @@ impl PathMap {
         if inner.is_identity() {
             return self.clone();
         }
-        let mut prefix = Vec::with_capacity(self.prefix.len() + inner.prefix.len());
-        prefix.extend(self.prefix.iter().cloned());
-        prefix.extend(inner.prefix.iter().cloned());
 
-        let mut remaps = BTreeMap::new();
-        for (k, v) in &inner.remaps {
-            // Compute outer.apply(&inner.apply(k)) and strip the combined prefix if applicable,
-            // or store full remapped target relative to `self.prefix`.
-            let after_inner = if inner.prefix.is_empty() {
-                v.clone()
-            } else {
-                v.with_prefix(&inner.prefix)
+        // Materialize implicit `[] -> Some([])` in effective copies.
+        let mut inner_eff = inner.rules.clone();
+        inner_eff
+            .entry(Vec::new())
+            .or_insert_with(|| Some(Vec::new()));
+        let mut outer_eff = self.rules.clone();
+        outer_eff
+            .entry(Vec::new())
+            .or_insert_with(|| Some(Vec::new()));
+
+        let mut result: BTreeMap<Vec<String>, Option<Vec<String>>> = BTreeMap::new();
+
+        for (p1, rhs1) in &inner_eff {
+            let Some(q1) = rhs1 else {
+                result.insert(p1.clone(), None);
+                continue;
             };
-            let final_target = self.remaps.get(&after_inner).unwrap_or(&after_inner);
-            remaps.insert(k.clone(), final_target.clone());
-        }
-        for (k, v) in &self.remaps {
-            if inner.prefix.is_empty() {
-                remaps.entry(k.clone()).or_insert_with(|| v.clone());
-            } else if k.0.starts_with(&inner.prefix) {
-                let stripped = SlotPath(k.0[inner.prefix.len()..].to_vec());
-                remaps.entry(stripped).or_insert_with(|| v.clone());
+
+            // Base mapping of `p1` itself through `outer`.
+            let base_img = self.apply_key_raw(q1).ok();
+            result.insert(p1.clone(), base_img);
+
+            // Leaf-exact rules own only `p1` itself; no strictly longer extensions exist.
+            if is_leaf_key(p1) {
+                continue;
             }
-        }
-        // When both inner prefix and outer remaps interact, keep exact behavior by
-        // storing only `self.prefix` when remaps already include `inner.prefix`.
-        if !self.remaps.is_empty() && !inner.prefix.is_empty() {
-            // Adjust remaps so `apply` remains exact: remap targets should not get double-prefixed
-            // by `inner.prefix`.
-            let mut exact_remaps = BTreeMap::new();
-            for (k, v) in remaps {
-                if v.0.starts_with(&inner.prefix) {
-                    exact_remaps.insert(k, SlotPath(v.0[inner.prefix.len()..].to_vec()));
-                } else {
-                    // Target escaped inner prefix: fall back cleanly.
-                    exact_remaps.insert(k, v);
+
+            // Refine for every rule `p2` in `outer_eff` strictly extending `q1` (`p2 = q1 ++ suffix`).
+            for (p2, rhs2) in &outer_eff {
+                if p2.len() > q1.len() && p2.starts_with(q1) {
+                    let suffix = &p2[q1.len()..];
+                    let mut cand = Vec::with_capacity(p1.len() + suffix.len());
+                    cand.extend(p1.iter().cloned());
+                    cand.extend(suffix.iter().cloned());
+
+                    // Skip if a strictly longer rule in `inner_eff` shadows `cand` (it owns that region!).
+                    let shadowed =
+                        (p1.len() + 1..=cand.len()).any(|len| inner_eff.contains_key(&cand[..len]));
+                    if !shadowed {
+                        result.insert(cand, rhs2.clone());
+                    }
                 }
             }
-            PathMap {
-                prefix,
-                remaps: exact_remaps,
+        }
+
+        prune_rules(result)
+    }
+
+    pub fn encode(&self, h: &mut CanonicalHasher) {
+        h.write_usize(self.rules.len());
+        for (lhs, rhs) in &self.rules {
+            h.write_path(lhs);
+            match rhs {
+                None => {
+                    h.write_u8(0);
+                }
+                Some(target) => {
+                    h.write_u8(1).write_path(target);
+                }
             }
+        }
+    }
+}
+
+fn is_leaf_key(key: &[String]) -> bool {
+    key.last().is_some_and(String::is_empty)
+}
+
+fn is_valid_key(key: &[String]) -> bool {
+    if key.is_empty() {
+        return true;
+    }
+    key[..key.len() - 1].iter().all(|s| !s.is_empty())
+}
+
+/// Prune redundant rules (shortest-to-longest) so equivalent `PathMap`s hash identically!
+fn prune_rules(rules: BTreeMap<Vec<String>, Option<Vec<String>>>) -> PathMap {
+    let mut ordered: Vec<(Vec<String>, Option<Vec<String>>)> = rules.into_iter().collect();
+    ordered.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+
+    let mut pruned = PathMap::identity();
+    for (lhs, rhs) in ordered {
+        if lhs.is_empty() && rhs.as_deref() == Some(&[][..]) {
+            continue;
+        }
+        // Compute what strictly shorter already-kept rules would map `lhs` to.
+        let inherited = pruned.apply_key_raw(&lhs).ok();
+        if rhs != inherited {
+            pruned.rules.insert(lhs, rhs);
+        }
+    }
+    pruned
+}
+
+/// Inheritance-edge namespace mapping supporting both the common unified case
+/// (`defs == refs`) and split `(defs, refs)` mappings (`glas`-style non-cyclic wrapping
+/// and asymmetric read/write namespace firewalls).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EdgeMap {
+    /// Common shorthand: same `PathMap` governs both definitions (`@base`, clauses)
+    /// and references (`self`, `ReadDep`, `LateBound`).
+    Unified(PathMap),
+    /// Asymmetric mapping: `defs` maps clause targets & `@base`, while `refs` maps
+    /// `self` references, `ReadDep`s, and `LateBound` parent lookups.
+    Split { defs: PathMap, refs: PathMap },
+}
+
+impl Default for EdgeMap {
+    fn default() -> Self {
+        EdgeMap::Unified(PathMap::identity())
+    }
+}
+
+impl EdgeMap {
+    pub fn identity() -> Self {
+        Self::default()
+    }
+
+    pub fn unified(pm: PathMap) -> Self {
+        EdgeMap::Unified(pm)
+    }
+
+    /// Construct a split edge map, automatically canonicalizing to `Unified` when `defs == refs`
+    /// so C3 diamond identity deduplicates cleanly.
+    pub fn split(defs: PathMap, refs: PathMap) -> Self {
+        if defs == refs {
+            EdgeMap::Unified(defs)
         } else {
-            PathMap { prefix, remaps }
+            EdgeMap::Split { defs, refs }
+        }
+    }
+
+    pub fn mount(prefix: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        EdgeMap::Unified(PathMap::mount(prefix))
+    }
+
+    pub fn remap(entries: impl IntoIterator<Item = (SlotPath, SlotPath)>) -> Self {
+        EdgeMap::Unified(PathMap::remap(entries))
+    }
+
+    pub fn defs(&self) -> &PathMap {
+        match self {
+            EdgeMap::Unified(pm) => pm,
+            EdgeMap::Split { defs, .. } => defs,
+        }
+    }
+
+    pub fn refs(&self) -> &PathMap {
+        match self {
+            EdgeMap::Unified(pm) => pm,
+            EdgeMap::Split { refs, .. } => refs,
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        match self {
+            EdgeMap::Unified(pm) => pm.is_identity(),
+            EdgeMap::Split { defs, refs } => defs.is_identity() && refs.is_identity(),
+        }
+    }
+
+    /// Exact pairwise associative composition: `(d2, r2) ∘ (d1, r1) = (d2 ∘ d1, r2 ∘ r1)`.
+    pub fn compose(&self, inner: &EdgeMap) -> EdgeMap {
+        match (self, inner) {
+            (EdgeMap::Unified(outer), EdgeMap::Unified(inn)) => {
+                EdgeMap::Unified(outer.compose(inn))
+            }
+            _ => EdgeMap::split(
+                self.defs().compose(inner.defs()),
+                self.refs().compose(inner.refs()),
+            ),
         }
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
-        h.write_path(&self.prefix);
-        h.write_usize(self.remaps.len());
-        for (k, v) in &self.remaps {
-            k.encode(h);
-            v.encode(h);
+        match self {
+            EdgeMap::Unified(pm) => {
+                h.write_u8(0);
+                pm.encode(h);
+            }
+            EdgeMap::Split { defs, refs } => {
+                h.write_u8(1);
+                defs.encode(h);
+                refs.encode(h);
+            }
         }
     }
 }

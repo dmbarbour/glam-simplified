@@ -1,35 +1,37 @@
-//! Content-addressed C3 linearization over `(SpecHash, PathMap)` nodes.
+//! Content-addressed C3 linearization over `(SpecHash, EdgeMap)` nodes.
 //!
 //! Uses exact cryptographic `SpecHash` identity for diamond deduplication and
-//! tracks composed `PathMap`s along inheritance edges so mounted/remapped lineages
-//! stay isolated while matching `(SpecHash, PathMap)` pairs merge cleanly.
+//! tracks composed `EdgeMap`s (`(d2 ∘ d1, r2 ∘ r1)`) along inheritance edges so
+//! mounted/remapped/split lineages stay isolated while matching `(SpecHash, EdgeMap)`
+//! pairs merge cleanly.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use glam_hash::SpecHash;
 
 use crate::ObjError;
-use crate::path::PathMap;
+use crate::path::EdgeMap;
 use crate::spec::{ParentEdge, SpecStore};
 
 /// One node in a linearized inheritance chain: an immutable spec together with
-/// the composed `PathMap` mapping its local slot paths into the target namespace.
+/// the composed `EdgeMap` mapping its local slot definitions and references into
+/// the target namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MappedSpec {
     pub spec: SpecHash,
-    pub path_map: PathMap,
+    pub edge_map: EdgeMap,
 }
 
 impl MappedSpec {
     pub fn root(spec: SpecHash) -> Self {
         Self {
             spec,
-            path_map: PathMap::identity(),
+            edge_map: EdgeMap::identity(),
         }
     }
 }
 
-/// Linearize `root` (with `PathMap::identity()`) via C3 using static parent edges.
+/// Linearize `root` (with `EdgeMap::identity()`) via C3 using static parent edges.
 ///
 /// Any `LateBound` edges present on `root` must have been resolved into concrete
 /// `Static` edges first (see `resolve::resolve_object`).
@@ -59,10 +61,10 @@ fn linearize_node(
     let mut direct_parents = Vec::with_capacity(spec_node.parents.len());
     for edge in &spec_node.parents {
         match edge {
-            ParentEdge::Static { spec, path_map } => {
+            ParentEdge::Static { spec, edge_map } => {
                 direct_parents.push(MappedSpec {
                     spec: *spec,
-                    path_map: node.path_map.compose(path_map),
+                    edge_map: node.edge_map.compose(edge_map),
                 });
             }
             ParentEdge::LateBound { target_slot, .. } => {
@@ -102,7 +104,6 @@ fn c3_merge(
 ) -> Result<Vec<MappedSpec>, ObjError> {
     seqs.retain(|q| !q.is_empty());
 
-    // Maintain exact count of how many times each `MappedSpec` appears in any tail (index >= 1).
     let mut tail_counts: HashMap<MappedSpec, usize> = HashMap::new();
     for q in &seqs {
         for item in q.iter().skip(1) {
@@ -112,7 +113,6 @@ fn c3_merge(
 
     let mut out = Vec::new();
     while !seqs.is_empty() {
-        // Pick first head whose tail count is 0.
         let chosen = seqs
             .iter()
             .filter_map(|q| q.front())
@@ -122,8 +122,6 @@ fn c3_merge(
 
         out.push(chosen.clone());
 
-        // Remove `chosen` from the front of every sequence containing it as head,
-        // updating tail_counts when the next element moves from tail (index 1) to head (index 0).
         for q in &mut seqs {
             if q.front() == Some(&chosen) {
                 q.pop_front();

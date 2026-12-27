@@ -16,7 +16,7 @@ use glam_kernel::{KernelError, Term};
 
 pub use c3::{MappedSpec, linearize};
 pub use cache::{CheckCache, CheckReport, blast_radius, check_object};
-pub use path::{PathMap, SlotPath};
+pub use path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
 pub use spec::{
     ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode, SpecStore, base_ref,
@@ -31,6 +31,11 @@ pub enum ObjError {
     UnresolvedLateBoundParent(SlotPath),
     LateBoundParentCycle(SlotPath),
     SlotDependencyCycle(SlotPath),
+    ForbiddenPath {
+        path: SlotPath,
+        matched_prefix: Vec<String>,
+        role: &'static str,
+    },
     AmbiguousIntroduction {
         path: SlotPath,
         first: SpecHash,
@@ -658,14 +663,12 @@ mod tests {
                 )),
         );
 
+        let app_edge =
+            EdgeMap::unified(PathMap::mount(["app"]).with_prefix_rule(["std"], Some(["std"])));
         let sys_v1 = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::mount(std_v1, ["std"]))
-                .with_parent(ParentEdge::mount(app, ["app"]))
-                .with_binding(
-                    SlotPath::new(["app", "std", "memcpy"]),
-                    SlotPath::new(["std", "memcpy"]),
-                ),
+                .with_parent(ParentEdge::mapped(app, app_edge.clone())),
         );
         let r1 = check_object(&mut store, &mut cache, &env, sys_v1).expect("sys_v1 checks");
         assert!(r1.resolved.unfulfilled_abstracts.is_empty());
@@ -673,14 +676,278 @@ mod tests {
         let sys_v2 = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::mount(std_v2, ["std"]))
-                .with_parent(ParentEdge::mount(app, ["app"]))
-                .with_binding(
-                    SlotPath::new(["app", "std", "memcpy"]),
-                    SlotPath::new(["std", "memcpy"]),
-                ),
+                .with_parent(ParentEdge::mapped(app, app_edge)),
         );
         let r2 = check_object(&mut store, &mut cache, &env, sys_v2).expect("sys_v2 checks");
         assert!(r2.resolved.unfulfilled_abstracts.is_empty());
         assert!(r2.cached_slots >= 1);
+    }
+
+    #[test]
+    fn greedy_path_map_leaf_marker_composition_and_canonical_pruning() {
+        // 1. Directory move moves BOTH `foo` AND `foo.doc.summary`;
+        //    leaf-exact move moves ONLY `foo` leaving `foo.doc.summary` intact!
+        let dir_move = PathMap::identity().with_prefix_rule(["foo"], Some(["bar"]));
+        assert_eq!(
+            dir_move.apply_leaf(&SlotPath::single("foo")).unwrap(),
+            SlotPath::single("bar")
+        );
+        assert_eq!(
+            dir_move
+                .apply_leaf(&SlotPath::new(["foo", "doc", "summary"]))
+                .unwrap(),
+            SlotPath::new(["bar", "doc", "summary"])
+        );
+
+        let leaf_move = PathMap::remap_leaf([(SlotPath::single("foo"), SlotPath::single("bar"))]);
+        assert_eq!(
+            leaf_move.apply_leaf(&SlotPath::single("foo")).unwrap(),
+            SlotPath::single("bar")
+        );
+        assert_eq!(
+            leaf_move
+                .apply_leaf(&SlotPath::new(["foo", "doc", "summary"]))
+                .unwrap(),
+            SlotPath::new(["foo", "doc", "summary"])
+        );
+
+        // 2. Canonical algebraic identities for C3 diamond deduplication:
+        assert_eq!(
+            PathMap::mount(["a"]).compose(&PathMap::mount(["b"])),
+            PathMap::mount(["a", "b"])
+        );
+        assert_eq!(
+            PathMap::strip_prefix(["a"]).compose(&PathMap::mount(["a"])),
+            PathMap::identity()
+        );
+
+        // 3. Exhaustive composition soundness check: `(outer ∘ inner)(p) == outer(inner(p))`
+        //    across mounts, selective lifts, leaf-exact overrides, strips, and `None` forbids!
+        let inner = PathMap::mount(["a"])
+            .with_prefix_rule(["lift"], Some(["host"]))
+            .with_leaf_rule(&SlotPath::single("secret"), None);
+        let outer = PathMap::identity()
+            .with_prefix_rule(["a", "x"], Some(["z"]))
+            .with_leaf_rule(
+                &SlotPath::new(["a", "foo"]),
+                Some(&SlotPath::single("gfoo")),
+            )
+            .forbid_prefix(["host", "bad"]);
+        let composed = outer.compose(&inner);
+
+        let probes = [
+            SlotPath::single("foo"),
+            SlotPath::new(["foo", "doc", "summary"]),
+            SlotPath::single("x"),
+            SlotPath::new(["x", "sub"]),
+            SlotPath::single("lift"),
+            SlotPath::new(["lift", "ok"]),
+            SlotPath::new(["lift", "bad"]),
+            SlotPath::new(["lift", "bad", "deep"]),
+            SlotPath::single("secret"),
+            SlotPath::new(["secret", "doc"]),
+        ];
+        for p in &probes {
+            let direct = inner
+                .apply_leaf(p)
+                .ok()
+                .and_then(|q| outer.apply_leaf(&q).ok());
+            let via_comp = composed.apply_leaf(p).ok();
+            assert_eq!(via_comp, direct, "composition mismatch on path {p}");
+        }
+
+        // 4. Well-formedness check rejects stripping `""` from a leaf rule.
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert(vec!["foo".into(), "".into()], Some(vec!["bar".into()]));
+        assert!(PathMap::from_rules(bad).is_err());
+    }
+
+    #[test]
+    fn split_edge_map_enables_non_cyclic_multi_parent_wrapping_and_rw_firewalls() {
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let mut env = Env::new();
+        let u64_fn = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
+        let pair_u64 = Term::arrow(Usage::Many, Term::U64Ty, u64_fn.clone());
+        env.insert_opaque("combine_u64", pair_u64);
+
+        // Parent A: `foo = 10`, `bar = foo` (reads `foo` via self)
+        let a = store.insert(
+            SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::single("foo"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(Term::U64Val(10), vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("bar"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(
+                            Term::Global("foo".into()),
+                            vec![ReadDep::Impl(SlotPath::single("foo"))],
+                        ),
+                    },
+                )),
+        );
+
+        // Parent B: `foo = 20`, `baz = foo` (reads `foo` via self)
+        let b = store.insert(
+            SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::single("foo"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(Term::U64Val(20), vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("baz"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(
+                            Term::Global("foo".into()),
+                            vec![ReadDep::Impl(SlotPath::single("foo"))],
+                        ),
+                    },
+                )),
+        );
+
+        // Host mounts A -> `a.*` & B -> `b.*` for definitions, while redirecting BOTH A and B's
+        // internal references to `foo` -> host `foo` (combining `a.foo` and `b.foo` with ZERO cycle!).
+        let combined = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::split_mapped(
+                    a,
+                    PathMap::mount(["a"]),
+                    PathMap::mount(["a"]).with_prefix_rule(["foo"], Some(["foo"])),
+                ))
+                .with_parent(ParentEdge::split_mapped(
+                    b,
+                    PathMap::mount(["b"]),
+                    PathMap::mount(["b"]).with_prefix_rule(["foo"], Some(["foo"])),
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("foo"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(
+                            Term::app(
+                                Term::app(
+                                    Term::Global("combine_u64".into()),
+                                    Term::Global("a.foo".into()),
+                                ),
+                                Term::Global("b.foo".into()),
+                            ),
+                            vec![
+                                ReadDep::Impl(SlotPath::new(["a", "foo"])),
+                                ReadDep::Impl(SlotPath::new(["b", "foo"])),
+                            ],
+                        ),
+                    },
+                )),
+        );
+
+        let rep = check_object(&mut store, &mut cache, &env, combined)
+            .expect("split EdgeMap non-cyclic wrapping checks cleanly");
+        assert_eq!(
+            rep.resolved.slots[&SlotPath::new(["a", "bar"])].top_term(),
+            Some(&Term::Global("foo".into()))
+        );
+        assert_eq!(
+            rep.resolved.slots[&SlotPath::new(["b", "baz"])].top_term(),
+            Some(&Term::Global("foo".into()))
+        );
+
+        // Asymmetric Read-Only Firewall: plugin allowed to READ `abi.align` (`refs`),
+        // FORBIDDEN from DEFINING/OVERRIDING `abi.*` (`defs: ["abi"] -> None`)!
+        let host_abi = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::new(["abi", "align"]),
+            ClauseKind::Introduce {
+                contract: Term::U64Ty,
+                body: SlotBody::term(Term::U64Val(16), vec![]),
+            },
+        )));
+        let good_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("read_align"),
+            ClauseKind::Introduce {
+                contract: Term::U64Ty,
+                body: SlotBody::term(
+                    Term::Global("abi.align".into()),
+                    vec![ReadDep::Interface(SlotPath::new(["abi", "align"]))],
+                ),
+            },
+        )));
+        let bad_writer_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::new(["abi", "align"]),
+            ClauseKind::Override {
+                contract: None,
+                body: SlotBody::term(Term::U64Val(999), vec![]),
+                uses_base: false,
+            },
+        )));
+        let bad_reader_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("steal"),
+            ClauseKind::Introduce {
+                contract: Term::U64Ty,
+                body: SlotBody::term(
+                    Term::Global("secret.key".into()),
+                    vec![ReadDep::Interface(SlotPath::new(["secret", "key"]))],
+                ),
+            },
+        )));
+
+        let ro_defs = PathMap::mount(["plugin"]).forbid_prefix(["abi"]);
+        let ro_refs = PathMap::mount(["plugin"])
+            .with_prefix_rule(["abi"], Some(["abi"]))
+            .forbid_prefix(["secret"]);
+
+        // Good plugin reads `abi.align` -> PASSES!
+        let ok_sys = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(host_abi))
+                .with_parent(ParentEdge::split_mapped(
+                    good_plugin,
+                    ro_defs.clone(),
+                    ro_refs.clone(),
+                )),
+        );
+        check_object(&mut store, &mut cache, &env, ok_sys)
+            .expect("read-only plugin reading abi.align passes");
+
+        // Bad plugin attempting to define/override `abi.align` -> ForbiddenPath ("define")!
+        let bad_write_sys = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(host_abi))
+                .with_parent(ParentEdge::split_mapped(
+                    bad_writer_plugin,
+                    ro_defs.clone(),
+                    ro_refs.clone(),
+                )),
+        );
+        assert!(matches!(
+            resolve_object(&mut store, bad_write_sys),
+            Err(ObjError::ForbiddenPath { role: "define", .. })
+        ));
+
+        // Bad plugin attempting to read `secret.key` -> ForbiddenPath ("reference")!
+        let bad_read_sys = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(host_abi))
+                .with_parent(ParentEdge::split_mapped(
+                    bad_reader_plugin,
+                    ro_defs,
+                    ro_refs,
+                )),
+        );
+        assert!(matches!(
+            resolve_object(&mut store, bad_read_sys),
+            Err(ObjError::ForbiddenPath {
+                role: "reference",
+                ..
+            })
+        ));
     }
 }

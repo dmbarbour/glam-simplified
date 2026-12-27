@@ -1,12 +1,12 @@
-//! Open object specifications (`SpecNode`), parent edges (static & late-bound),
+//! Open object specifications (`SpecNode`), parent edges (static & late-bound with `EdgeMap`),
 //! 6-form slot clauses, `SpecDelta` parent edits, and the content-addressed `SpecStore`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use glam_hash::{CanonicalHasher, SpecHash};
 use glam_kernel::Term;
 
-use crate::path::{PathMap, SlotPath};
+use crate::path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 
 /// Explicit per-slot read dependency distinguishing opaque contract reads
 /// (`InterfaceHash`) from concrete body/fragment reads (`ImplHash`), for both
@@ -34,12 +34,31 @@ impl ReadDep {
         }
     }
 
-    pub fn map_path(&self, pm: &PathMap) -> ReadDep {
+    /// Map this dependency through an `EdgeMap`:
+    /// `self` deps (`Interface`/`Impl`) map via `edge_map.refs()`;
+    /// `@base` deps (`BaseInterface`/`BaseImpl`) map via `edge_map.defs()`.
+    pub fn map_edge(&self, edge_map: &EdgeMap) -> Result<ReadDep, (bool, ForbiddenPath)> {
         match self {
-            ReadDep::Interface(p) => ReadDep::Interface(pm.apply(p)),
-            ReadDep::Impl(p) => ReadDep::Impl(pm.apply(p)),
-            ReadDep::BaseInterface(p) => ReadDep::BaseInterface(pm.apply(p)),
-            ReadDep::BaseImpl(p) => ReadDep::BaseImpl(pm.apply(p)),
+            ReadDep::Interface(p) => edge_map
+                .refs()
+                .apply_leaf(p)
+                .map(ReadDep::Interface)
+                .map_err(|f| (false, f)),
+            ReadDep::Impl(p) => edge_map
+                .refs()
+                .apply_leaf(p)
+                .map(ReadDep::Impl)
+                .map_err(|f| (false, f)),
+            ReadDep::BaseInterface(p) => edge_map
+                .defs()
+                .apply_leaf(p)
+                .map(ReadDep::BaseInterface)
+                .map_err(|f| (true, f)),
+            ReadDep::BaseImpl(p) => edge_map
+                .defs()
+                .apply_leaf(p)
+                .map(ReadDep::BaseImpl)
+                .map_err(|f| (true, f)),
         }
     }
 
@@ -74,12 +93,12 @@ pub fn base_ref(path: &SlotPath) -> Term {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParentEdge {
     /// Content-addressed static ancestor spec.
-    Static { spec: SpecHash, path_map: PathMap },
+    Static { spec: SpecHash, edge_map: EdgeMap },
     /// Late-bound prototype inheritance from a sibling/host `self` slot
     /// (e.g., `inherit self.OpProto`), resolved topologically prior to C3.
     LateBound {
         target_slot: SlotPath,
-        path_map: PathMap,
+        edge_map: EdgeMap,
     },
 }
 
@@ -87,44 +106,62 @@ impl ParentEdge {
     pub fn static_parent(spec: SpecHash) -> Self {
         ParentEdge::Static {
             spec,
-            path_map: PathMap::identity(),
+            edge_map: EdgeMap::identity(),
         }
+    }
+
+    pub fn mapped(spec: SpecHash, edge_map: EdgeMap) -> Self {
+        ParentEdge::Static { spec, edge_map }
     }
 
     pub fn mount(spec: SpecHash, prefix: impl IntoIterator<Item = impl Into<String>>) -> Self {
         ParentEdge::Static {
             spec,
-            path_map: PathMap::mount(prefix),
+            edge_map: EdgeMap::mount(prefix),
         }
     }
 
     pub fn remap(spec: SpecHash, remaps: impl IntoIterator<Item = (SlotPath, SlotPath)>) -> Self {
         ParentEdge::Static {
             spec,
-            path_map: PathMap::remap(remaps),
+            edge_map: EdgeMap::remap(remaps),
+        }
+    }
+
+    pub fn split_mapped(spec: SpecHash, defs: PathMap, refs: PathMap) -> Self {
+        ParentEdge::Static {
+            spec,
+            edge_map: EdgeMap::split(defs, refs),
         }
     }
 
     pub fn late_bound(target_slot: SlotPath) -> Self {
         ParentEdge::LateBound {
             target_slot,
-            path_map: PathMap::identity(),
+            edge_map: EdgeMap::identity(),
+        }
+    }
+
+    pub fn late_bound_mapped(target_slot: SlotPath, edge_map: EdgeMap) -> Self {
+        ParentEdge::LateBound {
+            target_slot,
+            edge_map,
         }
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
         match self {
-            ParentEdge::Static { spec, path_map } => {
+            ParentEdge::Static { spec, edge_map } => {
                 h.write_u8(0).write_digest(spec.digest());
-                path_map.encode(h);
+                edge_map.encode(h);
             }
             ParentEdge::LateBound {
                 target_slot,
-                path_map,
+                edge_map,
             } => {
                 h.write_u8(1);
                 target_slot.encode(h);
-                path_map.encode(h);
+                edge_map.encode(h);
             }
         }
     }
@@ -300,13 +337,13 @@ impl SlotClause {
 }
 
 /// Canonical open object specification (`SpecNode`).
+///
+/// Cross-mount library wiring is expressed uniformly via selective-lift `PathMap`s
+/// (e.g. `{ [] -> Some(["app"]), ["std"] -> Some(["std"]) }`) rather than special-case bindings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpecNode {
     pub parents: Vec<ParentEdge>,
     pub clauses: Vec<SlotClause>,
-    /// Explicit cross-mount bindings wiring an `abstract` sub-slot to a host `self` slot
-    /// (e.g., `bind rv64.std = self.std`).
-    pub bindings: BTreeMap<SlotPath, SlotPath>,
 }
 
 impl SpecNode {
@@ -324,11 +361,6 @@ impl SpecNode {
         self
     }
 
-    pub fn with_binding(mut self, target: SlotPath, source: SlotPath) -> Self {
-        self.bindings.insert(target, source);
-        self
-    }
-
     pub fn encode(&self, h: &mut CanonicalHasher) {
         h.write_usize(self.parents.len());
         for p in &self.parents {
@@ -337,11 +369,6 @@ impl SpecNode {
         h.write_usize(self.clauses.len());
         for c in &self.clauses {
             c.encode(h);
-        }
-        h.write_usize(self.bindings.len());
-        for (k, v) in &self.bindings {
-            k.encode(h);
-            v.encode(h);
         }
     }
 

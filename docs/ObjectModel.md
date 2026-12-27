@@ -11,36 +11,57 @@ Every object in `glam` unifies its closed dictionary view and its open inheritan
 - **`obj.spec`** = `(mixin, parents, id)`:
   - `mixin`: purely functional slot delta (`base -> self -> Delta`).
   - `parents`: ordered list of parent edges, where each edge is either:
-    - **`Static(SpecHash, PathMap, Bindings)`**: pinned content-addressed ancestor spec, or
-    - **`LateBound(SelfRef, PathMap, Bindings)`**: late-bound prototype inheritance (e.g., `inherit self.OpProto`), enabling virtual superclasses / family polymorphism.
+    - **`Static(SpecHash, EdgeMap)`**: pinned content-addressed ancestor spec, or
+    - **`LateBound(SelfRef, EdgeMap)`**: late-bound prototype inheritance (e.g., `inherit self.OpProto`), enabling virtual superclasses / family polymorphism.
   - `id`: content hash `Hash(mixin, resolved_parents)`—providing exact diamond identity for C3 linearization and serving as the sole global namespace.
 - **Topological resolution of late-bound parents**: As long as the dependency graph among `spec` slots is acyclic (e.g., `Op.ADD` inherits `self.OpProto`, not vice versa), topological resolution linearizes `self.OpProto` first into a concrete `SpecHash` and then runs ordinary content-addressed C3 on `Op.ADD`.
 - **Lazy closed view**: Accessing concrete slots evaluates only their transitive dependencies. An *abstract object* simply has one or more unfulfilled `abstract` slots; any concrete slot whose dependency footprint avoids those `abstract` slots remains immediately usable.
 
 ---
 
-## 2. Deterministic Slot Identity: Structured Paths, `PathMap`, and Scope Depth
+## 2. Deterministic Slot Identity: Structured Paths, Greedy `PathMap`, `EdgeMap`, & Scope Depth
 
-To keep slot identities 100% deterministic, shareable across distributed projects (no minted UUIDs), and edit-stable across unrelated changes and upgrades, canonical slot keys are **pure structured paths** (lists of local name segments, e.g., `["abi", "stack_align"]`, `["Op", "ADD", "encode"]`, `["db1", "edges"]`):
+To keep slot identities 100% deterministic, shareable across distributed projects (no minted UUIDs), and edit-stable across unrelated changes and upgrades, canonical slot keys are **pure structured paths** of non-empty segments (e.g., `["abi", "stack_align"]`, `["Op", "ADD", "encode"]`, `["db1", "edges"]`):
 
 - **Collision resistance without silent clobbering**:
-  - Shared ancestors in a diamond deduplicate by content hash -> a single `introduce` -> clean merge.
+  - Shared ancestors in a diamond deduplicate by `(SpecHash, EdgeMap)` -> a single `introduce` -> clean merge.
   - Two unrelated ancestors both having `introduce` for the same path in the same namespace -> **deterministic ambiguity error**.
-- **Unified `PathMap` for encapsulation, multiple instances, and collision resolution**:
-  - **Hierarchical mounting (`mount`)**: Mounting a module or nested object under prefix `p` (e.g., `mount db1 = BaseDB`, `mount db2 = BaseDB`, `mount rv64 = RV64Base`) prepends `p` to every path in that lineage. Multiple instances stay cleanly isolated while identical `(SpecHash, PathMap)` pairs still deduplicate across diamonds. Nested mounts compose associatively by path concatenation (`outer_mount ++ inner_mount`).
-  - **Edge remapping (`remap`)**: For flat multiple inheritance with a single colliding name, `inherit C remap { ["foo"] -> ["c_foo"] }` applies an injective path bijection across `C`'s lineage without modifying `C`.
-- **Relative lexical scope depth**:
-  - Canonical slot references use `Self(depth, path)` and `Base(depth, path)`, where `depth = 0` is the current object and `depth = 1` is its immediate lexical enclosing object.
-  - Relative depth is **invariant under mounting** at arbitrary depths and eliminates lexical ambiguity without needing `alias`, `_LocalName`, or `^Name` in the canonical representation.
-- **Top-level reference propagation (avoiding deep hash cascades)**:
-  - Modules declare external library dependencies as `abstract` sub-objects at `depth = 0` (e.g., `abstract std`, `abstract rv64`) rather than embedding deep static hashes.
-  - A top-level composition object (`System`) mounts libraries and wires them by late-bound reference (`bind rv64.std = self.std`). Swapping or patching a shared library is a single override on `System`, while `Hash(System)` still pins the entire reproducible build cryptographically.
+
+### Greedy `Prefix -> Option<Prefix>` `PathMap` & Terminal `""` Leaf Marker
+A `PathMap` is a canonical longest-prefix rewrite table `BTreeMap<Prefix, Option<Prefix>>` (defaulting `[] -> Some([])` unless overridden):
+
+- **Implicit terminal `""` leaf suffix**: For `PathMap` matching, every concrete slot definition `a.b` is implicitly treated as `["a", "b", ""]` (with ordinary path segments required to be non-empty).
+  - **Directory-style moves are the default**: `["foo"] -> Some(["bar"])` moves `foo` (`["foo", ""] -> ["bar", ""]`) *together* with attached attributes (`foo.doc.*`, `foo.view.*`, `foo.law.*`).
+  - **Surgical leaf-exact rules**: `["foo", ""] -> Some(["bar", ""])` moves *only* the definition `foo` while leaving `foo.doc.*` untouched—and allows a concrete slot `foo` to coexist cleanly with `foo.doc.summary`.
+  - **Well-formedness invariant**: A rule's LHS ends in `""` iff its `Some(rhs)` ends in `""`, ensuring valid leaves always map to valid leaves.
+- **One mechanism covers every namespace transform**:
+  - **Mount**: `{ [] -> Some(["mountpoint"]) }`
+  - **Selective lift + mount** (replacing ad-hoc cross-mount bindings): `{ [] -> Some(["app"]), ["std"] -> Some(["std"]) }` — mounts `app`'s internals under `app.*` while wiring `std.*` straight into host `std.*` (and verifying `abstract` contracts automatically!).
+  - **Subtree or leaf remap**: `{ ["foo"] -> Some(["c_foo"]) }` or `{ ["foo", ""] -> Some(["c_foo", ""]) }`
+  - **Strip prefix (unmount)**: `{ ["prefix"] -> Some([]) }`
+  - **Hard-forbid (`None`)**: `{ ["foo"] -> None }` shunts `foo.*` into an invalid space—it is a **hard error to define or reference** any slot matching a `None` prefix. Rather than creating un-overridable anonymous hidden spaces (which would violate Inverted Access Control / Absolute Control), `None` acts as an enforceable namespace isolation contract (especially useful on late-bound `inherit self.*` edges).
+- **Associative composition & canonicalization**: `outer ∘ inner` composes associatively with redundant-rule pruning so `mount(a) ∘ mount(b) == mount(a.b)` and `strip(a) ∘ mount(a) == identity`, preserving exact C3 diamond deduplication.
+
+### Split `EdgeMap` (`Unified` vs. `Split { defs, refs }`)
+Each inheritance edge carries an **`EdgeMap`**:
+- **`EdgeMap::Unified(PathMap)`** (default for 95% of edges, including `abstract` dependency wiring): uses the same `PathMap` for both definitions and references.
+- **`EdgeMap::Split { defs: PathMap, refs: PathMap }`** (canonicalized to `Unified` whenever `defs == refs`):
+  - Clause targets (`abstract`/`default`/`introduce`/`override`/`extend`/`replace`) and `@base.<path>` map through **`defs`**.
+  - `self` references (`Term::Global`, `ReadDep::Interface`/`Impl`, `ParentEdge::LateBound`) map through **`refs`**.
+  - Composes pairwise associatively: `(d2, r2) ∘ (d1, r1) = (d2 ∘ d1, r2 ∘ r1)`.
+  - Unlocks two patterns a single map cannot express cleanly:
+    1. **Non-cyclic multi-parent wrapping**: Mount `A` at `defs = { [] -> ["a"] }` and `B` at `defs = { [] -> ["b"] }` while setting `refs = { [] -> ["a"|"b"], ["foo"] -> ["foo"] }` so host `foo` combines `a.foo` and `b.foo` while internal calls inside both `A` and `B` dispatch to host `foo` with zero cycles.
+    2. **Asymmetric read vs. write firewalls**: Allow reading host `abi.*` (`refs: ["abi"] -> Some(["abi"])`) while forbidding defining/overriding `abi.*` (`defs: ["abi"] -> None`), or forbid reading `secret.*` (`refs: ["secret"] -> None`).
+
+### Relative Lexical Scope Depth & Reference Propagation
+- **Relative lexical scope depth**: Canonical slot references use `Self(depth, path)` and `Base(depth, path)` (`depth = 0` = current object, `depth = 1` = enclosing object)—invariant under mounting at arbitrary depths.
+- **Top-level reference propagation (avoiding deep hash cascades)**: Modules declare external library dependencies as `abstract` sub-objects (`abstract std`) and a top-level `System` object mounts and wires them via `{ [] -> Some(["app"]), ["std"] -> Some(["std"]) }`. Upgrading a shared library is a single override on `System`, while `Hash(System)` cryptographically pins the full reproducible build.
 
 ---
 
 ## 3. Slot Declaration, Modification Lattice & Inheritance-Graph Edits
 
-Linearization uses C3 over content-addressed `(SpecHash, PathMap)` nodes, paired with six explicit slot forms:
+Linearization uses C3 over content-addressed `(SpecHash, EdgeMap)` nodes, paired with six explicit slot forms:
 
 | Form | Role | Resolution / Conflict Semantics |
 |---|---|---|
