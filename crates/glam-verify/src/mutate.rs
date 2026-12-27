@@ -67,6 +67,14 @@ impl MutationCache {
     pub fn is_empty(&self) -> bool {
         self.verdicts.is_empty()
     }
+
+    pub fn insert_verdict(&mut self, hash: FactHash, outcome: MutantOutcome) {
+        self.verdicts.insert(hash, outcome);
+    }
+
+    pub fn iter_verdicts(&self) -> impl Iterator<Item = (&FactHash, &MutantOutcome)> {
+        self.verdicts.iter()
+    }
 }
 
 /// Summary report of a law mutation suite.

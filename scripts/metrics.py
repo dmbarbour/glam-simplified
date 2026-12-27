@@ -213,6 +213,8 @@ def cmd_check_guardrails(_args: argparse.Namespace) -> int:
     checks = [
         ("fast_gate_s", "workspace", g["gates"]["fast_gate_max_s"], "s"),
         ("kernel_loc", "glam-kernel", g["tcb"]["kernel_max_loc"], "loc"),
+        ("core_binary_bytes", "glam-cli", g["binary"]["core_binary_max_bytes"], "B"),
+        ("cli_cold_ms", "glam-cli", g["latency"]["cli_cold_max_ms"], "ms"),
         ("incremental_1k_ms", "glam-obj", g["latency"]["incremental_1k_max_ms"], "ms"),
         ("doubling_ratio", "glam-obj", g["throughput"]["max_doubling_ratio"], "x"),
         ("lazy_slice_10k_ms", "glam-eval", g["latency"]["lazy_slice_10k_max_ms"], "ms"),

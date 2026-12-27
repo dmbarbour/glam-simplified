@@ -1,0 +1,516 @@
+//! `glam-db` — Content-addressed SQLite WAL code database, multi-agent 3-tier OCC/VCS engine,
+//! derived caches (`typecheck_facts`, `proof_certs`, `law_mutations`, `discovery_index`, `blobs/`),
+//! and crypto-agile `glam-bundle-v1` interchange format.
+
+pub mod backend;
+pub mod bundle;
+pub mod codec;
+pub mod demo;
+pub mod error;
+pub mod types;
+pub mod vcs;
+
+pub use backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s};
+pub use bundle::{
+    BUNDLE_MAGIC, BUNDLE_VERSION, CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode,
+    decode_and_import_bundle, encode_bundle,
+};
+pub use codec::{
+    WitnessPayload, format_term_brief, pack_witness_envelope, unpack_witness_envelope,
+};
+pub use demo::seed_demo_projects;
+pub use error::DbError;
+pub use types::{
+    CacheStats, CategoryStats, CommitNode, DiscoveryRecord, FootprintSummary, ProjectCacheStats,
+    RefEntry, RefKind, RemoteEntry, RemoteRefEntry, SemanticChangeKind, SemanticDiffEntry,
+    StoredProofCert, VerificationStatus,
+};
+pub use vcs::{
+    ConflictDetail, GlamDb, LandOutcome, LandPolicy, collect_delta_writes, default_kernel_env,
+    resolve_home_dir,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use glam_hash::{HashAlg, NodeKind};
+    use glam_kernel::Term;
+    use glam_obj::{ClauseKind, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta};
+    use glam_verify::{Pred, SymExpr, VerificationCondition};
+
+    use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_home(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "glam_db_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn demo_seed_incremental_cache_semantic_diff_and_discovery_search() {
+        let home = temp_home("demo");
+        let db = GlamDb::open(&home).expect("open db");
+        let (c16, c32) = seed_demo_projects(&db).expect("seed demo");
+
+        // Re-checking `main/head` in a fresh GlamDb handle hits persistent `cache.sqlite` 100%!
+        let db2 = GlamDb::open(&home).expect("reopen db");
+        let r_warm = db2
+            .check_commit(&c16, "main", Some("head"))
+            .expect("warm check");
+        assert_eq!(
+            r_warm.checked_slots, 0,
+            "all layers should hit persistent cache"
+        );
+        assert!(r_warm.cached_slots >= 8);
+
+        // Semantic diff between align=16 and align=32 flags `abi.stack_align` as impl-only
+        // (same `U64Ty` contract) and leaves `doc.*` untouched.
+        let diffs = db2.semantic_diff(&c16, &c32).expect("semantic diff");
+        assert!(diffs.iter().any(|d| {
+            d.path == SlotPath::new(["abi", "stack_align"])
+                && d.kind == SemanticChangeKind::ImplementationOnly
+        }));
+
+        // Discovery index finds in-object `doc.*` slots cleanly!
+        let hits = db2.search_discovery("hoare", Some("main")).expect("search");
+        assert!(!hits.is_empty());
+
+        // Cache stats show non-zero durable nodes, facts, verified proofs, and discovery records.
+        let stats = db2.cache_stats().expect("stats");
+        assert!(stats.durable_nodes.entries > 0);
+        assert!(stats.typecheck_facts.entries > 0);
+        assert!(stats.proof_certs_verified.entries >= 8);
+        assert_eq!(stats.proof_certs_unverified.entries, 0);
+
+        // Pure extraction writes `/bin/fn_log_add` + `/proofs/...` and caches artifact blobs.
+        let out_dir = home.join("extracted");
+        let (_, files) = db2
+            .extract_pure_artifacts(&c16, "main", &out_dir)
+            .expect("extract");
+        assert_eq!(files.len(), 3);
+        assert!(out_dir.join("bin/fn_log_add").exists());
+        assert!(out_dir.join("proofs/fn_log_add.cert").exists());
+
+        // Selective clear (`keep_proofs = true`) preserves verified proofs!
+        db2.clear_cache(None, true).expect("clear keeping proofs");
+        let after = db2.cache_stats().expect("stats after clear");
+        assert_eq!(after.typecheck_facts.entries, 0);
+        assert!(after.proof_certs_verified.entries >= 8);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn three_tier_occ_fast_forward_tier1_commute_tier2_reverify_and_tier3_conflict() {
+        let home = temp_home("occ");
+        let db = GlamDb::open(&home).expect("open");
+        seed_demo_projects(&db).expect("seed");
+
+        // --- Tier 1: Agent A edits `doc.summary`, Agent B edits `abi.stack_align`? Wait:
+        // let's make Agent A edit `slot_a` and Agent B edit `slot_b` (disjoint writes & clean reads!).
+        db.open_draft("main", "agent-a", "head").expect("draft a");
+        db.open_draft("main", "agent-b", "head").expect("draft b");
+
+        db.commit_delta_on_ref(
+            "main",
+            "wip/agent-a",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("slot_a"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(Term::U64Val(111), vec![]),
+                    },
+                )],
+                ..Default::default()
+            },
+            "agent-a",
+            "add slot_a",
+        )
+        .expect("edit a");
+
+        db.commit_delta_on_ref(
+            "main",
+            "wip/agent-b",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("slot_b"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(Term::U64Val(222), vec![]),
+                    },
+                )],
+                ..Default::default()
+            },
+            "agent-b",
+            "add slot_b",
+        )
+        .expect("edit b");
+
+        // Agent A lands first -> Fast-Forward CAS!
+        let land_a = db
+            .land_draft("main", "wip/agent-a", "head", LandPolicy::AutoRebase)
+            .expect("land a");
+        assert!(matches!(land_a, LandOutcome::FastForward { .. }));
+
+        // Agent B lands second -> Tier 1 Disjoint Commutation (reuses proofs, zero clobber)!
+        let land_b = db
+            .land_draft("main", "wip/agent-b", "head", LandPolicy::AutoRebase)
+            .expect("land b");
+        assert!(matches!(
+            land_b,
+            LandOutcome::Tier1Commuted {
+                reused_proofs: true,
+                ..
+            }
+        ));
+
+        // Verify BOTH `slot_a` and `slot_b` are present on `main/head`!
+        let head = db.get_ref("main", "head").unwrap().unwrap().commit_hash;
+        let resolved = db.resolve_commit(&head).expect("resolve");
+        assert!(resolved.slots.contains_key(&SlotPath::single("slot_a")));
+        assert!(resolved.slots.contains_key(&SlotPath::single("slot_b")));
+
+        // --- Tier 2 (Semantic Read-Write OCC):
+        // Agent C changes `abi.stack_align` contract from `U64Ty` -> `BoolTy` (via `replace`),
+        // while Agent D adds `uses_align` depending on `ReadDep::Interface(abi.stack_align)` as `U64Ty`!
+        db.open_draft("main", "agent-c", "head").expect("draft c");
+        db.open_draft("main", "agent-d", "head").expect("draft d");
+
+        // Agent D introduces `uses_align : U64` reading `abi.stack_align` (valid at base!).
+        db.commit_delta_on_ref(
+            "main",
+            "wip/agent-d",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("uses_align"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(
+                            Term::Global("abi.stack_align".into()),
+                            vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                        ),
+                    },
+                )],
+                ..Default::default()
+            },
+            "agent-d",
+            "add uses_align",
+        )
+        .expect("edit d");
+
+        // Agent C replaces `abi.stack_align` to `BoolTy` (disjoint write path vs `uses_align`!).
+        // First, let's test Tier 2 PASSING case: Agent E changes `abi.stack_align` value 16 -> 32
+        // (same contract, impl changes) while Agent F depends on `ReadDep::Impl(abi.stack_align)`.
+        db.open_draft("main", "agent-e", "head").expect("draft e");
+        db.open_draft("main", "agent-f", "head").expect("draft f");
+        db.commit_delta_on_ref(
+            "main",
+            "wip/agent-e",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::new(["abi", "stack_align"]),
+                    ClauseKind::Override {
+                        contract: None,
+                        body: SlotBody::term(Term::U64Val(32), vec![]),
+                        uses_base: false,
+                    },
+                )],
+                ..Default::default()
+            },
+            "agent-e",
+            "align 32",
+        )
+        .expect("edit e");
+        db.commit_delta_on_ref(
+            "main",
+            "wip/agent-f",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("reads_align_impl"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(
+                            Term::Global("abi.stack_align".into()),
+                            vec![ReadDep::Impl(SlotPath::new(["abi", "stack_align"]))],
+                        ),
+                    },
+                )],
+                ..Default::default()
+            },
+            "agent-f",
+            "add reads_align_impl",
+        )
+        .expect("edit f");
+
+        // Land E (fast-forward), then land F -> Tier 2 detects `abi.stack_align` ImplHash changed,
+        // re-checks & re-verifies Hoare VCs for align=32, and lands cleanly!
+        assert!(matches!(
+            db.land_draft("main", "wip/agent-e", "head", LandPolicy::AutoRebase)
+                .unwrap(),
+            LandOutcome::FastForward { .. }
+        ));
+        let land_f = db
+            .land_draft("main", "wip/agent-f", "head", LandPolicy::AutoRebase)
+            .expect("land f");
+        assert!(matches!(land_f, LandOutcome::Tier2Reverified { .. }));
+
+        // Now test Tier 2 CATCHING silent semantic breakage:
+        // Replace `slot_a` from `U64Ty` -> `BoolTy` on `head`, while a concurrent draft reads `slot_a` as `U64Ty`!
+        db.open_draft("main", "breaker", "head").expect("breaker");
+        db.open_draft("main", "victim", "head").expect("victim");
+        db.commit_delta_on_ref(
+            "main",
+            "wip/victim",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("caller_of_a"),
+                    ClauseKind::Introduce {
+                        contract: Term::U64Ty,
+                        body: SlotBody::term(
+                            Term::Global("slot_a".into()),
+                            vec![ReadDep::Interface(SlotPath::single("slot_a"))],
+                        ),
+                    },
+                )],
+                ..Default::default()
+            },
+            "victim",
+            "use slot_a as U64",
+        )
+        .expect("victim edit");
+        db.commit_delta_on_ref(
+            "main",
+            "wip/breaker",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("slot_a"),
+                    ClauseKind::Replace {
+                        contract: Term::BoolTy,
+                        body: SlotBody::term(Term::BoolVal(true), vec![]),
+                    },
+                )],
+                ..Default::default()
+            },
+            "breaker",
+            "replace slot_a with Bool",
+        )
+        .expect("breaker edit");
+        db.land_draft("main", "wip/breaker", "head", LandPolicy::AutoRebase)
+            .expect("land breaker");
+        let land_victim = db
+            .land_draft("main", "wip/victim", "head", LandPolicy::AutoRebase)
+            .expect("land victim");
+        assert!(
+            matches!(land_victim, LandOutcome::Tier2VerificationFailed { .. }),
+            "Tier 2 MUST reject broken semantic merge, got {land_victim:?}"
+        );
+
+        // --- Tier 3: True Write-Write Conflict on the same leaf slot (`slot_b`) ---
+        db.open_draft("main", "w1", "head").expect("w1");
+        db.open_draft("main", "w2", "head").expect("w2");
+        db.commit_delta_on_ref(
+            "main",
+            "wip/w1",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("slot_b"),
+                    ClauseKind::Override {
+                        contract: None,
+                        body: SlotBody::term(Term::U64Val(1000), vec![]),
+                        uses_base: false,
+                    },
+                )],
+                ..Default::default()
+            },
+            "w1",
+            "set slot_b = 1000",
+        )
+        .expect("w1 edit");
+        db.commit_delta_on_ref(
+            "main",
+            "wip/w2",
+            SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("slot_b"),
+                    ClauseKind::Override {
+                        contract: None,
+                        body: SlotBody::term(Term::U64Val(2000), vec![]),
+                        uses_base: false,
+                    },
+                )],
+                ..Default::default()
+            },
+            "w2",
+            "set slot_b = 2000",
+        )
+        .expect("w2 edit");
+        db.land_draft("main", "wip/w1", "head", LandPolicy::AutoRebase)
+            .expect("land w1");
+        let land_w2 = db
+            .land_draft("main", "wip/w2", "head", LandPolicy::AutoRebase)
+            .expect("land w2");
+        assert!(
+            matches!(land_w2, LandOutcome::Tier3WriteConflict { .. }),
+            "Tier 3 MUST reject overlapping write, got {land_w2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bundle_v1_verifies_proofs_by_default_supports_lazy_and_rejects_forged_proofs() {
+        let home_src = temp_home("bundle_src");
+        let db_src = GlamDb::open(&home_src).expect("open src");
+        let (c16, _) = seed_demo_projects(&db_src).expect("seed");
+
+        let (bundle_bytes, exp) = db_src
+            .export_bundle("main", "head", &c16, true)
+            .expect("export with proofs");
+        assert!(exp.witnesses >= 8);
+
+        // 1. Default import (`VerifyEager`): verifies every proof locally -> `VerifiedLocally`!
+        let home_eager = temp_home("bundle_eager");
+        let db_eager = GlamDb::open(&home_eager).expect("open eager");
+        let imp_eager = db_eager
+            .import_bundle(&bundle_bytes, None, &ProofImportMode::VerifyEager)
+            .expect("eager import");
+        assert_eq!(imp_eager.proofs_verified_locally, exp.witnesses);
+        assert_eq!(imp_eager.proofs_marked_unverified, 0);
+        let st_e = db_eager.cache_stats().unwrap();
+        assert_eq!(st_e.proof_certs_verified.entries as usize, exp.witnesses);
+        assert_eq!(st_e.proof_certs_unverified.entries, 0);
+
+        // 2. Lazy import (`--lazy-proofs`): explicitly marks `UnverifiedCandidate` (never silently trusted!).
+        let home_lazy = temp_home("bundle_lazy");
+        let db_lazy = GlamDb::open(&home_lazy).expect("open lazy");
+        let imp_lazy = db_lazy
+            .import_bundle(&bundle_bytes, None, &ProofImportMode::Lazy)
+            .expect("lazy import");
+        assert_eq!(imp_lazy.proofs_marked_unverified, exp.witnesses);
+        let st_l = db_lazy.cache_stats().unwrap();
+        assert_eq!(st_l.proof_certs_unverified.entries as usize, exp.witnesses);
+        assert_eq!(st_l.proof_certs_verified.entries, 0);
+
+        // 3. Forged proof witness MUST be rejected by default (`VerifyEager`)!
+        let forged_vc = VerificationCondition::new(
+            "forged_false_theorem",
+            vec![],
+            Pred::eq(SymExpr::Const(1), SymExpr::Const(2)),
+        );
+        let forged_env = pack_witness_envelope(
+            &WitnessPayload {
+                claimed_goal: forged_vc.goal_hash(),
+                vc: forged_vc,
+                backend: "forger".into(),
+                witness_trace: "trust_me".into(),
+            },
+            HashAlg::Blake3_256,
+        );
+        assert_eq!(forged_env.kind, NodeKind::Witness);
+        let forged_bundle = encode_bundle(&[forged_env], &[]);
+        let err = db_eager
+            .import_bundle(&forged_bundle, None, &ProofImportMode::VerifyEager)
+            .expect_err("forged proof MUST fail default eager verification");
+        assert!(matches!(err, DbError::ProofVerificationFailed { .. }));
+
+        let _ = std::fs::remove_dir_all(&home_src);
+        let _ = std::fs::remove_dir_all(&home_eager);
+        let _ = std::fs::remove_dir_all(&home_lazy);
+    }
+
+    #[test]
+    fn concurrent_multi_connection_wal_agents_commute_without_clobber_or_lock_errors() {
+        let home = temp_home("wal_concurrent");
+        {
+            let db = GlamDb::open(&home).expect("init");
+            seed_demo_projects(&db).expect("seed");
+        }
+
+        // Spawn 6 independent SQLite WAL connections concurrently opening drafts,
+        // editing disjoint slots, checking, and landing into `main/head` simultaneously!
+        let mut handles = Vec::new();
+        for i in 0..6u64 {
+            let h = home.clone();
+            handles.push(thread::spawn(move || {
+                let db = GlamDb::open(&h).expect("worker open wal");
+                let draft = format!("worker-{i}");
+                db.open_draft("main", &draft, "head").expect("open draft");
+                db.commit_delta_on_ref(
+                    "main",
+                    &format!("wip/{draft}"),
+                    SpecDelta {
+                        clauses: vec![SlotClause::new(
+                            SlotPath::single(format!("par_slot_{i}")),
+                            ClauseKind::Introduce {
+                                contract: Term::U64Ty,
+                                body: SlotBody::term(Term::U64Val(i * 10), vec![]),
+                            },
+                        )],
+                        ..Default::default()
+                    },
+                    &draft,
+                    &format!("parallel add par_slot_{i}"),
+                )
+                .expect("commit draft");
+                db.land_draft(
+                    "main",
+                    &format!("wip/{draft}"),
+                    "head",
+                    LandPolicy::AutoRebase,
+                )
+                .expect("land draft")
+            }));
+        }
+
+        // Concurrent reader simulating `glam serve` querying WAL while writers land!
+        let reader_home = home.clone();
+        let reader = thread::spawn(move || {
+            let db = GlamDb::open(&reader_home).expect("reader open wal");
+            for _ in 0..10 {
+                let _ = db.list_refs(Some("main")).expect("wal read refs");
+                let _ = db.cache_stats().expect("wal read cache stats");
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        for h in handles {
+            let outcome = h.join().expect("worker join");
+            assert!(
+                matches!(
+                    outcome,
+                    LandOutcome::FastForward { .. } | LandOutcome::Tier1Commuted { .. }
+                ),
+                "every disjoint worker must land cleanly via FastForward or Tier1: {outcome:?}"
+            );
+        }
+        reader.join().expect("reader join");
+
+        // Verify ALL 6 workers' slots landed on `main/head` with ZERO lost updates!
+        let db = GlamDb::open(&home).expect("final check");
+        let head = db.get_ref("main", "head").unwrap().unwrap().commit_hash;
+        let resolved = db.resolve_commit(&head).expect("resolve final");
+        for i in 0..6u64 {
+            assert!(
+                resolved
+                    .slots
+                    .contains_key(&SlotPath::single(format!("par_slot_{i}"))),
+                "missing par_slot_{i} — lost update!"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

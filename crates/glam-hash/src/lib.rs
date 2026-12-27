@@ -1,12 +1,41 @@
-//! Domain-separated canonical binary encoding and typed content hashes for `glam`.
+//! Domain-separated canonical binary encoding, crypto-agile `CasEnvelope`s,
+//! and typed content hashes for `glam`.
 //!
-//! All hashes are BLAKE3-256 digests over explicitly length-prefixed,
-//! domain-tagged canonical byte streams so two distinct node kinds can never
-//! collide and serialization is 100% platform-independent.
+//! All hashes are explicitly algorithm-tagged (`HashAlg::Blake3_256 = 0x01`)
+//! over length-prefixed, domain-tagged canonical byte streams so distinct node
+//! kinds can never collide, serialization is 100% platform-independent, and
+//! hash-algorithm migration requires zero AST parsing.
 
 pub mod blake3;
+pub mod envelope;
+pub mod wire;
 
 use core::fmt;
+
+pub use envelope::{CasEnvelope, ContentHash, HashAlg, NodeKind, RefIdx, decode_hex_bytes};
+pub use wire::{WireReader, WireWriter};
+
+/// Errors decoding hashes, hex strings, or canonical wire envelopes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HashError {
+    InvalidHex,
+    InvalidDigestLength { expected: usize, found: usize },
+    UnknownHashAlg(u8),
+    UnknownHashAlgName(String),
+    UnexpectedEof,
+    InvalidUtf8,
+    InvalidWireTag(&'static str, u8),
+    TrailingBytes(usize),
+    MissingMigrationRef,
+}
+
+impl fmt::Display for HashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for HashError {}
 
 /// Raw 32-byte BLAKE3-256 digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -21,6 +50,20 @@ impl Digest {
 
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// Parse a 64-char hexadecimal string into a 32-byte digest.
+    pub fn from_hex(hex: &str) -> Result<Self, HashError> {
+        let bytes = decode_hex_bytes(hex)?;
+        if bytes.len() != 32 {
+            return Err(HashError::InvalidDigestLength {
+                expected: 32,
+                found: bytes.len(),
+            });
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        Ok(Self(arr))
     }
 
     /// Lowercase hexadecimal representation (64 ASCII chars).
@@ -131,6 +174,16 @@ define_hash_type!(
     FactHash,
     b"glam:fact:v1"
 );
+define_hash_type!(
+    /// Content hash of an immutable VCS `CommitNode`.
+    CommitHash,
+    b"glam:commit:v1"
+);
+define_hash_type!(
+    /// Content hash of an immutable `WitnessNode` (proof term or trace).
+    WitnessHash,
+    b"glam:witness:v1"
+);
 
 /// Domain-separated, length-prefixed streaming canonical encoder feeding BLAKE3-256.
 pub struct CanonicalHasher {
@@ -225,27 +278,22 @@ mod tests {
 
     #[test]
     fn blake3_official_test_vectors() {
-        // Empty string
         assert_eq!(
             Digest::from_bytes(blake3::hash(b"")).to_hex(),
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         );
-        // "abc"
         assert_eq!(
             Digest::from_bytes(blake3::hash(b"abc")).to_hex(),
             "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
         );
-        // Official BLAKE3 spec pattern (i % 251)
         assert_eq!(
             Digest::from_bytes(blake3::hash(&pattern_bytes(1))).to_hex(),
             "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
         );
-        // Single full chunk (1024 bytes)
         assert_eq!(
             Digest::from_bytes(blake3::hash(&pattern_bytes(1024))).to_hex(),
             "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
         );
-        // Two chunks (1025 bytes) -> exercises parent Merkle node merge
         assert_eq!(
             Digest::from_bytes(blake3::hash(&pattern_bytes(1025))).to_hex(),
             "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
@@ -285,5 +333,46 @@ mod tests {
         h2.write_str("a").write_str("bc");
 
         assert_ne!(h1.finish(), h2.finish());
+    }
+
+    #[test]
+    fn cas_envelope_wire_roundtrip_and_zero_parse_rehash() {
+        let leaf = CasEnvelope::new(
+            NodeKind::Term,
+            HashAlg::Blake3_256,
+            vec![],
+            b"opaque-leaf-body".to_vec(),
+        );
+        let leaf_h = leaf.content_hash();
+
+        let parent = CasEnvelope::new(
+            NodeKind::Spec,
+            HashAlg::Blake3_256,
+            vec![leaf_h.clone()],
+            vec![0, 0, 0, 0, 42], // references RefIdx(0) inside opaque body
+        );
+        let wire = parent.encode_wire();
+        let decoded = CasEnvelope::decode_wire(&wire).expect("wire decode");
+        assert_eq!(decoded, parent);
+        assert_eq!(decoded.content_hash(), parent.content_hash());
+
+        // URI parsing roundtrip
+        let uri = leaf_h.to_uri_string();
+        assert_eq!(ContentHash::parse(&uri).expect("parse uri"), leaf_h);
+        assert_eq!(
+            ContentHash::parse(&leaf_h.to_hex()).expect("parse bare hex"),
+            leaf_h
+        );
+
+        // Zero-parse rehash preserves opaque body verbatim while updating refs.
+        let synthetic_new_leaf = HashAlg::Blake3_256.hash_bytes(b"migrated-leaf");
+        let migrated = parent
+            .rehash(HashAlg::Blake3_256, |old| {
+                (old == &leaf_h).then(|| synthetic_new_leaf.clone())
+            })
+            .expect("zero-parse rehash");
+        assert_eq!(migrated.body, parent.body);
+        assert_eq!(migrated.refs, vec![synthetic_new_leaf]);
+        assert_ne!(migrated.content_hash(), parent.content_hash());
     }
 }

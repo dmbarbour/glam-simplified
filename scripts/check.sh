@@ -14,7 +14,7 @@ echo "==> cargo clippy"
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> cargo test (per-crate timing)"
-for crate in glam-hash glam-kernel glam-obj glam-eval glam-verify; do
+for crate in glam-hash glam-kernel glam-obj glam-eval glam-verify glam-db glam-cli; do
     ct0=$(python3 -c 'import time; print(time.monotonic())')
     timeout 30 cargo test -p "$crate" -- --nocapture >/dev/null
     ct1=$(python3 -c 'import time; print(time.monotonic())')

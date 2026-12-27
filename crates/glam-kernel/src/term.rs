@@ -74,6 +74,9 @@ pub enum Term {
     /// Primitive 64-bit unsigned integer type and literal.
     U64Ty,
     U64Val(u64),
+    /// Primitive UTF-8 string type and literal (used for typed in-object `doc.*` / `view.*` slots).
+    StrTy,
+    StrVal(String),
     /// Propositional equality `lhs =_{ty} rhs : Prop`.
     Eq {
         ty: Box<Term>,
@@ -248,6 +251,8 @@ impl Term {
             },
             Term::U64Ty => Term::U64Ty,
             Term::U64Val(n) => Term::U64Val(*n),
+            Term::StrTy => Term::StrTy,
+            Term::StrVal(s) => Term::StrVal(s.clone()),
             Term::Eq { ty, lhs, rhs } => Term::Eq {
                 ty: Box::new(ty.shift(delta, cutoff)),
                 lhs: Box::new(lhs.shift(delta, cutoff)),
@@ -345,6 +350,8 @@ impl Term {
             },
             Term::U64Ty => Term::U64Ty,
             Term::U64Val(n) => Term::U64Val(*n),
+            Term::StrTy => Term::StrTy,
+            Term::StrVal(s) => Term::StrVal(s.clone()),
             Term::Eq { ty, lhs, rhs } => Term::Eq {
                 ty: Box::new(ty.subst(target, replacement)),
                 lhs: Box::new(lhs.subst(target, replacement)),
@@ -474,6 +481,12 @@ impl Term {
                 h.write_u8(19);
                 ty.encode(h);
                 val.encode(h);
+            }
+            Term::StrTy => {
+                h.write_u8(20);
+            }
+            Term::StrVal(s) => {
+                h.write_u8(21).write_str(s);
             }
         }
     }

@@ -1,0 +1,1683 @@
+//! High-level `GlamDb` operations: `$GLAM_HOME` resolution, `SpecNode` CAS persistence,
+//! incremental checking/verification/mutation backed by `cache.sqlite`, semantic diffs,
+//! pure artifact extraction, and 3-tier multi-agent OCC landing (`land_draft`).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use glam_eval::Artifact;
+use glam_hash::{
+    ArtifactHash, CasEnvelope, ContentHash, FactHash, GoalHash, HashAlg, NodeKind, SpecHash,
+};
+use glam_kernel::{Env, Term, Usage};
+use glam_obj::{
+    CheckCache, CheckReport, ClauseKind, ParentEdge, ReadDep, ResolvedObject, ResolvedSlot,
+    SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, check_object, resolve_object,
+};
+use glam_verify::{
+    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, VerifyCache,
+    VerifyReport, build_fn_log_add, package_pcc_dir, run_law_mutations, verify_vc_set,
+};
+
+use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
+use crate::bundle::{
+    CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode, decode_and_import_bundle,
+    encode_bundle,
+};
+use crate::codec::{
+    WitnessPayload, format_term_brief, pack_commit_envelope, pack_spec_envelope,
+    pack_witness_envelope, unpack_commit_envelope, unpack_spec_envelope,
+};
+use crate::error::DbError;
+use crate::types::{
+    CacheStats, CommitNode, DiscoveryRecord, FootprintSummary, RefEntry, RefKind, RemoteEntry,
+    RemoteRefEntry, SemanticChangeKind, SemanticDiffEntry, StoredProofCert, VerificationStatus,
+};
+
+/// Resolve `$GLAM_HOME` directory: CLI `--home` > `$GLAM_HOME` env > `~/.glam`.
+pub fn resolve_home_dir(cli_override: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli_override {
+        return p.to_path_buf();
+    }
+    if let Ok(env_home) = std::env::var("GLAM_HOME")
+        && !env_home.trim().is_empty()
+    {
+        return PathBuf::from(env_home);
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".glam");
+    }
+    PathBuf::from(".glam")
+}
+
+/// Standard opaque kernel environment used for checking demo/assembly objects.
+pub fn default_kernel_env() -> Env {
+    let mut env = Env::new();
+    let u64_fn = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
+    env.insert_opaque("wrap_cycles", u64_fn.clone());
+    env.insert_opaque("wrap_taint", u64_fn);
+    env.insert_opaque("Cursor", Term::Type(0));
+    env.insert_opaque(
+        "Obligation",
+        Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
+    );
+    env
+}
+
+/// Policy governing transactional `land_draft`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandPolicy {
+    /// Fail immediately if `target_head != base_commit` (strict git-style CAS only).
+    StrictCas,
+    /// Allow Tier 1 disjoint commutation, but refuse Tier 2 re-verification.
+    Tier1Only,
+    /// Full 3-tier OCC: Fast-Forward -> Tier 1 Commutation -> Tier 2 Incremental Re-Verify -> Tier 3 Conflict.
+    AutoRebase,
+}
+
+/// Structured 3-way conflict detail returned on a Tier 3 write-write collision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictDetail {
+    pub path: SlotPath,
+    pub base_repr: String,
+    pub ours_repr: String,
+    pub theirs_repr: String,
+}
+
+/// Result of landing a named draft into a target ref under 3-tier OCC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LandOutcome {
+    FastForward {
+        new_commit: ContentHash,
+    },
+    Tier1Commuted {
+        new_commit: ContentHash,
+        rebased_onto: ContentHash,
+        reused_proofs: bool,
+    },
+    Tier2Reverified {
+        new_commit: ContentHash,
+        rebased_onto: ContentHash,
+        changed_deps: Vec<SlotPath>,
+        rechecked_slots: usize,
+    },
+    Tier2VerificationFailed {
+        target_head: ContentHash,
+        changed_deps: Vec<SlotPath>,
+        error: String,
+    },
+    Tier3WriteConflict {
+        target_head: ContentHash,
+        conflicting_paths: Vec<SlotPath>,
+        details: Vec<ConflictDetail>,
+    },
+    StrictCasMismatch {
+        expected: ContentHash,
+        actual: ContentHash,
+    },
+}
+
+/// Primary handle to a `$GLAM_HOME` code database.
+pub struct GlamDb {
+    backend: SqliteBackend,
+}
+
+impl GlamDb {
+    pub fn open(home: impl AsRef<Path>) -> Result<Self, DbError> {
+        Ok(Self {
+            backend: SqliteBackend::open(home)?,
+        })
+    }
+
+    pub fn home_dir(&self) -> &Path {
+        self.backend.home_dir()
+    }
+
+    pub fn backend(&self) -> &SqliteBackend {
+        &self.backend
+    }
+
+    /// Initialize default `main/head` and `user/head` roots if they do not already exist.
+    pub fn init_defaults(&self) -> Result<(), DbError> {
+        self.init_defaults_for("main", "user")
+    }
+
+    /// Initialize default `<project>/head` and `<user>/head` roots if they do not already exist.
+    pub fn init_defaults_for(&self, project: &str, user_profile: &str) -> Result<(), DbError> {
+        if self.backend.get_ref(project, "head")?.is_none() {
+            let empty_spec = SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["doc", "summary"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(
+                            Term::StrVal(format!("Empty glam assembly project ({project})")),
+                            vec![],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["doc", "tags"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(Term::StrVal("init,empty".into()), vec![]),
+                    },
+                ));
+            let spec_cas = self.put_single_spec(&empty_spec)?;
+            let commit_h = self.put_commit(&CommitNode {
+                parents: vec![],
+                root_spec: spec_cas,
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: None,
+                author: "system".into(),
+                message: format!("Initialize empty {project} project"),
+                timestamp_s: now_unix_s(),
+            })?;
+            self.backend.upsert_ref(&RefEntry {
+                project: project.into(),
+                ref_name: "head".into(),
+                kind: RefKind::Head,
+                commit_hash: commit_h,
+                base_commit: None,
+                change_id: None,
+                updated_at: now_unix_s(),
+            })?;
+        }
+
+        if self.backend.get_ref(user_profile, "head")?.is_none() {
+            let user_spec = SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["doc", "summary"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(
+                            Term::StrVal(format!(
+                                "Personal glam CLI & viewer profile '{user_profile}' (never leaks into pure extraction)"
+                            )),
+                            vec![],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["user", "view", "theme"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(Term::StrVal("dark".into()), vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["user", "view", "asm_regs"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(Term::StrVal("abi".into()), vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["user", "cli", "smoke"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(Term::StrVal("check;verify;mutate".into()), vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["user", "cli", "inspect"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(Term::StrVal("view;query slots".into()), vec![]),
+                    },
+                ));
+            let spec_cas = self.put_single_spec(&user_spec)?;
+            let commit_h = self.put_commit(&CommitNode {
+                parents: vec![],
+                root_spec: spec_cas,
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: None,
+                author: "system".into(),
+                message: format!("Initialize default user profile '{user_profile}'"),
+                timestamp_s: now_unix_s(),
+            })?;
+            self.backend.upsert_ref(&RefEntry {
+                project: user_profile.into(),
+                ref_name: "head".into(),
+                kind: RefKind::Head,
+                commit_hash: commit_h,
+                base_commit: None,
+                change_id: None,
+                updated_at: now_unix_s(),
+            })?;
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // CAS Envelope & Spec Hydration
+    // =========================================================================
+
+    /// Store one `SpecNode` whose static parents are already stored in `durable.sqlite`.
+    pub fn put_single_spec(&self, spec: &SpecNode) -> Result<ContentHash, DbError> {
+        let env = pack_spec_envelope(spec, HashAlg::Blake3_256, |sh| {
+            self.backend.get_cas_for_spec(sh).ok().flatten()
+        });
+        let cas_h = self.backend.put_envelope(&env)?;
+        self.backend.put_spec_mapping(spec.spec_hash(), &cas_h)?;
+        Ok(cas_h)
+    }
+
+    /// Recursively store an entire `SpecStore` closure rooted at `root` (leaf-first).
+    pub fn put_spec_tree(&self, store: &SpecStore, root: SpecHash) -> Result<ContentHash, DbError> {
+        let mut visited = HashSet::new();
+        self.put_spec_tree_rec(store, root, &mut visited)
+    }
+
+    fn put_spec_tree_rec(
+        &self,
+        store: &SpecStore,
+        spec_h: SpecHash,
+        visited: &mut HashSet<SpecHash>,
+    ) -> Result<ContentHash, DbError> {
+        if let Some(existing) = self.backend.get_cas_for_spec(spec_h)?
+            && self.backend.has_envelope(&existing)?
+        {
+            return Ok(existing);
+        }
+        if !visited.insert(spec_h) {
+            return self
+                .backend
+                .get_cas_for_spec(spec_h)?
+                .ok_or(DbError::UnknownSpecHash(spec_h));
+        }
+        let node = store.get(&spec_h).ok_or(DbError::UnknownSpecHash(spec_h))?;
+        let mut child_hashes = Vec::new();
+        collect_static_spec_refs(node, &mut child_hashes);
+        for ch in child_hashes {
+            if store.get(&ch).is_some() {
+                self.put_spec_tree_rec(store, ch, visited)?;
+            }
+        }
+        self.put_single_spec(node)
+    }
+
+    /// Hydrate a `glam_obj::SpecStore` from `durable.sqlite` starting at `root_cas`.
+    pub fn hydrate_spec_store(
+        &self,
+        root_cas: &ContentHash,
+    ) -> Result<(SpecStore, SpecHash), DbError> {
+        let mut store = SpecStore::new();
+        let mut memo = BTreeMap::new();
+        let root_spec = self.hydrate_spec_rec(root_cas, &mut store, &mut memo)?;
+        Ok((store, root_spec))
+    }
+
+    fn hydrate_spec_rec(
+        &self,
+        cas_h: &ContentHash,
+        store: &mut SpecStore,
+        memo: &mut BTreeMap<ContentHash, SpecHash>,
+    ) -> Result<SpecHash, DbError> {
+        if let Some(&sh) = memo.get(cas_h) {
+            return Ok(sh);
+        }
+        let env = self
+            .backend
+            .get_envelope(cas_h)?
+            .ok_or_else(|| DbError::UnknownCasNode(cas_h.clone()))?;
+        if env.kind != NodeKind::Spec {
+            return Err(DbError::UnexpectedNodeKind {
+                expected: "spec",
+                found: env.kind.name(),
+            });
+        }
+        // Recursively hydrate all referenced `Spec` envelopes first (leaf-first!).
+        for r in &env.refs {
+            if !memo.contains_key(r)
+                && let Some(child_env) = self.backend.get_envelope(r)?
+                && child_env.kind == NodeKind::Spec
+            {
+                self.hydrate_spec_rec(r, store, memo)?;
+            }
+        }
+        let spec = unpack_spec_envelope(&env, |r| {
+            if let Some(&sh) = memo.get(r) {
+                Ok(sh)
+            } else {
+                self.backend
+                    .get_spec_for_cas(r)?
+                    .ok_or_else(|| DbError::UnknownCasNode(r.clone()))
+            }
+        })?;
+        let sh = store.insert(spec);
+        self.backend.put_spec_mapping(sh, cas_h)?;
+        memo.insert(cas_h.clone(), sh);
+        Ok(sh)
+    }
+
+    pub fn put_commit(&self, commit: &CommitNode) -> Result<ContentHash, DbError> {
+        let env = pack_commit_envelope(commit, HashAlg::Blake3_256, |sh| {
+            self.backend.get_cas_for_spec(sh).ok().flatten()
+        });
+        self.backend.put_envelope(&env)
+    }
+
+    pub fn get_commit(&self, commit_hash: &ContentHash) -> Result<CommitNode, DbError> {
+        let env = self
+            .backend
+            .get_envelope(commit_hash)?
+            .ok_or_else(|| DbError::UnknownCasNode(commit_hash.clone()))?;
+        unpack_commit_envelope(&env, |r| {
+            if let Some(sh) = self.backend.get_spec_for_cas(r)? {
+                Ok(sh)
+            } else {
+                let (_, sh) = self.hydrate_spec_store(r)?;
+                Ok(sh)
+            }
+        })
+    }
+
+    pub fn put_envelope_verified(
+        &self,
+        expected: Option<&ContentHash>,
+        env: &CasEnvelope,
+    ) -> Result<ContentHash, DbError> {
+        let actual = env.content_hash();
+        if let Some(exp) = expected
+            && exp != &actual
+        {
+            return Err(DbError::CorruptEnvelope {
+                expected: exp.clone(),
+                actual,
+            });
+        }
+        let stored = self.backend.put_envelope(env)?;
+        if env.kind == NodeKind::Spec
+            && let Ok(spec) = unpack_spec_envelope(env, |r| {
+                self.backend
+                    .get_spec_for_cas(r)?
+                    .ok_or_else(|| DbError::UnknownCasNode(r.clone()))
+            })
+        {
+            let _ = self.backend.put_spec_mapping(spec.spec_hash(), &stored);
+        }
+        Ok(stored)
+    }
+
+    pub fn get_envelope(&self, hash: &ContentHash) -> Result<Option<CasEnvelope>, DbError> {
+        self.backend.get_envelope(hash)
+    }
+
+    // =========================================================================
+    // Projects, Refs & Drafts
+    // =========================================================================
+
+    /// Parse `<project>/<ref>` or `<ref>` (using `default_project`), or `@<hash>` directly.
+    pub fn resolve_target(
+        &self,
+        default_project: &str,
+        spec: Option<&str>,
+    ) -> Result<(String, String, ContentHash), DbError> {
+        let s = spec.unwrap_or("head");
+        if let Some(raw_hash) = s.strip_prefix('@') {
+            let h = ContentHash::parse(raw_hash)?;
+            return Ok((default_project.to_string(), format!("@{raw_hash}"), h));
+        }
+        let (proj, rname) = if let Some((p, r)) = s.split_once('/') {
+            // Careful: drafts can look like `wip/agent-1` under `default_project` if `p` isn't a project!
+            if self.backend.get_ref(p, r)?.is_some() {
+                (p.to_string(), r.to_string())
+            } else if self.backend.get_ref(default_project, s)?.is_some() {
+                (default_project.to_string(), s.to_string())
+            } else {
+                (p.to_string(), r.to_string())
+            }
+        } else {
+            (default_project.to_string(), s.to_string())
+        };
+        let entry = self
+            .backend
+            .get_ref(&proj, &rname)?
+            .ok_or(DbError::UnknownRef {
+                project: proj.clone(),
+                ref_name: rname.clone(),
+            })?;
+        Ok((proj, rname, entry.commit_hash))
+    }
+
+    pub fn create_project(
+        &self,
+        name: &str,
+        from_commit: Option<ContentHash>,
+    ) -> Result<ContentHash, DbError> {
+        if self.backend.get_ref(name, "head")?.is_some() {
+            return Err(DbError::InvalidInput(format!(
+                "project '{name}' already exists"
+            )));
+        }
+        let commit_h = if let Some(src) = from_commit {
+            src
+        } else {
+            let empty_spec = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::new(["doc", "summary"]),
+                ClauseKind::Introduce {
+                    contract: Term::StrTy,
+                    body: SlotBody::term(
+                        Term::StrVal(format!("glam assembly project '{name}'")),
+                        vec![],
+                    ),
+                },
+            ));
+            let spec_cas = self.put_single_spec(&empty_spec)?;
+            self.put_commit(&CommitNode {
+                parents: vec![],
+                root_spec: spec_cas,
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: None,
+                author: "user".into(),
+                message: format!("Create project {name}"),
+                timestamp_s: now_unix_s(),
+            })?
+        };
+        self.backend.upsert_ref(&RefEntry {
+            project: name.to_string(),
+            ref_name: "head".into(),
+            kind: RefKind::Head,
+            commit_hash: commit_h.clone(),
+            base_commit: None,
+            change_id: None,
+            updated_at: now_unix_s(),
+        })?;
+        Ok(commit_h)
+    }
+
+    pub fn open_draft(
+        &self,
+        project: &str,
+        draft_name: &str,
+        from_ref: &str,
+    ) -> Result<RefEntry, DbError> {
+        let base = self
+            .backend
+            .get_ref(project, from_ref)?
+            .ok_or_else(|| DbError::UnknownRef {
+                project: project.to_string(),
+                ref_name: from_ref.to_string(),
+            })?;
+        let full_name = if draft_name.starts_with("wip/") {
+            draft_name.to_string()
+        } else {
+            format!("wip/{draft_name}")
+        };
+        let entry = RefEntry {
+            project: project.to_string(),
+            ref_name: full_name,
+            kind: RefKind::Draft,
+            commit_hash: base.commit_hash.clone(),
+            base_commit: Some(base.commit_hash),
+            change_id: Some(format!("chg-{draft_name}-{}", now_unix_s())),
+            updated_at: now_unix_s(),
+        };
+        self.backend.upsert_ref(&entry)?;
+        Ok(entry)
+    }
+
+    pub fn drop_draft(&self, project: &str, draft_name: &str) -> Result<bool, DbError> {
+        let full_name = if draft_name.starts_with("wip/") {
+            draft_name.to_string()
+        } else {
+            format!("wip/{draft_name}")
+        };
+        self.backend.delete_ref(project, &full_name)
+    }
+
+    // =========================================================================
+    // Check, Verify, Mutate, Extract, Query, Diff
+    // =========================================================================
+
+    pub fn resolve_commit(&self, commit_hash: &ContentHash) -> Result<ResolvedObject, DbError> {
+        let commit = self.get_commit(commit_hash)?;
+        let (mut store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
+        Ok(resolve_object(&mut store, root_sh)?)
+    }
+
+    /// Incrementally QTT-check `commit_hash` using persistent `typecheck_facts` in `cache.sqlite`
+    /// and refresh `discovery_index` when `ref_name` is supplied.
+    pub fn check_commit(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+        ref_name: Option<&str>,
+    ) -> Result<CheckReport, DbError> {
+        let commit = self.get_commit(commit_hash)?;
+        let (mut store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
+        let mut cache = CheckCache::new();
+        let existing_facts = self.backend.load_typecheck_facts()?;
+        let existing_set: HashSet<FactHash> = existing_facts.iter().copied().collect();
+        for f in existing_facts {
+            cache.insert_fact(f);
+        }
+
+        let env = default_kernel_env();
+        let report = check_object(&mut store, &mut cache, &env, root_sh)?;
+
+        for f in cache.iter_facts() {
+            if !existing_set.contains(f) {
+                self.backend.put_typecheck_fact(*f, project)?;
+            } else if report.cached_slots > 0 {
+                let _ = self.backend.record_typecheck_hit(*f);
+            }
+        }
+
+        if let Some(rn) = ref_name {
+            let records = build_discovery_records(project, rn, &report.resolved);
+            self.backend
+                .replace_discovery_records(project, rn, &records)?;
+        }
+
+        Ok(report)
+    }
+
+    /// Extract the resolved `abi.stack_align` value from an object (defaults to 16).
+    pub fn resolved_stack_align(obj: &ResolvedObject) -> u64 {
+        let path = SlotPath::new(["abi", "stack_align"]);
+        if let Some(ResolvedSlot::Term { .. }) = obj.slots.get(&path)
+            && let Some(Term::U64Val(n)) = obj.slots[&path].top_term()
+        {
+            return *n;
+        }
+        16
+    }
+
+    /// Verify Scenario A's BV64 Hoare VCs for `commit_hash`, backed by `cache.sqlite`
+    /// (ONLY reusing `VerifiedLocally` / `TrustedExternally` certs, never `UnverifiedCandidate`),
+    /// and store `NodeKind::Witness` envelopes in `durable.sqlite`.
+    pub fn verify_commit_hoare(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+    ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
+        let obj = self.resolve_commit(commit_hash)?;
+        let stack_align = Self::resolved_stack_align(&obj);
+        if !stack_align.is_power_of_two() || stack_align < 16 {
+            return Err(DbError::ProofVerificationFailed {
+                goal: "abi.stack_align".into(),
+                reason: format!(
+                    "abi.stack_align={stack_align} violates RV64I ABI (>= 16 and power of two)"
+                ),
+            });
+        }
+        let (frag, _pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
+
+        let mut verify_cache = VerifyCache::new();
+        for c in self.backend.load_verified_proof_certs()? {
+            verify_cache.insert_cert(to_verify_cert(&c));
+        }
+
+        let solver = BuiltInSymbolicSolver;
+        let report = verify_vc_set(&solver, &mut verify_cache, &frag.vcs)
+            .map_err(|(goal, reason)| DbError::ProofVerificationFailed { goal, reason })?;
+
+        let mut witness_hashes = Vec::new();
+        for cert in &report.certificates {
+            self.backend.put_proof_cert(&StoredProofCert {
+                goal_hash: cert.goal_hash,
+                checker_ver: CHECKER_VERSION.into(),
+                status: VerificationStatus::VerifiedLocally,
+                trust_source: None,
+                backend: cert.backend.clone(),
+                witness_trace: cert.witness_trace.clone(),
+                project: project.to_string(),
+            })?;
+        }
+        for (gh, vc) in frag.vcs.iter() {
+            if let Some(cert) = verify_cache.get_cert(gh) {
+                let wit_env = pack_witness_envelope(
+                    &WitnessPayload {
+                        vc: vc.clone(),
+                        claimed_goal: *gh,
+                        backend: cert.backend.clone(),
+                        witness_trace: cert.witness_trace.clone(),
+                    },
+                    HashAlg::Blake3_256,
+                );
+                let wh = self.backend.put_envelope(&wit_env)?;
+                witness_hashes.push(wh);
+            }
+        }
+        Ok((report, witness_hashes, stack_align))
+    }
+
+    /// Run built-in timeout-guarded law mutation testing backed by `cache.sqlite`.
+    pub fn mutate_commit_laws(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+        per_mutant_timeout: Duration,
+    ) -> Result<MutationReport, DbError> {
+        let obj = self.resolve_commit(commit_hash)?;
+        let align = Self::resolved_stack_align(&obj);
+
+        let mut law_h = GoalHash::hasher();
+        law_h.write_str("fn_log_add_hoare_laws").write_u64(align);
+        let law_hash = GoalHash::from_digest(law_h.finish());
+
+        let mut mut_cache = MutationCache::new();
+        let existing: HashSet<FactHash> = self
+            .backend
+            .load_law_mutations()?
+            .into_iter()
+            .map(|(h, outcome)| {
+                mut_cache.insert_verdict(h, outcome);
+                h
+            })
+            .collect();
+
+        let mutants = vec![
+            LawMutant::new("forget_restore_s0", law_hash, "m1_s0", move || {
+                let (frag, _) = build_fn_log_add(align, FnLogAddBug::ForgetRestoreS0);
+                let mut c = VerifyCache::new();
+                verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
+                    .map(|_| ())
+                    .map_err(|(n, r)| format!("{n}: {r}"))
+            }),
+            LawMutant::new("misaligned_stack_frame", law_hash, "m2_align", move || {
+                let (frag, _) = build_fn_log_add(align, FnLogAddBug::MisalignedFrame);
+                let mut c = VerifyCache::new();
+                verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
+                    .map(|_| ())
+                    .map_err(|(n, r)| format!("{n}: {r}"))
+            }),
+            LawMutant::new("off_by_one_return", law_hash, "m3_ret", move || {
+                let (frag, _) = build_fn_log_add(align, FnLogAddBug::OffByOneReturn);
+                let mut c = VerifyCache::new();
+                verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
+                    .map(|_| ())
+                    .map_err(|(n, r)| format!("{n}: {r}"))
+            }),
+            LawMutant::new("infinite_loop_guard", law_hash, "m4_loop", || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }),
+        ];
+
+        let report = run_law_mutations(mutants, &mut mut_cache, per_mutant_timeout);
+        for (h, outcome) in mut_cache.iter_verdicts() {
+            if !existing.contains(h) {
+                self.backend
+                    .put_law_mutation(*h, law_hash, outcome, project)?;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Strictly **pure** reproducible extraction (never reads `user/head`!).
+    /// Produces `/bin/fn_log_add`, `/proofs/fn_log_add.cert`, `/proofs/fn_log_add.smt2`,
+    /// and caches artifact chunks in `cache.sqlite` / `blobs/`.
+    pub fn extract_pure_artifacts(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+        out_dir: &Path,
+    ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
+        let (verify_report, _, stack_align) = self.verify_commit_hoare(commit_hash, project)?;
+        let (frag, pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
+        let (pcc_dir, bin_hash) = package_pcc_dir(&frag, &pool, &verify_report.certificates)
+            .map_err(|e| DbError::InvalidInput(format!("layout/relax failed: {e:?}")))?;
+
+        let mut written = Vec::new();
+        for rel in [
+            &["bin", "fn_log_add"][..],
+            &["proofs", "fn_log_add.cert"][..],
+            &["proofs", "fn_log_add.smt2"][..],
+        ] {
+            if let Some(Artifact::Blob(blob)) = pcc_dir.open_path(rel) {
+                let bytes = blob.to_bytes();
+                self.backend
+                    .put_artifact_blob(blob.content_hash(), project, &bytes)?;
+                let mut dest = out_dir.to_path_buf();
+                for seg in rel {
+                    dest.push(seg);
+                }
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dest, &bytes)?;
+                written.push(dest);
+            }
+        }
+        Ok((bin_hash, written))
+    }
+
+    // =========================================================================
+    // Transactional Edits & 3-Tier Multi-Agent OCC Landing
+    // =========================================================================
+
+    /// Apply a structural `SpecDelta` onto `(project, ref_name)`, record exact `read_set`
+    /// and `write_set`, check incrementally, and atomically CAS-advance `(project, ref_name)`.
+    pub fn commit_delta_on_ref(
+        &self,
+        project: &str,
+        ref_name: &str,
+        delta: SpecDelta,
+        author: &str,
+        message: &str,
+    ) -> Result<ContentHash, DbError> {
+        let ref_entry =
+            self.backend
+                .get_ref(project, ref_name)?
+                .ok_or_else(|| DbError::UnknownRef {
+                    project: project.to_string(),
+                    ref_name: ref_name.to_string(),
+                })?;
+        let parent_commit_h = ref_entry.commit_hash.clone();
+        let parent_commit = self.get_commit(&parent_commit_h)?;
+        let parent_resolved = self.resolve_commit(&parent_commit_h)?;
+
+        let new_spec_cas = self.apply_delta_to_spec(&parent_commit.root_spec, &delta)?;
+        let write_set = collect_delta_writes(&delta);
+
+        // Hydrate & typecheck outside the SQLite write lock!
+        let (mut store, new_root_sh) = self.hydrate_spec_store(&new_spec_cas)?;
+        let mut cache = CheckCache::new();
+        for f in self.backend.load_typecheck_facts()? {
+            cache.insert_fact(f);
+        }
+        let report = check_object(&mut store, &mut cache, &default_kernel_env(), new_root_sh)?;
+        for f in cache.iter_facts() {
+            let _ = self.backend.put_typecheck_fact(*f, project);
+        }
+
+        // Compute exact static `read_set` against `parent_resolved` for all written slots.
+        let read_set = compute_edit_read_set(&parent_resolved, &report.resolved, &write_set);
+
+        let new_commit_h = self.put_commit(&CommitNode {
+            parents: vec![parent_commit_h.clone()],
+            root_spec: new_spec_cas,
+            delta: Some(delta),
+            read_set,
+            write_set,
+            witnesses: vec![],
+            change_id: ref_entry.change_id.clone(),
+            author: author.to_string(),
+            message: message.to_string(),
+            timestamp_s: now_unix_s(),
+        })?;
+
+        let swap = self.backend.cas_swap_ref(
+            Some(&parent_commit_h),
+            &RefEntry {
+                project: project.to_string(),
+                ref_name: ref_name.to_string(),
+                kind: ref_entry.kind,
+                commit_hash: new_commit_h.clone(),
+                base_commit: ref_entry.base_commit.clone(),
+                change_id: ref_entry.change_id.clone(),
+                updated_at: now_unix_s(),
+            },
+        )?;
+        match swap {
+            CasSwapOutcome::Swapped => {
+                let records = build_discovery_records(project, ref_name, &report.resolved);
+                let _ = self
+                    .backend
+                    .replace_discovery_records(project, ref_name, &records);
+                Ok(new_commit_h)
+            }
+            CasSwapOutcome::Mismatch { .. } => Err(DbError::CasConflict {
+                project: project.to_string(),
+                ref_name: ref_name.to_string(),
+            }),
+        }
+    }
+
+    /// Land `draft_ref` into `target_ref` using lock-free preparation + microsecond CAS:
+    /// - **Fast-Forward**: `target_head == draft.base_commit`
+    /// - **Tier 1 Commutation**: disjoint `write_set` AND untouched `read_set` -> replay & reuse proofs!
+    /// - **Tier 2 Re-Verify**: disjoint `write_set` BUT `read_set` changed -> replay & re-verify outside lock!
+    /// - **Tier 3 Conflict**: overlapping `write_set` -> structured 3-way `(base, ours, theirs)` diff!
+    pub fn land_draft(
+        &self,
+        project: &str,
+        draft_ref: &str,
+        target_ref: &str,
+        policy: LandPolicy,
+    ) -> Result<LandOutcome, DbError> {
+        let full_draft = if self.backend.get_ref(project, draft_ref)?.is_some() {
+            draft_ref.to_string()
+        } else {
+            format!("wip/{draft_ref}")
+        };
+        let draft_entry =
+            self.backend
+                .get_ref(project, &full_draft)?
+                .ok_or_else(|| DbError::UnknownRef {
+                    project: project.to_string(),
+                    ref_name: full_draft.clone(),
+                })?;
+        let draft_commit_h = draft_entry.commit_hash.clone();
+        let draft_commit = self.get_commit(&draft_commit_h)?;
+        let base_commit_h = draft_entry
+            .base_commit
+            .clone()
+            .or_else(|| draft_commit.parents.first().cloned())
+            .ok_or_else(|| DbError::InvalidInput("draft has no base commit".into()))?;
+
+        // Collect all sequential deltas & union read/write sets along `base_commit -> draft_commit`.
+        let (draft_deltas, draft_writes, draft_reads) =
+            self.collect_draft_chain(&base_commit_h, &draft_commit_h)?;
+
+        for _attempt in 0..16 {
+            let target_entry =
+                self.backend
+                    .get_ref(project, target_ref)?
+                    .ok_or_else(|| DbError::UnknownRef {
+                        project: project.to_string(),
+                        ref_name: target_ref.to_string(),
+                    })?;
+            let target_head = target_entry.commit_hash.clone();
+
+            // 0. Fast-Forward CAS
+            if target_head == base_commit_h {
+                match self.backend.cas_swap_ref(
+                    Some(&target_head),
+                    &RefEntry {
+                        project: project.to_string(),
+                        ref_name: target_ref.to_string(),
+                        kind: target_entry.kind,
+                        commit_hash: draft_commit_h.clone(),
+                        base_commit: None,
+                        change_id: draft_entry.change_id.clone(),
+                        updated_at: now_unix_s(),
+                    },
+                )? {
+                    CasSwapOutcome::Swapped => {
+                        return Ok(LandOutcome::FastForward {
+                            new_commit: draft_commit_h,
+                        });
+                    }
+                    CasSwapOutcome::Mismatch { .. } => continue,
+                }
+            }
+
+            if policy == LandPolicy::StrictCas {
+                return Ok(LandOutcome::StrictCasMismatch {
+                    expected: base_commit_h,
+                    actual: target_head,
+                });
+            }
+
+            // Collect intervening writes on `target_ref` between `base_commit` and `target_head`.
+            let intervening_writes =
+                self.collect_intervening_writes(&base_commit_h, &target_head)?;
+
+            // Check Tier 3 Write-Write Conflict!
+            let conflicts: Vec<SlotPath> = draft_writes
+                .intersection(&intervening_writes)
+                .cloned()
+                .collect();
+            if !conflicts.is_empty() {
+                let base_res = self.resolve_commit(&base_commit_h)?;
+                let ours_res = self.resolve_commit(&draft_commit_h)?;
+                let theirs_res = self.resolve_commit(&target_head)?;
+                let details = conflicts
+                    .iter()
+                    .map(|p| ConflictDetail {
+                        path: p.clone(),
+                        base_repr: describe_slot(base_res.slots.get(p)),
+                        ours_repr: describe_slot(ours_res.slots.get(p)),
+                        theirs_repr: describe_slot(theirs_res.slots.get(p)),
+                    })
+                    .collect();
+                return Ok(LandOutcome::Tier3WriteConflict {
+                    target_head,
+                    conflicting_paths: conflicts,
+                    details,
+                });
+            }
+
+            // Check Semantic Read-Write Footprint (OCC)!
+            let target_resolved = self.resolve_commit(&target_head)?;
+            let mut changed_deps = Vec::new();
+            for (dp, expected_iface) in &draft_reads.interfaces {
+                let current_iface = target_resolved
+                    .slots
+                    .get(dp)
+                    .map(ResolvedSlot::interface_hash);
+                if current_iface != Some(*expected_iface) {
+                    changed_deps.push(dp.clone());
+                }
+            }
+            for (dp, expected_impl) in &draft_reads.impls {
+                let current_impl = target_resolved
+                    .slots
+                    .get(dp)
+                    .and_then(ResolvedSlot::impl_hash);
+                if current_impl != Some(*expected_impl) && !changed_deps.contains(dp) {
+                    changed_deps.push(dp.clone());
+                }
+            }
+            if draft_reads.artifact_guard.is_some() {
+                changed_deps.push(SlotPath::single("<artifact_guard>"));
+            }
+
+            // Replay all draft deltas onto `target_head.root_spec` OUTSIDE the SQLite write lock!
+            let target_commit = self.get_commit(&target_head)?;
+            let mut rebased_spec = target_commit.root_spec.clone();
+            for d in &draft_deltas {
+                rebased_spec = self.apply_delta_to_spec(&rebased_spec, d)?;
+            }
+
+            // Tier 1: Disjoint writes AND untouched read footprint -> instant sound commutation!
+            if changed_deps.is_empty() {
+                let merged_delta = merge_deltas(&draft_deltas);
+                let rebased_commit_h = self.put_commit(&CommitNode {
+                    parents: vec![target_head.clone()],
+                    root_spec: rebased_spec,
+                    delta: Some(merged_delta),
+                    read_set: draft_reads.clone(),
+                    write_set: draft_writes.iter().cloned().collect(),
+                    witnesses: draft_commit.witnesses.clone(),
+                    change_id: draft_entry.change_id.clone(),
+                    author: draft_commit.author.clone(),
+                    message: format!(
+                        "{} (commuted onto {})",
+                        draft_commit.message,
+                        target_head.short_hex()
+                    ),
+                    timestamp_s: now_unix_s(),
+                })?;
+                match self.backend.cas_swap_ref(
+                    Some(&target_head),
+                    &RefEntry {
+                        project: project.to_string(),
+                        ref_name: target_ref.to_string(),
+                        kind: target_entry.kind,
+                        commit_hash: rebased_commit_h.clone(),
+                        base_commit: None,
+                        change_id: draft_entry.change_id.clone(),
+                        updated_at: now_unix_s(),
+                    },
+                )? {
+                    CasSwapOutcome::Swapped => {
+                        return Ok(LandOutcome::Tier1Commuted {
+                            new_commit: rebased_commit_h,
+                            rebased_onto: target_head,
+                            reused_proofs: true,
+                        });
+                    }
+                    CasSwapOutcome::Mismatch { .. } => continue,
+                }
+            }
+
+            // Tier 2: Structurally disjoint, semantically affected!
+            if policy == LandPolicy::Tier1Only {
+                return Ok(LandOutcome::Tier2VerificationFailed {
+                    target_head,
+                    changed_deps,
+                    error: "read-set changed and policy is Tier1Only".into(),
+                });
+            }
+
+            // Re-check QTT types + Hoare alignment VCs OUTSIDE the SQLite write lock!
+            let (mut store, rebased_sh) = self.hydrate_spec_store(&rebased_spec)?;
+            let mut cache = CheckCache::new();
+            for f in self.backend.load_typecheck_facts()? {
+                cache.insert_fact(f);
+            }
+            let check_res = check_object(&mut store, &mut cache, &default_kernel_env(), rebased_sh);
+            let check_report = match check_res {
+                Ok(r) => r,
+                Err(e) => {
+                    return Ok(LandOutcome::Tier2VerificationFailed {
+                        target_head,
+                        changed_deps,
+                        error: format!("incremental QTT re-check failed: {e}"),
+                    });
+                }
+            };
+            for f in cache.iter_facts() {
+                let _ = self.backend.put_typecheck_fact(*f, project);
+            }
+
+            let refreshed_reads = compute_edit_read_set(
+                &target_resolved,
+                &check_report.resolved,
+                &draft_writes.iter().cloned().collect::<Vec<_>>(),
+            );
+            let merged_delta = merge_deltas(&draft_deltas);
+            let rebased_commit_h = self.put_commit(&CommitNode {
+                parents: vec![target_head.clone()],
+                root_spec: rebased_spec,
+                delta: Some(merged_delta),
+                read_set: refreshed_reads,
+                write_set: draft_writes.iter().cloned().collect(),
+                witnesses: vec![],
+                change_id: draft_entry.change_id.clone(),
+                author: draft_commit.author.clone(),
+                message: format!(
+                    "{} (tier-2 re-verified onto {})",
+                    draft_commit.message,
+                    target_head.short_hex()
+                ),
+                timestamp_s: now_unix_s(),
+            })?;
+
+            // If ABI alignment changed, also re-verify Hoare VCs before landing!
+            let align_path = SlotPath::new(["abi", "stack_align"]);
+            if changed_deps.contains(&align_path)
+                && let Err(e) = self.verify_commit_hoare(&rebased_commit_h, project)
+            {
+                return Ok(LandOutcome::Tier2VerificationFailed {
+                    target_head,
+                    changed_deps,
+                    error: format!("Hoare re-verification failed: {e}"),
+                });
+            }
+
+            match self.backend.cas_swap_ref(
+                Some(&target_head),
+                &RefEntry {
+                    project: project.to_string(),
+                    ref_name: target_ref.to_string(),
+                    kind: target_entry.kind,
+                    commit_hash: rebased_commit_h.clone(),
+                    base_commit: None,
+                    change_id: draft_entry.change_id.clone(),
+                    updated_at: now_unix_s(),
+                },
+            )? {
+                CasSwapOutcome::Swapped => {
+                    let records =
+                        build_discovery_records(project, target_ref, &check_report.resolved);
+                    let _ = self
+                        .backend
+                        .replace_discovery_records(project, target_ref, &records);
+                    return Ok(LandOutcome::Tier2Reverified {
+                        new_commit: rebased_commit_h,
+                        rebased_onto: target_head,
+                        changed_deps,
+                        rechecked_slots: check_report.checked_slots,
+                    });
+                }
+                CasSwapOutcome::Mismatch { .. } => continue,
+            }
+        }
+
+        Err(DbError::CasConflict {
+            project: project.to_string(),
+            ref_name: target_ref.to_string(),
+        })
+    }
+
+    fn apply_delta_to_spec(
+        &self,
+        base_spec_cas: &ContentHash,
+        delta: &SpecDelta,
+    ) -> Result<ContentHash, DbError> {
+        let (store, base_sh) = self.hydrate_spec_store(base_spec_cas)?;
+        let new_spec = if delta.remove_parents.is_empty() && delta.replace_parents.is_none() {
+            // Create a lightweight child SpecNode extending `base_sh` — preserves all ancestor
+            // CAS nodes untouched and maximizes per-layer cache reuse!
+            let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(base_sh));
+            for p in &delta.add_parents {
+                child.parents.push(p.clone());
+            }
+            for c in &delta.clauses {
+                child.clauses.push(c.clone());
+            }
+            child
+        } else {
+            let mut modified = store
+                .get(&base_sh)
+                .ok_or(DbError::UnknownSpecHash(base_sh))?
+                .clone();
+            if let Some(repl) = &delta.replace_parents {
+                modified.parents = repl.clone();
+            }
+            if !delta.remove_parents.is_empty() {
+                modified.parents.retain(|e| match e {
+                    ParentEdge::Static { spec, .. } => !delta.remove_parents.contains(spec),
+                    ParentEdge::LateBound { .. } => true,
+                });
+            }
+            modified.parents.extend(delta.add_parents.iter().cloned());
+            modified.clauses.extend(delta.clauses.iter().cloned());
+            modified
+        };
+        self.put_single_spec(&new_spec)
+    }
+
+    fn collect_draft_chain(
+        &self,
+        base: &ContentHash,
+        tip: &ContentHash,
+    ) -> Result<(Vec<SpecDelta>, BTreeSet<SlotPath>, FootprintSummary), DbError> {
+        let mut chain = Vec::new();
+        let mut cur = tip.clone();
+        while &cur != base {
+            let c = self.get_commit(&cur)?;
+            let next = c.parents.first().cloned();
+            chain.push(c);
+            match next {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        chain.reverse();
+
+        let mut deltas = Vec::new();
+        let mut writes = BTreeSet::new();
+        let mut reads = FootprintSummary::default();
+        for c in chain {
+            if let Some(d) = c.delta {
+                deltas.push(d);
+            }
+            for w in c.write_set {
+                writes.insert(w);
+            }
+            for (p, h) in c.read_set.interfaces {
+                reads.interfaces.entry(p).or_insert(h);
+            }
+            for (p, h) in c.read_set.impls {
+                reads.impls.entry(p).or_insert(h);
+            }
+            if c.read_set.artifact_guard.is_some() {
+                reads.artifact_guard = c.read_set.artifact_guard;
+            }
+        }
+        Ok((deltas, writes, reads))
+    }
+
+    fn collect_intervening_writes(
+        &self,
+        base: &ContentHash,
+        target_head: &ContentHash,
+    ) -> Result<BTreeSet<SlotPath>, DbError> {
+        let mut writes = BTreeSet::new();
+        let mut cur = target_head.clone();
+        let mut reached_base = false;
+        for _ in 0..1024 {
+            if &cur == base {
+                reached_base = true;
+                break;
+            }
+            let c = self.get_commit(&cur)?;
+            for w in &c.write_set {
+                writes.insert(w.clone());
+            }
+            match c.parents.first() {
+                Some(p) => cur = p.clone(),
+                None => break,
+            }
+        }
+        if !reached_base {
+            // Fallback when histories diverged without a linear chain: use exact semantic diff!
+            for entry in self.semantic_diff(base, target_head)? {
+                writes.insert(entry.path);
+            }
+        }
+        Ok(writes)
+    }
+
+    // =========================================================================
+    // Semantic Diff, Closure Export/Import, Remotes, Cache Stats
+    // =========================================================================
+
+    pub fn semantic_diff(
+        &self,
+        commit_a: &ContentHash,
+        commit_b: &ContentHash,
+    ) -> Result<Vec<SemanticDiffEntry>, DbError> {
+        let obj_a = self.resolve_commit(commit_a)?;
+        let obj_b = self.resolve_commit(commit_b)?;
+        let mut all_paths: BTreeSet<SlotPath> = BTreeSet::new();
+        all_paths.extend(obj_a.slots.keys().cloned());
+        all_paths.extend(obj_b.slots.keys().cloned());
+
+        let mut diffs = Vec::new();
+        for path in all_paths {
+            let a = obj_a.slots.get(&path);
+            let b = obj_b.slots.get(&path);
+            let is_doc_or_view = path.0.first().is_some_and(|s| s == "doc" || s == "view");
+
+            match (a, b) {
+                (None, Some(sb)) => diffs.push(SemanticDiffEntry {
+                    path,
+                    kind: if is_doc_or_view {
+                        SemanticChangeKind::DocOrViewOnly
+                    } else {
+                        SemanticChangeKind::Added
+                    },
+                    old_iface: None,
+                    new_iface: Some(sb.interface_hash()),
+                    old_impl: None,
+                    new_impl: sb.impl_hash(),
+                }),
+                (Some(sa), None) => diffs.push(SemanticDiffEntry {
+                    path,
+                    kind: if is_doc_or_view {
+                        SemanticChangeKind::DocOrViewOnly
+                    } else {
+                        SemanticChangeKind::Removed
+                    },
+                    old_iface: Some(sa.interface_hash()),
+                    new_iface: None,
+                    old_impl: sa.impl_hash(),
+                    new_impl: None,
+                }),
+                (Some(sa), Some(sb)) => {
+                    let old_if = sa.interface_hash();
+                    let new_if = sb.interface_hash();
+                    let old_im = sa.impl_hash();
+                    let new_im = sb.impl_hash();
+                    if old_if == new_if && old_im == new_im {
+                        continue;
+                    }
+                    let kind = if is_doc_or_view {
+                        SemanticChangeKind::DocOrViewOnly
+                    } else if old_im.is_none() && new_im.is_some() && old_if == new_if {
+                        SemanticChangeKind::AbstractFulfilled
+                    } else if old_if != new_if {
+                        SemanticChangeKind::InterfaceOrContractChanged
+                    } else {
+                        SemanticChangeKind::ImplementationOnly
+                    };
+                    diffs.push(SemanticDiffEntry {
+                        path,
+                        kind,
+                        old_iface: Some(old_if),
+                        new_iface: Some(new_if),
+                        old_impl: old_im,
+                        new_impl: new_im,
+                    });
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(diffs)
+    }
+
+    /// Zero-parse topological leaf-first traversal over `CasEnvelope::refs`.
+    pub fn collect_closure_topo(
+        &self,
+        roots: &[ContentHash],
+        include_witnesses: bool,
+    ) -> Result<Vec<CasEnvelope>, DbError> {
+        let mut visited = HashSet::new();
+        let mut out = Vec::new();
+        for root in roots {
+            self.collect_topo_rec(root, include_witnesses, &mut visited, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn collect_topo_rec(
+        &self,
+        hash: &ContentHash,
+        include_witnesses: bool,
+        visited: &mut HashSet<ContentHash>,
+        out: &mut Vec<CasEnvelope>,
+    ) -> Result<(), DbError> {
+        if !visited.insert(hash.clone()) {
+            return Ok(());
+        }
+        let env = self
+            .backend
+            .get_envelope(hash)?
+            .ok_or_else(|| DbError::UnknownCasNode(hash.clone()))?;
+        if env.kind == NodeKind::Witness && !include_witnesses {
+            return Ok(());
+        }
+        for child in &env.refs {
+            self.collect_topo_rec(child, include_witnesses, visited, out)?;
+        }
+        out.push(env);
+        Ok(())
+    }
+
+    /// Export a commit closure (plus optional verified witnesses) into `glam-bundle-v1` bytes.
+    pub fn export_bundle(
+        &self,
+        project: &str,
+        ref_name: &str,
+        commit_hash: &ContentHash,
+        with_proofs: bool,
+    ) -> Result<(Vec<u8>, ExportSummary), DbError> {
+        let mut roots = vec![commit_hash.clone()];
+        if with_proofs {
+            let (_, witness_hashes, _) = self.verify_commit_hoare(commit_hash, project)?;
+            roots.extend(witness_hashes);
+        }
+        let envelopes = self.collect_closure_topo(&roots, with_proofs)?;
+        let witness_count = envelopes
+            .iter()
+            .filter(|e| e.kind == NodeKind::Witness)
+            .count();
+        let hints = vec![(
+            project.to_string(),
+            ref_name.to_string(),
+            commit_hash.clone(),
+        )];
+        let bytes = encode_bundle(&envelopes, &hints);
+        let summary = ExportSummary {
+            envelopes: envelopes.len(),
+            witnesses: witness_count,
+            bytes: bytes.len(),
+            root_hash: commit_hash.clone(),
+        };
+        Ok((bytes, summary))
+    }
+
+    /// Import a `glam-bundle-v1` archive (verifies all proofs eagerly by default!).
+    pub fn import_bundle(
+        &self,
+        bytes: &[u8],
+        project_override: Option<(&str, &str)>,
+        mode: &ProofImportMode,
+    ) -> Result<ImportSummary, DbError> {
+        let project_hint = project_override.map(|(p, _)| p).unwrap_or("imported");
+        let summary = decode_and_import_bundle(&self.backend, bytes, project_hint, mode)?;
+        if let Some((proj, ref_name)) = project_override {
+            if let Some((_, _, commit_h)) = summary.ref_hints.first() {
+                self.backend.upsert_ref(&RefEntry {
+                    project: proj.to_string(),
+                    ref_name: ref_name.to_string(),
+                    kind: RefKind::Head,
+                    commit_hash: commit_h.clone(),
+                    base_commit: None,
+                    change_id: None,
+                    updated_at: now_unix_s(),
+                })?;
+            }
+        } else {
+            for (proj, ref_name, commit_h) in &summary.ref_hints {
+                self.backend.upsert_ref(&RefEntry {
+                    project: proj.clone(),
+                    ref_name: ref_name.clone(),
+                    kind: RefKind::Head,
+                    commit_hash: commit_h.clone(),
+                    base_commit: None,
+                    change_id: None,
+                    updated_at: now_unix_s(),
+                })?;
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<String>, DbError> {
+        self.backend.list_projects()
+    }
+
+    pub fn list_refs(&self, project: Option<&str>) -> Result<Vec<RefEntry>, DbError> {
+        self.backend.list_refs(project)
+    }
+
+    pub fn get_ref(&self, project: &str, ref_name: &str) -> Result<Option<RefEntry>, DbError> {
+        self.backend.get_ref(project, ref_name)
+    }
+
+    pub fn upsert_ref(&self, entry: &RefEntry) -> Result<(), DbError> {
+        self.backend.upsert_ref(entry)
+    }
+
+    pub fn search_discovery(
+        &self,
+        query: &str,
+        project: Option<&str>,
+    ) -> Result<Vec<DiscoveryRecord>, DbError> {
+        self.backend.search_discovery(query, project)
+    }
+
+    pub fn cache_stats(&self) -> Result<CacheStats, DbError> {
+        self.backend.cache_stats()
+    }
+
+    pub fn clear_cache(&self, category: Option<&str>, keep_proofs: bool) -> Result<u64, DbError> {
+        self.backend.clear_cache(category, keep_proofs)
+    }
+
+    pub fn upsert_remote(&self, name: &str, url: &str) -> Result<(), DbError> {
+        self.backend.upsert_remote(name, url)
+    }
+
+    pub fn list_remotes(&self) -> Result<Vec<RemoteEntry>, DbError> {
+        self.backend.list_remotes()
+    }
+
+    pub fn get_remote(&self, name: &str) -> Result<Option<RemoteEntry>, DbError> {
+        self.backend.get_remote(name)
+    }
+
+    pub fn upsert_remote_ref(&self, entry: &RemoteRefEntry) -> Result<(), DbError> {
+        self.backend.upsert_remote_ref(entry)
+    }
+
+    pub fn list_remote_refs(&self, remote: Option<&str>) -> Result<Vec<RemoteRefEntry>, DbError> {
+        self.backend.list_remote_refs(remote)
+    }
+
+    pub fn list_all_proof_certs(&self) -> Result<Vec<StoredProofCert>, DbError> {
+        self.backend.list_all_proof_certs()
+    }
+}
+
+fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
+    for p in &spec.parents {
+        if let ParentEdge::Static { spec: sh, .. } = p {
+            out.push(*sh);
+        }
+    }
+    for c in &spec.clauses {
+        match &c.kind {
+            ClauseKind::Default { body, .. }
+            | ClauseKind::Introduce { body, .. }
+            | ClauseKind::Override { body, .. }
+            | ClauseKind::Replace { body, .. } => {
+                if let SlotBody::NestedSpec(nested) = body {
+                    collect_static_spec_refs(nested, out);
+                }
+            }
+            ClauseKind::Extend(delta) => {
+                for p in &delta.add_parents {
+                    if let ParentEdge::Static { spec: sh, .. } = p {
+                        out.push(*sh);
+                    }
+                }
+                if let Some(ps) = &delta.replace_parents {
+                    for p in ps {
+                        if let ParentEdge::Static { spec: sh, .. } = p {
+                            out.push(*sh);
+                        }
+                    }
+                }
+                for sc in &delta.clauses {
+                    if let ClauseKind::Introduce {
+                        body: SlotBody::NestedSpec(nested),
+                        ..
+                    }
+                    | ClauseKind::Override {
+                        body: SlotBody::NestedSpec(nested),
+                        ..
+                    }
+                    | ClauseKind::Replace {
+                        body: SlotBody::NestedSpec(nested),
+                        ..
+                    } = &sc.kind
+                    {
+                        collect_static_spec_refs(nested, out);
+                    }
+                }
+            }
+            ClauseKind::Abstract { .. } => {}
+        }
+    }
+}
+
+/// Collect exact leaf write paths touched by a `SpecDelta` (recursing cleanly through `Extend`
+/// so two agents extending disjoint sub-slots of the same nested object do NOT collide!).
+pub fn collect_delta_writes(delta: &SpecDelta) -> Vec<SlotPath> {
+    let mut out = Vec::new();
+    if !delta.add_parents.is_empty()
+        || !delta.remove_parents.is_empty()
+        || delta.replace_parents.is_some()
+    {
+        out.push(SlotPath::single("<parents>"));
+    }
+    collect_clause_writes(&SlotPath(vec![]), &delta.clauses, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn collect_clause_writes(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Vec<SlotPath>) {
+    for c in clauses {
+        let full = if prefix.is_empty() {
+            c.path.clone()
+        } else {
+            prefix.join(&c.path)
+        };
+        if let ClauseKind::Extend(sub) = &c.kind {
+            if !sub.add_parents.is_empty()
+                || !sub.remove_parents.is_empty()
+                || sub.replace_parents.is_some()
+            {
+                out.push(full.join(&SlotPath::single("<parents>")));
+            }
+            collect_clause_writes(&full, &sub.clauses, out);
+        } else {
+            out.push(full);
+        }
+    }
+}
+
+fn merge_deltas(deltas: &[SpecDelta]) -> SpecDelta {
+    let mut merged = SpecDelta::default();
+    for d in deltas {
+        merged.add_parents.extend(d.add_parents.iter().cloned());
+        merged
+            .remove_parents
+            .extend(d.remove_parents.iter().copied());
+        if let Some(rp) = &d.replace_parents {
+            merged.replace_parents = Some(rp.clone());
+        }
+        merged.clauses.extend(d.clauses.iter().cloned());
+    }
+    merged
+}
+
+fn compute_edit_read_set(
+    parent_resolved: &ResolvedObject,
+    new_resolved: &ResolvedObject,
+    write_set: &[SlotPath],
+) -> FootprintSummary {
+    let mut fp = FootprintSummary::default();
+    for wp in write_set {
+        if let Some(slot) = new_resolved.slots.get(wp) {
+            for dep in slot.all_deps() {
+                match dep {
+                    ReadDep::Interface(dp) | ReadDep::BaseInterface(dp) => {
+                        if let Some(target) = parent_resolved.slots.get(dp) {
+                            fp.interfaces.insert(dp.clone(), target.interface_hash());
+                        }
+                    }
+                    ReadDep::Impl(dp) | ReadDep::BaseImpl(dp) => {
+                        if let Some(target) = parent_resolved.slots.get(dp)
+                            && let Some(ih) = target.impl_hash()
+                        {
+                            fp.impls.insert(dp.clone(), ih);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fp
+}
+
+fn describe_slot(slot: Option<&ResolvedSlot>) -> String {
+    match slot {
+        None => "<absent>".into(),
+        Some(ResolvedSlot::Abstract { contract, .. }) => {
+            format!("abstract : {}", format_term_brief(contract))
+        }
+        Some(ResolvedSlot::Term {
+            contract, layers, ..
+        }) => {
+            let body = layers
+                .last()
+                .map(|l| format_term_brief(&l.term))
+                .unwrap_or_default();
+            format!("{body} : {}", format_term_brief(contract))
+        }
+        Some(ResolvedSlot::NestedObject { object, .. }) => {
+            format!("object({} slots)", object.slots.len())
+        }
+    }
+}
+
+fn build_discovery_records(
+    project: &str,
+    ref_name: &str,
+    obj: &ResolvedObject,
+) -> Vec<DiscoveryRecord> {
+    let doc_summary = extract_str_slot(obj, &SlotPath::new(["doc", "summary"])).unwrap_or_default();
+    let doc_tags = extract_str_slot(obj, &SlotPath::new(["doc", "tags"])).unwrap_or_default();
+
+    let mut records = Vec::new();
+    for (path, slot) in &obj.slots {
+        let slot_summary = extract_str_slot(obj, &SlotPath::new(["doc", &path.to_dotted()]))
+            .unwrap_or_else(|| {
+                if path == &SlotPath::new(["doc", "summary"]) {
+                    doc_summary.clone()
+                } else {
+                    String::new()
+                }
+            });
+        let contract_repr = match slot {
+            ResolvedSlot::Abstract { contract, .. } => {
+                format!("abstract : {}", format_term_brief(contract))
+            }
+            ResolvedSlot::Term { contract, .. } => format_term_brief(contract),
+            ResolvedSlot::NestedObject { object, .. } => {
+                format!("object({} slots)", object.slots.len())
+            }
+        };
+        records.push(DiscoveryRecord {
+            project: project.to_string(),
+            ref_name: ref_name.to_string(),
+            slot_path: path.to_dotted(),
+            doc_summary: if slot_summary.is_empty()
+                && path.0.first().map(String::as_str) == Some("doc")
+            {
+                extract_str_slot(obj, path).unwrap_or_default()
+            } else {
+                slot_summary
+            },
+            doc_tags: doc_tags.clone(),
+            contract_repr,
+            impl_hash: slot.impl_hash(),
+        });
+    }
+    records
+}
+
+fn extract_str_slot(obj: &ResolvedObject, path: &SlotPath) -> Option<String> {
+    if let Some(ResolvedSlot::Term { .. }) = obj.slots.get(path)
+        && let Some(Term::StrVal(s)) = obj.slots[path].top_term()
+    {
+        return Some(s.clone());
+    }
+    None
+}

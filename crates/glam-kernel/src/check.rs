@@ -178,10 +178,13 @@ fn infer(
     match term {
         Term::Type(u) => Ok((Term::Type(u + 1), UsageVec::zeros(n))),
         Term::Prop => Ok((Term::Type(0), UsageVec::zeros(n))),
-        Term::UnitTy | Term::BoolTy | Term::U64Ty => Ok((Term::Type(0), UsageVec::zeros(n))),
+        Term::UnitTy | Term::BoolTy | Term::U64Ty | Term::StrTy => {
+            Ok((Term::Type(0), UsageVec::zeros(n)))
+        }
         Term::UnitVal => Ok((Term::UnitTy, UsageVec::zeros(n))),
         Term::BoolVal(_) => Ok((Term::BoolTy, UsageVec::zeros(n))),
         Term::U64Val(_) => Ok((Term::U64Ty, UsageVec::zeros(n))),
+        Term::StrVal(_) => Ok((Term::StrTy, UsageVec::zeros(n))),
 
         Term::Var(idx) => {
             if *idx >= n {

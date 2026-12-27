@@ -35,6 +35,18 @@ impl CheckCache {
     pub fn is_empty(&self) -> bool {
         self.verified_facts.is_empty()
     }
+
+    pub fn insert_fact(&mut self, fact: FactHash) {
+        self.verified_facts.insert(fact);
+    }
+
+    pub fn contains(&self, fact: &FactHash) -> bool {
+        self.verified_facts.contains(fact)
+    }
+
+    pub fn iter_facts(&self) -> impl Iterator<Item = &FactHash> {
+        self.verified_facts.iter()
+    }
 }
 
 /// Summary of checking an object (including exact per-layer cache hit/miss counts).

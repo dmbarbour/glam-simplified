@@ -688,6 +688,18 @@ impl VerifyCache {
     pub fn is_empty(&self) -> bool {
         self.certs.is_empty()
     }
+
+    pub fn insert_cert(&mut self, cert: ProofCertificate) {
+        self.certs.insert(cert.goal_hash, cert);
+    }
+
+    pub fn get_cert(&self, goal: &GoalHash) -> Option<&ProofCertificate> {
+        self.certs.get(goal)
+    }
+
+    pub fn iter_certs(&self) -> impl Iterator<Item = (&GoalHash, &ProofCertificate)> {
+        self.certs.iter()
+    }
 }
 
 /// Summary of verifying a `VCSet` with caching.

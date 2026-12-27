@@ -1,0 +1,316 @@
+//! Zero-dependency stdlib HTTP/1.1 client for `glam pull` and `glam remote status`.
+//!
+//! Fetches remote refs via `GET /v1/refs/<project>/<ref>` (supporting `If-None-Match` -> `304`)
+//! and synchronizes missing CAS envelopes via BFS wavefront parallel `GET /v1/cas/<alg>/<hex>`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::thread;
+
+use glam_db::{
+    CHECKER_VERSION, GlamDb, ProofImportMode, StorageBackend, StoredProofCert, VerificationStatus,
+    unpack_witness_envelope,
+};
+use glam_hash::{CasEnvelope, ContentHash, NodeKind};
+use glam_verify::{BuiltInSymbolicSolver, SolverBackend, VerifyOutcome};
+
+/// Result of resolving a remote ref with optional `If-None-Match`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteRefStatus {
+    NotModified,
+    Updated {
+        commit_hash: ContentHash,
+        root_spec_hash: ContentHash,
+        etag: Option<String>,
+    },
+}
+
+/// Summary of an interactive BFS wavefront `glam pull`.
+#[derive(Clone, Debug)]
+pub struct PullSummary {
+    pub root_hash: ContentHash,
+    pub fetched_envelopes: usize,
+    pub already_local: usize,
+    pub waves: usize,
+    pub proofs_verified: usize,
+}
+
+#[derive(Debug)]
+struct RawHttpResp {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn parse_http_url(base_url: &str) -> Result<(String, String), String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+        format!("only http:// URLs supported in stdlib client (got '{base_url}')")
+    })?;
+    let (host_port, base_path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp.to_string(), format!("/{}", p.trim_end_matches('/'))),
+        None => (rest.to_string(), String::new()),
+    };
+    let addr = if host_port.contains(':') {
+        host_port
+    } else {
+        format!("{host_port}:80")
+    };
+    Ok((addr, base_path))
+}
+
+fn http_get(
+    base_url: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<RawHttpResp, String> {
+    let (addr, base_path) = parse_http_url(base_url)?;
+    let full_path = format!("{base_path}{path}");
+    let mut stream =
+        TcpStream::connect(&addr).map_err(|e| format!("connect {addr} failed: {e}"))?;
+    write!(
+        stream,
+        "GET {full_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+    for (k, v) in extra_headers {
+        write!(stream, "{k}: {v}\r\n").map_err(|e| e.to_string())?;
+    }
+    stream.write_all(b"\r\n").map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response failed: {e}"))?;
+
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_string())?;
+    let header_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| "non-UTF8 HTTP response headers".to_string())?;
+    let mut lines = header_str.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response".to_string())?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("bad HTTP status line: {status_line}"))?;
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let body = raw[header_end + 4..].to_vec();
+    Ok(RawHttpResp {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// Resolve `/v1/refs/<project>/<ref>` with optional `If-None-Match` for cheap staleness checks.
+pub fn fetch_remote_ref(
+    base_url: &str,
+    project: &str,
+    ref_name: &str,
+    if_none_match: Option<&str>,
+) -> Result<RemoteRefStatus, String> {
+    let mut hdrs = Vec::new();
+    if let Some(etag) = if_none_match {
+        hdrs.push(("If-None-Match", etag));
+    }
+    let resp = http_get(base_url, &format!("/v1/refs/{project}/{ref_name}"), &hdrs)?;
+    if resp.status == 304 {
+        return Ok(RemoteRefStatus::NotModified);
+    }
+    if resp.status != 200 {
+        return Err(format!(
+            "GET /v1/refs/{project}/{ref_name} failed with HTTP {}",
+            resp.status
+        ));
+    }
+    let text = String::from_utf8(resp.body).map_err(|_| "non-UTF8 JSON response".to_string())?;
+    let commit_s = extract_json_str(&text, "commit")
+        .ok_or_else(|| format!("missing 'commit' field in {text}"))?;
+    let spec_s = extract_json_str(&text, "root_spec")
+        .ok_or_else(|| format!("missing 'root_spec' field in {text}"))?;
+    let commit_hash = ContentHash::parse(&commit_s).map_err(|e| e.to_string())?;
+    let root_spec_hash = ContentHash::parse(&spec_s).map_err(|e| e.to_string())?;
+    let etag = resp.headers.get("etag").cloned();
+    Ok(RemoteRefStatus::Updated {
+        commit_hash,
+        root_spec_hash,
+        etag,
+    })
+}
+
+/// Fetch missing transitive CAS closure rooted at `root_hash` via BFS wavefront parallel
+/// `GET /v1/cas/<alg>/<hex>` requests (verifying every envelope hash & proofs by default!).
+pub fn pull_cas_wavefront(
+    db: &GlamDb,
+    base_url: &str,
+    root_hash: &ContentHash,
+    project_hint: &str,
+    proof_mode: &ProofImportMode,
+) -> Result<PullSummary, String> {
+    let mut frontier: Vec<ContentHash> = vec![root_hash.clone()];
+    let mut seen: HashSet<ContentHash> = HashSet::new();
+    let mut fetched_envelopes = 0usize;
+    let mut already_local = 0usize;
+    let mut waves = 0usize;
+    let mut fetched_order: Vec<(ContentHash, CasEnvelope)> = Vec::new();
+
+    while !frontier.is_empty() {
+        let mut missing = Vec::new();
+        for h in frontier.drain(..) {
+            if !seen.insert(h.clone()) {
+                continue;
+            }
+            if db.backend().has_envelope(&h).map_err(|e| e.to_string())? {
+                already_local += 1;
+            } else {
+                missing.push(h);
+            }
+        }
+        if missing.is_empty() {
+            break;
+        }
+        waves += 1;
+
+        // Fetch wave concurrently across up to 8 parallel stdlib HTTP workers!
+        let mut wave_results: Vec<Result<(ContentHash, CasEnvelope), String>> =
+            Vec::with_capacity(missing.len());
+        for chunk in missing.chunks(8) {
+            thread::scope(|s| {
+                let mut handles = Vec::new();
+                for h in chunk {
+                    let h_clone = h.clone();
+                    let url = base_url.to_string();
+                    handles.push(s.spawn(move || fetch_single_envelope(&url, &h_clone)));
+                }
+                for hnd in handles {
+                    wave_results.push(
+                        hnd.join()
+                            .map_err(|_| "HTTP worker thread panicked".to_string())?,
+                    );
+                }
+                Ok::<(), String>(())
+            })?;
+        }
+
+        for res in wave_results {
+            let (expected_h, env) = res?;
+            for child in &env.refs {
+                if !seen.contains(child) {
+                    frontier.push(child.clone());
+                }
+            }
+            fetched_order.push((expected_h, env));
+            fetched_envelopes += 1;
+        }
+    }
+
+    // Store leaf-first (reverse BFS order) so `spec_map` populates cleanly, and verify witnesses!
+    let solver = BuiltInSymbolicSolver;
+    let mut proofs_verified = 0usize;
+    for (expected_h, env) in fetched_order.into_iter().rev() {
+        db.put_envelope_verified(Some(&expected_h), &env)
+            .map_err(|e| e.to_string())?;
+        if env.kind == NodeKind::Witness {
+            let wit = unpack_witness_envelope(&env).map_err(|e| e.to_string())?;
+            let actual_goal = wit.vc.goal_hash();
+            if actual_goal != wit.claimed_goal {
+                return Err(format!("forged witness goal mismatch for {}", wit.vc.name));
+            }
+            match proof_mode {
+                ProofImportMode::VerifyEager => match solver.solve(&wit.vc) {
+                    VerifyOutcome::Valid(cert) => {
+                        db.backend()
+                            .put_proof_cert(&StoredProofCert {
+                                goal_hash: cert.goal_hash,
+                                checker_ver: CHECKER_VERSION.into(),
+                                status: VerificationStatus::VerifiedLocally,
+                                trust_source: None,
+                                backend: cert.backend,
+                                witness_trace: cert.witness_trace,
+                                project: project_hint.to_string(),
+                            })
+                            .map_err(|e| e.to_string())?;
+                        proofs_verified += 1;
+                    }
+                    VerifyOutcome::Refuted { vc_name, reason } => {
+                        return Err(format!("pulled witness {vc_name} refuted: {reason}"));
+                    }
+                },
+                ProofImportMode::Lazy => {
+                    db.backend()
+                        .put_proof_cert(&StoredProofCert {
+                            goal_hash: actual_goal,
+                            checker_ver: CHECKER_VERSION.into(),
+                            status: VerificationStatus::UnverifiedCandidate,
+                            trust_source: None,
+                            backend: wit.backend,
+                            witness_trace: wit.witness_trace,
+                            project: project_hint.to_string(),
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+                ProofImportMode::TrustExternal(src) => {
+                    db.backend()
+                        .put_proof_cert(&StoredProofCert {
+                            goal_hash: actual_goal,
+                            checker_ver: CHECKER_VERSION.into(),
+                            status: VerificationStatus::TrustedExternally,
+                            trust_source: Some(src.clone()),
+                            backend: wit.backend,
+                            witness_trace: wit.witness_trace,
+                            project: project_hint.to_string(),
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
+    Ok(PullSummary {
+        root_hash: root_hash.clone(),
+        fetched_envelopes,
+        already_local,
+        waves,
+        proofs_verified,
+    })
+}
+
+fn fetch_single_envelope(
+    base_url: &str,
+    hash: &ContentHash,
+) -> Result<(ContentHash, CasEnvelope), String> {
+    let path = format!("/v1/cas/{}/{}", hash.alg.name(), hash.to_hex());
+    let resp = http_get(base_url, &path, &[])?;
+    if resp.status != 200 {
+        return Err(format!("GET {path} failed with HTTP {}", resp.status));
+    }
+    let env = CasEnvelope::decode_wire(&resp.body).map_err(|e| e.to_string())?;
+    let actual = env.content_hash();
+    if &actual != hash {
+        return Err(format!(
+            "corrupt CAS response for {hash}: actual hash {actual}"
+        ));
+    }
+    Ok((hash.clone(), env))
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
