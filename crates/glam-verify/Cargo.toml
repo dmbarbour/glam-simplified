@@ -1,0 +1,12 @@
+[package]
+name = "glam-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam-hash = { path = "../glam-hash" }
+glam-eval = { path = "../glam-eval" }
+
+[lints]
+workspace = true

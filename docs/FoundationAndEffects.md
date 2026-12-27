@@ -1,0 +1,78 @@
+# `glam` Foundation: QTT, Proven Algebraic Concurrency & Verification Hooks (Working Design)
+
+This document captures the working foundation beneath assembly styles (such as direct-style assembly, IR compilers, Datalog codegen, and whole-system image builders), addressing performance, implicit parallelism, laziness, and binary reasoning.
+
+---
+
+## 1. Core Split: Built-In Substructural Kernel vs. Proven Concurrency Algebras
+
+To keep the Trusted Computing Base (TCB) tiny while eliminating the closure/dispatch overhead and static opacity of ambient first-class monads (`Eff(\api -> ...)`), `glam` splits responsibilities across two layers:
+
+### A. Built Into the Tiny Kernel: Quantitative Type Theory (`0 / 1 / ω`)
+Every binder carries a usage multiplicity:
+- **`0` (Erased)**: Types, proofs, ghost machine state, data-representation descriptors, and Hoare assertions. Guaranteed erased from runtime evaluation and emitted artifacts—formalizing *Zero Abstraction Floor* and *Proof Erasure*.
+- **`1` (Linear)**: Non-overlapping ownership. Enables zero-copy in-place mutation under the hood, disjoint cursor splitting, separation-logic resource tracking, linear label definitions, and undischarged proof obligations that cannot be silently dropped. *(Discardable resources like lazy buffers expose an explicit affine `drop` so lazy slicing can skip them; proof obligations and live label definitions withhold `drop`.)*
+- **`ω` (Unrestricted)**: Pure, copyable, content-addressed values and lazy persistent trees.
+
+### B. Proven Concepts (Library-Defined, Runtime-Accelerated)
+Concurrency and accumulation structures are **not** hardcoded assembly primitives—they are user-extensible objects with **proven algebraic laws** whose parallel execution rules follow directly from those proofs:
+
+1. **Ordered Builders (`Monoid`: proven `empty` + `assoc`)**
+   - Generic `LinearBuilder<M>` (multiplicity `1`) provides fast in-place `write`, disjoint `split` (forking into parallel prefix/suffix builders joined via `combine`), and lazy tree/rope construction.
+   - Section cursors, Merkle `Blob` ropes, and symbolic `Fragment` streams are all proven `Monoid` instances.
+2. **Parallel Shared Accumulators / CRDTs (`CommutativeMonoid` or `JoinSemilattice`: proven `assoc` + `comm` [+ `idem`])**
+   - Generic `ParallelAccum<L>` can be freely shared across parallel branches because commutativity is mathematically proven—compiling to lock-free thread-local accumulation with deterministic merge (a formally checked realization of CALM/confluence).
+   - **Taming confluence for locality and laziness**: Accumulators are lexically scoped and key-indexed (e.g., `Pool<K, V>` storing lazy value thunks) rather than forcing eager global merges, so demanding one key or slice avoids forcing unrelated contributors.
+   - Write-once shared regions (`Pool<K, V>` with a conflict `Top` element), sets, bags, Datalog fact tables, deterministic `argmin` parallel search reducers, and proof-obligation bags (`VCSet`) are all proven instances of this single mechanism.
+3. **Scoped Local State (`1 s : StateToken`)**
+   - Private, `ST`-style in-place mutable state strictly bounded to a lexical scope, never leaking across parallel siblings.
+4. **Scoped Search / Control**
+   - Backtracking (`.alt`/`.cut`/`.fail`) and optional delimited continuations (`.shift`/`.reset`) are explicitly scoped capabilities—pay-as-you-go, never penalizing pure direct-style code outside the scope. Exhaustive parallel/GPU search stays reproducible via deterministic `argmin` monoidal reduction; time-bounded/heuristic search pins a deterministic witness/choice trace in the code DB.
+5. **Exact Rationals & Acceleration Boundary**
+   - Exact rational arithmetic is available at assembly time so rounding or precision loss is always explicit. Performance-critical pure reference functions (e.g., GPU search kernels, emulators, bulk generators) may be substituted by native/hardware accelerators via configuration without altering observable results.
+
+---
+
+## 2. Static Region Footprints, Implicit Parallelism & Laziness
+
+Moving extensibility to the statically linearized host object layer (`self`) and expressing side effects via second-class, region-indexed capabilities makes every function's output footprint statically visible before evaluation:
+
+- **Direct-style performance**: `self.x86.mov` and `LinearBuilder` writes specialize to direct calls and in-place chunk buffers rather than per-op closure wrapping and dynamic dictionary lookups.
+- **Hybrid execution boundary**: Inside a function or block (`build_frag(\1 c -> ...)`), emission uses a fast, in-place `LinearBuilder`; across function and split boundaries, it returns pure, immutable, lazy, content-addressed `VerifiedFrag` ropes—giving both raw speed inside and clean parallelism, caching, and Hoare splicing outside.
+- **Implicit parallelism**: Two computations operating on disjoint split builders and shared proven-commutative `ParallelAccum` pools are statically guaranteed non-interfering and parallelize automatically.
+- **Implicit laziness**: Tools (FUSE, LSP, IDEs) demanding only one section, directory entry, or artifact slice skip subcomputations whose static region footprints cannot influence the requested output.
+
+---
+
+## 3. Direct-Style Assembly as a Library Layer
+
+Direct-style assembly emerges cleanly as one style built atop this foundation:
+1. **Emission pass**: Writes symbolic `Fragment`s (`Bytes`/`Bits`, `DefLabel`, `Reloc`, `RelaxChoice`, erased `Annot`) inside `build_frag` local builders and shared `Pool` accumulators (deduplicated helpers, `.rodata`, `.symtab`).
+2. **Safe Labels & Separate Published Symbols**:
+   - **Bound-at-cursor structural labels**: Splitting off a destination region and capturing a label at its head (`cursor.label`) produces an immediately bound, immutable boundary marker—preventing unbound or duplicate labels structurally.
+   - **Linear-split intra-cursor labels**: `with_label(0 Pred, \ref (1 def) -> ...)` splits a label into a copyable `ω ref : LabelRef Pred` (jump target; each jump spawns `cur_state ==> Pred`) and a linear `1 def : LabelDef Pred` (placed via `define_label` **exactly once**), statically guaranteeing zero missing/duplicate labels and uniform Hoare checking for both forward branches and backward loops.
+   - **Published symbols (separate from internal labels)**: Named external/linkage symbols (e.g., `_start`, ELF exports, aliases) are published explicitly via `.publish Name Label` rather than conflating symbol names with anonymous control-flow labels.
+3. **Out-of-order splitting & propositional Hoare splicing**: When emitting a function body *before* its prologue (`Cursor.split`), `frag_body` is verified against a symbolically parameterized precondition `M(saved_regs, frame_sz)`. Once `frag_pro` is emitted with concrete `used_regs` and `frame_sz`, `concat_verified(frag_pro, frag_body)` instantiates the unknowns and checks the **propositional implication** `Post(frag_pro) ==> Pre(frag_body)` via a linear obligation (avoiding definitional-equality transport hell).
+4. **Layout & branch-specialization pass (decoupled, overridable)**: Lowers the accumulated pile of fragments, labels, and relaxable branches into concrete bytes via parallel prefix-sum (`scan`) for fixed-width spans and deterministic Knaster-Tarski monotone fixpoints (or scoped search/constraint solvers) for branch relaxation and alignment.
+   - Each `RelaxChoice` carries a **one-time ISA-library equivalence proof** that every candidate `(cond_i, bytes_i)` matches the abstract branch semantics whenever `cond_i(addr(here), addr(target))` holds. Post-layout only checks `cond_i` numerically—keeping pre-layout functional proofs 100% offset-independent.
+
+---
+
+## 4. Lightweight Binary Reasoning Hooks & Proof-System Guards
+
+QTT (`0` and `1`) + proven accumulators integrate reasoning directly into emission without runtime cost:
+- **Structured Data Representations (`0` erased)**: Zero-cost descriptors tracking register/memory types, struct layouts, alignment, bitfields, and calling conventions—overridable via `self`.
+- **Ghost Machine State & Assumptions (`0` erased)**: Compositional tracking of known register values, stack offsets, callee-saved invariants, and separation-logic memory ownership; trivial invariants discharge inline without SMT.
+- **Proof Obligations (`1` linear tokens + `ParallelAccum<VCSet>`)**: Non-trivial assertions produce linear obligation tokens (cannot be silently dropped) discharged by kernel proofs, overridable tactics, or collected in parallel into content-addressed Verification Conditions (`VCSet`) for cached SMT/certificate checking.
+- **Pre-Layout vs. Post-Layout & Retroactive Verification**:
+  - Functional correctness, ABI, and memory safety verify **pre-layout** on symbolic fragments (`InterfaceHash`-cached for callers).
+  - Branch reachability, non-overlapping sections, page permissions, and `hash(binary)` certificate binding verify **post-layout**.
+  - Downstream analyses (e.g., constant-time taint, WCET cycle bounds) can inspect reified symbolic `Fragment`s explicitly (`ImplHash` dependency) to prove brand-new properties over unmodified upstream code.
+
+### Key Proof-System Design Guards
+1. **Avoid Transport Hell**: Keep runtime types lightly indexed and express arithmetic/layout invariants as extrinsic erased (`0`) predicates discharged propositionally/via SMT; include strict proof irrelevance (`Prop`) and record eta-laws in the kernel.
+2. **Opaque Contracts by Default**: Sibling proofs depend on `InterfaceHash` unless opting into concrete `Fragment` inspection.
+3. **Abstract Certificate Boundary**: Start with hash-cached SMT behind an abstract certificate interface so kernel-checked proof traces (LRAT/Alethe) can drop in later without changing user code.
+4. **Separate Fast Evaluator from Symbolic Kernel**: Never reduce materialized megabyte binaries inside the symbolic proof checker; compose proofs over small symbolic fragments, primitive bitvectors/byte arrays, and Merkle hashes.
+5. **First-Class Law Mutation Testing**: Make law/spec mutation checking (running intentional mutations and constructor-built counterexample witnesses against stated laws, cached per law) a built-in language/DB check rather than an external script overlay, guarding against vacuous invariants and unreachable premises.
+6. **Defer General Reflection**: Do not build verification or typechecking on a general reflection API; keep caching clean and revisit reflection only if a strong use case emerges.

@@ -1,0 +1,152 @@
+//! `glam-verify` — Dual-level binary verification (symbolic BV64 Hoare VCs,
+//! parallel `VCSet`, hash-cached proof certificates, SMT-LIB2 export, sidecar PCC
+//! artifact packaging, and built-in timeout-guarded law mutation checking).
+
+pub mod hoare;
+pub mod mutate;
+pub mod vc;
+
+pub use hoare::{
+    FnLogAddBug, SymState, TypedLabelDef, TypedLabelRef, VerifiedFrag, VerifiedFragBuilder,
+    build_fn_log_add, concat_verified, package_pcc_dir, split_typed_label,
+};
+pub use mutate::{LawMutant, MutantOutcome, MutationCache, MutationReport, run_law_mutations};
+pub use vc::{
+    BuiltInSymbolicSolver, Pred, ProofCertificate, SolverBackend, SymExpr, VCSet,
+    VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport, verify_vc_set,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use glam_eval::{Artifact, Monoid, WriteOncePool};
+    use glam_hash::GoalHash;
+
+    use super::*;
+
+    #[test]
+    fn scenario_a_fn_log_add_verifies_for_align_16_and_32_with_sidecar_pcc() {
+        let solver = BuiltInSymbolicSolver;
+        let mut cache = VerifyCache::new();
+
+        // 1. Default ABI (`stack_align = 16`): all Hoare splice + branch + postcondition VCs discharge!
+        let (frag16, pool16) = build_fn_log_add(16, FnLogAddBug::None);
+        let r1 = verify_vc_set(&solver, &mut cache, &frag16.vcs)
+            .expect("fn_log_add (align=16) verifies cleanly");
+        assert!(r1.solved_count >= 8);
+        assert_eq!(r1.cached_count, 0);
+
+        // 2. Re-verifying identical semantic VCs hits cache 100%!
+        let r1_warm = verify_vc_set(&solver, &mut cache, &frag16.vcs).expect("warm cache");
+        assert_eq!(r1_warm.solved_count, 0);
+        assert_eq!(r1_warm.cached_count, r1.solved_count);
+
+        // 3. Downstream deep override `ModTracing` changes `stack_align` from 16 -> 32:
+        //    re-emits 32-byte frame and verifies automatically (reusing align-independent VCs!).
+        let (frag32, pool32) = build_fn_log_add(32, FnLogAddBug::None);
+        let r32 = verify_vc_set(&solver, &mut cache, &frag32.vcs)
+            .expect("fn_log_add (align=32) verifies cleanly");
+        assert!(
+            r32.cached_count >= 3,
+            "align-independent VCs should reuse cache"
+        );
+
+        // 4. Package sidecar PCC `Dir` and verify proof erasure & certificate binding!
+        let (pcc_dir, bin_hash) =
+            package_pcc_dir(&frag16, &pool16, &r1.certificates).expect("package pcc");
+        let Artifact::Blob(bin_blob) = pcc_dir.open_path(&["bin", "fn_log_add"]).unwrap() else {
+            panic!("expected binary blob");
+        };
+        let Artifact::Blob(cert_blob) = pcc_dir.open_path(&["proofs", "fn_log_add.cert"]).unwrap()
+        else {
+            panic!("expected cert blob");
+        };
+        let Artifact::Blob(smt_blob) = pcc_dir.open_path(&["proofs", "fn_log_add.smt2"]).unwrap()
+        else {
+            panic!("expected smt2 blob");
+        };
+        assert_eq!(bin_blob.content_hash(), bin_hash);
+        let cert_str = String::from_utf8(cert_blob.to_bytes()).unwrap();
+        assert!(cert_str.contains(&format!("binary_blake3={bin_hash}")));
+        let smt_str = String::from_utf8(smt_blob.to_bytes()).unwrap();
+        assert!(smt_str.contains("(set-logic QF_BV)"));
+
+        // Ensure align=32 produced a distinct binary hash (different `addi sp, sp, -32`).
+        let (_, bin_hash_32) =
+            package_pcc_dir(&frag32, &pool32, &r32.certificates).expect("package 32");
+        assert_ne!(bin_hash, bin_hash_32);
+    }
+
+    #[test]
+    fn built_in_law_mutation_testing_kills_real_bugs_and_bounds_infinite_loops() {
+        let mut law_h = GoalHash::hasher();
+        law_h.write_str("fn_log_add_hoare_laws");
+        let law_hash = GoalHash::from_digest(law_h.finish());
+
+        let mutants = vec![
+            LawMutant::new("forget_restore_s0", law_hash, "m1", || {
+                let (frag, _) = build_fn_log_add(16, FnLogAddBug::ForgetRestoreS0);
+                let mut cache = VerifyCache::new();
+                verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &frag.vcs)
+                    .map(|_| ())
+                    .map_err(|(n, r)| format!("{n}: {r}"))
+            }),
+            LawMutant::new("misaligned_stack_frame", law_hash, "m2", || {
+                let (frag, _) = build_fn_log_add(16, FnLogAddBug::MisalignedFrame);
+                let mut cache = VerifyCache::new();
+                verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &frag.vcs)
+                    .map(|_| ())
+                    .map_err(|(n, r)| format!("{n}: {r}"))
+            }),
+            LawMutant::new("off_by_one_return", law_hash, "m3", || {
+                let (frag, _) = build_fn_log_add(16, FnLogAddBug::OffByOneReturn);
+                let mut cache = VerifyCache::new();
+                verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &frag.vcs)
+                    .map(|_| ())
+                    .map_err(|(n, r)| format!("{n}: {r}"))
+            }),
+            LawMutant::new("pool_drop_conflict_check", law_hash, "m4", || {
+                // Broken merge that overwrites instead of detecting conflict breaks commutativity!
+                let mut a = WriteOncePool::new();
+                a.ensure(1u64, 10u64);
+                let mut b = WriteOncePool::new();
+                b.ensure(1u64, 20u64);
+                let merged = a.combine(b);
+                if merged.finalize().is_ok() {
+                    Ok(())
+                } else {
+                    Err("conflict detected by JoinSemilattice law".into())
+                }
+            }),
+            LawMutant::new("infinite_loop_mutant", law_hash, "m5_loop", || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }),
+        ];
+
+        let mut mut_cache = MutationCache::new();
+        let report = run_law_mutations(mutants, &mut mut_cache, Duration::from_millis(40));
+        assert!(
+            report.all_caught(),
+            "zero mutants should survive: {report:?}"
+        );
+        assert_eq!(report.killed, 4);
+        assert_eq!(report.timed_out, 1);
+        assert_eq!(report.survived, 0);
+        assert!(
+            report.elapsed_ms < 250.0,
+            "timeout-guarded suite must finish fast without hanging: {:.1}ms",
+            report.elapsed_ms
+        );
+
+        // Re-running deterministic killed mutants hits `MutationCache`!
+        let replay = vec![LawMutant::new("forget_restore_s0", law_hash, "m1", || {
+            panic!("should hit cache without executing!")
+        })];
+        let r2 = run_law_mutations(replay, &mut mut_cache, Duration::from_millis(40));
+        assert_eq!(r2.cached, 1);
+        assert_eq!(r2.killed, 1);
+    }
+}

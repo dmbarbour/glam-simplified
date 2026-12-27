@@ -1,0 +1,12 @@
+[package]
+name = "glam-obj"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam-hash = { path = "../glam-hash" }
+glam-kernel = { path = "../glam-kernel" }
+
+[lints]
+workspace = true

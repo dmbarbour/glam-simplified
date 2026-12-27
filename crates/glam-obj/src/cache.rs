@@ -1,0 +1,201 @@
+//! Incremental per-layer elaboration and verification cache keyed by
+//! `(layer_interface_hash, layer_impl_hash)`.
+//!
+//! - Slots depending on a sibling via `ReadDep::Interface` hash only that sibling's
+//!   `InterfaceHash` (opaque body) and achieve `O(1)` cache reuse on body overrides.
+//! - Cooperative `uses_base: true` override layers check and cache **per layer**:
+//!   editing a top wrapper reuses all lower layers' cache entries, and overriding a
+//!   base layer's body while preserving its contract reuses opaque wrappers above it!
+
+use std::collections::HashSet;
+
+use glam_hash::{FactHash, SpecHash};
+use glam_kernel::{Env, check};
+
+use crate::ObjError;
+use crate::path::SlotPath;
+use crate::resolve::{ResolvedObject, ResolvedSlot, elaborate_layers, resolve_object};
+use crate::spec::{ReadDep, SpecStore};
+
+/// Persistent/in-memory derived cache of verified per-layer `FactHash`es.
+#[derive(Clone, Debug, Default)]
+pub struct CheckCache {
+    verified_facts: HashSet<FactHash>,
+}
+
+impl CheckCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.verified_facts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.verified_facts.is_empty()
+    }
+}
+
+/// Summary of checking an object (including exact per-layer cache hit/miss counts).
+#[derive(Clone, Debug)]
+pub struct CheckReport {
+    pub resolved: ResolvedObject,
+    /// Number of concrete slot layers freshly checked by `glam-kernel`.
+    pub checked_slots: usize,
+    /// Number of concrete slot layers satisfied from `CheckCache` without re-checking.
+    pub cached_slots: usize,
+}
+
+/// Resolve and incrementally QTT-check all concrete slot layers of `root` (recursing into nested objects).
+pub fn check_object(
+    store: &mut SpecStore,
+    cache: &mut CheckCache,
+    base_env: &Env,
+    root: SpecHash,
+) -> Result<CheckReport, ObjError> {
+    let resolved = resolve_object(store, root)?;
+    let mut checked_slots = 0;
+    let mut cached_slots = 0;
+    check_resolved(
+        &resolved,
+        cache,
+        base_env,
+        &mut checked_slots,
+        &mut cached_slots,
+    )?;
+    Ok(CheckReport {
+        resolved,
+        checked_slots,
+        cached_slots,
+    })
+}
+
+fn check_resolved(
+    obj: &ResolvedObject,
+    cache: &mut CheckCache,
+    base_env: &Env,
+    checked_slots: &mut usize,
+    cached_slots: &mut usize,
+) -> Result<(), ObjError> {
+    for (path, slot) in &obj.slots {
+        match slot {
+            ResolvedSlot::Abstract { .. } => {}
+            ResolvedSlot::NestedObject { object, .. } => {
+                check_resolved(object, cache, base_env, checked_slots, cached_slots)?;
+            }
+            ResolvedSlot::Term { layers, .. } => {
+                for (idx, layer) in layers.iter().enumerate() {
+                    let mut fh = FactHash::hasher();
+                    fh.write_digest(layer.interface_hash.digest())
+                        .write_digest(layer.impl_hash.digest());
+                    let fact_key = FactHash::from_digest(fh.finish());
+
+                    if cache.verified_facts.contains(&fact_key) {
+                        *cached_slots += 1;
+                        continue;
+                    }
+
+                    // Elaborate minimal local kernel `Env` for this layer's exact footprint.
+                    let mut local_env = base_env.clone();
+
+                    // Bind `@base.<path>` to the prior C3 layer `layers[idx - 1]` when cooperative.
+                    if layer.uses_base && idx > 0 {
+                        let prev = &layers[idx - 1];
+                        let transparent_base = layer
+                            .deps
+                            .iter()
+                            .any(|d| matches!(d, ReadDep::BaseImpl(bp) if bp == path));
+                        if transparent_base {
+                            let prev_term = elaborate_layers(path, &layers[..idx]);
+                            local_env.insert_transparent(
+                                path.base_symbol(),
+                                prev.contract.clone(),
+                                prev_term,
+                            );
+                        } else {
+                            local_env.insert_opaque(path.base_symbol(), prev.contract.clone());
+                        }
+                    }
+
+                    for dep in &layer.deps {
+                        match dep {
+                            ReadDep::Interface(dp) => {
+                                let target = obj.slots.get(dp).ok_or_else(|| {
+                                    ObjError::MissingDependency {
+                                        from: path.clone(),
+                                        missing: dp.clone(),
+                                    }
+                                })?;
+                                match target {
+                                    ResolvedSlot::Abstract { contract: ct, .. }
+                                    | ResolvedSlot::Term { contract: ct, .. } => {
+                                        local_env.insert_opaque(dp.to_dotted(), ct.clone());
+                                    }
+                                    ResolvedSlot::NestedObject { .. } => {}
+                                }
+                            }
+                            ReadDep::Impl(dp) => {
+                                let target = obj.slots.get(dp).ok_or_else(|| {
+                                    ObjError::MissingDependency {
+                                        from: path.clone(),
+                                        missing: dp.clone(),
+                                    }
+                                })?;
+                                match target {
+                                    ResolvedSlot::Term {
+                                        contract: ct,
+                                        layers: dep_layers,
+                                        ..
+                                    } => {
+                                        let body = elaborate_layers(dp, dep_layers);
+                                        local_env.insert_transparent(
+                                            dp.to_dotted(),
+                                            ct.clone(),
+                                            body,
+                                        );
+                                    }
+                                    ResolvedSlot::Abstract { contract: ct, .. } => {
+                                        local_env.insert_opaque(dp.to_dotted(), ct.clone());
+                                    }
+                                    ResolvedSlot::NestedObject { .. } => {}
+                                }
+                            }
+                            ReadDep::BaseInterface(_) | ReadDep::BaseImpl(_) => {}
+                        }
+                    }
+
+                    check(&local_env, &layer.term, &layer.contract).map_err(|err| {
+                        ObjError::KernelCheckFailed {
+                            slot: path.clone(),
+                            err,
+                        }
+                    })?;
+
+                    cache.verified_facts.insert(fact_key);
+                    *checked_slots += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inspect a single slot's exact blast radius: all slots in `obj` whose footprint
+/// references `target` (either via `Interface` or `Impl`).
+pub fn blast_radius(obj: &ResolvedObject, target: &SlotPath) -> (Vec<SlotPath>, Vec<SlotPath>) {
+    let mut iface_dependents = Vec::new();
+    let mut impl_dependents = Vec::new();
+    for (p, slot) in &obj.slots {
+        if let ResolvedSlot::Term { .. } = slot {
+            for d in slot.all_deps() {
+                match d {
+                    ReadDep::Interface(dp) if dp == target => iface_dependents.push(p.clone()),
+                    ReadDep::Impl(dp) if dp == target => impl_dependents.push(p.clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (iface_dependents, impl_dependents)
+}

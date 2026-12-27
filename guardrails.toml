@@ -1,0 +1,47 @@
+# Tunable performance, latency, size, and TCB guardrails for `glam`.
+# Edit thresholds here; `scripts/check.sh` reads this file and logs all
+# measurements into the git-ignored `results/metrics.sqlite` history store.
+
+[gates]
+# Single-crate warm `cargo test -p <crate>` (seconds)
+single_crate_target_s = 3.0
+single_crate_max_s = 8.0
+
+# Full workspace fast gate: fmt + clippy + unit tests (seconds)
+fast_gate_target_s = 15.0
+fast_gate_max_s = 30.0
+
+# Per-test and per-mutant hard timeout (seconds) to prevent runaway hangs
+per_test_timeout_s = 5.0
+per_mutant_timeout_s = 1.0
+
+[binary]
+# Core stripped release CLI executable size (bytes)
+core_binary_target_bytes = 5242880   # 5 MiB
+core_binary_max_bytes = 10485760     # 10 MiB
+
+[latency]
+# Cold CLI startup / metadata query (milliseconds)
+cli_cold_max_ms = 15.0
+
+# Incremental single-slot edit check on a 1,000-slot workspace (milliseconds)
+incremental_1k_max_ms = 50.0
+
+# Surgical lazy slice extraction from a 10,000-slot system (milliseconds)
+lazy_slice_10k_max_ms = 100.0
+
+[throughput]
+# Direct-style emission budget (CPU instructions per emitted op)
+max_instructions_per_op = 200.0
+
+# Max allowed scaling ratio when doubling input size (n -> 2n) for <= O(n log n) passes
+# (2.0 is linear; 2.6 leaves generous margin for log factors and small-n noise)
+max_doubling_ratio = 2.6
+
+[tcb]
+# Source LOC cap (non-blank, non-comment lines) for `glam-kernel`
+kernel_max_loc = 2500
+
+[drift]
+# Warn when a metric regresses by more than this percentage vs. its recorded baseline
+warn_regression_pct = 15.0
