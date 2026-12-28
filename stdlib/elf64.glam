@@ -1,0 +1,82 @@
+; Shared pure-glam Linux ELF64 executable container (`std/elf64`).
+; Inherited via `(add-parent @<elf64-spec-hash>)` by both `x86-64` and `RV64I` targets.
+(tx (author "glam-stdlib")
+    (message "Author shared pure-glam std/elf64 executable container")
+
+  ; Abstract architecture & machine-code payload slots filled by ISA targets
+  (abstract elf.e_machine : U16)
+  (abstract elf.payload   : Bytes)
+
+  ; Overridable virtual load address (must be 4096-byte page aligned)
+  (default elf.base_vaddr : U64 = 0x400000)
+  (default elf.entry_off  : U64 = 120)
+  (introduce elf.entry_vaddr : U64 =
+    (add.u64 self.elf.base_vaddr self.elf.entry_off))
+  (introduce elf.total_size : U64 =
+    (add.u64 self.elf.entry_off (bytes-len self.elf.payload)))
+
+  ; 64-byte ELF64 header (ET_EXEC=2, EV_CURRENT=1, 1 PT_LOAD phdr at offset 64)
+  (introduce elf.header_bytes : Bytes =
+    (let (1 h : Bytes) #x"7f454c46020101000000000000000000"
+      (seq (&h : Bytes)
+        (bytes-push-u16 2u16)                  ; e_type = ET_EXEC
+        (bytes-push-u16 self.elf.e_machine)    ; e_machine = EM_X86_64 (62) | EM_RISCV (243)
+        (bytes-push-u32 1u32)                  ; e_version = EV_CURRENT
+        (bytes-push-u64 self.elf.entry_vaddr)  ; e_entry
+        (bytes-push-u64 64)                    ; e_phoff = 64
+        (bytes-push-u64 0)                     ; e_shoff = 0
+        (bytes-push-u32 0u32)                  ; e_flags = 0
+        (bytes-push-u16 64u16)                 ; e_ehsize = 64
+        (bytes-push-u16 56u16)                 ; e_phentsize = 56
+        (bytes-push-u16 1u16)                  ; e_phnum = 1
+        (bytes-push-u16 0u16)                  ; e_shentsize = 0
+        (bytes-push-u16 0u16)                  ; e_shnum = 0
+        (bytes-push-u16 0u16))))               ; e_shstrndx = 0
+
+  ; 56-byte PT_LOAD program header (W^X: PF_R | PF_X = 5, p_align = 4096)
+  (introduce elf.phdr_bytes : Bytes =
+    (let (1 p : Bytes) #x""
+      (seq (&p : Bytes)
+        (bytes-push-u32 1u32)                  ; p_type = PT_LOAD
+        (bytes-push-u32 5u32)                  ; p_flags = PF_R | PF_X (strict W^X)
+        (bytes-push-u64 0)                     ; p_offset = 0
+        (bytes-push-u64 self.elf.base_vaddr)   ; p_vaddr
+        (bytes-push-u64 self.elf.base_vaddr)   ; p_paddr
+        (bytes-push-u64 self.elf.total_size)   ; p_filesz
+        (bytes-push-u64 self.elf.total_size)   ; p_memsz
+        (bytes-push-u64 4096))))               ; p_align = 4096
+
+  ; Complete static ELF64 binary
+  (introduce elf.binary : Bytes =
+    (bytes-concat self.elf.header_bytes self.elf.phdr_bytes self.elf.payload))
+
+  ; Live computed ELF64 metadata & page-alignment proof obligation
+  (introduce elf.META.doc.summary : Str =
+    (str-concat
+      "Pure-glam Linux ELF64 executable (e_machine="
+      (str-from-u64 (cast.u16.u64 self.elf.e_machine))
+      ", entry="
+      (str-from-u64 self.elf.entry_vaddr)
+      ", size="
+      (str-from-u64 self.elf.total_size)
+      " B)"))
+
+  (introduce elf.META.proof.layout : Str =
+    (str-concat
+      "(vcs "
+      "(vc \"elf_base_page_aligned\" (goal (aligned "
+      (str-from-u64 self.elf.base_vaddr)
+      " 4096))) "
+      "(vc \"elf_entry_matches_headers\" (goal (= "
+      (str-from-u64 self.elf.entry_vaddr)
+      " (+ "
+      (str-from-u64 self.elf.base_vaddr)
+      " 120)))) "
+      "(vc \"elf_header_exact_64\" (goal (= "
+      (str-from-u64 (bytes-len self.elf.header_bytes))
+      " 64))) "
+      "(vc \"elf_phdr_exact_56\" (goal (= "
+      (str-from-u64 (bytes-len self.elf.phdr_bytes))
+      " 56))))"))
+
+  (introduce elf.META.tactic.layout : Str = "symbolic-bv64-elf64"))

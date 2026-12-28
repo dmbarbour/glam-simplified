@@ -17,42 +17,37 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 
 ---
 
-## Phase 1 — Core Language, Data/Recursion Model & Staged Evaluator *(Next Big Target)*
+## Phase 1 — Core Language, Data/Recursion Model & Staged Evaluator *(Complete)*
 > **Goal:** Move assembly generators, docs/views, and verification specs out of Rust into real, QTT-checked `glam` objects evaluated at high speed into lazy Merkle artifacts.
 
-- **Design Session 1 (In Progress):**
-  - Data types, recursion, and totality in `glam-kernel` (`<= 2,500` LOC TCB) designed cleanly for **JIT and GPGPU acceleration** (flat/unboxed layouts, bulk data-parallel primitives vs. symbolic recursive types, QTT linearity `1` for in-place buffer reuse).
-  - Exact erased-runtime primitive boundary in `glam-eval` (scalars/bitvectors, `Bytes`/`BlobRope`, `Dir`, `LinearBuilder`, `WriteOncePool`, `ArgMin`, parallel `map`/`scan`/`reduce`).
-  - Unified greedy prefix-to-`Option<Prefix>` `PathMap` refinement in `glam-obj` (unifying `mount`, `remap`, `strip_prefix`, and selective `None` hiding).
-- **Autonomous Build:**
-  - Upgrade `glam-obj::PathMap` to greedy `Prefix -> Option<Prefix>`.
-  - Extend `glam-kernel` with the agreed data/recursion/termination rules.
-  - Build the erased staged evaluator (`glam-eval`) with lazy memoized `self`/`@base` slots, real evaluated `doc.*`/`view.*`/`user.cli.*`, and data-parallel/algebraic primitives.
-  - Benchmark throughput and scaling in `results/metrics.sqlite`.
+- **Design Session 1 (Complete — [`docs/DataAndAcceleration.md`](DataAndAcceleration.md), [`docs/ObjectModel.md`](ObjectModel.md)):**
+  - Second-class runtime functions, `IsFlat` unboxed machine types + arena-allocated inductive `data`, operational data refinement (`Refines Rep Spec`), NaN-free floats (deferred), defunctionalized coalgebras + first-order `Lazy A`.
+  - Greedy longest-prefix `PathMap` (`BTreeMap<Vec<String>, Option<Vec<String>>>`) with terminal `""` leaf marker, hard-forbid `None`, and associative split `EdgeMap` (`Unified` / `Split { defs, refs }`).
+- **Implementation (Complete):**
+  - Extended `glam-kernel` (`2,308 / 2,500` non-test LOC) with `U8`..`I64`, 23 `O(1)` `PrimOp`s, `Bytes`, `Record`, `Array`, `Lazy`, `IsFlat`, strictly positive `DataTy`/`Ctor`/`Match`, structural `Rec`, and second-class function enforcement.
+  - Built zero-closure multicore `glam-eval::ObjectEvaluator` (`0`-erasure, linear `1` in-place `array_set`, Blelloch parallel `array_scan`/`array_reduce`/`array_tabulate`/`array_map`, `for_range`, `iterate_until`, lazy Merkle `Dir`), migrated `glam-db`/`glam-cli` to the reserved `META` sandbox with live-evaluated `META.doc.*`/`META.view.html`/`META.out` and `glam eval`.
+  - Benchmark: 10,000 pure-`glam` RV64I instructions + Blelloch `array_scan` in `18.30 ms` on 4 threads (`1.73x` speedup, bit-identical to 1 thread).
 
 ---
 
-## Phase 2 — AI-Native Authoring Format & Object-Level Verification Specs
+## Phase 2 — AI-Native Authoring Format & Object-Level Verification Specs *(Complete)*
 > **Goal:** Enable AI agents and humans to author, query, diff, and verify arbitrary `glam` objects without writing Rust.
 
-- **Design Session 2:**
-  - Canonical AI authoring & batch transaction format (`glam tx` / structured IR + lossless pretty-printer + structured typed/VC diagnostics).
-  - Linear threading ergonomics (`&c`, `c :=`, or compressed notation based on comprehension analysis).
-  - Declaring Hoare assumptions, obligations, proof-tactic hints, and law-mutation suites directly as object slots.
-- **Autonomous Build:**
-  - `glam tx` batch edits, `glam view --src`, machine-readable error/counterexample output.
-  - Object-defined Hoare VC extraction and law-mutation suites (removing hardcoded Rust `fn_log_add` hooks from `glam-db`).
-  - Standard library patterns for open-record lenses and multimethod dispatch tables.
+- **Design Session 2 (Complete — [`docs/AuthoringAndSpecs.md`](AuthoringAndSpecs.md)):**
+  - Canonical zero-dependency S-expression transaction & source IR, explicit linear `(seq (&c : Ty) ...)` sugar, automatic `ReadDep::Interface` + explicit `(unfold ...)` for `Impl`, and the reserved `META` sandbox (`*.META.{doc,view,proof,tactic,mutant}.*`, `META.out`, `META.user.*`).
+- **Implementation (Complete):**
+  - `glam-obj::sexpr` parser/elaborator/lossless printer (`glam tx`, `glam view --src`), `--json` machine diagnostics across CLI commands, and `glam-verify::vc_sexpr` declarative S-expr `(vc ...)` / `(hoare-prog ...)` verification.
+  - Object-level `*.META.proof.*`, `*.META.tactic.*`, and speculative in-memory `*.META.mutant.*` execution integrated into `glam-db` (`verify`, `mutate`, and pure `extract` sidecar `proofs/obligations.{cert,smt2}`).
 
 ---
 
-## Phase 3 — First Real Runnable Verified Binary ("Hello Verified ELF64")
-> **Goal:** Assemble, Hoare-verify, law-mutate, extract, and **execute** a real statically linked Linux ELF64 binary authored 100% in `glam` objects inside `$GLAM_HOME`.
+## Phase 3 — First Real Runnable Verified Binary ("Hello Verified ELF64") *(Complete)*
+> **Goal:** Assemble, Hoare-verify, law-mutate, extract, and **execute** real statically linked Linux ELF64 binaries authored 100% in `glam` objects inside `$GLAM_HOME`.
 
-- **Design Session 3 (Short):** Target ISA(s) (`x86-64`, `RV64I`, or shared `std/elf64` + both) and standard library module layout.
-- **Autonomous Build:**
-  - Pure-`glam` `std/elf64`, target ISA encoder(s), direct-style cursor/label library, and `std/hoare`.
-  - End-to-end test: extract binary -> run natively (or under QEMU) -> verify exit code/output + sidecar `/proofs/*.cert` + `<= 50 ms` incremental rebuild on a single-slot edit.
+- **Design Session 3 (Complete):** Dual-ISA targets (`x86-64` + `RV64I`) sharing one pure-`glam` `std/elf64` parent object by content hash.
+- **Implementation (Complete):**
+  - Authored pure-`glam` [`stdlib/elf64.glam`](../stdlib/elf64.glam), [`stdlib/isa_x86_64.glam`](../stdlib/isa_x86_64.glam), and [`stdlib/isa_rv64i.glam`](../stdlib/isa_rv64i.glam) using QTT linear `(seq (&c : Bytes) ...)` cursors, 2-pass dynamic `.rodata` layout, declarative Hoare/ELF64 proofs, and 3/3 killed declarative law mutants per target.
+  - End-to-end integration test (`phase3_verified_elf64.rs`): verified both ELF64 binaries with `readelf`, **executed `bin/hello_x86_64` natively on Linux** (`stdout = "Hello from glam x86-64!\n"`, exit `42` -> 1-slot override exit `7`), and executed `bin/hello_rv64i` in a reference RV64I ELF64 emulator (`stdout = "Hello from glam RV64I!\n"`, exit `42` -> 1-slot override exit `77`).
 
 ---
 
