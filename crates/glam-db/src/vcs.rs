@@ -14,11 +14,13 @@ use glam_hash::{
 use glam_kernel::{Env, Term};
 use glam_obj::{
     CheckCache, CheckReport, ClauseKind, ParentEdge, ReadDep, ResolvedObject, ResolvedSlot,
-    SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, check_object, resolve_object,
+    SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, check_object,
+    parse_delta_sexpr, resolve_object,
 };
 use glam_verify::{
-    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, VerifyCache,
-    VerifyReport, build_fn_log_add, package_pcc_dir, run_law_mutations, verify_vc_set,
+    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, Pred, VCSet,
+    VerificationCondition, VerifyCache, VerifyReport, build_fn_log_add, package_pcc_dir,
+    parse_vc_spec, run_law_mutations, verify_vc_set,
 };
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
@@ -110,6 +112,105 @@ pub fn is_doc_or_view_meta(path: &SlotPath) -> bool {
         }
     }
     false
+}
+
+/// Match `<prefix>.META.<category>.<name>` (including root `META.<category>.<name>`).
+pub fn match_meta_slot(path: &SlotPath, category: &str) -> Option<(Vec<String>, String)> {
+    let segs = &path.0;
+    for i in 0..segs.len() {
+        if segs[i] == "META"
+            && segs.get(i + 1).map(String::as_str) == Some(category)
+            && i + 2 < segs.len()
+        {
+            let prefix = segs[..i].to_vec();
+            let rest = segs[i + 2..].join(".");
+            return Some((prefix, rest));
+        }
+    }
+    None
+}
+
+/// Evaluate all declarative `*.META.proof.*` slots on `obj` into a unified `VCSet`
+/// (alongside any matching `*.META.tactic.*` guidance hints).
+pub fn collect_object_vcs(
+    obj: &ResolvedObject,
+) -> Result<(VCSet, BTreeMap<String, String>, usize), DbError> {
+    let ev = ObjectEvaluator::new(
+        obj.clone(),
+        EvalConfig {
+            max_steps: 2_000_000,
+            threads: 1,
+            par_threshold: usize::MAX,
+        },
+    );
+    let mut vcs = VCSet::new();
+    let mut tactics = BTreeMap::new();
+    let mut proof_slots = 0usize;
+
+    for (path, slot) in &obj.slots {
+        let Some((prefix, name)) = match_meta_slot(path, "proof") else {
+            continue;
+        };
+        proof_slots += 1;
+        // Check for optional sibling `<prefix>.META.tactic.<name>`.
+        let mut tac_segs = prefix;
+        tac_segs.push("META".into());
+        tac_segs.push("tactic".into());
+        tac_segs.extend(name.split('.').map(String::from));
+        let tac_path = SlotPath(tac_segs);
+        if obj.slots.contains_key(&tac_path)
+            && let Ok(Value::Str(tac_s)) = ev.eval_slot(&tac_path)
+        {
+            tactics.insert(path.to_dotted(), tac_s);
+        }
+
+        match slot {
+            ResolvedSlot::Term {
+                contract: Term::Prop | Term::Eq { .. },
+                ..
+            } => {
+                // Already kernel-checked by QTT (`check_object`); record a kernel-certified VC.
+                vcs.push(VerificationCondition::new(
+                    format!("qtt::{}", path.to_dotted()),
+                    vec![],
+                    Pred::True,
+                ));
+            }
+            ResolvedSlot::Term {
+                contract: Term::StrTy,
+                ..
+            } => {
+                let val = ev
+                    .eval_slot(path)
+                    .map_err(|e| DbError::ProofVerificationFailed {
+                        goal: path.to_dotted(),
+                        reason: format!("failed evaluating proof spec: {e}"),
+                    })?;
+                let Value::Str(spec_src) = val else {
+                    return Err(DbError::ProofVerificationFailed {
+                        goal: path.to_dotted(),
+                        reason: "proof slot did not evaluate to Str".into(),
+                    });
+                };
+                let parsed =
+                    parse_vc_spec(&spec_src).map_err(|e| DbError::ProofVerificationFailed {
+                        goal: path.to_dotted(),
+                        reason: e,
+                    })?;
+                for (_, vc) in parsed.iter() {
+                    vcs.push(vc.clone());
+                }
+            }
+            _ => {
+                return Err(DbError::ProofVerificationFailed {
+                    goal: path.to_dotted(),
+                    reason: "META.proof.* slot must have contract Str (S-expr VC spec) or Prop/Eq"
+                        .into(),
+                });
+            }
+        }
+    }
+    Ok((vcs, tactics, proof_slots))
 }
 
 /// Policy governing transactional `land_draft`.
@@ -649,9 +750,10 @@ impl GlamDb {
             .map_err(|e| DbError::InvalidInput(format!("eval {}: {e}", path.to_dotted())))
     }
 
-    /// Verify Scenario A's BV64 Hoare VCs for `commit_hash`, backed by `cache.sqlite`
-    /// (ONLY reusing `VerifiedLocally` / `TrustedExternally` certs, never `UnverifiedCandidate`),
-    /// and store `NodeKind::Witness` envelopes in `durable.sqlite`.
+    /// Verify all object-declared `*.META.proof.*` obligations (and Scenario A `fn_log_add`
+    /// Hoare VCs when present), backed by `cache.sqlite` (ONLY reusing `VerifiedLocally` /
+    /// `TrustedExternally` certs, never `UnverifiedCandidate`), and store `NodeKind::Witness`
+    /// envelopes in `durable.sqlite`.
     pub fn verify_commit_hoare(
         &self,
         commit_hash: &ContentHash,
@@ -659,15 +761,29 @@ impl GlamDb {
     ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
         let obj = self.resolve_commit(commit_hash)?;
         let stack_align = Self::resolved_stack_align(&obj);
-        if !stack_align.is_power_of_two() || stack_align < 16 {
+
+        let (mut all_vcs, tactics, proof_slot_count) = collect_object_vcs(&obj)?;
+
+        // If Scenario A's `fn_log_add` is present, also include its full branch/splice Hoare VCs.
+        if obj.slots.contains_key(&SlotPath::single("fn_log_add")) {
+            if !stack_align.is_power_of_two() || stack_align < 16 {
+                return Err(DbError::ProofVerificationFailed {
+                    goal: "abi.stack_align".into(),
+                    reason: format!(
+                        "abi.stack_align={stack_align} violates RV64I ABI (>= 16 and power of two)"
+                    ),
+                });
+            }
+            let (frag, _pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
+            for (_, vc) in frag.vcs.iter() {
+                all_vcs.push(vc.clone());
+            }
+        } else if proof_slot_count == 0 {
             return Err(DbError::ProofVerificationFailed {
-                goal: "abi.stack_align".into(),
-                reason: format!(
-                    "abi.stack_align={stack_align} violates RV64I ABI (>= 16 and power of two)"
-                ),
+                goal: "META.proof.*".into(),
+                reason: "object declares no *.META.proof.* slots to verify".into(),
             });
         }
-        let (frag, _pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
 
         let mut verify_cache = VerifyCache::new();
         for c in self.backend.load_verified_proof_certs()? {
@@ -675,11 +791,21 @@ impl GlamDb {
         }
 
         let solver = BuiltInSymbolicSolver;
-        let report = verify_vc_set(&solver, &mut verify_cache, &frag.vcs)
+        let mut report = verify_vc_set(&solver, &mut verify_cache, &all_vcs)
             .map_err(|(goal, reason)| DbError::ProofVerificationFailed { goal, reason })?;
 
+        let tactic_tag = if tactics.is_empty() {
+            String::new()
+        } else {
+            let pairs: Vec<String> = tactics.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!(" [tactics: {}]", pairs.join(", "))
+        };
+
         let mut witness_hashes = Vec::new();
-        for cert in &report.certificates {
+        for cert in &mut report.certificates {
+            if !tactic_tag.is_empty() && !cert.witness_trace.contains("[tactics:") {
+                cert.witness_trace.push_str(&tactic_tag);
+            }
             self.backend.put_proof_cert(&StoredProofCert {
                 goal_hash: cert.goal_hash,
                 checker_ver: CHECKER_VERSION.into(),
@@ -690,14 +816,14 @@ impl GlamDb {
                 project: project.to_string(),
             })?;
         }
-        for (gh, vc) in frag.vcs.iter() {
+        for (gh, vc) in all_vcs.iter() {
             if let Some(cert) = verify_cache.get_cert(gh) {
                 let wit_env = pack_witness_envelope(
                     &WitnessPayload {
                         vc: vc.clone(),
                         claimed_goal: *gh,
                         backend: cert.backend.clone(),
-                        witness_trace: cert.witness_trace.clone(),
+                        witness_trace: format!("{}{}", cert.witness_trace, tactic_tag),
                     },
                     HashAlg::Blake3_256,
                 );
@@ -709,17 +835,21 @@ impl GlamDb {
     }
 
     /// Run built-in timeout-guarded law mutation testing backed by `cache.sqlite`.
+    /// Executes all object-declared `*.META.mutant.*` declarative `SpecDelta`s speculatively
+    /// in memory against QTT `check_object` + `*.META.proof.*` (plus Scenario A mutants if present).
     pub fn mutate_commit_laws(
         &self,
         commit_hash: &ContentHash,
         project: &str,
         per_mutant_timeout: Duration,
     ) -> Result<MutationReport, DbError> {
+        let commit = self.get_commit(commit_hash)?;
+        let (base_store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
         let obj = self.resolve_commit(commit_hash)?;
         let align = Self::resolved_stack_align(&obj);
 
         let mut law_h = GoalHash::hasher();
-        law_h.write_str("fn_log_add_hoare_laws").write_u64(align);
+        law_h.write_digest(root_sh.digest()).write_u64(align);
         let law_hash = GoalHash::from_digest(law_h.finish());
 
         let mut mut_cache = MutationCache::new();
@@ -733,34 +863,91 @@ impl GlamDb {
             })
             .collect();
 
-        let mutants = vec![
-            LawMutant::new("forget_restore_s0", law_hash, "m1_s0", move || {
-                let (frag, _) = build_fn_log_add(align, FnLogAddBug::ForgetRestoreS0);
-                let mut c = VerifyCache::new();
-                verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
-                    .map(|_| ())
-                    .map_err(|(n, r)| format!("{n}: {r}"))
-            }),
-            LawMutant::new("misaligned_stack_frame", law_hash, "m2_align", move || {
-                let (frag, _) = build_fn_log_add(align, FnLogAddBug::MisalignedFrame);
-                let mut c = VerifyCache::new();
-                verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
-                    .map(|_| ())
-                    .map_err(|(n, r)| format!("{n}: {r}"))
-            }),
-            LawMutant::new("off_by_one_return", law_hash, "m3_ret", move || {
-                let (frag, _) = build_fn_log_add(align, FnLogAddBug::OffByOneReturn);
-                let mut c = VerifyCache::new();
-                verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
-                    .map(|_| ())
-                    .map_err(|(n, r)| format!("{n}: {r}"))
-            }),
-            LawMutant::new("infinite_loop_guard", law_hash, "m4_loop", || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(5));
+        let ev = ObjectEvaluator::new(
+            obj.clone(),
+            EvalConfig {
+                max_steps: VIEW_EVAL_MAX_STEPS,
+                threads: 1,
+                par_threshold: usize::MAX,
+            },
+        );
+        let mut mutants: Vec<LawMutant> = Vec::new();
+        let has_fn_log_add = obj.slots.contains_key(&SlotPath::single("fn_log_add"));
+
+        // 1. Collect all declarative `*.META.mutant.*` slots on the object!
+        for path in obj.slots.keys() {
+            let Some((_, mname)) = match_meta_slot(path, "mutant") else {
+                continue;
+            };
+            let Ok(Value::Str(delta_src)) = ev.eval_slot(path) else {
+                continue;
+            };
+            let delta = parse_delta_sexpr(&delta_src).map_err(|e| {
+                DbError::InvalidInput(format!("invalid mutant '{}': {e}", path.to_dotted()))
+            })?;
+            let store_clone = base_store.clone();
+            let mutant_id = format!("meta:{}:{}", path.to_dotted(), delta_src);
+            mutants.push(LawMutant::new(mname, law_hash, &mutant_id, move || {
+                let mut st = store_clone.clone();
+                let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(root_sh));
+                child.parents.extend(delta.add_parents.iter().cloned());
+                child.clauses.extend(delta.clauses.iter().cloned());
+                let mroot = st.insert(child);
+
+                let mut chk_cache = CheckCache::new();
+                let rep = check_object(&mut st, &mut chk_cache, &default_kernel_env(), mroot)
+                    .map_err(|e| format!("killed by QTT kernel: {e}"))?;
+
+                let (mut vcs, _, _) =
+                    collect_object_vcs(&rep.resolved).map_err(|e| format!("killed: {e}"))?;
+                if has_fn_log_add {
+                    let ma = Self::resolved_stack_align(&rep.resolved);
+                    if !ma.is_power_of_two() || ma < 16 {
+                        return Err(format!("killed by ABI alignment invariant (align={ma})"));
+                    }
+                    let (frag, _) = build_fn_log_add(ma, FnLogAddBug::None);
+                    for (_, vc) in frag.vcs.iter() {
+                        vcs.push(vc.clone());
+                    }
                 }
-            }),
-        ];
+                let mut vcache = VerifyCache::new();
+                verify_vc_set(&BuiltInSymbolicSolver, &mut vcache, &vcs)
+                    .map(|_| ())
+                    .map_err(|(n, r)| format!("killed by VC {n}: {r}"))
+            }));
+        }
+
+        // 2. Include Scenario A built-in mutants when `fn_log_add` is present.
+        if has_fn_log_add {
+            mutants.extend([
+                LawMutant::new("forget_restore_s0", law_hash, "m1_s0", move || {
+                    let (frag, _) = build_fn_log_add(align, FnLogAddBug::ForgetRestoreS0);
+                    let mut c = VerifyCache::new();
+                    verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
+                        .map(|_| ())
+                        .map_err(|(n, r)| format!("{n}: {r}"))
+                }),
+                LawMutant::new("misaligned_stack_frame", law_hash, "m2_align", move || {
+                    let (frag, _) = build_fn_log_add(align, FnLogAddBug::MisalignedFrame);
+                    let mut c = VerifyCache::new();
+                    verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
+                        .map(|_| ())
+                        .map_err(|(n, r)| format!("{n}: {r}"))
+                }),
+                LawMutant::new("off_by_one_return", law_hash, "m3_ret", move || {
+                    let (frag, _) = build_fn_log_add(align, FnLogAddBug::OffByOneReturn);
+                    let mut c = VerifyCache::new();
+                    verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
+                        .map(|_| ())
+                        .map_err(|(n, r)| format!("{n}: {r}"))
+                }),
+                LawMutant::new("infinite_loop_guard", law_hash, "m4_loop", || {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }),
+            ]);
+        }
 
         let report = run_law_mutations(mutants, &mut mut_cache, per_mutant_timeout);
         for (h, outcome) in mut_cache.iter_verdicts() {
@@ -857,6 +1044,43 @@ impl GlamDb {
             }
         }
 
+        // 3. If pure-glam `META.proof.*` obligations exist (without Scenario A's hardcoded
+        //    `fn_log_add`), verify them and write sidecar `proofs/obligations.{cert,smt2}`!
+        if !obj.slots.contains_key(&SlotPath::single("fn_log_add"))
+            && let Some(art_hash) = primary_hash
+        {
+            let (vcs, _, count) = collect_object_vcs(&obj)?;
+            if count > 0 {
+                let (rep, _, _) = self.verify_commit_hoare(commit_hash, project)?;
+                let mut cert_txt = format!("artifact_blake3={art_hash}\n");
+                for c in &rep.certificates {
+                    cert_txt.push_str(&format!(
+                        "cert goal={} backend={} trace={}\n",
+                        c.goal_hash, c.backend, c.witness_trace
+                    ));
+                }
+                let mut smt_txt = String::new();
+                for (_, vc) in vcs.iter() {
+                    smt_txt.push_str(&vc.to_smt2_query());
+                    smt_txt.push('\n');
+                }
+                for (rel_path, content) in [
+                    ("proofs/obligations.cert", cert_txt.into_bytes()),
+                    ("proofs/obligations.smt2", smt_txt.into_bytes()),
+                ] {
+                    let blob = glam_eval::BlobRope::from_bytes(content.clone());
+                    self.backend
+                        .put_artifact_blob(blob.content_hash(), project, &content)?;
+                    let dest = out_dir.join(rel_path);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&dest, &content)?;
+                    written.push(dest);
+                }
+            }
+        }
+
         let hash = primary_hash.ok_or_else(|| {
             DbError::InvalidInput("object defines neither META.out nor fn_log_add".into())
         })?;
@@ -866,6 +1090,36 @@ impl GlamDb {
     // =========================================================================
     // Transactional Edits & 3-Tier Multi-Agent OCC Landing
     // =========================================================================
+
+    /// Apply a structural `SpecDelta` onto `(project, ref_name)`, optionally verifying an
+    /// explicit `expect_base` commit hash precondition (CAS), recording exact `read_set`
+    /// and `write_set`, checking incrementally, and atomically advancing `(project, ref_name)`.
+    pub fn commit_delta_on_ref_expect_base(
+        &self,
+        project: &str,
+        ref_name: &str,
+        expect_base: Option<&ContentHash>,
+        delta: SpecDelta,
+        author: &str,
+        message: &str,
+    ) -> Result<ContentHash, DbError> {
+        let ref_entry =
+            self.backend
+                .get_ref(project, ref_name)?
+                .ok_or_else(|| DbError::UnknownRef {
+                    project: project.to_string(),
+                    ref_name: ref_name.to_string(),
+                })?;
+        if let Some(exp) = expect_base
+            && &ref_entry.commit_hash != exp
+        {
+            return Err(DbError::CasConflict {
+                project: project.to_string(),
+                ref_name: ref_name.to_string(),
+            });
+        }
+        self.commit_delta_on_ref(project, ref_name, delta, author, message)
+    }
 
     /// Apply a structural `SpecDelta` onto `(project, ref_name)`, record exact `read_set`
     /// and `write_set`, check incrementally, and atomically CAS-advance `(project, ref_name)`.

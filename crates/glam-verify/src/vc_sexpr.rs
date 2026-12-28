@@ -1,0 +1,478 @@
+//! Declarative S-expression parser for object-level `*.META.proof.*` verification
+//! obligations (`VC` / `VCSet` / symbolic `hoare-prog`), keeping `glam-verify`
+//! zero-dependency while letting pure-`glam` objects declare arbitrary BV64 Hoare specs!
+//!
+//! Supported forms (evaluated live from `<slot>.META.proof.<name> : Str`):
+//! - `(vc "name" (assume <pred> ...) (goal <pred>))`
+//! - `(vcs (vc ...) ...)`
+//! - `(hoare-prog "name" (align <u64>) (pre <pred> ...) (ops <op> ...) (post <pred> ...))`
+//!   where `<op>` symbolically executes on a 64-bit register+stack `SymState`:
+//!   - `(addi rd rs imm)` — `rd := rs + imm`
+//!   - `(add rd rs1 rs2)` — `rd := rs1 + rs2`
+//!   - `(sub rd rs1 rs2)` — `rd := rs1 - rs2`
+//!   - `(mv rd rs)` — `rd := rs`
+//!   - `(mov64 rd imm)` — `rd := imm`
+//!   - `(sd rs2 rs1 off)` — `mem[rs1 + off] := rs2`
+//!   - `(ld rd rs1 off)` — `rd := mem[rs1 + off]`
+//!   - `(pool rd key)` — `rd := PoolAddr(key)`
+//!   - `(assert-aligned rs align)` — emits alignment VC at this program point
+//!   - `(assert-eq expr1 expr2)` — emits equality VC at this program point
+//!   - `(assert-ne expr1 expr2)` — emits inequality VC at this program point
+
+use std::collections::BTreeMap;
+
+use glam_obj::sexpr::{Sexpr, parse_sexprs};
+
+use crate::vc::{Pred, SymExpr, VCSet, VerificationCondition};
+
+/// Parse one or more declarative S-expr VCs / Hoare programs into a `VCSet`.
+pub fn parse_vc_spec(src: &str) -> Result<VCSet, String> {
+    let forms = parse_sexprs(src).map_err(|e| format!("vc_sexpr parse error: {e}"))?;
+    if forms.is_empty() {
+        return Err("empty proof obligation spec".into());
+    }
+    let mut set = VCSet::new();
+    for form in &forms {
+        eval_vc_form(form, &mut set)?;
+    }
+    Ok(set)
+}
+
+fn eval_vc_form(form: &Sexpr, out: &mut VCSet) -> Result<(), String> {
+    let Sexpr::List(items) = form else {
+        return Err("VC spec must be a list `(vc ...)` / `(vcs ...)` / `(hoare-prog ...)`".into());
+    };
+    let head = atom_of(items.first(), "VC form head")?;
+    match head {
+        "vc" => {
+            let vc = parse_single_vc(&items[1..])?;
+            out.push(vc);
+            Ok(())
+        }
+        "vcs" => {
+            for sub in &items[1..] {
+                eval_vc_form(sub, out)?;
+            }
+            Ok(())
+        }
+        "hoare-prog" => eval_hoare_prog(&items[1..], out),
+        other => Err(format!("unknown proof spec form '{other}'")),
+    }
+}
+
+fn parse_single_vc(args: &[Sexpr]) -> Result<VerificationCondition, String> {
+    if args.is_empty() {
+        return Err("`vc` requires a name".into());
+    }
+    let name = str_or_atom(&args[0], "vc name")?;
+    let mut assumptions = Vec::new();
+    let mut goal: Option<Pred> = None;
+    for item in &args[1..] {
+        let Sexpr::List(parts) = item else {
+            return Err("`vc` body expects `(assume ...)` and `(goal ...)`".into());
+        };
+        match atom_of(parts.first(), "vc clause")? {
+            "assume" => {
+                for p in &parts[1..] {
+                    assumptions.push(parse_pred(p, None)?);
+                }
+            }
+            "goal" => {
+                if parts.len() != 2 {
+                    return Err("`goal` expects exactly 1 predicate".into());
+                }
+                goal = Some(parse_pred(&parts[1], None)?);
+            }
+            other => return Err(format!("unknown `vc` clause '{other}'")),
+        }
+    }
+    let goal = goal.ok_or_else(|| format!("vc '{name}' missing `(goal ...)`"))?;
+    Ok(VerificationCondition::new(name, assumptions, goal))
+}
+
+/// Symbolic machine state for declarative `(hoare-prog ...)` execution (supports both
+/// RV64I and x86-64 register conventions via clean numeric register indices `0..=31`).
+struct ProgState {
+    regs: BTreeMap<u8, SymExpr>,
+    mem: BTreeMap<SymExpr, SymExpr>,
+}
+
+impl ProgState {
+    fn new() -> Self {
+        Self {
+            regs: BTreeMap::new(),
+            mem: BTreeMap::new(),
+        }
+    }
+
+    fn get_reg(&self, r: u8) -> SymExpr {
+        self.regs.get(&r).cloned().unwrap_or(SymExpr::InitReg(r))
+    }
+
+    fn set_reg(&mut self, r: u8, v: SymExpr) {
+        self.regs.insert(r, v.simplify());
+    }
+}
+
+fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("`hoare-prog` requires a name".into());
+    }
+    let prog_name = str_or_atom(&args[0], "hoare-prog name")?;
+    let mut assumptions = Vec::new();
+    let mut ops_list: Vec<&Sexpr> = Vec::new();
+    let mut post_list: Vec<&Sexpr> = Vec::new();
+
+    for clause in &args[1..] {
+        let Sexpr::List(parts) = clause else {
+            return Err("`hoare-prog` clause must be a list".into());
+        };
+        match atom_of(parts.first(), "hoare-prog clause")? {
+            "align" => {
+                if parts.len() != 2 {
+                    return Err("`align` expects 1 u64".into());
+                }
+                let a = parse_u64_sexpr(&parts[1])?;
+                // Automatically emit an ABI power-of-two / >=16 check if caller passes `align`!
+                let valid = a >= 16 && a.is_power_of_two();
+                out.push(VerificationCondition::new(
+                    format!("{prog_name}::abi_align_valid"),
+                    vec![],
+                    if valid { Pred::True } else { Pred::False },
+                ));
+                // Default entry SP alignment assumption (reg 2 = RV64 sp / reg 4 = x86 rsp).
+                assumptions.push(Pred::aligned(SymExpr::InitReg(2), a));
+                assumptions.push(Pred::aligned(SymExpr::InitReg(4), a));
+            }
+            "pre" => {
+                for p in &parts[1..] {
+                    assumptions.push(parse_pred(p, None)?);
+                }
+            }
+            "ops" => {
+                ops_list.extend(&parts[1..]);
+            }
+            "post" => {
+                post_list.extend(&parts[1..]);
+            }
+            other => return Err(format!("unknown `hoare-prog` clause '{other}'")),
+        }
+    }
+
+    let mut st = ProgState::new();
+    let mut assert_idx = 0usize;
+    for op in ops_list {
+        let Sexpr::List(parts) = op else {
+            return Err("`ops` item must be a list".into());
+        };
+        let mnem = atom_of(parts.first(), "op mnemonic")?;
+        match mnem {
+            "addi" => {
+                expect_arity(mnem, parts, 3)?;
+                let rd = parse_reg(&parts[1])?;
+                let rs = parse_reg(&parts[2])?;
+                let imm = parse_i64_sexpr(&parts[3])?;
+                let base = st.get_reg(rs);
+                let val = if imm >= 0 {
+                    SymExpr::bv_add(base, SymExpr::Const(imm as u64))
+                } else {
+                    SymExpr::bv_sub(base, SymExpr::Const(imm.unsigned_abs()))
+                };
+                st.set_reg(rd, val);
+            }
+            "add" => {
+                expect_arity(mnem, parts, 3)?;
+                let rd = parse_reg(&parts[1])?;
+                let rs1 = parse_reg(&parts[2])?;
+                let rs2 = parse_reg(&parts[3])?;
+                let v = SymExpr::bv_add(st.get_reg(rs1), st.get_reg(rs2));
+                st.set_reg(rd, v);
+            }
+            "sub" => {
+                expect_arity(mnem, parts, 3)?;
+                let rd = parse_reg(&parts[1])?;
+                let rs1 = parse_reg(&parts[2])?;
+                let rs2 = parse_reg(&parts[3])?;
+                let v = SymExpr::bv_sub(st.get_reg(rs1), st.get_reg(rs2));
+                st.set_reg(rd, v);
+            }
+            "mv" => {
+                expect_arity(mnem, parts, 2)?;
+                let rd = parse_reg(&parts[1])?;
+                let rs = parse_reg(&parts[2])?;
+                let v = st.get_reg(rs);
+                st.set_reg(rd, v);
+            }
+            "mov64" => {
+                expect_arity(mnem, parts, 2)?;
+                let rd = parse_reg(&parts[1])?;
+                let imm = parse_u64_sexpr(&parts[2])?;
+                st.set_reg(rd, SymExpr::Const(imm));
+            }
+            "pool" => {
+                expect_arity(mnem, parts, 2)?;
+                let rd = parse_reg(&parts[1])?;
+                let key = parse_u64_sexpr(&parts[2])?;
+                st.set_reg(rd, SymExpr::PoolAddr(key));
+            }
+            "sd" | "store64" => {
+                expect_arity(mnem, parts, 3)?;
+                let rs_val = parse_reg(&parts[1])?;
+                let rs_base = parse_reg(&parts[2])?;
+                let off = parse_i64_sexpr(&parts[3])?;
+                let addr = add_signed(st.get_reg(rs_base), off);
+                let val = st.get_reg(rs_val);
+                st.mem.insert(addr, val);
+            }
+            "ld" | "load64" => {
+                expect_arity(mnem, parts, 3)?;
+                let rd = parse_reg(&parts[1])?;
+                let rs_base = parse_reg(&parts[2])?;
+                let off = parse_i64_sexpr(&parts[3])?;
+                let addr = add_signed(st.get_reg(rs_base), off);
+                let val = st
+                    .mem
+                    .get(&addr)
+                    .cloned()
+                    .unwrap_or_else(|| SymExpr::Param(format!("mem[{addr:?}]")));
+                st.set_reg(rd, val);
+            }
+            "assert-aligned" => {
+                expect_arity(mnem, parts, 2)?;
+                let rs = parse_reg(&parts[1])?;
+                let a = parse_u64_sexpr(&parts[2])?;
+                assert_idx += 1;
+                out.push(VerificationCondition::new(
+                    format!("{prog_name}::assert_{assert_idx}_aligned"),
+                    assumptions.clone(),
+                    Pred::aligned(st.get_reg(rs), a),
+                ));
+            }
+            "assert-eq" => {
+                expect_arity(mnem, parts, 2)?;
+                let lhs = parse_expr(&parts[1], Some(&st))?;
+                let rhs = parse_expr(&parts[2], Some(&st))?;
+                assert_idx += 1;
+                out.push(VerificationCondition::new(
+                    format!("{prog_name}::assert_{assert_idx}_eq"),
+                    assumptions.clone(),
+                    Pred::eq(lhs, rhs),
+                ));
+            }
+            "assert-ne" => {
+                expect_arity(mnem, parts, 2)?;
+                let lhs = parse_expr(&parts[1], Some(&st))?;
+                let rhs = parse_expr(&parts[2], Some(&st))?;
+                assert_idx += 1;
+                out.push(VerificationCondition::new(
+                    format!("{prog_name}::assert_{assert_idx}_ne"),
+                    assumptions.clone(),
+                    Pred::ne(lhs, rhs),
+                ));
+            }
+            other => return Err(format!("unknown symbolic op '{other}'")),
+        }
+    }
+
+    for (idx, p) in post_list.iter().enumerate() {
+        let pred = parse_pred(p, Some(&st))?;
+        out.push(VerificationCondition::new(
+            format!("{prog_name}::post_{idx}"),
+            assumptions.clone(),
+            pred,
+        ));
+    }
+    Ok(())
+}
+
+fn parse_pred(s: &Sexpr, st: Option<&ProgState>) -> Result<Pred, String> {
+    match s {
+        Sexpr::Atom(a) if a == "true" => Ok(Pred::True),
+        Sexpr::Atom(a) if a == "false" => Ok(Pred::False),
+        Sexpr::List(parts) => match atom_of(parts.first(), "pred")? {
+            "=" | "eq" => {
+                expect_arity("=", parts, 2)?;
+                Ok(Pred::eq(
+                    parse_expr(&parts[1], st)?,
+                    parse_expr(&parts[2], st)?,
+                ))
+            }
+            "!=" | "ne" => {
+                expect_arity("!=", parts, 2)?;
+                Ok(Pred::ne(
+                    parse_expr(&parts[1], st)?,
+                    parse_expr(&parts[2], st)?,
+                ))
+            }
+            "aligned" => {
+                expect_arity("aligned", parts, 2)?;
+                Ok(Pred::aligned(
+                    parse_expr(&parts[1], st)?,
+                    parse_u64_sexpr(&parts[2])?,
+                ))
+            }
+            "and" => {
+                let mut subs = Vec::with_capacity(parts.len() - 1);
+                for p in &parts[1..] {
+                    subs.push(parse_pred(p, st)?);
+                }
+                Ok(Pred::And(subs))
+            }
+            other => Err(format!("unknown predicate '{other}'")),
+        },
+        _ => Err("expected predicate S-expression".into()),
+    }
+}
+
+fn parse_expr(s: &Sexpr, st: Option<&ProgState>) -> Result<SymExpr, String> {
+    match s {
+        Sexpr::Atom(a) => {
+            if let Ok(v) = parse_u64_str(a) {
+                return Ok(SymExpr::Const(v));
+            }
+            // Symbolic register names: `cur.<reg>` reads current `ProgState`, `init.<reg>` reads entry!
+            if let Some(rname) = a.strip_prefix("cur.") {
+                let r = parse_reg_name(rname)?;
+                return Ok(st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r)));
+            }
+            if let Some(rname) = a.strip_prefix("init.") {
+                let r = parse_reg_name(rname)?;
+                return Ok(SymExpr::InitReg(r));
+            }
+            if let Ok(r) = parse_reg_name(a) {
+                return Ok(st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r)));
+            }
+            Ok(SymExpr::Param(a.clone()))
+        }
+        Sexpr::List(parts) => match atom_of(parts.first(), "sym expr")? {
+            "init" | "reg" => {
+                expect_arity("reg", parts, 1)?;
+                Ok(SymExpr::InitReg(parse_reg(&parts[1])?))
+            }
+            "cur" => {
+                expect_arity("cur", parts, 1)?;
+                let r = parse_reg(&parts[1])?;
+                Ok(st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r)))
+            }
+            "param" => {
+                expect_arity("param", parts, 1)?;
+                Ok(SymExpr::Param(str_or_atom(&parts[1], "param")?))
+            }
+            "pool" => {
+                expect_arity("pool", parts, 1)?;
+                Ok(SymExpr::PoolAddr(parse_u64_sexpr(&parts[1])?))
+            }
+            "+" => {
+                expect_arity("+", parts, 2)?;
+                Ok(SymExpr::bv_add(
+                    parse_expr(&parts[1], st)?,
+                    parse_expr(&parts[2], st)?,
+                ))
+            }
+            "-" => {
+                expect_arity("-", parts, 2)?;
+                Ok(SymExpr::bv_sub(
+                    parse_expr(&parts[1], st)?,
+                    parse_expr(&parts[2], st)?,
+                ))
+            }
+            other => Err(format!("unknown symbolic expr '{other}'")),
+        },
+        _ => Err("expected symbolic expression".into()),
+    }
+}
+
+fn add_signed(base: SymExpr, off: i64) -> SymExpr {
+    if off >= 0 {
+        SymExpr::bv_add(base, SymExpr::Const(off as u64))
+    } else {
+        SymExpr::bv_sub(base, SymExpr::Const(off.unsigned_abs()))
+    }
+}
+
+fn parse_reg(s: &Sexpr) -> Result<u8, String> {
+    let a = atom_of(Some(s), "register")?;
+    parse_reg_name(a)
+}
+
+/// Supports numeric registers (`0..31`), RV64I ABI names (`ra`, `sp`, `s0`, `a0`, `a1`, `t0`),
+/// and x86-64 ABI names (`rax`, `rcx`, `rdx`, `rbx`, `rsp`, `rbp`, `rsi`, `rdi`, `r8`..`r15`).
+fn parse_reg_name(a: &str) -> Result<u8, String> {
+    if let Ok(n) = a.parse::<u8>() {
+        return Ok(n);
+    }
+    match a {
+        // RV64I ABI
+        "zero" | "x0" => Ok(0),
+        "ra" | "x1" => Ok(1),
+        "sp" | "x2" => Ok(2),
+        "t0" | "x5" => Ok(5),
+        "t1" | "x6" => Ok(6),
+        "s0" | "fp" | "x8" => Ok(8),
+        "s1" | "x9" => Ok(9),
+        "a0" | "x10" => Ok(10),
+        "a1" | "x11" => Ok(11),
+        "a2" | "x12" => Ok(12),
+        "a7" | "x17" => Ok(17),
+        // x86-64 ABI (mapped cleanly into 0..15)
+        "rax" => Ok(0),
+        "rcx" => Ok(1),
+        "rdx" => Ok(2),
+        "rbx" => Ok(3),
+        "rsp" => Ok(4),
+        "rbp" => Ok(5),
+        "rsi" => Ok(6),
+        "rdi" => Ok(7),
+        "r8" => Ok(8),
+        "r9" => Ok(9),
+        "r10" => Ok(10),
+        "r11" => Ok(11),
+        "r12" => Ok(12),
+        "r13" => Ok(13),
+        "r14" => Ok(14),
+        "r15" => Ok(15),
+        _ => Err(format!("unknown register '{a}'")),
+    }
+}
+
+fn atom_of<'a>(s: Option<&'a Sexpr>, what: &str) -> Result<&'a str, String> {
+    match s {
+        Some(Sexpr::Atom(a)) => Ok(a.as_str()),
+        _ => Err(format!("expected symbol for {what}")),
+    }
+}
+
+fn str_or_atom(s: &Sexpr, what: &str) -> Result<String, String> {
+    match s {
+        Sexpr::Atom(a) | Sexpr::Str(a) => Ok(a.clone()),
+        _ => Err(format!("expected string/symbol for {what}")),
+    }
+}
+
+fn expect_arity(name: &str, parts: &[Sexpr], args: usize) -> Result<(), String> {
+    if parts.len() != args + 1 {
+        return Err(format!(
+            "`{name}` expects {args} args, got {}",
+            parts.len() - 1
+        ));
+    }
+    Ok(())
+}
+
+fn parse_u64_str(s: &str) -> Result<u64, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        s.parse::<u64>()
+    }
+    .map_err(|_| format!("invalid u64 '{s}'"))
+}
+
+fn parse_u64_sexpr(s: &Sexpr) -> Result<u64, String> {
+    parse_u64_str(atom_of(Some(s), "u64")?)
+}
+
+fn parse_i64_sexpr(s: &Sexpr) -> Result<i64, String> {
+    let a = atom_of(Some(s), "i64")?;
+    a.parse::<i64>().map_err(|_| format!("invalid i64 '{a}'"))
+}

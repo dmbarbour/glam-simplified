@@ -151,6 +151,50 @@ fn multi_process_wal_concurrent_agents_and_full_cli_workflow() {
     assert!(sh_txt.contains("abi.stack_align"));
     assert!(sh_txt.contains("proof_certs (VerifiedLocally)"));
 
+    // Phase 2: `glam tx` via stdin S-expr, `glam view --src`, and `--json` diagnostics!
+    let mut tx_child = Command::new(glam_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["tx", "-", "--into", "head", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn glam tx");
+    {
+        let stdin = tx_child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"(tx (author "ai-agent") (message "tx phase2 test")
+                 (introduce tx_banner : Str = (str-concat "tx-align=" (str-from-u64 self.abi.stack_align))))"#
+        )
+        .unwrap();
+    }
+    let tx_out = tx_child.wait_with_output().expect("wait tx");
+    assert!(
+        tx_out.status.success(),
+        "glam tx failed: {}",
+        String::from_utf8_lossy(&tx_out.stderr)
+    );
+    let tx_json = String::from_utf8_lossy(&tx_out.stdout);
+    assert!(tx_json.contains("\"status\":\"ok\""));
+    assert!(tx_json.contains("\"clauses\":1"));
+
+    let eval_tx = run_glam(&home, &["eval", "head", "tx_banner", "--json"]);
+    assert!(eval_tx.contains("\"value\":\"tx-align=16\""));
+
+    let view_src = run_glam(&home, &["view", "--src", "head", "tx_banner"]);
+    assert!(view_src.contains("(introduce tx_banner : Str ="));
+    assert!(view_src.contains("self.abi.stack_align"));
+
+    let check_json = run_glam(&home, &["check", "head", "--json"]);
+    assert!(check_json.contains("\"status\":\"ok\""));
+    let verify_json = run_glam(&home, &["verify", "head", "--json"]);
+    assert!(verify_json.contains("\"status\":\"verified\""));
+    let diff_json = run_glam(&home, &["diff", "head", "align-32", "--json"]);
+    assert!(diff_json.contains("\"kind\":\"impl-only\""));
+    let query_json = run_glam(&home, &["query", "slots", "head", "--json"]);
+    assert!(query_json.contains("\"path\":\"tx_banner\""));
+
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&import_home);
 }

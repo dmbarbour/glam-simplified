@@ -1,8 +1,9 @@
 //! CLI command dispatcher shared by one-shot `glam` invocations, `user.cli.*` macros,
 //! and the warm interactive `glam shell`.
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,11 +16,12 @@ use glam_hash::ContentHash;
 use glam_kernel::Term;
 use glam_obj::{
     ClauseKind, ResolvedObject, ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta,
-    blast_radius,
+    blast_radius, parse_tx_sexpr, print_resolved_object, print_resolved_slot,
 };
 
 use crate::http_client::{RemoteRefStatus, fetch_remote_ref, pull_cas_wavefront};
 use crate::http_server;
+use crate::json;
 
 #[derive(Clone, Debug)]
 pub struct CliContext {
@@ -48,6 +50,7 @@ pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         "project" => cmd_project(ctx, rest),
         "draft" => cmd_draft(ctx, rest),
         "edit" => cmd_edit(ctx, rest),
+        "tx" => cmd_tx(ctx, rest),
         "land" => cmd_land(ctx, rest),
         "check" => cmd_check(ctx, rest),
         "eval" => cmd_eval(ctx, rest),
@@ -343,12 +346,156 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_tx(ctx: &CliContext, args: &[String]) -> Result<(), String> {
+    let db = open_db(ctx)?;
+    let json_mode = args.iter().any(|a| a == "--json");
+    let mut into_override: Option<String> = None;
+    let mut expect_base_override: Option<String> = None;
+    let mut msg_override: Option<String> = None;
+    let mut author_override: Option<String> = None;
+    let mut source_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            "--into" => {
+                into_override = Some(args.get(i + 1).ok_or("--into requires a ref")?.clone());
+                i += 2;
+            }
+            "--expect-base" => {
+                expect_base_override = Some(
+                    args.get(i + 1)
+                        .ok_or("--expect-base requires a commit hash")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "-m" | "--message" => {
+                msg_override = Some(args.get(i + 1).ok_or("-m requires a message")?.clone());
+                i += 2;
+            }
+            "--author" => {
+                author_override = Some(args.get(i + 1).ok_or("--author requires a name")?.clone());
+                i += 2;
+            }
+            "-e" | "--expr" => {
+                let expr = args
+                    .get(i + 1)
+                    .ok_or("-e requires an S-expression")?
+                    .clone();
+                return exec_tx(
+                    ctx,
+                    &db,
+                    &expr,
+                    into_override,
+                    expect_base_override,
+                    msg_override,
+                    author_override,
+                    json_mode,
+                );
+            }
+            other => {
+                if source_arg.is_none() {
+                    source_arg = Some(other.to_string());
+                    i += 1;
+                } else {
+                    return Err(format!("unexpected tx argument '{other}'"));
+                }
+            }
+        }
+    }
+
+    let raw_src = match source_arg.as_deref() {
+        None | Some("-") => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| e.to_string())?;
+            buf
+        }
+        Some(path) => fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?,
+    };
+
+    exec_tx(
+        ctx,
+        &db,
+        &raw_src,
+        into_override,
+        expect_base_override,
+        msg_override,
+        author_override,
+        json_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_tx(
+    ctx: &CliContext,
+    db: &GlamDb,
+    raw_src: &str,
+    into_override: Option<String>,
+    expect_base_override: Option<String>,
+    msg_override: Option<String>,
+    author_override: Option<String>,
+    json_mode: bool,
+) -> Result<(), String> {
+    let doc = parse_tx_sexpr(raw_src).map_err(|e| format!("tx parse error: {e}"))?;
+    let target = into_override
+        .or(doc.into)
+        .unwrap_or_else(|| "head".to_string());
+    let (proj, ref_name, _) = db
+        .resolve_target(&ctx.project, Some(&target))
+        .map_err(|e| e.to_string())?;
+    let expect_base = match expect_base_override.or(doc.expect_base) {
+        Some(raw) => Some(ContentHash::parse(&raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let author = author_override
+        .or(doc.author)
+        .unwrap_or_else(|| "tx".into());
+    let message = msg_override
+        .or(doc.message)
+        .unwrap_or_else(|| "S-expr transaction".into());
+    let clauses_count = doc.delta.clauses.len();
+    let new_c = db
+        .commit_delta_on_ref_expect_base(
+            &proj,
+            &ref_name,
+            expect_base.as_ref(),
+            doc.delta,
+            &author,
+            &message,
+        )
+        .map_err(|e| e.to_string())?;
+    if json_mode {
+        println!(
+            "{{\"status\":\"ok\",\"project\":{},\"ref\":{},\"commit\":{},\"clauses\":{},\"message\":{}}}",
+            json::escape(&proj),
+            json::escape(&ref_name),
+            json::escape(&new_c.to_uri_string()),
+            clauses_count,
+            json::escape(&message)
+        );
+    } else {
+        println!(
+            "Committed tx {proj}/{ref_name} -> {} ({clauses_count} clauses: {message})",
+            new_c.short_hex()
+        );
+    }
+    Ok(())
+}
+
 fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let draft = args.first().ok_or_else(|| {
-        "usage: glam land <draft> [--into <target-ref>] [--policy auto-rebase|tier1|strict-cas]"
-            .to_string()
-    })?;
+    let json_mode = args.iter().any(|a| a == "--json");
+    let draft = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .ok_or_else(|| {
+            "usage: glam land <draft> [--into <target-ref>] [--policy auto-rebase|tier1|strict-cas] [--json]"
+                .to_string()
+        })?;
     let target = args
         .iter()
         .position(|a| a == "--into")
@@ -372,11 +519,20 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     match outcome {
         LandOutcome::FastForward { new_commit } => {
-            println!(
-                "[fast-forward] {}/{target} -> {}",
-                ctx.project,
-                new_commit.short_hex()
-            );
+            if json_mode {
+                println!(
+                    "{{\"outcome\":\"fast_forward\",\"project\":{},\"target\":{},\"commit\":{}}}",
+                    json::escape(&ctx.project),
+                    json::escape(target),
+                    json::escape(&new_commit.to_uri_string())
+                );
+            } else {
+                println!(
+                    "[fast-forward] {}/{target} -> {}",
+                    ctx.project,
+                    new_commit.short_hex()
+                );
+            }
             Ok(())
         }
         LandOutcome::Tier1Commuted {
@@ -384,12 +540,22 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             rebased_onto,
             reused_proofs,
         } => {
-            println!(
-                "[tier-1 commuted] {}/{target} -> {} (rebased onto {}, proofs_reused={reused_proofs})",
-                ctx.project,
-                new_commit.short_hex(),
-                rebased_onto.short_hex()
-            );
+            if json_mode {
+                println!(
+                    "{{\"outcome\":\"tier1_commuted\",\"project\":{},\"target\":{},\"commit\":{},\"rebased_onto\":{},\"reused_proofs\":{reused_proofs}}}",
+                    json::escape(&ctx.project),
+                    json::escape(target),
+                    json::escape(&new_commit.to_uri_string()),
+                    json::escape(&rebased_onto.to_uri_string())
+                );
+            } else {
+                println!(
+                    "[tier-1 commuted] {}/{target} -> {} (rebased onto {}, proofs_reused={reused_proofs})",
+                    ctx.project,
+                    new_commit.short_hex(),
+                    rebased_onto.short_hex()
+                );
+            }
             Ok(())
         }
         LandOutcome::Tier2Reverified {
@@ -399,13 +565,24 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             rechecked_slots,
         } => {
             let deps: Vec<String> = changed_deps.iter().map(SlotPath::to_dotted).collect();
-            println!(
-                "[tier-2 re-verified] {}/{target} -> {} (onto {}, changed_deps=[{}], rechecked={rechecked_slots})",
-                ctx.project,
-                new_commit.short_hex(),
-                rebased_onto.short_hex(),
-                deps.join(", ")
-            );
+            if json_mode {
+                println!(
+                    "{{\"outcome\":\"tier2_reverified\",\"project\":{},\"target\":{},\"commit\":{},\"rebased_onto\":{},\"changed_deps\":{},\"rechecked_slots\":{rechecked_slots}}}",
+                    json::escape(&ctx.project),
+                    json::escape(target),
+                    json::escape(&new_commit.to_uri_string()),
+                    json::escape(&rebased_onto.to_uri_string()),
+                    json::str_array(&deps)
+                );
+            } else {
+                println!(
+                    "[tier-2 re-verified] {}/{target} -> {} (onto {}, changed_deps=[{}], rechecked={rechecked_slots})",
+                    ctx.project,
+                    new_commit.short_hex(),
+                    rebased_onto.short_hex(),
+                    deps.join(", ")
+                );
+            }
             Ok(())
         }
         LandOutcome::Tier2VerificationFailed {
@@ -414,6 +591,14 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             error,
         } => {
             let deps: Vec<String> = changed_deps.iter().map(SlotPath::to_dotted).collect();
+            if json_mode {
+                println!(
+                    "{{\"outcome\":\"tier2_failed\",\"target_head\":{},\"changed_deps\":{},\"error\":{}}}",
+                    json::escape(&target_head.to_uri_string()),
+                    json::str_array(&deps),
+                    json::escape(&error)
+                );
+            }
             Err(format!(
                 "[tier-2 REJECTED] target={} changed_deps=[{}]: {error}",
                 target_head.short_hex(),
@@ -425,6 +610,25 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             details,
             ..
         } => {
+            if json_mode {
+                let items: Vec<String> = details
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{{\"path\":{},\"base\":{},\"ours\":{},\"theirs\":{}}}",
+                            json::escape(&d.path.to_dotted()),
+                            json::escape(&d.base_repr),
+                            json::escape(&d.ours_repr),
+                            json::escape(&d.theirs_repr)
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"outcome\":\"tier3_conflict\",\"target_head\":{},\"conflicts\":[{}]}}",
+                    json::escape(&target_head.to_uri_string()),
+                    items.join(",")
+                );
+            }
             let mut msg = format!(
                 "[tier-3 WRITE CONFLICT] against target {}:\n",
                 target_head.short_hex()
@@ -437,40 +641,86 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
             Err(msg)
         }
-        LandOutcome::StrictCasMismatch { expected, actual } => Err(format!(
-            "[strict-cas MISMATCH] expected {}, actual {}",
-            expected.short_hex(),
-            actual.short_hex()
-        )),
+        LandOutcome::StrictCasMismatch { expected, actual } => {
+            if json_mode {
+                println!(
+                    "{{\"outcome\":\"strict_cas_mismatch\",\"expected\":{},\"actual\":{}}}",
+                    json::escape(&expected.to_uri_string()),
+                    json::escape(&actual.to_uri_string())
+                );
+            }
+            Err(format!(
+                "[strict-cas MISMATCH] expected {}, actual {}",
+                expected.short_hex(),
+                actual.short_hex()
+            ))
+        }
     }
 }
 
 fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
+    let json_mode = args.iter().any(|a| a == "--json");
+    let target = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(String::as_str);
     let (proj, ref_name, commit_h) = db
-        .resolve_target(&ctx.project, args.first().map(String::as_str))
+        .resolve_target(&ctx.project, target)
         .map_err(|e| e.to_string())?;
     let rn = if ref_name.starts_with('@') {
         None
     } else {
         Some(ref_name.as_str())
     };
-    let rep = db
-        .check_commit(&commit_h, &proj, rn)
-        .map_err(|e| e.to_string())?;
-    println!(
-        "OK {proj}/{ref_name} ({}): checked={}, cached={}, slots={}, unfulfilled_abstracts={}",
-        commit_h.short_hex(),
-        rep.checked_slots,
-        rep.cached_slots,
-        rep.resolved.slots.len(),
-        rep.resolved.unfulfilled_abstracts.len()
-    );
+    let rep = match db.check_commit(&commit_h, &proj, rn) {
+        Ok(r) => r,
+        Err(e) => {
+            if json_mode {
+                println!(
+                    "{{\"status\":\"error\",\"project\":{},\"ref\":{},\"commit\":{},\"error\":{}}}",
+                    json::escape(&proj),
+                    json::escape(&ref_name),
+                    json::escape(&commit_h.to_uri_string()),
+                    json::escape(&e.to_string())
+                );
+            }
+            return Err(e.to_string());
+        }
+    };
+    if json_mode {
+        let abs: Vec<String> = rep
+            .resolved
+            .unfulfilled_abstracts
+            .iter()
+            .map(SlotPath::to_dotted)
+            .collect();
+        println!(
+            "{{\"status\":\"ok\",\"project\":{},\"ref\":{},\"commit\":{},\"checked_slots\":{},\"cached_slots\":{},\"total_slots\":{},\"unfulfilled_abstracts\":{}}}",
+            json::escape(&proj),
+            json::escape(&ref_name),
+            json::escape(&commit_h.to_uri_string()),
+            rep.checked_slots,
+            rep.cached_slots,
+            rep.resolved.slots.len(),
+            json::str_array(&abs)
+        );
+    } else {
+        println!(
+            "OK {proj}/{ref_name} ({}): checked={}, cached={}, slots={}, unfulfilled_abstracts={}",
+            commit_h.short_hex(),
+            rep.checked_slots,
+            rep.cached_slots,
+            rep.resolved.slots.len(),
+            rep.resolved.unfulfilled_abstracts.len()
+        );
+    }
     Ok(())
 }
 
 fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
+    let json_mode = args.iter().any(|a| a == "--json");
     let threads = args
         .iter()
         .position(|a| a == "--threads")
@@ -483,13 +733,17 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             i += 2;
             continue;
         }
+        if args[i] == "--json" {
+            i += 1;
+            continue;
+        }
         pos.push(args[i].as_str());
         i += 1;
     }
     let (target_ref, slot_arg) = match pos.as_slice() {
         [slot] => (None, *slot),
         [r, slot] => (Some(*r), *slot),
-        _ => return Err("usage: glam eval [<ref>] <slot> [--threads N]".into()),
+        _ => return Err("usage: glam eval [<ref>] <slot> [--threads N] [--json]".into()),
     };
     let (proj, ref_name, commit_h) = db
         .resolve_target(&ctx.project, target_ref)
@@ -502,34 +756,86 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let val = db
         .eval_commit_slot(&commit_h, &sp, cfg)
         .map_err(|e| e.to_string())?;
-    println!(
-        "{proj}/{ref_name} :: {} = {val}  (hash={})",
-        sp.to_dotted(),
-        val.content_hash().short_hex()
-    );
+    if json_mode {
+        println!(
+            "{{\"status\":\"ok\",\"project\":{},\"ref\":{},\"slot\":{},\"value\":{},\"value_hash\":{}}}",
+            json::escape(&proj),
+            json::escape(&ref_name),
+            json::escape(&sp.to_dotted()),
+            json::escape(&val.to_string()),
+            json::escape(&val.content_hash().to_hex())
+        );
+    } else {
+        println!(
+            "{proj}/{ref_name} :: {} = {val}  (hash={})",
+            sp.to_dotted(),
+            val.content_hash().short_hex()
+        );
+    }
     Ok(())
 }
 
 fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
+    let json_mode = args.iter().any(|a| a == "--json");
+    let target = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(String::as_str);
     let (proj, ref_name, commit_h) = db
-        .resolve_target(&ctx.project, args.first().map(String::as_str))
+        .resolve_target(&ctx.project, target)
         .map_err(|e| e.to_string())?;
-    let (rep, wits, align) = db
-        .verify_commit_hoare(&commit_h, &proj)
-        .map_err(|e| e.to_string())?;
-    println!(
-        "VERIFIED {proj}/{ref_name} (stack_align={align}): solved={}, cached={}, total_certs={}, witnesses={}",
-        rep.solved_count,
-        rep.cached_count,
-        rep.certificates.len(),
-        wits.len()
-    );
+    let (rep, wits, align) = match db.verify_commit_hoare(&commit_h, &proj) {
+        Ok(x) => x,
+        Err(e) => {
+            if json_mode {
+                println!(
+                    "{{\"status\":\"error\",\"project\":{},\"ref\":{},\"error\":{}}}",
+                    json::escape(&proj),
+                    json::escape(&ref_name),
+                    json::escape(&e.to_string())
+                );
+            }
+            return Err(e.to_string());
+        }
+    };
+    if json_mode {
+        let certs: Vec<String> = rep
+            .certificates
+            .iter()
+            .map(|c| {
+                format!(
+                    "{{\"goal\":{},\"backend\":{},\"trace\":{}}}",
+                    json::escape(&c.goal_hash.to_string()),
+                    json::escape(&c.backend),
+                    json::escape(&c.witness_trace)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"status\":\"verified\",\"project\":{},\"ref\":{},\"stack_align\":{align},\"solved\":{},\"cached\":{},\"witnesses\":{},\"certificates\":[{}]}}",
+            json::escape(&proj),
+            json::escape(&ref_name),
+            rep.solved_count,
+            rep.cached_count,
+            wits.len(),
+            certs.join(",")
+        );
+    } else {
+        println!(
+            "VERIFIED {proj}/{ref_name} (stack_align={align}): solved={}, cached={}, total_certs={}, witnesses={}",
+            rep.solved_count,
+            rep.cached_count,
+            rep.certificates.len(),
+            wits.len()
+        );
+    }
     Ok(())
 }
 
 fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
+    let json_mode = args.iter().any(|a| a == "--json");
     let timeout_ms: u64 = args
         .iter()
         .position(|a| a == "--timeout-ms")
@@ -546,12 +852,38 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let rep = db
         .mutate_commit_laws(&commit_h, &proj, Duration::from_millis(timeout_ms))
         .map_err(|e| e.to_string())?;
-    println!(
-        "MUTATE {proj}/{ref_name}: killed={}, timed_out={}, survived={}, cached={} ({:.2} ms)",
-        rep.killed, rep.timed_out, rep.survived, rep.cached, rep.elapsed_ms
-    );
-    for (name, outcome) in &rep.results {
-        println!("  - {name:<24} {outcome:?}");
+    if json_mode {
+        let items: Vec<String> = rep
+            .results
+            .iter()
+            .map(|(n, o)| {
+                format!(
+                    "{{\"name\":{},\"outcome\":{}}}",
+                    json::escape(n),
+                    json::escape(&format!("{o:?}"))
+                )
+            })
+            .collect();
+        println!(
+            "{{\"status\":{},\"project\":{},\"ref\":{},\"killed\":{},\"timed_out\":{},\"survived\":{},\"cached\":{},\"elapsed_ms\":{:.2},\"results\":[{}]}}",
+            json::escape(if rep.all_caught() { "ok" } else { "survived" }),
+            json::escape(&proj),
+            json::escape(&ref_name),
+            rep.killed,
+            rep.timed_out,
+            rep.survived,
+            rep.cached,
+            rep.elapsed_ms,
+            items.join(",")
+        );
+    } else {
+        println!(
+            "MUTATE {proj}/{ref_name}: killed={}, timed_out={}, survived={}, cached={} ({:.2} ms)",
+            rep.killed, rep.timed_out, rep.survived, rep.cached, rep.elapsed_ms
+        );
+        for (name, outcome) in &rep.results {
+            println!("  - {name:<24} {outcome:?}");
+        }
     }
     if !rep.all_caught() {
         return Err(format!("{} mutant(s) survived!", rep.survived));
@@ -562,12 +894,27 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let html_mode = args.iter().any(|a| a == "--html");
+    let src_mode = args.iter().any(|a| a == "--src");
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let (proj, ref_name, commit_h) = db
         .resolve_target(&ctx.project, pos.first().map(|s| s.as_str()))
         .map_err(|e| e.to_string())?;
     let commit = db.get_commit(&commit_h).map_err(|e| e.to_string())?;
     let obj = db.resolve_commit(&commit_h).map_err(|e| e.to_string())?;
+
+    if src_mode {
+        if let Some(slot_arg) = pos.get(1) {
+            let sp = SlotPath::new(slot_arg.split('.'));
+            let Some(slot) = obj.slots.get(&sp) else {
+                return Err(format!("slot '{slot_arg}' not found in {proj}/{ref_name}"));
+            };
+            let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
+            println!("{}", print_resolved_slot(&sp, slot, &known));
+        } else {
+            println!("{}", print_resolved_object(&obj));
+        }
+        return Ok(());
+    }
 
     // Interactive `<user>/head` composition for view styling (strictly skipped under `--pure`!).
     let user_style = if !ctx.pure {
@@ -634,39 +981,89 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    match args.first().map(String::as_str) {
+    let json_mode = args.iter().any(|a| a == "--json");
+    let pos: Vec<&str> = args
+        .iter()
+        .filter(|a| a.as_str() != "--json")
+        .map(String::as_str)
+        .collect();
+    match pos.first().copied() {
         Some("slots") => {
             let (proj, ref_name, ch) = db
-                .resolve_target(&ctx.project, args.get(1).map(String::as_str))
+                .resolve_target(&ctx.project, pos.get(1).copied())
                 .map_err(|e| e.to_string())?;
             let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
-            println!("Slots in {proj}/{ref_name} ({}):", ch.short_hex());
-            for (p, slot) in &obj.slots {
-                println!("  {:<24} {}", p.to_dotted(), summarize_slot(slot));
+            if json_mode {
+                let items: Vec<String> = obj
+                    .slots
+                    .iter()
+                    .map(|(p, s)| {
+                        format!(
+                            "{{\"path\":{},\"interface_hash\":{},\"impl_hash\":{},\"summary\":{}}}",
+                            json::escape(&p.to_dotted()),
+                            json::escape(&s.interface_hash().to_string()),
+                            json::opt_str(s.impl_hash().map(|h| h.to_string()).as_deref()),
+                            json::escape(&summarize_slot(s))
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"project\":{},\"ref\":{},\"commit\":{},\"slots\":[{}]}}",
+                    json::escape(&proj),
+                    json::escape(&ref_name),
+                    json::escape(&ch.to_uri_string()),
+                    items.join(",")
+                );
+            } else {
+                println!("Slots in {proj}/{ref_name} ({}):", ch.short_hex());
+                for (p, slot) in &obj.slots {
+                    println!("  {:<24} {}", p.to_dotted(), summarize_slot(slot));
+                }
             }
             Ok(())
         }
         Some("mro") => {
             let (proj, ref_name, ch) = db
-                .resolve_target(&ctx.project, args.get(1).map(String::as_str))
+                .resolve_target(&ctx.project, pos.get(1).copied())
                 .map_err(|e| e.to_string())?;
             let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
-            println!("C3 MRO for {proj}/{ref_name}:");
-            for (i, ms) in obj.mro.iter().enumerate() {
+            if json_mode {
+                let items: Vec<String> = obj
+                    .mro
+                    .iter()
+                    .map(|ms| {
+                        format!(
+                            "{{\"spec\":{},\"edge_map\":{}}}",
+                            json::escape(&ms.spec.to_string()),
+                            json::escape(&format!("{:?}", ms.edge_map))
+                        )
+                    })
+                    .collect();
                 println!(
-                    "  [{i}] spec={} edge_map={:?}",
-                    ms.spec.short_hex(),
-                    ms.edge_map
+                    "{{\"project\":{},\"ref\":{},\"mro\":[{}]}}",
+                    json::escape(&proj),
+                    json::escape(&ref_name),
+                    items.join(",")
                 );
+            } else {
+                println!("C3 MRO for {proj}/{ref_name}:");
+                for (i, ms) in obj.mro.iter().enumerate() {
+                    println!(
+                        "  [{i}] spec={} edge_map={:?}",
+                        ms.spec.short_hex(),
+                        ms.edge_map
+                    );
+                }
             }
             Ok(())
         }
         Some("footprint") => {
-            let slot_str = args
+            let slot_str = pos
                 .get(1)
-                .ok_or("usage: glam query footprint <slot> [<ref>]")?;
+                .copied()
+                .ok_or("usage: glam query footprint <slot> [<ref>] [--json]")?;
             let (_, _, ch) = db
-                .resolve_target(&ctx.project, args.get(2).map(String::as_str))
+                .resolve_target(&ctx.project, pos.get(2).copied())
                 .map_err(|e| e.to_string())?;
             let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
             let sp = SlotPath::new(slot_str.split('.'));
@@ -674,51 +1071,82 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 .slots
                 .get(&sp)
                 .ok_or_else(|| format!("slot '{slot_str}' not found"))?;
-            println!(
-                "Footprint of {slot_str} (iface={}, impl={}):",
-                slot.interface_hash().short_hex(),
-                slot.impl_hash()
-                    .map(|h| h.short_hex())
-                    .unwrap_or_else(|| "-".into())
-            );
-            for dep in slot.all_deps() {
-                println!("  - {dep:?}");
+            let deps: Vec<String> = slot.all_deps().iter().map(|d| format!("{d:?}")).collect();
+            if json_mode {
+                println!(
+                    "{{\"slot\":{},\"interface_hash\":{},\"impl_hash\":{},\"deps\":{}}}",
+                    json::escape(slot_str),
+                    json::escape(&slot.interface_hash().to_string()),
+                    json::opt_str(slot.impl_hash().map(|h| h.to_string()).as_deref()),
+                    json::str_array(&deps)
+                );
+            } else {
+                println!(
+                    "Footprint of {slot_str} (iface={}, impl={}):",
+                    slot.interface_hash().short_hex(),
+                    slot.impl_hash()
+                        .map(|h| h.short_hex())
+                        .unwrap_or_else(|| "-".into())
+                );
+                for dep in &deps {
+                    println!("  - {dep}");
+                }
             }
             Ok(())
         }
         Some("blast") => {
-            let slot_str = args
+            let slot_str = pos
                 .get(1)
-                .ok_or("usage: glam query blast <slot> [<ref>]")?;
+                .copied()
+                .ok_or("usage: glam query blast <slot> [<ref>] [--json]")?;
             let (_, _, ch) = db
-                .resolve_target(&ctx.project, args.get(2).map(String::as_str))
+                .resolve_target(&ctx.project, pos.get(2).copied())
                 .map_err(|e| e.to_string())?;
             let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
             let sp = SlotPath::new(slot_str.split('.'));
             let (iface_deps, impl_deps) = blast_radius(&obj, &sp);
-            println!("Blast radius for '{slot_str}':");
-            println!(
-                "  Interface dependents ({}): {:?}",
-                iface_deps.len(),
-                iface_deps
-                    .iter()
-                    .map(SlotPath::to_dotted)
-                    .collect::<Vec<_>>()
-            );
-            println!(
-                "  Impl dependents ({}):      {:?}",
-                impl_deps.len(),
-                impl_deps
-                    .iter()
-                    .map(SlotPath::to_dotted)
-                    .collect::<Vec<_>>()
-            );
+            let if_s: Vec<String> = iface_deps.iter().map(SlotPath::to_dotted).collect();
+            let im_s: Vec<String> = impl_deps.iter().map(SlotPath::to_dotted).collect();
+            if json_mode {
+                println!(
+                    "{{\"slot\":{},\"interface_dependents\":{},\"impl_dependents\":{}}}",
+                    json::escape(slot_str),
+                    json::str_array(&if_s),
+                    json::str_array(&im_s)
+                );
+            } else {
+                println!("Blast radius for '{slot_str}':");
+                println!("  Interface dependents ({}): {:?}", if_s.len(), if_s);
+                println!("  Impl dependents ({}):      {:?}", im_s.len(), im_s);
+            }
             Ok(())
         }
         Some("search") => {
-            let q = args.get(1).ok_or("usage: glam query search <text>")?;
+            let q = pos
+                .get(1)
+                .copied()
+                .ok_or("usage: glam query search <text> [--json]")?;
             let hits = db.search_discovery(q, None).map_err(|e| e.to_string())?;
-            if hits.is_empty() {
+            if json_mode {
+                let items: Vec<String> = hits
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{{\"project\":{},\"ref\":{},\"slot\":{},\"contract\":{},\"summary\":{}}}",
+                            json::escape(&h.project),
+                            json::escape(&h.ref_name),
+                            json::escape(&h.slot_path),
+                            json::escape(&h.contract_repr),
+                            json::escape(&h.doc_summary)
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"query\":{},\"hits\":[{}]}}",
+                    json::escape(q),
+                    items.join(",")
+                );
+            } else if hits.is_empty() {
                 println!("(no matches for '{q}' — run `glam check` to index refs)");
             } else {
                 for h in hits {
@@ -730,14 +1158,26 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: glam query slots|mro|footprint|blast|search ...".into()),
+        _ => Err("usage: glam query slots|mro|footprint|blast|search ... [--json]".into()),
     }
 }
 
 fn cmd_diff(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let a = args.first().ok_or("usage: glam diff <ref-a> <ref-b>")?;
-    let b = args.get(1).ok_or("usage: glam diff <ref-a> <ref-b>")?;
+    let json_mode = args.iter().any(|a| a == "--json");
+    let pos: Vec<&str> = args
+        .iter()
+        .filter(|a| a.as_str() != "--json")
+        .map(String::as_str)
+        .collect();
+    let a = pos
+        .first()
+        .copied()
+        .ok_or("usage: glam diff <ref-a> <ref-b> [--json]")?;
+    let b = pos
+        .get(1)
+        .copied()
+        .ok_or("usage: glam diff <ref-a> <ref-b> [--json]")?;
     let (pa, ra, cha) = db
         .resolve_target(&ctx.project, Some(a))
         .map_err(|e| e.to_string())?;
@@ -745,14 +1185,33 @@ fn cmd_diff(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .resolve_target(&ctx.project, Some(b))
         .map_err(|e| e.to_string())?;
     let diffs = db.semantic_diff(&cha, &chb).map_err(|e| e.to_string())?;
-    println!(
-        "Semantic diff {pa}/{ra} ({}) -> {pb}/{rb} ({}): {} change(s)",
-        cha.short_hex(),
-        chb.short_hex(),
-        diffs.len()
-    );
-    for d in diffs {
-        println!("  [{:<18}] {}", d.kind.label(), d.path.to_dotted());
+    if json_mode {
+        let items: Vec<String> = diffs
+            .iter()
+            .map(|d| {
+                format!(
+                    "{{\"path\":{},\"kind\":{}}}",
+                    json::escape(&d.path.to_dotted()),
+                    json::escape(d.kind.label())
+                )
+            })
+            .collect();
+        println!(
+            "{{\"from\":{},\"to\":{},\"changes\":[{}]}}",
+            json::escape(&format!("{pa}/{ra}")),
+            json::escape(&format!("{pb}/{rb}")),
+            items.join(",")
+        );
+    } else {
+        println!(
+            "Semantic diff {pa}/{ra} ({}) -> {pb}/{rb} ({}): {} change(s)",
+            cha.short_hex(),
+            chb.short_hex(),
+            diffs.len()
+        );
+        for d in diffs {
+            println!("  [{:<18}] {}", d.kind.label(), d.path.to_dotted());
+        }
     }
     Ok(())
 }
@@ -1322,14 +1781,15 @@ fn print_help() {
            project list|new|refs ...              Manage projects and refs\n\
            draft open|list|drop ...               Manage named multi-agent draft workspaces\n\
            edit <ref> --set-u64|--override-u64|--replace-u64|--set-str|--override-str <slot> <val>\n\
-           land <draft> [--into <ref>] [--policy auto-rebase|tier1|strict-cas]\n\
-           check [<ref>]                          Incremental QTT check (persistent cache.sqlite)\n\
-           eval [<ref>] <slot> [--threads N]      Evaluate a slot via erased staged evaluator\n\
-           verify [<ref>]                         Verify BV64 Hoare VCs + persist VerifiedLocally certs\n\
-           mutate [<ref>] [--timeout-ms N]        Run timeout-guarded law mutation suite\n\
-           view [<ref>] [<slot>] [--html]         Inspect object docs/views/slots\n\
-           query slots|mro|footprint|blast|search Structured AI/human queries\n\
-           diff <ref-a> <ref-b>                   Semantic diff (doc/view vs impl vs interface)\n\
+           tx [<file>|-|-e <sexpr>] [--into <ref>] [--expect-base <hash>] [--json]\n\
+           land <draft> [--into <ref>] [--policy auto-rebase|tier1|strict-cas] [--json]\n\
+           check [<ref>] [--json]                 Incremental QTT check (persistent cache.sqlite)\n\
+           eval [<ref>] <slot> [--threads N] [--json]\n\
+           verify [<ref>] [--json]                Verify *.META.proof.* + Hoare VCs\n\
+           mutate [<ref>] [--timeout-ms N] [--json]\n\
+           view [<ref>] [<slot>] [--html|--src]   Inspect docs/views/slots or canonical S-expr\n\
+           query slots|mro|footprint|blast|search ... [--json]\n\
+           diff <ref-a> <ref-b> [--json]          Semantic diff (doc/view vs impl vs interface)\n\
            extract [<ref>] -o <dir>               Pure reproducible PCC artifact extraction\n\
            export [<ref>] -o <file> [--with-proofs]\n\
            import <file> [--as <p/r>] [--lazy-proofs|--trust-proofs]\n\

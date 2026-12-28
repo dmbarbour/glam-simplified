@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 glam-hash = { path = "../glam-hash" }
+glam-obj = { path = "../glam-obj" }
 glam-eval = { path = "../glam-eval" }
 
 [lints]
