@@ -134,82 +134,9 @@ fn replace_global_with_var(term: &Term, target: &str, depth: usize) -> Term {
             }
         }
         Term::Global(name) if name == target => Term::Var(depth),
-        Term::Pi {
-            mult,
-            param_ty,
-            body_ty,
-        } => Term::Pi {
-            mult: *mult,
-            param_ty: Box::new(replace_global_with_var(param_ty, target, depth)),
-            body_ty: Box::new(replace_global_with_var(body_ty, target, depth + 1)),
-        },
-        Term::Lam {
-            mult,
-            param_ty,
-            body,
-        } => Term::Lam {
-            mult: *mult,
-            param_ty: Box::new(replace_global_with_var(param_ty, target, depth)),
-            body: Box::new(replace_global_with_var(body, target, depth + 1)),
-        },
-        Term::App { fun, arg } => Term::App {
-            fun: Box::new(replace_global_with_var(fun, target, depth)),
-            arg: Box::new(replace_global_with_var(arg, target, depth)),
-        },
-        Term::Let {
-            mult,
-            ty,
-            val,
-            body,
-        } => Term::Let {
-            mult: *mult,
-            ty: Box::new(replace_global_with_var(ty, target, depth)),
-            val: Box::new(replace_global_with_var(val, target, depth)),
-            body: Box::new(replace_global_with_var(body, target, depth + 1)),
-        },
-        Term::Sigma {
-            fst_mult,
-            fst_ty,
-            snd_ty,
-        } => Term::Sigma {
-            fst_mult: *fst_mult,
-            fst_ty: Box::new(replace_global_with_var(fst_ty, target, depth)),
-            snd_ty: Box::new(replace_global_with_var(snd_ty, target, depth + 1)),
-        },
-        Term::Pair {
-            fst_mult,
-            fst,
-            snd,
-            sigma_ty,
-        } => Term::Pair {
-            fst_mult: *fst_mult,
-            fst: Box::new(replace_global_with_var(fst, target, depth)),
-            snd: Box::new(replace_global_with_var(snd, target, depth)),
-            sigma_ty: Box::new(replace_global_with_var(sigma_ty, target, depth)),
-        },
-        Term::LetPair { pair, body } => Term::LetPair {
-            pair: Box::new(replace_global_with_var(pair, target, depth)),
-            body: Box::new(replace_global_with_var(body, target, depth + 2)),
-        },
-        Term::If {
-            cond,
-            then_br,
-            else_br,
-        } => Term::If {
-            cond: Box::new(replace_global_with_var(cond, target, depth)),
-            then_br: Box::new(replace_global_with_var(then_br, target, depth)),
-            else_br: Box::new(replace_global_with_var(else_br, target, depth)),
-        },
-        Term::Eq { ty, lhs, rhs } => Term::Eq {
-            ty: Box::new(replace_global_with_var(ty, target, depth)),
-            lhs: Box::new(replace_global_with_var(lhs, target, depth)),
-            rhs: Box::new(replace_global_with_var(rhs, target, depth)),
-        },
-        Term::Refl { ty, val } => Term::Refl {
-            ty: Box::new(replace_global_with_var(ty, target, depth)),
-            val: Box::new(replace_global_with_var(val, target, depth)),
-        },
-        other => other.clone(),
+        _ => term.map_children(&mut |binders, child| {
+            replace_global_with_var(child, target, depth + binders)
+        }),
     }
 }
 
@@ -528,8 +455,8 @@ fn resolve_single_slot_clauses(
                     {
                         return Err(ObjError::OverrideContractMismatch {
                             path: path.clone(),
-                            expected: existing_c.clone(),
-                            found: new_c.clone(),
+                            expected: Box::new(existing_c.clone()),
+                            found: Box::new(new_c.clone()),
                         });
                     }
                     contract = Some(new_c.clone());
@@ -706,83 +633,29 @@ fn map_term_and_deps(
 }
 
 fn check_forbidden_globals(term: &Term, edge_map: &EdgeMap) -> Result<(), ObjError> {
-    match term {
-        Term::Global(name) => {
-            if let Some(base_dotted) = name.strip_prefix("@base.") {
-                let sp = SlotPath::from_dotted(base_dotted);
-                if let Some(pfx) = edge_map.defs().explicit_forbid_match(&sp) {
-                    return Err(ObjError::ForbiddenPath {
-                        path: sp,
-                        matched_prefix: pfx,
-                        role: "base-reference",
-                    });
-                }
-            } else {
-                let sp = SlotPath::from_dotted(name);
-                if let Some(pfx) = edge_map.refs().explicit_forbid_match(&sp) {
-                    return Err(ObjError::ForbiddenPath {
-                        path: sp,
-                        matched_prefix: pfx,
-                        role: "reference",
-                    });
-                }
+    if let Term::Global(name) = term {
+        if let Some(base_dotted) = name.strip_prefix("@base.") {
+            let sp = SlotPath::from_dotted(base_dotted);
+            if let Some(pfx) = edge_map.defs().explicit_forbid_match(&sp) {
+                return Err(ObjError::ForbiddenPath {
+                    path: sp,
+                    matched_prefix: pfx,
+                    role: "base-reference",
+                });
             }
-            Ok(())
+        } else {
+            let sp = SlotPath::from_dotted(name);
+            if let Some(pfx) = edge_map.refs().explicit_forbid_match(&sp) {
+                return Err(ObjError::ForbiddenPath {
+                    path: sp,
+                    matched_prefix: pfx,
+                    role: "reference",
+                });
+            }
         }
-        Term::Pi {
-            param_ty, body_ty, ..
-        } => {
-            check_forbidden_globals(param_ty, edge_map)?;
-            check_forbidden_globals(body_ty, edge_map)
-        }
-        Term::Lam { param_ty, body, .. } => {
-            check_forbidden_globals(param_ty, edge_map)?;
-            check_forbidden_globals(body, edge_map)
-        }
-        Term::App { fun, arg } => {
-            check_forbidden_globals(fun, edge_map)?;
-            check_forbidden_globals(arg, edge_map)
-        }
-        Term::Let { ty, val, body, .. } => {
-            check_forbidden_globals(ty, edge_map)?;
-            check_forbidden_globals(val, edge_map)?;
-            check_forbidden_globals(body, edge_map)
-        }
-        Term::Sigma { fst_ty, snd_ty, .. } => {
-            check_forbidden_globals(fst_ty, edge_map)?;
-            check_forbidden_globals(snd_ty, edge_map)
-        }
-        Term::Pair {
-            fst, snd, sigma_ty, ..
-        } => {
-            check_forbidden_globals(fst, edge_map)?;
-            check_forbidden_globals(snd, edge_map)?;
-            check_forbidden_globals(sigma_ty, edge_map)
-        }
-        Term::LetPair { pair, body } => {
-            check_forbidden_globals(pair, edge_map)?;
-            check_forbidden_globals(body, edge_map)
-        }
-        Term::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            check_forbidden_globals(cond, edge_map)?;
-            check_forbidden_globals(then_br, edge_map)?;
-            check_forbidden_globals(else_br, edge_map)
-        }
-        Term::Eq { ty, lhs, rhs } => {
-            check_forbidden_globals(ty, edge_map)?;
-            check_forbidden_globals(lhs, edge_map)?;
-            check_forbidden_globals(rhs, edge_map)
-        }
-        Term::Refl { ty, val } => {
-            check_forbidden_globals(ty, edge_map)?;
-            check_forbidden_globals(val, edge_map)
-        }
-        _ => Ok(()),
+        return Ok(());
     }
+    term.try_visit_children(&mut |_, child| check_forbidden_globals(child, edge_map))
 }
 
 fn map_nested_spec(spec: &SpecNode, edge_map: &EdgeMap) -> Result<SpecNode, ObjError> {
@@ -824,87 +697,10 @@ fn map_nested_spec(spec: &SpecNode, edge_map: &EdgeMap) -> Result<SpecNode, ObjE
 }
 
 fn rewrite_globals(term: &Term, rewrites: &BTreeMap<String, String>) -> Term {
-    match term {
-        Term::Global(name) => {
-            Term::Global(rewrites.get(name).cloned().unwrap_or_else(|| name.clone()))
-        }
-        Term::Pi {
-            mult,
-            param_ty,
-            body_ty,
-        } => Term::Pi {
-            mult: *mult,
-            param_ty: Box::new(rewrite_globals(param_ty, rewrites)),
-            body_ty: Box::new(rewrite_globals(body_ty, rewrites)),
-        },
-        Term::Lam {
-            mult,
-            param_ty,
-            body,
-        } => Term::Lam {
-            mult: *mult,
-            param_ty: Box::new(rewrite_globals(param_ty, rewrites)),
-            body: Box::new(rewrite_globals(body, rewrites)),
-        },
-        Term::App { fun, arg } => Term::App {
-            fun: Box::new(rewrite_globals(fun, rewrites)),
-            arg: Box::new(rewrite_globals(arg, rewrites)),
-        },
-        Term::Let {
-            mult,
-            ty,
-            val,
-            body,
-        } => Term::Let {
-            mult: *mult,
-            ty: Box::new(rewrite_globals(ty, rewrites)),
-            val: Box::new(rewrite_globals(val, rewrites)),
-            body: Box::new(rewrite_globals(body, rewrites)),
-        },
-        Term::Sigma {
-            fst_mult,
-            fst_ty,
-            snd_ty,
-        } => Term::Sigma {
-            fst_mult: *fst_mult,
-            fst_ty: Box::new(rewrite_globals(fst_ty, rewrites)),
-            snd_ty: Box::new(rewrite_globals(snd_ty, rewrites)),
-        },
-        Term::Pair {
-            fst_mult,
-            fst,
-            snd,
-            sigma_ty,
-        } => Term::Pair {
-            fst_mult: *fst_mult,
-            fst: Box::new(rewrite_globals(fst, rewrites)),
-            snd: Box::new(rewrite_globals(snd, rewrites)),
-            sigma_ty: Box::new(rewrite_globals(sigma_ty, rewrites)),
-        },
-        Term::LetPair { pair, body } => Term::LetPair {
-            pair: Box::new(rewrite_globals(pair, rewrites)),
-            body: Box::new(rewrite_globals(body, rewrites)),
-        },
-        Term::If {
-            cond,
-            then_br,
-            else_br,
-        } => Term::If {
-            cond: Box::new(rewrite_globals(cond, rewrites)),
-            then_br: Box::new(rewrite_globals(then_br, rewrites)),
-            else_br: Box::new(rewrite_globals(else_br, rewrites)),
-        },
-        Term::Eq { ty, lhs, rhs } => Term::Eq {
-            ty: Box::new(rewrite_globals(ty, rewrites)),
-            lhs: Box::new(rewrite_globals(lhs, rewrites)),
-            rhs: Box::new(rewrite_globals(rhs, rewrites)),
-        },
-        Term::Refl { ty, val } => Term::Refl {
-            ty: Box::new(rewrite_globals(ty, rewrites)),
-            val: Box::new(rewrite_globals(val, rewrites)),
-        },
-        other => other.clone(),
+    if let Term::Global(name) = term {
+        return Term::Global(rewrites.get(name).cloned().unwrap_or_else(|| name.clone()));
     }
+    term.map_children(&mut |_, child| rewrite_globals(child, rewrites))
 }
 
 fn apply_spec_delta(

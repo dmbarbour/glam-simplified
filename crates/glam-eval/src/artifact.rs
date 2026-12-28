@@ -5,6 +5,7 @@
 //! whole-system expressions without evaluating untouched siblings.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use glam_hash::ArtifactHash;
@@ -292,5 +293,83 @@ impl Dir {
             Artifact::Dir(sub) => sub.open_path(rest),
             Artifact::Blob(_) => None,
         }
+    }
+
+    /// Deterministic BLAKE3-256 `ArtifactHash` of this directory tree.
+    pub fn content_hash(&self) -> ArtifactHash {
+        let mut hasher = glam_hash::blake3::Blake3Hasher::new();
+        hasher.update(ArtifactHash::DOMAIN_TAG);
+        hasher.update(&[1u8]); // Dir discriminator
+        hasher.update(&(self.entries.len() as u64).to_le_bytes());
+        for (name, entry) in &self.entries {
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update(entry.get().content_hash().digest().as_bytes());
+        }
+        ArtifactHash::from_digest(glam_hash::Digest::from_bytes(hasher.finalize()))
+    }
+
+    /// Recursively collect all `(path_segments, BlobRope)` leaves in sorted order.
+    pub fn collect_blobs(&self) -> Vec<(Vec<String>, BlobRope)> {
+        let mut out = Vec::new();
+        self.collect_blobs_rec(&mut Vec::new(), &mut out);
+        out
+    }
+
+    fn collect_blobs_rec(&self, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, BlobRope)>) {
+        for (name, entry) in &self.entries {
+            prefix.push(name.clone());
+            match entry.get() {
+                Artifact::Blob(b) => out.push((prefix.clone(), b.clone())),
+                Artifact::Dir(sub) => sub.collect_blobs_rec(prefix, out),
+            }
+            prefix.pop();
+        }
+    }
+}
+
+impl Artifact {
+    pub fn content_hash(&self) -> ArtifactHash {
+        match self {
+            Artifact::Blob(b) => b.content_hash(),
+            Artifact::Dir(d) => d.content_hash(),
+        }
+    }
+}
+
+impl fmt::Debug for BlobRope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BlobRope::Empty => write!(f, "BlobRope::Empty"),
+            BlobRope::Leaf { bytes, .. } => write!(f, "BlobRope::Leaf({} B)", bytes.len()),
+            BlobRope::LazyLeaf { len, .. } => write!(f, "BlobRope::LazyLeaf({len} B)"),
+            BlobRope::Concat { len, .. } => write!(f, "BlobRope::Concat({len} B)"),
+        }
+    }
+}
+
+impl fmt::Debug for Artifact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Artifact::Blob(b) => f.debug_tuple("Artifact::Blob").field(b).finish(),
+            Artifact::Dir(d) => f.debug_tuple("Artifact::Dir").field(d).finish(),
+        }
+    }
+}
+
+impl fmt::Debug for LazyArtifact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(val) = self.cache.get() {
+            f.debug_tuple("LazyArtifact::Forced").field(val).finish()
+        } else {
+            write!(f, "LazyArtifact::Pending")
+        }
+    }
+}
+
+impl fmt::Debug for Dir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
+        f.debug_struct("Dir").field("entries", &names).finish()
     }
 }

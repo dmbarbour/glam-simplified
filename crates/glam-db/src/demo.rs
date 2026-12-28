@@ -1,13 +1,15 @@
 //! Demo project seeder populating `$GLAM_HOME` with real Scenario A & B objects:
 //! - `main/head`: RV64I ABI (`abi.stack_align = 16`), diamond `ModCycles` + `ModCryptoTaint`
 //!   cooperative `base` chaining (`exec_add`), late-bound `OpProto`/`Op_ADD`/`Op_CZERO_EQZ`,
-//!   `fn_report`, `fn_log_add`, plus typed in-object `doc.*` and `view.html` slots.
+//!   `fn_report`, `fn_log_add`, live-computed `META.doc.*` & `META.view.html` templates,
+//!   and pure-`glam` evaluated `META.out` Merkle `Dir`.
 //! - `main/align-32`: Downstream deep override (`abi.stack_align = 32`) demonstrating
-//!   incremental QTT & Hoare VC cache reuse.
-//! - `user/head`: User CLI macros (`user.cli.smoke`, `user.cli.inspect`) & viewer settings.
+//!   incremental QTT & Hoare VC cache reuse AND inherited `META.doc.summary`/`META.view.html`
+//!   automatically adapting to `stack_align=32`.
+//! - `user/head`: User CLI macros (`META.user.cli.smoke`, `META.user.cli.inspect`) & viewer settings.
 
 use glam_hash::ContentHash;
-use glam_kernel::{Term, Usage};
+use glam_kernel::{IntKind, PrimOp, Term, Usage};
 use glam_obj::{
     ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode,
     SpecStore, base_ref,
@@ -18,12 +20,18 @@ use crate::error::DbError;
 use crate::types::{CommitNode, FootprintSummary, RefEntry, RefKind};
 use crate::vcs::GlamDb;
 
+fn str_concat(a: Term, b: Term) -> Term {
+    Term::prim(PrimOp::StrConcat, vec![a, b])
+}
+
 /// Seed realistic verified Scenario A & B projects into `db`.
 pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbError> {
     db.init_defaults()?;
 
     let mut store = SpecStore::new();
-    let u64_fn = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
+    let u64_ty = Term::u64_ty();
+    let u32_ty = Term::u32_ty();
+    let u64_fn = Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone());
     let exec_add_path = SlotPath::single("exec_add");
 
     let comm_mixin = store.insert(SpecNode::new().with_clause(SlotClause::new(
@@ -37,7 +45,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
     let op_proto = SpecNode::new().with_clause(SlotClause::new(
         SlotPath::single("encode"),
         ClauseKind::Abstract {
-            contract: Term::U64Ty,
+            contract: u64_ty.clone(),
         },
     ));
     let op_add = SpecNode::new()
@@ -46,26 +54,118 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             SlotPath::single("encode"),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::U64Val(0x33), vec![]),
+                body: SlotBody::term(Term::u64_val(0x33), vec![]),
                 uses_base: false,
             },
         ));
 
-    // Base RV64I specification with typed in-object `doc.*` and `view.html` slots!
+    // Live computed `META.doc.summary` and `META.view.html` referencing `abi.stack_align`!
+    let align_str = Term::prim(
+        PrimOp::StrFromU64,
+        vec![Term::Global("abi.stack_align".into())],
+    );
+    let computed_summary = str_concat(
+        str_concat(
+            Term::StrVal("RV64I verified direct-style assembly system (stack_align=".into()),
+            align_str.clone(),
+        ),
+        Term::StrVal(")".into()),
+    );
+    let computed_html = str_concat(
+        str_concat(
+            Term::StrVal(
+                "<section><h2>RV64I Verified Assembly</h2>\
+                 <p>Composes <code>ModCycles</code> + <code>ModCryptoTaint</code> via cooperative <code>@base</code> chaining and proves <code>fn_log_add</code> under BV64 Hoare logic.</p>\
+                 <ul><li><strong>ABI</strong>: active <code>abi.stack_align = "
+                    .into(),
+            ),
+            align_str,
+        ),
+        Term::StrVal(
+            "</code></li>\
+             <li><strong>Artifact</strong>: proof-erased <code>/bin/fn_log_add</code> + pure-glam <code>/bin/rv64_probe.bin</code> + sidecar <code>/proofs/</code></li></ul></section>"
+                .into(),
+        ),
+    );
+
+    // Pure-glam RV64I encoder emitting `abi.stack_align` `addi a0, a0, idx` instructions into `META.out`!
+    let encode_addi = Term::lam(
+        Usage::Many,
+        u64_ty.clone(),
+        Term::prim(
+            PrimOp::IntOr(IntKind::U32),
+            vec![
+                Term::prim(
+                    PrimOp::IntShl(IntKind::U32),
+                    vec![
+                        Term::prim(
+                            PrimOp::IntAnd(IntKind::U32),
+                            vec![
+                                Term::prim(
+                                    PrimOp::IntCast {
+                                        from: IntKind::U64,
+                                        to: IntKind::U32,
+                                    },
+                                    vec![Term::Var(0)],
+                                ),
+                                Term::u32_val(0xfff),
+                            ],
+                        ),
+                        Term::u32_val(20),
+                    ],
+                ),
+                Term::u32_val(0x0005_0513),
+            ],
+        ),
+    );
+    let probe_bytes = Term::app(
+        Term::app(
+            Term::Global("array_u32_to_bytes_le".into()),
+            Term::Global("abi.stack_align".into()),
+        ),
+        Term::app(
+            Term::app(
+                Term::app(Term::Global("array_tabulate".into()), u32_ty.clone()),
+                Term::Global("abi.stack_align".into()),
+            ),
+            Term::Global("encode_probe_addi".into()),
+        ),
+    );
+    let meta_out_dir = Term::app(
+        Term::app(
+            Term::app(
+                Term::Global("dir_insert_dir".into()),
+                Term::Global("dir_empty".into()),
+            ),
+            Term::StrVal("bin".into()),
+        ),
+        Term::app(
+            Term::app(
+                Term::app(
+                    Term::Global("dir_insert_lazy_blob".into()),
+                    Term::Global("dir_empty".into()),
+                ),
+                Term::StrVal("rv64_probe.bin".into()),
+            ),
+            Term::lazy_val(Term::Global("probe_code_bytes".into())),
+        ),
+    );
+
+    // Base RV64I specification with live-computed `META.doc.*`, `META.view.html`, and `META.out`!
     let rv64_base = store.insert(
         SpecNode::new()
             .with_clause(SlotClause::new(
-                SlotPath::new(["doc", "summary"]),
+                SlotPath::new(["META", "doc", "summary"]),
                 ClauseKind::Introduce {
                     contract: Term::StrTy,
                     body: SlotBody::term(
-                        Term::StrVal("RV64I verified direct-style assembly system (Scenario A + B)".into()),
-                        vec![],
+                        computed_summary,
+                        vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
                     ),
                 },
             ))
             .with_clause(SlotClause::new(
-                SlotPath::new(["doc", "tags"]),
+                SlotPath::new(["META", "doc", "tags"]),
                 ClauseKind::Introduce {
                     contract: Term::StrTy,
                     body: SlotBody::term(
@@ -75,48 +175,76 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                 },
             ))
             .with_clause(SlotClause::new(
-                SlotPath::new(["doc", "fn_log_add"]),
-                ClauseKind::Introduce {
-                    contract: Term::StrTy,
-                    body: SlotBody::term(
-                        Term::StrVal("Adds (a0, a1); logs 'zero!' via fn_report on zero sum; preserves sp/s0/ra.".into()),
-                        vec![],
-                    ),
-                },
-            ))
-            .with_clause(SlotClause::new(
-                SlotPath::new(["view", "html"]),
+                SlotPath::new(["fn_log_add", "META", "doc", "summary"]),
                 ClauseKind::Introduce {
                     contract: Term::StrTy,
                     body: SlotBody::term(
                         Term::StrVal(
-                            "<section><h2>RV64I Verified Assembly</h2>\
-                             <p>Composes <code>ModCycles</code> + <code>ModCryptoTaint</code> via cooperative <code>@base</code> chaining and proves <code>fn_log_add</code> under BV64 Hoare logic.</p>\
-                             <ul><li><strong>ABI</strong>: configurable <code>abi.stack_align</code></li>\
-                             <li><strong>Artifact</strong>: proof-erased <code>/bin/fn_log_add</code> + sidecar <code>/proofs/</code></li></ul></section>".into(),
+                            "Adds (a0, a1); logs 'zero!' via fn_report on zero sum; preserves sp/s0/ra."
+                                .into(),
                         ),
                         vec![],
                     ),
                 },
             ))
             .with_clause(SlotClause::new(
+                SlotPath::new(["META", "view", "html"]),
+                ClauseKind::Introduce {
+                    contract: Term::StrTy,
+                    body: SlotBody::term(
+                        computed_html,
+                        vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                    ),
+                },
+            ))
+            .with_clause(SlotClause::new(
                 SlotPath::new(["abi", "stack_align"]),
                 ClauseKind::Introduce {
-                    contract: Term::U64Ty,
-                    body: SlotBody::term(Term::U64Val(16), vec![]),
+                    contract: u64_ty.clone(),
+                    body: SlotBody::term(Term::u64_val(16), vec![]),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::single("encode_probe_addi"),
+                ClauseKind::Introduce {
+                    contract: Term::arrow(Usage::Many, u64_ty.clone(), u32_ty),
+                    body: SlotBody::term(encode_addi, vec![]),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::single("probe_code_bytes"),
+                ClauseKind::Introduce {
+                    contract: Term::BytesTy,
+                    body: SlotBody::term(
+                        probe_bytes,
+                        vec![
+                            ReadDep::Interface(SlotPath::new(["abi", "stack_align"])),
+                            ReadDep::Interface(SlotPath::single("encode_probe_addi")),
+                        ],
+                    ),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::new(["META", "out"]),
+                ClauseKind::Introduce {
+                    contract: Term::Global("Dir".into()),
+                    body: SlotBody::term(
+                        meta_out_dir,
+                        vec![ReadDep::Interface(SlotPath::single("probe_code_bytes"))],
+                    ),
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("fn_report"),
                 ClauseKind::Introduce {
                     contract: u64_fn.clone(),
-                    body: SlotBody::term(Term::lam(Usage::Many, Term::U64Ty, Term::Var(0)), vec![]),
+                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("fn_log_add"),
                 ClauseKind::Introduce {
-                    contract: Term::U64Ty,
+                    contract: u64_ty.clone(),
                     body: SlotBody::term(
                         Term::app(
                             Term::Global("fn_report".into()),
@@ -132,8 +260,8 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             .with_clause(SlotClause::new(
                 exec_add_path.clone(),
                 ClauseKind::Introduce {
-                    contract: u64_fn.clone(),
-                    body: SlotBody::term(Term::lam(Usage::Many, Term::U64Ty, Term::Var(0)), vec![]),
+                    contract: u64_fn,
+                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
@@ -163,7 +291,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     body: SlotBody::term(
                         Term::lam(
                             Usage::Many,
-                            Term::U64Ty,
+                            u64_ty.clone(),
                             Term::app(
                                 Term::Global("wrap_cycles".into()),
                                 Term::app(base_ref(&exec_add_path), Term::Var(0)),
@@ -180,7 +308,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     clauses: vec![SlotClause::new(
                         SlotPath::single("cycle_cost"),
                         ClauseKind::Abstract {
-                            contract: Term::U64Ty,
+                            contract: u64_ty.clone(),
                         },
                     )],
                     ..Default::default()
@@ -193,7 +321,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                         SlotPath::single("cycle_cost"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::U64Val(1), vec![]),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
                             uses_base: false,
                         },
                     )],
@@ -209,7 +337,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             SlotPath::single("encode"),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::U64Val(0x0E00_5033), vec![]),
+                body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
                 uses_base: false,
             },
         ))
@@ -217,7 +345,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             SlotPath::single("cycle_cost"),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::U64Val(2), vec![]),
+                body: SlotBody::term(Term::u64_val(2), vec![]),
                 uses_base: false,
             },
         ));
@@ -232,13 +360,13 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     body: SlotBody::term(
                         Term::lam(
                             Usage::Many,
-                            Term::U64Ty,
+                            u64_ty,
                             Term::app(
                                 Term::Global("wrap_taint".into()),
                                 Term::app(base_ref(&exec_add_path), Term::Var(0)),
                             ),
                         ),
-                        vec![ReadDep::BaseInterface(exec_add_path.clone())],
+                        vec![ReadDep::BaseInterface(exec_add_path)],
                     ),
                     uses_base: true,
                 },
@@ -321,7 +449,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             SlotPath::new(["abi", "stack_align"]),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::U64Val(32), vec![]),
+                body: SlotBody::term(Term::u64_val(32), vec![]),
                 uses_base: false,
             },
         )],

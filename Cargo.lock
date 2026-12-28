@@ -103,6 +103,8 @@ name = "glam-eval"
 version = "0.1.0"
 dependencies = [
  "glam-hash",
+ "glam-kernel",
+ "glam-obj",
 ]
 
 [[package]]

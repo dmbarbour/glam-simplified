@@ -26,7 +26,8 @@ pub use types::{
     StoredProofCert, VerificationStatus,
 };
 pub use vcs::{
-    ConflictDetail, GlamDb, LandOutcome, LandPolicy, collect_delta_writes, default_kernel_env,
+    ConflictDetail, GlamDb, LandOutcome, LandPolicy, VIEW_EVAL_MAX_STEPS, collect_delta_writes,
+    default_kernel_env, eval_slot_bounded, eval_str_slot, eval_u64_slot, is_doc_or_view_meta,
     resolve_home_dir,
 };
 
@@ -83,8 +84,27 @@ mod tests {
                 && d.kind == SemanticChangeKind::ImplementationOnly
         }));
 
-        // Discovery index finds in-object `doc.*` slots cleanly!
-        let hits = db2.search_discovery("hoare", Some("main")).expect("search");
+        // Live computed `META.doc.summary` and `META.view.html` automatically adapt to overrides!
+        let obj16 = db2.resolve_commit(&c16).expect("resolve 16");
+        let obj32 = db2.resolve_commit(&c32).expect("resolve 32");
+        assert_eq!(
+            eval_str_slot(&obj16, &SlotPath::new(["META", "doc", "summary"])).as_deref(),
+            Some("RV64I verified direct-style assembly system (stack_align=16)")
+        );
+        assert_eq!(
+            eval_str_slot(&obj32, &SlotPath::new(["META", "doc", "summary"])).as_deref(),
+            Some("RV64I verified direct-style assembly system (stack_align=32)")
+        );
+        assert!(
+            eval_str_slot(&obj32, &SlotPath::new(["META", "view", "html"]))
+                .unwrap()
+                .contains("abi.stack_align = 32")
+        );
+
+        // Discovery index finds live-evaluated `META.doc.*` slots cleanly!
+        let hits = db2
+            .search_discovery("stack_align=32", Some("main"))
+            .expect("search");
         assert!(!hits.is_empty());
 
         // Cache stats show non-zero durable nodes, facts, verified proofs, and discovery records.
@@ -94,13 +114,20 @@ mod tests {
         assert!(stats.proof_certs_verified.entries >= 8);
         assert_eq!(stats.proof_certs_unverified.entries, 0);
 
-        // Pure extraction writes `/bin/fn_log_add` + `/proofs/...` and caches artifact blobs.
+        // Pure extraction writes pure-glam `META.out` (`bin/rv64_probe.bin`) + PCC `bin/fn_log_add` + `proofs/*`.
         let out_dir = home.join("extracted");
         let (_, files) = db2
             .extract_pure_artifacts(&c16, "main", &out_dir)
             .expect("extract");
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
         assert!(out_dir.join("bin/fn_log_add").exists());
+        assert!(out_dir.join("bin/rv64_probe.bin").exists());
+        assert_eq!(
+            std::fs::read(out_dir.join("bin/rv64_probe.bin"))
+                .unwrap()
+                .len(),
+            16 * 4
+        );
         assert!(out_dir.join("proofs/fn_log_add.cert").exists());
 
         // Selective clear (`keep_proofs = true`) preserves verified proofs!
@@ -130,8 +157,8 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("slot_a"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
-                        body: SlotBody::term(Term::U64Val(111), vec![]),
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(111), vec![]),
                     },
                 )],
                 ..Default::default()
@@ -148,8 +175,8 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("slot_b"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
-                        body: SlotBody::term(Term::U64Val(222), vec![]),
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(222), vec![]),
                     },
                 )],
                 ..Default::default()
@@ -197,7 +224,7 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("uses_align"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("abi.stack_align".into()),
                             vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
@@ -224,7 +251,7 @@ mod tests {
                     SlotPath::new(["abi", "stack_align"]),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(32), vec![]),
+                        body: SlotBody::term(Term::u64_val(32), vec![]),
                         uses_base: false,
                     },
                 )],
@@ -241,7 +268,7 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("reads_align_impl"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("abi.stack_align".into()),
                             vec![ReadDep::Impl(SlotPath::new(["abi", "stack_align"]))],
@@ -278,7 +305,7 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("caller_of_a"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("slot_a".into()),
                             vec![ReadDep::Interface(SlotPath::single("slot_a"))],
@@ -329,7 +356,7 @@ mod tests {
                     SlotPath::single("slot_b"),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(1000), vec![]),
+                        body: SlotBody::term(Term::u64_val(1000), vec![]),
                         uses_base: false,
                     },
                 )],
@@ -347,7 +374,7 @@ mod tests {
                     SlotPath::single("slot_b"),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(2000), vec![]),
+                        body: SlotBody::term(Term::u64_val(2000), vec![]),
                         uses_base: false,
                     },
                 )],
@@ -455,8 +482,8 @@ mod tests {
                         clauses: vec![SlotClause::new(
                             SlotPath::single(format!("par_slot_{i}")),
                             ClauseKind::Introduce {
-                                contract: Term::U64Ty,
-                                body: SlotBody::term(Term::U64Val(i * 10), vec![]),
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(Term::u64_val(i * 10), vec![]),
                             },
                         )],
                         ..Default::default()
@@ -512,5 +539,80 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn phase1_term_codec_roundtrips_all_new_variants() {
+        use glam_hash::{WireReader, WireWriter};
+        use glam_kernel::{IntKind, MatchArm, PrimOp, Usage};
+
+        let samples = vec![
+            Term::IntTy(IntKind::I16),
+            Term::IntVal(IntKind::U32, 0xdead_beef),
+            Term::BytesTy,
+            Term::BytesVal(vec![1, 2, 3, 255]),
+            Term::prim(
+                PrimOp::IntCast {
+                    from: IntKind::U64,
+                    to: IntKind::U8,
+                },
+                vec![Term::u64_val(42)],
+            ),
+            Term::prim(
+                PrimOp::BytesPushLe(IntKind::U32),
+                vec![Term::BytesVal(vec![0]), Term::u32_val(0x1122_3344)],
+            ),
+            Term::RecordTy(vec![
+                ("a".into(), Term::u8_ty()),
+                ("b".into(), Term::BoolTy),
+            ]),
+            Term::RecordVal(vec![
+                ("a".into(), Term::u8_val(7)),
+                ("b".into(), Term::BoolVal(true)),
+            ]),
+            Term::proj(Term::Var(0), "a"),
+            Term::array_ty(Term::u64_val(16), Term::u32_ty()),
+            Term::lazy_ty(Term::BytesTy),
+            Term::lazy_val(Term::BytesVal(vec![9])),
+            Term::force(Term::Var(0)),
+            Term::is_flat(Term::u32_ty()),
+            Term::flat_proof(Term::u32_ty()),
+            Term::DataTy {
+                name: "List".into(),
+                args: vec![Term::u64_ty()],
+            },
+            Term::Ctor {
+                data_name: "List".into(),
+                ctor_idx: 1,
+                type_args: vec![Term::u64_ty()],
+                fields: vec![Term::u64_val(5), Term::Var(0)],
+            },
+            Term::Match {
+                scrutinee: Box::new(Term::Var(0)),
+                ret_ty: Box::new(Term::u64_ty()),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 0,
+                    body: Term::u64_val(0),
+                }],
+            },
+            Term::Rec {
+                mult: Usage::Many,
+                arg_ty: Box::new(Term::u64_ty()),
+                ret_ty: Box::new(Term::u64_ty()),
+                body: Box::new(Term::Var(0)),
+            },
+        ];
+
+        for term in samples {
+            let mut w = WireWriter::new();
+            codec::write_term(&mut w, &term);
+            let bytes = w.into_bytes();
+            let mut r = WireReader::new(&bytes);
+            let decoded = codec::read_term(&mut r).expect("decode");
+            assert!(r.is_eof());
+            assert_eq!(decoded, term);
+            assert!(!format_term_brief(&decoded).is_empty());
+        }
     }
 }

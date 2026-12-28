@@ -7,11 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use glam_eval::Artifact;
+use glam_eval::{Artifact, EvalConfig, EvalError, ObjectEvaluator, Value, std_eval_env};
 use glam_hash::{
     ArtifactHash, CasEnvelope, ContentHash, FactHash, GoalHash, HashAlg, NodeKind, SpecHash,
 };
-use glam_kernel::{Env, Term, Usage};
+use glam_kernel::{Env, Term};
 use glam_obj::{
     CheckCache, CheckReport, ClauseKind, ParentEdge, ReadDep, ResolvedObject, ResolvedSlot,
     SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, check_object, resolve_object,
@@ -54,18 +54,62 @@ pub fn resolve_home_dir(cli_override: Option<&Path>) -> PathBuf {
     PathBuf::from(".glam")
 }
 
-/// Standard opaque kernel environment used for checking demo/assembly objects.
+/// Hard step budget for untrusted `META.doc.*` / `META.view.*` evaluation.
+pub const VIEW_EVAL_MAX_STEPS: usize = 200_000;
+
+/// Standard QTT kernel environment including Phase 1 erased runtime primitives.
 pub fn default_kernel_env() -> Env {
-    let mut env = Env::new();
-    let u64_fn = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
-    env.insert_opaque("wrap_cycles", u64_fn.clone());
-    env.insert_opaque("wrap_taint", u64_fn);
-    env.insert_opaque("Cursor", Term::Type(0));
-    env.insert_opaque(
-        "Obligation",
-        Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
+    std_eval_env()
+}
+
+/// Evaluate a single slot in `obj` using a single-threaded bounded `ObjectEvaluator`.
+pub fn eval_slot_bounded(
+    obj: &ResolvedObject,
+    path: &SlotPath,
+    max_steps: usize,
+) -> Result<Value, EvalError> {
+    let ev = ObjectEvaluator::new(
+        obj.clone(),
+        EvalConfig {
+            max_steps,
+            threads: 1,
+            par_threshold: usize::MAX,
+        },
     );
-    env
+    ev.eval_slot(path)
+}
+
+/// Evaluate a string-valued slot live (with a bounded step budget), returning `None` if absent or non-`Str`.
+pub fn eval_str_slot(obj: &ResolvedObject, path: &SlotPath) -> Option<String> {
+    if !obj.slots.contains_key(path) {
+        return None;
+    }
+    match eval_slot_bounded(obj, path, VIEW_EVAL_MAX_STEPS) {
+        Ok(Value::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// Evaluate a `U64`-valued slot live (with a bounded step budget).
+pub fn eval_u64_slot(obj: &ResolvedObject, path: &SlotPath) -> Option<u64> {
+    if !obj.slots.contains_key(path) {
+        return None;
+    }
+    match eval_slot_bounded(obj, path, VIEW_EVAL_MAX_STEPS) {
+        Ok(v) => v.as_u64(),
+        _ => None,
+    }
+}
+
+/// Returns true iff `path` lies in the `META.doc.*` or `META.view.*` documentation/UI sandbox
+/// (either at root `META.doc.*` or attached to any slot `<slot>.META.doc.*`).
+pub fn is_doc_or_view_meta(path: &SlotPath) -> bool {
+    for w in path.0.windows(2) {
+        if w[0] == "META" && (w[1] == "doc" || w[1] == "view") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Policy governing transactional `land_draft`.
@@ -151,7 +195,7 @@ impl GlamDb {
         if self.backend.get_ref(project, "head")?.is_none() {
             let empty_spec = SpecNode::new()
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["doc", "summary"]),
+                    SlotPath::new(["META", "doc", "summary"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(
@@ -161,7 +205,7 @@ impl GlamDb {
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["doc", "tags"]),
+                    SlotPath::new(["META", "doc", "tags"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("init,empty".into()), vec![]),
@@ -194,7 +238,7 @@ impl GlamDb {
         if self.backend.get_ref(user_profile, "head")?.is_none() {
             let user_spec = SpecNode::new()
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["doc", "summary"]),
+                    SlotPath::new(["META", "doc", "summary"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(
@@ -206,28 +250,28 @@ impl GlamDb {
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["user", "view", "theme"]),
+                    SlotPath::new(["META", "user", "view", "theme"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("dark".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["user", "view", "asm_regs"]),
+                    SlotPath::new(["META", "user", "view", "asm_regs"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("abi".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["user", "cli", "smoke"]),
+                    SlotPath::new(["META", "user", "cli", "smoke"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("check;verify;mutate".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["user", "cli", "inspect"]),
+                    SlotPath::new(["META", "user", "cli", "inspect"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("view;query slots".into()), vec![]),
@@ -465,7 +509,7 @@ impl GlamDb {
             src
         } else {
             let empty_spec = SpecNode::new().with_clause(SlotClause::new(
-                SlotPath::new(["doc", "summary"]),
+                SlotPath::new(["META", "doc", "summary"]),
                 ClauseKind::Introduce {
                     contract: Term::StrTy,
                     body: SlotBody::term(
@@ -589,13 +633,20 @@ impl GlamDb {
 
     /// Extract the resolved `abi.stack_align` value from an object (defaults to 16).
     pub fn resolved_stack_align(obj: &ResolvedObject) -> u64 {
-        let path = SlotPath::new(["abi", "stack_align"]);
-        if let Some(ResolvedSlot::Term { .. }) = obj.slots.get(&path)
-            && let Some(Term::U64Val(n)) = obj.slots[&path].top_term()
-        {
-            return *n;
-        }
-        16
+        eval_u64_slot(obj, &SlotPath::new(["abi", "stack_align"])).unwrap_or(16)
+    }
+
+    /// Evaluate any slot on `commit_hash` using `glam-eval`'s staged `ObjectEvaluator`.
+    pub fn eval_commit_slot(
+        &self,
+        commit_hash: &ContentHash,
+        path: &SlotPath,
+        cfg: EvalConfig,
+    ) -> Result<Value, DbError> {
+        let obj = self.resolve_commit(commit_hash)?;
+        let ev = ObjectEvaluator::new(obj, cfg);
+        ev.eval_slot(path)
+            .map_err(|e| DbError::InvalidInput(format!("eval {}: {e}", path.to_dotted())))
     }
 
     /// Verify Scenario A's BV64 Hoare VCs for `commit_hash`, backed by `cache.sqlite`
@@ -721,42 +772,95 @@ impl GlamDb {
         Ok(report)
     }
 
-    /// Strictly **pure** reproducible extraction (never reads `user/head`!).
-    /// Produces `/bin/fn_log_add`, `/proofs/fn_log_add.cert`, `/proofs/fn_log_add.smt2`,
-    /// and caches artifact chunks in `cache.sqlite` / `blobs/`.
+    /// Strictly **pure** reproducible extraction (never reads `<user>/head`!).
+    /// Evaluates pure-`glam` `META.out` (when present) and/or Scenario A PCC artifacts,
+    /// caching all emitted artifact blobs in `cache.sqlite` / `blobs/`.
     pub fn extract_pure_artifacts(
         &self,
         commit_hash: &ContentHash,
         project: &str,
         out_dir: &Path,
     ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
-        let (verify_report, _, stack_align) = self.verify_commit_hoare(commit_hash, project)?;
-        let (frag, pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
-        let (pcc_dir, bin_hash) = package_pcc_dir(&frag, &pool, &verify_report.certificates)
-            .map_err(|e| DbError::InvalidInput(format!("layout/relax failed: {e:?}")))?;
-
+        let obj = self.resolve_commit(commit_hash)?;
         let mut written = Vec::new();
-        for rel in [
-            &["bin", "fn_log_add"][..],
-            &["proofs", "fn_log_add.cert"][..],
-            &["proofs", "fn_log_add.smt2"][..],
-        ] {
-            if let Some(Artifact::Blob(blob)) = pcc_dir.open_path(rel) {
-                let bytes = blob.to_bytes();
-                self.backend
-                    .put_artifact_blob(blob.content_hash(), project, &bytes)?;
-                let mut dest = out_dir.to_path_buf();
-                for seg in rel {
-                    dest.push(seg);
+        let mut primary_hash: Option<ArtifactHash> = None;
+
+        // 1. Evaluate pure-glam `META.out` (`Dir` or `Bytes`) when defined on the object!
+        let meta_out = SlotPath::new(["META", "out"]);
+        if obj.slots.contains_key(&meta_out) {
+            let ev = ObjectEvaluator::new(obj.clone(), EvalConfig::default());
+            let val = ev
+                .eval_slot(&meta_out)
+                .map_err(|e| DbError::InvalidInput(format!("eval META.out failed: {e}")))?;
+            match val {
+                Value::Dir(dir) => {
+                    primary_hash = Some(dir.content_hash());
+                    for (segs, blob) in dir.collect_blobs() {
+                        let bytes = blob.to_bytes();
+                        self.backend
+                            .put_artifact_blob(blob.content_hash(), project, &bytes)?;
+                        let mut dest = out_dir.to_path_buf();
+                        for seg in &segs {
+                            dest.push(seg);
+                        }
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&dest, &bytes)?;
+                        written.push(dest);
+                    }
                 }
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
+                Value::Bytes(bytes) => {
+                    let blob = glam_eval::BlobRope::from_bytes(bytes.clone());
+                    let bh = blob.content_hash();
+                    primary_hash = Some(bh);
+                    self.backend.put_artifact_blob(bh, project, &bytes)?;
+                    fs::create_dir_all(out_dir)?;
+                    let dest = out_dir.join("out.bin");
+                    fs::write(&dest, &bytes)?;
+                    written.push(dest);
                 }
-                fs::write(&dest, &bytes)?;
-                written.push(dest);
+                other => {
+                    return Err(DbError::InvalidInput(format!(
+                        "META.out evaluated to non-artifact value: {other}"
+                    )));
+                }
             }
         }
-        Ok((bin_hash, written))
+
+        // 2. If Scenario A's `fn_log_add` is present, also extract verified PCC bundle.
+        if obj.slots.contains_key(&SlotPath::single("fn_log_add")) {
+            let (verify_report, _, stack_align) = self.verify_commit_hoare(commit_hash, project)?;
+            let (frag, pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
+            let (pcc_dir, bin_hash) = package_pcc_dir(&frag, &pool, &verify_report.certificates)
+                .map_err(|e| DbError::InvalidInput(format!("layout/relax failed: {e:?}")))?;
+            primary_hash = Some(bin_hash);
+            for rel in [
+                &["bin", "fn_log_add"][..],
+                &["proofs", "fn_log_add.cert"][..],
+                &["proofs", "fn_log_add.smt2"][..],
+            ] {
+                if let Some(Artifact::Blob(blob)) = pcc_dir.open_path(rel) {
+                    let bytes = blob.to_bytes();
+                    self.backend
+                        .put_artifact_blob(blob.content_hash(), project, &bytes)?;
+                    let mut dest = out_dir.to_path_buf();
+                    for seg in rel {
+                        dest.push(seg);
+                    }
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&dest, &bytes)?;
+                    written.push(dest);
+                }
+            }
+        }
+
+        let hash = primary_hash.ok_or_else(|| {
+            DbError::InvalidInput("object defines neither META.out nor fn_log_add".into())
+        })?;
+        Ok((hash, written))
     }
 
     // =========================================================================
@@ -1249,7 +1353,7 @@ impl GlamDb {
         for path in all_paths {
             let a = obj_a.slots.get(&path);
             let b = obj_b.slots.get(&path);
-            let is_doc_or_view = path.0.first().is_some_and(|s| s == "doc" || s == "view");
+            let is_doc_or_view = is_doc_or_view_meta(&path);
 
             match (a, b) {
                 (None, Some(sb)) => diffs.push(SemanticDiffEntry {
@@ -1632,19 +1736,41 @@ fn build_discovery_records(
     ref_name: &str,
     obj: &ResolvedObject,
 ) -> Vec<DiscoveryRecord> {
-    let doc_summary = extract_str_slot(obj, &SlotPath::new(["doc", "summary"])).unwrap_or_default();
-    let doc_tags = extract_str_slot(obj, &SlotPath::new(["doc", "tags"])).unwrap_or_default();
+    let ev = ObjectEvaluator::new(
+        obj.clone(),
+        EvalConfig {
+            max_steps: VIEW_EVAL_MAX_STEPS,
+            threads: 1,
+            par_threshold: usize::MAX,
+        },
+    );
+    let eval_s = |p: &SlotPath| -> Option<String> {
+        if !obj.slots.contains_key(p) {
+            return None;
+        }
+        match ev.eval_slot(p) {
+            Ok(Value::Str(s)) => Some(s),
+            _ => None,
+        }
+    };
+
+    let root_summary_path = SlotPath::new(["META", "doc", "summary"]);
+    let doc_summary = eval_s(&root_summary_path).unwrap_or_default();
+    let doc_tags = eval_s(&SlotPath::new(["META", "doc", "tags"])).unwrap_or_default();
 
     let mut records = Vec::new();
     for (path, slot) in &obj.slots {
-        let slot_summary = extract_str_slot(obj, &SlotPath::new(["doc", &path.to_dotted()]))
-            .unwrap_or_else(|| {
-                if path == &SlotPath::new(["doc", "summary"]) {
-                    doc_summary.clone()
-                } else {
-                    String::new()
-                }
-            });
+        let mut attached_doc = path.0.clone();
+        attached_doc.extend(["META".into(), "doc".into(), "summary".into()]);
+        let slot_summary = eval_s(&SlotPath(attached_doc)).unwrap_or_else(|| {
+            if path == &root_summary_path {
+                doc_summary.clone()
+            } else if is_doc_or_view_meta(path) {
+                eval_s(path).unwrap_or_default()
+            } else {
+                String::new()
+            }
+        });
         let contract_repr = match slot {
             ResolvedSlot::Abstract { contract, .. } => {
                 format!("abstract : {}", format_term_brief(contract))
@@ -1658,26 +1784,11 @@ fn build_discovery_records(
             project: project.to_string(),
             ref_name: ref_name.to_string(),
             slot_path: path.to_dotted(),
-            doc_summary: if slot_summary.is_empty()
-                && path.0.first().map(String::as_str) == Some("doc")
-            {
-                extract_str_slot(obj, path).unwrap_or_default()
-            } else {
-                slot_summary
-            },
+            doc_summary: slot_summary,
             doc_tags: doc_tags.clone(),
             contract_repr,
             impl_hash: slot.impl_hash(),
         });
     }
     records
-}
-
-fn extract_str_slot(obj: &ResolvedObject, path: &SlotPath) -> Option<String> {
-    if let Some(ResolvedSlot::Term { .. }) = obj.slots.get(path)
-        && let Some(Term::StrVal(s)) = obj.slots[path].top_term()
-    {
-        return Some(s.clone());
-    }
-    None
 }
