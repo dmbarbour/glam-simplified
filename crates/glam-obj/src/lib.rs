@@ -45,8 +45,8 @@ pub enum ObjError {
     BaseUndefined(SlotPath),
     OverrideContractMismatch {
         path: SlotPath,
-        expected: Term,
-        found: Term,
+        expected: Box<Term>,
+        found: Box<Term>,
     },
     ExtendNonObject(SlotPath),
     DiamondOverrideConflict {
@@ -83,21 +83,21 @@ mod tests {
         let mut cache = CheckCache::new();
         let env = Env::new();
 
-        let fn_ty = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
+        let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
         let mut base = SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("fn_report"),
             ClauseKind::Introduce {
                 contract: fn_ty,
-                body: SlotBody::term(Term::lam(Usage::Many, Term::U64Ty, Term::Var(0)), vec![]),
+                body: SlotBody::term(Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)), vec![]),
             },
         ));
         for i in 0..1000u64 {
             base = base.with_clause(SlotClause::new(
                 SlotPath::single(format!("caller_{i}")),
                 ClauseKind::Introduce {
-                    contract: Term::U64Ty,
+                    contract: Term::u64_ty(),
                     body: SlotBody::term(
-                        Term::app(Term::Global("fn_report".into()), Term::U64Val(i)),
+                        Term::app(Term::Global("fn_report".into()), Term::u64_val(i)),
                         vec![ReadDep::Interface(SlotPath::single("fn_report"))],
                     ),
                 },
@@ -116,7 +116,7 @@ mod tests {
                 ClauseKind::Override {
                     contract: None,
                     body: SlotBody::term(
-                        Term::lam(Usage::Many, Term::U64Ty, Term::U64Val(42)),
+                        Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(42)),
                         vec![],
                     ),
                     uses_base: false,
@@ -134,7 +134,7 @@ mod tests {
         let mut store = SpecStore::new();
         let mut cache = CheckCache::new();
         let mut env = Env::new();
-        let u64_fn = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
+        let u64_fn = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
         env.insert_opaque("wrap_cycles", u64_fn.clone());
         env.insert_opaque("wrap_taint", u64_fn.clone());
 
@@ -145,7 +145,7 @@ mod tests {
             step.clone(),
             ClauseKind::Introduce {
                 contract: u64_fn.clone(),
-                body: SlotBody::term(Term::lam(Usage::Many, Term::U64Ty, Term::Var(0)), vec![]),
+                body: SlotBody::term(Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)), vec![]),
             },
         )));
 
@@ -160,7 +160,7 @@ mod tests {
                         body: SlotBody::term(
                             Term::lam(
                                 Usage::Many,
-                                Term::U64Ty,
+                                Term::u64_ty(),
                                 Term::app(
                                     Term::Global("wrap_cycles".into()),
                                     Term::app(base_ref(&step), Term::Var(0)),
@@ -184,7 +184,7 @@ mod tests {
                         body: SlotBody::term(
                             Term::lam(
                                 Usage::Many,
-                                Term::U64Ty,
+                                Term::u64_ty(),
                                 Term::app(
                                     Term::Global("wrap_taint".into()),
                                     Term::app(base_ref(&step), Term::Var(0)),
@@ -217,7 +217,7 @@ mod tests {
         check(&env, &elab, &u64_fn).expect("elaborated Let-telescope typechecks in glam-kernel");
 
         // Reduce `elab 7` with transparent `wrap_cycles` / `wrap_taint` markers to prove exact order!
-        let applied = Term::app(elab, Term::U64Val(7));
+        let applied = Term::app(elab, Term::u64_val(7));
         let reduced = whnf(&env, &applied, 256).expect("whnf");
         // Since `wrap_taint` is opaque, WHNF gives `wrap_taint (let b0 = \x->x in let b1 = ... in b1 7)`;
         // verify the outer head is `wrap_taint` and inner argument reduces to `wrap_cycles 7`!
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(*inner_f, Term::Global("wrap_cycles".into()));
         assert_eq!(
             whnf(&env, &inner_arg, 256).expect("leaf whnf"),
-            Term::U64Val(7)
+            Term::u64_val(7)
         );
 
         // Per-layer caching check: changing ONLY layer 2 (`ModCryptoTaint` v2) reuses layers 0 and 1!
@@ -254,7 +254,7 @@ mod tests {
                         body: SlotBody::term(
                             Term::lam(
                                 Usage::Many,
-                                Term::U64Ty,
+                                Term::u64_ty(),
                                 Term::app(
                                     Term::Global("wrap_taint".into()),
                                     Term::app(
@@ -307,7 +307,7 @@ mod tests {
         let op_proto = SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("encode"),
             ClauseKind::Abstract {
-                contract: Term::U64Ty,
+                contract: Term::u64_ty(),
             },
         ));
         let op_add = SpecNode::new()
@@ -316,7 +316,7 @@ mod tests {
                 SlotPath::single("encode"),
                 ClauseKind::Override {
                     contract: None,
-                    body: SlotBody::term(Term::U64Val(0x33), vec![]),
+                    body: SlotBody::term(Term::u64_val(0x33), vec![]),
                     uses_base: false,
                 },
             ));
@@ -347,7 +347,7 @@ mod tests {
                         clauses: vec![SlotClause::new(
                             SlotPath::single("cycle_cost"),
                             ClauseKind::Abstract {
-                                contract: Term::U64Ty,
+                                contract: Term::u64_ty(),
                             },
                         )],
                         ..Default::default()
@@ -360,7 +360,7 @@ mod tests {
                             SlotPath::single("cycle_cost"),
                             ClauseKind::Override {
                                 contract: None,
-                                body: SlotBody::term(Term::U64Val(1), vec![]),
+                                body: SlotBody::term(Term::u64_val(1), vec![]),
                                 uses_base: false,
                             },
                         )],
@@ -375,7 +375,7 @@ mod tests {
                 SlotPath::single("encode"),
                 ClauseKind::Override {
                     contract: None,
-                    body: SlotBody::term(Term::U64Val(0x0E00_5033), vec![]),
+                    body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
                     uses_base: false,
                 },
             ));
@@ -436,15 +436,15 @@ mod tests {
         let a = store.insert(SpecNode::new().with_clause(SlotClause::new(
             x.clone(),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
-                body: SlotBody::term(Term::U64Val(1), vec![]),
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(1), vec![]),
             },
         )));
         let b = store.insert(SpecNode::new().with_clause(SlotClause::new(
             x.clone(),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
-                body: SlotBody::term(Term::U64Val(2), vec![]),
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(2), vec![]),
             },
         )));
         let ab = store.insert(
@@ -474,7 +474,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(10), vec![]),
+                        body: SlotBody::term(Term::u64_val(10), vec![]),
                         uses_base: false,
                     },
                 )),
@@ -486,7 +486,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(20), vec![]),
+                        body: SlotBody::term(Term::u64_val(20), vec![]),
                         uses_base: false,
                     },
                 )),
@@ -508,19 +508,19 @@ mod tests {
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Replace {
-                        contract: Term::U64Ty,
-                        body: SlotBody::term(Term::U64Val(30), vec![]),
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(30), vec![]),
                     },
                 )),
         );
         let r = resolve_object(&mut store, diamond_resolved).expect("replace resolves diamond");
-        assert_eq!(r.slots[&x].top_term(), Some(&Term::U64Val(30)));
+        assert_eq!(r.slots[&x].top_term(), Some(&Term::u64_val(30)));
 
         // 3. `default` yields to `override` regardless of inheritance order `[def, ov]` vs `[ov, def]`.
         let abs_base = store.insert(SpecNode::new().with_clause(SlotClause::new(
             x.clone(),
             ClauseKind::Abstract {
-                contract: Term::U64Ty,
+                contract: Term::u64_ty(),
             },
         )));
         let br_def = store.insert(
@@ -530,7 +530,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Default {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(100), vec![]),
+                        body: SlotBody::term(Term::u64_val(100), vec![]),
                     },
                 )),
         );
@@ -541,7 +541,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(200), vec![]),
+                        body: SlotBody::term(Term::u64_val(200), vec![]),
                         uses_base: false,
                     },
                 )),
@@ -558,11 +558,11 @@ mod tests {
         );
         assert_eq!(
             resolve_object(&mut store, order1).unwrap().slots[&x].top_term(),
-            Some(&Term::U64Val(200))
+            Some(&Term::u64_val(200))
         );
         assert_eq!(
             resolve_object(&mut store, order2).unwrap().slots[&x].top_term(),
-            Some(&Term::U64Val(200))
+            Some(&Term::u64_val(200))
         );
 
         // 4. `uses_base: true` on purely `abstract` slot -> BaseUndefined.
@@ -631,15 +631,15 @@ mod tests {
         let std_v1 = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("memcpy"),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
-                body: SlotBody::term(Term::U64Val(1), vec![]),
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(1), vec![]),
             },
         )));
         let std_v2 = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("memcpy"),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
-                body: SlotBody::term(Term::U64Val(2), vec![]),
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(2), vec![]),
             },
         )));
 
@@ -648,13 +648,13 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["std", "memcpy"]),
                     ClauseKind::Abstract {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::single("entry"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("std.memcpy".into()),
                             vec![ReadDep::Interface(SlotPath::new(["std", "memcpy"]))],
@@ -767,8 +767,8 @@ mod tests {
         let mut store = SpecStore::new();
         let mut cache = CheckCache::new();
         let mut env = Env::new();
-        let u64_fn = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
-        let pair_u64 = Term::arrow(Usage::Many, Term::U64Ty, u64_fn.clone());
+        let u64_fn = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
+        let pair_u64 = Term::arrow(Usage::Many, Term::u64_ty(), u64_fn.clone());
         env.insert_opaque("combine_u64", pair_u64);
 
         // Parent A: `foo = 10`, `bar = foo` (reads `foo` via self)
@@ -777,14 +777,14 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("foo"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
-                        body: SlotBody::term(Term::U64Val(10), vec![]),
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(10), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::single("bar"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("foo".into()),
                             vec![ReadDep::Impl(SlotPath::single("foo"))],
@@ -799,14 +799,14 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("foo"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
-                        body: SlotBody::term(Term::U64Val(20), vec![]),
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(20), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::single("baz"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("foo".into()),
                             vec![ReadDep::Impl(SlotPath::single("foo"))],
@@ -832,7 +832,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("foo"),
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
+                        contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::app(
                                 Term::app(
@@ -866,14 +866,14 @@ mod tests {
         let host_abi = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::new(["abi", "align"]),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
-                body: SlotBody::term(Term::U64Val(16), vec![]),
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(16), vec![]),
             },
         )));
         let good_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("read_align"),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
+                contract: Term::u64_ty(),
                 body: SlotBody::term(
                     Term::Global("abi.align".into()),
                     vec![ReadDep::Interface(SlotPath::new(["abi", "align"]))],
@@ -884,14 +884,14 @@ mod tests {
             SlotPath::new(["abi", "align"]),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::U64Val(999), vec![]),
+                body: SlotBody::term(Term::u64_val(999), vec![]),
                 uses_base: false,
             },
         )));
         let bad_reader_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("steal"),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
+                contract: Term::u64_ty(),
                 body: SlotBody::term(
                     Term::Global("secret.key".into()),
                     vec![ReadDep::Interface(SlotPath::new(["secret", "key"]))],

@@ -7,11 +7,15 @@ pub mod algebra;
 pub mod artifact;
 pub mod asm;
 pub mod builder;
+pub mod eval;
+pub mod value;
 
 pub use algebra::{ArgMin, CommutativeMonoid, JoinSemilattice, Monoid, PoolEntry, WriteOncePool};
 pub use artifact::{Artifact, BlobRope, Dir, LazyArtifact};
 pub use asm::{FragmentBuf, FragmentItem, LabelId, LayoutError, LinkedBinary, layout_and_relax};
 pub use builder::{LinearBuilder, par_emit, reduce_balanced};
+pub use eval::{EvalConfig, EvalError, ObjectEvaluator, eval_prim_value, std_eval_env};
+pub use value::{ArrayBuf, LazyHandle, Value};
 
 #[cfg(test)]
 mod tests {
@@ -181,5 +185,576 @@ mod tests {
         let slice = rope.read_slice(5000 * 64 + 16, 32);
         assert_eq!(slice, vec![(5000 % 251) as u8; 32]);
         assert_eq!(rope_evals.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn staged_evaluator_executes_pure_glam_rv64_encoder_parallel_scan_and_lazy_dir() {
+        use glam_kernel::{IntKind, PrimOp, Term, Usage};
+        use glam_obj::{
+            CheckCache, ClauseKind, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+            check_object,
+        };
+
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let env = std_eval_env();
+        let n_insns = 4096u64;
+
+        // Pure-glam object:
+        // - `abi.stack_align = 16`
+        // - `META.doc.summary = StrConcat("RV64I align=", StrFromU64(abi.stack_align))` (LIVE computed doc!)
+        // - `encode_addi = \(ω idx : U64) -> U32((idx & 0xfff) << 20 | 0x00050513)` (RV64I `addi a0, a0, imm`)
+        // - `insns = array_tabulate U32 4096 encode_addi` (data-parallel bulk encoding!)
+        // - `lengths = array_tabulate U64 4096 (\i -> 4)`
+        // - `layout = array_scan U64 4096 0 (+) lengths` (Blelloch parallel prefix sum!)
+        // - `code_bytes = array_u32_to_bytes_le 4096 insns`
+        // - `META.out = dir_insert_lazy_blob dir_empty "text.bin" (lazy code_bytes)` (lazy Merkle Dir!)
+        let u64_ty = Term::u64_ty();
+        let u32_ty = Term::u32_ty();
+        let enc_body = Term::lam(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::prim(
+                PrimOp::IntOr(IntKind::U32),
+                vec![
+                    Term::prim(
+                        PrimOp::IntShl(IntKind::U32),
+                        vec![
+                            Term::prim(
+                                PrimOp::IntAnd(IntKind::U32),
+                                vec![
+                                    Term::prim(
+                                        PrimOp::IntCast {
+                                            from: IntKind::U64,
+                                            to: IntKind::U32,
+                                        },
+                                        vec![Term::Var(0)],
+                                    ),
+                                    Term::u32_val(0xfff),
+                                ],
+                            ),
+                            Term::u32_val(20),
+                        ],
+                    ),
+                    Term::u32_val(0x0005_0513),
+                ],
+            ),
+        );
+
+        let add_u64 = Term::lam(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::lam(
+                Usage::Many,
+                u64_ty.clone(),
+                Term::prim(
+                    PrimOp::IntAdd(IntKind::U64),
+                    vec![Term::Var(1), Term::Var(0)],
+                ),
+            ),
+        );
+
+        let spec = store.insert(
+            SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["abi", "stack_align"]),
+                    ClauseKind::Introduce {
+                        contract: u64_ty.clone(),
+                        body: SlotBody::term(Term::u64_val(16), vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["META", "doc", "summary"]),
+                    ClauseKind::Introduce {
+                        contract: Term::StrTy,
+                        body: SlotBody::term(
+                            Term::prim(
+                                PrimOp::StrConcat,
+                                vec![
+                                    Term::StrVal("RV64I align=".into()),
+                                    Term::prim(
+                                        PrimOp::StrFromU64,
+                                        vec![Term::Global("abi.stack_align".into())],
+                                    ),
+                                ],
+                            ),
+                            vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("encode_addi"),
+                    ClauseKind::Introduce {
+                        contract: Term::arrow(Usage::Many, u64_ty.clone(), u32_ty.clone()),
+                        body: SlotBody::term(enc_body, vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("insns"),
+                    ClauseKind::Introduce {
+                        contract: Term::array_ty(Term::u64_val(n_insns), u32_ty.clone()),
+                        body: SlotBody::term(
+                            Term::app(
+                                Term::app(
+                                    Term::app(
+                                        Term::Global("array_tabulate".into()),
+                                        u32_ty.clone(),
+                                    ),
+                                    Term::u64_val(n_insns),
+                                ),
+                                Term::Global("encode_addi".into()),
+                            ),
+                            vec![ReadDep::Interface(SlotPath::single("encode_addi"))],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("offsets_and_total"),
+                    ClauseKind::Introduce {
+                        contract: Term::sigma(
+                            Usage::Many,
+                            Term::array_ty(Term::u64_val(n_insns), u64_ty.clone()),
+                            u64_ty.clone(),
+                        ),
+                        body: SlotBody::term(
+                            Term::let_in(
+                                Usage::Many,
+                                Term::array_ty(Term::u64_val(n_insns), u64_ty.clone()),
+                                Term::app(
+                                    Term::app(
+                                        Term::app(
+                                            Term::Global("array_tabulate".into()),
+                                            u64_ty.clone(),
+                                        ),
+                                        Term::u64_val(n_insns),
+                                    ),
+                                    Term::lam(Usage::Many, u64_ty.clone(), Term::u64_val(4)),
+                                ),
+                                Term::app(
+                                    Term::app(
+                                        Term::app(
+                                            Term::app(
+                                                Term::app(
+                                                    Term::Global("array_scan".into()),
+                                                    u64_ty.clone(),
+                                                ),
+                                                Term::u64_val(n_insns),
+                                            ),
+                                            Term::u64_val(0),
+                                        ),
+                                        add_u64,
+                                    ),
+                                    Term::Var(0),
+                                ),
+                            ),
+                            vec![],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("code_bytes"),
+                    ClauseKind::Introduce {
+                        contract: Term::BytesTy,
+                        body: SlotBody::term(
+                            Term::app(
+                                Term::app(
+                                    Term::Global("array_u32_to_bytes_le".into()),
+                                    Term::u64_val(n_insns),
+                                ),
+                                Term::Global("insns".into()),
+                            ),
+                            vec![ReadDep::Interface(SlotPath::single("insns"))],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["META", "out"]),
+                    ClauseKind::Introduce {
+                        contract: Term::Global("Dir".into()),
+                        body: SlotBody::term(
+                            Term::app(
+                                Term::app(
+                                    Term::app(
+                                        Term::Global("dir_insert_lazy_blob".into()),
+                                        Term::Global("dir_empty".into()),
+                                    ),
+                                    Term::StrVal("text.bin".into()),
+                                ),
+                                Term::lazy_val(Term::Global("code_bytes".into())),
+                            ),
+                            vec![ReadDep::Interface(SlotPath::single("code_bytes"))],
+                        ),
+                    },
+                )),
+        );
+
+        // 1. QTT-typecheck the entire pure-glam assembly object in `glam-kernel`!
+        let report = check_object(&mut store, &mut cache, &env, spec)
+            .expect("pure-glam RV64I object typechecks in glam-kernel!");
+        assert_eq!(report.checked_slots, 7);
+
+        // 2. Evaluate on 1 thread vs 4 threads -> MUST be bit-identical!
+        let eval_1t = ObjectEvaluator::new(
+            report.resolved.clone(),
+            EvalConfig {
+                threads: 1,
+                par_threshold: 512,
+                ..Default::default()
+            },
+        );
+        let eval_4t = ObjectEvaluator::new(
+            report.resolved,
+            EvalConfig {
+                threads: 4,
+                par_threshold: 512,
+                ..Default::default()
+            },
+        );
+
+        // Live computed doc!
+        assert_eq!(
+            eval_1t
+                .eval_slot(&SlotPath::new(["META", "doc", "summary"]))
+                .unwrap(),
+            Value::Str("RV64I align=16".into())
+        );
+
+        // Blelloch parallel prefix scan: 4096 * 4 = 16384 total bytes, offset[1000] = 4000!
+        let scan_1t = eval_1t
+            .eval_slot(&SlotPath::single("offsets_and_total"))
+            .unwrap();
+        let scan_4t = eval_4t
+            .eval_slot(&SlotPath::single("offsets_and_total"))
+            .unwrap();
+        assert_eq!(scan_1t.content_hash(), scan_4t.content_hash());
+        let Value::Pair(prefixes, total) = scan_4t else {
+            panic!("expected pair");
+        };
+        assert_eq!(*total, Value::Int(IntKind::U64, n_insns * 4));
+        let Value::Array(pbuf) = *prefixes else {
+            panic!("expected array");
+        };
+        assert_eq!(pbuf.get(1000), Some(Value::Int(IntKind::U64, 4000)));
+
+        // Lazy `META.out` Dir: evaluating `META.out` does NOT force `code_bytes` yet!
+        let steps_before = eval_4t.steps_executed();
+        let Value::Dir(dir) = eval_4t.eval_slot(&SlotPath::new(["META", "out"])).unwrap() else {
+            panic!("expected Dir");
+        };
+        assert!(
+            eval_4t.steps_executed() - steps_before < 50,
+            "constructing lazy Dir must not evaluate 4096 instructions!"
+        );
+        // Opening `text.bin` forces the lazy blob -> exact 16,384 bytes matching 1T bit-for-bit!
+        let Artifact::Blob(b4) = dir.open_path(&["text.bin"]).expect("text.bin") else {
+            panic!("expected blob");
+        };
+        let Value::Bytes(b1) = eval_1t.eval_slot(&SlotPath::single("code_bytes")).unwrap() else {
+            panic!("expected bytes");
+        };
+        assert_eq!(b4.len(), (n_insns * 4) as usize);
+        assert_eq!(b4.to_bytes(), b1);
+    }
+
+    #[test]
+    fn staged_evaluator_erasure_loops_inplace_array_structural_rec_and_guards() {
+        use glam_kernel::{CtorDecl, IntKind, MatchArm, PrimOp, Term, Usage};
+        use glam_obj::{
+            CheckCache, ClauseKind, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+            check_object,
+        };
+
+        let mut env = std_eval_env();
+        let u64_ty = Term::u64_ty();
+        // Register inductive `U64List`: `Nil | Cons(U64, U64List)`.
+        env.register_inductive(
+            "U64List",
+            vec![],
+            vec![
+                CtorDecl {
+                    name: "Nil".into(),
+                    fields: vec![],
+                },
+                CtorDecl {
+                    name: "Cons".into(),
+                    fields: vec![
+                        (Usage::Many, u64_ty.clone()),
+                        (
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "U64List".into(),
+                                args: vec![],
+                            },
+                        ),
+                    ],
+                },
+            ],
+        )
+        .expect("register U64List");
+
+        let list_ty = Term::DataTy {
+            name: "U64List".into(),
+            args: vec![],
+        };
+        let nil = Term::Ctor {
+            data_name: "U64List".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![],
+        };
+        let cons = |head: u64, tail: Term| Term::Ctor {
+            data_name: "U64List".into(),
+            ctor_idx: 1,
+            type_args: vec![],
+            fields: vec![Term::u64_val(head), tail],
+        };
+
+        // Structural `Rec` summing `[10, 20, 30]`:
+        // `rec (xs : U64List) -> U64 { match xs { Nil => 0, Cons(h, t) => h + self_rec(t) } }`
+        // Under `Rec`: `Var(0) = xs`, `Var(1) = self_rec`.
+        // Inside `Cons(h, t)` arm (2 fields): `Var(0) = t`, `Var(1) = h`, `Var(2) = xs`, `Var(3) = self_rec`.
+        let sum_rec = Term::Rec {
+            mult: Usage::Many,
+            arg_ty: Box::new(list_ty.clone()),
+            ret_ty: Box::new(u64_ty.clone()),
+            body: Box::new(Term::Match {
+                scrutinee: Box::new(Term::Var(0)),
+                ret_ty: Box::new(u64_ty.clone()),
+                arms: vec![
+                    MatchArm {
+                        ctor_idx: 0,
+                        field_count: 0,
+                        body: Term::u64_val(0),
+                    },
+                    MatchArm {
+                        ctor_idx: 1,
+                        field_count: 2,
+                        body: Term::prim(
+                            PrimOp::IntAdd(IntKind::U64),
+                            vec![Term::Var(1), Term::app(Term::Var(3), Term::Var(0))],
+                        ),
+                    },
+                ],
+            }),
+        };
+
+        // 0-erasure test: `let (0 _ : U64) = (1 / 0) in 42` — div-by-zero is NEVER evaluated!
+        let erased_let = Term::let_in(
+            Usage::Zero,
+            u64_ty.clone(),
+            Term::prim(
+                PrimOp::IntDiv(IntKind::U64),
+                vec![Term::u64_val(1), Term::u64_val(0)],
+            ),
+            Term::u64_val(42),
+        );
+
+        // `for_range U64 10 0 (\i acc -> acc + i)` = 45
+        let loop_sum = Term::app(
+            Term::app(
+                Term::app(
+                    Term::app(Term::Global("for_range".into()), u64_ty.clone()),
+                    Term::u64_val(10),
+                ),
+                Term::u64_val(0),
+            ),
+            Term::lam(
+                Usage::Many,
+                u64_ty.clone(),
+                Term::lam(
+                    Usage::Many,
+                    u64_ty.clone(),
+                    Term::prim(
+                        PrimOp::IntAdd(IntKind::U64),
+                        vec![Term::Var(0), Term::Var(1)],
+                    ),
+                ),
+            ),
+        );
+
+        // `iterate_until U64 100 1 (\x -> (x >= 16, x * 2))` -> converges at 32?
+        // Wait: `done = (x == 16)` -> returns `(true, 16)` on x=16, else `(false, x * 2)` -> stops at 16!
+        let converge = Term::app(
+            Term::app(
+                Term::app(
+                    Term::app(Term::Global("iterate_until".into()), u64_ty.clone()),
+                    Term::u64_val(100),
+                ),
+                Term::u64_val(1),
+            ),
+            Term::lam(
+                Usage::Many,
+                u64_ty.clone(),
+                Term::If {
+                    cond: Box::new(Term::prim(
+                        PrimOp::IntEq(IntKind::U64),
+                        vec![Term::Var(0), Term::u64_val(16)],
+                    )),
+                    then_br: Box::new(Term::pair(
+                        Usage::Many,
+                        Term::BoolVal(true),
+                        Term::Var(0),
+                        Term::sigma(Usage::Many, Term::BoolTy, u64_ty.clone()),
+                    )),
+                    else_br: Box::new(Term::pair(
+                        Usage::Many,
+                        Term::BoolVal(false),
+                        Term::prim(
+                            PrimOp::IntMul(IntKind::U64),
+                            vec![Term::Var(0), Term::u64_val(2)],
+                        ),
+                        Term::sigma(Usage::Many, Term::BoolTy, u64_ty.clone()),
+                    )),
+                },
+            ),
+        );
+
+        // Linear `1` in-place `array_set` + `array_reduce`:
+        // Create `[1, 1, 1, 1]`, mutate index 2 -> 100, reduce `+` -> 103!
+        let arr_mutate_reduce = Term::let_in(
+            Usage::One,
+            Term::array_ty(Term::u64_val(4), u64_ty.clone()),
+            Term::app(
+                Term::app(
+                    Term::app(Term::Global("array_tabulate".into()), u64_ty.clone()),
+                    Term::u64_val(4),
+                ),
+                Term::lam(Usage::Many, u64_ty.clone(), Term::u64_val(1)),
+            ),
+            Term::let_in(
+                Usage::One,
+                Term::array_ty(Term::u64_val(4), u64_ty.clone()),
+                Term::app(
+                    Term::app(
+                        Term::app(
+                            Term::app(
+                                Term::app(Term::Global("array_set".into()), u64_ty.clone()),
+                                Term::u64_val(4),
+                            ),
+                            Term::Var(0),
+                        ),
+                        Term::u64_val(2),
+                    ),
+                    Term::u64_val(100),
+                ),
+                Term::app(
+                    Term::app(
+                        Term::app(
+                            Term::app(
+                                Term::app(Term::Global("array_reduce".into()), u64_ty.clone()),
+                                Term::u64_val(4),
+                            ),
+                            Term::u64_val(0),
+                        ),
+                        Term::lam(
+                            Usage::Many,
+                            u64_ty.clone(),
+                            Term::lam(
+                                Usage::Many,
+                                u64_ty.clone(),
+                                Term::prim(
+                                    PrimOp::IntAdd(IntKind::U64),
+                                    vec![Term::Var(1), Term::Var(0)],
+                                ),
+                            ),
+                        ),
+                    ),
+                    Term::Var(0),
+                ),
+            ),
+        );
+
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let spec = store.insert(
+            SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::single("erased_ok"),
+                    ClauseKind::Introduce {
+                        contract: u64_ty.clone(),
+                        body: SlotBody::term(erased_let, vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("loop_sum"),
+                    ClauseKind::Introduce {
+                        contract: u64_ty.clone(),
+                        body: SlotBody::term(loop_sum, vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("converge"),
+                    ClauseKind::Introduce {
+                        contract: u64_ty.clone(),
+                        body: SlotBody::term(converge, vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("arr_mut_sum"),
+                    ClauseKind::Introduce {
+                        contract: u64_ty.clone(),
+                        body: SlotBody::term(arr_mutate_reduce, vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("list_sum"),
+                    ClauseKind::Introduce {
+                        contract: u64_ty.clone(),
+                        body: SlotBody::term(
+                            Term::app(sum_rec, cons(10, cons(20, cons(30, nil)))),
+                            vec![],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("id_fn"),
+                    ClauseKind::Introduce {
+                        contract: Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
+                        body: SlotBody::term(Term::lam(Usage::Many, u64_ty, Term::Var(0)), vec![]),
+                    },
+                )),
+        );
+
+        let rep = check_object(&mut store, &mut cache, &env, spec).expect("typecheck");
+        let eval = ObjectEvaluator::new(rep.resolved.clone(), EvalConfig::default());
+        assert_eq!(
+            eval.eval_slot(&SlotPath::single("erased_ok")).unwrap(),
+            Value::Int(IntKind::U64, 42)
+        );
+        assert_eq!(
+            eval.eval_slot(&SlotPath::single("loop_sum")).unwrap(),
+            Value::Int(IntKind::U64, 45)
+        );
+        assert_eq!(
+            eval.eval_slot(&SlotPath::single("converge")).unwrap(),
+            Value::Int(IntKind::U64, 16)
+        );
+        assert_eq!(
+            eval.eval_slot(&SlotPath::single("arr_mut_sum")).unwrap(),
+            Value::Int(IntKind::U64, 103)
+        );
+        assert_eq!(
+            eval.eval_slot(&SlotPath::single("list_sum")).unwrap(),
+            Value::Int(IntKind::U64, 60)
+        );
+        // Attempting to evaluate a bare function slot as a first-order value MUST fail!
+        assert_eq!(
+            eval.eval_slot(&SlotPath::single("id_fn")).unwrap_err(),
+            EvalError::FirstClassFunctionEscaped
+        );
+        // Hard step budget terminates runaway untrusted view computation!
+        let tiny_eval = ObjectEvaluator::new(
+            rep.resolved,
+            EvalConfig {
+                max_steps: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            tiny_eval
+                .eval_slot(&SlotPath::single("loop_sum"))
+                .unwrap_err(),
+            EvalError::StepBudgetExhausted(5)
+        );
     }
 }

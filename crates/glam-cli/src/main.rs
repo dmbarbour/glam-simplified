@@ -175,7 +175,7 @@ mod tests {
         let decoded = glam_hash::CasEnvelope::decode_wire(&r_cas.body).expect("decode wire");
         assert_eq!(decoded.content_hash(), c16);
 
-        // 3. `/p/main/head` sandboxes object-defined `view.html` in `<iframe sandbox="" ...>` + CSP!
+        // 3. `/p/main/head` & `/p/main/align-32` sandbox live-evaluated `META.view.html` in `<iframe sandbox="" ...>` + CSP!
         let r_html = handle_request(
             &db,
             &HttpRequest {
@@ -189,12 +189,28 @@ mod tests {
         assert_eq!(r_html.status, 200);
         let html = String::from_utf8(r_html.body).unwrap();
         assert!(html.contains("<iframe sandbox=\"\" srcdoc="));
+        assert!(html.contains("abi.stack_align = 16"));
         assert!(
             r_html
                 .headers
                 .iter()
                 .any(|(k, v)| k == "Content-Security-Policy" && v.contains("default-src 'none'"))
         );
+
+        let r_html32 = handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/p/main/align-32".into(),
+                headers: BTreeMap::new(),
+            },
+            "user",
+            false,
+        );
+        assert_eq!(r_html32.status, 200);
+        let html32 = String::from_utf8(r_html32.body).unwrap();
+        assert!(html32.contains("abi.stack_align = 32"));
+        assert!(html32.contains("stack_align=32"));
 
         // 4. `/cache` renders cache spend metrics.
         let r_cache = handle_request(

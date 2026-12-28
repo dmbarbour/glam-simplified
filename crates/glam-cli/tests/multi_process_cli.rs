@@ -82,6 +82,14 @@ fn multi_process_wal_concurrent_agents_and_full_cli_workflow() {
         );
     }
 
+    // Live staged evaluation (`glam eval`) adapts automatically between `head` and `align-32`!
+    let eval16 = run_glam(&home, &["eval", "head", "META.doc.summary"]);
+    assert!(eval16.contains("stack_align=16"));
+    let eval32 = run_glam(&home, &["eval", "align-32", "META.doc.summary"]);
+    assert!(eval32.contains("stack_align=32"));
+    let eval_bytes = run_glam(&home, &["eval", "head", "probe_code_bytes"]);
+    assert!(eval_bytes.contains("Bytes(64 B)"));
+
     // Semantic diff between `head` and `align-32`, pure extract, bundle export/import, cache stats!
     let diff_out = run_glam(&home, &["diff", "head", "align-32"]);
     assert!(diff_out.contains("[impl-only         ] abi.stack_align"));
@@ -93,6 +101,7 @@ fn multi_process_wal_concurrent_agents_and_full_cli_workflow() {
     );
     assert!(ext_out.contains("binary_blake3="));
     assert!(dist_dir.join("bin/fn_log_add").exists());
+    assert!(dist_dir.join("bin/rv64_probe.bin").exists());
     assert!(dist_dir.join("proofs/fn_log_add.cert").exists());
 
     let bundle_path = home.join("release.glam");

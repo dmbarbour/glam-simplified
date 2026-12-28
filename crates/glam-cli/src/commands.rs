@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use glam_db::{
     GlamDb, LandOutcome, LandPolicy, ProofImportMode, RefEntry, RefKind, RemoteRefEntry,
-    format_term_brief, now_unix_s, seed_demo_projects,
+    eval_str_slot, format_term_brief, now_unix_s, seed_demo_projects,
 };
+use glam_eval::EvalConfig;
 use glam_hash::ContentHash;
 use glam_kernel::Term;
 use glam_obj::{
@@ -49,6 +50,7 @@ pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         "edit" => cmd_edit(ctx, rest),
         "land" => cmd_land(ctx, rest),
         "check" => cmd_check(ctx, rest),
+        "eval" => cmd_eval(ctx, rest),
         "verify" => cmd_verify(ctx, rest),
         "mutate" => cmd_mutate(ctx, rest),
         "view" => cmd_view(ctx, rest),
@@ -249,8 +251,8 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 clauses.push(SlotClause::new(
                     slot,
                     ClauseKind::Introduce {
-                        contract: Term::U64Ty,
-                        body: SlotBody::term(Term::U64Val(val), vec![]),
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(val), vec![]),
                     },
                 ));
                 i += 3;
@@ -266,7 +268,7 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     slot,
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::U64Val(val), vec![]),
+                        body: SlotBody::term(Term::u64_val(val), vec![]),
                         uses_base: false,
                     },
                 ));
@@ -282,8 +284,8 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 clauses.push(SlotClause::new(
                     slot,
                     ClauseKind::Replace {
-                        contract: Term::U64Ty,
-                        body: SlotBody::term(Term::U64Val(val), vec![]),
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(val), vec![]),
                     },
                 ));
                 i += 3;
@@ -467,6 +469,47 @@ fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
+    let db = open_db(ctx)?;
+    let threads = args
+        .iter()
+        .position(|a| a == "--threads")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<usize>().ok());
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--threads" {
+            i += 2;
+            continue;
+        }
+        pos.push(args[i].as_str());
+        i += 1;
+    }
+    let (target_ref, slot_arg) = match pos.as_slice() {
+        [slot] => (None, *slot),
+        [r, slot] => (Some(*r), *slot),
+        _ => return Err("usage: glam eval [<ref>] <slot> [--threads N]".into()),
+    };
+    let (proj, ref_name, commit_h) = db
+        .resolve_target(&ctx.project, target_ref)
+        .map_err(|e| e.to_string())?;
+    let mut cfg = EvalConfig::default();
+    if let Some(t) = threads {
+        cfg.threads = t.max(1);
+    }
+    let sp = SlotPath::from_dotted(slot_arg);
+    let val = db
+        .eval_commit_slot(&commit_h, &sp, cfg)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{proj}/{ref_name} :: {} = {val}  (hash={})",
+        sp.to_dotted(),
+        val.content_hash().short_hex()
+    );
+    Ok(())
+}
+
 fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let (proj, ref_name, commit_h) = db
@@ -532,7 +575,7 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             .ok()
             .flatten()
             .and_then(|r| db.resolve_commit(&r.commit_hash).ok())
-            .and_then(|u| get_str_slot(&u, &["user", "view", "asm_regs"]))
+            .and_then(|u| get_str_slot(&u, &["META", "user", "view", "asm_regs"]))
     } else {
         None
     };
@@ -547,10 +590,10 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     }
 
     if html_mode {
-        if let Some(raw_html) = get_str_slot(&obj, &["view", "html"]) {
+        if let Some(raw_html) = get_str_slot(&obj, &["META", "view", "html"]) {
             println!("{raw_html}");
         } else {
-            println!("<!-- no view.html slot; fallback structural view -->");
+            println!("<!-- no META.view.html slot; fallback structural view -->");
             println!("<h1>{proj}/{ref_name}</h1>");
         }
         return Ok(());
@@ -558,10 +601,10 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
     println!("=== {proj}/{ref_name} ({}) ===", commit_h.short_hex());
     println!("Message: {}", commit.message);
-    if let Some(s) = get_str_slot(&obj, &["doc", "summary"]) {
+    if let Some(s) = get_str_slot(&obj, &["META", "doc", "summary"]) {
         println!("Summary: {s}");
     }
-    if let Some(t) = get_str_slot(&obj, &["doc", "tags"]) {
+    if let Some(t) = get_str_slot(&obj, &["META", "doc", "tags"]) {
         println!("Tags:    {t}");
     }
     if let Some(style) = user_style {
@@ -1094,12 +1137,13 @@ fn cmd_user_macro(ctx: &CliContext, macro_name: &str) -> Result<(), String> {
     let user_obj = db
         .resolve_commit(&user_ref.commit_hash)
         .map_err(|e| e.to_string())?;
-    let pipeline = get_str_slot(&user_obj, &["user", "cli", macro_name]).ok_or_else(|| {
-        format!(
-            "macro 'user.cli.{macro_name}' not defined in {}/head",
-            ctx.user
-        )
-    })?;
+    let pipeline =
+        get_str_slot(&user_obj, &["META", "user", "cli", macro_name]).ok_or_else(|| {
+            format!(
+                "macro 'META.user.cli.{macro_name}' not defined in {}/head",
+                ctx.user
+            )
+        })?;
     println!(
         "Running user macro ':{macro_name}' (from {}/head) -> [{pipeline}] on project '{}'",
         ctx.user, ctx.project
@@ -1218,13 +1262,7 @@ fn parse_slot_arg(arg: Option<&String>) -> Result<SlotPath, String> {
 }
 
 fn get_str_slot(obj: &ResolvedObject, segs: &[&str]) -> Option<String> {
-    let p = SlotPath::new(segs.iter().copied());
-    if let Some(ResolvedSlot::Term { .. }) = obj.slots.get(&p)
-        && let Some(Term::StrVal(s)) = obj.slots[&p].top_term()
-    {
-        return Some(s.clone());
-    }
-    None
+    eval_str_slot(obj, &SlotPath::new(segs.iter().copied()))
 }
 
 fn summarize_slot(slot: &ResolvedSlot) -> String {
@@ -1286,6 +1324,7 @@ fn print_help() {
            edit <ref> --set-u64|--override-u64|--replace-u64|--set-str|--override-str <slot> <val>\n\
            land <draft> [--into <ref>] [--policy auto-rebase|tier1|strict-cas]\n\
            check [<ref>]                          Incremental QTT check (persistent cache.sqlite)\n\
+           eval [<ref>] <slot> [--threads N]      Evaluate a slot via erased staged evaluator\n\
            verify [<ref>]                         Verify BV64 Hoare VCs + persist VerifiedLocally certs\n\
            mutate [<ref>] [--timeout-ms N]        Run timeout-guarded law mutation suite\n\
            view [<ref>] [<slot>] [--html]         Inspect object docs/views/slots\n\

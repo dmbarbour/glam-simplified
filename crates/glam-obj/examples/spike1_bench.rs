@@ -9,21 +9,21 @@ use glam_obj::{
 };
 
 fn build_workspace(store: &mut SpecStore, n_callers: usize) -> glam_hash::SpecHash {
-    let fn_ty = Term::arrow(Usage::Many, Term::U64Ty, Term::U64Ty);
+    let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
     let mut base = SpecNode::new().with_clause(SlotClause::new(
         SlotPath::single("fn_report"),
         ClauseKind::Introduce {
             contract: fn_ty,
-            body: SlotBody::term(Term::lam(Usage::Many, Term::U64Ty, Term::Var(0)), vec![]),
+            body: SlotBody::term(Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)), vec![]),
         },
     ));
     for i in 0..n_callers {
         base = base.with_clause(SlotClause::new(
             SlotPath::single(format!("caller_{i:05}")),
             ClauseKind::Introduce {
-                contract: Term::U64Ty,
+                contract: Term::u64_ty(),
                 body: SlotBody::term(
-                    Term::app(Term::Global("fn_report".into()), Term::U64Val(i as u64)),
+                    Term::app(Term::Global("fn_report".into()), Term::u64_val(i as u64)),
                     vec![ReadDep::Interface(SlotPath::single("fn_report"))],
                 ),
             },
@@ -50,7 +50,7 @@ fn bench_size(n: usize) -> (f64, f64, usize, usize) {
             ClauseKind::Override {
                 contract: None,
                 body: SlotBody::term(
-                    Term::lam(Usage::Many, Term::U64Ty, Term::U64Val(99)),
+                    Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(99)),
                     vec![],
                 ),
                 uses_base: false,

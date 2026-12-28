@@ -13,9 +13,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
 
-use glam_db::{GlamDb, format_term_brief};
+use glam_db::{GlamDb, eval_str_slot, format_term_brief};
 use glam_hash::{ContentHash, HashAlg};
-use glam_kernel::Term;
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
 #[derive(Clone, Debug)]
@@ -247,15 +246,8 @@ fn user_theme_css(db: &GlamDb, user_profile: &str, pure: bool) -> &'static str {
             .ok()
             .flatten()
             .and_then(|r| db.resolve_commit(&r.commit_hash).ok())
-            .and_then(|obj| {
-                obj.slots
-                    .get(&SlotPath::new(["user", "view", "theme"]))
-                    .and_then(ResolvedSlot::top_term)
-                    .and_then(|t| match t {
-                        Term::StrVal(s) => Some(s == "dark"),
-                        _ => None,
-                    })
-            })
+            .and_then(|obj| eval_str_slot(&obj, &SlotPath::new(["META", "user", "view", "theme"])))
+            .map(|s| s == "dark")
             .unwrap_or(false)
     };
     if dark {
@@ -315,14 +307,14 @@ fn render_project_html(
     };
     let css = user_theme_css(db, user_profile, pure);
 
-    let summary = get_str(&obj, &["doc", "summary"]).unwrap_or_default();
-    let tags = get_str(&obj, &["doc", "tags"]).unwrap_or_default();
-    let custom_view_html = get_str(&obj, &["view", "html"]);
+    let summary = get_str(&obj, &["META", "doc", "summary"]).unwrap_or_default();
+    let tags = get_str(&obj, &["META", "doc", "tags"]).unwrap_or_default();
+    let custom_view_html = get_str(&obj, &["META", "view", "html"]);
 
     // Strictly sandbox third-party object-defined HTML (`sandbox=""` disables scripts & same-origin!).
     let iframe_block = match custom_view_html {
         Some(raw) => format!(
-            "<h2>Object-Defined View (<code>view.html</code> — sandboxed)</h2>\
+            "<h2>Object-Defined View (<code>META.view.html</code> — sandboxed)</h2>\
              <iframe sandbox=\"\" srcdoc=\"{}\"></iframe>",
             html_attr_escape(&raw)
         ),
@@ -540,13 +532,7 @@ fn api_v1_bundle(db: &GlamDb, alg_s: &str, hex_s: &str) -> HttpResponse {
 }
 
 fn get_str(obj: &ResolvedObject, segs: &[&str]) -> Option<String> {
-    let path = SlotPath::new(segs.iter().copied());
-    if let Some(ResolvedSlot::Term { .. }) = obj.slots.get(&path)
-        && let Some(Term::StrVal(s)) = obj.slots[&path].top_term()
-    {
-        return Some(s.clone());
-    }
-    None
+    eval_str_slot(obj, &SlotPath::new(segs.iter().copied()))
 }
 
 fn html_escape(s: &str) -> String {

@@ -1,38 +1,39 @@
 //! `glam-kernel` — Tiny, zero-unsafe Quantitative Type Theory (`0`/`1`/`ω`) checker.
 //!
-//! Designed as a small, auditable Trusted Computing Base (`<= 2,500` LOC) with
-//! strict proof irrelevance (`Prop`) and canonical de Bruijn hashing, ready to
-//! mirror 1-to-1 in Lean 4 post-bootstrap.
+//! Designed as a small, auditable Trusted Computing Base (`<= 2,500` LOC) with:
+//! - Strict proof irrelevance (`Prop`) and canonical de Bruijn hashing,
+//! - Second-class runtime function enforcement (no escaping runtime closures in data),
+//! - `IsFlat` fixed-stride layout witnesses for JIT/GPGPU eligibility,
+//! - `O(1)` constant-folding fixed-width `IntKind`/`PrimOp` arithmetic (for zero-cost `Range`/`Units`),
+//! - Strictly positive inductive `data` ADTs and structurally terminating `Rec`.
 
 pub mod check;
+pub mod prim;
 pub mod term;
 pub mod usage;
 
-pub use check::{Decl, Env, KernelError, check, infer_closed, whnf};
-pub use term::Term;
+pub use check::{
+    CtorDecl, Decl, Env, InductiveDecl, KernelError, check, infer_closed, is_flat_type, whnf,
+};
+pub use prim::{IntKind, PrimOp};
+pub use term::{MatchArm, Term};
 pub use usage::Usage;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Environment modeling Scenario A's assembly primitives purely as abstract declarations
-    /// (zero ISA primitives hardcoded inside `glam-kernel`).
     fn assembly_env() -> Env {
         let mut env = Env::new();
-        // Cursor : Type 0
         env.insert_opaque("Cursor", Term::Type(0));
-        // Obligation : Prop -> Type 0 (strictly linear — NO drop_obligation!)
         env.insert_opaque(
             "Obligation",
             Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
         );
-        // LabelDef : Prop -> Type 0 (strictly linear — must be placed once!)
         env.insert_opaque(
             "LabelDef",
             Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
         );
-        // split : (1 c : Cursor) -> (1 _ : Cursor) ⊗ Cursor
         env.insert_opaque(
             "split",
             Term::arrow(
@@ -45,16 +46,14 @@ mod tests {
                 ),
             ),
         );
-        // write_u64 : (1 c : Cursor) -> (ω v : U64) -> Cursor
         env.insert_opaque(
             "write_u64",
             Term::arrow(
                 Usage::One,
                 Term::Global("Cursor".into()),
-                Term::arrow(Usage::Many, Term::U64Ty, Term::Global("Cursor".into())),
+                Term::arrow(Usage::Many, Term::u64_ty(), Term::Global("Cursor".into())),
             ),
         );
-        // concat : (1 a : Cursor) -> (1 b : Cursor) -> Cursor
         env.insert_opaque(
             "concat",
             Term::arrow(
@@ -67,12 +66,10 @@ mod tests {
                 ),
             ),
         );
-        // drop_cursor : (1 c : Cursor) -> Unit (explicit affine drop for lazy slicing)
         env.insert_opaque(
             "drop_cursor",
             Term::arrow(Usage::One, Term::Global("Cursor".into()), Term::UnitTy),
         );
-        // discharge : (0 p : Prop) -> (1 ob : Obligation p) -> (0 pf : p) -> Unit
         env.insert_opaque(
             "discharge",
             Term::pi(
@@ -85,11 +82,9 @@ mod tests {
                 ),
             ),
         );
-        // Two distinct abstract proofs of the same Prop `P` (to test strict proof irrelevance).
         env.insert_opaque("P", Term::Prop);
         env.insert_opaque("p1", Term::Global("P".into()));
         env.insert_opaque("p2", Term::Global("P".into()));
-        // Witness consumer indexed by a proof: F : (0 pf : P) -> Type 0
         env.insert_opaque(
             "F",
             Term::arrow(Usage::Zero, Term::Global("P".into()), Term::Type(0)),
@@ -126,7 +121,6 @@ mod tests {
     #[test]
     fn linear_cursor_split_write_concat_passes() {
         let env = assembly_env();
-        // \(1 c : Cursor) -> let (c1, c2) = split c in concat (write_u64 c1 1) (write_u64 c2 2)
         let term = Term::lam(
             Usage::One,
             Term::Global("Cursor".into()),
@@ -137,12 +131,12 @@ mod tests {
                         Term::Global("concat".into()),
                         Term::app(
                             Term::app(Term::Global("write_u64".into()), Term::Var(1)),
-                            Term::U64Val(1),
+                            Term::u64_val(1),
                         ),
                     ),
                     Term::app(
                         Term::app(Term::Global("write_u64".into()), Term::Var(0)),
-                        Term::U64Val(2),
+                        Term::u64_val(2),
                     ),
                 ),
             ),
@@ -158,7 +152,6 @@ mod tests {
     #[test]
     fn dropping_linear_obligation_is_rejected() {
         let env = assembly_env();
-        // \(1 ob : Obligation P) -> ()   <-- ILLEGAL: silently drops linear obligation!
         let bad = Term::lam(
             Usage::One,
             Term::app(Term::Global("Obligation".into()), Term::Global("P".into())),
@@ -169,21 +162,19 @@ mod tests {
             Term::app(Term::Global("Obligation".into()), Term::Global("P".into())),
             Term::UnitTy,
         );
-        let err = check(&env, &bad, &ty).expect_err("must reject dropped obligation");
         assert!(matches!(
-            err,
-            KernelError::MultiplicityViolation {
+            check(&env, &bad, &ty),
+            Err(KernelError::MultiplicityViolation {
                 declared: Usage::One,
                 consumed: Usage::Zero,
                 ..
-            }
+            })
         ));
     }
 
     #[test]
     fn duplicating_linear_cursor_is_rejected() {
         let env = assembly_env();
-        // \(1 c : Cursor) -> concat c c   <-- ILLEGAL: duplicates linear cursor!
         let bad = Term::lam(
             Usage::One,
             Term::Global("Cursor".into()),
@@ -197,38 +188,34 @@ mod tests {
             Term::Global("Cursor".into()),
             Term::Global("Cursor".into()),
         );
-        let err = check(&env, &bad, &ty).expect_err("must reject duplicated cursor");
         assert!(matches!(
-            err,
-            KernelError::MultiplicityViolation {
+            check(&env, &bad, &ty),
+            Err(KernelError::MultiplicityViolation {
                 declared: Usage::One,
                 consumed: Usage::Many,
                 ..
-            }
+            })
         ));
     }
 
     #[test]
     fn runtime_use_of_erased_zero_binding_is_rejected() {
         let env = assembly_env();
-        // \(0 x : U64) -> x   <-- ILLEGAL: erased value cannot leak to runtime!
-        let bad = Term::lam(Usage::Zero, Term::U64Ty, Term::Var(0));
-        let ty = Term::arrow(Usage::Zero, Term::U64Ty, Term::U64Ty);
-        let err = check(&env, &bad, &ty).expect_err("must reject runtime use of erased binding");
+        let bad = Term::lam(Usage::Zero, Term::u64_ty(), Term::Var(0));
+        let ty = Term::arrow(Usage::Zero, Term::u64_ty(), Term::u64_ty());
         assert!(matches!(
-            err,
-            KernelError::MultiplicityViolation {
+            check(&env, &bad, &ty),
+            Err(KernelError::MultiplicityViolation {
                 declared: Usage::Zero,
                 consumed: Usage::One,
                 ..
-            }
+            })
         ));
     }
 
     #[test]
     fn discharging_linear_obligation_with_erased_proof_passes() {
         let env = assembly_env();
-        // \(0 pf : P) -> \(1 ob : Obligation P) -> discharge P ob pf
         let good = Term::lam(
             Usage::Zero,
             Term::Global("P".into()),
@@ -253,13 +240,12 @@ mod tests {
                 Term::UnitTy,
             ),
         );
-        check(&env, &good, &ty).expect("valid obligation discharge with erased proof");
+        check(&env, &good, &ty).expect("valid obligation discharge");
     }
 
     #[test]
     fn branch_linear_mismatch_is_rejected() {
         let env = assembly_env();
-        // \(ω b : Bool) -> \(1 c : Cursor) -> if b then drop_cursor c else ()
         let bad = Term::lam(
             Usage::Many,
             Term::BoolTy,
@@ -278,39 +264,253 @@ mod tests {
             Term::BoolTy,
             Term::arrow(Usage::One, Term::Global("Cursor".into()), Term::UnitTy),
         );
-        let err = check(&env, &bad, &ty).expect_err("must reject mismatched linear branch");
         assert!(matches!(
-            err,
-            KernelError::BranchMultiplicityMismatch { .. }
+            check(&env, &bad, &ty),
+            Err(KernelError::BranchMultiplicityMismatch { .. })
         ));
     }
 
     #[test]
     fn strict_proof_irrelevance_identifies_distinct_proofs_of_same_prop() {
         let env = assembly_env();
-        // `mk_f : F p1` must check against `F p2` because `p1, p2 : P` and `P : Prop`.
         let expected = Term::app(Term::Global("F".into()), Term::Global("p2".into()));
-        check(&env, &Term::Global("mk_f".into()), &expected)
-            .expect("strict Prop irrelevance should equate F p1 and F p2");
+        check(&env, &Term::Global("mk_f".into()), &expected).expect("Prop irrelevance");
     }
 
     #[test]
     fn opaque_global_does_not_unfold_while_transparent_does() {
         let mut env = Env::new();
-        env.insert_opaque("opaque_n", Term::U64Ty);
-        env.insert_transparent("trans_n", Term::U64Ty, Term::U64Val(7));
+        env.insert_opaque("opaque_n", Term::u64_ty());
+        env.insert_transparent("trans_n", Term::u64_ty(), Term::u64_val(7));
 
-        // refl : Eq U64 trans_n 7  -> PASSES (transparent unfolds)
-        let eq_trans = Term::eq(Term::U64Ty, Term::Global("trans_n".into()), Term::U64Val(7));
-        check(&env, &Term::refl(Term::U64Ty, Term::U64Val(7)), &eq_trans)
-            .expect("transparent global unfolds");
-
-        // refl : Eq U64 opaque_n 7 -> FAILS (opaque does NOT unfold)
-        let eq_opaque = Term::eq(
-            Term::U64Ty,
-            Term::Global("opaque_n".into()),
-            Term::U64Val(7),
+        let eq_trans = Term::eq(
+            Term::u64_ty(),
+            Term::Global("trans_n".into()),
+            Term::u64_val(7),
         );
-        assert!(check(&env, &Term::refl(Term::U64Ty, Term::U64Val(7)), &eq_opaque).is_err());
+        check(
+            &env,
+            &Term::refl(Term::u64_ty(), Term::u64_val(7)),
+            &eq_trans,
+        )
+        .expect("transparent global unfolds");
+
+        let eq_opaque = Term::eq(
+            Term::u64_ty(),
+            Term::Global("opaque_n".into()),
+            Term::u64_val(7),
+        );
+        assert!(
+            check(
+                &env,
+                &Term::refl(Term::u64_ty(), Term::u64_val(7)),
+                &eq_opaque
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ranged_int_refinement_is_flat_and_discharges_const_bounds_in_o1() {
+        let env = Env::new();
+        // RV64I register index `Reg5 = U8[0..31]`
+        let reg5_ty = Term::range_ty(IntKind::U8, 0, 31);
+        // `Reg5` is guaranteed fixed-stride unboxed (`IsFlat`) because its proof component is `Prop`!
+        check(
+            &env,
+            &Term::flat_proof(reg5_ty.clone()),
+            &Term::is_flat(reg5_ty.clone()),
+        )
+        .expect("Range refinement is IsFlat!");
+
+        // Valid register `x10` discharges via `Refl` in O(1) via PrimOp constant-folding!
+        let r10 = Term::pair(
+            Usage::Many,
+            Term::u8_val(10),
+            Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            reg5_ty.clone(),
+        );
+        check(&env, &r10, &reg5_ty).expect("reg 10 in 0..31 passes");
+
+        // Invalid register `x35` fails typecheck!
+        let r35 = Term::pair(
+            Usage::Many,
+            Term::u8_val(35),
+            Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            reg5_ty.clone(),
+        );
+        assert!(check(&env, &r35, &reg5_ty).is_err());
+
+        // Flat RV64I I-type record `{ rd: Reg5, rs1: Reg5, imm: I32 }` is also `IsFlat`!
+        let itype_rec = Term::RecordTy(vec![
+            ("rd".into(), reg5_ty.clone()),
+            ("rs1".into(), reg5_ty),
+            ("imm".into(), Term::i32_ty()),
+        ]);
+        check(
+            &env,
+            &Term::flat_proof(itype_rec.clone()),
+            &Term::is_flat(itype_rec.clone()),
+        )
+        .expect("flat record is IsFlat");
+        // Whereas `Str` / `Bytes` / `Lazy U64` are NOT `IsFlat`!
+        assert!(
+            check(
+                &env,
+                &Term::flat_proof(Term::StrTy),
+                &Term::is_flat(Term::StrTy)
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &env,
+                &Term::flat_proof(Term::lazy_ty(Term::u64_ty())),
+                &Term::is_flat(Term::lazy_ty(Term::u64_ty()))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn second_class_runtime_functions_forbid_escaping_closures_in_data_and_lazy() {
+        let mut env = Env::new();
+        let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
+
+        // `Lazy (U64 -> U64)` MUST be rejected (lazy thunks represent latent data, NOT functions!).
+        assert!(matches!(
+            check(&env, &Term::lazy_ty(fn_ty.clone()), &Term::Type(0)),
+            Err(KernelError::FirstClassFunctionForbidden { .. })
+        ));
+        // `Array 4 (U64 -> U64)` MUST be rejected!
+        assert!(matches!(
+            check(
+                &env,
+                &Term::array_ty(Term::u64_val(4), fn_ty.clone()),
+                &Term::Type(0)
+            ),
+            Err(KernelError::FirstClassFunctionForbidden { .. })
+        ));
+        // `Record { f : U64 -> U64 }` MUST be rejected!
+        assert!(matches!(
+            check(
+                &env,
+                &Term::RecordTy(vec![("f".into(), fn_ty.clone())]),
+                &Term::Type(0)
+            ),
+            Err(KernelError::FirstClassFunctionForbidden { .. })
+        ));
+        // Inductive storing a runtime closure MUST be rejected!
+        assert!(matches!(
+            env.register_inductive(
+                "BadBox",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::Many, fn_ty)],
+                }],
+            ),
+            Err(KernelError::FirstClassFunctionForbidden { .. })
+        ));
+        // Meanwhile `Lazy U64` and `Array 4 U64` PASS!
+        check(&env, &Term::lazy_ty(Term::u64_ty()), &Term::Type(0)).expect("Lazy U64 ok");
+        check(
+            &env,
+            &Term::array_ty(Term::u64_val(4), Term::u64_ty()),
+            &Term::Type(0),
+        )
+        .expect("Array 4 U64 ok");
+    }
+
+    #[test]
+    fn inductive_list_structural_recursion_passes_and_non_structural_fails() {
+        let mut env = Env::new();
+        let list_u64 = Term::DataTy {
+            name: "U64List".into(),
+            args: vec![],
+        };
+        env.register_inductive(
+            "U64List",
+            vec![],
+            vec![
+                CtorDecl {
+                    name: "Nil".into(),
+                    fields: vec![],
+                },
+                CtorDecl {
+                    name: "Cons".into(),
+                    fields: vec![
+                        (Usage::Many, Term::u64_ty()),
+                        (Usage::Many, list_u64.clone()),
+                    ],
+                },
+            ],
+        )
+        .expect("register U64List");
+
+        // Recursive `U64List` is NOT `IsFlat` (arena-allocated symbolic ADT).
+        assert!(!is_flat_type(&env, &list_u64));
+
+        // Valid structurally terminating `sum : U64List -> U64`:
+        // `rec sum(xs) = match xs { Nil => 0, Cons(h, t) => h + sum(t) }`
+        // Inside `Rec.body`: Var(0) = xs, Var(1) = sum.
+        // Inside `Cons` arm (2 fields: h=Var(1), t=Var(0)): sum = Var(3).
+        let sum_rec = Term::Rec {
+            mult: Usage::Many,
+            arg_ty: Box::new(list_u64.clone()),
+            ret_ty: Box::new(Term::u64_ty()),
+            body: Box::new(Term::Match {
+                scrutinee: Box::new(Term::Var(0)),
+                ret_ty: Box::new(Term::u64_ty()),
+                arms: vec![
+                    MatchArm {
+                        ctor_idx: 0,
+                        field_count: 0,
+                        body: Term::u64_val(0),
+                    },
+                    MatchArm {
+                        ctor_idx: 1,
+                        field_count: 2,
+                        body: Term::prim(
+                            PrimOp::IntAdd(IntKind::U64),
+                            vec![Term::Var(1), Term::app(Term::Var(3), Term::Var(0))],
+                        ),
+                    },
+                ],
+            }),
+        };
+        let sum_ty = Term::arrow(Usage::Many, list_u64.clone(), Term::u64_ty());
+        check(&env, &sum_rec, &sum_ty).expect("structural sum checks cleanly");
+
+        // Evaluate `sum [10, 20, 12]` in `whnf` -> `42`!
+        let nil = Term::Ctor {
+            data_name: "U64List".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![],
+        };
+        let cons = |h: u64, t: Term| Term::Ctor {
+            data_name: "U64List".into(),
+            ctor_idx: 1,
+            type_args: vec![],
+            fields: vec![Term::u64_val(h), t],
+        };
+        let xs = cons(10, cons(20, cons(12, nil)));
+        assert_eq!(
+            whnf(&env, &Term::app(sum_rec, xs), 256).expect("whnf sum"),
+            Term::u64_val(42)
+        );
+
+        // Non-structural infinite recursion `rec loop(xs) = loop(xs)` MUST be rejected!
+        let bad_rec = Term::Rec {
+            mult: Usage::Many,
+            arg_ty: Box::new(list_u64.clone()),
+            ret_ty: Box::new(Term::u64_ty()),
+            body: Box::new(Term::app(Term::Var(1), Term::Var(0))),
+        };
+        assert!(matches!(
+            check(&env, &bad_rec, &sum_ty),
+            Err(KernelError::NonStructuralRecursion)
+        ));
     }
 }

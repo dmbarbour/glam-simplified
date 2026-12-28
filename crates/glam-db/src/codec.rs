@@ -8,7 +8,7 @@ use glam_hash::{
     ArtifactHash, CasEnvelope, ContentHash, Digest, GoalHash, HashAlg, ImplHash, InterfaceHash,
     NodeKind, RefIdx, SpecHash, WireReader, WireWriter,
 };
-use glam_kernel::{Term, Usage};
+use glam_kernel::{IntKind, MatchArm, PrimOp, Term, Usage};
 use glam_obj::{
     ClauseKind, EdgeMap, ParentEdge, PathMap, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta,
     SpecNode,
@@ -157,6 +157,138 @@ fn read_usage(r: &mut WireReader<'_>) -> Result<Usage, DbError> {
     }
 }
 
+fn write_int_kind(w: &mut WireWriter, k: IntKind) {
+    w.write_u8(k.tag());
+}
+
+fn read_int_kind(r: &mut WireReader<'_>) -> Result<IntKind, DbError> {
+    let b = r.read_u8()?;
+    IntKind::from_tag(b).ok_or_else(|| glam_hash::HashError::InvalidWireTag("IntKind", b).into())
+}
+
+fn write_prim_op(w: &mut WireWriter, op: PrimOp) {
+    match op {
+        PrimOp::IntAdd(k) => {
+            w.write_u8(0);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntSub(k) => {
+            w.write_u8(1);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntMul(k) => {
+            w.write_u8(2);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntDiv(k) => {
+            w.write_u8(3);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntRem(k) => {
+            w.write_u8(4);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntAnd(k) => {
+            w.write_u8(5);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntOr(k) => {
+            w.write_u8(6);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntXor(k) => {
+            w.write_u8(7);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntShl(k) => {
+            w.write_u8(8);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntShr(k) => {
+            w.write_u8(9);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntEq(k) => {
+            w.write_u8(10);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntNe(k) => {
+            w.write_u8(11);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntLt(k) => {
+            w.write_u8(12);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntLe(k) => {
+            w.write_u8(13);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntCast { from, to } => {
+            w.write_u8(14);
+            write_int_kind(w, from);
+            write_int_kind(w, to);
+        }
+        PrimOp::BoolNot => {
+            w.write_u8(15);
+        }
+        PrimOp::BoolAnd => {
+            w.write_u8(16);
+        }
+        PrimOp::BoolOr => {
+            w.write_u8(17);
+        }
+        PrimOp::StrConcat => {
+            w.write_u8(18);
+        }
+        PrimOp::StrFromU64 => {
+            w.write_u8(19);
+        }
+        PrimOp::BytesLen => {
+            w.write_u8(20);
+        }
+        PrimOp::BytesConcat => {
+            w.write_u8(21);
+        }
+        PrimOp::BytesPushLe(k) => {
+            w.write_u8(22);
+            write_int_kind(w, k);
+        }
+    }
+}
+
+fn read_prim_op(r: &mut WireReader<'_>) -> Result<PrimOp, DbError> {
+    Ok(match r.read_u8()? {
+        0 => PrimOp::IntAdd(read_int_kind(r)?),
+        1 => PrimOp::IntSub(read_int_kind(r)?),
+        2 => PrimOp::IntMul(read_int_kind(r)?),
+        3 => PrimOp::IntDiv(read_int_kind(r)?),
+        4 => PrimOp::IntRem(read_int_kind(r)?),
+        5 => PrimOp::IntAnd(read_int_kind(r)?),
+        6 => PrimOp::IntOr(read_int_kind(r)?),
+        7 => PrimOp::IntXor(read_int_kind(r)?),
+        8 => PrimOp::IntShl(read_int_kind(r)?),
+        9 => PrimOp::IntShr(read_int_kind(r)?),
+        10 => PrimOp::IntEq(read_int_kind(r)?),
+        11 => PrimOp::IntNe(read_int_kind(r)?),
+        12 => PrimOp::IntLt(read_int_kind(r)?),
+        13 => PrimOp::IntLe(read_int_kind(r)?),
+        14 => PrimOp::IntCast {
+            from: read_int_kind(r)?,
+            to: read_int_kind(r)?,
+        },
+        15 => PrimOp::BoolNot,
+        16 => PrimOp::BoolAnd,
+        17 => PrimOp::BoolOr,
+        18 => PrimOp::StrConcat,
+        19 => PrimOp::StrFromU64,
+        20 => PrimOp::BytesLen,
+        21 => PrimOp::BytesConcat,
+        22 => PrimOp::BytesPushLe(read_int_kind(r)?),
+        b => return Err(glam_hash::HashError::InvalidWireTag("PrimOp", b).into()),
+    })
+}
+
 pub fn write_term(w: &mut WireWriter, t: &Term) {
     match t {
         Term::Type(u) => {
@@ -257,11 +389,14 @@ pub fn write_term(w: &mut WireWriter, t: &Term) {
             write_term(w, then_br);
             write_term(w, else_br);
         }
-        Term::U64Ty => {
+        Term::IntTy(k) => {
             w.write_u8(16);
+            write_int_kind(w, *k);
         }
-        Term::U64Val(n) => {
-            w.write_u8(17).write_u64(*n);
+        Term::IntVal(k, n) => {
+            w.write_u8(17);
+            write_int_kind(w, *k);
+            w.write_u64(*n);
         }
         Term::Eq { ty, lhs, rhs } => {
             w.write_u8(18);
@@ -279,6 +414,116 @@ pub fn write_term(w: &mut WireWriter, t: &Term) {
         }
         Term::StrVal(s) => {
             w.write_u8(21).write_str(s);
+        }
+        Term::BytesTy => {
+            w.write_u8(22);
+        }
+        Term::BytesVal(b) => {
+            w.write_u8(23).write_u32(b.len() as u32);
+            w.write_raw(b);
+        }
+        Term::PrimOp { op, args } => {
+            w.write_u8(24);
+            write_prim_op(w, *op);
+            w.write_u32(args.len() as u32);
+            for a in args {
+                write_term(w, a);
+            }
+        }
+        Term::RecordTy(fields) => {
+            w.write_u8(25).write_u32(fields.len() as u32);
+            for (k, v) in fields {
+                w.write_str(k);
+                write_term(w, v);
+            }
+        }
+        Term::RecordVal(fields) => {
+            w.write_u8(26).write_u32(fields.len() as u32);
+            for (k, v) in fields {
+                w.write_str(k);
+                write_term(w, v);
+            }
+        }
+        Term::Proj { expr, field } => {
+            w.write_u8(27);
+            write_term(w, expr);
+            w.write_str(field);
+        }
+        Term::ArrayTy { len, elem_ty } => {
+            w.write_u8(28);
+            write_term(w, len);
+            write_term(w, elem_ty);
+        }
+        Term::LazyTy(inner) => {
+            w.write_u8(29);
+            write_term(w, inner);
+        }
+        Term::LazyVal(inner) => {
+            w.write_u8(30);
+            write_term(w, inner);
+        }
+        Term::Force(expr) => {
+            w.write_u8(31);
+            write_term(w, expr);
+        }
+        Term::IsFlat(ty) => {
+            w.write_u8(32);
+            write_term(w, ty);
+        }
+        Term::FlatProof(ty) => {
+            w.write_u8(33);
+            write_term(w, ty);
+        }
+        Term::DataTy { name, args } => {
+            w.write_u8(34).write_str(name).write_u32(args.len() as u32);
+            for a in args {
+                write_term(w, a);
+            }
+        }
+        Term::Ctor {
+            data_name,
+            ctor_idx,
+            type_args,
+            fields,
+        } => {
+            w.write_u8(35)
+                .write_str(data_name)
+                .write_u32(*ctor_idx as u32)
+                .write_u32(type_args.len() as u32);
+            for a in type_args {
+                write_term(w, a);
+            }
+            w.write_u32(fields.len() as u32);
+            for f in fields {
+                write_term(w, f);
+            }
+        }
+        Term::Match {
+            scrutinee,
+            ret_ty,
+            arms,
+        } => {
+            w.write_u8(36);
+            write_term(w, scrutinee);
+            write_term(w, ret_ty);
+            w.write_u32(arms.len() as u32);
+            for arm in arms {
+                w.write_u32(arm.ctor_idx as u32)
+                    .write_u32(arm.field_count as u32);
+                write_term(w, &arm.body);
+            }
+        }
+        Term::Rec {
+            mult,
+            arg_ty,
+            ret_ty,
+            body,
+        } => {
+            w.write_u8(37);
+            write_usage(w, *mult);
+            write_term(w, arg_ty);
+            write_term(w, ret_ty);
+            write_term(w, body);
         }
     }
 }
@@ -334,8 +579,8 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, DbError> {
             then_br: Box::new(read_term(r)?),
             else_br: Box::new(read_term(r)?),
         },
-        16 => Term::U64Ty,
-        17 => Term::U64Val(r.read_u64()?),
+        16 => Term::IntTy(read_int_kind(r)?),
+        17 => Term::IntVal(read_int_kind(r)?, r.read_u64()?),
         18 => Term::Eq {
             ty: Box::new(read_term(r)?),
             lhs: Box::new(read_term(r)?),
@@ -347,6 +592,105 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, DbError> {
         },
         20 => Term::StrTy,
         21 => Term::StrVal(r.read_str()?),
+        22 => Term::BytesTy,
+        23 => {
+            let len = r.read_u32()? as usize;
+            Term::BytesVal(r.read_exact(len)?.to_vec())
+        }
+        24 => {
+            let op = read_prim_op(r)?;
+            let len = r.read_u32()? as usize;
+            let mut args = Vec::with_capacity(len.min(16));
+            for _ in 0..len {
+                args.push(read_term(r)?);
+            }
+            Term::PrimOp { op, args }
+        }
+        25 => {
+            let len = r.read_u32()? as usize;
+            let mut fields = Vec::with_capacity(len.min(64));
+            for _ in 0..len {
+                fields.push((r.read_str()?, read_term(r)?));
+            }
+            Term::RecordTy(fields)
+        }
+        26 => {
+            let len = r.read_u32()? as usize;
+            let mut fields = Vec::with_capacity(len.min(64));
+            for _ in 0..len {
+                fields.push((r.read_str()?, read_term(r)?));
+            }
+            Term::RecordVal(fields)
+        }
+        27 => Term::Proj {
+            expr: Box::new(read_term(r)?),
+            field: r.read_str()?,
+        },
+        28 => Term::ArrayTy {
+            len: Box::new(read_term(r)?),
+            elem_ty: Box::new(read_term(r)?),
+        },
+        29 => Term::LazyTy(Box::new(read_term(r)?)),
+        30 => Term::LazyVal(Box::new(read_term(r)?)),
+        31 => Term::Force(Box::new(read_term(r)?)),
+        32 => Term::IsFlat(Box::new(read_term(r)?)),
+        33 => Term::FlatProof(Box::new(read_term(r)?)),
+        34 => {
+            let name = r.read_str()?;
+            let len = r.read_u32()? as usize;
+            let mut args = Vec::with_capacity(len.min(16));
+            for _ in 0..len {
+                args.push(read_term(r)?);
+            }
+            Term::DataTy { name, args }
+        }
+        35 => {
+            let data_name = r.read_str()?;
+            let ctor_idx = r.read_u32()? as usize;
+            let tlen = r.read_u32()? as usize;
+            let mut type_args = Vec::with_capacity(tlen.min(16));
+            for _ in 0..tlen {
+                type_args.push(read_term(r)?);
+            }
+            let flen = r.read_u32()? as usize;
+            let mut fields = Vec::with_capacity(flen.min(64));
+            for _ in 0..flen {
+                fields.push(read_term(r)?);
+            }
+            Term::Ctor {
+                data_name,
+                ctor_idx,
+                type_args,
+                fields,
+            }
+        }
+        36 => {
+            let scrutinee = Box::new(read_term(r)?);
+            let ret_ty = Box::new(read_term(r)?);
+            let alen = r.read_u32()? as usize;
+            let mut arms = Vec::with_capacity(alen.min(64));
+            for _ in 0..alen {
+                let ctor_idx = r.read_u32()? as usize;
+                let field_count = r.read_u32()? as usize;
+                let body = read_term(r)?;
+                arms.push(MatchArm {
+                    ctor_idx,
+                    field_count,
+                    body,
+                });
+            }
+            Term::Match {
+                scrutinee,
+                ret_ty,
+                arms,
+            }
+        }
+        37 => Term::Rec {
+            mult: read_usage(r)?,
+            arg_ty: Box::new(read_term(r)?),
+            ret_ty: Box::new(read_term(r)?),
+            body: Box::new(read_term(r)?),
+        },
         other => return Err(glam_hash::HashError::InvalidWireTag("Term", other).into()),
     })
 }
@@ -1127,8 +1471,16 @@ pub fn format_term_brief(t: &Term) -> String {
             format_term_brief(then_br),
             format_term_brief(else_br)
         ),
-        Term::U64Ty => "U64".into(),
-        Term::U64Val(n) => n.to_string(),
+        Term::IntTy(k) => k.name().into(),
+        Term::IntVal(k, n) => {
+            if *k == IntKind::U64 {
+                n.to_string()
+            } else if k.is_signed() {
+                format!("{}:{}", k.as_i64(*n), k.name())
+            } else {
+                format!("{}:{}", k.normalize(*n), k.name())
+            }
+        }
         Term::StrTy => "Str".into(),
         Term::StrVal(s) => {
             if s.len() > 64 {
@@ -1137,6 +1489,68 @@ pub fn format_term_brief(t: &Term) -> String {
                 format!("{s:?}")
             }
         }
+        Term::BytesTy => "Bytes".into(),
+        Term::BytesVal(b) => format!("Bytes({} B)", b.len()),
+        Term::PrimOp { op, args } => {
+            let parts: Vec<String> = args.iter().map(format_term_brief).collect();
+            format!("({op:?} {})", parts.join(" "))
+        }
+        Term::RecordTy(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_term_brief(v)))
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Term::RecordVal(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k} = {}", format_term_brief(v)))
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Term::Proj { expr, field } => format!("{}.{field}", format_term_brief(expr)),
+        Term::ArrayTy { len, elem_ty } => {
+            format!(
+                "Array {} {}",
+                format_term_brief(len),
+                format_term_brief(elem_ty)
+            )
+        }
+        Term::LazyTy(inner) => format!("Lazy {}", format_term_brief(inner)),
+        Term::LazyVal(inner) => format!("lazy({})", format_term_brief(inner)),
+        Term::Force(expr) => format!("force({})", format_term_brief(expr)),
+        Term::IsFlat(ty) => format!("IsFlat {}", format_term_brief(ty)),
+        Term::FlatProof(ty) => format!("flat({})", format_term_brief(ty)),
+        Term::DataTy { name, args } => {
+            if args.is_empty() {
+                name.clone()
+            } else {
+                let parts: Vec<String> = args.iter().map(format_term_brief).collect();
+                format!("({name} {})", parts.join(" "))
+            }
+        }
+        Term::Ctor {
+            data_name,
+            ctor_idx,
+            fields,
+            ..
+        } => {
+            let parts: Vec<String> = fields.iter().map(format_term_brief).collect();
+            format!("{data_name}#{ctor_idx}({})", parts.join(", "))
+        }
+        Term::Match {
+            scrutinee, arms, ..
+        } => format!(
+            "match {} ({} arms)",
+            format_term_brief(scrutinee),
+            arms.len()
+        ),
+        Term::Rec { arg_ty, ret_ty, .. } => format!(
+            "rec({} -> {})",
+            format_term_brief(arg_ty),
+            format_term_brief(ret_ty)
+        ),
         Term::Eq { lhs, rhs, .. } => {
             format!("{} == {}", format_term_brief(lhs), format_term_brief(rhs))
         }
