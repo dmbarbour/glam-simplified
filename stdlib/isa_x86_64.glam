@@ -1,0 +1,124 @@
+; Pure-glam native Linux x86-64 ELF64 assembler & verified executable.
+; Inherits shared `std/elf64` via `(add-parent @<elf64-spec-hash>)` supplied by the caller.
+(tx (author "glam-stdlib")
+    (message "Author pure-glam x86-64 ISA encoders and verified Linux executable")
+
+  ; Configurable ABI & application slots (1-slot downstream overrides!)
+  (introduce abi.stack_align : U64 = 16)
+  (introduce app.exit_code   : U32 = 42u32)
+  ; "Hello from glam x86-64!\n" (24 bytes)
+  (introduce app.message     : Bytes = #x"48656c6c6f2066726f6d20676c616d207838362d3634210a")
+
+  ; Pure-glam linear (`1 Bytes`) x86-64 machine-code instruction encoders!
+  (introduce x86.sub_rsp_u8 : (-> (1 Bytes) (w U8) Bytes) =
+    (lam ((1 c : Bytes) (w n : U8))
+      (bytes-push-u8 (bytes-concat c #x"4883ec") n)))
+
+  (introduce x86.add_rsp_u8 : (-> (1 Bytes) (w U8) Bytes) =
+    (lam ((1 c : Bytes) (w n : U8))
+      (bytes-push-u8 (bytes-concat c #x"4883c4") n)))
+
+  (introduce x86.save_rbp_rsp : (-> (1 Bytes) Bytes) =
+    (lam (1 c : Bytes) (bytes-concat c #x"48892c24")))
+
+  (introduce x86.load_rbp_rsp : (-> (1 Bytes) Bytes) =
+    (lam (1 c : Bytes) (bytes-concat c #x"488b2c24")))
+
+  (introduce x86.mov_eax_u32 : (-> (1 Bytes) (w U32) Bytes) =
+    (lam ((1 c : Bytes) (w imm : U32))
+      (bytes-push-u32 (bytes-concat c #x"b8") imm)))
+
+  (introduce x86.mov_edi_u32 : (-> (1 Bytes) (w U32) Bytes) =
+    (lam ((1 c : Bytes) (w imm : U32))
+      (bytes-push-u32 (bytes-concat c #x"bf") imm)))
+
+  (introduce x86.mov_rsi_u64 : (-> (1 Bytes) (w U64) Bytes) =
+    (lam ((1 c : Bytes) (w imm : U64))
+      (bytes-push-u64 (bytes-concat c #x"48be") imm)))
+
+  (introduce x86.mov_edx_u32 : (-> (1 Bytes) (w U32) Bytes) =
+    (lam ((1 c : Bytes) (w imm : U32))
+      (bytes-push-u32 (bytes-concat c #x"ba") imm)))
+
+  (introduce x86.syscall : (-> (1 Bytes) Bytes) =
+    (lam (1 c : Bytes) (bytes-concat c #x"0f05")))
+
+  ; Direct-style linear `(seq (&c : Bytes) ...)` x86-64 program generator
+  (introduce app.emit_code : (-> (w U64) Bytes) =
+    (lam (w msg_vaddr : U64)
+      (let (1 c : Bytes) #x""
+        (seq (&c : Bytes)
+          ; Aligned prologue preserving rbp across syscall
+          (self.x86.sub_rsp_u8 (cast.u64.u8 self.abi.stack_align))
+          (self.x86.save_rbp_rsp)
+          ; Linux x86-64 SYS_write(fd=1, buf=msg_vaddr, len=bytes-len(message))
+          (self.x86.mov_eax_u32 1u32)
+          (self.x86.mov_edi_u32 1u32)
+          (self.x86.mov_rsi_u64 msg_vaddr)
+          (self.x86.mov_edx_u32 (cast.u64.u32 (bytes-len self.app.message)))
+          (self.x86.syscall)
+          ; Epilogue restoring rbp & rsp
+          (self.x86.load_rbp_rsp)
+          (self.x86.add_rsp_u8 (cast.u64.u8 self.abi.stack_align))
+          ; Linux x86-64 SYS_exit(code=app.exit_code)
+          (self.x86.mov_eax_u32 60u32)
+          (self.x86.mov_edi_u32 self.app.exit_code)
+          (self.x86.syscall)))))
+
+  ; Automatic 2-pass layout: resolve exact `.rodata` vaddr from emitted code length!
+  (introduce app.code_len  : U64 = (bytes-len (self.app.emit_code 0)))
+  (introduce app.msg_vaddr : U64 = (add.u64 self.elf.entry_vaddr self.app.code_len))
+  (introduce app.code      : Bytes = (self.app.emit_code self.app.msg_vaddr))
+
+  ; Fulfill inherited `std/elf64` abstract slots for EM_X86_64 (62)
+  (override elf.e_machine = 62u16)
+  (override elf.payload   = (bytes-concat self.app.code self.app.message))
+
+  ; Live computed docs, sandboxed HTML view, and lazy Merkle `META.out`
+  (override META.doc.summary =
+    (str-concat
+      "Verified pure-glam Linux x86-64 ELF64 binary (exit="
+      (str-from-u64 (cast.u32.u64 self.app.exit_code))
+      ", stack_align="
+      (str-from-u64 self.abi.stack_align)
+      ", size="
+      (str-from-u64 self.elf.total_size)
+      " B)"))
+  (introduce META.doc.tags : Str = "x86-64,elf64,linux,verified,hoare,pure-glam")
+  (introduce META.view.html : Str =
+    (str-concat
+      "<section><h2>Pure-glam Linux x86-64 ELF64</h2><ul>"
+      "<li><code>e_machine = 62 (EM_X86_64)</code></li>"
+      "<li><code>abi.stack_align = " (str-from-u64 self.abi.stack_align) "</code></li>"
+      "<li><code>app.exit_code = " (str-from-u64 (cast.u32.u64 self.app.exit_code)) "</code></li>"
+      "<li><code>elf.total_size = " (str-from-u64 self.elf.total_size) " B</code></li>"
+      "</ul></section>"))
+
+  ; Declarative Hoare proof obligation + tactic + law-mutation suite!
+  (introduce app.META.proof.hoare : Str =
+    (str-concat
+      "(hoare-prog \"x86_64_start\" (align "
+      (str-from-u64 self.abi.stack_align)
+      ") (ops "
+      "(addi rsp rsp -" (str-from-u64 self.abi.stack_align) ") "
+      "(sd rbp rsp 0) "
+      "(assert-aligned rsp " (str-from-u64 self.abi.stack_align) ") "
+      "(mov64 rax 1) "
+      "(mov64 rdi 1) "
+      "(mov64 rsi " (str-from-u64 self.app.msg_vaddr) ") "
+      "(mov64 rdx " (str-from-u64 (bytes-len self.app.message)) ") "
+      "(ld rbp rsp 0) "
+      "(addi rsp rsp " (str-from-u64 self.abi.stack_align) ") "
+      "(mov64 rax 60) "
+      "(mov64 rdi " (str-from-u64 (cast.u32.u64 self.app.exit_code)) ")) "
+      "(post (= cur.rsp init.rsp) (= cur.rbp init.rbp) (= cur.rax 60) (= cur.rdi "
+      (str-from-u64 (cast.u32.u64 self.app.exit_code)) ")))"))
+
+  (introduce app.META.tactic.hoare : Str = "symbolic-bv64-x86_64")
+  (introduce app.META.mutant.unaligned_stack : Str = "(override abi.stack_align = 12)")
+  (introduce app.META.mutant.unaligned_elf_vaddr : Str = "(override elf.base_vaddr = 0x400001)")
+  (introduce app.META.mutant.wrong_exit_type : Str = "(override app.exit_code = true)")
+
+  (introduce META.out : Dir =
+    (dir_insert_dir dir_empty "bin"
+      (dir_insert_lazy_blob dir_empty "hello_x86_64" (lazy self.elf.binary)))))

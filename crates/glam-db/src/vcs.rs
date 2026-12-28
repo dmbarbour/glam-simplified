@@ -297,8 +297,8 @@ impl GlamDb {
             let empty_spec = SpecNode::new()
                 .with_clause(SlotClause::new(
                     SlotPath::new(["META", "doc", "summary"]),
-                    ClauseKind::Introduce {
-                        contract: Term::StrTy,
+                    ClauseKind::Default {
+                        contract: Some(Term::StrTy),
                         body: SlotBody::term(
                             Term::StrVal(format!("Empty glam assembly project ({project})")),
                             vec![],
@@ -307,8 +307,8 @@ impl GlamDb {
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::new(["META", "doc", "tags"]),
-                    ClauseKind::Introduce {
-                        contract: Term::StrTy,
+                    ClauseKind::Default {
+                        contract: Some(Term::StrTy),
                         body: SlotBody::term(Term::StrVal("init,empty".into()), vec![]),
                     },
                 ));
@@ -611,8 +611,8 @@ impl GlamDb {
         } else {
             let empty_spec = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::new(["META", "doc", "summary"]),
-                ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                ClauseKind::Default {
+                    contract: Some(Term::StrTy),
                     body: SlotBody::term(
                         Term::StrVal(format!("glam assembly project '{name}'")),
                         vec![],

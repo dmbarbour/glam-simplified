@@ -2,7 +2,7 @@
 
 `glam` is a purely functional, staged, general-purpose assembly language and AI-native content-addressed code database. It pairs open-fixpoint multiple inheritance, Quantitative Type Theory (`0`/`1`/`ω`), dual-level formal verification (generator types + proof-carrying binary Hoare/SMT certificates), parallel algebraic emission, and a multi-agent transactional code store.
 
-> **Status:** Early bootstrap & validated vertical slice. Core crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`, `glam-db`, `glam-cli`) are implemented in `#![forbid(unsafe_code)]` Rust with strict build, latency, and TCB guardrails.
+> **Status:** Phases 0–3 complete. Core crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`, `glam-db`, `glam-cli`) plus pure-`glam` `stdlib/` (`elf64.glam`, `isa_x86_64.glam`, `isa_rv64i.glam`) assemble, Hoare-verify, law-mutate, extract, and execute real Linux `x86-64` and `RV64I` ELF64 binaries under `#![forbid(unsafe_code)]` Rust with strict build, latency, and TCB guardrails.
 
 ---
 
@@ -10,13 +10,12 @@
 
 - **Absolute Control & Zero Abstraction Floor:** Everything high-level is erased at assembly time into deterministic static artifacts (lazy Merkle `BlobRope` / `Dir` trees). Deep overrides—including types, ABI parameters, and proofs—are first-class.
 - **Open-Fixpoint OOP Modules (`glam-obj`):** C3 multiple inheritance, deterministic structured `SlotPath`s (zero random UUIDs), `PathMap` (`mount`/`remap`), late-bound `inherit self.*`, a 6-form conflict lattice (`abstract` / `default` / `introduce` / `override` / `extend(SpecDelta)` / `replace`) with cooperative `@base` chaining, and `InterfaceHash`/`ImplHash` incremental caching.
-- **Tiny QTT Core (`glam-kernel`):** ~1,150 LOC zero-dependency dependent type checker enforcing `0` (erased proofs/types), `1` (linear cursors/label-defs/obligations), and `ω` (unrestricted values) with strict proof irrelevance (`Prop`).
-- **Parallel Algebraic Emission & Dual-Level Verification (`glam-eval`, `glam-verify`):** Deterministically parallel RV64I/RVC direct-style emission + Knaster-Tarski branch relaxation, symbolic BV64 Hoare splicing, SMT-LIB2 export, sidecar proof-carrying `Dir` packaging, and built-in timeout-guarded law mutation testing.
-- **AI-Native Code Database & Multi-Agent OCC (`glam-db`, `glam-cli`):**
-  - Crypto-agile `CasEnvelope`s (`HashAlg::Blake3_256` + `RefIdx(u32)` indirection for zero-parse hash migration, GC, and BFS syncing).
-  - Two-tier SQLite WAL storage (`$GLAM_HOME/durable.sqlite` + `$GLAM_HOME/cache.sqlite` + lock-free `blobs/`) supporting concurrent multi-process CLI/agent writers and live `glam serve` readers.
-  - Three-tier Optimistic Concurrency Control (`glam land`: Fast-Forward CAS -> Tier 1 Disjoint Commutation -> Tier 2 Semantic Read-Set Re-Verify -> Tier 3 Structured Conflict).
-  - Streaming `glam-bundle-v1` export/import (eager proof verification by default) and versioned HTTP API (`/v1/projects`, `/v1/refs/<proj>/<ref>` with `ETag`/`304`, immutable `/v1/cas/<alg>/<hex>`).
+- **Tiny QTT Core (`glam-kernel`):** 2,308 LOC (`<= 2,500` cap) zero-dependency dependent type checker enforcing `0` (erased proofs/types), `1` (linear cursors/arrays/label-defs), and `ω` (unrestricted values), strict `Prop` irrelevance, second-class runtime functions, `IsFlat` unboxed types, fixed-width integers + `O(1)` `PrimOp` constant folding, `Bytes`, `Record`, `Array`, `Lazy`, strictly positive `data`, and structural `Rec`.
+- **Erased Parallel Evaluator & Declarative Verification (`glam-eval`, `glam-verify`):** Zero-closure first-order `ObjectEvaluator` with `0`-erasure, Blelloch parallel `array_scan`/`array_reduce`/`array_tabulate`/`array_map`, linear `1` in-place `array_set`, lazy Merkle `BlobRope`/`Dir` artifacts, and declarative object-level `*.META.proof.*` / `*.META.tactic.*` / `*.META.mutant.*` BV64 Hoare verification & timeout-guarded law mutation.
+- **AI-Native Authoring & Code Database (`glam-obj`, `glam-db`, `glam-cli`):**
+  - Canonical S-expression transactions (`glam tx`) and lossless projection (`glam view --src`) with named binders, linear `(seq (&c : Ty) ...)` sugar, automatic `Interface` footprints (`self.<p>`/`@base.<p>` + `(unfold ...)`), reserved `META` sandbox, and `--json` machine diagnostics.
+  - Crypto-agile `CasEnvelope`s (`HashAlg::Blake3_256` + `RefIdx(u32)` indirection), two-tier SQLite WAL (`durable.sqlite` + `cache.sqlite` + `blobs/`), 3-tier multi-agent OCC (`glam land`), `glam-bundle-v1` (eager proof verification by default), and concurrent HTTP `/v1/...` + sandboxed HTML UI (`glam serve`).
+- **Dual-ISA Pure-`glam` Standard Library (`stdlib/`):** Shared [`stdlib/elf64.glam`](stdlib/elf64.glam) inherited by content hash (`SpecHash`) from both [`stdlib/isa_x86_64.glam`](stdlib/isa_x86_64.glam) (native Linux x86-64 ELF64) and [`stdlib/isa_rv64i.glam`](stdlib/isa_rv64i.glam) (Linux RV64I ELF64).
 
 ---
 
@@ -40,18 +39,22 @@
 # Run full fast gate (fmt, clippy -D warnings, all 7 crates' tests, TCB LOC, guardrails)
 ./scripts/check.sh
 
-# Build stripped release CLI binary (`target/release/glam`, ~3.7 MiB)
+# Build stripped release CLI binary (`target/release/glam`, ~4.2 MiB)
 cargo build --release -p glam-cli
 
-# Seed the RV64I Scenario A+B demo store and explore
-export GLAM_HOME=/tmp/glam-demo
-./target/release/glam seed-demo
-./target/release/glam view
-./target/release/glam :smoke                 # user/head macro (check + verify + mutate)
-./target/release/glam diff head align-32     # semantic diff
-./target/release/glam cache stats            # storage & cache spend breakdown
-./target/release/glam extract head -o /tmp/glam-out
-./target/release/glam serve --bind 127.0.0.1:7420
+# Assemble, verify, mutate, extract, and run a pure-glam Linux x86-64 ELF64 binary
+export GLAM_HOME=/tmp/glam-elf
+./target/release/glam init
+./target/release/glam project new elf64
+./target/release/glam tx stdlib/elf64.glam --into elf64/head
+ELF_SPEC=$(./target/release/glam query spec-hash elf64/head)
+./target/release/glam project new hello_x86
+./target/release/glam tx --into hello_x86/head -e "(add-parent @$ELF_SPEC)"
+./target/release/glam tx stdlib/isa_x86_64.glam --into hello_x86/head
+./target/release/glam verify hello_x86/head --json
+./target/release/glam mutate hello_x86/head --timeout-ms 500 --json
+./target/release/glam extract hello_x86/head -o /tmp/glam-out
+chmod +x /tmp/glam-out/bin/hello_x86_64 && /tmp/glam-out/bin/hello_x86_64; echo "exit=$?"
 ```
 
 Global selection flags & environment variables:

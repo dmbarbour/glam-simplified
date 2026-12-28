@@ -988,6 +988,24 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .collect();
     match pos.first().copied() {
+        Some("spec-hash") => {
+            let (proj, ref_name, ch) = db
+                .resolve_target(&ctx.project, pos.get(1).copied())
+                .map_err(|e| e.to_string())?;
+            let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
+            if json_mode {
+                println!(
+                    "{{\"project\":{},\"ref\":{},\"commit\":{},\"spec_hash\":{}}}",
+                    json::escape(&proj),
+                    json::escape(&ref_name),
+                    json::escape(&ch.to_uri_string()),
+                    json::escape(&obj.root_spec.to_string())
+                );
+            } else {
+                println!("{}", obj.root_spec);
+            }
+            Ok(())
+        }
         Some("slots") => {
             let (proj, ref_name, ch) = db
                 .resolve_target(&ctx.project, pos.get(1).copied())

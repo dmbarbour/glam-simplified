@@ -1,0 +1,153 @@
+; Pure-glam Linux RV64I ELF64 assembler & verified executable.
+; Shares the EXACT SAME `std/elf64` parent object (`add-parent @<elf64-spec-hash>`)!
+(tx (author "glam-stdlib")
+    (message "Author pure-glam RV64I ISA encoders and verified Linux executable")
+
+  ; Configurable ABI & arithmetic slots (1-slot downstream overrides!)
+  (introduce abi.stack_align : U64 = 16)
+  (introduce app.arg_a       : I32 = 19i32)
+  (introduce app.arg_b       : I32 = 23i32)
+  ; "Hello from glam RV64I!\n" (23 bytes)
+  (introduce app.message     : Bytes = #x"48656c6c6f2066726f6d20676c616d205256363449210a")
+
+  ; Pure-glam RV64I 32-bit little-endian instruction encoders!
+  (introduce rv64.enc_addi : (-> (w U32) (w U32) (w I32) U32) =
+    (lam ((w rd : U32) (w rs1 : U32) (w imm : I32))
+      (let (w uimm : U32) (and.u32 (cast.i32.u32 imm) 0xfffu32)
+        (or.u32
+          (shl.u32 uimm 20u32)
+          (or.u32 (shl.u32 rs1 15u32)
+                  (or.u32 (shl.u32 rd 7u32) 0x13u32))))))
+
+  (introduce rv64.enc_add : (-> (w U32) (w U32) (w U32) U32) =
+    (lam ((w rd : U32) (w rs1 : U32) (w rs2 : U32))
+      (or.u32
+        (shl.u32 rs2 20u32)
+        (or.u32 (shl.u32 rs1 15u32)
+                (or.u32 (shl.u32 rd 7u32) 0x33u32)))))
+
+  (introduce rv64.enc_sd : (-> (w U32) (w U32) (w I32) U32) =
+    (lam ((w rs2 : U32) (w rs1 : U32) (w imm : I32))
+      (let* ((w uimm : U32 (and.u32 (cast.i32.u32 imm) 0xfffu32))
+             (w hi   : U32 (and.u32 (shr.u32 uimm 5u32) 0x7fu32))
+             (w lo   : U32 (and.u32 uimm 0x1fu32)))
+        (or.u32
+          (shl.u32 hi 25u32)
+          (or.u32 (shl.u32 rs2 20u32)
+                  (or.u32 (shl.u32 rs1 15u32)
+                          (or.u32 (shl.u32 3u32 12u32)
+                                  (or.u32 (shl.u32 lo 7u32) 0x23u32))))))))
+
+  (introduce rv64.enc_ld : (-> (w U32) (w U32) (w I32) U32) =
+    (lam ((w rd : U32) (w rs1 : U32) (w imm : I32))
+      (let (w uimm : U32) (and.u32 (cast.i32.u32 imm) 0xfffu32)
+        (or.u32
+          (shl.u32 uimm 20u32)
+          (or.u32 (shl.u32 rs1 15u32)
+                  (or.u32 (shl.u32 3u32 12u32)
+                          (or.u32 (shl.u32 rd 7u32) 0x03u32)))))))
+
+  (introduce rv64.enc_auipc : (-> (w U32) (w U32) U32) =
+    (lam ((w rd : U32) (w imm20 : U32))
+      (or.u32 (shl.u32 imm20 12u32)
+              (or.u32 (shl.u32 rd 7u32) 0x17u32))))
+
+  (introduce rv64.enc_ecall : U32 = 0x00000073u32)
+
+  ; Linear (`1 Bytes`) direct-style instruction emission combinators
+  (introduce rv64.emit_w32 : (-> (1 Bytes) (w U32) Bytes) =
+    (lam ((1 c : Bytes) (w word : U32))
+      (bytes-push-u32 c word)))
+
+  ; 18-instruction verified RV64I Linux program with dynamic PC-relative `.rodata` offset!
+  (introduce app.emit_code : (-> (w I32) Bytes) =
+    (lam (w msg_rel : I32)
+      (let* ((w frame_pos : I32 (cast.u64.i32 self.abi.stack_align))
+             (w frame_neg : I32 (sub.i32 0i32 frame_pos))
+             (w msg_len   : I32 (cast.u64.i32 (bytes-len self.app.message))))
+        (let (1 c : Bytes) #x""
+          (seq (&c : Bytes)
+            ; 0..2: Aligned prologue saving ra (x1) and s0 (x8)
+            (self.rv64.emit_w32 (self.rv64.enc_addi 2u32 2u32 frame_neg))
+            (self.rv64.emit_w32 (self.rv64.enc_sd 1u32 2u32 8i32))
+            (self.rv64.emit_w32 (self.rv64.enc_sd 8u32 2u32 0i32))
+            ; 3..5: Compute a0 = arg_a, a1 = arg_b, s0 = a0 + a1 (callee-saved across syscall!)
+            (self.rv64.emit_w32 (self.rv64.enc_addi 10u32 0u32 self.app.arg_a))
+            (self.rv64.emit_w32 (self.rv64.enc_addi 11u32 0u32 self.app.arg_b))
+            (self.rv64.emit_w32 (self.rv64.enc_add 8u32 10u32 11u32))
+            ; 6..11: Linux RV64 SYS_write(fd=1, buf=PC+msg_rel, len=msg_len), a7=64
+            (self.rv64.emit_w32 (self.rv64.enc_addi 10u32 0u32 1i32))
+            (self.rv64.emit_w32 (self.rv64.enc_auipc 11u32 0u32))
+            (self.rv64.emit_w32 (self.rv64.enc_addi 11u32 11u32 msg_rel))
+            (self.rv64.emit_w32 (self.rv64.enc_addi 12u32 0u32 msg_len))
+            (self.rv64.emit_w32 (self.rv64.enc_addi 17u32 0u32 64i32))
+            (self.rv64.emit_w32 self.rv64.enc_ecall)
+            ; 12..15: Move result s0 -> a0, restore s0, ra, sp
+            (self.rv64.emit_w32 (self.rv64.enc_addi 10u32 8u32 0i32))
+            (self.rv64.emit_w32 (self.rv64.enc_ld 8u32 2u32 0i32))
+            (self.rv64.emit_w32 (self.rv64.enc_ld 1u32 2u32 8i32))
+            (self.rv64.emit_w32 (self.rv64.enc_addi 2u32 2u32 frame_pos))
+            ; 16..17: Linux RV64 SYS_exit(a0), a7=93
+            (self.rv64.emit_w32 (self.rv64.enc_addi 17u32 0u32 93i32))
+            (self.rv64.emit_w32 self.rv64.enc_ecall))))))
+
+  ; Automatic 2-pass layout: `auipc` sits at instruction #7 (byte offset 28)
+  (introduce app.code_len : U64 = (bytes-len (self.app.emit_code 0i32)))
+  (introduce app.msg_rel  : I32 = (cast.u64.i32 (sub.u64 self.app.code_len 28)))
+  (introduce app.code     : Bytes = (self.app.emit_code self.app.msg_rel))
+
+  ; Fulfill inherited `std/elf64` abstract slots for EM_RISCV (243)
+  (override elf.e_machine = 243u16)
+  (override elf.payload   = (bytes-concat self.app.code self.app.message))
+
+  ; Live computed docs, HTML view, Hoare proofs, and law-mutation suite
+  (override META.doc.summary =
+    (str-concat
+      "Verified pure-glam Linux RV64I ELF64 binary (sum="
+      (str-from-u64 (cast.i32.u64 (add.i32 self.app.arg_a self.app.arg_b)))
+      ", stack_align="
+      (str-from-u64 self.abi.stack_align)
+      ", size="
+      (str-from-u64 self.elf.total_size)
+      " B)"))
+  (introduce META.doc.tags : Str = "rv64i,elf64,linux,verified,hoare,pure-glam")
+  (introduce META.view.html : Str =
+    (str-concat
+      "<section><h2>Pure-glam Linux RV64I ELF64</h2><ul>"
+      "<li><code>e_machine = 243 (EM_RISCV)</code></li>"
+      "<li><code>abi.stack_align = " (str-from-u64 self.abi.stack_align) "</code></li>"
+      "<li><code>app.arg_a + app.arg_b = "
+      (str-from-u64 (cast.i32.u64 (add.i32 self.app.arg_a self.app.arg_b)))
+      "</code></li></ul></section>"))
+
+  (introduce app.META.proof.hoare : Str =
+    (str-concat
+      "(hoare-prog \"rv64i_start\" (align "
+      (str-from-u64 self.abi.stack_align)
+      ") (ops "
+      "(addi sp sp -" (str-from-u64 self.abi.stack_align) ") "
+      "(sd ra sp 8) "
+      "(sd s0 sp 0) "
+      "(assert-aligned sp " (str-from-u64 self.abi.stack_align) ") "
+      "(mov64 a0 " (str-from-u64 (cast.i32.u64 self.app.arg_a)) ") "
+      "(mov64 a1 " (str-from-u64 (cast.i32.u64 self.app.arg_b)) ") "
+      "(add s0 a0 a1) "
+      "(mv a0 s0) "
+      "(ld s0 sp 0) "
+      "(ld ra sp 8) "
+      "(addi sp sp " (str-from-u64 self.abi.stack_align) ") "
+      "(mov64 a7 93)) "
+      "(post (= cur.sp init.sp) (= cur.ra init.ra) (= cur.s0 init.s0) (= cur.a7 93) (= cur.a0 (+ "
+      (str-from-u64 (cast.i32.u64 self.app.arg_a))
+      " "
+      (str-from-u64 (cast.i32.u64 self.app.arg_b))
+      "))))"))
+
+  (introduce app.META.tactic.hoare : Str = "symbolic-bv64-rv64i")
+  (introduce app.META.mutant.unaligned_stack : Str = "(override abi.stack_align = 12)")
+  (introduce app.META.mutant.unaligned_elf_vaddr : Str = "(override elf.base_vaddr = 0x400008)")
+  (introduce app.META.mutant.wrong_arg_type : Str = "(override app.arg_b = true)")
+
+  (introduce META.out : Dir =
+    (dir_insert_dir dir_empty "bin"
+      (dir_insert_lazy_blob dir_empty "hello_rv64i" (lazy self.elf.binary)))))
