@@ -64,10 +64,13 @@ Global selection flags & environment variables:
 ## Design Documentation
 
 - [`docs/DesignPrinciples.md`](docs/DesignPrinciples.md) — Guiding principles, absolute control, lazy artifacts, 3-tier PCC
-- [`docs/ObjectModel.md`](docs/ObjectModel.md) — Open specs, `SlotPath`/`PathMap`, 6-form lattice, two-part hashes
+- [`docs/ObjectModel.md`](docs/ObjectModel.md) — Open specs, greedy `PathMap` / split `EdgeMap`, 6-form lattice, two-part hashes
 - [`docs/FoundationAndEffects.md`](docs/FoundationAndEffects.md) — QTT kernel, algebraic concurrency, Hoare splicing, law mutation
+- [`docs/DataAndAcceleration.md`](docs/DataAndAcceleration.md) — Second-class functions, `IsFlat` + `data`, operational refinements, NaN-free floats, coalgebras
+- [`docs/AuthoringAndSpecs.md`](docs/AuthoringAndSpecs.md) — Canonical S-expr authoring IR, automatic `Interface` footprints, `META` sandbox
 - [`docs/CodeDatabase.md`](docs/CodeDatabase.md) — Crypto-agile `CasEnvelope`, `$GLAM_HOME`, multi-agent OCC, `/v1/...` HTTP API
 - [`docs/BootstrapAndGuardrails.md`](docs/BootstrapAndGuardrails.md) — Acyclic crate DAG, `guardrails.toml`, SQLite telemetry
+- [`docs/Roadmap.md`](docs/Roadmap.md) — Phased implementation plan & design sessions
 
 ---
 

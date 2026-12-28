@@ -1,0 +1,72 @@
+# `glam` Data Types, Recursion, Codata & Acceleration Model
+
+This document locks in the core data representation, recursion, and JIT/GPGPU acceleration invariants for Phase 1 and beyond. It explicitly separates **hard-to-change structural invariants** (enforced from day one) from **additive two-way doors** (started lean and expanded with hindsight).
+
+---
+
+## 1. Structural Invariants (Locked In From Day One)
+
+### A. Second-Class Runtime Functions (No Escaping Closures)
+- **Allowed:**
+  - Second-class functions and open-object methods (`self` / `@base`), including non-escaping higher-order arguments (e.g., `map (\x -> x + 1) xs`, `reduce combine xs`) that statically specialize and inline at every call site.
+  - Full dependent `Pi` types and universal proofs at multiplicity **`0` (erased)** inside `glam-kernel` (`∀ x : A, P x` never exists at runtime).
+  - First-order defunctionalized data (tagged payloads + object-level `apply` methods) and CAS-backed **`Lazy A`** data thunks.
+- **Forbidden:**
+  - Storing runtime (`1`/`ω`) functions inside `Flat` structs, `data` fields, or `Array` elements, or returning escaping runtime closures.
+- **Payoffs:**
+  1. Direct, zero-closure lowering of bulk operations to SIMD CPU JITs and GPGPU kernels.
+  2. 100% of runtime values (and `Lazy A` handles) are pure first-order data—universally hashable, serializable, and cacheable in `glam-db`.
+  3. Eliminates linear-closure complexity (`Fn`/`FnMut`/`FnOnce`): QTT linearity (`1`) is purely structural on stack arguments and data fields.
+  4. Simplifies strict positivity and termination checking in `glam-kernel`.
+
+### B. Unified Two-Tier Memory Model (`IsFlat` + Arena `data`)
+One QTT type system governs two cleanly distinguished runtime layouts:
+1. **Unboxed / GPU-Native Tier (`IsFlat` erased witness):**
+   - Fixed-width scalars (`Bool`, `U8`..`U64`, `I8`..`I64`; future NaN-free `F32`/`F64`).
+   - Flat records/structs and non-recursive tagged unions (`enum`) over `Flat` fields (fixed stride, zero pointers).
+   - Contiguous length-indexed arrays (`Array n T` where `IsFlat T`) and `Bytes` slices.
+   - GPU/JIT kernels simply require `(0 _ : IsFlat _)` on boundary types and forbid heap allocation inside kernel bodies.
+2. **Symbolic / Recursive Tier (Conventional `data` ADTs):**
+   - User-defined inductive datatypes (`Option`, `Either`, `List`, `SymExpr`, `Pred`, `Dir`, ASTs) with strict positivity and pattern matching.
+   - **Bounded memory without GC or fine-grained RC (two-part discipline):**
+     - **Linear (`1`) symbolic `data`:** Statically guaranteed unique ownership enables **in-place cell reuse** (Perceus-style, zero reference-count checks, zero new allocation on match-and-rebuild).
+     - **Unrestricted (`ω`) symbolic `data`:** Allocated in **scoped hierarchical scratch arenas** (per slot evaluation, `iterate_until`/`CoIter` step, or `Lazy` force). Because there are no escaping runtime closures or global mutable pointers, only the explicit first-order return value escapes a scope—evacuating just the live return value into the parent region (or flat/CAS output buffer) lets the entire scratch arena reset in `O(1)`, bounding RAM to `O(live_data)` rather than `O(total_allocated)`.
+
+### C. Zero-Cost `0`-Erased Refinements (Ranged Integers & Units of Measure)
+- **Ranged Integers (`Range(lo, hi)`, `Fin n`):** `(val : Scalar) ⊗ (0 pf : lo <= val && val <= hi)`. Erases bit-for-bit to the tightest unboxed integer register with zero runtime bounds checks (e.g., `I32[-2048..2047]` for RV64I `imm12`, `U8[0..31]` for register indices, `Fin n` for array indexing).
+- **Units of Measure (`Qty Scalar Dim`):** `0`-erased abelian dimension exponents (`Byte`, `Word`, `Cycle`, `Offset`) erasing bit-for-bit to bare registers.
+- **Ergonomic Proof Discharge:** Concrete scalar arithmetic reduces in `O(1)` inside `glam-kernel::whnf`; symbolic bounds and unit equalities discharge automatically via our built-in linear/BV64 prover and SMT layer (avoiding Peano `Nat` transport hell).
+
+### D. Operational Data Refinement (`Refines Rep Spec`) — Unifying AoS <-> SoA, Bit-Packing & Accelerated Reps
+Rather than relying solely on coarse full-container `decode (encode x) == x` codecs, accelerated representations are modeled as **extensible open objects** carrying:
+- An **erased (`0`) abstraction function** `0 abs : Rep -> Spec` (plus optional invariant `0 inv : Rep -> Prop`).
+- **Representation-level observations and updates**, each backed by a `0`-erased commuting proof:
+  - **SoA (`{ op: Array n U8, rd: Array n Reg5, imm: Array n SInt12 }` refining `Array n Insn`):** item-level `get_item`/`set_item` (`get_item rep i == (abs rep)[i]`) *and* coalesced column-level `get_col`/`map_col` ops with zero full-array conversion.
+  - **Bit-packed machine words (`U32` refining `ITypeRec`):** field getters/setters proved against `abs`.
+  - **Non-bijective structures (`BlobRope`, finger-tree ropes, hash maps, bitsets):** `abs (op r1 r2) == spec_op (abs r1) (abs r2)` even when multiple internal trees represent the same logical value.
+- Bijective `Codec A B` (`encode`/`decode`/roundtrip) is simply the special case where `abs = decode`.
+- Downstream users can `extend` any representation object with new fused GPU/SIMD column operations simply by supplying their `0`-erased correspondence proof.
+
+### E. Future Floating-Point Policy (Deferred Past Phase 1)
+- Phase 1 is **integer/bitvector-only** (target float constants are `U32`/`U64` bit patterns).
+- When `F32`/`F64` are added later, they will be **NaN-free** (ruling out `NaN` via `0`-erased preconditions or out-of-band `Option` / SoA validity bitmasks `(Array n F32, BitArray n)`), compiled under strict IEEE-754 RNE (`DenormPreserve`, no implicit FMA contraction), with transcendentals implemented in pure `glam` libraries—guaranteeing total ordering (`Eq`/`Ord`/`ArgMin`) and cross-ISA bit-exact reproducibility without runtime NaN-canonicalization branches.
+
+---
+
+## 2. Lean Phase 1 Basis (Extensible Two-Way Doors)
+
+These components are intentionally kept small in Phase 1 and designed as additive extension points:
+
+### Recursion, Loops & Bulk Data-Parallel Primitives
+- **Symbolic recursion:** Structural recursion on inductive `data` (checked for totality by `glam-kernel`).
+- **Flat/GPU-safe scalar loops:** Bounded `for (i : Fin n)` folds over `Flat` state.
+- **Pull / Manifest `Array n T` fusion:**
+  - **Pull arrays** (`tabulate : (n : U64) -> (Fin n -> T) -> Array n T`) fuse `map`, `zip`, `Codec`, and SoA views with zero intermediate buffers.
+  - **Linear manifest arrays** (`1 arr : Array n T`) support `O(1)` alias-free in-place `set` via QTT linearity (`1`).
+- **Algebraic bulk combinators (CPU multicore in Phase 1 -> SIMD JIT / GPGPU in Phase 6):**
+  - `map`, `reduce` (over `Monoid`), `scan` (Blelloch parallel prefix sum over `Monoid` for `O(log N)` instruction/label offset layout), `gather`, `scatter_reduce` (over `CommutativeMonoid`/`JoinSemilattice`), and `iterate_until` (monotone Knaster-Tarski fixpoint for parallel branch relaxation).
+- **Additive future extensions:** Well-founded `<` recursion, mutual SCC recursion, `segmented_scan`, `radix_sort`, `BitArray`.
+
+### Codata & Lazy Data Thunks
+- **Productive codata via defunctionalized coalgebras:** `CoIter F = ∃ (S : Type). (S × (S -> F S))`. Guarantees observation progress without adding a syntactic guardedness checker to `glam-kernel`, and unboxes cleanly when `IsFlat S`.
+- **First-order `Lazy A` handles:** Represented internally as memoized CAS demand descriptors `(SpecHash, SlotPath, ArgsData)` forcing to `A` on demand (powering lazy Merkle `Dir` trees, `BlobRope` chunks, and surgical whole-system extraction). Internal scheduling/streaming remains encapsulated and freely evolvable.
