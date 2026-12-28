@@ -7,6 +7,7 @@ pub mod c3;
 pub mod cache;
 pub mod path;
 pub mod resolve;
+pub mod sexpr;
 pub mod spec;
 
 use std::fmt;
@@ -18,6 +19,10 @@ pub use c3::{MappedSpec, linearize};
 pub use cache::{CheckCache, CheckReport, blast_radius, check_object};
 pub use path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
+pub use sexpr::{
+    Sexpr, SexprError, TxDocument, parse_delta_sexpr, parse_sexprs, parse_term_sexpr,
+    parse_tx_sexpr, print_resolved_object, print_resolved_slot, print_term,
+};
 pub use spec::{
     ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode, SpecStore, base_ref,
 };

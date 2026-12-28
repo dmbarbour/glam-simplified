@@ -4,6 +4,7 @@
 mod commands;
 mod http_client;
 mod http_server;
+mod json;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -27,8 +27,8 @@ pub use types::{
 };
 pub use vcs::{
     ConflictDetail, GlamDb, LandOutcome, LandPolicy, VIEW_EVAL_MAX_STEPS, collect_delta_writes,
-    default_kernel_env, eval_slot_bounded, eval_str_slot, eval_u64_slot, is_doc_or_view_meta,
-    resolve_home_dir,
+    collect_object_vcs, default_kernel_env, eval_slot_bounded, eval_str_slot, eval_u64_slot,
+    is_doc_or_view_meta, match_meta_slot, resolve_home_dir,
 };
 
 #[cfg(test)]
@@ -614,5 +614,71 @@ mod tests {
             assert_eq!(decoded, term);
             assert!(!format_term_brief(&decoded).is_empty());
         }
+    }
+
+    #[test]
+    fn pure_sexpr_object_declares_meta_proofs_tactics_mutants_and_extracts_sidecar_pcc() {
+        let home = temp_home("meta_specs");
+        let db = GlamDb::open(&home).expect("open");
+        db.init_defaults().expect("init");
+        db.create_project("x86demo", None).expect("create project");
+
+        let tx = glam_obj::parse_tx_sexpr(
+            r#"
+            (tx (into x86demo/head)
+                (author "agent-2")
+                (message "author pure-glam x86 probe with META.proof and META.mutant")
+              (introduce abi.stack_align : U64 = 16)
+              (introduce code.bytes : Bytes = #x"b83c000000bf2a0000000f05")
+              (introduce code.META.proof.hoare : Str =
+                (str-concat
+                  "(hoare-prog \"x86_exit42\" (align "
+                  (str-from-u64 self.abi.stack_align)
+                  ") (ops (addi rsp rsp -16) (sd rbp rsp 0) (assert-aligned rsp 16) (mov64 rax 60) (mov64 rdi 42) (ld rbp rsp 0) (addi rsp rsp 16)) (post (= cur.rsp init.rsp) (= cur.rbp init.rbp) (= cur.rax 60) (= cur.rdi 42)))"))
+              (introduce code.META.tactic.hoare : Str = "symbolic-bv64-x86")
+              (introduce code.META.mutant.bad_align : Str = "(override abi.stack_align = 12)")
+              (introduce code.META.mutant.wrong_type : Str = "(override abi.stack_align = true)")
+              (introduce META.out : Dir =
+                (dir_insert_blob dir_empty "exit42.bin" self.code.bytes)))
+            "#,
+        )
+        .expect("parse tx");
+
+        let commit = db
+            .commit_delta_on_ref("x86demo", "head", tx.delta, "agent-2", "author x86demo")
+            .expect("commit tx");
+
+        let (vrep, wits, align) = db.verify_commit_hoare(&commit, "x86demo").expect("verify");
+        assert_eq!(align, 16);
+        assert!(vrep.certificates.len() >= 5);
+        assert!(wits.len() >= 5);
+        assert!(
+            vrep.certificates
+                .iter()
+                .any(|c| c.witness_trace.contains("symbolic-bv64-x86")),
+            "tactic guidance should appear in certificate trace"
+        );
+
+        // Law mutation runs BOTH declarative `META.mutant.*` slots (one killed by VC, one by QTT)!
+        let mrep = db
+            .mutate_commit_laws(&commit, "x86demo", Duration::from_millis(500))
+            .expect("mutate");
+        assert!(
+            mrep.all_caught(),
+            "all declarative mutants must be killed: {mrep:?}"
+        );
+        assert_eq!(mrep.killed, 2);
+
+        // Pure extraction writes `exit42.bin` + sidecar `proofs/obligations.{cert,smt2}`!
+        let out_dir = home.join("out");
+        let (_, files) = db
+            .extract_pure_artifacts(&commit, "x86demo", &out_dir)
+            .expect("extract");
+        assert_eq!(files.len(), 3);
+        assert!(out_dir.join("exit42.bin").exists());
+        assert!(out_dir.join("proofs/obligations.cert").exists());
+        assert!(out_dir.join("proofs/obligations.smt2").exists());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -5,6 +5,7 @@
 pub mod hoare;
 pub mod mutate;
 pub mod vc;
+pub mod vc_sexpr;
 
 pub use hoare::{
     FnLogAddBug, SymState, TypedLabelDef, TypedLabelRef, VerifiedFrag, VerifiedFragBuilder,
@@ -15,6 +16,7 @@ pub use vc::{
     BuiltInSymbolicSolver, Pred, ProofCertificate, SolverBackend, SymExpr, VCSet,
     VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport, verify_vc_set,
 };
+pub use vc_sexpr::parse_vc_spec;
 
 #[cfg(test)]
 mod tests {
@@ -148,5 +150,60 @@ mod tests {
         let r2 = run_law_mutations(replay, &mut mut_cache, Duration::from_millis(40));
         assert_eq!(r2.cached, 1);
         assert_eq!(r2.killed, 1);
+    }
+
+    #[test]
+    fn declarative_hoare_prog_sexpr_verifies_rv64_and_x86_64_and_rejects_broken_frame() {
+        let rv64_spec = r#"
+            (hoare-prog "rv64_add_frame"
+              (align 16)
+              (ops
+                (addi sp sp -16)
+                (sd ra sp 8)
+                (sd s0 sp 0)
+                (assert-aligned sp 16)
+                (add s0 a0 a1)
+                (mv a0 s0)
+                (ld s0 sp 0)
+                (ld ra sp 8)
+                (addi sp sp 16))
+              (post
+                (= cur.sp init.sp)
+                (= cur.ra init.ra)
+                (= cur.s0 init.s0)
+                (= cur.a0 (+ init.a0 init.a1))))
+        "#;
+        let vcs = parse_vc_spec(rv64_spec).expect("parse rv64 hoare-prog");
+        let mut cache = VerifyCache::new();
+        let rep = verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &vcs)
+            .expect("rv64 hoare-prog verifies!");
+        assert!(rep.solved_count >= 5);
+
+        let x86_spec = r#"
+            (hoare-prog "x86_64_exit42"
+              (align 16)
+              (ops
+                (addi rsp rsp -16)
+                (sd rbp rsp 0)
+                (assert-aligned rsp 16)
+                (mov64 rax 60)
+                (mov64 rdi 42)
+                (ld rbp rsp 0)
+                (addi rsp rsp 16))
+              (post
+                (= cur.rsp init.rsp)
+                (= cur.rbp init.rbp)
+                (= cur.rax 60)
+                (= cur.rdi 42)))
+        "#;
+        let vcs_x86 = parse_vc_spec(x86_spec).expect("parse x86 hoare-prog");
+        let rep_x86 = verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &vcs_x86)
+            .expect("x86-64 hoare-prog verifies!");
+        assert!(rep_x86.solved_count >= 5);
+
+        // Broken mutant forgetting to restore `rbp` MUST fail verification!
+        let broken = x86_spec.replace("(ld rbp rsp 0)", "(mov64 rbp 999)");
+        let vcs_bad = parse_vc_spec(&broken).expect("parse broken");
+        assert!(verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &vcs_bad).is_err());
     }
 }

@@ -151,9 +151,64 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
         ),
     );
 
-    // Base RV64I specification with live-computed `META.doc.*`, `META.view.html`, and `META.out`!
+    // Declarative object-level `META.proof.*`, `META.tactic.*`, and `META.mutant.*` slots!
+    let align_proof_spec = str_concat(
+        str_concat(
+            Term::StrVal(
+                "(hoare-prog \"abi_frame_invariant\" (align ".into(),
+            ),
+            Term::prim(
+                PrimOp::StrFromU64,
+                vec![Term::Global("abi.stack_align".into())],
+            ),
+        ),
+        Term::StrVal(
+            ") (ops (addi sp sp -32) (sd ra sp 24) (sd s0 sp 16) (assert-aligned sp 16) (ld s0 sp 16) (ld ra sp 24) (addi sp sp 32)) (post (= cur.sp init.sp) (= cur.ra init.ra) (= cur.s0 init.s0)))"
+                .into(),
+        ),
+    );
+
+    // Base RV64I specification with live-computed `META.doc.*`, `META.view.html`,
+    // `META.out`, and declarative `META.proof.*` / `META.tactic.*` / `META.mutant.*`!
     let rv64_base = store.insert(
         SpecNode::new()
+            .with_clause(SlotClause::new(
+                SlotPath::new(["abi", "META", "proof", "frame"]),
+                ClauseKind::Introduce {
+                    contract: Term::StrTy,
+                    body: SlotBody::term(
+                        align_proof_spec,
+                        vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                    ),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::new(["abi", "META", "tactic", "frame"]),
+                ClauseKind::Introduce {
+                    contract: Term::StrTy,
+                    body: SlotBody::term(Term::StrVal("symbolic-bv64".into()), vec![]),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::new(["abi", "META", "mutant", "non_pow2_align"]),
+                ClauseKind::Introduce {
+                    contract: Term::StrTy,
+                    body: SlotBody::term(
+                        Term::StrVal("(override abi.stack_align = 12)".into()),
+                        vec![],
+                    ),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::new(["abi", "META", "mutant", "underaligned_8"]),
+                ClauseKind::Introduce {
+                    contract: Term::StrTy,
+                    body: SlotBody::term(
+                        Term::StrVal("(override abi.stack_align = 8)".into()),
+                        vec![],
+                    ),
+                },
+            ))
             .with_clause(SlotClause::new(
                 SlotPath::new(["META", "doc", "summary"]),
                 ClauseKind::Introduce {
