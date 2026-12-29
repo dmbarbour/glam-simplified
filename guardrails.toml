@@ -45,3 +45,82 @@ kernel_max_loc = 2500
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
 warn_regression_pct = 15.0
+
+# Heavy proof/type stress tests gated by content-hashed source cones in `results/metrics.sqlite`.
+# `scripts/check.sh` automatically runs any stress test whose cone changed since its last pass
+# (pass `--all-stress` to force all of them; bare `cargo test` always runs everything).
+[[stress_tests]]
+name = "stress_test_1_tlv_protocol_and_offline_lrat_pcc"
+package = "glam-cli"
+target = "phase4_proof_stress_tests"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-solver/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/phase4_proof_stress_tests.rs",
+  "stdlib/logic.glam",
+  "stdlib/tlv_proto.glam",
+]
+
+[[stress_tests]]
+name = "stress_test_2_executable_rv64i_loops_backpatching_and_midpoint"
+package = "glam-cli"
+target = "phase4_proof_stress_tests"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-solver/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/phase4_proof_stress_tests.rs",
+  "stdlib/logic.glam",
+  "stdlib/elf64.glam",
+  "stdlib/loops_rv64i.glam",
+]
+
+[[stress_tests]]
+name = "stress_test_3_bit_exact_rv64i_itype_and_btype_codecs"
+package = "glam-cli"
+target = "phase4_proof_stress_tests"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-solver/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/phase4_proof_stress_tests.rs",
+  "stdlib/logic.glam",
+  "stdlib/rv64_codecs.glam",
+]
+
+[[stress_tests]]
+name = "stress_test_4_units_of_measure_arithmetic"
+package = "glam-cli"
+target = "units_of_measure_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/units_of_measure_stress.rs",
+  "stdlib/logic.glam",
+  "stdlib/units_stress.glam",
+]

@@ -67,8 +67,17 @@ fn linearize_node(
                     edge_map: node.edge_map.compose(edge_map),
                 });
             }
-            ParentEdge::LateBound { target_slot, .. } => {
+            ParentEdge::LateBound {
+                depth, target_slot, ..
+            } => {
                 visiting.remove(&node);
+                if *depth > 0 {
+                    return Err(ObjError::ExcessParentDepth {
+                        prefix: crate::path::SlotPath(Vec::new()),
+                        depth: *depth,
+                        target: target_slot.clone(),
+                    });
+                }
                 return Err(ObjError::UnresolvedLateBoundParent(target_slot.clone()));
             }
         }

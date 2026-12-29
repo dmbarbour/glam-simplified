@@ -28,9 +28,10 @@ One QTT type system governs two cleanly distinguished runtime layouts:
    - GPU/JIT kernels simply require `(0 _ : IsFlat _)` on boundary types and forbid heap allocation inside kernel bodies.
 2. **Symbolic / Recursive Tier (Conventional `data` ADTs):**
    - User-defined inductive datatypes (`Option`, `Either`, `List`, `SymExpr`, `Pred`, `Dir`, ASTs) with strict positivity and pattern matching.
-   - **Bounded memory without GC or fine-grained RC (two-part discipline):**
-     - **Linear (`1`) symbolic `data`:** Statically guaranteed unique ownership enables **in-place cell reuse** (Perceus-style, zero reference-count checks, zero new allocation on match-and-rebuild).
-     - **Unrestricted (`ω`) symbolic `data`:** Allocated in **scoped hierarchical scratch arenas** (per slot evaluation, `iterate_until`/`CoIter` step, or `Lazy` force). Because there are no escaping runtime closures or global mutable pointers, only the explicit first-order return value escapes a scope—evacuating just the live return value into the parent region (or flat/CAS output buffer) lets the entire scratch arena reset in `O(1)`, bounding RAM to `O(live_data)` rather than `O(total_allocated)`.
+   - **Bounded memory without GC or fine-grained RC (three-part discipline):**
+     - **Unique (`:unique`) flat slabs & builders (`MutArray`, `MutBytes`, `LinearBuilder`):** Single contiguous allocation with `O(1)` in-place mutation, deterministic RAII `drop`, and `O(1)` zero-copy `freeze` into immutable `ω` handles. Forbidden to capture across `:alt` or `par_*` forks (eliminating hidden COW/RC).
+     - **Scoped hierarchical bump arenas for `ω` symbolic `data`:** Opened per slot evaluation, `Lazy` force, or sub-scope. Because there are no escaping closures or cyclic pointers, only the live first-order return value evacuates into the parent arena (skipping flat slabs and CAS-interned blobs), resetting the child arena in `O(1)`.
+     - **Ping-pong loop arenas & `O(1)` backtrack rewind:** `for_range` / `iterate_until` alternate two arenas (reading `state_k` from Arena A, allocating into Arena B, resetting Arena A each step) to strictly bound RAM to `O(live_state)` across arbitrarily long loops. Every `:alt` choice point saves a bump-arena mark so `:fail` reclaims the entire failed branch in `O(1)`.
 
 ### C. Zero-Cost `0`-Erased Refinements (Ranged Integers & Units of Measure)
 - **Ranged Integers (`Range(lo, hi)`, `Fin n`):** `(val : Scalar) ⊗ (0 pf : lo <= val && val <= hi)`. Erases bit-for-bit to the tightest unboxed integer register with zero runtime bounds checks (e.g., `I32[-2048..2047]` for RV64I `imm12`, `U8[0..31]` for register indices, `Fin n` for array indexing).
@@ -50,6 +51,14 @@ Rather than relying solely on coarse full-container `decode (encode x) == x` cod
 ### E. Future Floating-Point Policy (Deferred Past Phase 1)
 - Phase 1 is **integer/bitvector-only** (target float constants are `U32`/`U64` bit patterns).
 - When `F32`/`F64` are added later, they will be **NaN-free** (ruling out `NaN` via `0`-erased preconditions or out-of-band `Option` / SoA validity bitmasks `(Array n F32, BitArray n)`), compiled under strict IEEE-754 RNE (`DenormPreserve`, no implicit FMA contraction), with transcendentals implemented in pure `glam` libraries—guaranteeing total ordering (`Eq`/`Ord`/`ArgMin`) and cross-ISA bit-exact reproducibility without runtime NaN-canonicalization branches.
+
+### F. Type-First Total Integer Arithmetic & Overflow Discipline (No Trapping Divergence)
+- To eliminate silent wraparound surprises *without* introducing trapping partiality (`⊥`, which undermines kernel totality and proofs), built-in scalar operations follow type-first namespace naming (`:u64.*`, `:i32.*`, `:bytes.*`, `:str.*`) with explicit total overflow modes:
+  - **Explicit modular wrapping**: `:u64.add.wrap`, `:u64.sub.wrap`, `:u64.mul.wrap` (deliberate bitvector wraparound for hardware ALU modeling, offsets, hashes).
+  - **Proof-guarded exact ops (zero runtime cost, GPU/JIT-native)**: `:u64.add.exact`, `:u64.sub.exact`, `:u64.div.exact` taking an erased `~pf` witness (`b <=u U64::MAX - a`, `b != 0`) discharged in `whnf` or BV64/LRAT without requiring bignum intermediates.
+  - **Carry / widening ops**: `:u64.add.carry -> (:prod :Bool :U64)` and `:u64.mul.wide -> (:prod :U64 :U64)`.
+  - **Optional / scoped-exception ops**: `:u64.add.opt -> Option :U64` (and future lexical `:try`/`:catch` or indexed `:shift`/`:reset` sugar compiling to total CPS/`Either` to avoid manual `Option` wrap/unwrap boilerplate while participating fully in proofs).
+  - **Assembly-time exact `Int` / `Rat`** (non-`IsFlat` tier): optional arbitrary-precision integers and rationals for exact layout/frequency/clock calculations, lowered explicitly to fixed-width scalars with range proofs at emission.
 
 ---
 

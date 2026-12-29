@@ -806,43 +806,24 @@ fn map_parent_edge(
             target_slot,
             edge_map,
         } => {
-            // Resolve relative `depth` against the lexical `raw_prefix` where `(:add-parent ...)` was written!
-            // Note: `(:extend ExtExpr (:add-parent ^Expr))` has `raw_prefix = ["ExtExpr"]`, `depth = 1` -> `["Expr"]`!
-            // Also accept `depth = 0` target if written directly from root (`(:extend ExtExpr (:add-parent Expr))`? Wait:
-            // under strict "1 segment = 1 ^", `(:extend ExtExpr (:add-parent ^Expr))` resolves to `["Expr"]`!)
-            let resolved_local = SlotPath::resolve_relative(raw_prefix, *depth, target_slot);
-            let mapped = match resolved_local {
-                Ok(abs_in_spec) => outer_edge_map
-                    .refs()
-                    .apply_dir_prefix(&abs_in_spec)
-                    .map_err(|f| ObjError::ForbiddenPath {
-                        path: f.path,
-                        matched_prefix: f.matched_prefix,
-                        role: "late-bound-parent",
-                    })?,
-                Err((rem_d, rel)) => {
-                    // Escapes mounted spec: climb out of mount prefix if any.
-                    if let Some(Some(mp)) = outer_edge_map.refs().rules.get(&Vec::<String>::new()) {
-                        let msp = SlotPath(mp.clone());
-                        match SlotPath::resolve_relative(&msp, rem_d, &rel) {
-                            Ok(p) => p,
-                            Err((d2, r2)) => {
-                                return Ok(ParentEdge::LateBound {
-                                    depth: d2,
-                                    target_slot: r2,
-                                    edge_map: edge_map.clone(),
-                                });
-                            }
-                        }
-                    } else {
-                        return Ok(ParentEdge::LateBound {
-                            depth: rem_d,
-                            target_slot: rel,
-                            edge_map: edge_map.clone(),
-                        });
+            // Resolve relative `depth` strictly within the spec's lexical `raw_prefix`
+            // (`depth > raw_prefix.len()` is forbidden to uphold Inverted Access Control).
+            let abs_in_spec =
+                SlotPath::resolve_relative(raw_prefix, *depth, target_slot).map_err(|_| {
+                    ObjError::ExcessParentDepth {
+                        prefix: raw_prefix.clone(),
+                        depth: *depth,
+                        target: target_slot.clone(),
                     }
-                }
-            };
+                })?;
+            let mapped = outer_edge_map
+                .refs()
+                .apply_dir_prefix(&abs_in_spec)
+                .map_err(|f| ObjError::ForbiddenPath {
+                    path: f.path,
+                    matched_prefix: f.matched_prefix,
+                    role: "late-bound-parent",
+                })?;
             Ok(ParentEdge::LateBound {
                 depth: 0,
                 target_slot: mapped,
@@ -912,10 +893,14 @@ fn transform_deps(
 ) -> Result<Vec<ReadDep>, ObjError> {
     let mut out = Vec::with_capacity(deps.len());
     for d in deps {
-        let local_d = match SlotPath::resolve_relative(raw_prefix, d.depth(), d.path()) {
-            Ok(abs) => d.with_depth_and_path(0, abs),
-            Err((excess, rel)) => d.with_depth_and_path(excess, rel),
-        };
+        let abs = SlotPath::resolve_relative(raw_prefix, d.depth(), d.path()).map_err(|_| {
+            ObjError::ExcessParentDepth {
+                prefix: raw_prefix.clone(),
+                depth: d.depth(),
+                target: d.path().clone(),
+            }
+        })?;
+        let local_d = d.with_depth_and_path(0, abs);
         let mapped =
             local_d
                 .map_edge(edge_map)
@@ -956,77 +941,48 @@ fn transform_term_only(
     mapped_path: &SlotPath,
     edge_map: &EdgeMap,
 ) -> Result<Term, ObjError> {
-    // Map one relative slot reference `(is_prior, depth, path)` through `raw_prefix` + `edge_map`.
+    // Map one relative slot reference `(is_prior, depth, path)` strictly within `raw_prefix`,
+    // then apply `edge_map` (`depth > raw_prefix.len()` is forbidden!).
     let map_slot_ref = |is_prior: bool, depth: usize, rel: &SlotPath| -> Result<String, ObjError> {
-        let local = SlotPath::resolve_relative(raw_prefix, depth, rel);
-        let mapped = match local {
-            Ok(abs_in_spec) => {
-                // Direct self-prior reference (`_foo` inside `foo`) maps straight to `mapped_path`.
-                if is_prior && abs_in_spec == *raw_full {
-                    return Ok(mapped_path.prior_symbol(0));
-                }
-                let pm = if is_prior {
-                    edge_map.defs()
-                } else {
-                    edge_map.refs()
-                };
-                if abs_in_spec.is_empty() {
-                    return Ok(if is_prior {
-                        SlotPath(Vec::new()).prior_symbol(0)
-                    } else {
-                        SlotPath(Vec::new()).final_symbol(0)
-                    });
-                }
-                let res = pm
-                    .apply_leaf(&abs_in_spec)
-                    .map_err(|f| ObjError::ForbiddenPath {
-                        path: f.path,
-                        matched_prefix: f.matched_prefix,
-                        role: if is_prior {
-                            "prior-reference"
-                        } else {
-                            "reference"
-                        },
-                    })?;
-                if is_prior {
-                    res.prior_symbol(0)
-                } else {
-                    res.final_symbol(0)
-                }
+        let abs_in_spec = SlotPath::resolve_relative(raw_prefix, depth, rel).map_err(|_| {
+            ObjError::ExcessParentDepth {
+                prefix: raw_prefix.clone(),
+                depth,
+                target: rel.clone(),
             }
-            Err((excess, rel_p)) => {
-                // Escapes mounted spec: climb out of any mount prefix in `edge_map`.
-                let pm = if is_prior {
-                    edge_map.defs()
-                } else {
-                    edge_map.refs()
-                };
-                if let Some(Some(mp)) = pm.rules.get(&Vec::<String>::new()) {
-                    let msp = SlotPath(mp.clone());
-                    match SlotPath::resolve_relative(&msp, excess, &rel_p) {
-                        Ok(res) => {
-                            if is_prior {
-                                res.prior_symbol(0)
-                            } else {
-                                res.final_symbol(0)
-                            }
-                        }
-                        Err((rem_d, rem_p)) => {
-                            if is_prior {
-                                rem_p.prior_symbol(rem_d)
-                            } else {
-                                rem_p.final_symbol(rem_d)
-                            }
-                        }
-                    }
-                } else if is_prior {
-                    rel_p.prior_symbol(excess)
-                } else {
-                    rel_p.final_symbol(excess)
-                }
-            }
+        })?;
+        // Direct self-prior reference (`_foo` inside `foo`) maps straight to `mapped_path`.
+        if is_prior && abs_in_spec == *raw_full {
+            return Ok(mapped_path.prior_symbol(0));
+        }
+        let pm = if is_prior {
+            edge_map.defs()
+        } else {
+            edge_map.refs()
         };
-        Ok(mapped)
+        if abs_in_spec.is_empty() {
+            return Ok(if is_prior {
+                SlotPath(Vec::new()).prior_symbol(0)
+            } else {
+                SlotPath(Vec::new()).final_symbol(0)
+            });
+        }
+        let res = pm
+            .apply_leaf(&abs_in_spec)
+            .map_err(|f| ObjError::ForbiddenPath {
+                path: f.path,
+                matched_prefix: f.matched_prefix,
+                role: if is_prior {
+                    "prior-reference"
+                } else {
+                    "reference"
+                },
+            })?;
+        Ok(if is_prior {
+            res.prior_symbol(0)
+        } else {
+            res.final_symbol(0)
+        })
     };
 
     fn walk<F>(term: &Term, map_ref: &F, edge_map: &EdgeMap) -> Result<Term, ObjError>
@@ -1717,20 +1673,24 @@ fn remount_local_sym(
                 return Ok(target_prefix.join(&mapped).prior_symbol(0));
             }
             GlobalSlotRef::Final { depth, path } => {
-                return Ok(
-                    match SlotPath::resolve_relative(target_prefix, depth, &path) {
-                        Ok(p) => p.final_symbol(0),
-                        Err((rem_d, rem_p)) => rem_p.final_symbol(rem_d),
-                    },
-                );
+                let p = SlotPath::resolve_relative(target_prefix, depth, &path).map_err(|_| {
+                    ObjError::ExcessParentDepth {
+                        prefix: target_prefix.clone(),
+                        depth,
+                        target: path.clone(),
+                    }
+                })?;
+                return Ok(p.final_symbol(0));
             }
             GlobalSlotRef::Prior { depth, path } => {
-                return Ok(
-                    match SlotPath::resolve_relative(target_prefix, depth, &path) {
-                        Ok(p) => p.prior_symbol(0),
-                        Err((rem_d, rem_p)) => rem_p.prior_symbol(rem_d),
-                    },
-                );
+                let p = SlotPath::resolve_relative(target_prefix, depth, &path).map_err(|_| {
+                    ObjError::ExcessParentDepth {
+                        prefix: target_prefix.clone(),
+                        depth,
+                        target: path.clone(),
+                    }
+                })?;
+                return Ok(p.prior_symbol(0));
             }
         }
     }
@@ -1836,11 +1796,15 @@ fn remount_local_deps(
             };
             out.push(d.with_depth_and_path(0, mapped));
         } else {
-            let next = match SlotPath::resolve_relative(target_prefix, d.depth(), d.path()) {
-                Ok(p) => d.with_depth_and_path(0, p),
-                Err((rem_d, rem_p)) => d.with_depth_and_path(rem_d, rem_p),
-            };
-            out.push(next);
+            let p =
+                SlotPath::resolve_relative(target_prefix, d.depth(), d.path()).map_err(|_| {
+                    ObjError::ExcessParentDepth {
+                        prefix: target_prefix.clone(),
+                        depth: d.depth(),
+                        target: d.path().clone(),
+                    }
+                })?;
+            out.push(d.with_depth_and_path(0, p));
         }
     }
     Ok(out)

@@ -39,6 +39,11 @@ pub enum ObjError {
     UnresolvedLateBoundParent(SlotPath),
     LateBoundParentCycle(SlotPath),
     SlotDependencyCycle(SlotPath),
+    ExcessParentDepth {
+        prefix: SlotPath,
+        depth: usize,
+        target: SlotPath,
+    },
     ForbiddenPath {
         path: SlotPath,
         matched_prefix: Vec<String>,
@@ -1175,6 +1180,81 @@ mod tests {
                 role: "reference",
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn excess_parent_depth_is_rejected_even_when_mounted() {
+        let mut store = SpecStore::new();
+        let host = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("secret"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(999), vec![]),
+            },
+        )));
+
+        // Standalone spec attempting `^secret` at its own root (`depth = 1 > 0`).
+        let peeking_doc = parse_tx_sexpr("(:introduce leak : :U64 = ^secret)").unwrap();
+        let peeking = store.insert(SpecNode {
+            parents: peeking_doc.delta.add_parents,
+            clauses: peeking_doc.delta.clauses,
+        });
+
+        // Standalone spec attempting `^^secret` inside 1-level `(:extend a ...)` (`depth = 2 > 1`).
+        let nested_peek_doc =
+            parse_tx_sexpr("(:extend a (:introduce leak : :U64 = ^^secret))").unwrap();
+        let nested_peek = store.insert(SpecNode {
+            parents: nested_peek_doc.delta.add_parents,
+            clauses: nested_peek_doc.delta.clauses,
+        });
+
+        // Direct resolution fails with `ExcessParentDepth`.
+        assert!(matches!(
+            resolve_object(&mut store, peeking),
+            Err(ObjError::ExcessParentDepth { depth: 1, .. })
+        ));
+        assert!(matches!(
+            resolve_object(&mut store, nested_peek),
+            Err(ObjError::ExcessParentDepth { depth: 2, .. })
+        ));
+
+        // Even when mounted under `sub` on `host`, `peeking` CANNOT climb out of `sub` to read `host.secret`!
+        let mounted = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(host))
+                .with_parent(ParentEdge::mount(peeking, ["sub"])),
+        );
+        assert!(matches!(
+            resolve_object(&mut store, mounted),
+            Err(ObjError::ExcessParentDepth { depth: 1, .. })
+        ));
+
+        // Same for `LateBound` parent escaping its own spec (`(:add-parent ^secret)` at root).
+        let bad_parent_doc = parse_tx_sexpr("(:add-parent ^secret)").unwrap();
+        let bad_parent = store.insert(SpecNode {
+            parents: bad_parent_doc.delta.add_parents,
+            clauses: bad_parent_doc.delta.clauses,
+        });
+        let mounted_bad_parent = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(host))
+                .with_parent(ParentEdge::mount(bad_parent, ["sub"])),
+        );
+        assert!(matches!(
+            resolve_object(&mut store, mounted_bad_parent),
+            Err(ObjError::ExcessParentDepth { depth: 1, .. })
+        ));
+
+        // Same for `LateBound` parent escaping an `extend` (`(:extend a (:add-parent ^^secret))`).
+        let bad_ext_parent_doc = parse_tx_sexpr("(:extend a (:add-parent ^^secret))").unwrap();
+        let bad_ext_parent = store.insert(SpecNode {
+            parents: bad_ext_parent_doc.delta.add_parents,
+            clauses: bad_ext_parent_doc.delta.clauses,
+        });
+        assert!(matches!(
+            resolve_object(&mut store, bad_ext_parent),
+            Err(ObjError::ExcessParentDepth { depth: 2, .. })
         ));
     }
 }

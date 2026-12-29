@@ -579,11 +579,13 @@ impl ElabCtx {
                 }
                 "pi" => {
                     expect_len(":pi", items, 3)?;
-                    let (mult, name, param_ty) = self.parse_typed_binder(&items[1])?;
-                    self.push_local(mult, name)?;
-                    let body_ty = self.elab_term(&items[2])?;
-                    self.pop_local();
-                    return Ok(Term::pi(mult, param_ty, body_ty));
+                    let binders = self.push_binder_telescope(&items[1])?;
+                    let mut body_ty = self.elab_term(&items[2])?;
+                    for (mult, param_ty) in binders.into_iter().rev() {
+                        self.pop_local();
+                        body_ty = Term::pi(mult, param_ty, body_ty);
+                    }
+                    return Ok(body_ty);
                 }
                 "->" => {
                     if items.len() < 3 {
@@ -607,12 +609,9 @@ impl ElabCtx {
                 }
                 "lam" => {
                     expect_len(":lam", items, 3)?;
-                    let binders = self.parse_binder_list(&items[1])?;
-                    for (mult, name, _) in &binders {
-                        self.push_local(*mult, name.clone())?;
-                    }
+                    let binders = self.push_binder_telescope(&items[1])?;
                     let mut body = self.elab_term(&items[2])?;
-                    for (mult, _, param_ty) in binders.into_iter().rev() {
+                    for (mult, param_ty) in binders.into_iter().rev() {
                         self.pop_local();
                         body = Term::lam(mult, param_ty, body);
                     }
@@ -1096,20 +1095,27 @@ impl ElabCtx {
         }
     }
 
-    fn parse_binder_list(&mut self, s: &Sexpr) -> Result<Vec<(Usage, String, Term)>, SexprError> {
+    /// Parse one binder `($x : Ty)` or a dependent telescope `(($x1 : T1) ($x2 : T2))`,
+    /// pushing each binder onto `self.locals` immediately so subsequent binder types may
+    /// depend on earlier binders (e.g. erased `~b` exponents in `(:Data Qty ~b ...)`).
+    fn push_binder_telescope(&mut self, s: &Sexpr) -> Result<Vec<(Usage, Term)>, SexprError> {
         let Sexpr::List(parts) = s else {
             return Err(SexprError::elab(
-                "`:lam` binder must be `($x : Ty)` or `(($x1 : T1) (!x2 : T2))`",
+                "binder must be `($x : Ty)` or `(($x1 : T1) (!x2 : T2))`",
             ));
         };
         if parts.first().is_some_and(|p| matches!(p, Sexpr::List(_))) {
             let mut out = Vec::with_capacity(parts.len());
             for b in parts {
-                out.push(self.parse_typed_binder(b)?);
+                let (m, n, ty) = self.parse_typed_binder(b)?;
+                self.push_local(m, n)?;
+                out.push((m, ty));
             }
             Ok(out)
         } else {
-            Ok(vec![self.parse_typed_binder(s)?])
+            let (m, n, ty) = self.parse_typed_binder(s)?;
+            self.push_local(m, n)?;
+            Ok(vec![(m, ty)])
         }
     }
 }

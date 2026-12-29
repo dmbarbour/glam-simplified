@@ -11,6 +11,7 @@ Commands:
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import sqlite3
@@ -53,6 +54,17 @@ def connect() -> sqlite3.Connection:
             git_rev TEXT NOT NULL,
             updated_utc TEXT NOT NULL,
             PRIMARY KEY (metric, scope)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stress_runs (
+            test_name TEXT PRIMARY KEY,
+            cone_hash TEXT NOT NULL,
+            duration_s REAL NOT NULL,
+            git_rev TEXT NOT NULL,
+            passed_utc TEXT NOT NULL
         )
         """
     )
@@ -237,6 +249,84 @@ def cmd_check_guardrails(_args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def compute_cone_hash(paths: list[str]) -> str:
+    h = hashlib.sha256()
+    files: list[Path] = []
+    for raw in paths:
+        p = ROOT / raw
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_file():
+                    files.append(child)
+        else:
+            h.update(f"MISSING:{raw}\n".encode())
+    seen: set[Path] = set()
+    for f in sorted(files):
+        if f in seen:
+            continue
+        seen.add(f)
+        rel = f.relative_to(ROOT).as_posix()
+        data = f.read_bytes()
+        h.update(f"FILE:{rel}:{len(data)}\n".encode())
+        h.update(data)
+    return h.hexdigest()
+
+
+def cmd_stress_plan(args: argparse.Namespace) -> int:
+    g = load_guardrails()
+    conn = connect()
+    plan = []
+    for entry in g.get("stress_tests", []):
+        name = entry["name"]
+        cone_hash = compute_cone_hash(entry.get("cone", []))
+        row = conn.execute(
+            "SELECT cone_hash, git_rev, passed_utc FROM stress_runs WHERE test_name = ?",
+            (name,),
+        ).fetchone()
+        if args.all:
+            should_run, reason = True, "forced (--all-stress)"
+        elif row is None:
+            should_run, reason = True, "never run"
+        elif row[0] != cone_hash:
+            should_run, reason = True, f"cone changed since {row[1]}"
+        else:
+            should_run, reason = False, f"cone unchanged since {row[1]}"
+        plan.append(
+            {
+                "name": name,
+                "package": entry["package"],
+                "target": entry["target"],
+                "cone_hash": cone_hash,
+                "run": should_run,
+                "reason": reason,
+            }
+        )
+    print(json.dumps(plan))
+    return 0
+
+
+def cmd_stress_record(args: argparse.Namespace) -> int:
+    conn = connect()
+    rev, _ = git_info()
+    ts = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        """
+        INSERT INTO stress_runs(test_name, cone_hash, duration_s, git_rev, passed_utc)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(test_name) DO UPDATE SET
+            cone_hash=excluded.cone_hash,
+            duration_s=excluded.duration_s,
+            git_rev=excluded.git_rev,
+            passed_utc=excluded.passed_utc
+        """,
+        (args.name, args.cone_hash, args.duration_s, rev, ts),
+    )
+    conn.commit()
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -268,6 +358,16 @@ def main() -> int:
 
     cg = sub.add_parser("check-guardrails")
     cg.set_defaults(func=cmd_check_guardrails)
+
+    sp = sub.add_parser("stress-plan")
+    sp.add_argument("--all", action="store_true")
+    sp.set_defaults(func=cmd_stress_plan)
+
+    sr = sub.add_parser("stress-record")
+    sr.add_argument("--name", required=True)
+    sr.add_argument("--cone-hash", required=True)
+    sr.add_argument("--duration-s", type=float, required=True)
+    sr.set_defaults(func=cmd_stress_record)
 
     args = p.parse_args()
     return args.func(args)
