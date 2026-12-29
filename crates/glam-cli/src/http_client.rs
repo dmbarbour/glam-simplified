@@ -13,7 +13,7 @@ use glam_db::{
     unpack_witness_envelope,
 };
 use glam_hash::{CasEnvelope, ContentHash, NodeKind};
-use glam_verify::{BuiltInSymbolicSolver, SolverBackend, VerifyOutcome};
+use glam_verify::{VerifyOutcome, verify_witness_locally};
 
 /// Result of resolving a remote ref with optional `If-None-Match`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,7 +218,6 @@ pub fn pull_cas_wavefront(
     }
 
     // Store leaf-first (reverse BFS order) so `spec_map` populates cleanly, and verify witnesses!
-    let solver = BuiltInSymbolicSolver;
     let mut proofs_verified = 0usize;
     for (expected_h, env) in fetched_order.into_iter().rev() {
         db.put_envelope_verified(Some(&expected_h), &env)
@@ -230,25 +229,27 @@ pub fn pull_cas_wavefront(
                 return Err(format!("forged witness goal mismatch for {}", wit.vc.name));
             }
             match proof_mode {
-                ProofImportMode::VerifyEager => match solver.solve(&wit.vc) {
-                    VerifyOutcome::Valid(cert) => {
-                        db.backend()
-                            .put_proof_cert(&StoredProofCert {
-                                goal_hash: cert.goal_hash,
-                                checker_ver: CHECKER_VERSION.into(),
-                                status: VerificationStatus::VerifiedLocally,
-                                trust_source: None,
-                                backend: cert.backend,
-                                witness_trace: cert.witness_trace,
-                                project: project_hint.to_string(),
-                            })
-                            .map_err(|e| e.to_string())?;
-                        proofs_verified += 1;
+                ProofImportMode::VerifyEager => {
+                    match verify_witness_locally(&wit.vc, &wit.witness_trace) {
+                        VerifyOutcome::Valid(cert) => {
+                            db.backend()
+                                .put_proof_cert(&StoredProofCert {
+                                    goal_hash: cert.goal_hash,
+                                    checker_ver: CHECKER_VERSION.into(),
+                                    status: VerificationStatus::VerifiedLocally,
+                                    trust_source: None,
+                                    backend: cert.backend,
+                                    witness_trace: cert.witness_trace,
+                                    project: project_hint.to_string(),
+                                })
+                                .map_err(|e| e.to_string())?;
+                            proofs_verified += 1;
+                        }
+                        VerifyOutcome::Refuted { vc_name, reason } => {
+                            return Err(format!("pulled witness {vc_name} refuted: {reason}"));
+                        }
                     }
-                    VerifyOutcome::Refuted { vc_name, reason } => {
-                        return Err(format!("pulled witness {vc_name} refuted: {reason}"));
-                    }
-                },
+                }
                 ProofImportMode::Lazy => {
                     db.backend()
                         .put_proof_cert(&StoredProofCert {

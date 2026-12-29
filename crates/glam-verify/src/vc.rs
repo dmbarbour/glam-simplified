@@ -848,7 +848,10 @@ impl VerificationCondition {
                 }
                 let mut avars = BTreeMap::new();
                 collect_pred_vars(a, &mut avars);
-                if matches!(a, Pred::False) || avars.keys().any(|k| active_vars.contains_key(k)) {
+                if matches!(a, Pred::False)
+                    || avars.is_empty()
+                    || avars.keys().any(|k| active_vars.contains_key(k))
+                {
                     used[i] = true;
                     kept.push(a.clone());
                     for k in avars.into_keys() {

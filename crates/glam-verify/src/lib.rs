@@ -2,17 +2,30 @@
 //! parallel `VCSet`, hash-cached proof certificates, SMT-LIB2 export, sidecar PCC
 //! artifact packaging, and built-in timeout-guarded law mutation checking).
 
+pub mod bitblast;
 pub mod hoare;
+pub mod lrat;
 pub mod mutate;
+pub mod search;
 pub mod vc;
 pub mod vc_sexpr;
 pub mod vc_value;
 
+pub use bitblast::{
+    BitBlastError, BitBlastLimits, BitBlastedVc, ExternalSmtEscalation, SatDiscoveryBackend,
+    SatDiscoveryResult, TieredSolver, bitblast_vc, eval_expr_concrete, eval_pred_concrete,
+    verify_vc_lrat_witness, verify_witness_locally,
+};
 pub use hoare::{
     FnLogAddBug, SymState, TypedLabelDef, TypedLabelRef, VerifiedFrag, VerifiedFragBuilder,
     build_fn_log_add, concat_verified, package_pcc_dir, split_typed_label,
 };
+pub use lrat::{CnfFormula, LratCheckStats, LratProof, LratStep, verify_lrat};
 pub use mutate::{LawMutant, MutantOutcome, MutationCache, MutationReport, run_law_mutations};
+pub use search::{
+    ArgMinResult, SearchCandidate, SsaInst, SsaOp, SsaOpnd, StraightLineProg, SuperoptOutcome,
+    SuperoptSpec, enumerate_ssa_candidates, parallel_argmin_search, superopt_bv64,
+};
 pub use vc::{
     BuiltInSymbolicSolver, Pred, ProofCertificate, SolverBackend, SymExpr, SymMem, VCSet,
     VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport, verify_vc_set,

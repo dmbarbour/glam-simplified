@@ -21,7 +21,7 @@
 
 use glam_hash::blake3;
 use glam_hash::{CasEnvelope, ContentHash, Digest, NodeKind, WireReader, WireWriter};
-use glam_verify::{BuiltInSymbolicSolver, SolverBackend, VerifyOutcome};
+use glam_verify::{VerifyOutcome, verify_witness_locally};
 
 use crate::backend::StorageBackend;
 use crate::codec::unpack_witness_envelope;
@@ -129,7 +129,6 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
     let _flags = r.read_u16()?;
     let record_count = r.read_u32()? as usize;
 
-    let solver = BuiltInSymbolicSolver;
     let mut envelopes_imported = 0usize;
     let mut proofs_verified_locally = 0usize;
     let mut proofs_marked_unverified = 0usize;
@@ -167,26 +166,28 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
                         });
                     }
                     match mode {
-                        ProofImportMode::VerifyEager => match solver.solve(&wit.vc) {
-                            VerifyOutcome::Valid(cert) => {
-                                backend.put_proof_cert(&StoredProofCert {
-                                    goal_hash: cert.goal_hash,
-                                    checker_ver: CHECKER_VERSION.into(),
-                                    status: VerificationStatus::VerifiedLocally,
-                                    trust_source: None,
-                                    backend: cert.backend,
-                                    witness_trace: cert.witness_trace,
-                                    project: project_hint.to_string(),
-                                })?;
-                                proofs_verified_locally += 1;
+                        ProofImportMode::VerifyEager => {
+                            match verify_witness_locally(&wit.vc, &wit.witness_trace) {
+                                VerifyOutcome::Valid(cert) => {
+                                    backend.put_proof_cert(&StoredProofCert {
+                                        goal_hash: cert.goal_hash,
+                                        checker_ver: CHECKER_VERSION.into(),
+                                        status: VerificationStatus::VerifiedLocally,
+                                        trust_source: None,
+                                        backend: cert.backend,
+                                        witness_trace: cert.witness_trace,
+                                        project: project_hint.to_string(),
+                                    })?;
+                                    proofs_verified_locally += 1;
+                                }
+                                VerifyOutcome::Refuted { vc_name, reason } => {
+                                    return Err(DbError::ProofVerificationFailed {
+                                        goal: vc_name,
+                                        reason,
+                                    });
+                                }
                             }
-                            VerifyOutcome::Refuted { vc_name, reason } => {
-                                return Err(DbError::ProofVerificationFailed {
-                                    goal: vc_name,
-                                    reason,
-                                });
-                            }
-                        },
+                        }
                         ProofImportMode::Lazy => {
                             backend.put_proof_cert(&StoredProofCert {
                                 goal_hash: actual_goal,

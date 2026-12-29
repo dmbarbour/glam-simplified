@@ -1,0 +1,111 @@
+; Phase 4 Stress Test #1: Wraparound-Safe Zero-Copy Binary Wire Protocol (TLV Framing + Typestate)
+; Inherits `std/logic` (`stdlib/logic.glam`).
+;
+; Proves non-trivial 64-bit bitvector & memory-separation protocol properties that algebraic
+; simplification CANNOT solve — certified via Tier 2 Bit-Blaster + CaDiCaL + offline LRAT!
+(tx (author "glam-stdlib")
+    (message "Author wraparound-safe TLV binary protocol & typestate proof stress test")
+
+  ; Configurable framing parameters & guard strategy (overridable for mutation testing!)
+  (introduce tlv.header_sz : U64 = 8)
+
+  ; Overflow-safe payload-length guard: `len <=u cap - (pos + header_sz)`
+  ; (Classic bug mutant overrides this to `pos + header_sz + len <=u cap`, which wraps on len ~ 2^64-1!)
+  (introduce tlv.payload_len_guard : (-> (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w pos : (Data Expr)) (w cap : (Data Expr)) (w len : (Data Expr)))
+      (self.logic.ule len
+        (self.logic.sub cap (self.logic.add pos (self.logic.const self.tlv.header_sz))))))
+
+  ; Disjointness precondition between wire buffer `[buf, buf + cap)` and scratch word `scratch`
+  (introduce tlv.scratch_disjoint_assump : (-> (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w buf : (Data Expr)) (w cap : (Data Expr)) (w scratch : (Data Expr)))
+      (self.logic.and
+        (self.logic.ule buf (self.logic.add buf cap))
+        (self.logic.ule (self.logic.add buf cap) scratch))))
+
+  ; Linear ghost transaction lock release on error-abort path (`open_tx' = open_tx - 1`)
+  (introduce tlv.error_exit_open_tx : (-> (w (Data Expr)) (Data Expr)) =
+    (lam (w open_tx : (Data Expr))
+      (self.logic.sub open_tx (self.logic.const 1))))
+
+  ; Authenticated dispatch next-state (`state == 1 ==> Dispatched(2)` else `Error(3)`)
+  (introduce tlv.dispatch_req_auth : (-> (w (Data Expr)) (Data Pred)) =
+    (lam (w st : (Data Expr))
+      (self.logic.eq st (self.logic.const 1))))
+
+  ; Complete typed QF_ABV proof obligation suite for the TLV protocol
+  (introduce tlv.META.proof.protocol : (Data VCList) =
+    (let* ((w buf      : (Data Expr) (self.logic.sym "tlv.buf"))
+           (w cap      : (Data Expr) (self.logic.sym "tlv.cap"))
+           (w pos      : (Data Expr) (self.logic.sym "tlv.pos"))
+           (w len      : (Data Expr) (self.logic.sym "tlv.len"))
+           (w scratch  : (Data Expr) (self.logic.sym "tlv.scratch"))
+           (w val      : (Data Expr) (self.logic.sym "tlv.val"))
+           (w state    : (Data Expr) (self.logic.sym "tlv.state"))
+           (w open_tx  : (Data Expr) (self.logic.sym "tlv.open_tx"))
+           (w mem0     : (Data Mem)  (self.logic.init_mem "tlv.mem"))
+           (w hdr_sz   : (Data Expr) (self.logic.const self.tlv.header_sz))
+           (w hdr_end  : (Data Expr) (self.logic.add pos hdr_sz))
+           (w next_pos : (Data Expr) (self.logic.add hdr_end len))
+           ; Base framing assumptions: `pos <=u cap` AND `hdr_sz <=u cap - pos` AND `payload_len_guard`
+           (w base_assumps : (Data PredList)
+             (self.logic.pcons (self.logic.ule pos cap)
+               (self.logic.pcons (self.logic.ule hdr_sz (self.logic.sub cap pos))
+                 (self.logic.pcons (self.tlv.payload_len_guard pos cap len)
+                   self.logic.pnil))))
+           ; VC 1: Bounds safety & zero 64-bit wraparound across header AND payload!
+           (w vc_bounds : (Data VC)
+             (self.logic.vc "tlv_bounds_no_wrap"
+               base_assumps
+               (self.logic.and
+                 (self.logic.ule pos hdr_end)
+                 (self.logic.and
+                   (self.logic.ule hdr_end next_pos)
+                   (self.logic.ule next_pos cap)))))
+           ; VC 2: Strict cursor progress (`pos <u next_pos`) even when `len == 0` (DoS immunity!)
+           (w vc_progress : (Data VC)
+             (self.logic.vc "tlv_strict_progress_no_dos"
+               base_assumps
+               (self.logic.ult pos next_pos)))
+           ; VC 3: Memory separation — storing parsed metadata at `scratch` preserves unread `mem[buf + pos]`!
+           (w mem1 : (Data Mem) (self.logic.store mem0 scratch val))
+           (w vc_mem_sep : (Data VC)
+             (self.logic.vc "tlv_disjoint_scratch_mem"
+               (self.logic.pcons (self.logic.ult pos cap)
+                 (self.logic.pcons (self.tlv.scratch_disjoint_assump buf cap scratch)
+                   self.logic.pnil))
+               (self.logic.eq
+                 (self.logic.select mem1 (self.logic.add buf pos))
+                 (self.logic.select mem0 (self.logic.add buf pos)))))
+           ; VC 4: Protocol typestate & linear ghost obligation (`open_tx == 1` discharged to `0` on error path,
+           ;       and unauthenticated state `0` cannot satisfy `dispatch_req_auth`)!
+           (w vc_typestate : (Data VC)
+             (self.logic.vc "tlv_auth_typestate_and_linear_tx"
+               (self.logic.pcons (self.logic.eq open_tx (self.logic.const 1))
+                 (self.logic.pcons (self.logic.eq state (self.logic.const 0))
+                   self.logic.pnil))
+               (self.logic.and
+                 (self.logic.not (self.tlv.dispatch_req_auth state))
+                 (self.logic.eq (self.tlv.error_exit_open_tx open_tx) (self.logic.const 0))))))
+      (self.logic.vcons vc_bounds
+        (self.logic.vcons vc_progress
+          (self.logic.vcons vc_mem_sep
+            (self.logic.vcons vc_typestate self.logic.vnil))))))
+
+  (introduce tlv.META.tactic.protocol : Str = "lrat-qfabv-protocol")
+
+  ; Explicit scoped mutants — every classic wire-protocol vulnerability killed by exact target VC!
+  (introduce tlv.META.mutant.classic_wraparound_check : Str =
+    "(mutant (expect-vc tlv.META.proof.protocol \"tlv_bounds_no_wrap\") (override tlv.payload_len_guard = (lam ((w pos : (Data Expr)) (w cap : (Data Expr)) (w len : (Data Expr))) (self.logic.ule (self.logic.add (self.logic.add pos (self.logic.const self.tlv.header_sz)) len) cap))))")
+
+  (introduce tlv.META.mutant.zero_header_dos : Str =
+    "(mutant (expect-vc tlv.META.proof.protocol \"tlv_strict_progress_no_dos\") (override tlv.header_sz = 0))")
+
+  (introduce tlv.META.mutant.drop_scratch_disjointness : Str =
+    "(mutant (expect-vc tlv.META.proof.protocol \"tlv_disjoint_scratch_mem\") (override tlv.scratch_disjoint_assump = (lam ((w buf : (Data Expr)) (w cap : (Data Expr)) (w scratch : (Data Expr))) self.logic.true)))")
+
+  (introduce tlv.META.mutant.leak_tx_on_error_path : Str =
+    "(mutant (expect-vc tlv.META.proof.protocol \"tlv_auth_typestate_and_linear_tx\") (override tlv.error_exit_open_tx = (lam (w open_tx : (Data Expr)) open_tx)))")
+
+  (override META.doc.summary =
+    "Wraparound-safe TLV binary protocol parser with LRAT-certified bounds, progress, separation, and typestate proofs"))

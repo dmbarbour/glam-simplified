@@ -4,6 +4,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Auto-provide GCC system headers for bindgen (rustsat-cadical) if libclang lacks clang resource headers.
+if [[ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]]; then
+    if ! compgen -G "/usr/lib/clang/*/include/stdbool.h" >/dev/null 2>&1; then
+        for d in /usr/lib/gcc/*/*/include; do
+            if [[ -f "$d/stdbool.h" ]]; then
+                export BINDGEN_EXTRA_CLANG_ARGS="-isystem $d"
+            fi
+        done
+    fi
+fi
+
 # Fast, bounded workspace gate that records timings & TCB LOC into results/metrics.sqlite.
 t0=$(python3 -c 'import time; print(time.monotonic())')
 
@@ -14,7 +25,7 @@ echo "==> cargo clippy"
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> cargo test (per-crate timing)"
-for crate in glam-hash glam-kernel glam-obj glam-eval glam-verify glam-db glam-cli; do
+for crate in glam-hash glam-kernel glam-obj glam-eval glam-verify glam-solver glam-db glam-cli; do
     ct0=$(python3 -c 'import time; print(time.monotonic())')
     timeout 30 cargo test -p "$crate" -- --nocapture >/dev/null
     ct1=$(python3 -c 'import time; print(time.monotonic())')

@@ -51,13 +51,20 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 
 ---
 
-## Phase 4 — External SMT Solvers, Checkable Proof Certificates & Program Search
+## Phase 4 — External SMT Solvers, Checkable Proof Certificates & Program Search *(Complete)*
 > **Goal:** Scale beyond the built-in BV64 simplifier to external SMT discovery with fast local certificate checking, plus deterministic parallel program search.
 
-- **Design Session 4:** External solver runner (`z3`/`cvc5`/`bitwuzla`), checkable proof formats (Alethe/LRAT), Tier 3 deterministic tactic replay, and bounded backtracking / `ArgMin` branch-and-bound search.
-- **Autonomous Build:**
-  - Timeout-guarded external solver plugin + fast local certificate verifier (`VerifiedLocally`).
-  - Parallel deterministic search combinators (`ArgMin` + pruning) exercised on instruction selection / superoptimization.
+- **Design Session 4 (Complete — [`docs/VerificationAndSearch.md`](VerificationAndSearch.md)):**
+  - Discovery vs. Checking separation: tiny zero-dep `#![forbid(unsafe_code)]` `QF_ABV` Ackermannizer + Tseitin bit-blaster + linear-time LRAT proof checker inside `glam-verify`; isolated `glam-solver` crate wrapping CaDiCaL 2.2.1 (`rustsat-cadical`, in-memory online LRAT tracing + backward RUP proof trimming) and optional `z3`/`cvc5` SMT-LIB2 subprocess escalation (`TrustedExternally`) & differential oracle.
+  - Explicit `O(local blast radius)` scoped law mutation (`(mutant (expect-vc ...) ...)` / `(expect-qtt)`) with localized per-mutant cache keys and accidental-kill rejection.
+  - Deterministic cost-level parallel `ArgMin` branch-and-bound search with two-stage CEGIS filtering and LRAT-certified `2^64` equivalence.
+- **Implementation & Proof Stress Tests (Complete):**
+  - `glam-verify::{lrat, bitblast, search}` (zero deps) + `glam-solver::{cadical, external_smt}` verified via 8/8 differential agreement against `Z3 4.13.3` and `cvc5 1.3.2`, plus offline zero-solver LRAT re-verification on `glam import` / `glam pull` (with tamper rejection).
+  - Parallel deterministic `ArgMin` superoptimizer synthesized LRAT-certified optimal `align_up_16`, `branchless_abs`, and shift-add `mul_by_10` (1T == 4T bit-identical).
+  - Three non-toy pure-`glam` proof stress tests verified end-to-end:
+    1. [`stdlib/tlv_proto.glam`](../stdlib/tlv_proto.glam) — wraparound-safe zero-copy TLV wire protocol & typestate (4/4 LRAT proofs, 4/4 scoped mutants killed, 4/4 offline bundle re-verification + tamper check).
+    2. [`stdlib/loops_rv64i.glam`](../stdlib/loops_rv64i.glam) — real executable RV64I loops with dynamic PC-relative label backpatching, disjoint `memcpy`, termination variants, and overflow-safe binary search midpoint (4/4 scoped mutants killed, `readelf`-validated, executed to exit `102`).
+    3. [`stdlib/rv64_codecs.glam`](../stdlib/rv64_codecs.glam) — bit-exact RV64I I-type & scattered B-type encoder/decoder round-trip proofs (3/3 scoped mutants killed, including B-type bit-11 bug).
 
 ---
 
