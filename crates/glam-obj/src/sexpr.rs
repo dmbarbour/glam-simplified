@@ -77,6 +77,29 @@ pub struct TxDocument {
     pub delta: SpecDelta,
 }
 
+/// Target expectation for a declarative `*.META.mutant.*` law-mutation test.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MutantExpect {
+    /// Implicitly scoped via `eval_cone` pruning (only affected `*.META.proof.*` slots + QTT).
+    AutoScoped,
+    /// Expects QTT kernel check / object resolution itself to reject the mutant.
+    QttError,
+    /// Expects verification of at least one listed `*.META.proof.*` slot to fail (rejects accidental QTT kills).
+    ProofSlots(Vec<SlotPath>),
+    /// Expects a specific proof slot AND a specific VC name to fail (zero accidental kills!).
+    SpecificVc {
+        proof_slot: SlotPath,
+        vc_name: String,
+    },
+}
+
+/// Parsed declarative law mutant (`(mutant [(expect-...)] <delta-items>...)` or bare delta).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MutantSpec {
+    pub expect: MutantExpect,
+    pub delta: SpecDelta,
+}
+
 // ============================================================================
 // Tokenizer & Raw S-Expression Parser
 // ============================================================================
@@ -968,9 +991,76 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
     })
 }
 
-/// Parse a `SpecDelta` from S-expression items (used by declarative `*.META.mutant.*` slots!).
+/// Parse a `SpecDelta` from S-expression items.
 pub fn parse_delta_sexpr(src: &str) -> Result<SpecDelta, SexprError> {
     Ok(parse_tx_sexpr(src)?.delta)
+}
+
+/// Parse a declarative `*.META.mutant.*` specification:
+/// - `(mutant (expect-qtt) <delta-items>...)`
+/// - `(mutant (expect-proof <slot> ...) <delta-items>...)`
+/// - `(mutant (expect-vc <proof-slot> "<vc-name>") <delta-items>...)`
+/// - `(mutant <delta-items>...)` or bare `<delta-items>...` (`MutantExpect::AutoScoped`).
+pub fn parse_mutant_sexpr(src: &str) -> Result<MutantSpec, SexprError> {
+    let sexprs = parse_sexprs(src)?;
+    if sexprs.is_empty() {
+        return Err(SexprError::elab("empty mutant spec"));
+    }
+    if sexprs.len() == 1
+        && let Sexpr::List(items) = &sexprs[0]
+        && matches!(items.first(), Some(Sexpr::Atom(a)) if a == "mutant")
+    {
+        let mut expect = MutantExpect::AutoScoped;
+        let mut delta = SpecDelta::default();
+        for item in &items[1..] {
+            if let Sexpr::List(sub) = item
+                && let Some(Sexpr::Atom(tag)) = sub.first()
+            {
+                match tag.as_str() {
+                    "expect-qtt" => {
+                        expect_len("expect-qtt", sub, 1)?;
+                        expect = MutantExpect::QttError;
+                        continue;
+                    }
+                    "expect-proof" => {
+                        if sub.len() < 2 {
+                            return Err(SexprError::elab(
+                                "`expect-proof` requires at least 1 proof slot path",
+                            ));
+                        }
+                        let mut slots = Vec::with_capacity(sub.len() - 1);
+                        for s in &sub[1..] {
+                            slots.push(SlotPath::from_dotted(&atom_or_str(s, "proof slot")?));
+                        }
+                        expect = MutantExpect::ProofSlots(slots);
+                        continue;
+                    }
+                    "expect-vc" => {
+                        expect_len("expect-vc", sub, 3)?;
+                        let proof_slot =
+                            SlotPath::from_dotted(&atom_or_str(&sub[1], "proof slot")?);
+                        let vc_name = atom_or_str(&sub[2], "vc name")?;
+                        expect = MutantExpect::SpecificVc {
+                            proof_slot,
+                            vc_name,
+                        };
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            apply_delta_item(&mut delta, item)?;
+        }
+        return Ok(MutantSpec { expect, delta });
+    }
+    let mut delta = SpecDelta::default();
+    for item in &sexprs {
+        apply_delta_item(&mut delta, item)?;
+    }
+    Ok(MutantSpec {
+        expect: MutantExpect::AutoScoped,
+        delta,
+    })
 }
 
 fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr) -> Result<(), SexprError> {

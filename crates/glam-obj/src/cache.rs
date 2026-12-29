@@ -7,9 +7,9 @@
 //!   editing a top wrapper reuses all lower layers' cache entries, and overriding a
 //!   base layer's body while preserving its contract reuses opaque wrappers above it!
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-use glam_hash::{FactHash, SpecHash};
+use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash};
 use glam_kernel::{Env, check};
 
 use crate::ObjError;
@@ -274,4 +274,51 @@ pub fn blast_radius(obj: &ResolvedObject, target: &SlotPath) -> (Vec<SlotPath>, 
         }
     }
     (iface_dependents, impl_dependents)
+}
+
+/// Compute the transitive runtime evaluation dependency cone of `root_slot` across ALL
+/// `ReadDep` edges (`Interface`, `Impl`, `BaseInterface`, `BaseImpl`).
+///
+/// Any edit outside `eval_cone(obj, P)` cannot change the evaluated value of slot `P`.
+pub fn eval_cone(obj: &ResolvedObject, root_slot: &SlotPath) -> BTreeSet<SlotPath> {
+    let mut cone = BTreeSet::new();
+    let mut stack = vec![root_slot.clone()];
+    while let Some(cur) = stack.pop() {
+        if !cone.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(slot) = obj.slots.get(&cur) {
+            for dep in slot.all_deps() {
+                let target = dep.path();
+                if !cone.contains(target) {
+                    stack.push(target.clone());
+                }
+            }
+        }
+    }
+    cone
+}
+
+/// Content hash of a slot's full runtime evaluation dependency cone (`O(cone)`).
+///
+/// Identical before and after a mutation iff the evaluated value of `root_slot`
+/// is mathematically guaranteed to be identical.
+pub fn eval_cone_hash(obj: &ResolvedObject, root_slot: &SlotPath) -> Digest {
+    let cone = eval_cone(obj, root_slot);
+    let mut h = CanonicalHasher::new(b"glam:eval-cone:v1");
+    h.write_path(&root_slot.0).write_usize(cone.len());
+    for sp in &cone {
+        h.write_path(&sp.0);
+        if let Some(slot) = obj.slots.get(sp) {
+            h.write_u8(1).write_digest(slot.interface_hash().digest());
+            if let Some(ih) = slot.impl_hash() {
+                h.write_u8(1).write_digest(ih.digest());
+            } else {
+                h.write_u8(0);
+            }
+        } else {
+            h.write_u8(0);
+        }
+    }
+    h.finish()
 }

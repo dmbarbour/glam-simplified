@@ -16,12 +16,13 @@ use glam_hash::SpecHash;
 use glam_kernel::{KernelError, Term};
 
 pub use c3::{MappedSpec, linearize};
-pub use cache::{CheckCache, CheckReport, blast_radius, check_object};
+pub use cache::{CheckCache, CheckReport, blast_radius, check_object, eval_cone, eval_cone_hash};
 pub use path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
 pub use sexpr::{
-    Sexpr, SexprError, TxDocument, parse_delta_sexpr, parse_sexprs, parse_term_sexpr,
-    parse_tx_sexpr, print_resolved_object, print_resolved_slot, print_term,
+    MutantExpect, MutantSpec, Sexpr, SexprError, TxDocument, parse_delta_sexpr, parse_mutant_sexpr,
+    parse_sexprs, parse_term_sexpr, parse_tx_sexpr, print_resolved_object, print_resolved_slot,
+    print_term,
 };
 pub use spec::{
     ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode, SpecStore, base_ref,

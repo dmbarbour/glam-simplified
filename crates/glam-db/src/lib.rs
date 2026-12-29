@@ -681,4 +681,112 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn scoped_law_mutants_keep_local_cache_across_unrelated_edits_and_reject_accidental_kills() {
+        let home = temp_home("scoped_mutants");
+        let db = GlamDb::open(&home).expect("open");
+        db.init_defaults().expect("init");
+        db.create_project("scoped", None).expect("create project");
+
+        // Author an object with:
+        // - `x = 16`, `p_x.META.proof.ok` proving `x == 16`
+        // - an unrelated module `other.v = 100` + `other.META.proof.ok`
+        // - 3 well-targeted mutants: `expect-vc`, `expect-qtt`, and `AutoScoped`
+        let init_tx = glam_obj::parse_tx_sexpr(
+            r#"
+            (tx (into scoped/head) (author "test") (message "init scoped mutant suite")
+              (introduce x : U64 = 16)
+              (introduce p_x.META.proof.ok : Str =
+                (str-concat "(vc \"x_eq_16\" (goal (= " (str-from-u64 self.x) " 16)))"))
+              (introduce other.v : U64 = 100)
+              (introduce other.META.proof.ok : Str =
+                (str-concat "(vc \"other_eq_100\" (goal (= " (str-from-u64 self.other.v) " 100)))"))
+              (introduce p_x.META.mutant.exact_vc : Str =
+                "(mutant (expect-vc p_x.META.proof.ok \"x_eq_16\") (override x = 99))")
+              (introduce p_x.META.mutant.exact_qtt : Str =
+                "(mutant (expect-qtt) (override x = true))")
+              (introduce p_x.META.mutant.auto_cone : Str =
+                "(override x = 0)"))
+            "#,
+        )
+        .expect("parse init tx");
+        let c1 = db
+            .commit_delta_on_ref("scoped", "head", init_tx.delta, "test", "init")
+            .expect("commit c1");
+
+        // Cold run: all 3 mutants execute and are killed!
+        let r1 = db
+            .mutate_commit_laws(&c1, "scoped", Duration::from_millis(500))
+            .expect("mutate c1");
+        assert!(r1.all_caught(), "all 3 mutants must be killed: {r1:?}");
+        assert_eq!(r1.killed, 3);
+        assert_eq!(r1.cached, 0);
+
+        // Edit COMPLETELY UNRELATED slot `other.v` (changes whole-object `root_sh`!)
+        let unrelated_tx = glam_obj::parse_tx_sexpr(
+            r#"
+            (tx (override other.v = 200)
+                (override other.META.proof.ok =
+                  (str-concat "(vc \"other_eq_200\" (goal (= " (str-from-u64 self.other.v) " 200)))")))
+            "#,
+        )
+        .expect("parse unrelated tx");
+        let c2 = db
+            .commit_delta_on_ref(
+                "scoped",
+                "head",
+                unrelated_tx.delta,
+                "test",
+                "edit unrelated",
+            )
+            .expect("commit c2");
+        assert_ne!(c1, c2);
+
+        // Localized mutant cache keys MUST hit 100% (3/3 cached, ZERO re-execution!) despite new `root_sh`!
+        let r2 = db
+            .mutate_commit_laws(&c2, "scoped", Duration::from_millis(500))
+            .expect("mutate c2");
+        assert!(r2.all_caught());
+        assert_eq!(
+            r2.cached, 3,
+            "unrelated edit MUST NOT bust unaffected mutant cache keys: {r2:?}"
+        );
+
+        // Accidental kill protection:
+        // 1. Mutant claims `(expect-vc p_x.META.proof.ok "x_eq_16")` but actually triggers a QTT type error!
+        // 2. Mutant claims `(expect-vc p_x.META.proof.ok "wrong_vc_name")` while only `x_eq_16` fails!
+        // BOTH must be flagged as `Survived` rather than falsely claiming the intended law was tested!
+        let bad_mutants_tx = glam_obj::parse_tx_sexpr(
+            r#"
+            (tx
+              (introduce p_x.META.mutant.accidental_qtt : Str =
+                "(mutant (expect-vc p_x.META.proof.ok \"x_eq_16\") (override x = true))")
+              (introduce p_x.META.mutant.wrong_vc_name : Str =
+                "(mutant (expect-vc p_x.META.proof.ok \"nonexistent_vc\") (override x = 99))"))
+            "#,
+        )
+        .expect("parse bad mutants");
+        let c3 = db
+            .commit_delta_on_ref(
+                "scoped",
+                "head",
+                bad_mutants_tx.delta,
+                "test",
+                "add bad mutants",
+            )
+            .expect("commit c3");
+        let r3 = db
+            .mutate_commit_laws(&c3, "scoped", Duration::from_millis(500))
+            .expect("mutate c3");
+        assert!(!r3.all_caught());
+        assert_eq!(r3.killed, 3);
+        assert_eq!(r3.cached, 3, "the 3 original mutants STILL hit cache!");
+        assert_eq!(
+            r3.survived, 2,
+            "both accidental-QTT and wrong-VC mutants MUST be flagged as survived: {r3:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

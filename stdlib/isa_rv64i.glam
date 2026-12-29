@@ -453,17 +453,17 @@
   (introduce app.META.proof.hoare : (Data VCList) = (proj self.app.built vcs))
   (introduce app.META.tactic.hoare : Str = "symbolic-qfabv-rv64i")
 
-  ; REAL code-body AND ABI/ELF mutants — every single one killed by QTT or Hoare VCs!
+  ; REAL code-body AND ABI/ELF mutants — explicitly scoped to exact target VCs (O(cone) & zero accidental kills)!
   (introduce app.META.mutant.forget_restore_s0 : Str =
-    "(override rv64.epilogue_restore_s0 = (lam (1 c : (Data Rv64Cursor)) c))")
+    "(mutant (expect-vc app.META.proof.hoare \"L_exit::s0_preserved\") (override rv64.epilogue_restore_s0 = (lam (1 c : (Data Rv64Cursor)) c)))")
   (introduce app.META.mutant.leak_frame_obligation : Str =
-    "(override rv64.epilogue_restore_ra_and_sp = (lam (1 c : (Data Rv64Cursor)) c))")
+    "(mutant (expect-vc app.META.proof.hoare \"L_exit::linear_frames_balanced\") (override rv64.epilogue_restore_ra_and_sp = (lam (1 c : (Data Rv64Cursor)) c)))")
   (introduce app.META.mutant.off_by_one_return : Str =
-    "(override rv64.move_s0_to_a0 = (lam (1 c : (Data Rv64Cursor)) (match c (Data Rv64Cursor) (arm 0 (buf st path vcs) (ctor Rv64Cursor 0 () (bytes-push-u32 buf (self.rv64.enc_addi 10u32 8u32 1i32)) (record (ra (proj st ra)) (sp (proj st sp)) (s0 (proj st s0)) (t0 (proj st t0)) (a0 (self.logic.add (proj st s0) (self.logic.const 1))) (a1 (proj st a1)) (a2 (proj st a2)) (a7 (proj st a7)) (mem (proj st mem)) (open_frames (proj st open_frames))) path vcs)))))")
+    "(mutant (expect-vc app.META.proof.hoare \"L_exit::a0_equals_sum\") (override rv64.move_s0_to_a0 = (lam (1 c : (Data Rv64Cursor)) (match c (Data Rv64Cursor) (arm 0 (buf st path vcs) (ctor Rv64Cursor 0 () (bytes-push-u32 buf (self.rv64.enc_addi 10u32 8u32 1i32)) (record (ra (proj st ra)) (sp (proj st sp)) (s0 (proj st s0)) (t0 (proj st t0)) (a0 (self.logic.add (proj st s0) (self.logic.const 1))) (a1 (proj st a1)) (a2 (proj st a2)) (a7 (proj st a7)) (mem (proj st mem)) (open_frames (proj st open_frames))) path vcs))))))")
   (introduce app.META.mutant.unaligned_stack : Str =
-    "(override abi.stack_align = 12)")
+    "(mutant (expect-vc app.META.proof.hoare \"rv64_abi_align_ge16_pow2\") (override abi.stack_align = 12))")
   (introduce app.META.mutant.unaligned_elf_vaddr : Str =
-    "(override elf.base_vaddr = 0x400008)")
+    "(mutant (expect-vc elf.META.proof.layout \"elf_base_page_aligned\") (override elf.base_vaddr = 0x400008))")
 
   (introduce META.out : Dir =
     (dir_insert_dir dir_empty "bin"

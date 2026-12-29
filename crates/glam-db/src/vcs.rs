@@ -2,25 +2,27 @@
 //! incremental checking/verification/mutation backed by `cache.sqlite`, semantic diffs,
 //! pure artifact extraction, and 3-tier multi-agent OCC landing (`land_draft`).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use glam_eval::{Artifact, EvalConfig, EvalError, ObjectEvaluator, Value, std_eval_env};
 use glam_hash::{
-    ArtifactHash, CasEnvelope, ContentHash, FactHash, GoalHash, HashAlg, NodeKind, SpecHash,
+    ArtifactHash, CasEnvelope, ContentHash, Digest, FactHash, GoalHash, HashAlg, NodeKind, SpecHash,
 };
 use glam_kernel::{Env, Term};
 use glam_obj::{
-    CheckCache, CheckReport, ClauseKind, ParentEdge, ReadDep, ResolvedObject, ResolvedSlot,
-    SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, check_object,
-    parse_delta_sexpr, resolve_object,
+    CheckCache, CheckReport, ClauseKind, MutantExpect, ParentEdge, ReadDep, ResolvedObject,
+    ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, blast_radius,
+    check_object, eval_cone, eval_cone_hash, parse_mutant_sexpr, resolve_object,
 };
 use glam_verify::{
-    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, Pred, VCSet,
-    VerificationCondition, VerifyCache, VerifyReport, build_fn_log_add, is_vc_data_type,
-    package_pcc_dir, parse_vc_spec, run_law_mutations, vc_set_from_value, verify_vc_set,
+    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, Pred,
+    SolverBackend, VCSet, VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport,
+    build_fn_log_add, is_vc_data_type, package_pcc_dir, parse_vc_spec, run_law_mutations,
+    vc_set_from_value, verify_vc_set,
 };
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
@@ -132,6 +134,99 @@ pub fn match_meta_slot(path: &SlotPath, category: &str) -> Option<(Vec<String>, 
 
 /// Evaluate all declarative `*.META.proof.*` slots on `obj` into a unified `VCSet`
 /// (alongside any matching `*.META.tactic.*` guidance hints).
+/// Evaluate one specific `*.META.proof.*` slot into `vcs` (and capture any sibling `*.META.tactic.*`).
+pub fn collect_single_proof_slot_vcs(
+    obj: &ResolvedObject,
+    ev: &Arc<ObjectEvaluator>,
+    path: &SlotPath,
+    vcs: &mut VCSet,
+    tactics: &mut BTreeMap<String, String>,
+) -> Result<(), DbError> {
+    let Some(slot) = obj.slots.get(path) else {
+        return Err(DbError::ProofVerificationFailed {
+            goal: path.to_dotted(),
+            reason: format!("proof slot '{}' not found", path.to_dotted()),
+        });
+    };
+    if let Some((prefix, name)) = match_meta_slot(path, "proof") {
+        let mut tac_segs = prefix;
+        tac_segs.push("META".into());
+        tac_segs.push("tactic".into());
+        tac_segs.extend(name.split('.').map(String::from));
+        let tac_path = SlotPath(tac_segs);
+        if obj.slots.contains_key(&tac_path)
+            && let Ok(Value::Str(tac_s)) = ev.eval_slot(&tac_path)
+        {
+            tactics.insert(path.to_dotted(), tac_s);
+        }
+    }
+
+    match slot {
+        ResolvedSlot::Term {
+            contract: Term::Prop | Term::Eq { .. },
+            ..
+        } => {
+            vcs.push(VerificationCondition::new(
+                format!("qtt::{}", path.to_dotted()),
+                vec![],
+                Pred::True,
+            ));
+            Ok(())
+        }
+        ResolvedSlot::Term {
+            contract: Term::DataTy { name, .. },
+            ..
+        } if is_vc_data_type(name) => {
+            let val = ev
+                .eval_slot(path)
+                .map_err(|e| DbError::ProofVerificationFailed {
+                    goal: path.to_dotted(),
+                    reason: format!("failed evaluating typed VC proof slot: {e}"),
+                })?;
+            let parsed = vc_set_from_value(&val).map_err(|e| DbError::ProofVerificationFailed {
+                goal: path.to_dotted(),
+                reason: e,
+            })?;
+            for (_, vc) in parsed.iter() {
+                vcs.push(vc.clone());
+            }
+            Ok(())
+        }
+        ResolvedSlot::Term {
+            contract: Term::StrTy,
+            ..
+        } => {
+            let val = ev
+                .eval_slot(path)
+                .map_err(|e| DbError::ProofVerificationFailed {
+                    goal: path.to_dotted(),
+                    reason: format!("failed evaluating proof spec: {e}"),
+                })?;
+            let Value::Str(spec_src) = val else {
+                return Err(DbError::ProofVerificationFailed {
+                    goal: path.to_dotted(),
+                    reason: "proof slot did not evaluate to Str".into(),
+                });
+            };
+            let parsed =
+                parse_vc_spec(&spec_src).map_err(|e| DbError::ProofVerificationFailed {
+                    goal: path.to_dotted(),
+                    reason: e,
+                })?;
+            for (_, vc) in parsed.iter() {
+                vcs.push(vc.clone());
+            }
+            Ok(())
+        }
+        _ => Err(DbError::ProofVerificationFailed {
+            goal: path.to_dotted(),
+            reason: "META.proof.* slot must have contract VC/VCList, Str, or Prop/Eq".into(),
+        }),
+    }
+}
+
+/// Evaluate all declarative `*.META.proof.*` slots on `obj` into a unified `VCSet`
+/// (alongside any matching `*.META.tactic.*` guidance hints).
 pub fn collect_object_vcs(
     obj: &ResolvedObject,
 ) -> Result<(VCSet, BTreeMap<String, String>, usize), DbError> {
@@ -147,88 +242,12 @@ pub fn collect_object_vcs(
     let mut tactics = BTreeMap::new();
     let mut proof_slots = 0usize;
 
-    for (path, slot) in &obj.slots {
-        let Some((prefix, name)) = match_meta_slot(path, "proof") else {
+    for path in obj.slots.keys() {
+        if match_meta_slot(path, "proof").is_none() {
             continue;
-        };
+        }
         proof_slots += 1;
-        // Check for optional sibling `<prefix>.META.tactic.<name>`.
-        let mut tac_segs = prefix;
-        tac_segs.push("META".into());
-        tac_segs.push("tactic".into());
-        tac_segs.extend(name.split('.').map(String::from));
-        let tac_path = SlotPath(tac_segs);
-        if obj.slots.contains_key(&tac_path)
-            && let Ok(Value::Str(tac_s)) = ev.eval_slot(&tac_path)
-        {
-            tactics.insert(path.to_dotted(), tac_s);
-        }
-
-        match slot {
-            ResolvedSlot::Term {
-                contract: Term::Prop | Term::Eq { .. },
-                ..
-            } => {
-                // Already kernel-checked by QTT (`check_object`); record a kernel-certified VC.
-                vcs.push(VerificationCondition::new(
-                    format!("qtt::{}", path.to_dotted()),
-                    vec![],
-                    Pred::True,
-                ));
-            }
-            ResolvedSlot::Term {
-                contract: Term::DataTy { name, .. },
-                ..
-            } if is_vc_data_type(name) => {
-                // First-class typed `VC` / `VCList` data from `stdlib/logic.glam` (zero strings!).
-                let val = ev
-                    .eval_slot(path)
-                    .map_err(|e| DbError::ProofVerificationFailed {
-                        goal: path.to_dotted(),
-                        reason: format!("failed evaluating typed VC proof slot: {e}"),
-                    })?;
-                let parsed =
-                    vc_set_from_value(&val).map_err(|e| DbError::ProofVerificationFailed {
-                        goal: path.to_dotted(),
-                        reason: e,
-                    })?;
-                for (_, vc) in parsed.iter() {
-                    vcs.push(vc.clone());
-                }
-            }
-            ResolvedSlot::Term {
-                contract: Term::StrTy,
-                ..
-            } => {
-                let val = ev
-                    .eval_slot(path)
-                    .map_err(|e| DbError::ProofVerificationFailed {
-                        goal: path.to_dotted(),
-                        reason: format!("failed evaluating proof spec: {e}"),
-                    })?;
-                let Value::Str(spec_src) = val else {
-                    return Err(DbError::ProofVerificationFailed {
-                        goal: path.to_dotted(),
-                        reason: "proof slot did not evaluate to Str".into(),
-                    });
-                };
-                let parsed =
-                    parse_vc_spec(&spec_src).map_err(|e| DbError::ProofVerificationFailed {
-                        goal: path.to_dotted(),
-                        reason: e,
-                    })?;
-                for (_, vc) in parsed.iter() {
-                    vcs.push(vc.clone());
-                }
-            }
-            _ => {
-                return Err(DbError::ProofVerificationFailed {
-                    goal: path.to_dotted(),
-                    reason: "META.proof.* slot must have contract Str (S-expr VC spec) or Prop/Eq"
-                        .into(),
-                });
-            }
-        }
+        collect_single_proof_slot_vcs(obj, &ev, path, &mut vcs, &mut tactics)?;
     }
     Ok((vcs, tactics, proof_slots))
 }
@@ -855,8 +874,16 @@ impl GlamDb {
     }
 
     /// Run built-in timeout-guarded law mutation testing backed by `cache.sqlite`.
-    /// Executes all object-declared `*.META.mutant.*` declarative `SpecDelta`s speculatively
-    /// in memory against QTT `check_object` + `*.META.proof.*` (plus Scenario A mutants if present).
+    ///
+    /// Scales to `O(local blast radius)` via four mechanisms:
+    /// 1. Seeds every mutant from the base commit's `CheckCache` & `VerifyCache` (`O(1)` unchanged hits).
+    /// 2. Scopes proof evaluation strictly to declared `(expect-qtt)` / `(expect-proof ...)` /
+    ///    `(expect-vc ...)` targets, or (for unscoped deltas) ONLY proof slots whose runtime
+    ///    `eval_cone_hash` actually changed.
+    /// 3. Prevents accidental kills when `(expect-proof ...)` / `(expect-vc ...)` / `(expect-qtt)` is declared.
+    /// 4. Computes a localized per-mutant `law_hash` from ONLY the mutant's QTT blast radius and
+    ///    targeted proof `eval_cone` hashes (NEVER whole-object `root_sh`), so unrelated edits leave
+    ///    unaffected mutants at 100% cache hits.
     pub fn mutate_commit_laws(
         &self,
         commit_hash: &ContentHash,
@@ -864,13 +891,31 @@ impl GlamDb {
         per_mutant_timeout: Duration,
     ) -> Result<MutationReport, DbError> {
         let commit = self.get_commit(commit_hash)?;
-        let (base_store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
-        let obj = self.resolve_commit(commit_hash)?;
-        let align = Self::resolved_stack_align(&obj);
+        let (mut base_store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
 
-        let mut law_h = GoalHash::hasher();
-        law_h.write_digest(root_sh.digest()).write_u64(align);
-        let law_hash = GoalHash::from_digest(law_h.finish());
+        // 1. Seed base QTT `CheckCache` & `VerifyCache` so mutants only check/solve changed items!
+        let mut base_chk = CheckCache::new();
+        for f in self.backend.load_typecheck_facts()? {
+            base_chk.insert_fact(f);
+        }
+        let base_report = check_object(
+            &mut base_store,
+            &mut base_chk,
+            &default_kernel_env(),
+            root_sh,
+        )?;
+        for f in base_chk.iter_facts() {
+            let _ = self.backend.put_typecheck_fact(*f, project);
+        }
+        let obj = base_report.resolved;
+        let align = Self::resolved_stack_align(&obj);
+        let base_chk_arc = Arc::new(base_chk);
+
+        let mut base_vcache = VerifyCache::new();
+        for c in self.backend.load_verified_proof_certs()? {
+            base_vcache.insert_cert(to_verify_cert(&c));
+        }
+        let base_vcache_arc = Arc::new(base_vcache);
 
         let mut mut_cache = MutationCache::new();
         let existing: HashSet<FactHash> = self
@@ -883,6 +928,25 @@ impl GlamDb {
             })
             .collect();
 
+        // Precompute all `*.META.proof.*` slot paths and their runtime `eval_cone` + hashes!
+        let proof_paths: Vec<SlotPath> = obj
+            .slots
+            .keys()
+            .filter(|p| match_meta_slot(p, "proof").is_some())
+            .cloned()
+            .collect();
+        let base_cones: BTreeMap<SlotPath, BTreeSet<SlotPath>> = proof_paths
+            .iter()
+            .map(|p| (p.clone(), eval_cone(&obj, p)))
+            .collect();
+        let base_cone_hashes: Arc<BTreeMap<SlotPath, Digest>> = Arc::new(
+            proof_paths
+                .iter()
+                .map(|p| (p.clone(), eval_cone_hash(&obj, p)))
+                .collect(),
+        );
+        let proof_paths_arc = Arc::new(proof_paths);
+
         let ev = ObjectEvaluator::new(
             obj.clone(),
             EvalConfig {
@@ -892,88 +956,289 @@ impl GlamDb {
             },
         );
         let mut mutants: Vec<LawMutant> = Vec::new();
+        let mut mutant_law_hashes: Vec<(FactHash, GoalHash)> = Vec::new();
         let has_fn_log_add = obj.slots.contains_key(&SlotPath::single("fn_log_add"));
 
-        // 1. Collect all declarative `*.META.mutant.*` slots on the object!
+        // 2. Collect all declarative `*.META.mutant.*` slots with localized `law_hash`!
         for path in obj.slots.keys() {
-            let Some((_, mname)) = match_meta_slot(path, "mutant") else {
+            let Some((prefix, mname)) = match_meta_slot(path, "mutant") else {
                 continue;
             };
-            let Ok(Value::Str(delta_src)) = ev.eval_slot(path) else {
+            let Ok(Value::Str(spec_src)) = ev.eval_slot(path) else {
                 continue;
             };
-            let delta = parse_delta_sexpr(&delta_src).map_err(|e| {
+            let mspec = parse_mutant_sexpr(&spec_src).map_err(|e| {
                 DbError::InvalidInput(format!("invalid mutant '{}': {e}", path.to_dotted()))
             })?;
+            let delta = mspec.delta;
+            let expect = mspec.expect;
+            let delta_writes = collect_delta_writes(&delta);
+            let delta_reads = collect_delta_reads(&delta);
+            let write_set: BTreeSet<SlotPath> = delta_writes.iter().cloned().collect();
+
+            let scope_proofs: Vec<SlotPath> = match &expect {
+                MutantExpect::QttError => Vec::new(),
+                MutantExpect::ProofSlots(ps) => {
+                    for p in ps {
+                        if !obj.slots.contains_key(p) {
+                            return Err(DbError::InvalidInput(format!(
+                                "mutant '{}' targets nonexistent proof slot '{}'",
+                                path.to_dotted(),
+                                p.to_dotted()
+                            )));
+                        }
+                    }
+                    ps.clone()
+                }
+                MutantExpect::SpecificVc { proof_slot, .. } => {
+                    if !obj.slots.contains_key(proof_slot) {
+                        return Err(DbError::InvalidInput(format!(
+                            "mutant '{}' targets nonexistent proof slot '{}'",
+                            path.to_dotted(),
+                            proof_slot.to_dotted()
+                        )));
+                    }
+                    vec![proof_slot.clone()]
+                }
+                MutantExpect::AutoScoped => {
+                    let mut affected: Vec<SlotPath> = proof_paths_arc
+                        .iter()
+                        .filter(|p| {
+                            base_cones
+                                .get(*p)
+                                .is_some_and(|c| !c.is_disjoint(&write_set))
+                        })
+                        .cloned()
+                        .collect();
+                    if affected.is_empty() && !prefix.is_empty() {
+                        affected = proof_paths_arc
+                            .iter()
+                            .filter(|p| {
+                                match_meta_slot(p, "proof").is_some_and(|(pp, _)| pp == prefix)
+                            })
+                            .cloned()
+                            .collect();
+                    }
+                    affected
+                }
+            };
+
+            let local_law_hash = compute_local_mutant_law_hash(
+                &obj,
+                &delta_writes,
+                &delta_reads,
+                &expect,
+                &scope_proofs,
+                &base_cone_hashes,
+                has_fn_log_add,
+                align,
+            );
+            let mutant_id = format!("meta:{}:{spec_src}", path.to_dotted());
             let store_clone = base_store.clone();
-            let mutant_id = format!("meta:{}:{}", path.to_dotted(), delta_src);
-            mutants.push(LawMutant::new(mname, law_hash, &mutant_id, move || {
+            let chk_seed = Arc::clone(&base_chk_arc);
+            let vcache_seed = Arc::clone(&base_vcache_arc);
+            let cone_hashes = Arc::clone(&base_cone_hashes);
+            let all_proofs = Arc::clone(&proof_paths_arc);
+
+            let lm = LawMutant::new(mname, local_law_hash, &mutant_id, move || {
                 let mut st = store_clone.clone();
                 let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(root_sh));
                 child.parents.extend(delta.add_parents.iter().cloned());
                 child.clauses.extend(delta.clauses.iter().cloned());
                 let mroot = st.insert(child);
 
-                let mut chk_cache = CheckCache::new();
-                let rep = check_object(&mut st, &mut chk_cache, &default_kernel_env(), mroot)
-                    .map_err(|e| format!("killed by QTT kernel: {e}"))?;
+                // Seed QTT check from base commit's verified facts (`O(changed slots)`)!
+                let mut chk_cache = (*chk_seed).clone();
+                let chk_res = check_object(&mut st, &mut chk_cache, &default_kernel_env(), mroot);
 
-                let (mut vcs, _, _) =
-                    collect_object_vcs(&rep.resolved).map_err(|e| format!("killed: {e}"))?;
-                if has_fn_log_add {
-                    let ma = Self::resolved_stack_align(&rep.resolved);
-                    if !ma.is_power_of_two() || ma < 16 {
-                        return Err(format!("killed by ABI alignment invariant (align={ma})"));
+                match &expect {
+                    MutantExpect::QttError => match chk_res {
+                        Err(e) => Err(format!("killed by expected QTT error: {e}")),
+                        Ok(_) => Ok(()),
+                    },
+                    MutantExpect::ProofSlots(targets) => {
+                        let Ok(rep) = chk_res else {
+                            // Accidental QTT error instead of expected proof failure -> report Survived!
+                            return Ok(());
+                        };
+                        let mev = ObjectEvaluator::new(
+                            rep.resolved.clone(),
+                            EvalConfig {
+                                max_steps: 2_000_000,
+                                threads: 1,
+                                par_threshold: usize::MAX,
+                            },
+                        );
+                        let mut vcs = VCSet::new();
+                        let mut tactics = BTreeMap::new();
+                        for p in targets {
+                            if let Err(e) = collect_single_proof_slot_vcs(
+                                &rep.resolved,
+                                &mev,
+                                p,
+                                &mut vcs,
+                                &mut tactics,
+                            ) {
+                                return Err(format!("killed by proof slot {}: {e}", p.to_dotted()));
+                            }
+                        }
+                        let mut vcache = (*vcache_seed).clone();
+                        verify_vc_set(&BuiltInSymbolicSolver, &mut vcache, &vcs)
+                            .map(|_| ())
+                            .map_err(|(n, r)| format!("killed by scoped VC {n}: {r}"))
                     }
-                    let (frag, _) = build_fn_log_add(ma, FnLogAddBug::None);
-                    for (_, vc) in frag.vcs.iter() {
-                        vcs.push(vc.clone());
+                    MutantExpect::SpecificVc {
+                        proof_slot,
+                        vc_name,
+                    } => {
+                        let Ok(rep) = chk_res else {
+                            // Accidental QTT error instead of exact VC failure -> report Survived!
+                            return Ok(());
+                        };
+                        let mev = ObjectEvaluator::new(
+                            rep.resolved.clone(),
+                            EvalConfig {
+                                max_steps: 2_000_000,
+                                threads: 1,
+                                par_threshold: usize::MAX,
+                            },
+                        );
+                        let mut vcs = VCSet::new();
+                        let mut tactics = BTreeMap::new();
+                        if collect_single_proof_slot_vcs(
+                            &rep.resolved,
+                            &mev,
+                            proof_slot,
+                            &mut vcs,
+                            &mut tactics,
+                        )
+                        .is_err()
+                        {
+                            return Ok(());
+                        }
+                        let solver = BuiltInSymbolicSolver;
+                        for (gh, vc) in vcs.iter() {
+                            if vc.name != *vc_name {
+                                continue;
+                            }
+                            if vcache_seed.get_cert(gh).is_some() {
+                                return Ok(());
+                            }
+                            return match solver.solve(vc) {
+                                VerifyOutcome::Refuted { reason, .. } => Err(format!(
+                                    "killed by exact target VC {}::{}: {reason}",
+                                    proof_slot.to_dotted(),
+                                    vc_name
+                                )),
+                                VerifyOutcome::Valid(_) => Ok(()),
+                            };
+                        }
+                        Ok(())
+                    }
+                    MutantExpect::AutoScoped => {
+                        let rep = chk_res.map_err(|e| format!("killed by QTT kernel: {e}"))?;
+                        // Evaluate ONLY proof slots whose runtime `eval_cone_hash` actually changed!
+                        let changed_proofs: Vec<&SlotPath> = all_proofs
+                            .iter()
+                            .filter(|p| {
+                                cone_hashes.get(*p).copied()
+                                    != Some(eval_cone_hash(&rep.resolved, p))
+                            })
+                            .collect();
+                        let mev = ObjectEvaluator::new(
+                            rep.resolved.clone(),
+                            EvalConfig {
+                                max_steps: 2_000_000,
+                                threads: 1,
+                                par_threshold: usize::MAX,
+                            },
+                        );
+                        let mut vcs = VCSet::new();
+                        let mut tactics = BTreeMap::new();
+                        for p in changed_proofs {
+                            collect_single_proof_slot_vcs(
+                                &rep.resolved,
+                                &mev,
+                                p,
+                                &mut vcs,
+                                &mut tactics,
+                            )
+                            .map_err(|e| format!("killed: {e}"))?;
+                        }
+                        if has_fn_log_add {
+                            let ma = Self::resolved_stack_align(&rep.resolved);
+                            if ma != align {
+                                if !ma.is_power_of_two() || ma < 16 {
+                                    return Err(format!(
+                                        "killed by ABI alignment invariant (align={ma})"
+                                    ));
+                                }
+                                let (frag, _) = build_fn_log_add(ma, FnLogAddBug::None);
+                                for (_, vc) in frag.vcs.iter() {
+                                    vcs.push(vc.clone());
+                                }
+                            }
+                        }
+                        let mut vcache = (*vcache_seed).clone();
+                        verify_vc_set(&BuiltInSymbolicSolver, &mut vcache, &vcs)
+                            .map(|_| ())
+                            .map_err(|(n, r)| format!("killed by VC {n}: {r}"))
                     }
                 }
-                let mut vcache = VerifyCache::new();
-                verify_vc_set(&BuiltInSymbolicSolver, &mut vcache, &vcs)
-                    .map(|_| ())
-                    .map_err(|(n, r)| format!("killed by VC {n}: {r}"))
-            }));
+            });
+            mutant_law_hashes.push((lm.mutant_hash, local_law_hash));
+            mutants.push(lm);
         }
 
-        // 2. Include Scenario A built-in mutants when `fn_log_add` is present.
+        // 3. Include Scenario A built-in mutants when `fn_log_add` is present.
+        let mut legacy_law_h = GoalHash::hasher();
+        legacy_law_h.write_str("fn_log_add_laws").write_u64(align);
+        let legacy_law_hash = GoalHash::from_digest(legacy_law_h.finish());
         if has_fn_log_add {
-            mutants.extend([
-                LawMutant::new("forget_restore_s0", law_hash, "m1_s0", move || {
+            for lm in [
+                LawMutant::new("forget_restore_s0", legacy_law_hash, "m1_s0", move || {
                     let (frag, _) = build_fn_log_add(align, FnLogAddBug::ForgetRestoreS0);
                     let mut c = VerifyCache::new();
                     verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
                         .map(|_| ())
                         .map_err(|(n, r)| format!("{n}: {r}"))
                 }),
-                LawMutant::new("misaligned_stack_frame", law_hash, "m2_align", move || {
-                    let (frag, _) = build_fn_log_add(align, FnLogAddBug::MisalignedFrame);
-                    let mut c = VerifyCache::new();
-                    verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
-                        .map(|_| ())
-                        .map_err(|(n, r)| format!("{n}: {r}"))
-                }),
-                LawMutant::new("off_by_one_return", law_hash, "m3_ret", move || {
+                LawMutant::new(
+                    "misaligned_stack_frame",
+                    legacy_law_hash,
+                    "m2_align",
+                    move || {
+                        let (frag, _) = build_fn_log_add(align, FnLogAddBug::MisalignedFrame);
+                        let mut c = VerifyCache::new();
+                        verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
+                            .map(|_| ())
+                            .map_err(|(n, r)| format!("{n}: {r}"))
+                    },
+                ),
+                LawMutant::new("off_by_one_return", legacy_law_hash, "m3_ret", move || {
                     let (frag, _) = build_fn_log_add(align, FnLogAddBug::OffByOneReturn);
                     let mut c = VerifyCache::new();
                     verify_vc_set(&BuiltInSymbolicSolver, &mut c, &frag.vcs)
                         .map(|_| ())
                         .map_err(|(n, r)| format!("{n}: {r}"))
                 }),
-                LawMutant::new("infinite_loop_guard", law_hash, "m4_loop", || {
+                LawMutant::new("infinite_loop_guard", legacy_law_hash, "m4_loop", || {
                     loop {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }),
-            ]);
+            ] {
+                mutant_law_hashes.push((lm.mutant_hash, legacy_law_hash));
+                mutants.push(lm);
+            }
         }
 
         let report = run_law_mutations(mutants, &mut mut_cache, per_mutant_timeout);
+        let law_by_key: HashMap<FactHash, GoalHash> = mutant_law_hashes.into_iter().collect();
         for (h, outcome) in mut_cache.iter_verdicts() {
             if !existing.contains(h) {
-                self.backend
-                    .put_law_mutation(*h, law_hash, outcome, project)?;
+                let lh = law_by_key.get(h).copied().unwrap_or(legacy_law_hash);
+                self.backend.put_law_mutation(*h, lh, outcome, project)?;
             }
         }
         Ok(report)
@@ -1940,6 +2205,40 @@ fn collect_clause_writes(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Ve
     }
 }
 
+/// Collect every `SlotPath` referenced via `ReadDep` inside a `SpecDelta`'s clauses.
+fn collect_delta_reads(delta: &SpecDelta) -> Vec<SlotPath> {
+    let mut out = Vec::new();
+    collect_clause_reads(&delta.clauses, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn collect_body_reads(body: &SlotBody, out: &mut Vec<SlotPath>) {
+    match body {
+        SlotBody::Term { deps, .. } => {
+            for d in deps {
+                out.push(d.path().clone());
+            }
+        }
+        SlotBody::NestedSpec(spec) => collect_clause_reads(&spec.clauses, out),
+        SlotBody::DataDecl { .. } => {}
+    }
+}
+
+fn collect_clause_reads(clauses: &[SlotClause], out: &mut Vec<SlotPath>) {
+    for c in clauses {
+        match &c.kind {
+            ClauseKind::Abstract { .. } => {}
+            ClauseKind::Default { body, .. }
+            | ClauseKind::Introduce { body, .. }
+            | ClauseKind::Override { body, .. }
+            | ClauseKind::Replace { body, .. } => collect_body_reads(body, out),
+            ClauseKind::Extend(sub) => collect_clause_reads(&sub.clauses, out),
+        }
+    }
+}
+
 fn merge_deltas(deltas: &[SpecDelta]) -> SpecDelta {
     let mut merged = SpecDelta::default();
     for d in deltas {
@@ -2071,4 +2370,92 @@ fn build_discovery_records(
         });
     }
     records
+}
+
+/// Compute a localized `GoalHash` for one declarative mutant from ONLY:
+/// - its mutated slot(s) + immediate QTT `blast_radius`,
+/// - any slots referenced directly by the mutant delta (and their runtime `eval_cone`s),
+/// - its `MutantExpect` target specification, and
+/// - the `eval_cone_hash` of ONLY its targeted/affected `*.META.proof.*` slots.
+///
+/// Explicitly excludes whole-object `root_sh` so unrelated edits never bust mutant caches!
+#[allow(clippy::too_many_arguments)]
+fn compute_local_mutant_law_hash(
+    obj: &ResolvedObject,
+    delta_writes: &[SlotPath],
+    delta_reads: &[SlotPath],
+    expect: &MutantExpect,
+    scope_proofs: &[SlotPath],
+    base_cone_hashes: &BTreeMap<SlotPath, Digest>,
+    has_fn_log_add: bool,
+    align: u64,
+) -> GoalHash {
+    let mut h = GoalHash::hasher();
+    h.write_str("scoped_mutant_law_v1");
+
+    // 1. Expectation tag & targets
+    match expect {
+        MutantExpect::AutoScoped => {
+            h.write_u8(0);
+        }
+        MutantExpect::QttError => {
+            h.write_u8(1);
+        }
+        MutantExpect::ProofSlots(ps) => {
+            h.write_u8(2).write_usize(ps.len());
+            for p in ps {
+                h.write_path(&p.0);
+            }
+        }
+        MutantExpect::SpecificVc {
+            proof_slot,
+            vc_name,
+        } => {
+            h.write_u8(3).write_path(&proof_slot.0).write_str(vc_name);
+        }
+    }
+
+    // 2. Local QTT footprint: mutated slots + their direct QTT blast radius + mutant's own reads
+    let mut qtt_cone: BTreeSet<SlotPath> = BTreeSet::new();
+    for wp in delta_writes {
+        qtt_cone.insert(wp.clone());
+        let (if_deps, im_deps) = blast_radius(obj, wp);
+        qtt_cone.extend(if_deps);
+        qtt_cone.extend(im_deps);
+    }
+    for rp in delta_reads {
+        qtt_cone.extend(eval_cone(obj, rp));
+    }
+    h.write_usize(qtt_cone.len());
+    for sp in &qtt_cone {
+        h.write_path(&sp.0);
+        if let Some(slot) = obj.slots.get(sp) {
+            h.write_u8(1).write_digest(slot.interface_hash().digest());
+            if let Some(ih) = slot.impl_hash() {
+                h.write_u8(1).write_digest(ih.digest());
+            } else {
+                h.write_u8(0);
+            }
+        } else {
+            h.write_u8(0);
+        }
+    }
+
+    // 3. Targeted/affected proof evaluation cones ONLY (zero unrelated slots!)
+    h.write_usize(scope_proofs.len());
+    for p in scope_proofs {
+        h.write_path(&p.0);
+        if let Some(ch) = base_cone_hashes.get(p) {
+            h.write_u8(1).write_digest(*ch);
+        } else {
+            h.write_u8(0);
+        }
+    }
+
+    if has_fn_log_add && delta_writes.contains(&SlotPath::new(["abi", "stack_align"])) {
+        h.write_u8(1).write_u64(align);
+    } else {
+        h.write_u8(0);
+    }
+    GoalHash::from_digest(h.finish())
 }

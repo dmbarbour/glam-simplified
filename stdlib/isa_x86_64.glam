@@ -353,17 +353,17 @@
   (introduce app.META.proof.hoare : (Data VCList) = (proj self.app.built vcs))
   (introduce app.META.tactic.hoare : Str = "symbolic-qfabv-x86_64")
 
-  ; REAL code-body AND ABI/ELF mutants — every single one killed by QTT or Hoare VCs!
+  ; REAL code-body AND ABI/ELF mutants — explicitly scoped to exact target VCs / QTT (O(cone) & zero accidental kills)!
   (introduce app.META.mutant.forget_load_rbp : Str =
-    "(override x86.load_rbp_rsp = (lam (1 c : (Data X86Cursor)) c))")
+    "(mutant (expect-vc app.META.proof.hoare \"L_exit::rbp_preserved\") (override x86.load_rbp_rsp = (lam (1 c : (Data X86Cursor)) c)))")
   (introduce app.META.mutant.leak_stack_frame : Str =
-    "(override x86.add_rsp_u8 = (lam ((1 c : (Data X86Cursor)) (w n : U8)) c))")
+    "(mutant (expect-vc app.META.proof.hoare \"L_exit::linear_frames_balanced\") (override x86.add_rsp_u8 = (lam ((1 c : (Data X86Cursor)) (w n : U8)) c)))")
   (introduce app.META.mutant.unaligned_stack : Str =
-    "(override abi.stack_align = 12)")
+    "(mutant (expect-vc app.META.proof.hoare \"x86_abi_align_ge16_pow2\") (override abi.stack_align = 12))")
   (introduce app.META.mutant.unaligned_elf_vaddr : Str =
-    "(override elf.base_vaddr = 0x400001)")
+    "(mutant (expect-vc elf.META.proof.layout \"elf_base_page_aligned\") (override elf.base_vaddr = 0x400001))")
   (introduce app.META.mutant.wrong_exit_type : Str =
-    "(override app.exit_code = true)")
+    "(mutant (expect-qtt) (override app.exit_code = true))")
 
   (introduce META.out : Dir =
     (dir_insert_dir dir_empty "bin"
