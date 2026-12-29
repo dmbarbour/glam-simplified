@@ -1,292 +1,283 @@
 ; Phase 4 Stress Test #2: Real Executable RV64I Loops, Label Backpatching, Disjoint `memcpy`,
 ; and Overflow-Safe Binary Search Midpoint — compiled to a real Linux RV64I ELF64 executable!
 ; Inherits `std/elf64` (which inherits `std/logic`).
-(tx (author "glam-stdlib")
-    (message "Author verified executable RV64I loops with label backpatching, disjoint memcpy, and safe midpoint")
+(:tx (:author "glam-stdlib")
+     (:message "Author verified executable RV64I loops with label backpatching, disjoint memcpy, and safe midpoint")
 
-  (introduce abi.stack_align : U64 = 16)
-  (introduce loop.word_count : U64 = 4)
-  (introduce loop.step       : U64 = 1)
-  (introduce loop.back_branch_fudge : U64 = 0)
+  (:introduce abi.stack_align : :U64 = 16)
+
+  (:extend loop
+    (:introduce word_count        : :U64 = 4)
+    (:introduce step              : :U64 = 1)
+    (:introduce back_branch_fudge : :U64 = 0))
 
   ; Concrete RV64I encoders (32-bit LE)
-  (introduce rv64.enc_addi : (-> (w U32) (w U32) (w I32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w imm : I32))
-      (let (w uimm : U32) (and.u32 (cast.i32.u32 imm) 0xfffu32)
-        (or.u32 (shl.u32 uimm 20u32)
-          (or.u32 (shl.u32 rs1 15u32)
-            (or.u32 (shl.u32 rd 7u32) 0x13u32))))))
+  (:extend rv64
+    (:introduce enc_addi : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let ($uimm : :U32) (:and.u32 (:cast.i32.u32 $imm) 0xfffu32)
+          (:or.u32 (:shl.u32 $uimm 20u32)
+            (:or.u32 (:shl.u32 $rs1 15u32)
+              (:or.u32 (:shl.u32 $rd 7u32) 0x13u32))))))
 
-  (introduce rv64.enc_srli : (-> (w U32) (w U32) (w U32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w shamt : U32))
-      (or.u32 (shl.u32 (and.u32 shamt 0x3fu32) 20u32)
-        (or.u32 (shl.u32 rs1 15u32)
-          (or.u32 (shl.u32 5u32 12u32)
-            (or.u32 (shl.u32 rd 7u32) 0x13u32))))))
+    (:introduce enc_srli : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($shamt : :U32))
+        (:or.u32 (:shl.u32 (:and.u32 $shamt 0x3fu32) 20u32)
+          (:or.u32 (:shl.u32 $rs1 15u32)
+            (:or.u32 (:shl.u32 5u32 12u32)
+              (:or.u32 (:shl.u32 $rd 7u32) 0x13u32))))))
 
-  (introduce rv64.enc_add : (-> (w U32) (w U32) (w U32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w rs2 : U32))
-      (or.u32 (shl.u32 rs2 20u32)
-        (or.u32 (shl.u32 rs1 15u32)
-          (or.u32 (shl.u32 rd 7u32) 0x33u32)))))
+    (:introduce enc_add : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:or.u32 (:shl.u32 $rs2 20u32)
+          (:or.u32 (:shl.u32 $rs1 15u32)
+            (:or.u32 (:shl.u32 $rd 7u32) 0x33u32)))))
 
-  (introduce rv64.enc_sub : (-> (w U32) (w U32) (w U32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w rs2 : U32))
-      (or.u32 (shl.u32 0x20u32 25u32)
-        (or.u32 (shl.u32 rs2 20u32)
-          (or.u32 (shl.u32 rs1 15u32)
-            (or.u32 (shl.u32 rd 7u32) 0x33u32))))))
+    (:introduce enc_sub : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:or.u32 (:shl.u32 0x20u32 25u32)
+          (:or.u32 (:shl.u32 $rs2 20u32)
+            (:or.u32 (:shl.u32 $rs1 15u32)
+              (:or.u32 (:shl.u32 $rd 7u32) 0x33u32))))))
 
-  (introduce rv64.enc_sd : (-> (w U32) (w U32) (w I32) U32) =
-    (lam ((w rs2 : U32) (w rs1 : U32) (w imm : I32))
-      (let* ((w uimm : U32 (and.u32 (cast.i32.u32 imm) 0xfffu32))
-             (w hi   : U32 (and.u32 (shr.u32 uimm 5u32) 0x7fu32))
-             (w lo   : U32 (and.u32 uimm 0x1fu32)))
-        (or.u32 (shl.u32 hi 25u32)
-          (or.u32 (shl.u32 rs2 20u32)
-            (or.u32 (shl.u32 rs1 15u32)
-              (or.u32 (shl.u32 3u32 12u32)
-                (or.u32 (shl.u32 lo 7u32) 0x23u32))))))))
+    (:introduce enc_sd : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rs2 : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let* (($uimm : :U32 (:and.u32 (:cast.i32.u32 $imm) 0xfffu32))
+                ($hi   : :U32 (:and.u32 (:shr.u32 $uimm 5u32) 0x7fu32))
+                ($lo   : :U32 (:and.u32 $uimm 0x1fu32)))
+          (:or.u32 (:shl.u32 $hi 25u32)
+            (:or.u32 (:shl.u32 $rs2 20u32)
+              (:or.u32 (:shl.u32 $rs1 15u32)
+                (:or.u32 (:shl.u32 3u32 12u32)
+                  (:or.u32 (:shl.u32 $lo 7u32) 0x23u32))))))))
 
-  (introduce rv64.enc_ld : (-> (w U32) (w U32) (w I32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w imm : I32))
-      (let (w uimm : U32) (and.u32 (cast.i32.u32 imm) 0xfffu32)
-        (or.u32 (shl.u32 uimm 20u32)
-          (or.u32 (shl.u32 rs1 15u32)
-            (or.u32 (shl.u32 3u32 12u32)
-              (or.u32 (shl.u32 rd 7u32) 0x03u32)))))))
+    (:introduce enc_ld : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let ($uimm : :U32) (:and.u32 (:cast.i32.u32 $imm) 0xfffu32)
+          (:or.u32 (:shl.u32 $uimm 20u32)
+            (:or.u32 (:shl.u32 $rs1 15u32)
+              (:or.u32 (:shl.u32 3u32 12u32)
+                (:or.u32 (:shl.u32 $rd 7u32) 0x03u32)))))))
 
-  ; B-type `bne rs1, rs2, imm13` (funct3 = 1, opcode = 0x63) — supports backward negative offsets!
-  (introduce rv64.enc_bne : (-> (w U32) (w U32) (w I32) U32) =
-    (lam ((w rs1 : U32) (w rs2 : U32) (w imm : I32))
-      (let* ((w u     : U32 (cast.i32.u32 imm))
-             (w b12   : U32 (and.u32 (shr.u32 u 12u32) 1u32))
-             (w b10_5 : U32 (and.u32 (shr.u32 u 5u32) 0x3fu32))
-             (w b4_1  : U32 (and.u32 (shr.u32 u 1u32) 0xfu32))
-             (w b11   : U32 (and.u32 (shr.u32 u 11u32) 1u32)))
-        (or.u32 (shl.u32 b12 31u32)
-          (or.u32 (shl.u32 b10_5 25u32)
-            (or.u32 (shl.u32 rs2 20u32)
-              (or.u32 (shl.u32 rs1 15u32)
-                (or.u32 (shl.u32 1u32 12u32)
-                  (or.u32 (shl.u32 b4_1 8u32)
-                    (or.u32 (shl.u32 b11 7u32) 0x63u32))))))))))
+    ; B-type `bne rs1, rs2, imm13` (funct3 = 1, opcode = 0x63) — supports backward negative offsets!
+    (:introduce enc_bne : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rs1 : :U32) ($rs2 : :U32) ($imm : :I32))
+        (:let* (($u     : :U32 (:cast.i32.u32 $imm))
+                ($b12   : :U32 (:and.u32 (:shr.u32 $u 12u32) 1u32))
+                ($b10_5 : :U32 (:and.u32 (:shr.u32 $u 5u32) 0x3fu32))
+                ($b4_1  : :U32 (:and.u32 (:shr.u32 $u 1u32) 0xfu32))
+                ($b11   : :U32 (:and.u32 (:shr.u32 $u 11u32) 1u32)))
+          (:or.u32 (:shl.u32 $b12 31u32)
+            (:or.u32 (:shl.u32 $b10_5 25u32)
+              (:or.u32 (:shl.u32 $rs2 20u32)
+                (:or.u32 (:shl.u32 $rs1 15u32)
+                  (:or.u32 (:shl.u32 1u32 12u32)
+                    (:or.u32 (:shl.u32 $b4_1 8u32)
+                      (:or.u32 (:shl.u32 $b11 7u32) 0x63u32))))))))))
 
-  (introduce rv64.enc_ecall : U32 = 0x00000073u32)
+    (:introduce enc_ecall : :U32 = 0x00000073u32))
 
   ; Overflow-safe midpoint formula (`lo + ((hi - lo) >> 1)`) — paired with RV64I `sub; srli; add`!
-  (introduce bsearch.mid_expr : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w lo : (Data Expr)) (w hi : (Data Expr)))
-      (self.logic.add lo (self.logic.lshr (self.logic.sub hi lo) (self.logic.const 1)))))
+  (:introduce bsearch.mid_expr : (:-> ($ Expr) ($ Expr) Expr) =
+    (:lam (($lo : Expr) ($hi : Expr))
+      (logic.add $lo (logic.lshr (logic.sub $hi $lo) (logic.const 1)))))
 
   ; Disjointness assumption for `memcpy_words(dst, src, n)`: `[dst, dst + n*8)` strictly before `src`
-  (introduce memcpy.disjoint_assump : (-> (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
-    (lam ((w dst : (Data Expr)) (w src : (Data Expr)) (w n : (Data Expr)))
-      (let (w nbytes : (Data Expr)) (self.logic.shl n (self.logic.const 3))
-        (self.logic.and
-          (self.logic.ule dst (self.logic.add dst nbytes))
-          (self.logic.and
-            (self.logic.ule src (self.logic.add src nbytes))
-            (self.logic.ule (self.logic.add dst nbytes) src))))))
+  (:introduce memcpy.disjoint_assump : (:-> ($ Expr) ($ Expr) ($ Expr) Pred) =
+    (:lam (($dst : Expr) ($src : Expr) ($n : Expr))
+      (:let ($nbytes : Expr) (logic.shl $n (logic.const 3))
+        (logic.and
+          (logic.ule $dst (logic.add $dst $nbytes))
+          (logic.and
+            (logic.ule $src (logic.add $src $nbytes))
+            (logic.ule (logic.add $dst $nbytes) $src))))))
 
   ; Build the real executable RV64I code + exact label-backpatched backward loop + Hoare VCs!
-  ;
-  ; Program executed at `_start`:
-  ;   1. Allocate 64-byte stack frame (`sp = sp - 64`); store `src[0..4] = [10, 20, 30, 40]` at `sp+32..64`.
-  ;   2. Run real backward-branch `memcpy_words` loop copying `4` words from `src (sp+32)` to `dst (sp+0)`,
-  ;      with PC-relative `bne` offset computed dynamically from `(loop_pc - branch_pc)`!
-  ;   3. Run real backward-branch `sum_words` loop summing `dst[0..4]` into `a0` (= 100).
-  ;   4. Compute overflow-safe midpoint of `lo = 0x8000_0000_0000_0000`, `hi = 0x8000_0000_0000_0004`
-  ;      via `sub; srli 1; add`, subtract `lo` (= 2), add to `a0` (= 102).
-  ;   5. Deallocate 64-byte stack frame (`sp = sp + 64`) and Linux `SYS_exit(a0 = 102)`.
-  (introduce app.built : (Record (bytes Bytes) (vcs (Data VCList))) =
-    (let* (
-           ; Phase A: Prologue + initialize 4 source words `[10, 20, 30, 40]` at `sp+32..sp+56`
-           (w b0 : Bytes
-             (bytes-push-u32
-               (bytes-push-u32
-                 (bytes-push-u32
-                   (bytes-push-u32
-                     (bytes-push-u32
-                       (bytes-push-u32
-                         (bytes-push-u32
-                           (bytes-push-u32
-                             (bytes-push-u32 #x""
-                               (self.rv64.enc_addi 2u32 2u32 -64i32)) ; addi sp, sp, -64
-                             (self.rv64.enc_addi 5u32 0u32 10i32))    ; addi t0, x0, 10
-                           (self.rv64.enc_sd 5u32 2u32 32i32))        ; sd t0, 32(sp)
-                         (self.rv64.enc_addi 5u32 0u32 20i32))        ; addi t0, x0, 20
-                       (self.rv64.enc_sd 5u32 2u32 40i32))            ; sd t0, 40(sp)
-                     (self.rv64.enc_addi 5u32 0u32 30i32))            ; addi t0, x0, 30
-                   (self.rv64.enc_sd 5u32 2u32 48i32))                ; sd t0, 48(sp)
-                 (self.rv64.enc_addi 5u32 0u32 40i32))                ; addi t0, x0, 40
-               (self.rv64.enc_sd 5u32 2u32 56i32)))                   ; sd t0, 56(sp)
-           ; Setup memcpy registers: t1(6) = dst = sp+0, t2(7) = src = sp+32, t3(28) = rem = 4
-           (w b1 : Bytes
-             (bytes-push-u32
-               (bytes-push-u32
-                 (bytes-push-u32 b0
-                   (self.rv64.enc_addi 6u32 2u32 0i32))               ; dst = sp + 0
-                 (self.rv64.enc_addi 7u32 2u32 32i32))                ; src = sp + 32
-               (self.rv64.enc_addi 28u32 0u32 (cast.u64.i32 self.loop.word_count)))) ; rem = 4
-           ; Record exact label PC for `L_memcpy_loop`!
-           (w memcpy_loop_pc : U64 (bytes-len b1))
-           ; Loop body: ld t0, 0(src); sd t0, 0(dst); addi src, src, 8; addi dst, dst, 8; addi rem, rem, -1
-           (w b2 : Bytes
-             (bytes-push-u32
-               (bytes-push-u32
-                 (bytes-push-u32
-                   (bytes-push-u32
-                     (bytes-push-u32 b1
-                       (self.rv64.enc_ld 5u32 7u32 0i32))
-                     (self.rv64.enc_sd 5u32 6u32 0i32))
-                   (self.rv64.enc_addi 7u32 7u32 8i32))
-                 (self.rv64.enc_addi 6u32 6u32 8i32))
-               (self.rv64.enc_addi 28u32 28u32 -1i32)))
-           ; Dynamic PC-relative label backpatching for `bne t3, x0, (L_memcpy_loop - branch_pc)`!
-           (w memcpy_branch_pc : U64 (bytes-len b2))
-           (w memcpy_off_u64   : U64 (add.u64 (sub.u64 memcpy_loop_pc memcpy_branch_pc) self.loop.back_branch_fudge))
-           (w memcpy_off_i32   : I32 (cast.u64.i32 memcpy_off_u64))
-           (w b3 : Bytes
-             (bytes-push-u32 b2 (self.rv64.enc_bne 28u32 0u32 memcpy_off_i32)))
-           ; Setup sum loop over copied `dst`: a0(10) = 0, t1(6) = sp+0, t3(28) = 4
-           (w b4 : Bytes
-             (bytes-push-u32
-               (bytes-push-u32
-                 (bytes-push-u32 b3
-                   (self.rv64.enc_addi 10u32 0u32 0i32))
-                 (self.rv64.enc_addi 6u32 2u32 0i32))
-               (self.rv64.enc_addi 28u32 0u32 (cast.u64.i32 self.loop.word_count))))
-           (w sum_loop_pc : U64 (bytes-len b4))
-           (w b5 : Bytes
-             (bytes-push-u32
-               (bytes-push-u32
-                 (bytes-push-u32
-                   (bytes-push-u32 b4
-                     (self.rv64.enc_ld 5u32 6u32 0i32))
-                   (self.rv64.enc_add 10u32 10u32 5u32))
-                 (self.rv64.enc_addi 6u32 6u32 8i32))
-               (self.rv64.enc_addi 28u32 28u32 -1i32)))
-           (w sum_branch_pc : U64 (bytes-len b5))
-           (w sum_off_i32   : I32 (cast.u64.i32 (sub.u64 sum_loop_pc sum_branch_pc)))
-           (w b6 : Bytes
-             (bytes-push-u32 b5 (self.rv64.enc_bne 28u32 0u32 sum_off_i32)))
-           ; Exercise overflow-safe midpoint on `lo = -4` (`0xffff...fffc`), `hi = -0`? No,
-           ; use `lo = 0xffff...fff8` (`addi t1, x0, -8`), `hi = 0xffff...fffc` (`addi t2, x0, -4`) ->
-           ; `lo + hi` OVERFLOWS 64-bit unsigned, while `mid = lo + ((hi - lo) >> 1) = lo + 2`!
-           ; Then `a0 = a0 + (mid - lo)` = `100 + 2 = 102`!
-           (w b7 : Bytes
-             (bytes-push-u32
-               (bytes-push-u32
-                 (bytes-push-u32
-                   (bytes-push-u32
-                     (bytes-push-u32
-                       (bytes-push-u32
-                         (bytes-push-u32
-                           (bytes-push-u32
-                             (bytes-push-u32
-                               (bytes-push-u32 b6
-                                 (self.rv64.enc_addi 6u32 0u32 -8i32))  ; t1 = lo = 0xfffffffffffffff8
-                               (self.rv64.enc_addi 7u32 0u32 -4i32))    ; t2 = hi = 0xfffffffffffffffc
-                             (self.rv64.enc_sub 5u32 7u32 6u32))        ; t0 = hi - lo = 4
-                           (self.rv64.enc_srli 5u32 5u32 1u32))         ; t0 = (hi - lo) >> 1 = 2
-                         (self.rv64.enc_add 5u32 6u32 5u32))            ; t0 = mid = lo + 2
-                       (self.rv64.enc_sub 5u32 5u32 6u32))              ; t0 = mid - lo = 2
-                     (self.rv64.enc_add 10u32 10u32 5u32))              ; a0 = 100 + 2 = 102
-                   (self.rv64.enc_addi 2u32 2u32 64i32))                ; epilogue: addi sp, sp, +64
-                 (self.rv64.enc_addi 17u32 0u32 93i32))                 ; a7 = SYS_exit (93)
-               self.rv64.enc_ecall))
-           ; === Formal QF_ABV Verification Conditions ===
-           (w dst  : (Data Expr) (self.logic.sym "memcpy.dst"))
-           (w src  : (Data Expr) (self.logic.sym "memcpy.src"))
-           (w n    : (Data Expr) (self.logic.sym "memcpy.n"))
-           (w i    : (Data Expr) (self.logic.sym "memcpy.i"))
-           (w j    : (Data Expr) (self.logic.sym "memcpy.j"))
-           (w val  : (Data Expr) (self.logic.sym "memcpy.val"))
-           (w mem0 : (Data Mem)  (self.logic.init_mem "memcpy.mem"))
-           (w lo   : (Data Expr) (self.logic.sym "bsearch.lo"))
-           (w hi   : (Data Expr) (self.logic.sym "bsearch.hi"))
-           (w mid  : (Data Expr) (self.bsearch.mid_expr lo hi))
-           ; VC 1: Overflow-safe binary search midpoint for ALL 2^64 x 2^64 `(lo, hi)` pairs!
-           (w vc_mid : (Data VC)
-             (self.logic.vc "bsearch_midpoint_bounds"
-               (self.logic.pcons (self.logic.ult lo hi) self.logic.pnil)
-               (self.logic.and
-                 (self.logic.ule lo mid)
-                 (self.logic.ult mid hi))))
-           ; VC 2: Exact PC-relative backward branch backpatching (`branch_pc + sext13(off) == loop_pc`)!
-           (w sext_off : (Data Expr)
-             (self.logic.ashr (self.logic.shl (self.logic.const memcpy_off_u64) (self.logic.const 51)) (self.logic.const 51)))
-           (w vc_backpatch : (Data VC)
-             (self.logic.vc "loop_backpatch_exact"
-               self.logic.pnil
-               (self.logic.and
-                 (self.logic.aligned sext_off 2)
-                 (self.logic.and
-                   (self.logic.sle (self.logic.const 0xfffffffffffff000) sext_off)
-                   (self.logic.and
-                     (self.logic.sle sext_off (self.logic.const 4094))
-                     (self.logic.eq
-                       (self.logic.add (self.logic.const memcpy_branch_pc) sext_off)
-                       (self.logic.const memcpy_loop_pc)))))))
-           ; VC 3: Disjoint `memcpy` memory bounds + frame separation:
-           ;       storing to `dst + i*8` stays in `[dst, dst+n*8)` AND preserves `mem[src + j*8]` for ANY `j < n`!
-           (w addr_dst : (Data Expr) (self.logic.add dst (self.logic.shl i (self.logic.const 3))))
-           (w addr_src : (Data Expr) (self.logic.add src (self.logic.shl j (self.logic.const 3))))
-           (w mem1     : (Data Mem)  (self.logic.store mem0 addr_dst val))
-           (w vc_memcpy_sep : (Data VC)
-             (self.logic.vc "memcpy_bounds_and_disjoint_src"
-               (self.logic.pcons (self.logic.ule n (self.logic.const 1024))
-                 (self.logic.pcons (self.logic.ult i n)
-                   (self.logic.pcons (self.logic.ult j n)
-                     (self.logic.pcons (self.memcpy.disjoint_assump dst src n)
-                       self.logic.pnil))))
-               (self.logic.and
-                 (self.logic.ule dst addr_dst)
-                 (self.logic.and
-                   (self.logic.ult addr_dst (self.logic.add dst (self.logic.shl n (self.logic.const 3))))
-                   (self.logic.eq
-                     (self.logic.select mem1 addr_src)
-                     (self.logic.select mem0 addr_src))))))
-           ; VC 4: Loop termination variant `rem = n - i` strictly decreases on every back-edge!
-           (w rem_before : (Data Expr) (self.logic.sub n i))
-           (w rem_after  : (Data Expr) (self.logic.sub n (self.logic.add i (self.logic.const self.loop.step))))
-           (w vc_variant : (Data VC)
-             (self.logic.vc "memcpy_loop_variant_decreases"
-               (self.logic.pcons (self.logic.ult i n)
-                 (self.logic.pcons (self.logic.ule n (self.logic.const 1024))
-                   self.logic.pnil))
-               (self.logic.ult rem_after rem_before))))
-      (record
-        (bytes b7)
-        (vcs (self.logic.vcons vc_mid
-               (self.logic.vcons vc_backpatch
-                 (self.logic.vcons vc_memcpy_sep
-                   (self.logic.vcons vc_variant self.logic.vnil))))))))
+  (:extend app
+    (:introduce built : (:Record (bytes :Bytes) (vcs ^VCList)) =
+      (:let* (
+             ; Phase A: Prologue + initialize 4 source words `[10, 20, 30, 40]` at `sp+32..sp+56`
+             ($b0 : :Bytes
+               (:bytes-push-u32
+                 (:bytes-push-u32
+                   (:bytes-push-u32
+                     (:bytes-push-u32
+                       (:bytes-push-u32
+                         (:bytes-push-u32
+                           (:bytes-push-u32
+                             (:bytes-push-u32
+                               (:bytes-push-u32 #x""
+                                 (^rv64.enc_addi 2u32 2u32 -64i32))
+                               (^rv64.enc_addi 5u32 0u32 10i32))
+                             (^rv64.enc_sd 5u32 2u32 32i32))
+                           (^rv64.enc_addi 5u32 0u32 20i32))
+                         (^rv64.enc_sd 5u32 2u32 40i32))
+                       (^rv64.enc_addi 5u32 0u32 30i32))
+                     (^rv64.enc_sd 5u32 2u32 48i32))
+                   (^rv64.enc_addi 5u32 0u32 40i32))
+                 (^rv64.enc_sd 5u32 2u32 56i32)))
+             ; Setup memcpy registers: t1(6) = dst = sp+0, t2(7) = src = sp+32, t3(28) = rem = 4
+             ($b1 : :Bytes
+               (:bytes-push-u32
+                 (:bytes-push-u32
+                   (:bytes-push-u32 $b0
+                     (^rv64.enc_addi 6u32 2u32 0i32))
+                   (^rv64.enc_addi 7u32 2u32 32i32))
+                 (^rv64.enc_addi 28u32 0u32 (:cast.u64.i32 ^loop.word_count))))
+             ; Record exact label PC for `L_memcpy_loop`!
+             ($memcpy_loop_pc : :U64 (:bytes-len $b1))
+             ; Loop body: ld t0, 0(src); sd t0, 0(dst); addi src, src, 8; addi dst, dst, 8; addi rem, rem, -1
+             ($b2 : :Bytes
+               (:bytes-push-u32
+                 (:bytes-push-u32
+                   (:bytes-push-u32
+                     (:bytes-push-u32
+                       (:bytes-push-u32 $b1
+                         (^rv64.enc_ld 5u32 7u32 0i32))
+                       (^rv64.enc_sd 5u32 6u32 0i32))
+                     (^rv64.enc_addi 7u32 7u32 8i32))
+                   (^rv64.enc_addi 6u32 6u32 8i32))
+                 (^rv64.enc_addi 28u32 28u32 -1i32)))
+             ; Dynamic PC-relative label backpatching for `bne t3, x0, (L_memcpy_loop - branch_pc)`!
+             ($memcpy_branch_pc : :U64 (:bytes-len $b2))
+             ($memcpy_off_u64   : :U64 (:add.u64 (:sub.u64 $memcpy_loop_pc $memcpy_branch_pc) ^loop.back_branch_fudge))
+             ($memcpy_off_i32   : :I32 (:cast.u64.i32 $memcpy_off_u64))
+             ($b3 : :Bytes
+               (:bytes-push-u32 $b2 (^rv64.enc_bne 28u32 0u32 $memcpy_off_i32)))
+             ; Setup sum loop over copied `dst`: a0(10) = 0, t1(6) = sp+0, t3(28) = 4
+             ($b4 : :Bytes
+               (:bytes-push-u32
+                 (:bytes-push-u32
+                   (:bytes-push-u32 $b3
+                     (^rv64.enc_addi 10u32 0u32 0i32))
+                   (^rv64.enc_addi 6u32 2u32 0i32))
+                 (^rv64.enc_addi 28u32 0u32 (:cast.u64.i32 ^loop.word_count))))
+             ($sum_loop_pc : :U64 (:bytes-len $b4))
+             ($b5 : :Bytes
+               (:bytes-push-u32
+                 (:bytes-push-u32
+                   (:bytes-push-u32
+                     (:bytes-push-u32 $b4
+                       (^rv64.enc_ld 5u32 6u32 0i32))
+                     (^rv64.enc_add 10u32 10u32 5u32))
+                   (^rv64.enc_addi 6u32 6u32 8i32))
+                 (^rv64.enc_addi 28u32 28u32 -1i32)))
+             ($sum_branch_pc : :U64 (:bytes-len $b5))
+             ($sum_off_i32   : :I32 (:cast.u64.i32 (:sub.u64 $sum_loop_pc $sum_branch_pc)))
+             ($b6 : :Bytes
+               (:bytes-push-u32 $b5 (^rv64.enc_bne 28u32 0u32 $sum_off_i32)))
+             ; Exercise overflow-safe midpoint on `lo = -8`, `hi = -4` (`lo + hi` wraps unsigned 64-bit!)
+             ($b7 : :Bytes
+               (:bytes-push-u32
+                 (:bytes-push-u32
+                   (:bytes-push-u32
+                     (:bytes-push-u32
+                       (:bytes-push-u32
+                         (:bytes-push-u32
+                           (:bytes-push-u32
+                             (:bytes-push-u32
+                               (:bytes-push-u32
+                                 (:bytes-push-u32 $b6
+                                   (^rv64.enc_addi 6u32 0u32 -8i32))
+                                 (^rv64.enc_addi 7u32 0u32 -4i32))
+                               (^rv64.enc_sub 5u32 7u32 6u32))
+                             (^rv64.enc_srli 5u32 5u32 1u32))
+                           (^rv64.enc_add 5u32 6u32 5u32))
+                         (^rv64.enc_sub 5u32 5u32 6u32))
+                       (^rv64.enc_add 10u32 10u32 5u32))
+                     (^rv64.enc_addi 2u32 2u32 64i32))
+                   (^rv64.enc_addi 17u32 0u32 93i32))
+                 ^rv64.enc_ecall))
+             ; === Formal QF_ABV Verification Conditions ===
+             ($dst  : ^Expr (^logic.sym "memcpy.dst"))
+             ($src  : ^Expr (^logic.sym "memcpy.src"))
+             ($n    : ^Expr (^logic.sym "memcpy.n"))
+             ($i    : ^Expr (^logic.sym "memcpy.i"))
+             ($j    : ^Expr (^logic.sym "memcpy.j"))
+             ($val  : ^Expr (^logic.sym "memcpy.val"))
+             ($mem0 : ^Mem  (^logic.init_mem "memcpy.mem"))
+             ($lo   : ^Expr (^logic.sym "bsearch.lo"))
+             ($hi   : ^Expr (^logic.sym "bsearch.hi"))
+             ($mid  : ^Expr (^bsearch.mid_expr $lo $hi))
+             ; VC 1: Overflow-safe binary search midpoint for ALL 2^64 x 2^64 `(lo, hi)` pairs!
+             ($vc_mid : ^VC
+               (^logic.vc "bsearch_midpoint_bounds"
+                 (^logic.pcons (^logic.ult $lo $hi) ^logic.pnil)
+                 (^logic.and
+                   (^logic.ule $lo $mid)
+                   (^logic.ult $mid $hi))))
+             ; VC 2: Exact PC-relative backward branch backpatching (`branch_pc + sext13(off) == loop_pc`)!
+             ($sext_off : ^Expr
+               (^logic.ashr (^logic.shl (^logic.const $memcpy_off_u64) (^logic.const 51)) (^logic.const 51)))
+             ($vc_backpatch : ^VC
+               (^logic.vc "loop_backpatch_exact"
+                 ^logic.pnil
+                 (^logic.and
+                   (^logic.aligned $sext_off 2)
+                   (^logic.and
+                     (^logic.sle (^logic.const 0xfffffffffffff000) $sext_off)
+                     (^logic.and
+                       (^logic.sle $sext_off (^logic.const 4094))
+                       (^logic.eq
+                         (^logic.add (^logic.const $memcpy_branch_pc) $sext_off)
+                         (^logic.const $memcpy_loop_pc)))))))
+             ; VC 3: Disjoint `memcpy` memory bounds + frame separation!
+             ($addr_dst : ^Expr (^logic.add $dst (^logic.shl $i (^logic.const 3))))
+             ($addr_src : ^Expr (^logic.add $src (^logic.shl $j (^logic.const 3))))
+             ($mem1     : ^Mem  (^logic.store $mem0 $addr_dst $val))
+             ($vc_memcpy_sep : ^VC
+               (^logic.vc "memcpy_bounds_and_disjoint_src"
+                 (^logic.pcons (^logic.ule $n (^logic.const 1024))
+                   (^logic.pcons (^logic.ult $i $n)
+                     (^logic.pcons (^logic.ult $j $n)
+                       (^logic.pcons (^memcpy.disjoint_assump $dst $src $n)
+                         ^logic.pnil))))
+                 (^logic.and
+                   (^logic.ule $dst $addr_dst)
+                   (^logic.and
+                     (^logic.ult $addr_dst (^logic.add $dst (^logic.shl $n (^logic.const 3))))
+                     (^logic.eq
+                       (^logic.select $mem1 $addr_src)
+                       (^logic.select $mem0 $addr_src))))))
+             ; VC 4: Loop termination variant `rem = n - i` strictly decreases on every back-edge!
+             ($rem_before : ^Expr (^logic.sub $n $i))
+             ($rem_after  : ^Expr (^logic.sub $n (^logic.add $i (^logic.const ^loop.step))))
+             ($vc_variant : ^VC
+               (^logic.vc "memcpy_loop_variant_decreases"
+                 (^logic.pcons (^logic.ult $i $n)
+                   (^logic.pcons (^logic.ule $n (^logic.const 1024))
+                     ^logic.pnil))
+                 (^logic.ult $rem_after $rem_before))))
+        (:record
+          (bytes $b7)
+          (vcs (^logic.vcons $vc_mid
+                 (^logic.vcons $vc_backpatch
+                   (^logic.vcons $vc_memcpy_sep
+                     (^logic.vcons $vc_variant ^logic.vnil))))))))
+
+    (:introduce META.proof.loops : ^VCList = (:proj built vcs))
+    (:introduce META.tactic.loops : :Str = "lrat-qfabv-rv64-loops")
+
+    ; Explicit scoped mutants catching all 4 classic loop/overflow/backpatching/aliasing bugs!
+    (:introduce META.mutant.buggy_midpoint_overflow : :Str =
+      "(:mutant (:expect-vc app.META.proof.loops \"bsearch_midpoint_bounds\") (:override bsearch.mid_expr = (:lam (($lo : Expr) ($hi : Expr)) (logic.lshr (logic.add $lo $hi) (logic.const 1)))))")
+
+    (:introduce META.mutant.off_by_four_backpatch : :Str =
+      "(:mutant (:expect-vc app.META.proof.loops \"loop_backpatch_exact\") (:override loop.back_branch_fudge = 4))")
+
+    (:introduce META.mutant.overlapping_memcpy_alias : :Str =
+      "(:mutant (:expect-vc app.META.proof.loops \"memcpy_bounds_and_disjoint_src\") (:override memcpy.disjoint_assump = (:lam (($dst : Expr) ($src : Expr) ($n : Expr)) logic.true)))")
+
+    (:introduce META.mutant.stuck_loop_no_increment : :Str =
+      "(:mutant (:expect-vc app.META.proof.loops \"memcpy_loop_variant_decreases\") (:override loop.step = 0))"))
 
   ; Bind into inherited `std/elf64`
-  (override elf.e_machine : U16 = 243u16)
-  (override elf.payload   : Bytes = (proj self.app.built bytes))
+  (:override elf.e_machine : :U16 = 243u16)
+  (:override elf.payload   : :Bytes = (:proj app.built bytes))
 
-  (introduce app.META.proof.loops : (Data VCList) = (proj self.app.built vcs))
-  (introduce app.META.tactic.loops : Str = "lrat-qfabv-rv64-loops")
+  (:introduce META.out : :Dir =
+    (:dir_insert_dir :dir_empty "bin"
+      (:dir_insert_blob :dir_empty "loops_rv64i" elf.binary)))
 
-  ; Explicit scoped mutants catching all 4 classic loop/overflow/backpatching/aliasing bugs!
-  (introduce app.META.mutant.buggy_midpoint_overflow : Str =
-    "(mutant (expect-vc app.META.proof.loops \"bsearch_midpoint_bounds\") (override bsearch.mid_expr = (lam ((w lo : (Data Expr)) (w hi : (Data Expr))) (self.logic.lshr (self.logic.add lo hi) (self.logic.const 1)))))")
-
-  (introduce app.META.mutant.off_by_four_backpatch : Str =
-    "(mutant (expect-vc app.META.proof.loops \"loop_backpatch_exact\") (override loop.back_branch_fudge = 4))")
-
-  (introduce app.META.mutant.overlapping_memcpy_alias : Str =
-    "(mutant (expect-vc app.META.proof.loops \"memcpy_bounds_and_disjoint_src\") (override memcpy.disjoint_assump = (lam ((w dst : (Data Expr)) (w src : (Data Expr)) (w n : (Data Expr))) self.logic.true)))")
-
-  (introduce app.META.mutant.stuck_loop_no_increment : Str =
-    "(mutant (expect-vc app.META.proof.loops \"memcpy_loop_variant_decreases\") (override loop.step = 0))")
-
-  (introduce META.out : Dir =
-    (dir_insert_dir dir_empty "bin"
-      (dir_insert_blob dir_empty "loops_rv64i" self.elf.binary)))
-
-  (override META.doc.summary =
+  (:override META.doc.summary =
     "Verified executable RV64I loops with dynamic label backpatching, disjoint memcpy, and overflow-safe midpoint"))

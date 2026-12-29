@@ -69,7 +69,7 @@ fn init_std_logic(home: &Path, root: &Path) -> String {
     let logic_spec = run_glam(home, &["query", "spec-hash", "std_logic/head"])
         .trim()
         .to_string();
-    format!("(add-parent @{logic_spec})")
+    format!("(:add-parent @{logic_spec})")
 }
 
 #[test]
@@ -202,7 +202,7 @@ fn stress_test_2_executable_rv64i_loops_backpatching_and_midpoint() {
     let elf64_spec = run_glam(&home, &["query", "spec-hash", "std_elf64/head"])
         .trim()
         .to_string();
-    let inherit_elf64 = format!("(add-parent @{elf64_spec})");
+    let inherit_elf64 = format!("(:add-parent @{elf64_spec})");
 
     run_glam(&home, &["project", "new", "loops_rv64"]);
     run_glam(

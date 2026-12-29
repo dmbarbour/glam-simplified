@@ -1,68 +1,71 @@
 # `glam` AI-Native Authoring Surface & Object-Level Verification Specs
 
-This document locks in Design Session 2: the canonical AI-native authoring & transaction format, automatic read-footprint inference, and the reserved `META` metadata/verification namespace.
+This document specifies `glam`'s canonical, context-free S-expression authoring & viewing surface (`glam tx`, `glam view --src`), QTT-encoded local sigils, automatic read-footprint inference, and the reserved `META` sandbox.
 
 ---
 
-## 1. Canonical Authoring & Viewing Surface (`glam tx` & `glam view --src`)
+## 1. Context-Free Sigil Grammar (`glam tx` & `glam view --src`)
 
-Rather than editing text files parsed from scratch, AI agents (and humans) interact with `$GLAM_HOME` via structured transactions and lossless canonical projections:
+Every token in `glam`'s canonical S-expression IR is **100% context-independent**: an AI agent or parser knows whether any atom is a builtin, local binder (with its exact QTT multiplicity), `final` slot, `prior` slot, enclosing-scope reference, or content hash from the token alone—eliminating keyword collisions and local-vs-slot shadowing bugs permanently.
 
-### S-Expression Transaction & Source IR
-- **Why canonical S-expressions for authoring/viewing:**
-  - ~3–5x fewer tokens per AST node than JSON ASTs (preserving AI context budgets).
-  - Zero operator-precedence ambiguity and zero whitespace sensitivity; trivial zero-dependency recursive-descent parser (~150–250 LOC).
-  - **100% explicit & context-independent:** explicit `0`/`1`/`ω` multiplicities, explicit `self.<path>` vs. `@base.<path>`, explicit `PathMap`/`EdgeMap` rules, and explicit 6-form verbs (`abstract`, `default`, `introduce`, `override`, `extend`, `replace`).
-  - **Named local binders** in the authoring/viewing surface elaborate deterministically to alpha-invariant de Bruijn indices inside `glam-kernel` (preventing off-by-one index errors on edits).
-  - **Lossless round-trip:** `glam view --src <ref> [<slot>]` renders any stored `SpecNode` or slot back into canonical S-expr form.
-- **Minimal explicit linear-threading sugar:**
-  - A 1-to-1 desugaring form `(seq (&c) (op1 a b) (op2 x))` expands directly to nested linear bindings `(let (1 c) (op1 c a b) (let (1 c) (op2 c x) c))`—keeping linearity explicit while eliminating boilerplate noise.
-- **Illustrative transaction (`glam tx`):**
-  ```lisp
-  (tx (into main/wip/agent-1)
-      (expect-base <commit-hash>)
-      (message "tighten prologue alignment")
-    (override abi.stack_align = 32)
-    (introduce fn_add
-      : (1 c : Cursor) (ω a : Reg5) (ω b : Reg5) -> Cursor
-      = (seq (&c)
-          (self.rv64.emit_add a b)
-          (self.rv64.emit_ret))))
-  ```
-- **Structured Machine Diagnostics (`--json`):**
-  - `glam check`, `glam verify`, `glam mutate`, `glam diff`, `glam query`, and `glam land` support `--json` emitting deterministic machine-readable records (exact `SlotPath`, expected vs. inferred QTT type/multiplicity, failing VC SMT-LIB2 & counterexample, and 3-way Tier 3 conflict diffs).
+| Token Form | Namespace / Semantics | Shadowing Rule |
+|---|---|---|
+| `:name` | Builtin keyword, type, or `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:with`, `:U64`, `:add.u64`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:tx`) | Reserved (future builtins can never collide with user slots) |
+| `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)** | **Shadowing forbidden** |
+| `!name` | Local variable, **linear (`1` / `Usage::One`)** | **Shadowing allowed** — ergonomic linear cursor rebinding (`!c` → `!c`); QTT guarantees the outer `!c` must be consumed by the RHS (zero silent leaks) |
+| `~name` | Local variable, **erased (`0` / `Usage::Zero`)** (types / proofs) | **Shadowing forbidden** |
+| `.` | Current prefix-object itself (`final`, `depth = 0`, `path = []`) — e.g. open self-type inside `:data` | Object slot |
+| `foo`, `a.b` | **`final`** slot at current prefix (`depth = 0`) | Object slot |
+| `_foo`, `_a.b` | **`prior`** layer of slot at current prefix (`depth = 0`) | Prior C3 / sequential override layer |
+| `^foo`, `^^foo` | **`final`** slot `1, 2, ...` enclosing prefix levels up (`depth = 1, 2, ...`) | Relative lexical depth (1 segment = 1 `^`) |
+| `^_foo`, `^^_foo` | **`prior`** layer `1, 2, ...` enclosing prefix levels up | Relative lexical depth |
+| `@<64-hex>` | Content-addressed `SpecHash` reference | Global content address |
+| `#x"..."`, `"..."` | Hex `Bytes` literal, UTF-8 `Str` literal | Literals |
+| `42`, `7u32`, `-8i32` | Typed numeric literals (`U64` default, or `u8`/`u16`/`u32`/`u64`/`i8`/`i16`/`i32`/`i64` suffix) | Literals |
+
+### Illustrative Transaction (`glam tx`)
+```lisp
+(:tx (:into main/wip/agent-1)
+     (:expect-base <commit-hash>)
+     (:message "open struct + linear cursor step")
+  (:extend rv64
+    (:struct State
+      (ra : ^^Expr)
+      (sp : ^^Expr)
+      (mem : ^^Mem))
+
+    (:data Cursor ()
+      (MkCursor (! :Bytes) ($ ^State) ($ ^^PredList) ($ ^^VCList)))
+
+    (:introduce alloc_frame : (:-> (! Cursor) Cursor) =
+      (:lam (!c : Cursor)
+        (:match !c Cursor
+          (:arm MkCursor (!buf $st $path $vcs)
+            (:let ($new_sp : ^Expr) (^logic.sub (:proj $st sp) (^logic.const ^abi.stack_align))
+              (:let ($st2 : State) (:with State $st (sp $new_sp))
+                (:let !buf (:bytes-push-u32 !buf (enc_addi 2u32 2u32 -16i32))
+                  (:ctor Cursor.MkCursor !buf $st2 $path $vcs))))))))))
+```
+
+### Linear Threading Sugar (`:seq`)
+`(:seq (!c : Cursor) (op1 $a) (op2 $b))` desugars 1-to-1 into nested linear rebindings:
+`(:let (!c : Cursor) (op1 !c $a) (:let (!c : Cursor) (op2 !c $b) !c))`.
 
 ---
 
-## 2. Automatic `Interface` Footprints + Explicit `Impl` Unfolding
+## 2. Automatic `Interface` Footprints + Explicit `:unfold`
 
-Read dependencies (`ReadDep`) are **never duplicated redundantly** in authoring syntax:
-- **Opaque by default (automatic):** Every `self.<p>` reference in a slot body automatically records `ReadDep::Interface(p)`, and every `@base.<p>` reference automatically records `ReadDep::BaseInterface(p)`.
-- **Transparent on explicit opt-in:** Taking a concrete `ImplHash` dependency (e.g., for cross-slot constant folding or proving a brand-new property over an unmodified upstream fragment) is marked explicitly in the term via `(unfold self.<p>)` / `(unfold @base.<p>)`, which automatically records `ReadDep::Impl(p)` / `ReadDep::BaseImpl(p)`.
-- **Payoff:** Zero manual dependency boilerplate, zero risk of forgotten `ReadDep`s, and `O(1)` opaque caching enforced by construction.
+- Every `final` slot reference (`foo`, `^bar`) automatically records `ReadDep::Interface { depth, path }`; every `prior` reference (`_foo`, `^_bar`) records `ReadDep::PriorInterface { depth, path }`.
+- Transparent `ImplHash` dependencies are opted into explicitly with `(:unfold foo)` / `(:unfold _foo)`, recording `ReadDep::Impl` / `ReadDep::PriorImpl`.
+- Struct/data type references (`$st : Rv64State`, `(:with Rv64State ...)`, `(:ctor Expr.Add ...)`) record schema dependencies automatically so extending or retracting fields/variants invalidates only dependent slots.
 
 ---
 
-## 3. Reserved `META` Sandbox for System-Recognized Metadata & Verification
+## 3. Reserved `META` Sandbox
 
-To ensure future tool/compiler conventions can **never collide** with user slot names, all system-recognized metadata, documentation, views, artifacts, verification obligations, tactics, and law-mutation suites live exclusively under a single reserved path segment: **`META`**.
-
-### Per-Slot Attached Sub-Namespace (`<slot>.META.*`)
-Leveraging the implicit terminal `""` leaf marker in `PathMap`:
-- `foo` (`["foo", ""]`) — the concrete definition itself.
-- `foo.META.doc.summary`, `foo.META.doc.tags` — documentation (indexed by `discovery_index`).
-- `foo.META.view.html` — object-defined sandboxed HTML/view projection.
-- `foo.META.proof.<name>` — erased (`0`) `Prop` / `VCSet` verification obligation checked by `glam verify`.
-- `foo.META.tactic.<name>` — optional deterministic proof-guidance hint (Tier 3 reproducible discovery; overridable without altering `foo`'s `ImplHash` or binary `ArtifactHash`).
-- `foo.META.mutant.<name>` — declarative `SpecDelta` mutation tested speculatively by `glam mutate` (verifying that at least one declared `*.META.proof.*` or kernel typecheck rejects it under `per_mutant_timeout_s`, cached by `(goal_hash, mutant_spec_hash)`).
-
-### Object-Root System Conventions (`META.*`)
-- `META.doc.*`, `META.view.*` — object-level documentation and default views.
-- `META.out` — conventional `Lazy Dir` artifact root evaluated purely by `glam extract`.
-- `META.user.cli.*`, `META.user.view.*`, `META.user.shell.*` — user-profile configuration slots inside `<user>/head` (strictly excluded from pure `check`/`verify`/`extract`/`export`).
-
-### Composability with `PathMap` & Absolute Control
-- Directory moves (`["foo"] -> Some(["bar"])`) automatically move `foo` together with `foo.META.*` (docs, views, proofs, tactics, and mutants).
-- Leaf-exact rules (`["foo", ""] -> Some(["bar", ""])`) move only the definition while leaving `foo.META.*` untouched.
-- A single `PathMap` rule (`["META"] -> None` or `["META"] -> Some(["upstream_meta"])`) cleanly isolates or redirects all system metadata on an inheritance edge.
-- Downstream users retain full Absolute Control to `override` a tactic, `introduce` brand-new `*.META.proof.*` properties, or `extend` law-mutation suites without editing upstream objects.
+All system-recognized metadata, docs, views, artifacts, verification proofs, tactics, and scoped law mutants live under the reserved `META` segment:
+- `<slot>.META.doc.{summary,tags}`, `<slot>.META.view.html`
+- `<slot>.META.proof.<name>` (`(Data VCList)` / `Prop` / `Eq` / legacy `Str`)
+- `<slot>.META.tactic.<name>`
+- `<slot>.META.mutant.<name>`: `(:mutant [(:expect-qtt) | (:expect-proof <slot>...) | (:expect-vc <slot> "<vc-name>")] <delta>...)`
+- Object-root `META.out` (`Dir`/`Bytes`) and user-only `META.user.*`.

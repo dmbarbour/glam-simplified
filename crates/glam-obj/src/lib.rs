@@ -1,7 +1,8 @@
-//! `glam-obj` — Unified open-object specifications, deterministic structured paths,
-//! `PathMap` (`mount`/`remap`), late-bound `inherit self.*`, C3 linearization,
-//! 6-form conflict lattice with cooperative `base` layer chaining and `SpecDelta`
-//! parent edits, and `InterfaceHash`/`ImplHash` incremental QTT verification caching.
+//! `glam-obj` — Unified open prefix-object specifications, deterministic structured paths,
+//! greedy `PathMap` / split `EdgeMap`, relative lexical `depth`, late-bound prototype/data/struct
+//! inheritance, C3 linearization, 7-form conflict lattice (including symmetric non-monotonic
+//! `Remove` / `RemoveTree`), cooperative `prior` chaining, open `:data` / `:struct` schemas
+//! with `:with`, and `InterfaceHash`/`ImplHash` incremental QTT verification caching.
 
 pub mod c3;
 pub mod cache;
@@ -17,7 +18,7 @@ use glam_kernel::{KernelError, Term};
 
 pub use c3::{MappedSpec, linearize};
 pub use cache::{CheckCache, CheckReport, blast_radius, check_object, eval_cone, eval_cone_hash};
-pub use path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
+pub use path::{EdgeMap, ForbiddenPath, GlobalSlotRef, PathMap, SlotPath, parse_slot_symbol};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
 pub use sexpr::{
     MutantExpect, MutantSpec, Sexpr, SexprError, TxDocument, parse_delta_sexpr, parse_mutant_sexpr,
@@ -25,10 +26,11 @@ pub use sexpr::{
     print_term,
 };
 pub use spec::{
-    ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode, SpecStore, base_ref,
+    ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode, SpecStore,
+    prior_ref,
 };
 
-/// Object linearization, conflict, and elaboration errors.
+/// Object linearization, conflict, schema, and elaboration errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjError {
     UnknownSpec(SpecHash),
@@ -48,17 +50,27 @@ pub enum ObjError {
         second: SpecHash,
     },
     OverrideUndefined(SlotPath),
-    BaseUndefined(SlotPath),
+    PriorUndefined(SlotPath),
+    RemoveUndefined(SlotPath),
     OverrideContractMismatch {
         path: SlotPath,
         expected: Box<Term>,
         found: Box<Term>,
     },
-    ExtendNonObject(SlotPath),
-    DiamondOverrideConflict {
+    DiamondConflict {
         path: SlotPath,
         first: SpecHash,
         second: SpecHash,
+    },
+    NotADataSchema(SlotPath),
+    NotAStructSchema(SlotPath),
+    UnknownCtor {
+        data: SlotPath,
+        ctor: String,
+    },
+    UnknownField {
+        schema: SlotPath,
+        field: String,
     },
     MissingDependency {
         from: SlotPath,
@@ -104,7 +116,7 @@ mod tests {
                     contract: Term::u64_ty(),
                     body: SlotBody::term(
                         Term::app(Term::Global("fn_report".into()), Term::u64_val(i)),
-                        vec![ReadDep::Interface(SlotPath::single("fn_report"))],
+                        vec![ReadDep::interface(SlotPath::single("fn_report"))],
                     ),
                 },
             ));
@@ -125,7 +137,7 @@ mod tests {
                         Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(42)),
                         vec![],
                     ),
-                    uses_base: false,
+                    uses_prior: false,
                 },
             ));
         let fast_h = store.insert(mod_fast);
@@ -136,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn cooperative_base_diamond_chains_values_and_caches_per_layer() {
+    fn cooperative_prior_diamond_chains_values_and_caches_per_layer() {
         let mut store = SpecStore::new();
         let mut cache = CheckCache::new();
         let mut env = Env::new();
@@ -155,7 +167,7 @@ mod tests {
             },
         )));
 
-        // Layer 1 (ModCycles): `exec_add = \x -> wrap_cycles (@base.exec_add x)`
+        // Layer 1 (ModCycles): `exec_add = \x -> wrap_cycles (@prior.exec_add x)`
         let mod_cycles = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(rv64_base))
@@ -169,17 +181,17 @@ mod tests {
                                 Term::u64_ty(),
                                 Term::app(
                                     Term::Global("wrap_cycles".into()),
-                                    Term::app(base_ref(&step), Term::Var(0)),
+                                    Term::app(prior_ref(&step), Term::Var(0)),
                                 ),
                             ),
-                            vec![ReadDep::BaseInterface(step.clone())],
+                            vec![ReadDep::prior_interface(step.clone())],
                         ),
-                        uses_base: true,
+                        uses_prior: true,
                     },
                 )),
         );
 
-        // Layer 2 (ModCryptoTaint): `exec_add = \x -> wrap_taint (@base.exec_add x)`
+        // Layer 2 (ModCryptoTaint): `exec_add = \x -> wrap_taint (@prior.exec_add x)`
         let mod_taint = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(rv64_base))
@@ -193,17 +205,16 @@ mod tests {
                                 Term::u64_ty(),
                                 Term::app(
                                     Term::Global("wrap_taint".into()),
-                                    Term::app(base_ref(&step), Term::Var(0)),
+                                    Term::app(prior_ref(&step), Term::Var(0)),
                                 ),
                             ),
-                            vec![ReadDep::BaseInterface(step.clone())],
+                            vec![ReadDep::prior_interface(step.clone())],
                         ),
-                        uses_base: true,
+                        uses_prior: true,
                     },
                 )),
         );
 
-        // Diamond `[ModCryptoTaint, ModCycles]` -> C3 order `[D, ModCryptoTaint, ModCycles, RV64Base]`.
         let diamond = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(mod_taint))
@@ -211,22 +222,17 @@ mod tests {
         );
 
         let report = check_object(&mut store, &mut cache, &env, diamond)
-            .expect("cooperative base diamond checks cleanly");
+            .expect("cooperative prior diamond checks cleanly");
         assert_eq!(report.checked_slots, 3);
         assert_eq!(report.cached_slots, 0);
 
-        // Verify the elaborated telescope typechecks AND reduces in exact C3 order:
-        // `exec_add 7` == `wrap_taint (wrap_cycles 7)`!
         let elab = report.resolved.slots[&step]
             .elaborate_term(&step)
             .expect("term");
         check(&env, &elab, &u64_fn).expect("elaborated Let-telescope typechecks in glam-kernel");
 
-        // Reduce `elab 7` with transparent `wrap_cycles` / `wrap_taint` markers to prove exact order!
         let applied = Term::app(elab, Term::u64_val(7));
         let reduced = whnf(&env, &applied, 256).expect("whnf");
-        // Since `wrap_taint` is opaque, WHNF gives `wrap_taint (let b0 = \x->x in let b1 = ... in b1 7)`;
-        // verify the outer head is `wrap_taint` and inner argument reduces to `wrap_cycles 7`!
         let Term::App {
             fun: outer_f,
             arg: outer_arg,
@@ -249,7 +255,7 @@ mod tests {
             Term::u64_val(7)
         );
 
-        // Per-layer caching check: changing ONLY layer 2 (`ModCryptoTaint` v2) reuses layers 0 and 1!
+        // Per-layer caching check: changing ONLY layer 2 reuses layers 0 and 1!
         let mod_taint_v2 = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(rv64_base))
@@ -265,13 +271,13 @@ mod tests {
                                     Term::Global("wrap_taint".into()),
                                     Term::app(
                                         Term::Global("wrap_taint".into()),
-                                        Term::app(base_ref(&step), Term::Var(0)),
+                                        Term::app(prior_ref(&step), Term::Var(0)),
                                     ),
                                 ),
                             ),
-                            vec![ReadDep::BaseInterface(step.clone())],
+                            vec![ReadDep::prior_interface(step.clone())],
                         ),
-                        uses_base: true,
+                        uses_prior: true,
                     },
                 )),
         );
@@ -284,11 +290,17 @@ mod tests {
         assert_eq!(r2.checked_slots, 1);
         assert_eq!(r2.cached_slots, 2);
 
-        // Mounted cooperative base chain (`mount cpu0 = diamond`) rewrites `@base.exec_add` -> `@base.cpu0.exec_add`!
+        // Mounted cooperative prior chain (`mount cpu0 = diamond`, keeping ambient `wrap_*` unmounted)
+        // rewrites `@prior.exec_add` -> `@prior.cpu0.exec_add`!
+        let mount_cpu0 = EdgeMap::unified(
+            PathMap::mount(["cpu0"])
+                .with_prefix_rule(["wrap_cycles"], Some(["wrap_cycles"]))
+                .with_prefix_rule(["wrap_taint"], Some(["wrap_taint"])),
+        );
         let mounted =
-            store.insert(SpecNode::new().with_parent(ParentEdge::mount(diamond, ["cpu0"])));
-        let rm =
-            check_object(&mut store, &mut cache, &env, mounted).expect("mounted base chain checks");
+            store.insert(SpecNode::new().with_parent(ParentEdge::mapped(diamond, mount_cpu0)));
+        let rm = check_object(&mut store, &mut cache, &env, mounted)
+            .expect("mounted prior chain checks");
         let mounted_step = SlotPath::new(["cpu0", "exec_add"]);
         let mounted_elab = rm.resolved.slots[&mounted_step]
             .elaborate_term(&mounted_step)
@@ -297,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn scenario_b_diamond_late_bound_op_proto_and_spec_delta_parent_edit() {
+    fn scenario_b_unified_prefix_late_bound_op_proto_and_parent_edit() {
         let mut store = SpecStore::new();
         let mut cache = CheckCache::new();
         let env = Env::new();
@@ -310,93 +322,82 @@ mod tests {
             },
         )));
 
-        let op_proto = SpecNode::new().with_clause(SlotClause::new(
-            SlotPath::single("encode"),
-            ClauseKind::Abstract {
-                contract: Term::u64_ty(),
-            },
-        ));
-        let op_add = SpecNode::new()
-            .with_parent(ParentEdge::late_bound(SlotPath::single("OpProto")))
-            .with_clause(SlotClause::new(
-                SlotPath::single("encode"),
-                ClauseKind::Override {
-                    contract: None,
-                    body: SlotBody::term(Term::u64_val(0x33), vec![]),
-                    uses_base: false,
-                },
-            ));
+        // Unified prefix-object hierarchy: `OpProto.encode` via flat dotted path AND
+        // `Op.ADD` inheriting `^^OpProto` (depth=2 from `Op.ADD`) via `Extend`!
         let rv64_base = store.insert(
             SpecNode::new()
                 .with_clause(SlotClause::new(
-                    SlotPath::single("OpProto"),
-                    ClauseKind::Introduce {
-                        contract: Term::Type(0),
-                        body: SlotBody::NestedSpec(op_proto),
+                    SlotPath::new(["OpProto", "encode"]),
+                    ClauseKind::Abstract {
+                        contract: Term::u64_ty(),
+                        deps: vec![],
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::single("Op_ADD"),
-                    ClauseKind::Introduce {
-                        contract: Term::Type(0),
-                        body: SlotBody::NestedSpec(op_add),
-                    },
+                    SlotPath::new(["Op", "ADD"]),
+                    ClauseKind::Extend(SpecDelta {
+                        add_parents: vec![ParentEdge::late_bound_at(
+                            2,
+                            SlotPath::single("OpProto"),
+                        )],
+                        clauses: vec![SlotClause::new(
+                            SlotPath::single("encode"),
+                            ClauseKind::Override {
+                                contract: None,
+                                body: SlotBody::term(Term::u64_val(0x33), vec![]),
+                                uses_prior: false,
+                            },
+                        )],
+                        ..Default::default()
+                    }),
                 )),
         );
 
+        // `ModCycles` extends `OpProto` with `cycle_cost` AND overrides `Op.ADD.cycle_cost` using a FLAT dotted path!
         let mod_cycles = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(rv64_base))
                 .with_clause(SlotClause::new(
-                    SlotPath::single("OpProto"),
-                    ClauseKind::Extend(SpecDelta {
-                        clauses: vec![SlotClause::new(
-                            SlotPath::single("cycle_cost"),
-                            ClauseKind::Abstract {
-                                contract: Term::u64_ty(),
-                            },
-                        )],
-                        ..Default::default()
-                    }),
+                    SlotPath::new(["OpProto", "cycle_cost"]),
+                    ClauseKind::Abstract {
+                        contract: Term::u64_ty(),
+                        deps: vec![],
+                    },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::single("Op_ADD"),
-                    ClauseKind::Extend(SpecDelta {
-                        clauses: vec![SlotClause::new(
-                            SlotPath::single("cycle_cost"),
-                            ClauseKind::Override {
-                                contract: None,
-                                body: SlotBody::term(Term::u64_val(1), vec![]),
-                                uses_base: false,
-                            },
-                        )],
-                        ..Default::default()
-                    }),
+                    SlotPath::new(["Op", "ADD", "cycle_cost"]),
+                    ClauseKind::Override {
+                        contract: None,
+                        body: SlotBody::term(Term::u64_val(1), vec![]),
+                        uses_prior: false,
+                    },
                 )),
         );
 
-        let op_czero = SpecNode::new()
-            .with_parent(ParentEdge::late_bound(SlotPath::single("OpProto")))
-            .with_clause(SlotClause::new(
-                SlotPath::single("encode"),
-                ClauseKind::Override {
-                    contract: None,
-                    body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
-                    uses_base: false,
-                },
-            ));
+        // `ModTaint` adds `Op.CZERO_EQZ` inheriting `^^OpProto` and adds static `comm_mixin` onto `Op.ADD`!
         let mod_taint = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(rv64_base))
                 .with_clause(SlotClause::new(
-                    SlotPath::single("Op_CZERO_EQZ"),
-                    ClauseKind::Introduce {
-                        contract: Term::Type(0),
-                        body: SlotBody::NestedSpec(op_czero),
-                    },
+                    SlotPath::new(["Op", "CZERO_EQZ"]),
+                    ClauseKind::Extend(SpecDelta {
+                        add_parents: vec![ParentEdge::late_bound_at(
+                            2,
+                            SlotPath::single("OpProto"),
+                        )],
+                        clauses: vec![SlotClause::new(
+                            SlotPath::single("encode"),
+                            ClauseKind::Override {
+                                contract: None,
+                                body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
+                                uses_prior: false,
+                            },
+                        )],
+                        ..Default::default()
+                    }),
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::single("Op_ADD"),
+                    SlotPath::new(["Op", "ADD"]),
                     ClauseKind::Extend(SpecDelta {
                         add_parents: vec![ParentEdge::static_parent(comm_mixin)],
                         ..Default::default()
@@ -411,30 +412,35 @@ mod tests {
         );
 
         let report = check_object(&mut store, &mut cache, &env, mod_secure_fast)
-            .expect("diamond resolves cleanly");
+            .expect("unified prefix diamond resolves cleanly");
         assert!(
             report
                 .resolved
                 .unfulfilled_abstracts
-                .contains(&SlotPath::new(["Op_CZERO_EQZ", "cycle_cost"]))
+                .contains(&SlotPath::new(["Op", "CZERO_EQZ", "cycle_cost"]))
         );
-        let ResolvedSlot::NestedObject {
-            object: add_obj, ..
-        } = &report.resolved.slots[&SlotPath::single("Op_ADD")]
-        else {
-            panic!("expected nested object Op_ADD");
-        };
-        assert!(add_obj.slots.contains_key(&SlotPath::single("cycle_cost")));
         assert!(
-            add_obj
+            report
+                .resolved
                 .slots
-                .contains_key(&SlotPath::single("is_commutative"))
+                .contains_key(&SlotPath::new(["Op", "ADD", "cycle_cost"]))
         );
-        assert!(add_obj.unfulfilled_abstracts.is_empty());
+        assert!(report.resolved.slots.contains_key(&SlotPath::new([
+            "Op",
+            "ADD",
+            "is_commutative"
+        ])));
+        assert!(
+            !report
+                .resolved
+                .unfulfilled_abstracts
+                .iter()
+                .any(|p| p.starts_with(&SlotPath::new(["Op", "ADD"])))
+        );
     }
 
     #[test]
-    fn conflict_lattice_rules_ambiguity_diamond_default_base_and_contract_replace() {
+    fn conflict_lattice_rules_including_symmetric_remove_reintroduce_and_sequential() {
         let mut store = SpecStore::new();
         let x = SlotPath::single("x");
 
@@ -472,7 +478,7 @@ mod tests {
         assert!(res.slots.contains_key(&x));
         assert!(res.slots.contains_key(&SlotPath::single("b_x")));
 
-        // 2. Competing non-`base` diamond overrides -> DiamondOverrideConflict; `replace` resolves.
+        // 2. Competing non-`prior` diamond overrides -> DiamondConflict; `replace` OR `remove` resolves!
         let ov1 = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(a))
@@ -481,7 +487,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::u64_val(10), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 )),
         );
@@ -493,7 +499,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::u64_val(20), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 )),
         );
@@ -504,10 +510,10 @@ mod tests {
         );
         assert!(matches!(
             resolve_object(&mut store, diamond_conflict),
-            Err(ObjError::DiamondOverrideConflict { .. })
+            Err(ObjError::DiamondConflict { .. })
         ));
 
-        let diamond_resolved = store.insert(
+        let diamond_resolved_replace = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(ov1))
                 .with_parent(ParentEdge::static_parent(ov2))
@@ -519,14 +525,139 @@ mod tests {
                     },
                 )),
         );
-        let r = resolve_object(&mut store, diamond_resolved).expect("replace resolves diamond");
-        assert_eq!(r.slots[&x].top_term(), Some(&Term::u64_val(30)));
+        assert_eq!(
+            resolve_object(&mut store, diamond_resolved_replace)
+                .unwrap()
+                .slots[&x]
+                .top_term(),
+            Some(&Term::u64_val(30))
+        );
 
-        // 3. `default` yields to `override` regardless of inheritance order `[def, ov]` vs `[ov, def]`.
+        // Descendant `Remove` acts like `Replace` against its own conflicting ancestors!
+        let diamond_resolved_remove = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(ov1))
+                .with_parent(ParentEdge::static_parent(ov2))
+                .with_clause(SlotClause::new(x.clone(), ClauseKind::Remove)),
+        );
+        assert!(
+            !resolve_object(&mut store, diamond_resolved_remove)
+                .expect("descendant remove resolves diamond")
+                .slots
+                .contains_key(&x)
+        );
+
+        // 3. Symmetric diamond conflict: `Left(override x)` vs `Right(remove x)` conflicts in BOTH orders!
+        let rem1 = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(a))
+                .with_clause(SlotClause::new(x.clone(), ClauseKind::Remove)),
+        );
+        let rem2 = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(a))
+                .with_clause(SlotClause::new(x.clone(), ClauseKind::Remove))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("rem2_marker"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(2), vec![]),
+                    },
+                )),
+        );
+        let ov_then_rem = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(ov1))
+                .with_parent(ParentEdge::static_parent(rem1)),
+        );
+        let rem_then_ov = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(rem1))
+                .with_parent(ParentEdge::static_parent(ov1)),
+        );
+        assert!(matches!(
+            resolve_object(&mut store, ov_then_rem),
+            Err(ObjError::DiamondConflict { .. })
+        ));
+        assert!(matches!(
+            resolve_object(&mut store, rem_then_ov),
+            Err(ObjError::DiamondConflict { .. })
+        ));
+
+        // 4. Idempotent diamond `Remove` vs `Remove` merges cleanly!
+        let rem_both = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(rem1))
+                .with_parent(ParentEdge::static_parent(rem2)),
+        );
+        assert!(
+            !resolve_object(&mut store, rem_both)
+                .expect("sibling remove+remove merges idempotently")
+                .slots
+                .contains_key(&x)
+        );
+
+        // 5. Re-`introduce` after descendant `Remove` succeeds cleanly (even changing type)!
+        let reintro = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(rem1))
+                .with_clause(SlotClause::new(
+                    x.clone(),
+                    ClauseKind::Introduce {
+                        contract: Term::BoolTy,
+                        body: SlotBody::term(Term::BoolVal(true), vec![]),
+                    },
+                )),
+        );
+        assert_eq!(
+            resolve_object(&mut store, reintro)
+                .expect("re-introduce after remove")
+                .slots[&x]
+                .top_term(),
+            Some(&Term::BoolVal(true))
+        );
+
+        // 6. Sequential non-`prior` overrides inside ONE `SpecNode` do NOT self-collide!
+        let seq_spec = store.insert(
+            SpecNode::new()
+                .with_clause(SlotClause::new(
+                    x.clone(),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(1), vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    x.clone(),
+                    ClauseKind::Override {
+                        contract: None,
+                        body: SlotBody::term(Term::u64_val(2), vec![]),
+                        uses_prior: false,
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    x.clone(),
+                    ClauseKind::Override {
+                        contract: None,
+                        body: SlotBody::term(Term::u64_val(3), vec![]),
+                        uses_prior: false,
+                    },
+                )),
+        );
+        assert_eq!(
+            resolve_object(&mut store, seq_spec)
+                .expect("sequential same-spec overrides work")
+                .slots[&x]
+                .top_term(),
+            Some(&Term::u64_val(3))
+        );
+
+        // 7. `default` yields to `override` regardless of inheritance order `[def, ov]` vs `[ov, def]`.
         let abs_base = store.insert(SpecNode::new().with_clause(SlotClause::new(
             x.clone(),
             ClauseKind::Abstract {
                 contract: Term::u64_ty(),
+                deps: vec![],
             },
         )));
         let br_def = store.insert(
@@ -548,7 +679,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::u64_val(200), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 )),
         );
@@ -571,25 +702,25 @@ mod tests {
             Some(&Term::u64_val(200))
         );
 
-        // 4. `uses_base: true` on purely `abstract` slot -> BaseUndefined.
-        let bad_base = store.insert(
+        // 8. `uses_prior: true` on purely `abstract` slot -> PriorUndefined.
+        let bad_prior = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(abs_base))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(base_ref(&x), vec![]),
-                        uses_base: true,
+                        body: SlotBody::term(prior_ref(&x), vec![]),
+                        uses_prior: true,
                     },
                 )),
         );
         assert!(matches!(
-            resolve_object(&mut store, bad_base),
-            Err(ObjError::BaseUndefined(_))
+            resolve_object(&mut store, bad_prior),
+            Err(ObjError::PriorUndefined(_))
         ));
 
-        // 5. `override` changing contract -> OverrideContractMismatch; `replace` succeeds & flags `contract_replaced`.
+        // 9. `override` changing contract -> OverrideContractMismatch; `replace` succeeds & flags `contract_replaced`.
         let bad_contract_ov = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(a))
@@ -598,7 +729,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: Some(Term::BoolTy),
                         body: SlotBody::term(Term::BoolVal(true), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 )),
         );
@@ -629,6 +760,110 @@ mod tests {
     }
 
     #[test]
+    fn diamond_open_data_and_struct_inheritance_and_mounted_contract_remapping() {
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let env = Env::new();
+
+        // 1. Diamond inheritance of open `:data` AND open `:struct`!
+        let base_doc = parse_tx_sexpr(
+            r#"
+            (:tx
+              (:data Expr ()
+                (Const ($ :U64))
+                (Add ($ .) ($ .)))
+              (:struct State
+                (sp : ^Expr))
+              (:introduce set_sp : (:-> ($ State) ($ Expr) State) =
+                (:lam (($st : State) ($v : Expr))
+                  (:with State $st (sp $v)))))
+            "#,
+        )
+        .expect("parse base");
+        let base_h = store.insert(SpecNode {
+            parents: vec![],
+            clauses: base_doc.delta.clauses,
+        });
+
+        // Branch A: adds `Expr.Div` + `State.cycles`
+        let branch_a_doc = parse_delta_sexpr(
+            r#"
+            (:extend Expr (:introduce Div : (:ctor ($ .) ($ .))))
+            (:extend State (:introduce cycles : (:field :U64)))
+            "#,
+        )
+        .expect("parse branch A");
+        let branch_a = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(base_h)],
+            clauses: branch_a_doc.clauses,
+        });
+
+        // Branch B: adds `Expr.Mod` + `State.taint`
+        let branch_b_doc = parse_delta_sexpr(
+            r#"
+            (:extend Expr (:introduce Mod : (:ctor ($ .) ($ .))))
+            (:extend State (:introduce taint : (:field :Bool)))
+            "#,
+        )
+        .expect("parse branch B");
+        let branch_b = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(base_h)],
+            clauses: branch_b_doc.clauses,
+        });
+
+        // Diamond Join + NEW inherited `FullExpr` inheriting `[LeftExpr, RightExpr]` over `Expr`!
+        let join_doc = parse_delta_sexpr(
+            r#"
+            (:extend LeftExpr (:add-parent ^Expr) (:introduce Neg : (:ctor ($ .))))
+            (:extend RightExpr (:add-parent ^Expr) (:introduce Shl : (:ctor ($ .) ($ .))))
+            (:extend JoinExpr (:add-parent ^LeftExpr) (:add-parent ^RightExpr))
+            (:introduce sample_join : JoinExpr =
+              (:ctor JoinExpr.Shl
+                (:ctor JoinExpr.Neg (:ctor JoinExpr.Div (:ctor JoinExpr.Const 8) (:ctor JoinExpr.Const 2)))
+                (:ctor JoinExpr.Mod (:ctor JoinExpr.Const 5) (:ctor JoinExpr.Const 3))))
+            (:introduce sample_state : State =
+              (set_sp
+                (:record (cycles 10) (sp (:ctor Expr.Const 0)) (taint :true))
+                (:ctor Expr.Const 42)))
+            "#,
+        )
+        .expect("parse join");
+        let join_h = store.insert(SpecNode {
+            parents: vec![
+                ParentEdge::static_parent(branch_a),
+                ParentEdge::static_parent(branch_b),
+            ],
+            clauses: join_doc.clauses,
+        });
+
+        let rep = check_object(&mut store, &mut cache, &env, join_h)
+            .expect("diamond open data/struct + multi-parent data inheritance checks cleanly!");
+        let ResolvedSlot::DataDecl { ctors, .. } =
+            &rep.resolved.slots[&SlotPath::single("JoinExpr")]
+        else {
+            panic!("expected JoinExpr");
+        };
+        let names: Vec<&str> = ctors.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Add", "Const", "Div", "Mod", "Neg", "Shl"]);
+
+        // 2. Mount the entire `join_h` under `m.*` (`EdgeMap::mount(["m"])`) — tests BUG #1 fix
+        //    (contracts, `:data` field types, `:struct` field types, `:ctor`, and `:with` ALL remap cleanly!).
+        let mounted_h = store.insert(SpecNode::new().with_parent(ParentEdge::mount(join_h, ["m"])));
+        let mrep = check_object(&mut store, &mut cache, &env, mounted_h)
+            .expect("mounted object with open data/struct contracts and :with checks cleanly!");
+        assert!(
+            mrep.resolved
+                .slots
+                .contains_key(&SlotPath::new(["m", "JoinExpr"]))
+        );
+        assert!(
+            mrep.resolved
+                .slots
+                .contains_key(&SlotPath::new(["m", "sample_state"]))
+        );
+    }
+
+    #[test]
     fn mount_isolates_multiple_instances_and_top_level_bind_propagates_shared_lib() {
         let mut store = SpecStore::new();
         let mut cache = CheckCache::new();
@@ -655,6 +890,7 @@ mod tests {
                     SlotPath::new(["std", "memcpy"]),
                     ClauseKind::Abstract {
                         contract: Term::u64_ty(),
+                        deps: vec![],
                     },
                 ))
                 .with_clause(SlotClause::new(
@@ -663,7 +899,7 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("std.memcpy".into()),
-                            vec![ReadDep::Interface(SlotPath::new(["std", "memcpy"]))],
+                            vec![ReadDep::interface(SlotPath::new(["std", "memcpy"]))],
                         ),
                     },
                 )),
@@ -691,8 +927,6 @@ mod tests {
 
     #[test]
     fn greedy_path_map_leaf_marker_composition_and_canonical_pruning() {
-        // 1. Directory move moves BOTH `foo` AND `foo.doc.summary`;
-        //    leaf-exact move moves ONLY `foo` leaving `foo.doc.summary` intact!
         let dir_move = PathMap::identity().with_prefix_rule(["foo"], Some(["bar"]));
         assert_eq!(
             dir_move.apply_leaf(&SlotPath::single("foo")).unwrap(),
@@ -717,7 +951,6 @@ mod tests {
             SlotPath::new(["foo", "doc", "summary"])
         );
 
-        // 2. Canonical algebraic identities for C3 diamond deduplication:
         assert_eq!(
             PathMap::mount(["a"]).compose(&PathMap::mount(["b"])),
             PathMap::mount(["a", "b"])
@@ -727,8 +960,6 @@ mod tests {
             PathMap::identity()
         );
 
-        // 3. Exhaustive composition soundness check: `(outer ∘ inner)(p) == outer(inner(p))`
-        //    across mounts, selective lifts, leaf-exact overrides, strips, and `None` forbids!
         let inner = PathMap::mount(["a"])
             .with_prefix_rule(["lift"], Some(["host"]))
             .with_leaf_rule(&SlotPath::single("secret"), None);
@@ -762,7 +993,6 @@ mod tests {
             assert_eq!(via_comp, direct, "composition mismatch on path {p}");
         }
 
-        // 4. Well-formedness check rejects stripping `""` from a leaf rule.
         let mut bad = std::collections::BTreeMap::new();
         bad.insert(vec!["foo".into(), "".into()], Some(vec!["bar".into()]));
         assert!(PathMap::from_rules(bad).is_err());
@@ -777,7 +1007,6 @@ mod tests {
         let pair_u64 = Term::arrow(Usage::Many, Term::u64_ty(), u64_fn.clone());
         env.insert_opaque("combine_u64", pair_u64);
 
-        // Parent A: `foo = 10`, `bar = foo` (reads `foo` via self)
         let a = store.insert(
             SpecNode::new()
                 .with_clause(SlotClause::new(
@@ -793,13 +1022,12 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("foo".into()),
-                            vec![ReadDep::Impl(SlotPath::single("foo"))],
+                            vec![ReadDep::impl_dep(SlotPath::single("foo"))],
                         ),
                     },
                 )),
         );
 
-        // Parent B: `foo = 20`, `baz = foo` (reads `foo` via self)
         let b = store.insert(
             SpecNode::new()
                 .with_clause(SlotClause::new(
@@ -815,14 +1043,12 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("foo".into()),
-                            vec![ReadDep::Impl(SlotPath::single("foo"))],
+                            vec![ReadDep::impl_dep(SlotPath::single("foo"))],
                         ),
                     },
                 )),
         );
 
-        // Host mounts A -> `a.*` & B -> `b.*` for definitions, while redirecting BOTH A and B's
-        // internal references to `foo` -> host `foo` (combining `a.foo` and `b.foo` with ZERO cycle!).
         let combined = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::split_mapped(
@@ -848,8 +1074,8 @@ mod tests {
                                 Term::Global("b.foo".into()),
                             ),
                             vec![
-                                ReadDep::Impl(SlotPath::new(["a", "foo"])),
-                                ReadDep::Impl(SlotPath::new(["b", "foo"])),
+                                ReadDep::impl_dep(SlotPath::new(["a", "foo"])),
+                                ReadDep::impl_dep(SlotPath::new(["b", "foo"])),
                             ],
                         ),
                     },
@@ -867,8 +1093,6 @@ mod tests {
             Some(&Term::Global("foo".into()))
         );
 
-        // Asymmetric Read-Only Firewall: plugin allowed to READ `abi.align` (`refs`),
-        // FORBIDDEN from DEFINING/OVERRIDING `abi.*` (`defs: ["abi"] -> None`)!
         let host_abi = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::new(["abi", "align"]),
             ClauseKind::Introduce {
@@ -882,7 +1106,7 @@ mod tests {
                 contract: Term::u64_ty(),
                 body: SlotBody::term(
                     Term::Global("abi.align".into()),
-                    vec![ReadDep::Interface(SlotPath::new(["abi", "align"]))],
+                    vec![ReadDep::interface(SlotPath::new(["abi", "align"]))],
                 ),
             },
         )));
@@ -891,7 +1115,7 @@ mod tests {
             ClauseKind::Override {
                 contract: None,
                 body: SlotBody::term(Term::u64_val(999), vec![]),
-                uses_base: false,
+                uses_prior: false,
             },
         )));
         let bad_reader_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
@@ -900,7 +1124,7 @@ mod tests {
                 contract: Term::u64_ty(),
                 body: SlotBody::term(
                     Term::Global("secret.key".into()),
-                    vec![ReadDep::Interface(SlotPath::new(["secret", "key"]))],
+                    vec![ReadDep::interface(SlotPath::new(["secret", "key"]))],
                 ),
             },
         )));
@@ -910,7 +1134,6 @@ mod tests {
             .with_prefix_rule(["abi"], Some(["abi"]))
             .forbid_prefix(["secret"]);
 
-        // Good plugin reads `abi.align` -> PASSES!
         let ok_sys = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(host_abi))
@@ -923,7 +1146,6 @@ mod tests {
         check_object(&mut store, &mut cache, &env, ok_sys)
             .expect("read-only plugin reading abi.align passes");
 
-        // Bad plugin attempting to define/override `abi.align` -> ForbiddenPath ("define")!
         let bad_write_sys = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(host_abi))
@@ -938,7 +1160,6 @@ mod tests {
             Err(ObjError::ForbiddenPath { role: "define", .. })
         ));
 
-        // Bad plugin attempting to read `secret.key` -> ForbiddenPath ("reference")!
         let bad_read_sys = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(host_abi))

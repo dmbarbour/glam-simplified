@@ -12,7 +12,7 @@ use glam_hash::ContentHash;
 use glam_kernel::{IntKind, PrimOp, Term, Usage};
 use glam_obj::{
     ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode,
-    SpecStore, base_ref,
+    SpecStore, prior_ref,
 };
 
 use crate::backend::{StorageBackend, now_unix_s};
@@ -42,22 +42,28 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
         },
     )));
 
-    let op_proto = SpecNode::new().with_clause(SlotClause::new(
-        SlotPath::single("encode"),
-        ClauseKind::Abstract {
-            contract: u64_ty.clone(),
-        },
-    ));
-    let op_add = SpecNode::new()
-        .with_parent(ParentEdge::late_bound(SlotPath::single("OpProto")))
-        .with_clause(SlotClause::new(
+    let op_proto_delta = SpecDelta {
+        clauses: vec![SlotClause::new(
+            SlotPath::single("encode"),
+            ClauseKind::Abstract {
+                contract: u64_ty.clone(),
+                deps: vec![],
+            },
+        )],
+        ..Default::default()
+    };
+    let op_add_delta = SpecDelta {
+        add_parents: vec![ParentEdge::late_bound_at(1, SlotPath::single("OpProto"))],
+        clauses: vec![SlotClause::new(
             SlotPath::single("encode"),
             ClauseKind::Override {
                 contract: None,
                 body: SlotBody::term(Term::u64_val(0x33), vec![]),
-                uses_base: false,
+                uses_prior: false,
             },
-        ));
+        )],
+        ..Default::default()
+    };
 
     // Live computed `META.doc.summary` and `META.view.html` referencing `abi.stack_align`!
     let align_str = Term::prim(
@@ -75,7 +81,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
         str_concat(
             Term::StrVal(
                 "<section><h2>RV64I Verified Assembly</h2>\
-                 <p>Composes <code>ModCycles</code> + <code>ModCryptoTaint</code> via cooperative <code>@base</code> chaining and proves <code>fn_log_add</code> under BV64 Hoare logic.</p>\
+                 <p>Composes <code>ModCycles</code> + <code>ModCryptoTaint</code> via cooperative <code>prior</code> chaining and proves <code>fn_log_add</code> under BV64 Hoare logic.</p>\
                  <ul><li><strong>ABI</strong>: active <code>abi.stack_align = "
                     .into(),
             ),
@@ -178,7 +184,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     contract: Term::StrTy,
                     body: SlotBody::term(
                         align_proof_spec,
-                        vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                        vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
                     ),
                 },
             ))
@@ -194,7 +200,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                 ClauseKind::Introduce {
                     contract: Term::StrTy,
                     body: SlotBody::term(
-                        Term::StrVal("(override abi.stack_align = 12)".into()),
+                        Term::StrVal("(:override abi.stack_align = 12)".into()),
                         vec![],
                     ),
                 },
@@ -204,7 +210,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                 ClauseKind::Introduce {
                     contract: Term::StrTy,
                     body: SlotBody::term(
-                        Term::StrVal("(override abi.stack_align = 8)".into()),
+                        Term::StrVal("(:override abi.stack_align = 8)".into()),
                         vec![],
                     ),
                 },
@@ -215,7 +221,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     contract: Term::StrTy,
                     body: SlotBody::term(
                         computed_summary,
-                        vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                        vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
                     ),
                 },
             ))
@@ -248,7 +254,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     contract: Term::StrTy,
                     body: SlotBody::term(
                         computed_html,
-                        vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                        vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
                     ),
                 },
             ))
@@ -273,8 +279,8 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     body: SlotBody::term(
                         probe_bytes,
                         vec![
-                            ReadDep::Interface(SlotPath::new(["abi", "stack_align"])),
-                            ReadDep::Interface(SlotPath::single("encode_probe_addi")),
+                            ReadDep::interface(SlotPath::new(["abi", "stack_align"])),
+                            ReadDep::interface(SlotPath::single("encode_probe_addi")),
                         ],
                     ),
                 },
@@ -285,7 +291,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                     contract: Term::Global("Dir".into()),
                     body: SlotBody::term(
                         meta_out_dir,
-                        vec![ReadDep::Interface(SlotPath::single("probe_code_bytes"))],
+                        vec![ReadDep::interface(SlotPath::single("probe_code_bytes"))],
                     ),
                 },
             ))
@@ -306,8 +312,8 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                             Term::Global("abi.stack_align".into()),
                         ),
                         vec![
-                            ReadDep::Interface(SlotPath::single("fn_report")),
-                            ReadDep::Impl(SlotPath::new(["abi", "stack_align"])),
+                            ReadDep::interface(SlotPath::single("fn_report")),
+                            ReadDep::impl_dep(SlotPath::new(["abi", "stack_align"])),
                         ],
                     ),
                 },
@@ -321,21 +327,15 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("OpProto"),
-                ClauseKind::Introduce {
-                    contract: Term::Type(0),
-                    body: SlotBody::NestedSpec(op_proto),
-                },
+                ClauseKind::Extend(op_proto_delta),
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("Op_ADD"),
-                ClauseKind::Introduce {
-                    contract: Term::Type(0),
-                    body: SlotBody::NestedSpec(op_add),
-                },
+                ClauseKind::Extend(op_add_delta),
             )),
     );
 
-    // Diamond branch 1: `ModCycles` (cooperative `base` wrapper + `OpProto.cycle_cost`)
+    // Diamond branch 1: `ModCycles` (cooperative `prior` wrapper + `OpProto.cycle_cost`)
     let mod_cycles = store.insert(
         SpecNode::new()
             .with_parent(ParentEdge::static_parent(rv64_base))
@@ -349,12 +349,12 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                             u64_ty.clone(),
                             Term::app(
                                 Term::Global("wrap_cycles".into()),
-                                Term::app(base_ref(&exec_add_path), Term::Var(0)),
+                                Term::app(prior_ref(&exec_add_path), Term::Var(0)),
                             ),
                         ),
-                        vec![ReadDep::BaseInterface(exec_add_path.clone())],
+                        vec![ReadDep::prior_interface(exec_add_path.clone())],
                     ),
-                    uses_base: true,
+                    uses_prior: true,
                 },
             ))
             .with_clause(SlotClause::new(
@@ -364,6 +364,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                         SlotPath::single("cycle_cost"),
                         ClauseKind::Abstract {
                             contract: u64_ty.clone(),
+                            deps: vec![],
                         },
                     )],
                     ..Default::default()
@@ -377,7 +378,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                         ClauseKind::Override {
                             contract: None,
                             body: SlotBody::term(Term::u64_val(1), vec![]),
-                            uses_base: false,
+                            uses_prior: false,
                         },
                     )],
                     ..Default::default()
@@ -385,25 +386,29 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             )),
     );
 
-    // Diamond branch 2: `ModCryptoTaint` (cooperative `base` wrapper + `Op_CZERO_EQZ` + mixin)
-    let op_czero = SpecNode::new()
-        .with_parent(ParentEdge::late_bound(SlotPath::single("OpProto")))
-        .with_clause(SlotClause::new(
-            SlotPath::single("encode"),
-            ClauseKind::Override {
-                contract: None,
-                body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
-                uses_base: false,
-            },
-        ))
-        .with_clause(SlotClause::new(
-            SlotPath::single("cycle_cost"),
-            ClauseKind::Override {
-                contract: None,
-                body: SlotBody::term(Term::u64_val(2), vec![]),
-                uses_base: false,
-            },
-        ));
+    // Diamond branch 2: `ModCryptoTaint` (cooperative `prior` wrapper + `Op_CZERO_EQZ` + mixin)
+    let op_czero_delta = SpecDelta {
+        add_parents: vec![ParentEdge::late_bound_at(1, SlotPath::single("OpProto"))],
+        clauses: vec![
+            SlotClause::new(
+                SlotPath::single("encode"),
+                ClauseKind::Override {
+                    contract: None,
+                    body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
+                    uses_prior: false,
+                },
+            ),
+            SlotClause::new(
+                SlotPath::single("cycle_cost"),
+                ClauseKind::Override {
+                    contract: None,
+                    body: SlotBody::term(Term::u64_val(2), vec![]),
+                    uses_prior: false,
+                },
+            ),
+        ],
+        ..Default::default()
+    };
 
     let mod_taint = store.insert(
         SpecNode::new()
@@ -418,20 +423,17 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                             u64_ty,
                             Term::app(
                                 Term::Global("wrap_taint".into()),
-                                Term::app(base_ref(&exec_add_path), Term::Var(0)),
+                                Term::app(prior_ref(&exec_add_path), Term::Var(0)),
                             ),
                         ),
-                        vec![ReadDep::BaseInterface(exec_add_path)],
+                        vec![ReadDep::prior_interface(exec_add_path)],
                     ),
-                    uses_base: true,
+                    uses_prior: true,
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("Op_CZERO_EQZ"),
-                ClauseKind::Introduce {
-                    contract: Term::Type(0),
-                    body: SlotBody::NestedSpec(op_czero),
-                },
+                ClauseKind::Extend(op_czero_delta),
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("Op_ADD"),
@@ -505,7 +507,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             ClauseKind::Override {
                 contract: None,
                 body: SlotBody::term(Term::u64_val(32), vec![]),
-                uses_base: false,
+                uses_prior: false,
             },
         )],
         ..Default::default()

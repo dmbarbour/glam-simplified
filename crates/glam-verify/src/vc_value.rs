@@ -1,13 +1,33 @@
 //! Direct translation from evaluated first-order `glam_eval::Value` (`stdlib/logic.glam`
-//! `data` constructors `Expr`, `Mem`, `Pred`, `PredList`, `VC`, `VCList`) into `glam-verify::VCSet`.
+//! open `:data` constructors `Expr`, `Mem`, `Pred`, `PredList`, `VC`, `VCList`) into
+//! `glam-verify::VCSet`.
 //!
 //! Zero string concatenation, zero string reparsing: proof obligations are ordinary
 //! QTT-typechecked `glam` algebraic data evaluated to `Value::Data`.
+//!
+//! Constructors are decoded **by constructor name** using the `ResolvedObject`'s
+//! `ResolvedSlot::DataDecl` table (`vc_set_from_value_with_obj`), making verification
+//! immune to users adding or removing constructors on `Expr`/`Pred`/`Mem`!
+//! A standalone `vc_set_from_value` helper is also provided using canonical alphabetical
+//! constructor order for `stdlib/logic.glam`'s standard schemas.
 
 use glam_eval::Value;
 use glam_kernel::IntKind;
+use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
 use crate::vc::{Pred, SymExpr, SymMem, VCSet, VerificationCondition};
+
+const CANONICAL_EXPR_CTORS: &[&str] = &[
+    "AShr", "Add", "And", "Const", "LShr", "Mul", "Or", "Select", "Shl", "Sub", "Sym", "Xor",
+];
+const CANONICAL_MEM_CTORS: &[&str] = &["InitMem", "Store"];
+const CANONICAL_PRED_CTORS: &[&str] = &[
+    "Aligned", "And", "Eq", "False", "Implies", "Ne", "Not", "Or", "SLe", "SLt", "True", "ULe",
+    "ULt",
+];
+const CANONICAL_PRED_LIST_CTORS: &[&str] = &["PCons", "PNil"];
+const CANONICAL_VC_CTORS: &[&str] = &["MkVC"];
+const CANONICAL_VC_LIST_CTORS: &[&str] = &["VCons", "VNil"];
 
 fn leaf_name(data_name: &str) -> &str {
     data_name.rsplit('.').next().unwrap_or(data_name)
@@ -18,16 +38,67 @@ pub fn is_vc_data_type(data_name: &str) -> bool {
     matches!(leaf_name(data_name), "VC" | "VCList")
 }
 
-/// Translate an evaluated `Value::Data` (`VC` or `VCList`) directly into a `VCSet`.
+/// Resolve a `(data_name, ctor_idx)` pair to its canonical constructor name, preferring
+/// the live `ResolvedObject`'s `DataDecl` table when supplied and falling back to the
+/// canonical sorted `stdlib/logic.glam` schema order otherwise.
+fn lookup_ctor_name<'a>(
+    obj: Option<&'a ResolvedObject>,
+    data_name: &str,
+    ctor_idx: usize,
+) -> Result<&'a str, String> {
+    if let Some(resolved) = obj {
+        let sp = SlotPath::from_dotted(data_name);
+        if let Some(ResolvedSlot::DataDecl { ctors, .. }) = resolved.slots.get(&sp) {
+            return ctors.get(ctor_idx).map(|c| c.name.as_str()).ok_or_else(|| {
+                format!(
+                    "ctor index {ctor_idx} out of range for `{data_name}` (has {} ctors)",
+                    ctors.len()
+                )
+            });
+        }
+    }
+    let table: &'static [&'static str] = match leaf_name(data_name) {
+        "Expr" => CANONICAL_EXPR_CTORS,
+        "Mem" => CANONICAL_MEM_CTORS,
+        "Pred" => CANONICAL_PRED_CTORS,
+        "PredList" => CANONICAL_PRED_LIST_CTORS,
+        "VC" => CANONICAL_VC_CTORS,
+        "VCList" => CANONICAL_VC_LIST_CTORS,
+        other => {
+            return Err(format!(
+                "no schema found for `{data_name}` (leaf `{other}`)"
+            ));
+        }
+    };
+    table.get(ctor_idx).copied().ok_or_else(|| {
+        format!(
+            "ctor index {ctor_idx} out of range for canonical `{data_name}` (has {} ctors)",
+            table.len()
+        )
+    })
+}
+
+/// Translate an evaluated `Value::Data` (`VC` or `VCList`) directly into a `VCSet`
+/// using the live `ResolvedObject`'s open `:data` constructor tables.
+pub fn vc_set_from_value_with_obj(obj: &ResolvedObject, val: &Value) -> Result<VCSet, String> {
+    vc_set_from_value_inner(Some(obj), val)
+}
+
+/// Translate an evaluated `Value::Data` (`VC` or `VCList`) using canonical sorted
+/// `stdlib/logic.glam` constructor order (for tests or unextended schemas).
 pub fn vc_set_from_value(val: &Value) -> Result<VCSet, String> {
+    vc_set_from_value_inner(None, val)
+}
+
+fn vc_set_from_value_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<VCSet, String> {
     let mut out = VCSet::new();
     match val {
         Value::Data { data_name, .. } if leaf_name(data_name) == "VC" => {
-            out.push(decode_vc(val)?);
+            out.push(decode_vc_inner(obj, val)?);
             Ok(out)
         }
         Value::Data { data_name, .. } if leaf_name(data_name) == "VCList" => {
-            decode_vc_list(val, &mut out)?;
+            decode_vc_list_inner(obj, val, &mut out)?;
             Ok(out)
         }
         other => Err(format!(
@@ -36,7 +107,11 @@ pub fn vc_set_from_value(val: &Value) -> Result<VCSet, String> {
     }
 }
 
-fn decode_vc_list(val: &Value, out: &mut VCSet) -> Result<(), String> {
+fn decode_vc_list_inner(
+    obj: Option<&ResolvedObject>,
+    val: &Value,
+    out: &mut VCSet,
+) -> Result<(), String> {
     let mut cur = val;
     for _ in 0..65_536 {
         let Value::Data {
@@ -50,16 +125,16 @@ fn decode_vc_list(val: &Value, out: &mut VCSet) -> Result<(), String> {
         if leaf_name(data_name) != "VCList" {
             return Err(format!("expected `VCList`, got `{data_name}`"));
         }
-        match (*ctor_idx, fields.as_slice()) {
-            (0, []) => return Ok(()), // VNil
-            (1, [head, tail]) => {
-                // VCons
-                out.push(decode_vc(head)?);
+        let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
+        match (ctor_name, fields.as_slice()) {
+            ("VNil", []) => return Ok(()),
+            ("VCons", [head, tail]) => {
+                out.push(decode_vc_inner(obj, head)?);
                 cur = tail;
             }
             _ => {
                 return Err(format!(
-                    "malformed `VCList` ctor #{ctor_idx} (fields={})",
+                    "malformed `VCList` ctor `{ctor_name}` (#{ctor_idx}, fields={})",
                     fields.len()
                 ));
             }
@@ -68,27 +143,37 @@ fn decode_vc_list(val: &Value, out: &mut VCSet) -> Result<(), String> {
     Err("VCList exceeded maximum length (65536)".into())
 }
 
-fn decode_vc(val: &Value) -> Result<VerificationCondition, String> {
+fn decode_vc_inner(
+    obj: Option<&ResolvedObject>,
+    val: &Value,
+) -> Result<VerificationCondition, String> {
     let Value::Data {
         data_name,
-        ctor_idx: 0,
+        ctor_idx,
         fields,
     } = val
     else {
         return Err(format!("expected `VC::MkVC`, got {val}"));
     };
-    if leaf_name(data_name) != "VC" || fields.len() != 3 {
-        return Err(format!("malformed `VC` value: {val}"));
+    if leaf_name(data_name) != "VC" {
+        return Err(format!("expected `VC`, got `{data_name}`"));
+    }
+    let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
+    if ctor_name != "MkVC" || fields.len() != 3 {
+        return Err(format!(
+            "malformed `VC` ctor `{ctor_name}` (fields={})",
+            fields.len()
+        ));
     }
     let Value::Str(name) = &fields[0] else {
         return Err(format!("VC name must be Str, got {}", fields[0]));
     };
-    let assumptions = decode_pred_list(&fields[1])?;
-    let goal = decode_pred(&fields[2])?;
+    let assumptions = decode_pred_list_inner(obj, &fields[1])?;
+    let goal = decode_pred_inner(obj, &fields[2])?;
     Ok(VerificationCondition::new(name.clone(), assumptions, goal))
 }
 
-fn decode_pred_list(val: &Value) -> Result<Vec<Pred>, String> {
+fn decode_pred_list_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<Vec<Pred>, String> {
     let mut out = Vec::new();
     let mut cur = val;
     for _ in 0..65_536 {
@@ -103,16 +188,16 @@ fn decode_pred_list(val: &Value) -> Result<Vec<Pred>, String> {
         if leaf_name(data_name) != "PredList" {
             return Err(format!("expected `PredList`, got `{data_name}`"));
         }
-        match (*ctor_idx, fields.as_slice()) {
-            (0, []) => return Ok(out), // PNil
-            (1, [head, tail]) => {
-                // PCons
-                out.push(decode_pred(head)?);
+        let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
+        match (ctor_name, fields.as_slice()) {
+            ("PNil", []) => return Ok(out),
+            ("PCons", [head, tail]) => {
+                out.push(decode_pred_inner(obj, head)?);
                 cur = tail;
             }
             _ => {
                 return Err(format!(
-                    "malformed `PredList` ctor #{ctor_idx} (fields={})",
+                    "malformed `PredList` ctor `{ctor_name}` (#{ctor_idx}, fields={})",
                     fields.len()
                 ));
             }
@@ -121,9 +206,17 @@ fn decode_pred_list(val: &Value) -> Result<Vec<Pred>, String> {
     Err("PredList exceeded maximum length".into())
 }
 
-/// Decode `stdlib/logic.glam`'s `Pred` inductive type:
-/// `0=True | 1=False | 2=Eq | 3=Ne | 4=ULt | 5=ULe | 6=SLt | 7=SLe | 8=Aligned | 9=Not | 10=And | 11=Or | 12=Implies`.
+/// Decode `stdlib/logic.glam`'s `Pred` inductive type by constructor name.
 pub fn decode_pred(val: &Value) -> Result<Pred, String> {
+    decode_pred_inner(None, val)
+}
+
+/// Decode `Pred` using the live `ResolvedObject`'s constructor table.
+pub fn decode_pred_with_obj(obj: &ResolvedObject, val: &Value) -> Result<Pred, String> {
+    decode_pred_inner(Some(obj), val)
+}
+
+fn decode_pred_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<Pred, String> {
     let Value::Data {
         data_name,
         ctor_idx,
@@ -135,45 +228,68 @@ pub fn decode_pred(val: &Value) -> Result<Pred, String> {
     if leaf_name(data_name) != "Pred" {
         return Err(format!("expected `Pred`, got `{data_name}`"));
     }
-    match (*ctor_idx, fields.as_slice()) {
-        (0, []) => Ok(Pred::True),
-        (1, []) => Ok(Pred::False),
-        (2, [a, b]) => Ok(Pred::eq(decode_expr(a)?, decode_expr(b)?)),
-        (3, [a, b]) => Ok(Pred::ne(decode_expr(a)?, decode_expr(b)?)),
-        (4, [a, b]) => Ok(Pred::ULt(
-            decode_expr(a)?.simplify(),
-            decode_expr(b)?.simplify(),
+    let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
+    match (ctor_name, fields.as_slice()) {
+        ("True", []) => Ok(Pred::True),
+        ("False", []) => Ok(Pred::False),
+        ("Eq", [a, b]) => Ok(Pred::eq(
+            decode_expr_inner(obj, a)?,
+            decode_expr_inner(obj, b)?,
         )),
-        (5, [a, b]) => Ok(Pred::ULe(
-            decode_expr(a)?.simplify(),
-            decode_expr(b)?.simplify(),
+        ("Ne", [a, b]) => Ok(Pred::ne(
+            decode_expr_inner(obj, a)?,
+            decode_expr_inner(obj, b)?,
         )),
-        (6, [a, b]) => Ok(Pred::SLt(
-            decode_expr(a)?.simplify(),
-            decode_expr(b)?.simplify(),
+        ("ULt", [a, b]) => Ok(Pred::ULt(
+            decode_expr_inner(obj, a)?.simplify(),
+            decode_expr_inner(obj, b)?.simplify(),
         )),
-        (7, [a, b]) => Ok(Pred::SLe(
-            decode_expr(a)?.simplify(),
-            decode_expr(b)?.simplify(),
+        ("ULe", [a, b]) => Ok(Pred::ULe(
+            decode_expr_inner(obj, a)?.simplify(),
+            decode_expr_inner(obj, b)?.simplify(),
         )),
-        (8, [e, Value::Int(IntKind::U64, align)]) => Ok(Pred::aligned(decode_expr(e)?, *align)),
-        (9, [p]) => Ok(Pred::Not(Box::new(decode_pred(p)?))),
-        (10, [a, b]) => Ok(Pred::and(vec![decode_pred(a)?, decode_pred(b)?])),
-        (11, [a, b]) => Ok(Pred::Or(vec![decode_pred(a)?, decode_pred(b)?])),
-        (12, [a, b]) => Ok(Pred::Implies(
-            Box::new(decode_pred(a)?),
-            Box::new(decode_pred(b)?),
+        ("SLt", [a, b]) => Ok(Pred::SLt(
+            decode_expr_inner(obj, a)?.simplify(),
+            decode_expr_inner(obj, b)?.simplify(),
+        )),
+        ("SLe", [a, b]) => Ok(Pred::SLe(
+            decode_expr_inner(obj, a)?.simplify(),
+            decode_expr_inner(obj, b)?.simplify(),
+        )),
+        ("Aligned", [e, Value::Int(IntKind::U64, align)]) => {
+            Ok(Pred::aligned(decode_expr_inner(obj, e)?, *align))
+        }
+        ("Not", [p]) => Ok(Pred::Not(Box::new(decode_pred_inner(obj, p)?))),
+        ("And", [a, b]) => Ok(Pred::and(vec![
+            decode_pred_inner(obj, a)?,
+            decode_pred_inner(obj, b)?,
+        ])),
+        ("Or", [a, b]) => Ok(Pred::Or(vec![
+            decode_pred_inner(obj, a)?,
+            decode_pred_inner(obj, b)?,
+        ])),
+        ("Implies", [a, b]) => Ok(Pred::Implies(
+            Box::new(decode_pred_inner(obj, a)?),
+            Box::new(decode_pred_inner(obj, b)?),
         )),
         _ => Err(format!(
-            "unknown `Pred` ctor #{ctor_idx} with {} fields",
+            "unknown `Pred` ctor `{ctor_name}` (#{ctor_idx}) with {} fields",
             fields.len()
         )),
     }
 }
 
-/// Decode `stdlib/logic.glam`'s `Expr` inductive type:
-/// `0=Const | 1=Sym | 2=Add | 3=Sub | 4=And | 5=Or | 6=Xor | 7=Shl | 8=LShr | 9=AShr | 10=Mul | 11=Select`.
+/// Decode `stdlib/logic.glam`'s `Expr` inductive type by constructor name.
 pub fn decode_expr(val: &Value) -> Result<SymExpr, String> {
+    decode_expr_inner(None, val)
+}
+
+/// Decode `Expr` using the live `ResolvedObject`'s constructor table.
+pub fn decode_expr_with_obj(obj: &ResolvedObject, val: &Value) -> Result<SymExpr, String> {
+    decode_expr_inner(Some(obj), val)
+}
+
+fn decode_expr_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<SymExpr, String> {
     let Value::Data {
         data_name,
         ctor_idx,
@@ -185,43 +301,75 @@ pub fn decode_expr(val: &Value) -> Result<SymExpr, String> {
     if leaf_name(data_name) != "Expr" {
         return Err(format!("expected `Expr`, got `{data_name}`"));
     }
-    match (*ctor_idx, fields.as_slice()) {
-        (0, [Value::Int(IntKind::U64, n)]) => Ok(SymExpr::Const(*n)),
-        (1, [Value::Str(s)]) => Ok(SymExpr::Sym(s.clone())),
-        (2, [a, b]) => Ok(SymExpr::bv_add(decode_expr(a)?, decode_expr(b)?)),
-        (3, [a, b]) => Ok(SymExpr::bv_sub(decode_expr(a)?, decode_expr(b)?)),
-        (4, [a, b]) => {
-            Ok(SymExpr::And(Box::new(decode_expr(a)?), Box::new(decode_expr(b)?)).simplify())
-        }
-        (5, [a, b]) => {
-            Ok(SymExpr::Or(Box::new(decode_expr(a)?), Box::new(decode_expr(b)?)).simplify())
-        }
-        (6, [a, b]) => {
-            Ok(SymExpr::Xor(Box::new(decode_expr(a)?), Box::new(decode_expr(b)?)).simplify())
-        }
-        (7, [a, b]) => {
-            Ok(SymExpr::Shl(Box::new(decode_expr(a)?), Box::new(decode_expr(b)?)).simplify())
-        }
-        (8, [a, b]) => {
-            Ok(SymExpr::LShr(Box::new(decode_expr(a)?), Box::new(decode_expr(b)?)).simplify())
-        }
-        (9, [a, b]) => {
-            Ok(SymExpr::AShr(Box::new(decode_expr(a)?), Box::new(decode_expr(b)?)).simplify())
-        }
-        (10, [a, b]) => {
-            Ok(SymExpr::Mul(Box::new(decode_expr(a)?), Box::new(decode_expr(b)?)).simplify())
-        }
-        (11, [m, addr]) => Ok(SymExpr::select(decode_mem(m)?, decode_expr(addr)?)),
+    let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
+    match (ctor_name, fields.as_slice()) {
+        ("Const", [Value::Int(IntKind::U64, n)]) => Ok(SymExpr::Const(*n)),
+        ("Sym", [Value::Str(s)]) => Ok(SymExpr::Sym(s.clone())),
+        ("Add", [a, b]) => Ok(SymExpr::bv_add(
+            decode_expr_inner(obj, a)?,
+            decode_expr_inner(obj, b)?,
+        )),
+        ("Sub", [a, b]) => Ok(SymExpr::bv_sub(
+            decode_expr_inner(obj, a)?,
+            decode_expr_inner(obj, b)?,
+        )),
+        ("And", [a, b]) => Ok(SymExpr::And(
+            Box::new(decode_expr_inner(obj, a)?),
+            Box::new(decode_expr_inner(obj, b)?),
+        )
+        .simplify()),
+        ("Or", [a, b]) => Ok(SymExpr::Or(
+            Box::new(decode_expr_inner(obj, a)?),
+            Box::new(decode_expr_inner(obj, b)?),
+        )
+        .simplify()),
+        ("Xor", [a, b]) => Ok(SymExpr::Xor(
+            Box::new(decode_expr_inner(obj, a)?),
+            Box::new(decode_expr_inner(obj, b)?),
+        )
+        .simplify()),
+        ("Shl", [a, b]) => Ok(SymExpr::Shl(
+            Box::new(decode_expr_inner(obj, a)?),
+            Box::new(decode_expr_inner(obj, b)?),
+        )
+        .simplify()),
+        ("LShr", [a, b]) => Ok(SymExpr::LShr(
+            Box::new(decode_expr_inner(obj, a)?),
+            Box::new(decode_expr_inner(obj, b)?),
+        )
+        .simplify()),
+        ("AShr", [a, b]) => Ok(SymExpr::AShr(
+            Box::new(decode_expr_inner(obj, a)?),
+            Box::new(decode_expr_inner(obj, b)?),
+        )
+        .simplify()),
+        ("Mul", [a, b]) => Ok(SymExpr::Mul(
+            Box::new(decode_expr_inner(obj, a)?),
+            Box::new(decode_expr_inner(obj, b)?),
+        )
+        .simplify()),
+        ("Select", [m, addr]) => Ok(SymExpr::select(
+            decode_mem_inner(obj, m)?,
+            decode_expr_inner(obj, addr)?,
+        )),
         _ => Err(format!(
-            "unknown `Expr` ctor #{ctor_idx} with {} fields",
+            "unknown `Expr` ctor `{ctor_name}` (#{ctor_idx}) with {} fields",
             fields.len()
         )),
     }
 }
 
-/// Decode `stdlib/logic.glam`'s `Mem` inductive type:
-/// `0=InitMem(Str) | 1=Store(Mem, Expr, Expr)`.
+/// Decode `stdlib/logic.glam`'s `Mem` inductive type by constructor name.
 pub fn decode_mem(val: &Value) -> Result<SymMem, String> {
+    decode_mem_inner(None, val)
+}
+
+/// Decode `Mem` using the live `ResolvedObject`'s constructor table.
+pub fn decode_mem_with_obj(obj: &ResolvedObject, val: &Value) -> Result<SymMem, String> {
+    decode_mem_inner(Some(obj), val)
+}
+
+fn decode_mem_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<SymMem, String> {
     let Value::Data {
         data_name,
         ctor_idx,
@@ -233,16 +381,39 @@ pub fn decode_mem(val: &Value) -> Result<SymMem, String> {
     if leaf_name(data_name) != "Mem" {
         return Err(format!("expected `Mem`, got `{data_name}`"));
     }
-    match (*ctor_idx, fields.as_slice()) {
-        (0, [Value::Str(s)]) => Ok(SymMem::Init(s.clone())),
-        (1, [m, addr, v]) => Ok(SymMem::store(
-            decode_mem(m)?,
-            decode_expr(addr)?,
-            decode_expr(v)?,
+    let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
+    match (ctor_name, fields.as_slice()) {
+        ("InitMem", [Value::Str(s)]) => Ok(SymMem::Init(s.clone())),
+        ("Store", [m, addr, v]) => Ok(SymMem::store(
+            decode_mem_inner(obj, m)?,
+            decode_expr_inner(obj, addr)?,
+            decode_expr_inner(obj, v)?,
         )),
         _ => Err(format!(
-            "unknown `Mem` ctor #{ctor_idx} with {} fields",
+            "unknown `Mem` ctor `{ctor_name}` (#{ctor_idx}) with {} fields",
             fields.len()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_ctor_tables_are_strictly_sorted() {
+        for table in [
+            CANONICAL_EXPR_CTORS,
+            CANONICAL_MEM_CTORS,
+            CANONICAL_PRED_CTORS,
+            CANONICAL_PRED_LIST_CTORS,
+            CANONICAL_VC_CTORS,
+            CANONICAL_VC_LIST_CTORS,
+        ] {
+            assert!(
+                table.windows(2).all(|w| w[0] < w[1]),
+                "table not strictly sorted: {table:?}"
+            );
+        }
     }
 }

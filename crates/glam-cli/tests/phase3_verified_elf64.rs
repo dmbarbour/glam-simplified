@@ -81,7 +81,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     assert_eq!(logic_spec_hash.len(), 64, "expected 64-hex logic SpecHash");
 
     run_glam(&home, &["project", "new", "elf64"]);
-    let add_logic_parent = format!("(add-parent @{logic_spec_hash})");
+    let add_logic_parent = format!("(:add-parent @{logic_spec_hash})");
     run_glam(
         &home,
         &[
@@ -108,7 +108,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     // 2. Native Linux `x86-64` ELF64 inheriting `@<elf64_spec_hash>`
     // =========================================================================
     run_glam(&home, &["project", "new", "hello_x86"]);
-    let add_parent_expr = format!("(add-parent @{elf64_spec_hash})");
+    let add_parent_expr = format!("(:add-parent @{elf64_spec_hash})");
     run_glam(
         &home,
         &[
@@ -193,7 +193,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
             "--into",
             "hello_x86/head",
             "-e",
-            "(override app.exit_code = 7u32)",
+            "(:override app.exit_code = 7u32)",
             "-m",
             "override exit_code to 7",
         ],
@@ -322,7 +322,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
             "--into",
             "hello_rv64/head",
             "-e",
-            "(override app.arg_b = 58i32)",
+            "(:override app.arg_b = 58i32)",
             "-m",
             "override arg_b to 58",
         ],
@@ -351,7 +351,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
             "--into",
             "hello_rv64/head",
             "-e",
-            "(override app.arg_b = -19i32)",
+            "(:override app.arg_b = -19i32)",
             "-m",
             "override arg_b to -19 (exercise beqz taken edge)",
         ],

@@ -278,7 +278,7 @@ mod tests {
                                     ),
                                 ],
                             ),
-                            vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                            vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
                         ),
                     },
                 ))
@@ -304,7 +304,7 @@ mod tests {
                                 ),
                                 Term::Global("encode_addi".into()),
                             ),
-                            vec![ReadDep::Interface(SlotPath::single("encode_addi"))],
+                            vec![ReadDep::interface(SlotPath::single("encode_addi"))],
                         ),
                     },
                 ))
@@ -363,7 +363,7 @@ mod tests {
                                 ),
                                 Term::Global("insns".into()),
                             ),
-                            vec![ReadDep::Interface(SlotPath::single("insns"))],
+                            vec![ReadDep::interface(SlotPath::single("insns"))],
                         ),
                     },
                 ))
@@ -382,7 +382,7 @@ mod tests {
                                 ),
                                 Term::lazy_val(Term::Global("code_bytes".into())),
                             ),
-                            vec![ReadDep::Interface(SlotPath::single("code_bytes"))],
+                            vec![ReadDep::interface(SlotPath::single("code_bytes"))],
                         ),
                     },
                 )),

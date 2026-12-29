@@ -334,11 +334,11 @@ fn render_project_html(
                     .unwrap_or_default();
                 ("term", format!("{b} : {}", format_term_brief(contract)))
             }
-            ResolvedSlot::NestedObject { object, .. } => {
-                ("object", format!("{} nested slots", object.slots.len()))
-            }
             ResolvedSlot::DataDecl { ctors, .. } => {
                 ("data", format!("{} constructors", ctors.len()))
+            }
+            ResolvedSlot::StructDecl { fields, .. } => {
+                ("struct", format!("{} fields", fields.len()))
             }
         };
         let impl_s = slot

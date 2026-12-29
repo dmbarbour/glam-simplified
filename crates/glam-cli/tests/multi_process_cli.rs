@@ -164,8 +164,8 @@ fn multi_process_wal_concurrent_agents_and_full_cli_workflow() {
         let stdin = tx_child.stdin.as_mut().unwrap();
         writeln!(
             stdin,
-            r#"(tx (author "ai-agent") (message "tx phase2 test")
-                 (introduce tx_banner : Str = (str-concat "tx-align=" (str-from-u64 self.abi.stack_align))))"#
+            r#"(:tx (:author "ai-agent") (:message "tx phase2 test")
+                 (:introduce tx_banner : :Str = (:str-concat "tx-align=" (:str-from-u64 abi.stack_align))))"#
         )
         .unwrap();
     }
@@ -183,8 +183,8 @@ fn multi_process_wal_concurrent_agents_and_full_cli_workflow() {
     assert!(eval_tx.contains("\"value\":\"tx-align=16\""));
 
     let view_src = run_glam(&home, &["view", "--src", "head", "tx_banner"]);
-    assert!(view_src.contains("(introduce tx_banner : Str ="));
-    assert!(view_src.contains("self.abi.stack_align"));
+    assert!(view_src.contains("(:introduce tx_banner : :Str ="));
+    assert!(view_src.contains("abi.stack_align"));
 
     let check_json = run_glam(&home, &["check", "head", "--json"]);
     assert!(check_json.contains("\"status\":\"ok\""));

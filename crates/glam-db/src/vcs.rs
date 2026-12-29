@@ -22,7 +22,7 @@ use glam_verify::{
     BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, Pred,
     SolverBackend, VCSet, VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport,
     build_fn_log_add, is_vc_data_type, package_pcc_dir, parse_vc_spec, run_law_mutations,
-    vc_set_from_value, verify_vc_set,
+    vc_set_from_value_with_obj, verify_vc_set,
 };
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
@@ -183,9 +183,11 @@ pub fn collect_single_proof_slot_vcs(
                     goal: path.to_dotted(),
                     reason: format!("failed evaluating typed VC proof slot: {e}"),
                 })?;
-            let parsed = vc_set_from_value(&val).map_err(|e| DbError::ProofVerificationFailed {
-                goal: path.to_dotted(),
-                reason: e,
+            let parsed = vc_set_from_value_with_obj(obj, &val).map_err(|e| {
+                DbError::ProofVerificationFailed {
+                    goal: path.to_dotted(),
+                    reason: e,
+                }
             })?;
             for (_, vc) in parsed.iter() {
                 vcs.push(vc.clone());
@@ -2145,48 +2147,25 @@ fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
             out.push(*sh);
         }
     }
-    for c in &spec.clauses {
-        match &c.kind {
-            ClauseKind::Default { body, .. }
-            | ClauseKind::Introduce { body, .. }
-            | ClauseKind::Override { body, .. }
-            | ClauseKind::Replace { body, .. } => {
-                if let SlotBody::NestedSpec(nested) = body {
-                    collect_static_spec_refs(nested, out);
+    collect_clause_static_spec_refs(&spec.clauses, out);
+}
+
+fn collect_clause_static_spec_refs(clauses: &[SlotClause], out: &mut Vec<SpecHash>) {
+    for c in clauses {
+        if let ClauseKind::Extend(delta) = &c.kind {
+            for p in &delta.add_parents {
+                if let ParentEdge::Static { spec: sh, .. } = p {
+                    out.push(*sh);
                 }
             }
-            ClauseKind::Extend(delta) => {
-                for p in &delta.add_parents {
+            if let Some(ps) = &delta.replace_parents {
+                for p in ps {
                     if let ParentEdge::Static { spec: sh, .. } = p {
                         out.push(*sh);
                     }
                 }
-                if let Some(ps) = &delta.replace_parents {
-                    for p in ps {
-                        if let ParentEdge::Static { spec: sh, .. } = p {
-                            out.push(*sh);
-                        }
-                    }
-                }
-                for sc in &delta.clauses {
-                    if let ClauseKind::Introduce {
-                        body: SlotBody::NestedSpec(nested),
-                        ..
-                    }
-                    | ClauseKind::Override {
-                        body: SlotBody::NestedSpec(nested),
-                        ..
-                    }
-                    | ClauseKind::Replace {
-                        body: SlotBody::NestedSpec(nested),
-                        ..
-                    } = &sc.kind
-                    {
-                        collect_static_spec_refs(nested, out);
-                    }
-                }
             }
-            ClauseKind::Abstract { .. } => {}
+            collect_clause_static_spec_refs(&delta.clauses, out);
         }
     }
 }
@@ -2231,33 +2210,48 @@ fn collect_clause_writes(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Ve
 /// Collect every `SlotPath` referenced via `ReadDep` inside a `SpecDelta`'s clauses.
 fn collect_delta_reads(delta: &SpecDelta) -> Vec<SlotPath> {
     let mut out = Vec::new();
-    collect_clause_reads(&delta.clauses, &mut out);
+    collect_clause_reads(&SlotPath(vec![]), &delta.clauses, &mut out);
     out.sort();
     out.dedup();
     out
 }
 
-fn collect_body_reads(body: &SlotBody, out: &mut Vec<SlotPath>) {
-    match body {
-        SlotBody::Term { deps, .. } => {
-            for d in deps {
-                out.push(d.path().clone());
-            }
+fn push_resolved_deps(prefix: &SlotPath, deps: &[ReadDep], out: &mut Vec<SlotPath>) {
+    for d in deps {
+        match SlotPath::resolve_relative(prefix, d.depth(), d.path()) {
+            Ok(p) => out.push(p),
+            Err((_, rel)) => out.push(rel),
         }
-        SlotBody::NestedSpec(spec) => collect_clause_reads(&spec.clauses, out),
-        SlotBody::DataDecl { .. } => {}
     }
 }
 
-fn collect_clause_reads(clauses: &[SlotClause], out: &mut Vec<SlotPath>) {
+fn collect_body_reads(prefix: &SlotPath, body: &SlotBody, out: &mut Vec<SlotPath>) {
+    match body {
+        SlotBody::Term { deps, .. }
+        | SlotBody::DataSchema { deps, .. }
+        | SlotBody::CtorField { deps, .. }
+        | SlotBody::StructField { deps, .. } => push_resolved_deps(prefix, deps, out),
+        SlotBody::StructSchema => {}
+    }
+}
+
+fn collect_clause_reads(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Vec<SlotPath>) {
     for c in clauses {
         match &c.kind {
-            ClauseKind::Abstract { .. } => {}
+            ClauseKind::Abstract { deps, .. } => push_resolved_deps(prefix, deps, out),
             ClauseKind::Default { body, .. }
             | ClauseKind::Introduce { body, .. }
             | ClauseKind::Override { body, .. }
-            | ClauseKind::Replace { body, .. } => collect_body_reads(body, out),
-            ClauseKind::Extend(sub) => collect_clause_reads(&sub.clauses, out),
+            | ClauseKind::Replace { body, .. } => collect_body_reads(prefix, body, out),
+            ClauseKind::Extend(sub) => {
+                let next_prefix = if prefix.is_empty() {
+                    c.path.clone()
+                } else {
+                    prefix.join(&c.path)
+                };
+                collect_clause_reads(&next_prefix, &sub.clauses, out);
+            }
+            ClauseKind::Remove | ClauseKind::RemoveTree => {}
         }
     }
 }
@@ -2287,12 +2281,13 @@ fn compute_edit_read_set(
         if let Some(slot) = new_resolved.slots.get(wp) {
             for dep in slot.all_deps() {
                 match dep {
-                    ReadDep::Interface(dp) | ReadDep::BaseInterface(dp) => {
+                    ReadDep::Interface { path: dp, .. }
+                    | ReadDep::PriorInterface { path: dp, .. } => {
                         if let Some(target) = parent_resolved.slots.get(dp) {
                             fp.interfaces.insert(dp.clone(), target.interface_hash());
                         }
                     }
-                    ReadDep::Impl(dp) | ReadDep::BaseImpl(dp) => {
+                    ReadDep::Impl { path: dp, .. } | ReadDep::PriorImpl { path: dp, .. } => {
                         if let Some(target) = parent_resolved.slots.get(dp)
                             && let Some(ih) = target.impl_hash()
                         {
@@ -2321,11 +2316,11 @@ fn describe_slot(slot: Option<&ResolvedSlot>) -> String {
                 .unwrap_or_default();
             format!("{body} : {}", format_term_brief(contract))
         }
-        Some(ResolvedSlot::NestedObject { object, .. }) => {
-            format!("object({} slots)", object.slots.len())
-        }
         Some(ResolvedSlot::DataDecl { ctors, .. }) => {
             format!("data({} ctors)", ctors.len())
+        }
+        Some(ResolvedSlot::StructDecl { fields, .. }) => {
+            format!("struct({} fields)", fields.len())
         }
     }
 }
@@ -2375,11 +2370,11 @@ fn build_discovery_records(
                 format!("abstract : {}", format_term_brief(contract))
             }
             ResolvedSlot::Term { contract, .. } => format_term_brief(contract),
-            ResolvedSlot::NestedObject { object, .. } => {
-                format!("object({} slots)", object.slots.len())
-            }
             ResolvedSlot::DataDecl { ctors, .. } => {
                 format!("data({} ctors)", ctors.len())
+            }
+            ResolvedSlot::StructDecl { fields, .. } => {
+                format!("struct({} fields)", fields.len())
             }
         };
         records.push(DiscoveryRecord {

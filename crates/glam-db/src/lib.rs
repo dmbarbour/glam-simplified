@@ -227,7 +227,7 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("abi.stack_align".into()),
-                            vec![ReadDep::Interface(SlotPath::new(["abi", "stack_align"]))],
+                            vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
                         ),
                     },
                 )],
@@ -252,7 +252,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::u64_val(32), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 )],
                 ..Default::default()
@@ -271,7 +271,7 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("abi.stack_align".into()),
-                            vec![ReadDep::Impl(SlotPath::new(["abi", "stack_align"]))],
+                            vec![ReadDep::impl_dep(SlotPath::new(["abi", "stack_align"]))],
                         ),
                     },
                 )],
@@ -308,7 +308,7 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Global("slot_a".into()),
-                            vec![ReadDep::Interface(SlotPath::single("slot_a"))],
+                            vec![ReadDep::interface(SlotPath::single("slot_a"))],
                         ),
                     },
                 )],
@@ -357,7 +357,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::u64_val(1000), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 )],
                 ..Default::default()
@@ -375,7 +375,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::u64_val(2000), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 )],
                 ..Default::default()
@@ -625,21 +625,21 @@ mod tests {
 
         let tx = glam_obj::parse_tx_sexpr(
             r#"
-            (tx (into x86demo/head)
-                (author "agent-2")
-                (message "author pure-glam x86 probe with META.proof and META.mutant")
-              (introduce abi.stack_align : U64 = 16)
-              (introduce code.bytes : Bytes = #x"b83c000000bf2a0000000f05")
-              (introduce code.META.proof.hoare : Str =
-                (str-concat
+            (:tx (:into x86demo/head)
+                (:author "agent-2")
+                (:message "author pure-glam x86 probe with META.proof and META.mutant")
+              (:introduce abi.stack_align : :U64 = 16)
+              (:introduce code.bytes : :Bytes = #x"b83c000000bf2a0000000f05")
+              (:introduce code.META.proof.hoare : :Str =
+                (:str-concat
                   "(hoare-prog \"x86_exit42\" (align "
-                  (str-from-u64 self.abi.stack_align)
+                  (:str-from-u64 abi.stack_align)
                   ") (ops (addi rsp rsp -16) (sd rbp rsp 0) (assert-aligned rsp 16) (mov64 rax 60) (mov64 rdi 42) (ld rbp rsp 0) (addi rsp rsp 16)) (post (= cur.rsp init.rsp) (= cur.rbp init.rbp) (= cur.rax 60) (= cur.rdi 42)))"))
-              (introduce code.META.tactic.hoare : Str = "symbolic-bv64-x86")
-              (introduce code.META.mutant.bad_align : Str = "(override abi.stack_align = 12)")
-              (introduce code.META.mutant.wrong_type : Str = "(override abi.stack_align = true)")
-              (introduce META.out : Dir =
-                (dir_insert_blob dir_empty "exit42.bin" self.code.bytes)))
+              (:introduce code.META.tactic.hoare : :Str = "symbolic-bv64-x86")
+              (:introduce code.META.mutant.bad_align : :Str = "(:override abi.stack_align = 12)")
+              (:introduce code.META.mutant.wrong_type : :Str = "(:override abi.stack_align = :true)")
+              (:introduce META.out : :Dir =
+                (:dir_insert_blob :dir_empty "exit42.bin" code.bytes)))
             "#,
         )
         .expect("parse tx");
@@ -695,19 +695,19 @@ mod tests {
         // - 3 well-targeted mutants: `expect-vc`, `expect-qtt`, and `AutoScoped`
         let init_tx = glam_obj::parse_tx_sexpr(
             r#"
-            (tx (into scoped/head) (author "test") (message "init scoped mutant suite")
-              (introduce x : U64 = 16)
-              (introduce p_x.META.proof.ok : Str =
-                (str-concat "(vc \"x_eq_16\" (goal (= " (str-from-u64 self.x) " 16)))"))
-              (introduce other.v : U64 = 100)
-              (introduce other.META.proof.ok : Str =
-                (str-concat "(vc \"other_eq_100\" (goal (= " (str-from-u64 self.other.v) " 100)))"))
-              (introduce p_x.META.mutant.exact_vc : Str =
-                "(mutant (expect-vc p_x.META.proof.ok \"x_eq_16\") (override x = 99))")
-              (introduce p_x.META.mutant.exact_qtt : Str =
-                "(mutant (expect-qtt) (override x = true))")
-              (introduce p_x.META.mutant.auto_cone : Str =
-                "(override x = 0)"))
+            (:tx (:into scoped/head) (:author "test") (:message "init scoped mutant suite")
+              (:introduce x : :U64 = 16)
+              (:introduce p_x.META.proof.ok : :Str =
+                (:str-concat "(vc \"x_eq_16\" (goal (= " (:str-from-u64 x) " 16)))"))
+              (:introduce other.v : :U64 = 100)
+              (:introduce other.META.proof.ok : :Str =
+                (:str-concat "(vc \"other_eq_100\" (goal (= " (:str-from-u64 other.v) " 100)))"))
+              (:introduce p_x.META.mutant.exact_vc : :Str =
+                "(:mutant (:expect-vc p_x.META.proof.ok \"x_eq_16\") (:override x = 99))")
+              (:introduce p_x.META.mutant.exact_qtt : :Str =
+                "(:mutant (:expect-qtt) (:override x = :true))")
+              (:introduce p_x.META.mutant.auto_cone : :Str =
+                "(:override x = 0)"))
             "#,
         )
         .expect("parse init tx");
@@ -726,9 +726,9 @@ mod tests {
         // Edit COMPLETELY UNRELATED slot `other.v` (changes whole-object `root_sh`!)
         let unrelated_tx = glam_obj::parse_tx_sexpr(
             r#"
-            (tx (override other.v = 200)
-                (override other.META.proof.ok =
-                  (str-concat "(vc \"other_eq_200\" (goal (= " (str-from-u64 self.other.v) " 200)))")))
+            (:tx (:override other.v = 200)
+                (:override other.META.proof.ok =
+                  (:str-concat "(vc \"other_eq_200\" (goal (= " (:str-from-u64 other.v) " 200)))")))
             "#,
         )
         .expect("parse unrelated tx");
@@ -759,11 +759,11 @@ mod tests {
         // BOTH must be flagged as `Survived` rather than falsely claiming the intended law was tested!
         let bad_mutants_tx = glam_obj::parse_tx_sexpr(
             r#"
-            (tx
-              (introduce p_x.META.mutant.accidental_qtt : Str =
-                "(mutant (expect-vc p_x.META.proof.ok \"x_eq_16\") (override x = true))")
-              (introduce p_x.META.mutant.wrong_vc_name : Str =
-                "(mutant (expect-vc p_x.META.proof.ok \"nonexistent_vc\") (override x = 99))"))
+            (:tx
+              (:introduce p_x.META.mutant.accidental_qtt : :Str =
+                "(:mutant (:expect-vc p_x.META.proof.ok \"x_eq_16\") (:override x = :true))")
+              (:introduce p_x.META.mutant.wrong_vc_name : :Str =
+                "(:mutant (:expect-vc p_x.META.proof.ok \"nonexistent_vc\") (:override x = 99))"))
             "#,
         )
         .expect("parse bad mutants");
