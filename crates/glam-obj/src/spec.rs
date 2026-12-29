@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use glam_hash::{CanonicalHasher, SpecHash};
-use glam_kernel::Term;
+use glam_kernel::{CtorDecl, Term, Usage};
 
 use crate::path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 
@@ -167,17 +167,28 @@ impl ParentEdge {
     }
 }
 
-/// Concrete body of a slot: either a core QTT term with read footprint,
-/// or a nested open object (`SpecNode`) subject to `extend(SpecDelta)`.
+/// Concrete body of a slot: a core QTT term with read footprint, a nested open object
+/// (`SpecNode`) subject to `extend(SpecDelta)`, or a user-declared inductive `data` type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotBody {
-    Term { term: Term, deps: Vec<ReadDep> },
+    Term {
+        term: Term,
+        deps: Vec<ReadDep>,
+    },
     NestedSpec(SpecNode),
+    DataDecl {
+        params: Vec<(Usage, Term)>,
+        ctors: Vec<CtorDecl>,
+    },
 }
 
 impl SlotBody {
     pub fn term(term: Term, deps: Vec<ReadDep>) -> Self {
         SlotBody::Term { term, deps }
+    }
+
+    pub fn data_decl(params: Vec<(Usage, Term)>, ctors: Vec<CtorDecl>) -> Self {
+        SlotBody::DataDecl { params, ctors }
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
@@ -193,6 +204,21 @@ impl SlotBody {
             SlotBody::NestedSpec(spec) => {
                 h.write_u8(1);
                 spec.encode(h);
+            }
+            SlotBody::DataDecl { params, ctors } => {
+                h.write_u8(2).write_usize(params.len());
+                for (u, ty) in params {
+                    h.write_u8(u.tag());
+                    ty.encode(h);
+                }
+                h.write_usize(ctors.len());
+                for c in ctors {
+                    h.write_str(&c.name).write_usize(c.fields.len());
+                    for (u, ty) in &c.fields {
+                        h.write_u8(u.tag());
+                        ty.encode(h);
+                    }
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ pub mod hoare;
 pub mod mutate;
 pub mod vc;
 pub mod vc_sexpr;
+pub mod vc_value;
 
 pub use hoare::{
     FnLogAddBug, SymState, TypedLabelDef, TypedLabelRef, VerifiedFrag, VerifiedFragBuilder,
@@ -13,10 +14,11 @@ pub use hoare::{
 };
 pub use mutate::{LawMutant, MutantOutcome, MutationCache, MutationReport, run_law_mutations};
 pub use vc::{
-    BuiltInSymbolicSolver, Pred, ProofCertificate, SolverBackend, SymExpr, VCSet,
+    BuiltInSymbolicSolver, Pred, ProofCertificate, SolverBackend, SymExpr, SymMem, VCSet,
     VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport, verify_vc_set,
 };
 pub use vc_sexpr::parse_vc_spec;
+pub use vc_value::{decode_expr, decode_mem, decode_pred, is_vc_data_type, vc_set_from_value};
 
 #[cfg(test)]
 mod tests {
@@ -205,5 +207,71 @@ mod tests {
         let broken = x86_spec.replace("(ld rbp rsp 0)", "(mov64 rbp 999)");
         let vcs_bad = parse_vc_spec(&broken).expect("parse broken");
         assert!(verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &vcs_bad).is_err());
+    }
+
+    #[test]
+    fn qfabv_mccarthy_memory_implies_and_value_data_adapter_verify_cleanly() {
+        use glam_eval::Value;
+        use glam_kernel::IntKind;
+
+        let sp = SymExpr::Sym("init.sp".into());
+        let ra = SymExpr::Sym("init.ra".into());
+        let s0 = SymExpr::Sym("init.s0".into());
+        let m0 = SymMem::Init("init.mem".into());
+        // Store `ra` at `sp + 8`, then store `s0` at `sp` -> `select(m2, sp + 8)` reduces to `ra`!
+        let m1 = SymMem::store(
+            m0,
+            SymExpr::bv_add(sp.clone(), SymExpr::Const(8)),
+            ra.clone(),
+        );
+        let m2 = SymMem::store(m1, sp.clone(), s0.clone());
+        let loaded_ra = SymExpr::select(m2.clone(), SymExpr::bv_add(sp.clone(), SymExpr::Const(8)));
+        assert_eq!(loaded_ra, ra);
+
+        // Unreduced symbolic select produces valid `(set-logic QF_ABV)` SMT-LIB2!
+        let unk_addr = SymExpr::Sym("ptr".into());
+        let vc_abv = VerificationCondition::new(
+            "abv_query",
+            vec![Pred::eq(unk_addr.clone(), sp.clone())],
+            Pred::eq(SymExpr::select(m2, unk_addr), s0),
+        );
+        let smt2 = vc_abv.to_smt2_query();
+        assert!(smt2.contains("(set-logic QF_ABV)"));
+        assert!(smt2.contains("(Array (_ BitVec 64) (_ BitVec 64))"));
+
+        // Direct `Value::Data` (`VC` -> `VCSet`) decoding without strings!
+        let v_const = |n: u64| Value::Data {
+            data_name: "logic.Expr".into(),
+            ctor_idx: 0,
+            fields: vec![Value::Int(IntKind::U64, n)],
+        };
+        let v_add = Value::Data {
+            data_name: "logic.Expr".into(),
+            ctor_idx: 2,
+            fields: vec![v_const(19), v_const(23)],
+        };
+        let v_eq = Value::Data {
+            data_name: "logic.Pred".into(),
+            ctor_idx: 2,
+            fields: vec![v_add, v_const(42)],
+        };
+        let v_vc = Value::Data {
+            data_name: "logic.VC".into(),
+            ctor_idx: 0,
+            fields: vec![
+                Value::Str("typed_19_plus_23".into()),
+                Value::Data {
+                    data_name: "logic.PredList".into(),
+                    ctor_idx: 0,
+                    fields: vec![],
+                },
+                v_eq,
+            ],
+        };
+        let set = vc_set_from_value(&v_vc).expect("decode Value::Data VC");
+        let mut cache = VerifyCache::new();
+        let rep = verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &set)
+            .expect("Value::Data VC verifies!");
+        assert_eq!(rep.solved_count, 1);
     }
 }

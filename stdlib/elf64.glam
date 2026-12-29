@@ -1,7 +1,8 @@
-; Shared pure-glam Linux ELF64 executable container (`std/elf64`).
-; Inherited via `(add-parent @<elf64-spec-hash>)` by both `x86-64` and `RV64I` targets.
+; Shared pure-glam Linux ELF64 executable container (`stdlib/elf64.glam`).
+; Inherits `stdlib/logic.glam` via `(add-parent @<logic-spec-hash>)` and expresses all
+; layout/alignment proofs as QTT-typed `(Data VCList)` values — zero `str-concat` proofs!
 (tx (author "glam-stdlib")
-    (message "Author shared pure-glam std/elf64 executable container")
+    (message "Author shared pure-glam std/elf64 with typed VCList layout proofs")
 
   ; Abstract architecture & machine-code payload slots filled by ISA targets
   (abstract elf.e_machine : U16)
@@ -50,7 +51,6 @@
   (introduce elf.binary : Bytes =
     (bytes-concat self.elf.header_bytes self.elf.phdr_bytes self.elf.payload))
 
-  ; Live computed ELF64 metadata & page-alignment proof obligation
   (introduce elf.META.doc.summary : Str =
     (str-concat
       "Pure-glam Linux ELF64 executable (e_machine="
@@ -61,22 +61,26 @@
       (str-from-u64 self.elf.total_size)
       " B)"))
 
-  (introduce elf.META.proof.layout : Str =
-    (str-concat
-      "(vcs "
-      "(vc \"elf_base_page_aligned\" (goal (aligned "
-      (str-from-u64 self.elf.base_vaddr)
-      " 4096))) "
-      "(vc \"elf_entry_matches_headers\" (goal (= "
-      (str-from-u64 self.elf.entry_vaddr)
-      " (+ "
-      (str-from-u64 self.elf.base_vaddr)
-      " 120)))) "
-      "(vc \"elf_header_exact_64\" (goal (= "
-      (str-from-u64 (bytes-len self.elf.header_bytes))
-      " 64))) "
-      "(vc \"elf_phdr_exact_56\" (goal (= "
-      (str-from-u64 (bytes-len self.elf.phdr_bytes))
-      " 56))))"))
+  ; 100% QTT-typed `(Data VCList)` layout obligations (zero string concatenation!)
+  (introduce elf.META.proof.layout : (Data VCList) =
+    (self.logic.vcons
+      (self.logic.vc "elf_base_page_aligned" self.logic.pnil
+        (self.logic.aligned (self.logic.const self.elf.base_vaddr) 4096))
+      (self.logic.vcons
+        (self.logic.vc "elf_entry_matches_headers" self.logic.pnil
+          (self.logic.eq
+            (self.logic.const self.elf.entry_vaddr)
+            (self.logic.add (self.logic.const self.elf.base_vaddr) (self.logic.const 120))))
+        (self.logic.vcons
+          (self.logic.vc "elf_header_exact_64" self.logic.pnil
+            (self.logic.eq
+              (self.logic.const (bytes-len self.elf.header_bytes))
+              (self.logic.const 64)))
+          (self.logic.vcons
+            (self.logic.vc "elf_phdr_exact_56" self.logic.pnil
+              (self.logic.eq
+                (self.logic.const (bytes-len self.elf.phdr_bytes))
+                (self.logic.const 56)))
+            self.logic.vnil)))))
 
-  (introduce elf.META.tactic.layout : Str = "symbolic-bv64-elf64"))
+  (introduce elf.META.tactic.layout : Str = "symbolic-qfabv-elf64"))

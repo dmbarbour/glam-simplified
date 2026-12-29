@@ -1,0 +1,112 @@
+; Portable, target-agnostic, SMT-LIB2 (`QF_ABV`) aligned Logic IR (`stdlib/logic.glam`).
+;
+; Defined entirely in pure `glam` via `(data ...)` declarations — zero ISA concepts baked in.
+; `glam-verify` translates evaluated `VC` / `VCList` values directly to the built-in solver
+; and standard SMT-LIB2 `(set-logic QF_BV|QF_ABV)` queries without string concatenation.
+(tx (author "glam-stdlib")
+    (message "Author portable SMT-LIB2-aligned Logic IR (stdlib/logic.glam)")
+
+  ; 64-bit bitvector symbolic expressions (`(_ BitVec 64)`)
+  (data Expr ()
+    (Const  U64)                       ; 0: (_ bv<n> 64)
+    (Sym    Str)                       ; 1: target-agnostic uninterpreted BV64 symbol
+    (Add    (Data Expr) (Data Expr))   ; 2: (bvadd a b)
+    (Sub    (Data Expr) (Data Expr))   ; 3: (bvsub a b)
+    (And    (Data Expr) (Data Expr))   ; 4: (bvand a b)
+    (Or     (Data Expr) (Data Expr))   ; 5: (bvor a b)
+    (Xor    (Data Expr) (Data Expr))   ; 6: (bvxor a b)
+    (Shl    (Data Expr) (Data Expr))   ; 7: (bvshl a b)
+    (LShr   (Data Expr) (Data Expr))   ; 8: (bvlshr a b)
+    (AShr   (Data Expr) (Data Expr))   ; 9: (bvashr a b)
+    (Mul    (Data Expr) (Data Expr))   ; 10: (bvmul a b)
+    (Select (Data Mem)  (Data Expr)))  ; 11: (select mem addr)
+
+  ; 64-bit symbolic memory arrays (`(Array (_ BitVec 64) (_ BitVec 64))`)
+  (data Mem ()
+    (InitMem Str)                                  ; 0: initial uninterpreted memory
+    (Store   (Data Mem) (Data Expr) (Data Expr)))  ; 1: (store mem addr val)
+
+  ; First-order logical predicates (`Bool`)
+  (data Pred ()
+    (True)                             ; 0: true
+    (False)                            ; 1: false
+    (Eq      (Data Expr) (Data Expr))  ; 2: (= a b)
+    (Ne      (Data Expr) (Data Expr))  ; 3: (not (= a b))
+    (ULt     (Data Expr) (Data Expr))  ; 4: (bvult a b)
+    (ULe     (Data Expr) (Data Expr))  ; 5: (bvule a b)
+    (SLt     (Data Expr) (Data Expr))  ; 6: (bvslt a b)
+    (SLe     (Data Expr) (Data Expr))  ; 7: (bvsle a b)
+    (Aligned (Data Expr) U64)          ; 8: (= (bvand e (_ bv<align-1> 64)) (_ bv0 64))
+    (Not     (Data Pred))              ; 9: (not p)
+    (And     (Data Pred) (Data Pred))  ; 10: (and p q)
+    (Or      (Data Pred) (Data Pred))  ; 11: (or p q)
+    (Implies (Data Pred) (Data Pred))) ; 12: (=> p q)
+
+  (data PredList ()
+    (PNil)                             ; 0
+    (PCons   (Data Pred) (Data PredList))) ; 1
+
+  (data VC ()
+    (MkVC    Str (Data PredList) (Data Pred))) ; 0: named `assumptions ==> goal`
+
+  (data VCList ()
+    (VNil)                             ; 0
+    (VCons   (Data VC) (Data VCList))) ; 1
+
+  ; Ergonomic pure-glam constructor helpers (overridable via C3 inheritance!)
+  (introduce logic.const : (-> (w U64) (Data Expr)) =
+    (lam (w n : U64) (ctor Expr 0 () n)))
+
+  (introduce logic.sym : (-> (w Str) (Data Expr)) =
+    (lam (w s : Str) (ctor Expr 1 () s)))
+
+  (introduce logic.add : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 2 () a b)))
+
+  (introduce logic.sub : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 3 () a b)))
+
+  (introduce logic.select : (-> (w (Data Mem)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w m : (Data Mem)) (w a : (Data Expr))) (ctor Expr 11 () m a)))
+
+  (introduce logic.init_mem : (-> (w Str) (Data Mem)) =
+    (lam (w s : Str) (ctor Mem 0 () s)))
+
+  (introduce logic.store : (-> (w (Data Mem)) (w (Data Expr)) (w (Data Expr)) (Data Mem)) =
+    (lam ((w m : (Data Mem)) (w a : (Data Expr)) (w v : (Data Expr)))
+      (ctor Mem 1 () m a v)))
+
+  (introduce logic.true : (Data Pred) = (ctor Pred 0 ()))
+  (introduce logic.false : (Data Pred) = (ctor Pred 1 ()))
+
+  (introduce logic.eq : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 2 () a b)))
+
+  (introduce logic.ne : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 3 () a b)))
+
+  (introduce logic.aligned : (-> (w (Data Expr)) (w U64) (Data Pred)) =
+    (lam ((w e : (Data Expr)) (w align : U64)) (ctor Pred 8 () e align)))
+
+  (introduce logic.and : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
+    (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 10 () a b)))
+
+  (introduce logic.implies : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
+    (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 12 () a b)))
+
+  (introduce logic.pnil : (Data PredList) = (ctor PredList 0 ()))
+
+  (introduce logic.pcons : (-> (w (Data Pred)) (w (Data PredList)) (Data PredList)) =
+    (lam ((w p : (Data Pred)) (w ps : (Data PredList))) (ctor PredList 1 () p ps)))
+
+  (introduce logic.vc : (-> (w Str) (w (Data PredList)) (w (Data Pred)) (Data VC)) =
+    (lam ((w name : Str) (w assumps : (Data PredList)) (w goal : (Data Pred)))
+      (ctor VC 0 () name assumps goal)))
+
+  (introduce logic.vnil : (Data VCList) = (ctor VCList 0 ()))
+
+  (introduce logic.vcons : (-> (w (Data VC)) (w (Data VCList)) (Data VCList)) =
+    (lam ((w v : (Data VC)) (w vs : (Data VCList))) (ctor VCList 1 () v vs)))
+
+  (override META.doc.summary =
+    "Portable target-agnostic SMT-LIB2 (QF_ABV) Logic IR defined in pure glam"))

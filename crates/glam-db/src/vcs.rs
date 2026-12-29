@@ -19,8 +19,8 @@ use glam_obj::{
 };
 use glam_verify::{
     BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, Pred, VCSet,
-    VerificationCondition, VerifyCache, VerifyReport, build_fn_log_add, package_pcc_dir,
-    parse_vc_spec, run_law_mutations, verify_vc_set,
+    VerificationCondition, VerifyCache, VerifyReport, build_fn_log_add, is_vc_data_type,
+    package_pcc_dir, parse_vc_spec, run_law_mutations, vc_set_from_value, verify_vc_set,
 };
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
@@ -175,6 +175,26 @@ pub fn collect_object_vcs(
                     vec![],
                     Pred::True,
                 ));
+            }
+            ResolvedSlot::Term {
+                contract: Term::DataTy { name, .. },
+                ..
+            } if is_vc_data_type(name) => {
+                // First-class typed `VC` / `VCList` data from `stdlib/logic.glam` (zero strings!).
+                let val = ev
+                    .eval_slot(path)
+                    .map_err(|e| DbError::ProofVerificationFailed {
+                        goal: path.to_dotted(),
+                        reason: format!("failed evaluating typed VC proof slot: {e}"),
+                    })?;
+                let parsed =
+                    vc_set_from_value(&val).map_err(|e| DbError::ProofVerificationFailed {
+                        goal: path.to_dotted(),
+                        reason: e,
+                    })?;
+                for (_, vc) in parsed.iter() {
+                    vcs.push(vc.clone());
+                }
             }
             ResolvedSlot::Term {
                 contract: Term::StrTy,
@@ -1982,6 +2002,9 @@ fn describe_slot(slot: Option<&ResolvedSlot>) -> String {
         Some(ResolvedSlot::NestedObject { object, .. }) => {
             format!("object({} slots)", object.slots.len())
         }
+        Some(ResolvedSlot::DataDecl { ctors, .. }) => {
+            format!("data({} ctors)", ctors.len())
+        }
     }
 }
 
@@ -2032,6 +2055,9 @@ fn build_discovery_records(
             ResolvedSlot::Term { contract, .. } => format_term_brief(contract),
             ResolvedSlot::NestedObject { object, .. } => {
                 format!("object({} slots)", object.slots.len())
+            }
+            ResolvedSlot::DataDecl { ctors, .. } => {
+                format!("data({} ctors)", ctors.len())
             }
         };
         records.push(DiscoveryRecord {

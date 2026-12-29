@@ -90,17 +90,47 @@ fn check_resolved(
     checked_slots: &mut usize,
     cached_slots: &mut usize,
 ) -> Result<(), ObjError> {
+    // Register all user-declared `(data ...)` inductives on this object into a derived `Env`
+    // and compute a deterministic digest so changing any datatype invalidates term caches.
+    let mut env_with_data = base_env.clone();
+    let mut data_digest_h = FactHash::hasher();
+    let mut has_data = false;
+    for (path, slot) in &obj.slots {
+        if let ResolvedSlot::DataDecl {
+            params,
+            ctors,
+            interface_hash,
+            ..
+        } = slot
+        {
+            has_data = true;
+            data_digest_h
+                .write_path(&path.0)
+                .write_digest(interface_hash.digest());
+            env_with_data
+                .register_inductive(path.to_dotted(), params.clone(), ctors.clone())
+                .map_err(|err| ObjError::KernelCheckFailed {
+                    slot: path.clone(),
+                    err,
+                })?;
+        }
+    }
+    let data_digest = has_data.then(|| data_digest_h.finish());
+
     for (path, slot) in &obj.slots {
         match slot {
-            ResolvedSlot::Abstract { .. } => {}
+            ResolvedSlot::Abstract { .. } | ResolvedSlot::DataDecl { .. } => {}
             ResolvedSlot::NestedObject { object, .. } => {
-                check_resolved(object, cache, base_env, checked_slots, cached_slots)?;
+                check_resolved(object, cache, &env_with_data, checked_slots, cached_slots)?;
             }
             ResolvedSlot::Term { layers, .. } => {
                 for (idx, layer) in layers.iter().enumerate() {
                     let mut fh = FactHash::hasher();
                     fh.write_digest(layer.interface_hash.digest())
                         .write_digest(layer.impl_hash.digest());
+                    if let Some(dd) = data_digest {
+                        fh.write_digest(dd);
+                    }
                     let fact_key = FactHash::from_digest(fh.finish());
 
                     if cache.verified_facts.contains(&fact_key) {
@@ -109,7 +139,7 @@ fn check_resolved(
                     }
 
                     // Elaborate minimal local kernel `Env` for this layer's exact footprint.
-                    let mut local_env = base_env.clone();
+                    let mut local_env = env_with_data.clone();
 
                     // Bind `@base.<path>` to the prior C3 layer `layers[idx - 1]` when cooperative.
                     if layer.uses_base && idx > 0 {
@@ -130,6 +160,7 @@ fn check_resolved(
                         }
                     }
 
+                    let mut visited_impls = HashSet::new();
                     for dep in &layer.deps {
                         match dep {
                             ReadDep::Interface(dp) => {
@@ -144,34 +175,18 @@ fn check_resolved(
                                     | ResolvedSlot::Term { contract: ct, .. } => {
                                         local_env.insert_opaque(dp.to_dotted(), ct.clone());
                                     }
-                                    ResolvedSlot::NestedObject { .. } => {}
+                                    ResolvedSlot::NestedObject { .. }
+                                    | ResolvedSlot::DataDecl { .. } => {}
                                 }
                             }
                             ReadDep::Impl(dp) => {
-                                let target = obj.slots.get(dp).ok_or_else(|| {
-                                    ObjError::MissingDependency {
-                                        from: path.clone(),
-                                        missing: dp.clone(),
-                                    }
-                                })?;
-                                match target {
-                                    ResolvedSlot::Term {
-                                        contract: ct,
-                                        layers: dep_layers,
-                                        ..
-                                    } => {
-                                        let body = elaborate_layers(dp, dep_layers);
-                                        local_env.insert_transparent(
-                                            dp.to_dotted(),
-                                            ct.clone(),
-                                            body,
-                                        );
-                                    }
-                                    ResolvedSlot::Abstract { contract: ct, .. } => {
-                                        local_env.insert_opaque(dp.to_dotted(), ct.clone());
-                                    }
-                                    ResolvedSlot::NestedObject { .. } => {}
-                                }
+                                insert_impl_dep_transitive(
+                                    obj,
+                                    path,
+                                    dp,
+                                    &mut local_env,
+                                    &mut visited_impls,
+                                )?;
                             }
                             ReadDep::BaseInterface(_) | ReadDep::BaseImpl(_) => {}
                         }
@@ -189,6 +204,55 @@ fn check_resolved(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Insert a `ReadDep::Impl(dp)` transparently into `local_env`, along with any transitive
+/// `ReadDep::Impl` dependencies of `dp` (enabling transparent Record type aliases like
+/// `X86Cursor -> X86State` to unfold cleanly in `whnf`!).
+fn insert_impl_dep_transitive(
+    obj: &ResolvedObject,
+    requester: &SlotPath,
+    dp: &SlotPath,
+    local_env: &mut Env,
+    visited: &mut HashSet<SlotPath>,
+) -> Result<(), ObjError> {
+    if !visited.insert(dp.clone()) {
+        return Ok(());
+    }
+    let target = obj
+        .slots
+        .get(dp)
+        .ok_or_else(|| ObjError::MissingDependency {
+            from: requester.clone(),
+            missing: dp.clone(),
+        })?;
+    match target {
+        ResolvedSlot::Term {
+            contract: ct,
+            layers: dep_layers,
+            ..
+        } => {
+            for d in target.all_deps() {
+                if let ReadDep::Impl(sub_dp) = d {
+                    insert_impl_dep_transitive(obj, dp, sub_dp, local_env, visited)?;
+                } else if let ReadDep::Interface(sub_dp) = d
+                    && let Some(
+                        ResolvedSlot::Abstract { contract: sct, .. }
+                        | ResolvedSlot::Term { contract: sct, .. },
+                    ) = obj.slots.get(sub_dp)
+                {
+                    local_env.insert_opaque(sub_dp.to_dotted(), sct.clone());
+                }
+            }
+            let body = elaborate_layers(dp, dep_layers);
+            local_env.insert_transparent(dp.to_dotted(), ct.clone(), body);
+        }
+        ResolvedSlot::Abstract { contract: ct, .. } => {
+            local_env.insert_opaque(dp.to_dotted(), ct.clone());
+        }
+        ResolvedSlot::NestedObject { .. } | ResolvedSlot::DataDecl { .. } => {}
     }
     Ok(())
 }

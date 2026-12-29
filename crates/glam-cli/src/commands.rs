@@ -1764,6 +1764,9 @@ fn summarize_slot(slot: &ResolvedSlot) -> String {
         ResolvedSlot::NestedObject { object, .. } => {
             format!("object ({} slots)", object.slots.len())
         }
+        ResolvedSlot::DataDecl { ctors, .. } => {
+            format!("data ({} ctors)", ctors.len())
+        }
     }
 }
 

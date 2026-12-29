@@ -67,9 +67,33 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     run_glam(&home, &["init"]);
 
     // =========================================================================
-    // 1. Author shared pure-`glam` `std/elf64` container via `glam tx`
+    // 1. Author shared `stdlib/logic.glam` (QF_ABV Logic IR) & `stdlib/elf64.glam`
     // =========================================================================
+    run_glam(&home, &["project", "new", "logic"]);
+    let logic_path = root.join("stdlib/logic.glam");
+    run_glam(
+        &home,
+        &["tx", logic_path.to_str().unwrap(), "--into", "logic/head"],
+    );
+    let logic_spec_hash = run_glam(&home, &["query", "spec-hash", "logic/head"])
+        .trim()
+        .to_string();
+    assert_eq!(logic_spec_hash.len(), 64, "expected 64-hex logic SpecHash");
+
     run_glam(&home, &["project", "new", "elf64"]);
+    let add_logic_parent = format!("(add-parent @{logic_spec_hash})");
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "elf64/head",
+            "-e",
+            &add_logic_parent,
+            "-m",
+            "inherit portable std/logic",
+        ],
+    );
     let elf64_path = root.join("stdlib/elf64.glam");
     run_glam(
         &home,
@@ -103,19 +127,19 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
         &["tx", x86_path.to_str().unwrap(), "--into", "hello_x86/head"],
     );
 
-    // Check, verify declarative Hoare + ELF64 VCs, and kill 100% of declarative mutants!
+    // Check, verify typed `(Data VCList)` Hoare + ELF64 VCs, and kill 5/5 code-body & ABI mutants!
     let x86_chk = run_glam(&home, &["check", "hello_x86/head", "--json"]);
     assert!(x86_chk.contains("\"unfulfilled_abstracts\":[]"));
     let x86_ver = run_glam(&home, &["verify", "hello_x86/head", "--json"]);
     assert!(x86_ver.contains("\"status\":\"verified\""));
-    assert!(x86_ver.contains("symbolic-bv64-x86_64"));
+    assert!(x86_ver.contains("symbolic-qfabv-x86_64"));
     let x86_mut = run_glam(
         &home,
-        &["mutate", "hello_x86/head", "--timeout-ms", "500", "--json"],
+        &["mutate", "hello_x86/head", "--timeout-ms", "1500", "--json"],
     );
     assert!(
-        x86_mut.contains("\"killed\":3") && x86_mut.contains("\"survived\":0"),
-        "expected 3/3 declarative x86 mutants killed: {x86_mut}"
+        x86_mut.contains("\"killed\":5") && x86_mut.contains("\"survived\":0"),
+        "expected 5/5 declarative x86 code-body + ABI mutants killed: {x86_mut}"
     );
 
     // Extract pure reproducible `bin/hello_x86_64` + sidecar proofs!
@@ -236,14 +260,20 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     assert!(rv_chk.contains("\"unfulfilled_abstracts\":[]"));
     let rv_ver = run_glam(&home, &["verify", "hello_rv64/head", "--json"]);
     assert!(rv_ver.contains("\"status\":\"verified\""));
-    assert!(rv_ver.contains("symbolic-bv64-rv64i"));
+    assert!(rv_ver.contains("symbolic-qfabv-rv64i"));
     let rv_mut = run_glam(
         &home,
-        &["mutate", "hello_rv64/head", "--timeout-ms", "500", "--json"],
+        &[
+            "mutate",
+            "hello_rv64/head",
+            "--timeout-ms",
+            "1500",
+            "--json",
+        ],
     );
     assert!(
-        rv_mut.contains("\"killed\":3") && rv_mut.contains("\"survived\":0"),
-        "expected 3/3 declarative RV64I mutants killed: {rv_mut}"
+        rv_mut.contains("\"killed\":5") && rv_mut.contains("\"survived\":0"),
+        "expected 5/5 declarative RV64I code-body + ABI mutants killed: {rv_mut}"
     );
 
     let rv_dist = home.join("dist_rv64");
@@ -260,6 +290,11 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     assert!(rv_exe.exists());
     assert!(rv_dist.join("proofs/obligations.cert").exists());
     assert!(rv_dist.join("proofs/obligations.smt2").exists());
+    let smt2_rv = fs::read_to_string(rv_dist.join("proofs/obligations.smt2")).unwrap();
+    assert!(
+        smt2_rv.contains("(set-logic QF_BV)"),
+        "expected valid SMT-LIB2 output:\n{smt2_rv}"
+    );
 
     // Validate RV64I ELF64 headers with system `readelf`!
     let re_rv = Command::new("readelf")
@@ -308,11 +343,40 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     assert_eq!(rv_exit_77, 77);
     assert_eq!(rv_stdout_77, "Hello from glam RV64I!\n");
 
+    // Also test the `beqz` TAKEN branch path (`19 + (-19) == 0` -> skips `addi t0, x0, 1`, exits 0)!
+    run_glam(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "hello_rv64/head",
+            "-e",
+            "(override app.arg_b = -19i32)",
+            "-m",
+            "override arg_b to -19 (exercise beqz taken edge)",
+        ],
+    );
+    run_glam(&home, &["verify", "hello_rv64/head"]);
+    let rv_dist_0 = home.join("dist_rv64_0");
+    run_glam(
+        &home,
+        &[
+            "extract",
+            "hello_rv64/head",
+            "-o",
+            rv_dist_0.to_str().unwrap(),
+        ],
+    );
+    let rv_bytes_0 = fs::read(rv_dist_0.join("bin/hello_rv64i")).unwrap();
+    let (rv_exit_0, rv_stdout_0) = emulate_rv64i_elf64(&rv_bytes_0);
+    assert_eq!(rv_exit_0, 0);
+    assert_eq!(rv_stdout_0, "Hello from glam RV64I!\n");
+
     // Verify live computed `META.doc.summary` updated automatically on BOTH projects!
     let x86_doc = run_glam(&home, &["eval", "hello_x86/head", "META.doc.summary"]);
     assert!(x86_doc.contains("exit=7"));
     let rv_doc = run_glam(&home, &["eval", "hello_rv64/head", "META.doc.summary"]);
-    assert!(rv_doc.contains("sum=77"));
+    assert!(rv_doc.contains("sum=0"));
 
     let _ = fs::remove_dir_all(&home);
 }
@@ -404,6 +468,20 @@ fn emulate_rv64i_elf64(elf: &[u8]) -> (i64, String) {
                 }
                 if rd != 0 {
                     regs[rd] = u64::from_le_bytes(bytes);
+                }
+            }
+            // BRANCH (`beq`)
+            0x63 if funct3 == 0 => {
+                let b12 = (word >> 31) & 1;
+                let b10_5 = (word >> 25) & 0x3f;
+                let b4_1 = (word >> 8) & 0xf;
+                let b11 = (word >> 7) & 1;
+                let raw = (b12 << 12) | (b11 << 11) | (b10_5 << 5) | (b4_1 << 1);
+                let imm = (((raw as i32) << 19) >> 19) as i64 as u64;
+                if regs[rs1] == regs[rs2] {
+                    pc = pc.wrapping_add(imm);
+                    regs[0] = 0;
+                    continue;
                 }
             }
             // SYSTEM (`ecall`)
