@@ -1,151 +1,153 @@
 ; Portable, target-agnostic, SMT-LIB2 (`QF_ABV`) aligned Logic IR (`stdlib/logic.glam`).
 ;
-; Defined entirely in pure `glam` via `(data ...)` declarations — zero ISA concepts baked in.
-; `glam-verify` translates evaluated `VC` / `VCList` values directly to the built-in solver
-; and standard SMT-LIB2 `(set-logic QF_BV|QF_ABV)` queries without string concatenation.
-(tx (author "glam-stdlib")
-    (message "Author portable SMT-LIB2-aligned Logic IR (stdlib/logic.glam)")
+; Defined entirely in pure `glam` via open extensible `:data` prefix-objects (`.` = open
+; self-recursion, `^` = enclosing scope). `glam-verify` decodes evaluated `VC` / `VCList`
+; values by constructor name directly via `ResolvedObject`, making proofs immune to users
+; adding or removing constructors on `Expr`, `Mem`, or `Pred`.
+(:tx (:author "glam-stdlib")
+     (:message "Author portable SMT-LIB2-aligned open Logic IR (stdlib/logic.glam)")
 
   ; 64-bit bitvector symbolic expressions (`(_ BitVec 64)`)
-  (data Expr ()
-    (Const  U64)                       ; 0: (_ bv<n> 64)
-    (Sym    Str)                       ; 1: target-agnostic uninterpreted BV64 symbol
-    (Add    (Data Expr) (Data Expr))   ; 2: (bvadd a b)
-    (Sub    (Data Expr) (Data Expr))   ; 3: (bvsub a b)
-    (And    (Data Expr) (Data Expr))   ; 4: (bvand a b)
-    (Or     (Data Expr) (Data Expr))   ; 5: (bvor a b)
-    (Xor    (Data Expr) (Data Expr))   ; 6: (bvxor a b)
-    (Shl    (Data Expr) (Data Expr))   ; 7: (bvshl a b)
-    (LShr   (Data Expr) (Data Expr))   ; 8: (bvlshr a b)
-    (AShr   (Data Expr) (Data Expr))   ; 9: (bvashr a b)
-    (Mul    (Data Expr) (Data Expr))   ; 10: (bvmul a b)
-    (Select (Data Mem)  (Data Expr)))  ; 11: (select mem addr)
+  (:data Expr ()
+    (Const  ($ :U64))                 ; (_ bv<n> 64)
+    (Sym    ($ :Str))                 ; target-agnostic uninterpreted BV64 symbol
+    (Add    ($ .) ($ .))              ; (bvadd a b)
+    (Sub    ($ .) ($ .))              ; (bvsub a b)
+    (And    ($ .) ($ .))              ; (bvand a b)
+    (Or     ($ .) ($ .))              ; (bvor a b)
+    (Xor    ($ .) ($ .))              ; (bvxor a b)
+    (Shl    ($ .) ($ .))              ; (bvshl a b)
+    (LShr   ($ .) ($ .))              ; (bvlshr a b)
+    (AShr   ($ .) ($ .))              ; (bvashr a b)
+    (Mul    ($ .) ($ .))              ; (bvmul a b)
+    (Select ($ ^Mem) ($ .)))          ; (select mem addr)
 
   ; 64-bit symbolic memory arrays (`(Array (_ BitVec 64) (_ BitVec 64))`)
-  (data Mem ()
-    (InitMem Str)                                  ; 0: initial uninterpreted memory
-    (Store   (Data Mem) (Data Expr) (Data Expr)))  ; 1: (store mem addr val)
+  (:data Mem ()
+    (InitMem ($ :Str))                ; initial uninterpreted memory
+    (Store   ($ .) ($ ^Expr) ($ ^Expr))) ; (store mem addr val)
 
   ; First-order logical predicates (`Bool`)
-  (data Pred ()
-    (True)                             ; 0: true
-    (False)                            ; 1: false
-    (Eq      (Data Expr) (Data Expr))  ; 2: (= a b)
-    (Ne      (Data Expr) (Data Expr))  ; 3: (not (= a b))
-    (ULt     (Data Expr) (Data Expr))  ; 4: (bvult a b)
-    (ULe     (Data Expr) (Data Expr))  ; 5: (bvule a b)
-    (SLt     (Data Expr) (Data Expr))  ; 6: (bvslt a b)
-    (SLe     (Data Expr) (Data Expr))  ; 7: (bvsle a b)
-    (Aligned (Data Expr) U64)          ; 8: (= (bvand e (_ bv<align-1> 64)) (_ bv0 64))
-    (Not     (Data Pred))              ; 9: (not p)
-    (And     (Data Pred) (Data Pred))  ; 10: (and p q)
-    (Or      (Data Pred) (Data Pred))  ; 11: (or p q)
-    (Implies (Data Pred) (Data Pred))) ; 12: (=> p q)
+  (:data Pred ()
+    (True)                            ; true
+    (False)                           ; false
+    (Eq      ($ ^Expr) ($ ^Expr))     ; (= a b)
+    (Ne      ($ ^Expr) ($ ^Expr))     ; (not (= a b))
+    (ULt     ($ ^Expr) ($ ^Expr))     ; (bvult a b)
+    (ULe     ($ ^Expr) ($ ^Expr))     ; (bvule a b)
+    (SLt     ($ ^Expr) ($ ^Expr))     ; (bvslt a b)
+    (SLe     ($ ^Expr) ($ ^Expr))     ; (bvsle a b)
+    (Aligned ($ ^Expr) ($ :U64))      ; (= (bvand e (_ bv<align-1> 64)) (_ bv0 64))
+    (Not     ($ .))                   ; (not p)
+    (And     ($ .) ($ .))             ; (and p q)
+    (Or      ($ .) ($ .))             ; (or p q)
+    (Implies ($ .) ($ .)))            ; (=> p q)
 
-  (data PredList ()
-    (PNil)                             ; 0
-    (PCons   (Data Pred) (Data PredList))) ; 1
+  (:data PredList ()
+    (PNil)
+    (PCons ($ ^Pred) ($ .)))
 
-  (data VC ()
-    (MkVC    Str (Data PredList) (Data Pred))) ; 0: named `assumptions ==> goal`
+  (:data VC ()
+    (MkVC ($ :Str) ($ ^PredList) ($ ^Pred))) ; named `assumptions ==> goal`
 
-  (data VCList ()
-    (VNil)                             ; 0
-    (VCons   (Data VC) (Data VCList))) ; 1
+  (:data VCList ()
+    (VNil)
+    (VCons ($ ^VC) ($ .)))
 
-  ; Ergonomic pure-glam constructor helpers (overridable via C3 inheritance!)
-  (introduce logic.const : (-> (w U64) (Data Expr)) =
-    (lam (w n : U64) (ctor Expr 0 () n)))
+  ; Ergonomic pure-glam constructor helpers inside prefix-object `logic` (overridable via C3!)
+  (:extend logic
+    (:introduce const : (:-> ($ :U64) ^Expr) =
+      (:lam ($n : :U64) (:ctor ^Expr.Const $n)))
 
-  (introduce logic.sym : (-> (w Str) (Data Expr)) =
-    (lam (w s : Str) (ctor Expr 1 () s)))
+    (:introduce sym : (:-> ($ :Str) ^Expr) =
+      (:lam ($s : :Str) (:ctor ^Expr.Sym $s)))
 
-  (introduce logic.add : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 2 () a b)))
+    (:introduce add : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.Add $a $b)))
 
-  (introduce logic.sub : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 3 () a b)))
+    (:introduce sub : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.Sub $a $b)))
 
-  (introduce logic.bvand : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 4 () a b)))
+    (:introduce bvand : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.And $a $b)))
 
-  (introduce logic.bvor : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 5 () a b)))
+    (:introduce bvor : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.Or $a $b)))
 
-  (introduce logic.bvxor : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 6 () a b)))
+    (:introduce bvxor : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.Xor $a $b)))
 
-  (introduce logic.shl : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 7 () a b)))
+    (:introduce shl : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.Shl $a $b)))
 
-  (introduce logic.lshr : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 8 () a b)))
+    (:introduce lshr : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.LShr $a $b)))
 
-  (introduce logic.ashr : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 9 () a b)))
+    (:introduce ashr : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.AShr $a $b)))
 
-  (introduce logic.mul : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 10 () a b)))
+    (:introduce mul : (:-> ($ ^Expr) ($ ^Expr) ^Expr) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Expr.Mul $a $b)))
 
-  (introduce logic.select : (-> (w (Data Mem)) (w (Data Expr)) (Data Expr)) =
-    (lam ((w m : (Data Mem)) (w a : (Data Expr))) (ctor Expr 11 () m a)))
+    (:introduce select : (:-> ($ ^Mem) ($ ^Expr) ^Expr) =
+      (:lam (($m : ^Mem) ($a : ^Expr)) (:ctor ^Expr.Select $m $a)))
 
-  (introduce logic.init_mem : (-> (w Str) (Data Mem)) =
-    (lam (w s : Str) (ctor Mem 0 () s)))
+    (:introduce init_mem : (:-> ($ :Str) ^Mem) =
+      (:lam ($s : :Str) (:ctor ^Mem.InitMem $s)))
 
-  (introduce logic.store : (-> (w (Data Mem)) (w (Data Expr)) (w (Data Expr)) (Data Mem)) =
-    (lam ((w m : (Data Mem)) (w a : (Data Expr)) (w v : (Data Expr)))
-      (ctor Mem 1 () m a v)))
+    (:introduce store : (:-> ($ ^Mem) ($ ^Expr) ($ ^Expr) ^Mem) =
+      (:lam (($m : ^Mem) ($a : ^Expr) ($v : ^Expr))
+        (:ctor ^Mem.Store $m $a $v)))
 
-  (introduce logic.true : (Data Pred) = (ctor Pred 0 ()))
-  (introduce logic.false : (Data Pred) = (ctor Pred 1 ()))
+    (:introduce true : ^Pred = (:ctor ^Pred.True))
+    (:introduce false : ^Pred = (:ctor ^Pred.False))
 
-  (introduce logic.eq : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 2 () a b)))
+    (:introduce eq : (:-> ($ ^Expr) ($ ^Expr) ^Pred) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Pred.Eq $a $b)))
 
-  (introduce logic.ne : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 3 () a b)))
+    (:introduce ne : (:-> ($ ^Expr) ($ ^Expr) ^Pred) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Pred.Ne $a $b)))
 
-  (introduce logic.ult : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 4 () a b)))
+    (:introduce ult : (:-> ($ ^Expr) ($ ^Expr) ^Pred) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Pred.ULt $a $b)))
 
-  (introduce logic.ule : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 5 () a b)))
+    (:introduce ule : (:-> ($ ^Expr) ($ ^Expr) ^Pred) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Pred.ULe $a $b)))
 
-  (introduce logic.slt : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 6 () a b)))
+    (:introduce slt : (:-> ($ ^Expr) ($ ^Expr) ^Pred) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Pred.SLt $a $b)))
 
-  (introduce logic.sle : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
-    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 7 () a b)))
+    (:introduce sle : (:-> ($ ^Expr) ($ ^Expr) ^Pred) =
+      (:lam (($a : ^Expr) ($b : ^Expr)) (:ctor ^Pred.SLe $a $b)))
 
-  (introduce logic.aligned : (-> (w (Data Expr)) (w U64) (Data Pred)) =
-    (lam ((w e : (Data Expr)) (w align : U64)) (ctor Pred 8 () e align)))
+    (:introduce aligned : (:-> ($ ^Expr) ($ :U64) ^Pred) =
+      (:lam (($e : ^Expr) ($align : :U64)) (:ctor ^Pred.Aligned $e $align)))
 
-  (introduce logic.not : (-> (w (Data Pred)) (Data Pred)) =
-    (lam (w p : (Data Pred)) (ctor Pred 9 () p)))
+    (:introduce not : (:-> ($ ^Pred) ^Pred) =
+      (:lam ($p : ^Pred) (:ctor ^Pred.Not $p)))
 
-  (introduce logic.and : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
-    (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 10 () a b)))
+    (:introduce and : (:-> ($ ^Pred) ($ ^Pred) ^Pred) =
+      (:lam (($a : ^Pred) ($b : ^Pred)) (:ctor ^Pred.And $a $b)))
 
-  (introduce logic.or : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
-    (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 11 () a b)))
+    (:introduce or : (:-> ($ ^Pred) ($ ^Pred) ^Pred) =
+      (:lam (($a : ^Pred) ($b : ^Pred)) (:ctor ^Pred.Or $a $b)))
 
-  (introduce logic.implies : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
-    (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 12 () a b)))
+    (:introduce implies : (:-> ($ ^Pred) ($ ^Pred) ^Pred) =
+      (:lam (($a : ^Pred) ($b : ^Pred)) (:ctor ^Pred.Implies $a $b)))
 
-  (introduce logic.pnil : (Data PredList) = (ctor PredList 0 ()))
+    (:introduce pnil : ^PredList = (:ctor ^PredList.PNil))
 
-  (introduce logic.pcons : (-> (w (Data Pred)) (w (Data PredList)) (Data PredList)) =
-    (lam ((w p : (Data Pred)) (w ps : (Data PredList))) (ctor PredList 1 () p ps)))
+    (:introduce pcons : (:-> ($ ^Pred) ($ ^PredList) ^PredList) =
+      (:lam (($p : ^Pred) ($ps : ^PredList)) (:ctor ^PredList.PCons $p $ps)))
 
-  (introduce logic.vc : (-> (w Str) (w (Data PredList)) (w (Data Pred)) (Data VC)) =
-    (lam ((w name : Str) (w assumps : (Data PredList)) (w goal : (Data Pred)))
-      (ctor VC 0 () name assumps goal)))
+    (:introduce vc : (:-> ($ :Str) ($ ^PredList) ($ ^Pred) ^VC) =
+      (:lam (($name : :Str) ($assumps : ^PredList) ($goal : ^Pred))
+        (:ctor ^VC.MkVC $name $assumps $goal)))
 
-  (introduce logic.vnil : (Data VCList) = (ctor VCList 0 ()))
+    (:introduce vnil : ^VCList = (:ctor ^VCList.VNil))
 
-  (introduce logic.vcons : (-> (w (Data VC)) (w (Data VCList)) (Data VCList)) =
-    (lam ((w v : (Data VC)) (w vs : (Data VCList))) (ctor VCList 1 () v vs)))
+    (:introduce vcons : (:-> ($ ^VC) ($ ^VCList) ^VCList) =
+      (:lam (($v : ^VC) ($vs : ^VCList)) (:ctor ^VCList.VCons $v $vs))))
 
-  (override META.doc.summary =
+  (:override META.doc.summary =
     "Portable target-agnostic SMT-LIB2 (QF_ABV) Logic IR defined in pure glam"))

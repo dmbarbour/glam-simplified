@@ -24,7 +24,7 @@ fn build_workspace(store: &mut SpecStore, n_callers: usize) -> glam_hash::SpecHa
                 contract: Term::u64_ty(),
                 body: SlotBody::term(
                     Term::app(Term::Global("fn_report".into()), Term::u64_val(i as u64)),
-                    vec![ReadDep::Interface(SlotPath::single("fn_report"))],
+                    vec![ReadDep::interface(SlotPath::single("fn_report"))],
                 ),
             },
         ));
@@ -53,7 +53,7 @@ fn bench_size(n: usize) -> (f64, f64, usize, usize) {
                     Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(99)),
                     vec![],
                 ),
-                uses_base: false,
+                uses_prior: false,
             },
         ));
     let fast_h = store.insert(mod_fast);

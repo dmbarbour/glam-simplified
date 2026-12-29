@@ -8,7 +8,7 @@ use glam_hash::{
     ArtifactHash, CasEnvelope, ContentHash, Digest, GoalHash, HashAlg, ImplHash, InterfaceHash,
     NodeKind, RefIdx, SpecHash, WireReader, WireWriter,
 };
-use glam_kernel::{CtorDecl, IntKind, MatchArm, PrimOp, Term, Usage};
+use glam_kernel::{IntKind, MatchArm, PrimOp, Term, Usage};
 use glam_obj::{
     ClauseKind, EdgeMap, ParentEdge, PathMap, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta,
     SpecNode,
@@ -717,33 +717,52 @@ fn read_opt_term(r: &mut WireReader<'_>) -> Result<Option<Term>, DbError> {
 
 fn write_read_dep(w: &mut WireWriter, dep: &ReadDep) {
     match dep {
-        ReadDep::Interface(p) => {
-            w.write_u8(0);
-            write_slot_path(w, p);
+        ReadDep::Interface { depth, path } => {
+            w.write_u8(0).write_u32(*depth as u32);
+            write_slot_path(w, path);
         }
-        ReadDep::Impl(p) => {
-            w.write_u8(1);
-            write_slot_path(w, p);
+        ReadDep::Impl { depth, path } => {
+            w.write_u8(1).write_u32(*depth as u32);
+            write_slot_path(w, path);
         }
-        ReadDep::BaseInterface(p) => {
-            w.write_u8(2);
-            write_slot_path(w, p);
+        ReadDep::PriorInterface { depth, path } => {
+            w.write_u8(2).write_u32(*depth as u32);
+            write_slot_path(w, path);
         }
-        ReadDep::BaseImpl(p) => {
-            w.write_u8(3);
-            write_slot_path(w, p);
+        ReadDep::PriorImpl { depth, path } => {
+            w.write_u8(3).write_u32(*depth as u32);
+            write_slot_path(w, path);
         }
     }
 }
 
 fn read_read_dep(r: &mut WireReader<'_>) -> Result<ReadDep, DbError> {
-    match r.read_u8()? {
-        0 => Ok(ReadDep::Interface(read_slot_path(r)?)),
-        1 => Ok(ReadDep::Impl(read_slot_path(r)?)),
-        2 => Ok(ReadDep::BaseInterface(read_slot_path(r)?)),
-        3 => Ok(ReadDep::BaseImpl(read_slot_path(r)?)),
+    let tag = r.read_u8()?;
+    let depth = r.read_u32()? as usize;
+    let path = read_slot_path(r)?;
+    match tag {
+        0 => Ok(ReadDep::Interface { depth, path }),
+        1 => Ok(ReadDep::Impl { depth, path }),
+        2 => Ok(ReadDep::PriorInterface { depth, path }),
+        3 => Ok(ReadDep::PriorImpl { depth, path }),
         b => Err(glam_hash::HashError::InvalidWireTag("ReadDep", b).into()),
     }
+}
+
+fn write_read_deps(w: &mut WireWriter, deps: &[ReadDep]) {
+    w.write_u32(deps.len() as u32);
+    for d in deps {
+        write_read_dep(w, d);
+    }
+}
+
+fn read_read_deps(r: &mut WireReader<'_>) -> Result<Vec<ReadDep>, DbError> {
+    let len = r.read_u32()? as usize;
+    let mut deps = Vec::with_capacity(len.min(256));
+    for _ in 0..len {
+        deps.push(read_read_dep(r)?);
+    }
+    Ok(deps)
 }
 
 fn write_spec_ref<F>(w: &mut WireWriter, refs: &mut RefTable, spec: SpecHash, lookup: &mut F)
@@ -788,10 +807,11 @@ where
             write_edge_map(w, edge_map);
         }
         ParentEdge::LateBound {
+            depth,
             target_slot,
             edge_map,
         } => {
-            w.write_u8(1);
+            w.write_u8(1).write_u32(*depth as u32);
             write_slot_path(w, target_slot);
             write_edge_map(w, edge_map);
         }
@@ -813,9 +833,11 @@ where
             Ok(ParentEdge::Static { spec, edge_map })
         }
         1 => {
+            let depth = r.read_u32()? as usize;
             let target_slot = read_slot_path(r)?;
             let edge_map = read_edge_map(r)?;
             Ok(ParentEdge::LateBound {
+                depth,
                 target_slot,
                 edge_map,
             })
@@ -824,78 +846,70 @@ where
     }
 }
 
-fn write_slot_body<F>(w: &mut WireWriter, refs: &mut RefTable, body: &SlotBody, lookup: &mut F)
-where
-    F: FnMut(SpecHash) -> Option<ContentHash>,
-{
+fn write_slot_body(w: &mut WireWriter, body: &SlotBody) {
     match body {
         SlotBody::Term { term, deps } => {
             w.write_u8(0);
             write_term(w, term);
-            w.write_u32(deps.len() as u32);
-            for d in deps {
-                write_read_dep(w, d);
-            }
+            write_read_deps(w, deps);
         }
-        SlotBody::NestedSpec(spec) => {
-            w.write_u8(1);
-            write_spec_node_body(w, refs, spec, lookup);
-        }
-        SlotBody::DataDecl { params, ctors } => {
-            w.write_u8(2).write_u32(params.len() as u32);
+        SlotBody::DataSchema { params, deps } => {
+            w.write_u8(1).write_u32(params.len() as u32);
             for (u, ty) in params {
                 write_usage(w, *u);
                 write_term(w, ty);
             }
-            w.write_u32(ctors.len() as u32);
-            for c in ctors {
-                w.write_str(&c.name).write_u32(c.fields.len() as u32);
-                for (u, ty) in &c.fields {
-                    write_usage(w, *u);
-                    write_term(w, ty);
-                }
+            write_read_deps(w, deps);
+        }
+        SlotBody::CtorField { fields, deps } => {
+            w.write_u8(2).write_u32(fields.len() as u32);
+            for (u, ty) in fields {
+                write_usage(w, *u);
+                write_term(w, ty);
             }
+            write_read_deps(w, deps);
+        }
+        SlotBody::StructSchema => {
+            w.write_u8(3);
+        }
+        SlotBody::StructField { field_ty, deps } => {
+            w.write_u8(4);
+            write_term(w, field_ty);
+            write_read_deps(w, deps);
         }
     }
 }
 
-fn read_slot_body<F>(
-    r: &mut WireReader<'_>,
-    refs: &[ContentHash],
-    lookup: &mut F,
-) -> Result<SlotBody, DbError>
-where
-    F: FnMut(&ContentHash) -> Result<SpecHash, DbError>,
-{
+fn read_slot_body(r: &mut WireReader<'_>) -> Result<SlotBody, DbError> {
     match r.read_u8()? {
         0 => {
             let term = read_term(r)?;
-            let len = r.read_u32()? as usize;
-            let mut deps = Vec::with_capacity(len.min(256));
-            for _ in 0..len {
-                deps.push(read_read_dep(r)?);
-            }
+            let deps = read_read_deps(r)?;
             Ok(SlotBody::Term { term, deps })
         }
-        1 => Ok(SlotBody::NestedSpec(read_spec_node_body(r, refs, lookup)?)),
-        2 => {
+        1 => {
             let plen = r.read_u32()? as usize;
             let mut params = Vec::with_capacity(plen.min(32));
             for _ in 0..plen {
                 params.push((read_usage(r)?, read_term(r)?));
             }
-            let clen = r.read_u32()? as usize;
-            let mut ctors = Vec::with_capacity(clen.min(64));
-            for _ in 0..clen {
-                let name = r.read_str()?;
-                let flen = r.read_u32()? as usize;
-                let mut fields = Vec::with_capacity(flen.min(64));
-                for _ in 0..flen {
-                    fields.push((read_usage(r)?, read_term(r)?));
-                }
-                ctors.push(CtorDecl { name, fields });
+            let deps = read_read_deps(r)?;
+            Ok(SlotBody::DataSchema { params, deps })
+        }
+        2 => {
+            let flen = r.read_u32()? as usize;
+            let mut fields = Vec::with_capacity(flen.min(64));
+            for _ in 0..flen {
+                fields.push((read_usage(r)?, read_term(r)?));
             }
-            Ok(SlotBody::DataDecl { params, ctors })
+            let deps = read_read_deps(r)?;
+            Ok(SlotBody::CtorField { fields, deps })
+        }
+        3 => Ok(SlotBody::StructSchema),
+        4 => {
+            let field_ty = read_term(r)?;
+            let deps = read_read_deps(r)?;
+            Ok(SlotBody::StructField { field_ty, deps })
         }
         b => Err(glam_hash::HashError::InvalidWireTag("SlotBody", b).into()),
     }
@@ -983,28 +997,29 @@ fn write_slot_clause<F>(
 {
     write_slot_path(w, &clause.path);
     match &clause.kind {
-        ClauseKind::Abstract { contract } => {
+        ClauseKind::Abstract { contract, deps } => {
             w.write_u8(0);
             write_term(w, contract);
+            write_read_deps(w, deps);
         }
         ClauseKind::Default { contract, body } => {
             w.write_u8(1);
             write_opt_term(w, contract.as_ref());
-            write_slot_body(w, refs, body, lookup);
+            write_slot_body(w, body);
         }
         ClauseKind::Introduce { contract, body } => {
             w.write_u8(2);
             write_term(w, contract);
-            write_slot_body(w, refs, body, lookup);
+            write_slot_body(w, body);
         }
         ClauseKind::Override {
             contract,
             body,
-            uses_base,
+            uses_prior,
         } => {
-            w.write_u8(3).write_bool(*uses_base);
+            w.write_u8(3).write_bool(*uses_prior);
             write_opt_term(w, contract.as_ref());
-            write_slot_body(w, refs, body, lookup);
+            write_slot_body(w, body);
         }
         ClauseKind::Extend(delta) => {
             w.write_u8(4);
@@ -1013,7 +1028,13 @@ fn write_slot_clause<F>(
         ClauseKind::Replace { contract, body } => {
             w.write_u8(5);
             write_term(w, contract);
-            write_slot_body(w, refs, body, lookup);
+            write_slot_body(w, body);
+        }
+        ClauseKind::Remove => {
+            w.write_u8(6);
+        }
+        ClauseKind::RemoveTree => {
+            w.write_u8(7);
         }
     }
 }
@@ -1030,30 +1051,33 @@ where
     let kind = match r.read_u8()? {
         0 => ClauseKind::Abstract {
             contract: read_term(r)?,
+            deps: read_read_deps(r)?,
         },
         1 => ClauseKind::Default {
             contract: read_opt_term(r)?,
-            body: read_slot_body(r, refs, lookup)?,
+            body: read_slot_body(r)?,
         },
         2 => ClauseKind::Introduce {
             contract: read_term(r)?,
-            body: read_slot_body(r, refs, lookup)?,
+            body: read_slot_body(r)?,
         },
         3 => {
-            let uses_base = r.read_bool()?;
+            let uses_prior = r.read_bool()?;
             let contract = read_opt_term(r)?;
-            let body = read_slot_body(r, refs, lookup)?;
+            let body = read_slot_body(r)?;
             ClauseKind::Override {
                 contract,
                 body,
-                uses_base,
+                uses_prior,
             }
         }
         4 => ClauseKind::Extend(read_spec_delta(r, refs, lookup)?),
         5 => ClauseKind::Replace {
             contract: read_term(r)?,
-            body: read_slot_body(r, refs, lookup)?,
+            body: read_slot_body(r)?,
         },
+        6 => ClauseKind::Remove,
+        7 => ClauseKind::RemoveTree,
         b => return Err(glam_hash::HashError::InvalidWireTag("ClauseKind", b).into()),
     };
     Ok(SlotClause { path, kind })

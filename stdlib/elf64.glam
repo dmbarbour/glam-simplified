@@ -1,86 +1,87 @@
 ; Shared pure-glam Linux ELF64 executable container (`stdlib/elf64.glam`).
-; Inherits `stdlib/logic.glam` via `(add-parent @<logic-spec-hash>)` and expresses all
-; layout/alignment proofs as QTT-typed `(Data VCList)` values — zero `str-concat` proofs!
-(tx (author "glam-stdlib")
-    (message "Author shared pure-glam std/elf64 with typed VCList layout proofs")
+; Inherits `stdlib/logic.glam` via `(:add-parent @<logic-spec-hash>)` and expresses all
+; layout/alignment proofs as QTT-typed `VCList` values — zero `str-concat` proofs!
+(:tx (:author "glam-stdlib")
+     (:message "Author shared pure-glam std/elf64 with typed VCList layout proofs")
 
-  ; Abstract architecture & machine-code payload slots filled by ISA targets
-  (abstract elf.e_machine : U16)
-  (abstract elf.payload   : Bytes)
+  (:extend elf
+    ; Abstract architecture & machine-code payload slots filled by ISA targets
+    (:abstract e_machine : :U16)
+    (:abstract payload   : :Bytes)
 
-  ; Overridable virtual load address (must be 4096-byte page aligned)
-  (default elf.base_vaddr : U64 = 0x400000)
-  (default elf.entry_off  : U64 = 120)
-  (introduce elf.entry_vaddr : U64 =
-    (add.u64 self.elf.base_vaddr self.elf.entry_off))
-  (introduce elf.total_size : U64 =
-    (add.u64 self.elf.entry_off (bytes-len self.elf.payload)))
+    ; Overridable virtual load address (must be 4096-byte page aligned)
+    (:default base_vaddr : :U64 = 0x400000)
+    (:default entry_off  : :U64 = 120)
+    (:introduce entry_vaddr : :U64 =
+      (:add.u64 base_vaddr entry_off))
+    (:introduce total_size : :U64 =
+      (:add.u64 entry_off (:bytes-len payload)))
 
-  ; 64-byte ELF64 header (ET_EXEC=2, EV_CURRENT=1, 1 PT_LOAD phdr at offset 64)
-  (introduce elf.header_bytes : Bytes =
-    (let (1 h : Bytes) #x"7f454c46020101000000000000000000"
-      (seq (&h : Bytes)
-        (bytes-push-u16 2u16)                  ; e_type = ET_EXEC
-        (bytes-push-u16 self.elf.e_machine)    ; e_machine = EM_X86_64 (62) | EM_RISCV (243)
-        (bytes-push-u32 1u32)                  ; e_version = EV_CURRENT
-        (bytes-push-u64 self.elf.entry_vaddr)  ; e_entry
-        (bytes-push-u64 64)                    ; e_phoff = 64
-        (bytes-push-u64 0)                     ; e_shoff = 0
-        (bytes-push-u32 0u32)                  ; e_flags = 0
-        (bytes-push-u16 64u16)                 ; e_ehsize = 64
-        (bytes-push-u16 56u16)                 ; e_phentsize = 56
-        (bytes-push-u16 1u16)                  ; e_phnum = 1
-        (bytes-push-u16 0u16)                  ; e_shentsize = 0
-        (bytes-push-u16 0u16)                  ; e_shnum = 0
-        (bytes-push-u16 0u16))))               ; e_shstrndx = 0
+    ; 64-byte ELF64 header (ET_EXEC=2, EV_CURRENT=1, 1 PT_LOAD phdr at offset 64)
+    (:introduce header_bytes : :Bytes =
+      (:let (!h : :Bytes) #x"7f454c46020101000000000000000000"
+        (:seq (!h : :Bytes)
+          (:bytes-push-u16 2u16)          ; e_type = ET_EXEC
+          (:bytes-push-u16 e_machine)     ; e_machine = EM_X86_64 (62) | EM_RISCV (243)
+          (:bytes-push-u32 1u32)          ; e_version = EV_CURRENT
+          (:bytes-push-u64 entry_vaddr)   ; e_entry
+          (:bytes-push-u64 64)            ; e_phoff = 64
+          (:bytes-push-u64 0)             ; e_shoff = 0
+          (:bytes-push-u32 0u32)          ; e_flags = 0
+          (:bytes-push-u16 64u16)         ; e_ehsize = 64
+          (:bytes-push-u16 56u16)         ; e_phentsize = 56
+          (:bytes-push-u16 1u16)          ; e_phnum = 1
+          (:bytes-push-u16 0u16)          ; e_shentsize = 0
+          (:bytes-push-u16 0u16)          ; e_shnum = 0
+          (:bytes-push-u16 0u16))))       ; e_shstrndx = 0
 
-  ; 56-byte PT_LOAD program header (W^X: PF_R | PF_X = 5, p_align = 4096)
-  (introduce elf.phdr_bytes : Bytes =
-    (let (1 p : Bytes) #x""
-      (seq (&p : Bytes)
-        (bytes-push-u32 1u32)                  ; p_type = PT_LOAD
-        (bytes-push-u32 5u32)                  ; p_flags = PF_R | PF_X (strict W^X)
-        (bytes-push-u64 0)                     ; p_offset = 0
-        (bytes-push-u64 self.elf.base_vaddr)   ; p_vaddr
-        (bytes-push-u64 self.elf.base_vaddr)   ; p_paddr
-        (bytes-push-u64 self.elf.total_size)   ; p_filesz
-        (bytes-push-u64 self.elf.total_size)   ; p_memsz
-        (bytes-push-u64 4096))))               ; p_align = 4096
+    ; 56-byte PT_LOAD program header (W^X: PF_R | PF_X = 5, p_align = 4096)
+    (:introduce phdr_bytes : :Bytes =
+      (:let (!p : :Bytes) #x""
+        (:seq (!p : :Bytes)
+          (:bytes-push-u32 1u32)          ; p_type = PT_LOAD
+          (:bytes-push-u32 5u32)          ; p_flags = PF_R | PF_X (strict W^X)
+          (:bytes-push-u64 0)             ; p_offset = 0
+          (:bytes-push-u64 base_vaddr)    ; p_vaddr
+          (:bytes-push-u64 base_vaddr)    ; p_paddr
+          (:bytes-push-u64 total_size)    ; p_filesz
+          (:bytes-push-u64 total_size)    ; p_memsz
+          (:bytes-push-u64 4096))))       ; p_align = 4096
 
-  ; Complete static ELF64 binary
-  (introduce elf.binary : Bytes =
-    (bytes-concat self.elf.header_bytes self.elf.phdr_bytes self.elf.payload))
+    ; Complete static ELF64 binary
+    (:introduce binary : :Bytes =
+      (:bytes-concat header_bytes phdr_bytes payload))
 
-  (introduce elf.META.doc.summary : Str =
-    (str-concat
-      "Pure-glam Linux ELF64 executable (e_machine="
-      (str-from-u64 (cast.u16.u64 self.elf.e_machine))
-      ", entry="
-      (str-from-u64 self.elf.entry_vaddr)
-      ", size="
-      (str-from-u64 self.elf.total_size)
-      " B)"))
+    (:introduce META.doc.summary : :Str =
+      (:str-concat
+        "Pure-glam Linux ELF64 executable (e_machine="
+        (:str-from-u64 (:cast.u16.u64 e_machine))
+        ", entry="
+        (:str-from-u64 entry_vaddr)
+        ", size="
+        (:str-from-u64 total_size)
+        " B)"))
 
-  ; 100% QTT-typed `(Data VCList)` layout obligations (zero string concatenation!)
-  (introduce elf.META.proof.layout : (Data VCList) =
-    (self.logic.vcons
-      (self.logic.vc "elf_base_page_aligned" self.logic.pnil
-        (self.logic.aligned (self.logic.const self.elf.base_vaddr) 4096))
-      (self.logic.vcons
-        (self.logic.vc "elf_entry_matches_headers" self.logic.pnil
-          (self.logic.eq
-            (self.logic.const self.elf.entry_vaddr)
-            (self.logic.add (self.logic.const self.elf.base_vaddr) (self.logic.const 120))))
-        (self.logic.vcons
-          (self.logic.vc "elf_header_exact_64" self.logic.pnil
-            (self.logic.eq
-              (self.logic.const (bytes-len self.elf.header_bytes))
-              (self.logic.const 64)))
-          (self.logic.vcons
-            (self.logic.vc "elf_phdr_exact_56" self.logic.pnil
-              (self.logic.eq
-                (self.logic.const (bytes-len self.elf.phdr_bytes))
-                (self.logic.const 56)))
-            self.logic.vnil)))))
+    ; 100% QTT-typed `VCList` layout obligations (zero string concatenation!)
+    (:introduce META.proof.layout : ^VCList =
+      (^logic.vcons
+        (^logic.vc "elf_base_page_aligned" ^logic.pnil
+          (^logic.aligned (^logic.const base_vaddr) 4096))
+        (^logic.vcons
+          (^logic.vc "elf_entry_matches_headers" ^logic.pnil
+            (^logic.eq
+              (^logic.const entry_vaddr)
+              (^logic.add (^logic.const base_vaddr) (^logic.const 120))))
+          (^logic.vcons
+            (^logic.vc "elf_header_exact_64" ^logic.pnil
+              (^logic.eq
+                (^logic.const (:bytes-len header_bytes))
+                (^logic.const 64)))
+            (^logic.vcons
+              (^logic.vc "elf_phdr_exact_56" ^logic.pnil
+                (^logic.eq
+                  (^logic.const (:bytes-len phdr_bytes))
+                  (^logic.const 56)))
+              ^logic.vnil)))))
 
-  (introduce elf.META.tactic.layout : Str = "symbolic-qfabv-elf64"))
+    (:introduce META.tactic.layout : :Str = "symbolic-qfabv-elf64")))

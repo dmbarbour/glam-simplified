@@ -119,10 +119,9 @@ fn check_resolved(
 
     for (path, slot) in &obj.slots {
         match slot {
-            ResolvedSlot::Abstract { .. } | ResolvedSlot::DataDecl { .. } => {}
-            ResolvedSlot::NestedObject { object, .. } => {
-                check_resolved(object, cache, &env_with_data, checked_slots, cached_slots)?;
-            }
+            ResolvedSlot::Abstract { .. }
+            | ResolvedSlot::DataDecl { .. }
+            | ResolvedSlot::StructDecl { .. } => {}
             ResolvedSlot::Term { layers, .. } => {
                 for (idx, layer) in layers.iter().enumerate() {
                     let mut fh = FactHash::hasher();
@@ -141,29 +140,28 @@ fn check_resolved(
                     // Elaborate minimal local kernel `Env` for this layer's exact footprint.
                     let mut local_env = env_with_data.clone();
 
-                    // Bind `@base.<path>` to the prior C3 layer `layers[idx - 1]` when cooperative.
-                    if layer.uses_base && idx > 0 {
+                    // Bind `@prior.<path>` to the preceding layer `layers[idx - 1]` when cooperative.
+                    if layer.uses_prior && idx > 0 {
                         let prev = &layers[idx - 1];
-                        let transparent_base = layer
-                            .deps
-                            .iter()
-                            .any(|d| matches!(d, ReadDep::BaseImpl(bp) if bp == path));
-                        if transparent_base {
+                        let transparent_prior = layer.deps.iter().any(
+                            |d| matches!(d, ReadDep::PriorImpl { path: bp, .. } if bp == path),
+                        );
+                        if transparent_prior {
                             let prev_term = elaborate_layers(path, &layers[..idx]);
                             local_env.insert_transparent(
-                                path.base_symbol(),
+                                path.prior_symbol(0),
                                 prev.contract.clone(),
                                 prev_term,
                             );
                         } else {
-                            local_env.insert_opaque(path.base_symbol(), prev.contract.clone());
+                            local_env.insert_opaque(path.prior_symbol(0), prev.contract.clone());
                         }
                     }
 
                     let mut visited_impls = HashSet::new();
                     for dep in &layer.deps {
                         match dep {
-                            ReadDep::Interface(dp) => {
+                            ReadDep::Interface { path: dp, .. } => {
                                 let target = obj.slots.get(dp).ok_or_else(|| {
                                     ObjError::MissingDependency {
                                         from: path.clone(),
@@ -175,11 +173,11 @@ fn check_resolved(
                                     | ResolvedSlot::Term { contract: ct, .. } => {
                                         local_env.insert_opaque(dp.to_dotted(), ct.clone());
                                     }
-                                    ResolvedSlot::NestedObject { .. }
-                                    | ResolvedSlot::DataDecl { .. } => {}
+                                    ResolvedSlot::DataDecl { .. }
+                                    | ResolvedSlot::StructDecl { .. } => {}
                                 }
                             }
-                            ReadDep::Impl(dp) => {
+                            ReadDep::Impl { path: dp, .. } => {
                                 insert_impl_dep_transitive(
                                     obj,
                                     path,
@@ -188,7 +186,7 @@ fn check_resolved(
                                     &mut visited_impls,
                                 )?;
                             }
-                            ReadDep::BaseInterface(_) | ReadDep::BaseImpl(_) => {}
+                            ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => {}
                         }
                     }
 
@@ -235,9 +233,9 @@ fn insert_impl_dep_transitive(
             ..
         } => {
             for d in target.all_deps() {
-                if let ReadDep::Impl(sub_dp) = d {
+                if let ReadDep::Impl { path: sub_dp, .. } = d {
                     insert_impl_dep_transitive(obj, dp, sub_dp, local_env, visited)?;
-                } else if let ReadDep::Interface(sub_dp) = d
+                } else if let ReadDep::Interface { path: sub_dp, .. } = d
                     && let Some(
                         ResolvedSlot::Abstract { contract: sct, .. }
                         | ResolvedSlot::Term { contract: sct, .. },
@@ -252,7 +250,7 @@ fn insert_impl_dep_transitive(
         ResolvedSlot::Abstract { contract: ct, .. } => {
             local_env.insert_opaque(dp.to_dotted(), ct.clone());
         }
-        ResolvedSlot::NestedObject { .. } | ResolvedSlot::DataDecl { .. } => {}
+        ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {}
     }
     Ok(())
 }
@@ -266,8 +264,12 @@ pub fn blast_radius(obj: &ResolvedObject, target: &SlotPath) -> (Vec<SlotPath>, 
         if let ResolvedSlot::Term { .. } = slot {
             for d in slot.all_deps() {
                 match d {
-                    ReadDep::Interface(dp) if dp == target => iface_dependents.push(p.clone()),
-                    ReadDep::Impl(dp) if dp == target => impl_dependents.push(p.clone()),
+                    ReadDep::Interface { path: dp, .. } if dp == target => {
+                        iface_dependents.push(p.clone())
+                    }
+                    ReadDep::Impl { path: dp, .. } if dp == target => {
+                        impl_dependents.push(p.clone())
+                    }
                     _ => {}
                 }
             }

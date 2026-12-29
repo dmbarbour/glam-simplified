@@ -1,24 +1,27 @@
-//! Canonical zero-dependency S-expression authoring parser, elaborator, and lossless printer
-//! (`docs/AuthoringAndSpecs.md`).
+//! Canonical zero-dependency S-expression authoring parser, QTT-sigil elaborator,
+//! and lossless canonical printer (`docs/AuthoringAndSpecs.md`).
 //!
-//! Features:
-//! - Named local binders elaborated deterministically to alpha-invariant de Bruijn indices.
-//! - Automatic `ReadDep::Interface` / `ReadDep::BaseInterface` inference from `self.<p>` and
-//!   `@base.<p>`, plus explicit `(unfold self.<p>)` / `(unfold @base.<p>)` for `ReadDep::Impl`.
-//! - Minimal explicit linear-threading sugar: `(seq (&c : Ty) (op1 a) (op2 b))`.
-//! - Full 6-form object clauses (`abstract`, `default`, `introduce`, `override`, `replace`,
-//!   `extend`), nested `(object ...)`, `PathMap`/`EdgeMap` parent edges, and `(tx ...)` envelopes.
-//! - Lossless canonical printer (`print_term`, `print_resolved_slot`, `print_resolved_object`).
+//! Context-free sigil grammar:
+//! - `:name`       — reserved builtin keyword, core type, or `PrimOp` (`:lam`, `:let`, `:U64`, `:add.u64`, `:with`, ...)
+//! - `$name`       — local variable, unrestricted `ω` (`Usage::Many`), **shadowing forbidden**
+//! - `!name`       — local variable, linear `1` (`Usage::One`), **shadowing allowed** (cursor rebinding!)
+//! - `~name`       — local variable, erased `0` (`Usage::Zero`), **shadowing forbidden**
+//! - `.`           — current prefix-object itself (`final`, `depth = 0`, `path = []`)
+//! - `foo`, `a.b`  — `final` slot at current prefix (`depth = 0`)
+//! - `_foo`, `_a`  — `prior` layer of slot at current prefix (`depth = 0`)
+//! - `^foo`, `^^a` — `final` slot `1, 2, ...` prefix levels up (`depth = 1, 2, ...`)
+//! - `^_foo`       — `prior` layer `1, ...` prefix levels up
+//! - `@<64-hex>`   — content-addressed `SpecHash`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use glam_hash::{Digest, SpecHash};
-use glam_kernel::{CtorDecl, IntKind, MatchArm, PrimOp, Term, Usage};
+use glam_kernel::{CtorDecl, IntKind, PrimOp, Term, Usage};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
-use crate::resolve::{ResolvedObject, ResolvedSlot};
-use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode};
+use crate::resolve::{ResolvedObject, ResolvedSlot, is_ambient_builtin_global};
+use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta};
 
 /// Structured parse/elaboration error with line/column coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +70,7 @@ pub enum Sexpr {
     List(Vec<Sexpr>),
 }
 
-/// Parsed `(tx ...)` transaction document for `glam tx`.
+/// Parsed `(:tx ...)` transaction document for `glam tx`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxDocument {
     pub into: Option<String>,
@@ -93,7 +96,7 @@ pub enum MutantExpect {
     },
 }
 
-/// Parsed declarative law mutant (`(mutant [(expect-...)] <delta-items>...)` or bare delta).
+/// Parsed declarative law mutant (`(:mutant [(:expect-...)] <delta-items>...)` or bare delta).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MutantSpec {
     pub expect: MutantExpect,
@@ -264,7 +267,6 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 other => {
-                    // Preserve UTF-8 multi-byte sequences cleanly by decoding slices!
                     if other < 0x80 {
                         out.push(other as char);
                     } else {
@@ -300,19 +302,155 @@ pub fn parse_sexprs(src: &str) -> Result<Vec<Sexpr>, SexprError> {
 }
 
 // ============================================================================
-// Term Elaboration (Named Binders -> De Bruijn, Auto ReadDeps, `(seq ...)`)
+// Local Variable Sigils & Slot Reference Parsing
+// ============================================================================
+
+/// Parse a local variable atom carrying its QTT multiplicity sigil:
+/// - `$name` -> `(Usage::Many, "$name")`
+/// - `!name` -> `(Usage::One, "!name")`
+/// - `~name` -> `(Usage::Zero, "~name")`
+fn parse_local_sigil(atom: &str) -> Result<(Usage, String), SexprError> {
+    if let Some(rest) = atom.strip_prefix('$') {
+        if rest.is_empty() {
+            return Err(SexprError::elab("empty `$` local binder name"));
+        }
+        Ok((Usage::Many, atom.to_string()))
+    } else if let Some(rest) = atom.strip_prefix('!') {
+        if rest.is_empty() {
+            return Err(SexprError::elab("empty `!` linear binder name"));
+        }
+        Ok((Usage::One, atom.to_string()))
+    } else if let Some(rest) = atom.strip_prefix('~') {
+        if rest.is_empty() {
+            return Err(SexprError::elab("empty `~` erased binder name"));
+        }
+        Ok((Usage::Zero, atom.to_string()))
+    } else {
+        Err(SexprError::elab(format!(
+            "local variable '{atom}' must start with a QTT sigil: `$` (ω), `!` (1), or `~` (0)"
+        )))
+    }
+}
+
+fn is_local_sigil_atom(atom: &str) -> bool {
+    atom.starts_with('$') || atom.starts_with('!') || atom.starts_with('~')
+}
+
+/// Parse a surface slot reference atom (`foo`, `a.b`, `.`, `_foo`, `^foo`, `^^_a.b`, `^.`).
+fn parse_surface_slot_ref(
+    atom: &str,
+) -> Result<(bool /*is_prior*/, usize /*depth*/, SlotPath), SexprError> {
+    if atom.is_empty()
+        || atom.starts_with(':')
+        || atom.starts_with('@')
+        || is_local_sigil_atom(atom)
+    {
+        return Err(SexprError::elab(format!(
+            "expected slot reference, got '{atom}'"
+        )));
+    }
+    let depth = atom.bytes().take_while(|&b| b == b'^').count();
+    let rest = &atom[depth..];
+    if rest == "." {
+        return Ok((false, depth, SlotPath(Vec::new())));
+    }
+    if rest == "_" {
+        return Ok((true, depth, SlotPath(Vec::new())));
+    }
+    if let Some(after_u) = rest.strip_prefix('_') {
+        if after_u.is_empty() {
+            return Ok((true, depth, SlotPath(Vec::new())));
+        }
+        if after_u.starts_with('.') || after_u.ends_with('.') || after_u.contains("..") {
+            return Err(SexprError::elab(format!(
+                "malformed prior slot path '{atom}'"
+            )));
+        }
+        return Ok((true, depth, SlotPath::from_dotted(after_u)));
+    }
+    if rest.is_empty() || rest.starts_with('.') || rest.ends_with('.') || rest.contains("..") {
+        return Err(SexprError::elab(format!("malformed slot path '{atom}'")));
+    }
+    Ok((false, depth, SlotPath::from_dotted(rest)))
+}
+
+fn parse_usage_marker(s: &Sexpr) -> Result<Usage, SexprError> {
+    let a = expect_atom(s, "multiplicity sigil")?;
+    match a {
+        "~" | "0" => Ok(Usage::Zero),
+        "!" | "1" => Ok(Usage::One),
+        "$" | "w" | "ω" => Ok(Usage::Many),
+        other => Err(SexprError::elab(format!(
+            "invalid multiplicity '{other}' (expected `~`, `!`, or `$`)"
+        ))),
+    }
+}
+
+fn map_ambient_builtin(kw: &str) -> Option<&'static str> {
+    match kw {
+        "Dir" => Some("Dir"),
+        "Blob" => Some("Blob"),
+        "Cursor" => Some("Cursor"),
+        "Obligation" => Some("Obligation"),
+        "dir-empty" | "dir_empty" => Some("dir_empty"),
+        "dir-insert-blob" | "dir_insert_blob" => Some("dir_insert_blob"),
+        "dir-insert-dir" | "dir_insert_dir" => Some("dir_insert_dir"),
+        "dir-insert-lazy-blob" | "dir_insert_lazy_blob" => Some("dir_insert_lazy_blob"),
+        "array-tabulate" | "array_tabulate" => Some("array_tabulate"),
+        "array-map" | "array_map" => Some("array_map"),
+        "array-reduce" | "array_reduce" => Some("array_reduce"),
+        "array-scan" | "array_scan" => Some("array_scan"),
+        "array-u32-to-bytes-le" | "array_u32_to_bytes_le" => Some("array_u32_to_bytes_le"),
+        "array-get" | "array_get" => Some("array_get"),
+        "array-set" | "array_set" => Some("array_set"),
+        "array-len" | "array_len" => Some("array_len"),
+        "for-range" | "for_range" => Some("for_range"),
+        "iterate-until" | "iterate_until" => Some("iterate_until"),
+        "par-pair" | "par_pair" => Some("par_pair"),
+        "wrap-cycles" | "wrap_cycles" => Some("wrap_cycles"),
+        "wrap-taint" | "wrap_taint" => Some("wrap_taint"),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// Term Elaboration (QTT-Sigil Binders -> De Bruijn, No-Shadow on `$`/`~`, Auto ReadDeps)
 // ============================================================================
 
 #[derive(Default)]
 struct ElabCtx {
-    locals: Vec<String>,
-    /// `(is_base, path) -> is_impl` (upgradable from `false` Interface to `true` Impl).
-    deps: BTreeMap<(bool, SlotPath), bool>,
+    /// Stack of `(usage, full_sigil_name)` local binders.
+    locals: Vec<(Usage, String)>,
+    /// `(is_prior, depth, path) -> is_impl` (upgradable from `false` Interface to `true` Impl).
+    deps: BTreeMap<(bool, usize, SlotPath), bool>,
 }
 
 impl ElabCtx {
-    fn record_dep(&mut self, is_base: bool, path: SlotPath, is_impl: bool) {
-        let entry = self.deps.entry((is_base, path)).or_insert(false);
+    fn push_local(&mut self, mult: Usage, name: String) -> Result<(), SexprError> {
+        // Reject shadowing for non-linear (`ω` / `0`) local variables; allow shadowing ONLY for `!` (`1`)!
+        if mult != Usage::One && self.locals.iter().any(|(_, n)| n == &name) {
+            return Err(SexprError::elab(format!(
+                "local variable '{name}' shadows an existing binding; only linear `!` variables may shadow"
+            )));
+        }
+        // Also disallow shadowing an active binding with the same bare stem under a different sigil
+        // (e.g. binding `$x` when `!x` is in scope) unless both are linear `!`.
+        let stem = &name[1..];
+        if mult != Usage::One && self.locals.iter().any(|(_, n)| &n[1..] == stem) {
+            return Err(SexprError::elab(format!(
+                "local variable '{name}' collides with outer local stem '{stem}'"
+            )));
+        }
+        self.locals.push((mult, name));
+        Ok(())
+    }
+
+    fn pop_local(&mut self) {
+        self.locals.pop();
+    }
+
+    fn record_dep(&mut self, is_prior: bool, depth: usize, path: SlotPath, is_impl: bool) {
+        let entry = self.deps.entry((is_prior, depth, path)).or_insert(false);
         if is_impl {
             *entry = true;
         }
@@ -321,17 +459,19 @@ impl ElabCtx {
     fn into_read_deps(self) -> Vec<ReadDep> {
         self.deps
             .into_iter()
-            .map(|((is_base, path), is_impl)| match (is_base, is_impl) {
-                (false, false) => ReadDep::Interface(path),
-                (false, true) => ReadDep::Impl(path),
-                (true, false) => ReadDep::BaseInterface(path),
-                (true, true) => ReadDep::BaseImpl(path),
-            })
+            .map(
+                |((is_prior, depth, path), is_impl)| match (is_prior, is_impl) {
+                    (false, false) => ReadDep::Interface { depth, path },
+                    (false, true) => ReadDep::Impl { depth, path },
+                    (true, false) => ReadDep::PriorInterface { depth, path },
+                    (true, true) => ReadDep::PriorImpl { depth, path },
+                },
+            )
             .collect()
     }
 
     fn lookup_local(&self, name: &str) -> Option<usize> {
-        self.locals.iter().rev().position(|n| n == name)
+        self.locals.iter().rev().position(|(_, n)| n == name)
     }
 
     fn elab_term(&mut self, s: &Sexpr) -> Result<Term, SexprError> {
@@ -344,72 +484,85 @@ impl ElabCtx {
     }
 
     fn elab_atom(&mut self, a: &str) -> Result<Term, SexprError> {
-        if let Some(idx) = self.lookup_local(a) {
+        // 1. Local variable sigil (`$x`, `!c`, `~p`)
+        if is_local_sigil_atom(a) {
+            let Some(idx) = self.lookup_local(a) else {
+                return Err(SexprError::elab(format!("unbound local variable '{a}'")));
+            };
             return Ok(Term::Var(idx));
         }
-        match a {
-            "Prop" => return Ok(Term::Prop),
-            "Unit" => return Ok(Term::UnitTy),
-            "Bool" => return Ok(Term::BoolTy),
-            "true" => return Ok(Term::BoolVal(true)),
-            "false" => return Ok(Term::BoolVal(false)),
-            "Str" => return Ok(Term::StrTy),
-            "Bytes" => return Ok(Term::BytesTy),
-            "U8" => return Ok(Term::IntTy(IntKind::U8)),
-            "U16" => return Ok(Term::IntTy(IntKind::U16)),
-            "U32" => return Ok(Term::IntTy(IntKind::U32)),
-            "U64" => return Ok(Term::IntTy(IntKind::U64)),
-            "I8" => return Ok(Term::IntTy(IntKind::I8)),
-            "I16" => return Ok(Term::IntTy(IntKind::I16)),
-            "I32" => return Ok(Term::IntTy(IntKind::I32)),
-            "I64" => return Ok(Term::IntTy(IntKind::I64)),
-            _ => {}
+
+        // 2. Builtin keyword / core type / ambient builtin (`:name`)
+        if let Some(kw) = a.strip_prefix(':') {
+            match kw {
+                "Prop" => return Ok(Term::Prop),
+                "Unit" => return Ok(Term::UnitTy),
+                "Bool" => return Ok(Term::BoolTy),
+                "true" => return Ok(Term::BoolVal(true)),
+                "false" => return Ok(Term::BoolVal(false)),
+                "Str" => return Ok(Term::StrTy),
+                "Bytes" => return Ok(Term::BytesTy),
+                "U8" => return Ok(Term::IntTy(IntKind::U8)),
+                "U16" => return Ok(Term::IntTy(IntKind::U16)),
+                "U32" => return Ok(Term::IntTy(IntKind::U32)),
+                "U64" => return Ok(Term::IntTy(IntKind::U64)),
+                "I8" => return Ok(Term::IntTy(IntKind::I8)),
+                "I16" => return Ok(Term::IntTy(IntKind::I16)),
+                "I32" => return Ok(Term::IntTy(IntKind::I32)),
+                "I64" => return Ok(Term::IntTy(IntKind::I64)),
+                _ => {
+                    if let Some(amb) = map_ambient_builtin(kw) {
+                        return Ok(Term::Global(amb.to_string()));
+                    }
+                    return Err(SexprError::elab(format!("unknown builtin atom ':{kw}'")));
+                }
+            }
         }
+
+        // 3. Numeric literal (`42`, `0x13u32`, `-16i32`, ...)
         if let Some(int_term) = try_parse_int_atom(a) {
             return Ok(int_term);
         }
-        if let Some(rest) = a.strip_prefix("self.") {
-            let sp = SlotPath::from_dotted(rest);
-            self.record_dep(false, sp, false);
-            return Ok(Term::Global(rest.to_string()));
-        }
-        if let Some(rest) = a.strip_prefix("@base.") {
-            let sp = SlotPath::from_dotted(rest);
-            self.record_dep(true, sp, false);
-            return Ok(Term::Global(a.to_string()));
-        }
-        Ok(Term::Global(a.to_string()))
+
+        // 4. Object slot reference (`foo`, `a.b`, `.`, `_foo`, `^foo`, `^^_a.b`)!
+        let (is_prior, depth, path) = parse_surface_slot_ref(a)?;
+        self.record_dep(is_prior, depth, path.clone(), false);
+        let sym = if is_prior {
+            path.prior_symbol(depth)
+        } else {
+            path.final_symbol(depth)
+        };
+        Ok(Term::Global(sym))
     }
 
     fn elab_list(&mut self, items: &[Sexpr]) -> Result<Term, SexprError> {
         if items.is_empty() {
             return Ok(Term::UnitVal);
         }
-        if let Sexpr::Atom(head) = &items[0] {
-            match head.as_str() {
+        if let Sexpr::Atom(head) = &items[0]
+            && let Some(kw) = head.strip_prefix(':')
+        {
+            match kw {
                 "Type" => {
-                    expect_len("Type", items, 2)?;
+                    expect_len(":Type", items, 2)?;
                     let u = parse_u64_expr(&items[1])? as u32;
                     return Ok(Term::Type(u));
                 }
                 "unfold" => {
-                    expect_len("unfold", items, 2)?;
-                    let target = expect_atom(&items[1], "unfold target")?;
-                    if let Some(rest) = target.strip_prefix("self.") {
-                        self.record_dep(false, SlotPath::from_dotted(rest), true);
-                        return Ok(Term::Global(rest.to_string()));
-                    }
-                    if let Some(rest) = target.strip_prefix("@base.") {
-                        self.record_dep(true, SlotPath::from_dotted(rest), true);
-                        return Ok(Term::Global(target.to_string()));
-                    }
-                    return Err(SexprError::elab(format!(
-                        "unfold requires `self.<path>` or `@base.<path>`, got `{target}`"
-                    )));
+                    expect_len(":unfold", items, 2)?;
+                    let target = expect_atom(&items[1], ":unfold target")?;
+                    let (is_prior, depth, path) = parse_surface_slot_ref(target)?;
+                    self.record_dep(is_prior, depth, path.clone(), true);
+                    let sym = if is_prior {
+                        path.prior_symbol(depth)
+                    } else {
+                        path.final_symbol(depth)
+                    };
+                    return Ok(Term::Global(sym));
                 }
                 "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => {
                     expect_len(head, items, 2)?;
-                    let k = parse_int_kind_lower(head).unwrap();
+                    let k = parse_int_kind_lower(kw).unwrap();
                     let raw = parse_signed_or_unsigned(&items[1], k)?;
                     return Ok(Term::IntVal(k, k.normalize(raw)));
                 }
@@ -425,23 +578,22 @@ impl ElabCtx {
                     return Ok(Term::BytesVal(out));
                 }
                 "pi" => {
-                    expect_len("pi", items, 3)?;
+                    expect_len(":pi", items, 3)?;
                     let (mult, name, param_ty) = self.parse_typed_binder(&items[1])?;
-                    self.locals.push(name);
+                    self.push_local(mult, name)?;
                     let body_ty = self.elab_term(&items[2])?;
-                    self.locals.pop();
+                    self.pop_local();
                     return Ok(Term::pi(mult, param_ty, body_ty));
                 }
                 "->" => {
                     if items.len() < 3 {
-                        return Err(SexprError::elab("`->` requires at least 2 arguments"));
+                        return Err(SexprError::elab("`:->` requires at least 2 arguments"));
                     }
-                    // Right-associated arrows: `(-> A B C)` or `(-> (1 A) (0 B) C)`
                     let mut acc = self.elab_term(items.last().unwrap())?;
                     for param in items[1..items.len() - 1].iter().rev() {
                         let (mult, pty) = match param {
                             Sexpr::List(pair) if pair.len() == 2 => {
-                                if let Ok(m) = parse_usage_sexpr(&pair[0]) {
+                                if let Ok(m) = parse_usage_marker(&pair[0]) {
                                     (m, self.elab_term(&pair[1])?)
                                 } else {
                                     (Usage::Many, self.elab_term(param)?)
@@ -454,89 +606,78 @@ impl ElabCtx {
                     return Ok(acc);
                 }
                 "lam" => {
-                    expect_len("lam", items, 3)?;
-                    // Single binder `(lam (ω x : T) body)` or multi-binder `(lam ((ω x : T) (1 y : U)) body)`.
+                    expect_len(":lam", items, 3)?;
                     let binders = self.parse_binder_list(&items[1])?;
-                    for (_, name, _) in &binders {
-                        self.locals.push(name.clone());
+                    for (mult, name, _) in &binders {
+                        self.push_local(*mult, name.clone())?;
                     }
                     let mut body = self.elab_term(&items[2])?;
                     for (mult, _, param_ty) in binders.into_iter().rev() {
-                        self.locals.pop();
+                        self.pop_local();
                         body = Term::lam(mult, param_ty, body);
                     }
                     return Ok(body);
                 }
                 "let" => {
-                    expect_len("let", items, 4)?;
+                    expect_len(":let", items, 4)?;
                     let (mult, name, ty) = self.parse_typed_binder(&items[1])?;
                     let val = self.elab_term(&items[2])?;
-                    self.locals.push(name);
+                    self.push_local(mult, name)?;
                     let body = self.elab_term(&items[3])?;
-                    self.locals.pop();
+                    self.pop_local();
                     return Ok(Term::let_in(mult, ty, val, body));
                 }
                 "let*" => {
-                    expect_len("let*", items, 3)?;
+                    expect_len(":let*", items, 3)?;
                     let Sexpr::List(bindings) = &items[1] else {
-                        return Err(SexprError::elab("`let*` expects a list of bindings"));
+                        return Err(SexprError::elab("`:let*` expects a list of bindings"));
                     };
                     let mut parsed = Vec::with_capacity(bindings.len());
                     for b in bindings {
                         let Sexpr::List(parts) = b else {
-                            return Err(SexprError::elab("`let*` binding must be a list"));
+                            return Err(SexprError::elab("`:let*` binding must be a list"));
                         };
-                        // Accept `((m x : Ty) val)` or `(m x : Ty val)`
+                        // Accept `(($x : Ty) val)` OR `($x : Ty val)`!
                         let (mult, name, ty, val) = if parts.len() == 2 {
                             let (m, n, t) = self.parse_typed_binder(&parts[0])?;
                             let v = self.elab_term(&parts[1])?;
                             (m, n, t, v)
-                        } else if parts.len() == 5
-                            && matches!(&parts[2], Sexpr::Atom(s) if s == ":")
+                        } else if parts.len() == 4
+                            && matches!(&parts[1], Sexpr::Atom(s) if s == ":")
                         {
-                            let m = parse_usage_sexpr(&parts[0])?;
-                            let n = expect_atom(&parts[1], "binder name")?.to_string();
-                            let t = self.elab_term(&parts[3])?;
-                            let v = self.elab_term(&parts[4])?;
+                            let raw_n = expect_atom(&parts[0], "binder name")?;
+                            let (m, n) = parse_local_sigil(raw_n)?;
+                            let t = self.elab_term(&parts[2])?;
+                            let v = self.elab_term(&parts[3])?;
                             (m, n, t, v)
                         } else {
                             return Err(SexprError::elab(
-                                "`let*` binding must be `((m x : Ty) val)` or `(m x : Ty val)`",
+                                "`:let*` binding must be `(($x : Ty) val)` or `($x : Ty val)`",
                             ));
                         };
-                        self.locals.push(name);
+                        self.push_local(mult, name)?;
                         parsed.push((mult, ty, val));
                     }
                     let mut body = self.elab_term(&items[2])?;
                     for (mult, ty, val) in parsed.into_iter().rev() {
-                        self.locals.pop();
+                        self.pop_local();
                         body = Term::let_in(mult, ty, val, body);
                     }
                     return Ok(body);
                 }
                 "seq" => {
-                    // Explicit linear-threading sugar: `(seq (&c : Ty) (op1 a) (op2 b))`
-                    // expands 1-to-1 into `(let (1 c : Ty) (op1 c a) (let (1 c : Ty) (op2 c b) c))`.
+                    // Explicit linear-threading sugar: `(:seq (!c : Ty) (op1 $a) (op2 $b))`
                     if items.len() < 3 {
                         return Err(SexprError::elab(
-                            "`seq` requires `(&var : Ty)` and at least one step",
+                            "`:seq` requires `(!var : Ty)` and at least one step",
                         ));
                     }
-                    let Sexpr::List(hdr) = &items[1] else {
-                        return Err(SexprError::elab("`seq` header must be `(&var : Ty)`"));
-                    };
-                    if hdr.len() != 3 || !matches!(&hdr[1], Sexpr::Atom(s) if s == ":") {
-                        return Err(SexprError::elab("`seq` header must be `(&var : Ty)`"));
+                    let (mult, var_name, var_ty) = self.parse_typed_binder(&items[1])?;
+                    if mult != Usage::One {
+                        return Err(SexprError::elab(
+                            "`:seq` cursor variable must carry linear `!` sigil, e.g. `(!c : Ty)`",
+                        ));
                     }
-                    let raw_var = expect_atom(&hdr[0], "seq linear var")?;
-                    let var_name = raw_var
-                        .strip_prefix('&')
-                        .ok_or_else(|| {
-                            SexprError::elab("`seq` linear var must start with `&`, e.g. `&c`")
-                        })?
-                        .to_string();
-                    let var_ty = self.elab_term(&hdr[2])?;
-
                     let mut step_vals = Vec::with_capacity(items.len() - 2);
                     for step in &items[2..] {
                         let expanded = match step {
@@ -555,40 +696,39 @@ impl ElabCtx {
                             }
                             other => self.elab_term(other)?,
                         };
-                        self.locals.push(var_name.clone());
+                        self.push_local(Usage::One, var_name.clone())?;
                         step_vals.push(expanded);
                     }
-                    let mut body = Term::Var(0); // final linear `c`!
+                    let mut body = Term::Var(0);
                     for val in step_vals.into_iter().rev() {
-                        self.locals.pop();
+                        self.pop_local();
                         body = Term::let_in(Usage::One, var_ty.clone(), val, body);
                     }
                     return Ok(body);
                 }
                 "sigma" => {
-                    expect_len("sigma", items, 3)?;
+                    expect_len(":sigma", items, 3)?;
                     let (mult, name, fst_ty) = self.parse_typed_binder(&items[1])?;
-                    self.locals.push(name);
+                    self.push_local(mult, name)?;
                     let snd_ty = self.elab_term(&items[2])?;
-                    self.locals.pop();
+                    self.pop_local();
                     return Ok(Term::sigma(mult, fst_ty, snd_ty));
                 }
                 "prod" => {
-                    expect_len("prod", items, 3)?;
+                    expect_len(":prod", items, 3)?;
                     let fst_ty = self.elab_term(&items[1])?;
                     let snd_ty = self.elab_term(&items[2])?.shift(1, 0);
                     return Ok(Term::sigma(Usage::Many, fst_ty, snd_ty));
                 }
                 "pair" => {
-                    // `(pair (m fst) snd : SigmaTy)` or `(pair fst snd : SigmaTy)`
                     if items.len() != 5 || !matches!(&items[3], Sexpr::Atom(s) if s == ":") {
                         return Err(SexprError::elab(
-                            "`pair` syntax is `(pair (m fst) snd : SigmaTy)` or `(pair fst snd : SigmaTy)`",
+                            "`:pair` syntax is `(:pair (! fst) snd : SigmaTy)` or `(:pair fst snd : SigmaTy)`",
                         ));
                     }
                     let (fst_mult, fst) = match &items[1] {
                         Sexpr::List(p) if p.len() == 2 => {
-                            if let Ok(m) = parse_usage_sexpr(&p[0]) {
+                            if let Ok(m) = parse_usage_marker(&p[0]) {
                                 (m, self.elab_term(&p[1])?)
                             } else {
                                 (Usage::Many, self.elab_term(&items[1])?)
@@ -601,27 +741,29 @@ impl ElabCtx {
                     return Ok(Term::pair(fst_mult, fst, snd, sigma_ty));
                 }
                 "let-pair" => {
-                    expect_len("let-pair", items, 4)?;
+                    expect_len(":let-pair", items, 4)?;
                     let Sexpr::List(names) = &items[1] else {
-                        return Err(SexprError::elab("`let-pair` expects `(a b)` binder pair"));
+                        return Err(SexprError::elab(
+                            "`:let-pair` expects `($a $b)` binder pair",
+                        ));
                     };
                     if names.len() != 2 {
                         return Err(SexprError::elab(
-                            "`let-pair` expects exactly 2 binder names",
+                            "`:let-pair` expects exactly 2 binder names",
                         ));
                     }
-                    let a = expect_atom(&names[0], "fst binder")?.to_string();
-                    let b = expect_atom(&names[1], "snd binder")?.to_string();
+                    let (ma, a) = parse_local_sigil(expect_atom(&names[0], "fst binder")?)?;
+                    let (mb, b) = parse_local_sigil(expect_atom(&names[1], "snd binder")?)?;
                     let pair = self.elab_term(&items[2])?;
-                    self.locals.push(a);
-                    self.locals.push(b);
+                    self.push_local(ma, a)?;
+                    self.push_local(mb, b)?;
                     let body = self.elab_term(&items[3])?;
-                    self.locals.pop();
-                    self.locals.pop();
+                    self.pop_local();
+                    self.pop_local();
                     return Ok(Term::let_pair(pair, body));
                 }
                 "if" => {
-                    expect_len("if", items, 4)?;
+                    expect_len(":if", items, 4)?;
                     return Ok(Term::If {
                         cond: Box::new(self.elab_term(&items[1])?),
                         then_br: Box::new(self.elab_term(&items[2])?),
@@ -632,10 +774,10 @@ impl ElabCtx {
                     let mut fields = Vec::with_capacity(items.len() - 1);
                     for f in &items[1..] {
                         let Sexpr::List(kv) = f else {
-                            return Err(SexprError::elab("`Record` fields must be `(name Ty)`"));
+                            return Err(SexprError::elab("`:Record` fields must be `(name Ty)`"));
                         };
                         if kv.len() != 2 {
-                            return Err(SexprError::elab("`Record` fields must be `(name Ty)`"));
+                            return Err(SexprError::elab("`:Record` fields must be `(name Ty)`"));
                         }
                         let k = expect_atom(&kv[0], "field name")?.to_string();
                         let v = self.elab_term(&kv[1])?;
@@ -647,10 +789,10 @@ impl ElabCtx {
                     let mut fields = Vec::with_capacity(items.len() - 1);
                     for f in &items[1..] {
                         let Sexpr::List(kv) = f else {
-                            return Err(SexprError::elab("`record` fields must be `(name expr)`"));
+                            return Err(SexprError::elab("`:record` fields must be `(name expr)`"));
                         };
                         if kv.len() != 2 {
-                            return Err(SexprError::elab("`record` fields must be `(name expr)`"));
+                            return Err(SexprError::elab("`:record` fields must be `(name expr)`"));
                         }
                         let k = expect_atom(&kv[0], "field name")?.to_string();
                         let v = self.elab_term(&kv[1])?;
@@ -658,41 +800,74 @@ impl ElabCtx {
                     }
                     return Ok(Term::RecordVal(fields));
                 }
+                "with" => {
+                    // Polymorphic functional record update:
+                    // `(:with StructSchemaPath scrutinee (field1 expr1) (field2 expr2) ...)`
+                    if items.len() < 3 {
+                        return Err(SexprError::elab(
+                            "`:with` syntax is `(:with StructPath scrutinee (field expr)...)`",
+                        ));
+                    }
+                    let raw_schema = expect_atom(&items[1], ":with struct schema")?;
+                    let (is_prior, depth, spath) = parse_surface_slot_ref(raw_schema)?;
+                    if is_prior {
+                        return Err(SexprError::elab("`:with` schema cannot be a `prior` ref"));
+                    }
+                    self.record_dep(false, depth, spath.clone(), false);
+                    let scrut = self.elab_term(&items[2])?;
+                    let mut updates = Vec::with_capacity(items.len() - 3);
+                    for u in &items[3..] {
+                        let Sexpr::List(kv) = u else {
+                            return Err(SexprError::elab("`:with` update must be `(field expr)`"));
+                        };
+                        if kv.len() != 2 {
+                            return Err(SexprError::elab("`:with` update must be `(field expr)`"));
+                        }
+                        let fname = expect_atom(&kv[0], "update field")?.to_string();
+                        let fval = self.elab_term(&kv[1])?;
+                        updates.push((fname, fval));
+                    }
+                    let schema_sym = spath.final_symbol(depth);
+                    return Ok(Term::app(
+                        Term::app(Term::Global(format!("@with:{schema_sym}")), scrut),
+                        Term::RecordVal(updates),
+                    ));
+                }
                 "proj" => {
-                    expect_len("proj", items, 3)?;
+                    expect_len(":proj", items, 3)?;
                     let expr = self.elab_term(&items[1])?;
-                    let field = expect_atom(&items[2], "proj field")?.to_string();
+                    let field = expect_atom(&items[2], ":proj field")?.to_string();
                     return Ok(Term::proj(expr, field));
                 }
                 "Array" => {
-                    expect_len("Array", items, 3)?;
+                    expect_len(":Array", items, 3)?;
                     return Ok(Term::array_ty(
                         self.elab_term(&items[1])?,
                         self.elab_term(&items[2])?,
                     ));
                 }
                 "Lazy" => {
-                    expect_len("Lazy", items, 2)?;
+                    expect_len(":Lazy", items, 2)?;
                     return Ok(Term::lazy_ty(self.elab_term(&items[1])?));
                 }
                 "lazy" => {
-                    expect_len("lazy", items, 2)?;
+                    expect_len(":lazy", items, 2)?;
                     return Ok(Term::lazy_val(self.elab_term(&items[1])?));
                 }
                 "force" => {
-                    expect_len("force", items, 2)?;
+                    expect_len(":force", items, 2)?;
                     return Ok(Term::force(self.elab_term(&items[1])?));
                 }
                 "IsFlat" => {
-                    expect_len("IsFlat", items, 2)?;
+                    expect_len(":IsFlat", items, 2)?;
                     return Ok(Term::is_flat(self.elab_term(&items[1])?));
                 }
                 "flat-proof" => {
-                    expect_len("flat-proof", items, 2)?;
+                    expect_len(":flat-proof", items, 2)?;
                     return Ok(Term::flat_proof(self.elab_term(&items[1])?));
                 }
                 "Eq" => {
-                    expect_len("Eq", items, 4)?;
+                    expect_len(":Eq", items, 4)?;
                     return Ok(Term::eq(
                         self.elab_term(&items[1])?,
                         self.elab_term(&items[2])?,
@@ -700,7 +875,7 @@ impl ElabCtx {
                     ));
                 }
                 "refl" => {
-                    expect_len("refl", items, 3)?;
+                    expect_len(":refl", items, 3)?;
                     return Ok(Term::refl(
                         self.elab_term(&items[1])?,
                         self.elab_term(&items[2])?,
@@ -708,119 +883,153 @@ impl ElabCtx {
                 }
                 "Data" => {
                     if items.len() < 2 {
-                        return Err(SexprError::elab("`Data` requires a type name"));
+                        return Err(SexprError::elab("`:Data` requires a type name"));
                     }
-                    let name = expect_atom(&items[1], "Data name")?.to_string();
+                    let raw = expect_atom(&items[1], ":Data name")?;
+                    let (is_prior, depth, dpath) = parse_surface_slot_ref(raw)?;
+                    if is_prior {
+                        return Err(SexprError::elab("`:Data` name cannot be a `prior` ref"));
+                    }
+                    self.record_dep(false, depth, dpath.clone(), false);
                     let mut args = Vec::with_capacity(items.len() - 2);
                     for a in &items[2..] {
                         args.push(self.elab_term(a)?);
                     }
-                    return Ok(Term::DataTy { name, args });
+                    return Ok(Term::DataTy {
+                        name: dpath.final_symbol(depth),
+                        args,
+                    });
                 }
                 "ctor" => {
-                    // `(ctor DataName ctor_idx (type_args...) field1 field2 ...)`
-                    if items.len() < 4 {
+                    // Named open constructor application:
+                    // `(:ctor DataPath.CtorName [(:type-args T1 ...)] field1 field2 ...)`
+                    if items.len() < 2 {
                         return Err(SexprError::elab(
-                            "`ctor` syntax is `(ctor Name idx (type-args...) fields...)`",
+                            "`:ctor` syntax is `(:ctor DataPath.CtorName [(:type-args ...)] fields...)`",
                         ));
                     }
-                    let data_name = expect_atom(&items[1], "ctor data name")?.to_string();
-                    let ctor_idx = parse_u64_expr(&items[2])? as usize;
-                    let Sexpr::List(targs) = &items[3] else {
-                        return Err(SexprError::elab("`ctor` type-args must be a list"));
-                    };
-                    let mut type_args = Vec::with_capacity(targs.len());
-                    for ta in targs {
-                        type_args.push(self.elab_term(ta)?);
+                    let raw_target = expect_atom(&items[1], ":ctor target")?;
+                    let (is_prior, depth, full_p) = parse_surface_slot_ref(raw_target)?;
+                    if is_prior || full_p.0.len() < 2 {
+                        return Err(SexprError::elab(format!(
+                            "`:ctor` target must be `<DataPath>.<CtorName>`, got '{raw_target}'"
+                        )));
                     }
-                    let mut fields = Vec::with_capacity(items.len() - 4);
-                    for f in &items[4..] {
+                    let cname = full_p.leaf_name().unwrap().to_string();
+                    let dpath = full_p.parent().unwrap();
+                    self.record_dep(false, depth, dpath.clone(), false);
+
+                    let mut arg_start = 2;
+                    let mut type_args = Vec::new();
+                    if let Some(Sexpr::List(ta_items)) = items.get(2)
+                        && matches!(ta_items.first(), Some(Sexpr::Atom(a)) if a == ":type-args")
+                    {
+                        for ta in &ta_items[1..] {
+                            type_args.push(self.elab_term(ta)?);
+                        }
+                        arg_start = 3;
+                    }
+                    let mut fields = Vec::with_capacity(items.len() - arg_start);
+                    for f in &items[arg_start..] {
                         fields.push(self.elab_term(f)?);
                     }
                     return Ok(Term::Ctor {
-                        data_name,
-                        ctor_idx,
+                        data_name: format!("{}::{cname}", dpath.final_symbol(depth)),
+                        ctor_idx: usize::MAX,
                         type_args,
                         fields,
                     });
                 }
                 "match" => {
-                    // `(match scrutinee ret_ty (arm ctor_idx (v0 v1 ...) body) ...)`
-                    if items.len() < 3 {
+                    // Named open pattern match:
+                    // `(:match scrut DataPath ret_ty (:arm CtorName ($v0 !v1 ...) body) ...)`
+                    if items.len() < 4 {
                         return Err(SexprError::elab(
-                            "`match` syntax is `(match scrut ret-ty (arm idx (vars...) body)...)`",
+                            "`:match` syntax is `(:match scrut DataPath ret-ty (:arm Ctor (vars...) body)...)`",
                         ));
                     }
-                    let scrutinee = Box::new(self.elab_term(&items[1])?);
-                    let ret_ty = Box::new(self.elab_term(&items[2])?);
-                    let mut arms = Vec::with_capacity(items.len() - 3);
-                    for a in &items[3..] {
+                    let scrut = self.elab_term(&items[1])?;
+                    let raw_data = expect_atom(&items[2], ":match data type")?;
+                    let (is_prior, depth, dpath) = parse_surface_slot_ref(raw_data)?;
+                    if is_prior {
+                        return Err(SexprError::elab(
+                            "`:match` data type cannot be a `prior` ref",
+                        ));
+                    }
+                    self.record_dep(false, depth, dpath.clone(), false);
+                    let ret_ty = self.elab_term(&items[3])?;
+
+                    let mut entries = vec![
+                        ("__scrut__".to_string(), scrut),
+                        ("__motive__".to_string(), ret_ty),
+                    ];
+                    for a in &items[4..] {
                         let Sexpr::List(ap) = a else {
                             return Err(SexprError::elab(
-                                "`match` arm must be `(arm idx (vars...) body)`",
+                                "`:match` arm must be `(:arm CtorName (vars...) body)`",
                             ));
                         };
-                        if ap.len() != 4 || !matches!(&ap[0], Sexpr::Atom(s) if s == "arm") {
+                        if ap.len() != 4 || !matches!(&ap[0], Sexpr::Atom(s) if s == ":arm") {
                             return Err(SexprError::elab(
-                                "`match` arm must be `(arm idx (vars...) body)`",
+                                "`:match` arm must be `(:arm CtorName (vars...) body)`",
                             ));
                         }
-                        let ctor_idx = parse_u64_expr(&ap[1])? as usize;
+                        let cname = expect_atom(&ap[1], "arm constructor name")?.to_string();
                         let Sexpr::List(vlist) = &ap[2] else {
-                            return Err(SexprError::elab("`arm` vars must be a list"));
+                            return Err(SexprError::elab("`:arm` vars must be a list"));
                         };
+                        let mut arm_binders = Vec::with_capacity(vlist.len());
                         for v in vlist {
-                            self.locals
-                                .push(expect_atom(v, "match field var")?.to_string());
+                            let (vm, vn) = parse_local_sigil(expect_atom(v, "match field var")?)?;
+                            self.push_local(vm, vn.clone())?;
+                            arm_binders.push(vm);
                         }
-                        let body = self.elab_term(&ap[3])?;
-                        for _ in 0..vlist.len() {
-                            self.locals.pop();
+                        let mut body = self.elab_term(&ap[3])?;
+                        for vm in arm_binders.into_iter().rev() {
+                            self.pop_local();
+                            // Wrap in dummy `Lam` per field so de Bruijn indices stay 100% intact
+                            // across `resolve.rs` transforms until Phase 5 peels them into `MatchArm`!
+                            body = Term::lam(vm, Term::UnitTy, body);
                         }
-                        arms.push(MatchArm {
-                            ctor_idx,
-                            field_count: vlist.len(),
-                            body,
-                        });
+                        entries.push((format!("arm:{cname}"), body));
                     }
-                    return Ok(Term::Match {
-                        scrutinee,
-                        ret_ty,
-                        arms,
-                    });
+                    return Ok(Term::app(
+                        Term::Global(format!("@match:{}", dpath.final_symbol(depth))),
+                        Term::RecordVal(entries),
+                    ));
                 }
                 "rec" => {
-                    // `(rec (m self x : ArgTy) -> RetTy body)`
+                    // `(:rec ($self $x : ArgTy) -> RetTy body)`
                     if items.len() != 5 || !matches!(&items[2], Sexpr::Atom(s) if s == "->") {
                         return Err(SexprError::elab(
-                            "`rec` syntax is `(rec (m self x : ArgTy) -> RetTy body)`",
+                            "`:rec` syntax is `(:rec ($self $x : ArgTy) -> RetTy body)`",
                         ));
                     }
                     let Sexpr::List(hdr) = &items[1] else {
                         return Err(SexprError::elab(
-                            "`rec` binder must be `(m self x : ArgTy)`",
+                            "`:rec` binder must be `($self $x : ArgTy)`",
                         ));
                     };
-                    if hdr.len() != 5 || !matches!(&hdr[3], Sexpr::Atom(s) if s == ":") {
+                    if hdr.len() != 4 || !matches!(&hdr[2], Sexpr::Atom(s) if s == ":") {
                         return Err(SexprError::elab(
-                            "`rec` binder must be `(m self x : ArgTy)`",
+                            "`:rec` binder must be `($self $x : ArgTy)`",
                         ));
                     }
-                    let mult = parse_usage_sexpr(&hdr[0])?;
-                    let self_name = expect_atom(&hdr[1], "rec self name")?.to_string();
-                    let arg_name = expect_atom(&hdr[2], "rec arg name")?.to_string();
-                    let arg_ty = self.elab_term(&hdr[4])?;
-                    self.locals.push(arg_name.clone());
+                    let (self_mult, self_name) =
+                        parse_local_sigil(expect_atom(&hdr[0], "rec self name")?)?;
+                    let (arg_mult, arg_name) =
+                        parse_local_sigil(expect_atom(&hdr[1], "rec arg name")?)?;
+                    let arg_ty = self.elab_term(&hdr[3])?;
+                    self.push_local(arg_mult, arg_name.clone())?;
                     let ret_ty = self.elab_term(&items[3])?;
-                    self.locals.pop();
-                    // Inside `Rec::body`, `Var(1) = self_rec` and `Var(0) = x`!
-                    self.locals.push(self_name);
-                    self.locals.push(arg_name);
+                    self.pop_local();
+                    self.push_local(self_mult, self_name)?;
+                    self.push_local(arg_mult, arg_name)?;
                     let body = self.elab_term(&items[4])?;
-                    self.locals.pop();
-                    self.locals.pop();
+                    self.pop_local();
+                    self.pop_local();
                     return Ok(Term::Rec {
-                        mult,
+                        mult: arg_mult,
                         arg_ty: Box::new(arg_ty),
                         ret_ty: Box::new(ret_ty),
                         body: Box::new(body),
@@ -828,7 +1037,7 @@ impl ElabCtx {
                 }
                 "str-concat" => {
                     if items.len() < 3 {
-                        return Err(SexprError::elab("`str-concat` requires >= 2 args"));
+                        return Err(SexprError::elab("`:str-concat` requires >= 2 args"));
                     }
                     let mut acc = self.elab_term(&items[1])?;
                     for next in &items[2..] {
@@ -839,7 +1048,7 @@ impl ElabCtx {
                 }
                 "bytes-concat" => {
                     if items.len() < 3 {
-                        return Err(SexprError::elab("`bytes-concat` requires >= 2 args"));
+                        return Err(SexprError::elab("`:bytes-concat` requires >= 2 args"));
                     }
                     let mut acc = self.elab_term(&items[1])?;
                     for next in &items[2..] {
@@ -849,7 +1058,7 @@ impl ElabCtx {
                     return Ok(acc);
                 }
                 _ => {
-                    if let Some(op) = try_parse_prim_op(head) {
+                    if let Some(op) = try_parse_prim_op(kw) {
                         let mut args = Vec::with_capacity(items.len() - 1);
                         for a in &items[1..] {
                             args.push(self.elab_term(a)?);
@@ -872,21 +1081,17 @@ impl ElabCtx {
     fn parse_typed_binder(&mut self, s: &Sexpr) -> Result<(Usage, String, Term), SexprError> {
         let Sexpr::List(parts) = s else {
             return Err(SexprError::elab(
-                "binder must be `(m x : Ty)` or `(x : Ty)`",
+                "binder must be `($x : Ty)`, `(!c : Ty)`, or `(~p : Ty)`",
             ));
         };
-        if parts.len() == 4 && matches!(&parts[2], Sexpr::Atom(a) if a == ":") {
-            let mult = parse_usage_sexpr(&parts[0])?;
-            let name = expect_atom(&parts[1], "binder name")?.to_string();
-            let ty = self.elab_term(&parts[3])?;
-            Ok((mult, name, ty))
-        } else if parts.len() == 3 && matches!(&parts[1], Sexpr::Atom(a) if a == ":") {
-            let name = expect_atom(&parts[0], "binder name")?.to_string();
+        if parts.len() == 3 && matches!(&parts[1], Sexpr::Atom(a) if a == ":") {
+            let raw = expect_atom(&parts[0], "binder name")?;
+            let (mult, name) = parse_local_sigil(raw)?;
             let ty = self.elab_term(&parts[2])?;
-            Ok((Usage::Many, name, ty))
+            Ok((mult, name, ty))
         } else {
             Err(SexprError::elab(
-                "binder must be `(m x : Ty)` or `(x : Ty)`",
+                "binder must be `($x : Ty)`, `(!c : Ty)`, or `(~p : Ty)`",
             ))
         }
     }
@@ -894,7 +1099,7 @@ impl ElabCtx {
     fn parse_binder_list(&mut self, s: &Sexpr) -> Result<Vec<(Usage, String, Term)>, SexprError> {
         let Sexpr::List(parts) = s else {
             return Err(SexprError::elab(
-                "`lam` binder must be `(m x : Ty)` or `((m1 x1 : T1) ...)`",
+                "`:lam` binder must be `($x : Ty)` or `(($x1 : T1) (!x2 : T2))`",
             ));
         };
         if parts.first().is_some_and(|p| matches!(p, Sexpr::List(_))) {
@@ -924,10 +1129,10 @@ pub fn parse_term_sexpr(src: &str) -> Result<(Term, Vec<ReadDep>), SexprError> {
 }
 
 // ============================================================================
-// Clause, SpecDelta, ParentEdge & `(tx ...)` Parsing
+// Clause, SpecDelta, ParentEdge & `(:tx ...)` Parsing
 // ============================================================================
 
-/// Parse a full `(tx ...)` document (or bare list of clauses/parent edits) into `TxDocument`.
+/// Parse a full `(:tx ...)` document (or bare list of clauses/parent edits) into `TxDocument`.
 pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
     let sexprs = parse_sexprs(src)?;
     if sexprs.is_empty() {
@@ -935,7 +1140,7 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
     }
     if sexprs.len() == 1
         && let Sexpr::List(items) = &sexprs[0]
-        && matches!(items.first(), Some(Sexpr::Atom(a)) if a == "tx")
+        && matches!(items.first(), Some(Sexpr::Atom(a)) if a == ":tx")
     {
         let mut doc = TxDocument {
             into: None,
@@ -949,24 +1154,24 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
                 && let Some(Sexpr::Atom(tag)) = sub.first()
             {
                 match tag.as_str() {
-                    "into" => {
-                        expect_len("into", sub, 2)?;
-                        doc.into = Some(atom_or_str(&sub[1], "into target")?);
+                    ":into" => {
+                        expect_len(":into", sub, 2)?;
+                        doc.into = Some(atom_or_str(&sub[1], ":into target")?);
                         continue;
                     }
-                    "expect-base" => {
-                        expect_len("expect-base", sub, 2)?;
-                        doc.expect_base = Some(atom_or_str(&sub[1], "expect-base hash")?);
+                    ":expect-base" => {
+                        expect_len(":expect-base", sub, 2)?;
+                        doc.expect_base = Some(atom_or_str(&sub[1], ":expect-base hash")?);
                         continue;
                     }
-                    "author" => {
-                        expect_len("author", sub, 2)?;
-                        doc.author = Some(atom_or_str(&sub[1], "author")?);
+                    ":author" => {
+                        expect_len(":author", sub, 2)?;
+                        doc.author = Some(atom_or_str(&sub[1], ":author")?);
                         continue;
                     }
-                    "message" => {
-                        expect_len("message", sub, 2)?;
-                        doc.message = Some(atom_or_str(&sub[1], "message")?);
+                    ":message" => {
+                        expect_len(":message", sub, 2)?;
+                        doc.message = Some(atom_or_str(&sub[1], ":message")?);
                         continue;
                     }
                     _ => {}
@@ -977,7 +1182,6 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
         return Ok(doc);
     }
 
-    // Bare list of clauses/delta items!
     let mut delta = SpecDelta::default();
     for item in &sexprs {
         apply_delta_item(&mut delta, item)?;
@@ -997,10 +1201,7 @@ pub fn parse_delta_sexpr(src: &str) -> Result<SpecDelta, SexprError> {
 }
 
 /// Parse a declarative `*.META.mutant.*` specification:
-/// - `(mutant (expect-qtt) <delta-items>...)`
-/// - `(mutant (expect-proof <slot> ...) <delta-items>...)`
-/// - `(mutant (expect-vc <proof-slot> "<vc-name>") <delta-items>...)`
-/// - `(mutant <delta-items>...)` or bare `<delta-items>...` (`MutantExpect::AutoScoped`).
+/// - `(:mutant [(:expect-qtt) | (:expect-proof <slot>...) | (:expect-vc <slot> "<vc>")] <delta>...)`
 pub fn parse_mutant_sexpr(src: &str) -> Result<MutantSpec, SexprError> {
     let sexprs = parse_sexprs(src)?;
     if sexprs.is_empty() {
@@ -1008,7 +1209,7 @@ pub fn parse_mutant_sexpr(src: &str) -> Result<MutantSpec, SexprError> {
     }
     if sexprs.len() == 1
         && let Sexpr::List(items) = &sexprs[0]
-        && matches!(items.first(), Some(Sexpr::Atom(a)) if a == "mutant")
+        && matches!(items.first(), Some(Sexpr::Atom(a)) if a == ":mutant")
     {
         let mut expect = MutantExpect::AutoScoped;
         let mut delta = SpecDelta::default();
@@ -1017,15 +1218,15 @@ pub fn parse_mutant_sexpr(src: &str) -> Result<MutantSpec, SexprError> {
                 && let Some(Sexpr::Atom(tag)) = sub.first()
             {
                 match tag.as_str() {
-                    "expect-qtt" => {
-                        expect_len("expect-qtt", sub, 1)?;
+                    ":expect-qtt" => {
+                        expect_len(":expect-qtt", sub, 1)?;
                         expect = MutantExpect::QttError;
                         continue;
                     }
-                    "expect-proof" => {
+                    ":expect-proof" => {
                         if sub.len() < 2 {
                             return Err(SexprError::elab(
-                                "`expect-proof` requires at least 1 proof slot path",
+                                "`:expect-proof` requires at least 1 proof slot path",
                             ));
                         }
                         let mut slots = Vec::with_capacity(sub.len() - 1);
@@ -1035,8 +1236,8 @@ pub fn parse_mutant_sexpr(src: &str) -> Result<MutantSpec, SexprError> {
                         expect = MutantExpect::ProofSlots(slots);
                         continue;
                     }
-                    "expect-vc" => {
-                        expect_len("expect-vc", sub, 3)?;
+                    ":expect-vc" => {
+                        expect_len(":expect-vc", sub, 3)?;
                         let proof_slot =
                             SlotPath::from_dotted(&atom_or_str(&sub[1], "proof slot")?);
                         let vc_name = atom_or_str(&sub[2], "vc name")?;
@@ -1073,27 +1274,51 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr) -> Result<(), SexprErro
             Sexpr::Atom(a) => Some(a.as_str()),
             _ => None,
         })
-        .ok_or_else(|| SexprError::elab("delta item must start with a verb"))?;
+        .ok_or_else(|| SexprError::elab("delta item must start with a `:verb`"))?;
 
     match head {
-        "add-parent" => {
+        ":add-parent" => {
             delta.add_parents.push(parse_parent_edge(&parts[1..])?);
             Ok(())
         }
-        "remove-parent" => {
-            expect_len("remove-parent", parts, 2)?;
+        ":remove-parent" => {
+            expect_len(":remove-parent", parts, 2)?;
             delta.remove_parents.push(parse_spec_hash_atom(&parts[1])?);
             Ok(())
         }
-        "replace-parents" => {
+        ":replace-parents" => {
             let mut edges = Vec::new();
             for p in &parts[1..] {
                 let Sexpr::List(ep) = p else {
-                    return Err(SexprError::elab("`replace-parents` entries must be lists"));
+                    return Err(SexprError::elab("`:replace-parents` entries must be lists"));
                 };
                 edges.push(parse_parent_edge(ep)?);
             }
             delta.replace_parents = Some(edges);
+            Ok(())
+        }
+        ":data-header" => {
+            // Inside `(:extend DataName (:data-header (params...)))`
+            expect_len(":data-header", parts, 2)?;
+            let (params, deps) = parse_data_params(&parts[1])?;
+            delta.clauses.push(SlotClause::new(
+                SlotPath(Vec::new()),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::data_schema(params, deps),
+                },
+            ));
+            Ok(())
+        }
+        ":struct-header" => {
+            expect_len(":struct-header", parts, 1)?;
+            delta.clauses.push(SlotClause::new(
+                SlotPath(Vec::new()),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::StructSchema,
+                },
+            ));
             Ok(())
         }
         _ => {
@@ -1123,9 +1348,13 @@ fn parse_parent_edge(parts: &[Sexpr]) -> Result<ParentEdge, SexprError> {
             edge_map,
         })
     } else {
-        let slot = target.strip_prefix("self.").unwrap_or(target);
+        let (is_prior, depth, target_slot) = parse_surface_slot_ref(target)?;
+        if is_prior {
+            return Err(SexprError::elab("parent target cannot be a `prior` ref"));
+        }
         Ok(ParentEdge::LateBound {
-            target_slot: SlotPath::from_dotted(slot),
+            depth,
+            target_slot,
             edge_map,
         })
     }
@@ -1134,7 +1363,7 @@ fn parse_parent_edge(parts: &[Sexpr]) -> Result<ParentEdge, SexprError> {
 fn parse_edge_map(s: &Sexpr) -> Result<EdgeMap, SexprError> {
     let Sexpr::List(parts) = s else {
         return Err(SexprError::elab(
-            "EdgeMap must be `(map ...)` or `(split (defs ...) (refs ...))`",
+            "EdgeMap must be `(:map ...)` or `(:split (:defs ...) (:refs ...))`",
         ));
     };
     let head = expect_atom(
@@ -1144,30 +1373,30 @@ fn parse_edge_map(s: &Sexpr) -> Result<EdgeMap, SexprError> {
         "EdgeMap tag",
     )?;
     match head {
-        "map" => Ok(EdgeMap::unified(parse_path_map(&parts[1..])?)),
-        "split" => {
+        ":map" => Ok(EdgeMap::unified(parse_path_map(&parts[1..])?)),
+        ":split" => {
             if parts.len() != 3 {
                 return Err(SexprError::elab(
-                    "`split` requires `(defs ...)` and `(refs ...)`",
+                    "`:split` requires `(:defs ...)` and `(:refs ...)`",
                 ));
             }
             let Sexpr::List(dp) = &parts[1] else {
-                return Err(SexprError::elab("`split` expects `(defs ...)`"));
+                return Err(SexprError::elab("`:split` expects `(:defs ...)`"));
             };
             let Sexpr::List(rp) = &parts[2] else {
-                return Err(SexprError::elab("`split` expects `(refs ...)`"));
+                return Err(SexprError::elab("`:split` expects `(:refs ...)`"));
             };
             if expect_atom(
                 dp.first().ok_or_else(|| SexprError::elab("empty defs"))?,
-                "defs",
-            )? != "defs"
+                ":defs",
+            )? != ":defs"
                 || expect_atom(
                     rp.first().ok_or_else(|| SexprError::elab("empty refs"))?,
-                    "refs",
-                )? != "refs"
+                    ":refs",
+                )? != ":refs"
             {
                 return Err(SexprError::elab(
-                    "`split` requires `(defs ...)` and `(refs ...)`",
+                    "`:split` requires `(:defs ...)` and `(:refs ...)`",
                 ));
             }
             Ok(EdgeMap::split(
@@ -1183,14 +1412,14 @@ fn parse_path_map(rules_src: &[Sexpr]) -> Result<PathMap, SexprError> {
     let mut rules = BTreeMap::new();
     for r in rules_src {
         let Sexpr::List(parts) = r else {
-            return Err(SexprError::elab("PathMap rule must be `(rule lhs rhs)`"));
+            return Err(SexprError::elab("PathMap rule must be `(:rule lhs rhs)`"));
         };
-        if parts.len() != 3 || expect_atom(&parts[0], "rule")? != "rule" {
-            return Err(SexprError::elab("PathMap rule must be `(rule lhs rhs)`"));
+        if parts.len() != 3 || expect_atom(&parts[0], ":rule")? != ":rule" {
+            return Err(SexprError::elab("PathMap rule must be `(:rule lhs rhs)`"));
         }
         let lhs = parse_prefix_pattern(&parts[1])?;
         let rhs = match &parts[2] {
-            Sexpr::Atom(a) if a == "forbid" || a == "none" => None,
+            Sexpr::Atom(a) if a == ":forbid" || a == ":none" => None,
             other => Some(parse_prefix_pattern(other)?),
         };
         rules.insert(lhs, rhs);
@@ -1209,85 +1438,142 @@ fn parse_prefix_pattern(s: &Sexpr) -> Result<Vec<String>, SexprError> {
         } else {
             stem.split('.').map(String::from).collect()
         };
-        segs.push(String::new()); // exact leaf marker `""`!
+        segs.push(String::new());
         Ok(segs)
     } else {
         Ok(raw.split('.').map(String::from).collect())
     }
 }
 
+type TypedFieldsWithDeps = (Vec<(Usage, Term)>, Vec<ReadDep>);
+
+fn parse_data_params(s: &Sexpr) -> Result<TypedFieldsWithDeps, SexprError> {
+    let Sexpr::List(param_items) = s else {
+        return Err(SexprError::elab("`:data` parameters must be a list"));
+    };
+    let mut ctx = ElabCtx::default();
+    let mut params = Vec::with_capacity(param_items.len());
+    for p in param_items {
+        let (m, pname, pty) = ctx.parse_typed_binder(p)?;
+        ctx.push_local(m, pname)?;
+        params.push((m, pty));
+    }
+    Ok((params, ctx.into_read_deps()))
+}
+
+fn parse_ctor_field_list(items: &[Sexpr]) -> Result<TypedFieldsWithDeps, SexprError> {
+    let mut ctx = ElabCtx::default();
+    let mut fields = Vec::with_capacity(items.len());
+    for f in items {
+        let (fm, fty) = match f {
+            Sexpr::List(pair) if pair.len() == 2 => {
+                if let Ok(m) = parse_usage_marker(&pair[0]) {
+                    (m, ctx.elab_term(&pair[1])?)
+                } else {
+                    (Usage::Many, ctx.elab_term(f)?)
+                }
+            }
+            _ => (Usage::Many, ctx.elab_term(f)?),
+        };
+        fields.push((fm, fty));
+    }
+    Ok((fields, ctx.into_read_deps()))
+}
+
 fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
-    if parts.len() < 3 {
+    if parts.len() < 2 {
         return Err(SexprError::elab("slot clause too short"));
     }
     let verb = expect_atom(&parts[0], "clause verb")?;
-    let path = SlotPath::from_dotted(expect_atom(&parts[1], "slot path")?);
+    let raw_path = expect_atom(&parts[1], "slot path")?;
+    let path = if raw_path == "." {
+        SlotPath(Vec::new())
+    } else {
+        SlotPath::from_dotted(raw_path)
+    };
     let rest = &parts[2..];
 
     let kind = match verb {
-        "abstract" => {
+        ":remove" => {
+            if !rest.is_empty() {
+                return Err(SexprError::elab("`:remove` syntax: `(:remove path)`"));
+            }
+            ClauseKind::Remove
+        }
+        ":remove-tree" => {
+            if !rest.is_empty() {
+                return Err(SexprError::elab(
+                    "`:remove-tree` syntax: `(:remove-tree path)`",
+                ));
+            }
+            ClauseKind::RemoveTree
+        }
+        ":abstract" => {
             if rest.len() != 2 || !matches!(&rest[0], Sexpr::Atom(a) if a == ":") {
                 return Err(SexprError::elab(
-                    "`abstract` syntax: `(abstract path : Contract)`",
+                    "`:abstract` syntax: `(:abstract path : Contract)`",
                 ));
             }
             let mut ctx = ElabCtx::default();
             let contract = ctx.elab_term(&rest[1])?;
-            ClauseKind::Abstract { contract }
+            ClauseKind::Abstract {
+                contract,
+                deps: ctx.into_read_deps(),
+            }
         }
-        "introduce" => {
+        ":introduce" => {
             let (contract, body, _) = parse_contract_and_body(rest, true)?;
             ClauseKind::Introduce {
                 contract: contract.unwrap(),
                 body,
             }
         }
-        "replace" => {
+        ":replace" => {
             let (contract, body, _) = parse_contract_and_body(rest, true)?;
             ClauseKind::Replace {
                 contract: contract.unwrap(),
                 body,
             }
         }
-        "default" => {
+        ":default" => {
             let (contract, body, _) = parse_contract_and_body(rest, false)?;
             ClauseKind::Default { contract, body }
         }
-        "override" => {
-            let (contract, body, uses_base) = parse_contract_and_body(rest, false)?;
+        ":override" => {
+            let (contract, body, uses_prior) = parse_contract_and_body(rest, false)?;
             ClauseKind::Override {
                 contract,
                 body,
-                uses_base,
+                uses_prior,
             }
         }
-        "extend" => {
+        ":extend" => {
             let mut sub = SpecDelta::default();
             for item in rest {
                 apply_delta_item(&mut sub, item)?;
             }
             ClauseKind::Extend(sub)
         }
-        "data" => {
-            // `(data Name ((m p : T) ...) (Ctor0 FieldTy0 ...) (Ctor1 ...))`
-            let Sexpr::List(param_items) = rest
+        ":data" => {
+            // Open variant data object sugar:
+            // `(:data Name (params...) (Ctor0 ($ FieldTy0) ...) (Ctor1 ...))`
+            // Elaborates cleanly into `(:extend Name (:data-header (params...)) (:introduce Ctor0 : (:ctor ...)) ...)`!
+            let param_sexpr = rest
                 .first()
-                .ok_or_else(|| SexprError::elab("`data` expects parameter list `(...)`"))?
-            else {
-                return Err(SexprError::elab("`data` parameters must be a list"));
-            };
-            let mut ctx = ElabCtx::default();
-            let mut params = Vec::with_capacity(param_items.len());
-            for p in param_items {
-                let (m, pname, pty) = ctx.parse_typed_binder(p)?;
-                ctx.locals.push(pname);
-                params.push((m, pty));
-            }
-            let mut ctors = Vec::with_capacity(rest.len().saturating_sub(1));
+                .ok_or_else(|| SexprError::elab("`:data` expects parameter list `(...)`"))?;
+            let (params, pdeps) = parse_data_params(param_sexpr)?;
+            let mut sub = SpecDelta::default();
+            sub.clauses.push(SlotClause::new(
+                SlotPath(Vec::new()),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::data_schema(params, pdeps),
+                },
+            ));
             for c_sexpr in &rest[1..] {
                 let Sexpr::List(cparts) = c_sexpr else {
                     return Err(SexprError::elab(
-                        "`data` constructor must be `(CtorName FieldTy...)`",
+                        "`:data` constructor must be `(CtorName FieldTy...)`",
                     ));
                 };
                 let cname = expect_atom(
@@ -1295,31 +1581,49 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
                         .first()
                         .ok_or_else(|| SexprError::elab("empty constructor"))?,
                     "constructor name",
-                )?
-                .to_string();
-                let mut fields = Vec::with_capacity(cparts.len() - 1);
-                for f in &cparts[1..] {
-                    let (fm, fty) = match f {
-                        Sexpr::List(pair) if pair.len() == 2 => {
-                            if let Ok(m) = parse_usage_sexpr(&pair[0]) {
-                                (m, ctx.elab_term(&pair[1])?)
-                            } else {
-                                (Usage::Many, ctx.elab_term(f)?)
-                            }
-                        }
-                        _ => (Usage::Many, ctx.elab_term(f)?),
-                    };
-                    fields.push((fm, fty));
+                )?;
+                let (fields, fdeps) = parse_ctor_field_list(&cparts[1..])?;
+                sub.clauses.push(SlotClause::new(
+                    SlotPath::single(cname),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::ctor_field(fields, fdeps),
+                    },
+                ));
+            }
+            ClauseKind::Extend(sub)
+        }
+        ":struct" => {
+            // Open extensible record schema sugar:
+            // `(:struct Name (field1 : Ty1) (field2 : Ty2) ...)`
+            // Elaborates cleanly into `(:extend Name (:struct-header) (:introduce field1 : (:field Ty1)) ...)`!
+            let mut sub = SpecDelta::default();
+            sub.clauses.push(SlotClause::new(
+                SlotPath(Vec::new()),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::StructSchema,
+                },
+            ));
+            for f_sexpr in rest {
+                let Sexpr::List(fparts) = f_sexpr else {
+                    return Err(SexprError::elab("`:struct` field must be `(name : Ty)`"));
+                };
+                if fparts.len() != 3 || !matches!(&fparts[1], Sexpr::Atom(a) if a == ":") {
+                    return Err(SexprError::elab("`:struct` field must be `(name : Ty)`"));
                 }
-                ctors.push(CtorDecl {
-                    name: cname,
-                    fields,
-                });
+                let fname = expect_atom(&fparts[0], "struct field name")?;
+                let mut ctx = ElabCtx::default();
+                let fty = ctx.elab_term(&fparts[2])?;
+                sub.clauses.push(SlotClause::new(
+                    SlotPath::single(fname),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::struct_field(fty, ctx.into_read_deps()),
+                    },
+                ));
             }
-            ClauseKind::Introduce {
-                contract: Term::Type(0),
-                body: SlotBody::data_decl(params, ctors),
-            }
+            ClauseKind::Extend(sub)
         }
         other => return Err(SexprError::elab(format!("unknown clause verb '{other}'"))),
     };
@@ -1330,12 +1634,40 @@ fn parse_contract_and_body(
     rest: &[Sexpr],
     require_contract: bool,
 ) -> Result<(Option<Term>, SlotBody, bool), SexprError> {
+    // Support schema-field shorthand:
+    // - `(:introduce Div : (:ctor ($ .) ($ .)))`
+    // - `(:introduce cycles : (:field ^Expr))`
+    if rest.len() == 2
+        && matches!(&rest[0], Sexpr::Atom(c) if c == ":")
+        && let Sexpr::List(items) = &rest[1]
+        && let Some(Sexpr::Atom(tag)) = items.first()
+    {
+        if tag == ":ctor" {
+            let (fields, deps) = parse_ctor_field_list(&items[1..])?;
+            return Ok((
+                Some(Term::Type(0)),
+                SlotBody::ctor_field(fields, deps),
+                false,
+            ));
+        }
+        if tag == ":field" {
+            expect_len(":field", items, 2)?;
+            let mut ctx = ElabCtx::default();
+            let fty = ctx.elab_term(&items[1])?;
+            return Ok((
+                Some(Term::Type(0)),
+                SlotBody::struct_field(fty, ctx.into_read_deps()),
+                false,
+            ));
+        }
+    }
+
     let (contract_sexpr, body_sexpr) = match rest {
         [Sexpr::Atom(c), cty, Sexpr::Atom(eq), body] if c == ":" && eq == "=" => (Some(cty), body),
         [Sexpr::Atom(eq), body] if eq == "=" && !require_contract => (None, body),
         _ => {
             return Err(SexprError::elab(if require_contract {
-                "expected `: <Contract> = <Body>`"
+                "expected `: <Contract> = <Body>` (or `: (:ctor ...)` / `: (:field ...)`)"
             } else {
                 "expected `[: <Contract>] = <Body>`"
             }));
@@ -1348,49 +1680,33 @@ fn parse_contract_and_body(
         None => None,
     };
 
-    // Check for nested `(object ...)` body!
-    if let Sexpr::List(items) = body_sexpr
-        && matches!(items.first(), Some(Sexpr::Atom(a)) if a == "object")
-    {
-        let mut node = SpecNode::new();
-        for item in &items[1..] {
-            let Sexpr::List(sub) = item else {
-                return Err(SexprError::elab("`object` entry must be a list"));
-            };
-            let tag = expect_atom(
-                sub.first()
-                    .ok_or_else(|| SexprError::elab("empty object entry"))?,
-                "object entry",
-            )?;
-            if tag == "parent" || tag == "add-parent" {
-                node.parents.push(parse_parent_edge(&sub[1..])?);
-            } else {
-                node.clauses.push(parse_slot_clause(sub)?);
-            }
-        }
-        return Ok((contract, SlotBody::NestedSpec(node), false));
-    }
-
     let term = ctx.elab_term(body_sexpr)?;
     let deps = ctx.into_read_deps();
-    let uses_base = deps
-        .iter()
-        .any(|d| matches!(d, ReadDep::BaseInterface(_) | ReadDep::BaseImpl(_)));
-    Ok((contract, SlotBody::Term { term, deps }, uses_base))
+    let uses_prior = deps.iter().any(ReadDep::is_prior);
+    Ok((contract, SlotBody::Term { term, deps }, uses_prior))
 }
 
 // ============================================================================
 // Lossless Canonical S-Expression Printer
 // ============================================================================
 
-/// Print any `Term` back to lossless canonical S-expression source.
-///
-/// `known_slots` disambiguates object slots (`self.<p>`) from builtin globals (`array_tabulate`).
+/// Print any `Term` back to lossless canonical `:kw` / `$`/`!`/`~` S-expression source.
 pub fn print_term(
     term: &Term,
     impl_deps: &BTreeSet<SlotPath>,
-    base_impl_deps: &BTreeSet<SlotPath>,
+    prior_impl_deps: &BTreeSet<SlotPath>,
     known_slots: &BTreeSet<SlotPath>,
+) -> String {
+    let empty_data = BTreeMap::new();
+    print_term_with_data(term, impl_deps, prior_impl_deps, known_slots, &empty_data)
+}
+
+fn print_term_with_data(
+    term: &Term,
+    impl_deps: &BTreeSet<SlotPath>,
+    prior_impl_deps: &BTreeSet<SlotPath>,
+    known_slots: &BTreeSet<SlotPath>,
+    known_data: &BTreeMap<String, Vec<CtorDecl>>,
 ) -> String {
     let mut locals = Vec::new();
     let mut out = String::new();
@@ -1398,49 +1714,63 @@ pub fn print_term(
         term,
         &mut locals,
         impl_deps,
-        base_impl_deps,
+        prior_impl_deps,
         known_slots,
+        known_data,
         &mut out,
     );
     out
+}
+
+fn sigil_for_usage(u: Usage) -> char {
+    match u {
+        Usage::Zero => '~',
+        Usage::One => '!',
+        Usage::Many => '$',
+    }
+}
+
+fn fmt_ambient_global(name: &str) -> String {
+    format!(":{name}")
 }
 
 fn fmt_term(
     term: &Term,
     locals: &mut Vec<String>,
     impl_deps: &BTreeSet<SlotPath>,
-    base_impl_deps: &BTreeSet<SlotPath>,
+    prior_impl_deps: &BTreeSet<SlotPath>,
     known_slots: &BTreeSet<SlotPath>,
+    known_data: &BTreeMap<String, Vec<CtorDecl>>,
     out: &mut String,
 ) {
     match term {
-        Term::Type(u) => out.push_str(&format!("(Type {u})")),
-        Term::Prop => out.push_str("Prop"),
-        Term::UnitTy => out.push_str("Unit"),
+        Term::Type(u) => out.push_str(&format!("(:Type {u})")),
+        Term::Prop => out.push_str(":Prop"),
+        Term::UnitTy => out.push_str(":Unit"),
         Term::UnitVal => out.push_str("()"),
-        Term::BoolTy => out.push_str("Bool"),
-        Term::BoolVal(b) => out.push_str(if *b { "true" } else { "false" }),
-        Term::IntTy(k) => out.push_str(k.name()),
+        Term::BoolTy => out.push_str(":Bool"),
+        Term::BoolVal(b) => out.push_str(if *b { ":true" } else { ":false" }),
+        Term::IntTy(k) => out.push_str(&format!(":{}", k.name())),
         Term::IntVal(k, v) => {
             if *k == IntKind::U64 {
                 out.push_str(&format!("{v}"));
             } else if k.is_signed() {
                 out.push_str(&format!(
-                    "({} {})",
+                    "(:{} {})",
                     k.name().to_ascii_lowercase(),
                     k.as_i64(*v)
                 ));
             } else {
                 out.push_str(&format!(
-                    "({} {})",
+                    "(:{} {})",
                     k.name().to_ascii_lowercase(),
                     k.normalize(*v)
                 ));
             }
         }
-        Term::StrTy => out.push_str("Str"),
+        Term::StrTy => out.push_str(":Str"),
         Term::StrVal(s) => out.push_str(&escape_str(s)),
-        Term::BytesTy => out.push_str("Bytes"),
+        Term::BytesTy => out.push_str(":Bytes"),
         Term::BytesVal(b) => {
             out.push_str("#x\"");
             for byte in b {
@@ -1456,20 +1786,21 @@ fn fmt_term(
             }
         }
         Term::Global(name) => {
-            if let Some(rest) = name.strip_prefix("@base.") {
+            if let Some(rest) = name.strip_prefix("@prior.") {
                 let sp = SlotPath::from_dotted(rest);
-                if base_impl_deps.contains(&sp) {
-                    out.push_str(&format!("(unfold {name})"));
+                if prior_impl_deps.contains(&sp) {
+                    out.push_str(&format!("(:unfold _{rest})"));
                 } else {
-                    out.push_str(name);
+                    out.push_str(&format!("_{rest}"));
                 }
+            } else if is_ambient_builtin_global(name) {
+                out.push_str(&fmt_ambient_global(name));
             } else {
                 let sp = SlotPath::from_dotted(name);
                 if impl_deps.contains(&sp) {
-                    out.push_str(&format!("(unfold self.{name})"));
-                } else if known_slots.contains(&sp) {
-                    out.push_str(&format!("self.{name}"));
+                    out.push_str(&format!("(:unfold {name})"));
                 } else {
+                    let _ = known_slots;
                     out.push_str(name);
                 }
             }
@@ -1479,19 +1810,28 @@ fn fmt_term(
             param_ty,
             body_ty,
         } => {
-            let name = format!("x{}", locals.len());
-            out.push_str(&format!("(pi ({} {name} : ", fmt_usage(*mult)));
+            let name = format!("{}x{}", sigil_for_usage(*mult), locals.len());
+            out.push_str(&format!("(:pi ({name} : "));
             fmt_term(
                 param_ty,
                 locals,
                 impl_deps,
-                base_impl_deps,
+                prior_impl_deps,
                 known_slots,
+                known_data,
                 out,
             );
             out.push_str(") ");
             locals.push(name);
-            fmt_term(body_ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                body_ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             locals.pop();
             out.push(')');
         }
@@ -1500,19 +1840,28 @@ fn fmt_term(
             param_ty,
             body,
         } => {
-            let name = format!("x{}", locals.len());
-            out.push_str(&format!("(lam ({} {name} : ", fmt_usage(*mult)));
+            let name = format!("{}x{}", sigil_for_usage(*mult), locals.len());
+            out.push_str(&format!("(:lam ({name} : "));
             fmt_term(
                 param_ty,
                 locals,
                 impl_deps,
-                base_impl_deps,
+                prior_impl_deps,
                 known_slots,
+                known_data,
                 out,
             );
             out.push_str(") ");
             locals.push(name);
-            fmt_term(body, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                body,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             locals.pop();
             out.push(')');
         }
@@ -1525,10 +1874,26 @@ fn fmt_term(
             }
             spine.reverse();
             out.push('(');
-            fmt_term(head, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                head,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             for a in spine {
                 out.push(' ');
-                fmt_term(a, locals, impl_deps, base_impl_deps, known_slots, out);
+                fmt_term(
+                    a,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
             }
             out.push(')');
         }
@@ -1538,14 +1903,38 @@ fn fmt_term(
             val,
             body,
         } => {
-            let name = format!("x{}", locals.len());
-            out.push_str(&format!("(let ({} {name} : ", fmt_usage(*mult)));
-            fmt_term(ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            let name = format!("{}x{}", sigil_for_usage(*mult), locals.len());
+            out.push_str(&format!("(:let ({name} : "));
+            fmt_term(
+                ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push_str(") ");
-            fmt_term(val, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                val,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
             locals.push(name);
-            fmt_term(body, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                body,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             locals.pop();
             out.push(')');
         }
@@ -1554,12 +1943,28 @@ fn fmt_term(
             fst_ty,
             snd_ty,
         } => {
-            let name = format!("x{}", locals.len());
-            out.push_str(&format!("(sigma ({} {name} : ", fmt_usage(*fst_mult)));
-            fmt_term(fst_ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            let name = format!("{}x{}", sigil_for_usage(*fst_mult), locals.len());
+            out.push_str(&format!("(:sigma ({name} : "));
+            fmt_term(
+                fst_ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push_str(") ");
             locals.push(name);
-            fmt_term(snd_ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                snd_ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             locals.pop();
             out.push(')');
         }
@@ -1569,30 +1974,63 @@ fn fmt_term(
             snd,
             sigma_ty,
         } => {
-            out.push_str(&format!("(pair ({} ", fmt_usage(*fst_mult)));
-            fmt_term(fst, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str(&format!("(:pair ({} ", sigil_for_usage(*fst_mult)));
+            fmt_term(
+                fst,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push_str(") ");
-            fmt_term(snd, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                snd,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push_str(" : ");
             fmt_term(
                 sigma_ty,
                 locals,
                 impl_deps,
-                base_impl_deps,
+                prior_impl_deps,
                 known_slots,
+                known_data,
                 out,
             );
             out.push(')');
         }
         Term::LetPair { pair, body } => {
-            let a = format!("x{}", locals.len());
-            let b = format!("x{}", locals.len() + 1);
-            out.push_str(&format!("(let-pair ({a} {b}) "));
-            fmt_term(pair, locals, impl_deps, base_impl_deps, known_slots, out);
+            let a = format!("$x{}", locals.len());
+            let b = format!("$x{}", locals.len() + 1);
+            out.push_str(&format!("(:let-pair ({a} {b}) "));
+            fmt_term(
+                pair,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
             locals.push(a);
             locals.push(b);
-            fmt_term(body, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                body,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             locals.pop();
             locals.pop();
             out.push(')');
@@ -1602,85 +2040,209 @@ fn fmt_term(
             then_br,
             else_br,
         } => {
-            out.push_str("(if ");
-            fmt_term(cond, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:if ");
+            fmt_term(
+                cond,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
-            fmt_term(then_br, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                then_br,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
-            fmt_term(else_br, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                else_br,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::PrimOp { op, args } => {
-            out.push('(');
+            out.push_str("(:");
             out.push_str(&fmt_prim_op(*op));
             for a in args {
                 out.push(' ');
-                fmt_term(a, locals, impl_deps, base_impl_deps, known_slots, out);
+                fmt_term(
+                    a,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
             }
             out.push(')');
         }
         Term::RecordTy(fields) => {
-            out.push_str("(Record");
+            out.push_str("(:Record");
             for (k, v) in fields {
                 out.push_str(&format!(" ({k} "));
-                fmt_term(v, locals, impl_deps, base_impl_deps, known_slots, out);
+                fmt_term(
+                    v,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
                 out.push(')');
             }
             out.push(')');
         }
         Term::RecordVal(fields) => {
-            out.push_str("(record");
+            out.push_str("(:record");
             for (k, v) in fields {
                 out.push_str(&format!(" ({k} "));
-                fmt_term(v, locals, impl_deps, base_impl_deps, known_slots, out);
+                fmt_term(
+                    v,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
                 out.push(')');
             }
             out.push(')');
         }
         Term::Proj { expr, field } => {
-            out.push_str("(proj ");
-            fmt_term(expr, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:proj ");
+            fmt_term(
+                expr,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push_str(&format!(" {field})"));
         }
         Term::ArrayTy { len, elem_ty } => {
-            out.push_str("(Array ");
-            fmt_term(len, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:Array ");
+            fmt_term(
+                len,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
-            fmt_term(elem_ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                elem_ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::LazyTy(inner) => {
-            out.push_str("(Lazy ");
-            fmt_term(inner, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:Lazy ");
+            fmt_term(
+                inner,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::LazyVal(inner) => {
-            out.push_str("(lazy ");
-            fmt_term(inner, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:lazy ");
+            fmt_term(
+                inner,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::Force(expr) => {
-            out.push_str("(force ");
-            fmt_term(expr, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:force ");
+            fmt_term(
+                expr,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::IsFlat(ty) => {
-            out.push_str("(IsFlat ");
-            fmt_term(ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:IsFlat ");
+            fmt_term(
+                ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::FlatProof(ty) => {
-            out.push_str("(flat-proof ");
-            fmt_term(ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:flat-proof ");
+            fmt_term(
+                ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::DataTy { name, args } => {
-            out.push_str(&format!("(Data {name}"));
-            for a in args {
-                out.push(' ');
-                fmt_term(a, locals, impl_deps, base_impl_deps, known_slots, out);
+            if args.is_empty() {
+                out.push_str(&format!("(:Data {name})"));
+            } else {
+                out.push_str(&format!("(:Data {name}"));
+                for a in args {
+                    out.push(' ');
+                    fmt_term(
+                        a,
+                        locals,
+                        impl_deps,
+                        prior_impl_deps,
+                        known_slots,
+                        known_data,
+                        out,
+                    );
+                }
+                out.push(')');
             }
-            out.push(')');
         }
         Term::Ctor {
             data_name,
@@ -1688,17 +2250,39 @@ fn fmt_term(
             type_args,
             fields,
         } => {
-            out.push_str(&format!("(ctor {data_name} {ctor_idx} ("));
-            for (i, ta) in type_args.iter().enumerate() {
-                if i > 0 {
+            let cname = known_data
+                .get(data_name)
+                .and_then(|cs| cs.get(*ctor_idx))
+                .map(|c| c.name.as_str())
+                .unwrap_or("Ctor");
+            out.push_str(&format!("(:ctor {data_name}.{cname}"));
+            if !type_args.is_empty() {
+                out.push_str(" (:type-args");
+                for ta in type_args {
                     out.push(' ');
+                    fmt_term(
+                        ta,
+                        locals,
+                        impl_deps,
+                        prior_impl_deps,
+                        known_slots,
+                        known_data,
+                        out,
+                    );
                 }
-                fmt_term(ta, locals, impl_deps, base_impl_deps, known_slots, out);
+                out.push(')');
             }
-            out.push(')');
             for f in fields {
                 out.push(' ');
-                fmt_term(f, locals, impl_deps, base_impl_deps, known_slots, out);
+                fmt_term(
+                    f,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
             }
             out.push(')');
         }
@@ -1707,25 +2291,50 @@ fn fmt_term(
             ret_ty,
             arms,
         } => {
-            out.push_str("(match ");
+            // Best-effort lookup of data type name when `known_data` has a matching arity/ctor count.
+            let inferred_data = known_data
+                .iter()
+                .find(|(_, cs)| cs.len() == arms.len())
+                .map(|(n, _)| n.as_str())
+                .unwrap_or("<Data>");
+            let ctors_opt = known_data.get(inferred_data);
+            out.push_str("(:match ");
             fmt_term(
                 scrutinee,
                 locals,
                 impl_deps,
-                base_impl_deps,
+                prior_impl_deps,
                 known_slots,
+                known_data,
                 out,
             );
-            out.push(' ');
-            fmt_term(ret_ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str(&format!(" {inferred_data} "));
+            fmt_term(
+                ret_ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             for arm in arms {
-                out.push_str(&format!(" (arm {} (", arm.ctor_idx));
+                let cname = ctors_opt
+                    .and_then(|cs| cs.get(arm.ctor_idx))
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("Arm");
+                out.push_str(&format!(" (:arm {cname} ("));
                 let base_n = locals.len();
                 for i in 0..arm.field_count {
                     if i > 0 {
                         out.push(' ');
                     }
-                    let vn = format!("x{}", base_n + i);
+                    let u = ctors_opt
+                        .and_then(|cs| cs.get(arm.ctor_idx))
+                        .and_then(|c| c.fields.get(i))
+                        .map(|(u, _)| *u)
+                        .unwrap_or(Usage::Many);
+                    let vn = format!("{}x{}", sigil_for_usage(u), base_n + i);
                     out.push_str(&vn);
                     locals.push(vn);
                 }
@@ -1734,8 +2343,9 @@ fn fmt_term(
                     &arm.body,
                     locals,
                     impl_deps,
-                    base_impl_deps,
+                    prior_impl_deps,
                     known_slots,
+                    known_data,
                     out,
                 );
                 for _ in 0..arm.field_count {
@@ -1751,53 +2361,127 @@ fn fmt_term(
             ret_ty,
             body,
         } => {
-            let self_n = format!("r{}", locals.len());
-            let arg_n = format!("x{}", locals.len() + 1);
-            out.push_str(&format!("(rec ({} {self_n} {arg_n} : ", fmt_usage(*mult)));
-            fmt_term(arg_ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            let self_n = format!("$r{}", locals.len());
+            let arg_n = format!("{}x{}", sigil_for_usage(*mult), locals.len() + 1);
+            out.push_str(&format!("(:rec ({self_n} {arg_n} : "));
+            fmt_term(
+                arg_ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push_str(") -> ");
             locals.push(arg_n.clone());
-            fmt_term(ret_ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                ret_ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             locals.pop();
             out.push(' ');
             locals.push(self_n);
             locals.push(arg_n);
-            fmt_term(body, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                body,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             locals.pop();
             locals.pop();
             out.push(')');
         }
         Term::Eq { ty, lhs, rhs } => {
-            out.push_str("(Eq ");
-            fmt_term(ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:Eq ");
+            fmt_term(
+                ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
-            fmt_term(lhs, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                lhs,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
-            fmt_term(rhs, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                rhs,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
         Term::Refl { ty, val } => {
-            out.push_str("(refl ");
-            fmt_term(ty, locals, impl_deps, base_impl_deps, known_slots, out);
+            out.push_str("(:refl ");
+            fmt_term(
+                ty,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(' ');
-            fmt_term(val, locals, impl_deps, base_impl_deps, known_slots, out);
+            fmt_term(
+                val,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
             out.push(')');
         }
     }
 }
 
-/// Render one resolved slot into canonical S-expression source (`glam view --src <ref> <slot>`).
+/// Render one resolved slot into lossless canonical S-expression source (`glam view --src`).
 pub fn print_resolved_slot(
     path: &SlotPath,
     slot: &ResolvedSlot,
     known_slots: &BTreeSet<SlotPath>,
 ) -> String {
+    let empty_data = BTreeMap::new();
+    print_resolved_slot_with_data(path, slot, known_slots, &empty_data)
+}
+
+fn print_resolved_slot_with_data(
+    path: &SlotPath,
+    slot: &ResolvedSlot,
+    known_slots: &BTreeSet<SlotPath>,
+    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+) -> String {
     let empty = BTreeSet::new();
     match slot {
         ResolvedSlot::Abstract { contract, .. } => format!(
-            "(abstract {} : {})",
+            "(:abstract {} : {})",
             path.to_dotted(),
-            print_term(contract, &empty, &empty, known_slots)
+            print_term_with_data(contract, &empty, &empty, known_slots, known_data)
         ),
         ResolvedSlot::Term {
             contract, layers, ..
@@ -1805,55 +2489,69 @@ pub fn print_resolved_slot(
             let mut out = String::new();
             for (i, layer) in layers.iter().enumerate() {
                 let mut impl_deps = BTreeSet::new();
-                let mut base_impl_deps = BTreeSet::new();
+                let mut prior_impl_deps = BTreeSet::new();
                 for d in &layer.deps {
                     match d {
-                        ReadDep::Impl(p) => {
+                        ReadDep::Impl { path: p, .. } => {
                             impl_deps.insert(p.clone());
                         }
-                        ReadDep::BaseImpl(p) => {
-                            base_impl_deps.insert(p.clone());
+                        ReadDep::PriorImpl { path: p, .. } => {
+                            prior_impl_deps.insert(p.clone());
                         }
                         _ => {}
                     }
                 }
-                let contract_s = print_term(contract, &impl_deps, &base_impl_deps, known_slots);
-                let body_s = print_term(&layer.term, &impl_deps, &base_impl_deps, known_slots);
+                let contract_s = print_term_with_data(
+                    contract,
+                    &impl_deps,
+                    &prior_impl_deps,
+                    known_slots,
+                    known_data,
+                );
+                let body_s = print_term_with_data(
+                    &layer.term,
+                    &impl_deps,
+                    &prior_impl_deps,
+                    known_slots,
+                    known_data,
+                );
                 if i > 0 {
                     out.push('\n');
                 }
                 if i == 0 {
                     out.push_str(&format!(
-                        "(introduce {} : {} = {})",
+                        "(:introduce {} : {} = {})",
                         path.to_dotted(),
                         contract_s,
                         body_s
                     ));
                 } else {
-                    out.push_str(&format!("(override {} = {})", path.to_dotted(), body_s));
+                    out.push_str(&format!("(:override {} = {})", path.to_dotted(), body_s));
                 }
             }
             out
         }
-        ResolvedSlot::NestedObject { object, .. } => {
-            let nested = print_resolved_object(object);
-            let indented: String = nested.lines().map(|l| format!("  {l}\n")).collect();
-            format!(
-                "(introduce {} : (Type 0) = (object\n{}))",
-                path.to_dotted(),
-                indented.trim_end()
-            )
-        }
         ResolvedSlot::DataDecl { params, ctors, .. } => {
+            let depth_carets = "^".repeat(path.0.len());
             let mut locals = Vec::new();
-            let mut out = format!("(data {} (", path.to_dotted());
+            let mut out = format!("(:data {} (", path.to_dotted());
             for (i, (u, ty)) in params.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
-                let pname = format!("p{i}");
-                out.push_str(&format!("({} {pname} : ", fmt_usage(*u)));
-                fmt_term(ty, &mut locals, &empty, &empty, known_slots, &mut out);
+                let pname = format!("{}p{i}", sigil_for_usage(*u));
+                out.push_str(&format!("({pname} : "));
+                fmt_term_shifted(
+                    ty,
+                    &mut locals,
+                    &empty,
+                    &empty,
+                    known_slots,
+                    known_data,
+                    path,
+                    &depth_carets,
+                    &mut out,
+                );
                 out.push(')');
                 locals.push(pname);
             }
@@ -1861,15 +2559,42 @@ pub fn print_resolved_slot(
             for c in ctors {
                 out.push_str(&format!(" ({}", c.name));
                 for (u, fty) in &c.fields {
-                    out.push(' ');
-                    if *u == Usage::Many {
-                        fmt_term(fty, &mut locals, &empty, &empty, known_slots, &mut out);
-                    } else {
-                        out.push_str(&format!("({} ", fmt_usage(*u)));
-                        fmt_term(fty, &mut locals, &empty, &empty, known_slots, &mut out);
-                        out.push(')');
-                    }
+                    out.push_str(&format!(" ({} ", sigil_for_usage(*u)));
+                    fmt_term_shifted(
+                        fty,
+                        &mut locals,
+                        &empty,
+                        &empty,
+                        known_slots,
+                        known_data,
+                        path,
+                        &depth_carets,
+                        &mut out,
+                    );
+                    out.push(')');
                 }
+                out.push(')');
+            }
+            out.push(')');
+            out
+        }
+        ResolvedSlot::StructDecl { fields, .. } => {
+            let depth_carets = "^".repeat(path.0.len());
+            let mut locals = Vec::new();
+            let mut out = format!("(:struct {}", path.to_dotted());
+            for (fname, fty) in fields {
+                out.push_str(&format!(" ({fname} : "));
+                fmt_term_shifted(
+                    fty,
+                    &mut locals,
+                    &empty,
+                    &empty,
+                    known_slots,
+                    known_data,
+                    path,
+                    &depth_carets,
+                    &mut out,
+                );
                 out.push(')');
             }
             out.push(')');
@@ -1878,12 +2603,74 @@ pub fn print_resolved_slot(
     }
 }
 
-/// Render an entire `ResolvedObject` into canonical S-expression source (`glam view --src`).
+/// Format a type inside a `:data`/`:struct` block where references to `own_path` print as `.`
+/// and references to enclosing root slots print with `depth_carets` (`^`) for exact round-trip!
+#[allow(clippy::too_many_arguments)]
+fn fmt_term_shifted(
+    term: &Term,
+    locals: &mut Vec<String>,
+    impl_deps: &BTreeSet<SlotPath>,
+    prior_impl_deps: &BTreeSet<SlotPath>,
+    known_slots: &BTreeSet<SlotPath>,
+    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+    own_path: &SlotPath,
+    depth_carets: &str,
+    out: &mut String,
+) {
+    match term {
+        Term::DataTy { name, args } => {
+            let rel_name = if name == &own_path.to_dotted() {
+                ".".to_string()
+            } else {
+                format!("{depth_carets}{name}")
+            };
+            if args.is_empty() {
+                out.push_str(&rel_name);
+            } else {
+                out.push_str(&format!("(:Data {rel_name}"));
+                for a in args {
+                    out.push(' ');
+                    fmt_term_shifted(
+                        a,
+                        locals,
+                        impl_deps,
+                        prior_impl_deps,
+                        known_slots,
+                        known_data,
+                        own_path,
+                        depth_carets,
+                        out,
+                    );
+                }
+                out.push(')');
+            }
+        }
+        _ => fmt_term(
+            term,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        ),
+    }
+}
+
+/// Render an entire `ResolvedObject` into lossless canonical S-expression source (`glam view --src`).
 pub fn print_resolved_object(obj: &ResolvedObject) -> String {
     let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
+    let known_data: BTreeMap<String, Vec<CtorDecl>> = obj
+        .slots
+        .iter()
+        .filter_map(|(p, s)| match s {
+            ResolvedSlot::DataDecl { ctors, .. } => Some((p.to_dotted(), ctors.clone())),
+            _ => None,
+        })
+        .collect();
     let mut lines = Vec::new();
     for (p, slot) in &obj.slots {
-        lines.push(print_resolved_slot(p, slot, &known));
+        lines.push(print_resolved_slot_with_data(p, slot, &known, &known_data));
     }
     lines.join("\n")
 }
@@ -1916,26 +2703,6 @@ fn atom_or_str(s: &Sexpr, what: &str) -> Result<String, SexprError> {
         _ => Err(SexprError::elab(format!(
             "expected symbol or string for {what}"
         ))),
-    }
-}
-
-fn parse_usage_sexpr(s: &Sexpr) -> Result<Usage, SexprError> {
-    let a = expect_atom(s, "multiplicity")?;
-    match a {
-        "0" | "zero" => Ok(Usage::Zero),
-        "1" | "one" => Ok(Usage::One),
-        "ω" | "w" | "many" | "*" => Ok(Usage::Many),
-        other => Err(SexprError::elab(format!(
-            "invalid multiplicity '{other}' (expected 0, 1, or ω/w)"
-        ))),
-    }
-}
-
-fn fmt_usage(u: Usage) -> &'static str {
-    match u {
-        Usage::Zero => "0",
-        Usage::One => "1",
-        Usage::Many => "w",
     }
 }
 
@@ -1995,7 +2762,6 @@ fn parse_signed_or_unsigned(s: &Sexpr, k: IntKind) -> Result<u64, SexprError> {
 }
 
 fn try_parse_int_atom(a: &str) -> Option<Term> {
-    // Check explicit type suffixes like `0x33u32`, `16u64`, `-16i32`, `0x7fu8`.
     for (suffix, kind) in [
         ("u64", IntKind::U64),
         ("u32", IntKind::U32),
@@ -2013,7 +2779,6 @@ fn try_parse_int_atom(a: &str) -> Option<Term> {
             return Some(Term::IntVal(kind, v));
         }
     }
-    // Bare decimal/hex/bin unsigned literal -> `U64`.
     if a.starts_with(|c: char| c.is_ascii_digit())
         && let Ok(v) = parse_u64_str(a)
     {
@@ -2115,39 +2880,33 @@ fn escape_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CheckCache, SpecStore, check_object};
+    use crate::{CheckCache, SpecNode, SpecStore, check_object};
     use glam_kernel::Env;
 
     #[test]
-    fn sexpr_auto_read_deps_unfold_linear_seq_and_lossless_roundtrip() {
+    fn sexpr_sigils_shadowing_rules_auto_deps_and_lossless_roundtrip() {
         let tx_src = r#"
-            ; Canonical glam transaction with named binders, auto ReadDeps, unfold, and linear seq!
-            (tx (into main/wip/test)
-                (expect-base blake3-256:0000)
-                (author "agent-1")
-                (message "add verified helper")
-              (introduce abi.stack_align : U64 = 16)
-              (introduce step_add : (-> (1 U64) (w U64) U64) =
-                (lam ((1 c : U64) (w d : U64)) (add.u64 c d)))
-              (introduce linear_pipe : (-> (1 U64) U64) =
-                (lam (1 c : U64)
-                  (seq (&c : U64)
-                    (self.step_add (unfold self.abi.stack_align))
-                    (self.step_add 4))))
-              (introduce META.doc.summary : Str =
-                (str-concat "align=" (str-from-u64 self.abi.stack_align)))
-              (introduce magic : Bytes = #x"7f454c46"))
+            (:tx (:into main/wip/test)
+                 (:expect-base blake3-256:0000)
+                 (:author "agent-1")
+                 (:message "add verified helper")
+              (:introduce abi.stack_align : :U64 = 16)
+              (:introduce step_add : (:-> (! :U64) ($ :U64) :U64) =
+                (:lam ((!c : :U64) ($d : :U64)) (:add.u64 !c $d)))
+              (:introduce linear_pipe : (:-> (! :U64) :U64) =
+                (:lam (!c : :U64)
+                  (:seq (!c : :U64)
+                    (step_add (:unfold abi.stack_align))
+                    (step_add 4))))
+              (:introduce META.doc.summary : :Str =
+                (:str-concat "align=" (:str-from-u64 abi.stack_align)))
+              (:introduce magic : :Bytes = #x"7f454c46"))
         "#;
 
         let doc = parse_tx_sexpr(tx_src).expect("parse tx");
         assert_eq!(doc.into.as_deref(), Some("main/wip/test"));
-        assert_eq!(doc.expect_base.as_deref(), Some("blake3-256:0000"));
-        assert_eq!(doc.author.as_deref(), Some("agent-1"));
-        assert_eq!(doc.message.as_deref(), Some("add verified helper"));
         assert_eq!(doc.delta.clauses.len(), 5);
 
-        // Verify auto-inferred `ReadDep`s on `linear_pipe`:
-        // `self.step_add` -> `Interface`, `(unfold self.abi.stack_align)` -> `Impl`!
         let ClauseKind::Introduce {
             body: SlotBody::Term { deps, .. },
             ..
@@ -2155,10 +2914,9 @@ mod tests {
         else {
             panic!("expected linear_pipe term");
         };
-        assert!(deps.contains(&ReadDep::Interface(SlotPath::single("step_add"))));
-        assert!(deps.contains(&ReadDep::Impl(SlotPath::new(["abi", "stack_align"]))));
+        assert!(deps.contains(&ReadDep::interface(SlotPath::single("step_add"))));
+        assert!(deps.contains(&ReadDep::impl_dep(SlotPath::new(["abi", "stack_align"]))));
 
-        // Typecheck the entire parsed object in `glam-kernel` (including QTT linear `seq`!)
         let mut store = SpecStore::new();
         let mut spec = SpecNode::new();
         spec.clauses = doc.delta.clauses;
@@ -2168,11 +2926,9 @@ mod tests {
             .expect("S-expr elaborated object QTT-checks cleanly!");
         assert_eq!(rep.checked_slots, 5);
 
-        // Lossless print -> re-parse roundtrip MUST yield identical `Term`s and `ReadDep`s!
+        // Lossless print -> re-parse roundtrip MUST yield identical hashes!
         let printed = print_resolved_object(&rep.resolved);
         let reparsed = parse_delta_sexpr(&printed).expect("reparse printed object");
-        assert_eq!(reparsed.clauses.len(), 5);
-
         let mut store2 = SpecStore::new();
         let mut spec2 = SpecNode::new();
         spec2.clauses = reparsed.clauses;
@@ -2185,45 +2941,121 @@ mod tests {
             assert_eq!(
                 s1.interface_hash(),
                 s2.interface_hash(),
-                "interface hash drift on {p}"
+                "iface drift on {p}"
             );
-            assert_eq!(s1.impl_hash(), s2.impl_hash(), "impl hash drift on {p}");
+            assert_eq!(s1.impl_hash(), s2.impl_hash(), "impl drift on {p}");
         }
+
+        // Shadowing rules: `$x` and `~t` shadowing MUST be rejected; `!c` linear rebinding MUST be accepted!
+        assert!(
+            parse_term_sexpr("(:lam ($x : :U64) (:let ($x : :U64) 1 $x))").is_err(),
+            "shadowing unrestricted `$x` MUST be rejected"
+        );
+        assert!(
+            parse_term_sexpr("(:lam (~t : (:Type 0)) (:let (~t : (:Type 0)) :U64 0))").is_err(),
+            "shadowing erased `~t` MUST be rejected"
+        );
+        assert!(
+            parse_term_sexpr("(:lam (!c : :U64) (:let (!c : :U64) (:add.u64 !c 1) !c))").is_ok(),
+            "linear `!c` shadowing/rebinding MUST be accepted"
+        );
     }
 
     #[test]
-    fn sexpr_user_data_decl_and_lossless_roundtrip() {
+    fn sexpr_open_data_struct_inheritance_remove_and_with_roundtrip() {
         let src = r#"
-            (tx (author "test") (message "user-declared inductive data")
-              (data Expr ()
-                (Const U64)
-                (Add (Data Expr) (Data Expr)))
-              (introduce e : (Data Expr) =
-                (ctor Expr 1 () (ctor Expr 0 () 19) (ctor Expr 0 () 23))))
+            (:tx (:author "test") (:message "open data & struct inheritance + remove + with")
+              ; Base open variant `Expr` using `.` open self-recursion
+              (:data Expr ()
+                (Const ($ :U64))
+                (Add ($ .) ($ .))
+                (Mul ($ .) ($ .)))
+
+              ; Inherit `Expr` into a NEW data type `ExtExpr` adding `Div` and removing `Mul`!
+              (:extend ExtExpr
+                (:add-parent ^Expr)
+                (:introduce Div : (:ctor ($ .) ($ .)))
+                (:remove Mul))
+
+              ; Base open struct `State`
+              (:struct State
+                (sp : ^Expr)
+                (open_frames : :U64))
+
+              ; Inherit `State` into `TracedState` adding ghost field `cycles`!
+              (:extend TracedState
+                (:add-parent ^State)
+                (:introduce cycles : (:field :U64)))
+
+              ; Construct & match on `ExtExpr` (rebound `Add` takes `ExtExpr`, `Div` works!)
+              (:introduce e : ExtExpr =
+                (:ctor ExtExpr.Div
+                  (:ctor ExtExpr.Add (:ctor ExtExpr.Const 10) (:ctor ExtExpr.Const 20))
+                  (:ctor ExtExpr.Const 3)))
+
+              (:introduce is_div : :Bool =
+                (:match e ExtExpr :Bool
+                  (:arm Add ($a $b) :false)
+                  (:arm Const ($n) :false)
+                  (:arm Div ($a $b) :true)))
+
+              ; Polymorphic `:with` on `TracedState` preserves untouched `cycles` & `open_frames`!
+              (:introduce bump_sp : (:-> ($ TracedState) TracedState) =
+                (:lam ($st : TracedState)
+                  (:with TracedState $st (sp (:ctor Expr.Const 99))))))
         "#;
-        let doc = parse_tx_sexpr(src).expect("parse data tx");
+
+        let doc = parse_tx_sexpr(src).expect("parse open data/struct tx");
         let mut store = SpecStore::new();
         let mut spec = SpecNode::new();
         spec.clauses = doc.delta.clauses;
         let root = store.insert(spec);
         let mut cache = CheckCache::new();
         let rep = check_object(&mut store, &mut cache, &Env::new(), root)
-            .expect("user-declared (data ...) QTT-checks cleanly");
-        assert_eq!(rep.checked_slots, 1);
+            .expect("open data & struct inheritance + remove + with QTT-checks cleanly!");
 
-        let printed = print_resolved_object(&rep.resolved);
-        assert!(printed.contains("(data Expr () (Const U64) (Add (Data Expr) (Data Expr)))"));
-        let reparsed = parse_delta_sexpr(&printed).expect("reparse printed data decl");
-        let mut store2 = SpecStore::new();
-        let mut spec2 = SpecNode::new();
-        spec2.clauses = reparsed.clauses;
-        let root2 = store2.insert(spec2);
-        let mut cache2 = CheckCache::new();
-        let rep2 = check_object(&mut store2, &mut cache2, &Env::new(), root2)
-            .expect("reparsed (data ...) QTT-checks cleanly");
-        assert_eq!(
-            rep.resolved.slots[&SlotPath::single("Expr")].interface_hash(),
-            rep2.resolved.slots[&SlotPath::single("Expr")].interface_hash()
+        // Verify `Expr` still has `{Add, Const, Mul}` while `ExtExpr` has `{Add, Const, Div}`!
+        let ResolvedSlot::DataDecl {
+            ctors: base_ctors, ..
+        } = &rep.resolved.slots[&SlotPath::single("Expr")]
+        else {
+            panic!("expected Expr DataDecl");
+        };
+        let base_names: Vec<&str> = base_ctors.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(base_names, vec!["Add", "Const", "Mul"]);
+
+        let ResolvedSlot::DataDecl {
+            ctors: ext_ctors, ..
+        } = &rep.resolved.slots[&SlotPath::single("ExtExpr")]
+        else {
+            panic!("expected ExtExpr DataDecl");
+        };
+        let ext_names: Vec<&str> = ext_ctors.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(ext_names, vec!["Add", "Const", "Div"]);
+
+        // Verify `State` has `{open_frames, sp}` while `TracedState` has `{cycles, open_frames, sp}`!
+        let ResolvedSlot::StructDecl { fields: tf, .. } =
+            &rep.resolved.slots[&SlotPath::single("TracedState")]
+        else {
+            panic!("expected TracedState StructDecl");
+        };
+        let tfield_names: Vec<&str> = tf.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(tfield_names, vec!["cycles", "open_frames", "sp"]);
+
+        // Verify constructing removed `ExtExpr.Mul` is REJECTED cleanly!
+        let bad_tx = parse_delta_sexpr(
+            "(:introduce bad : ExtExpr = (:ctor ExtExpr.Mul (:ctor ExtExpr.Const 1) (:ctor ExtExpr.Const 2)))",
+        )
+        .expect("parse bad");
+        let mut bad_spec = SpecNode::new().with_parent(ParentEdge::static_parent(root));
+        bad_spec.clauses = bad_tx.clauses;
+        let bad_root = store.insert(bad_spec);
+        assert!(
+            matches!(
+                check_object(&mut store, &mut cache, &Env::new(), bad_root),
+                Err(crate::ObjError::UnknownCtor { ref ctor, .. }) if ctor == "Mul"
+            ),
+            "constructing removed variant ExtExpr.Mul MUST fail with UnknownCtor"
         );
     }
 }

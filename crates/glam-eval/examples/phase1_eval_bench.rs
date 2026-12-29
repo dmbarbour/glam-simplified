@@ -82,7 +82,7 @@ fn main() {
                             ),
                             Term::Global("encode_addi".into()),
                         ),
-                        vec![ReadDep::Interface(SlotPath::single("encode_addi"))],
+                        vec![ReadDep::interface(SlotPath::single("encode_addi"))],
                     ),
                 },
             ))
@@ -98,7 +98,7 @@ fn main() {
                             ),
                             Term::Global("insns".into()),
                         ),
-                        vec![ReadDep::Interface(SlotPath::single("insns"))],
+                        vec![ReadDep::interface(SlotPath::single("insns"))],
                     ),
                 },
             ))

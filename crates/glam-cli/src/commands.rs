@@ -272,7 +272,7 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::u64_val(val), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 ));
                 i += 3;
@@ -313,7 +313,7 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(Term::StrVal(val), vec![]),
-                        uses_base: false,
+                        uses_prior: false,
                     },
                 ));
                 i += 3;
@@ -1761,11 +1761,11 @@ fn summarize_slot(slot: &ResolvedSlot) -> String {
                 if layers.len() == 1 { "" } else { "s" }
             )
         }
-        ResolvedSlot::NestedObject { object, .. } => {
-            format!("object ({} slots)", object.slots.len())
-        }
         ResolvedSlot::DataDecl { ctors, .. } => {
             format!("data ({} ctors)", ctors.len())
+        }
+        ResolvedSlot::StructDecl { fields, .. } => {
+            format!("struct ({} fields)", fields.len())
         }
     }
 }

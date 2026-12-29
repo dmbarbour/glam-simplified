@@ -31,7 +31,10 @@ pub use vc::{
     VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport, verify_vc_set,
 };
 pub use vc_sexpr::parse_vc_spec;
-pub use vc_value::{decode_expr, decode_mem, decode_pred, is_vc_data_type, vc_set_from_value};
+pub use vc_value::{
+    decode_expr, decode_expr_with_obj, decode_mem, decode_mem_with_obj, decode_pred,
+    decode_pred_with_obj, is_vc_data_type, vc_set_from_value, vc_set_from_value_with_obj,
+};
 
 #[cfg(test)]
 mod tests {
@@ -253,14 +256,15 @@ mod tests {
         assert!(smt2.contains("(Array (_ BitVec 64) (_ BitVec 64))"));
 
         // Direct `Value::Data` (`VC` -> `VCSet`) decoding without strings!
+        // Canonical alphabetical order: Expr: 0=AShr, 1=Add, 2=And, 3=Const; Pred: 2=Eq; PredList: 0=PCons, 1=PNil; VC: 0=MkVC.
         let v_const = |n: u64| Value::Data {
             data_name: "logic.Expr".into(),
-            ctor_idx: 0,
+            ctor_idx: 3,
             fields: vec![Value::Int(IntKind::U64, n)],
         };
         let v_add = Value::Data {
             data_name: "logic.Expr".into(),
-            ctor_idx: 2,
+            ctor_idx: 1,
             fields: vec![v_const(19), v_const(23)],
         };
         let v_eq = Value::Data {
@@ -275,7 +279,7 @@ mod tests {
                 Value::Str("typed_19_plus_23".into()),
                 Value::Data {
                     data_name: "logic.PredList".into(),
-                    ctor_idx: 0,
+                    ctor_idx: 1,
                     fields: vec![],
                 },
                 v_eq,
@@ -286,5 +290,58 @@ mod tests {
         let rep = verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &set)
             .expect("Value::Data VC verifies!");
         assert_eq!(rep.solved_count, 1);
+
+        // Also test `vc_set_from_value_with_obj` when a user extends `Expr` with an extra
+        // constructor (`AAExtra`) that shifts every constructor index by +1!
+        use glam_obj::{SpecNode, SpecStore, parse_tx_sexpr, resolve_object};
+        let mut store = SpecStore::new();
+        let doc = parse_tx_sexpr(
+            r#"(:tx
+                (:data Expr () (AAExtra ($ :U64)) (Const ($ :U64)) (Add ($ .) ($ .)))
+                (:data Pred () (Eq ($ ^Expr) ($ ^Expr)))
+                (:data PredList () (PNil))
+                (:data VC () (MkVC ($ :Str) ($ ^PredList) ($ ^Pred))))"#,
+        )
+        .expect("parse custom VC schema");
+        let schema_spec = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let obj = resolve_object(&mut store, schema_spec).expect("resolve schema");
+        // In this custom Expr: 0=AAExtra, 1=Add, 2=Const!
+        let c = |n: u64| Value::Data {
+            data_name: "Expr".into(),
+            ctor_idx: 2,
+            fields: vec![Value::Int(IntKind::U64, n)],
+        };
+        let custom_vc = Value::Data {
+            data_name: "VC".into(),
+            ctor_idx: 0,
+            fields: vec![
+                Value::Str("shifted_ctor_vc".into()),
+                Value::Data {
+                    data_name: "PredList".into(),
+                    ctor_idx: 0,
+                    fields: vec![],
+                },
+                Value::Data {
+                    data_name: "Pred".into(),
+                    ctor_idx: 0,
+                    fields: vec![
+                        Value::Data {
+                            data_name: "Expr".into(),
+                            ctor_idx: 1,
+                            fields: vec![c(10), c(33)],
+                        },
+                        c(43),
+                    ],
+                },
+            ],
+        };
+        let custom_set = vc_set_from_value_with_obj(&obj, &custom_vc)
+            .expect("decode shifted-ctor Value::Data via ResolvedObject");
+        let rep2 = verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &custom_set)
+            .expect("shifted VC verifies!");
+        assert_eq!(rep2.solved_count, 1);
     }
 }

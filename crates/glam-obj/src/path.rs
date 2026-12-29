@@ -59,6 +59,30 @@ impl SlotPath {
         self.0.is_empty()
     }
 
+    pub fn starts_with(&self, prefix: &SlotPath) -> bool {
+        self.0.len() >= prefix.0.len() && self.0[..prefix.0.len()] == prefix.0[..]
+    }
+
+    pub fn strip_prefix(&self, prefix: &SlotPath) -> Option<SlotPath> {
+        if self.starts_with(prefix) {
+            Some(SlotPath(self.0[prefix.0.len()..].to_vec()))
+        } else {
+            None
+        }
+    }
+
+    pub fn parent(&self) -> Option<SlotPath> {
+        if self.0.is_empty() {
+            None
+        } else {
+            Some(SlotPath(self.0[..self.0.len() - 1].to_vec()))
+        }
+    }
+
+    pub fn leaf_name(&self) -> Option<&str> {
+        self.0.last().map(String::as_str)
+    }
+
     pub fn encode(&self, h: &mut CanonicalHasher) {
         h.write_path(&self.0);
     }
@@ -68,10 +92,100 @@ impl SlotPath {
         self.0.join(".")
     }
 
-    /// Canonical kernel symbol name for referencing the prior C3 `base` layer of this slot.
-    pub fn base_symbol(&self) -> String {
-        format!("@base.{}", self.to_dotted())
+    /// Canonical symbol for referencing the `final` slot at relative lexical `depth`.
+    ///
+    /// - `depth == 0`, non-empty path: `"a.b"`
+    /// - `depth == 0`, empty path (current prefix-object itself): `"."`
+    /// - `depth >= 1`, non-empty path: `"^a.b"`, `"^^a.b"`, ...
+    /// - `depth >= 1`, empty path: `"^."`, `"^^."`, ...
+    pub fn final_symbol(&self, depth: usize) -> String {
+        let carets = "^".repeat(depth);
+        if self.0.is_empty() {
+            format!("{carets}.")
+        } else {
+            format!("{carets}{}", self.to_dotted())
+        }
     }
+
+    /// Canonical symbol for referencing the `prior` C3/sequential layer of this slot at `depth`.
+    pub fn prior_symbol(&self, depth: usize) -> String {
+        let carets = "^".repeat(depth);
+        if self.0.is_empty() {
+            format!("{carets}@prior")
+        } else {
+            format!("{carets}@prior.{}", self.to_dotted())
+        }
+    }
+
+    /// Resolve a relative reference `(depth, rel_path)` from `current_prefix`.
+    ///
+    /// - If `depth <= current_prefix.len()`: resolves internally inside this `SpecNode`
+    ///   (`Ok(resolved_abs_path)`).
+    /// - If `depth > current_prefix.len()`: escapes this `SpecNode` with remaining
+    ///   `excess_depth = depth - current_prefix.len()` (`Err((excess_depth, rel_path))`).
+    pub fn resolve_relative(
+        current_prefix: &SlotPath,
+        depth: usize,
+        rel_path: &SlotPath,
+    ) -> Result<SlotPath, (usize, SlotPath)> {
+        if depth <= current_prefix.0.len() {
+            let keep = current_prefix.0.len() - depth;
+            let mut segs = Vec::with_capacity(keep + rel_path.0.len());
+            segs.extend_from_slice(&current_prefix.0[..keep]);
+            segs.extend(rel_path.0.iter().cloned());
+            Ok(SlotPath(segs))
+        } else {
+            Err((depth - current_prefix.0.len(), rel_path.clone()))
+        }
+    }
+}
+
+/// Parsed canonical slot reference stored inside a `Term::Global` prior to final lowering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GlobalSlotRef {
+    Final { depth: usize, path: SlotPath },
+    Prior { depth: usize, path: SlotPath },
+}
+
+/// Parse a canonical `Term::Global` slot symbol (`a.b`, `.`, `^a.b`, `@prior.a.b`, `^@prior.a.b`).
+///
+/// Returns `None` for special lowering sentinels (`@ctor:...`, `@match:...`, `@with:...`,
+/// `@local...`) and for ambient kernel builtins when caller filters them.
+pub fn parse_slot_symbol(name: &str) -> Option<GlobalSlotRef> {
+    if name.starts_with("@ctor:")
+        || name.starts_with("@match:")
+        || name.starts_with("@with:")
+        || name.starts_with("@root.")
+    {
+        return None;
+    }
+    let depth = name.bytes().take_while(|&b| b == b'^').count();
+    let rest = &name[depth..];
+    if rest == "@prior" {
+        return Some(GlobalSlotRef::Prior {
+            depth,
+            path: SlotPath(Vec::new()),
+        });
+    }
+    if let Some(p) = rest.strip_prefix("@prior.") {
+        return Some(GlobalSlotRef::Prior {
+            depth,
+            path: SlotPath::from_dotted(p),
+        });
+    }
+    if rest == "." {
+        return Some(GlobalSlotRef::Final {
+            depth,
+            path: SlotPath(Vec::new()),
+        });
+    }
+    if rest.is_empty() || rest.starts_with('@') {
+        return None;
+    }
+    Some(GlobalSlotRef::Final {
+        depth,
+        path: SlotPath::from_dotted(rest),
+    })
 }
 
 impl fmt::Display for SlotPath {
@@ -200,6 +314,17 @@ impl PathMap {
 
     pub fn is_identity(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Apply this `PathMap` to a directory prefix (e.g. a sub-object `extend` prefix).
+    pub fn apply_dir_prefix(&self, prefix: &SlotPath) -> Result<SlotPath, ForbiddenPath> {
+        match self.apply_key_raw(&prefix.0) {
+            Ok(mapped) => Ok(SlotPath(mapped)),
+            Err(matched_prefix) => Err(ForbiddenPath {
+                path: prefix.clone(),
+                matched_prefix,
+            }),
+        }
     }
 
     /// Apply this `PathMap` to a concrete leaf slot (`path + [""]`).

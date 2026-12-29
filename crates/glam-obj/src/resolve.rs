@@ -1,25 +1,27 @@
-//! Slot resolution, 6-form conflict detection, cooperative `base` layer chaining,
-//! `SpecDelta` nested composition, and topological resolution of late-bound `inherit self.*` edges.
+//! Unified prefix-object resolution, 7-form conflict lattice (including symmetric non-monotonic
+//! `Remove` / `RemoveTree`), cooperative `prior` layer chaining, relative lexical `depth`,
+//! prefix-object C3 inheritance (including open `:data` and `:struct` inheritance), and
+//! elaboration of named `:ctor` / `:match` / `:with` down to `glam-kernel::Term`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glam_hash::{ImplHash, InterfaceHash, SpecHash};
-use glam_kernel::{CtorDecl, Term, Usage};
+use glam_kernel::{CtorDecl, MatchArm, Term, Usage};
 
 use crate::ObjError;
 use crate::c3::{MappedSpec, linearize};
-use crate::path::{EdgeMap, SlotPath};
-use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SpecDelta, SpecNode, SpecStore};
+use crate::path::{EdgeMap, GlobalSlotRef, SlotPath, parse_slot_symbol};
+use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecNode, SpecStore};
 
-/// One layer in a concrete slot's C3 `base`-chaining stack (layer 0 = root concrete impl,
-/// layer `k` = cooperative `uses_base: true` wrapper referencing `@base.<path>` = layer `k - 1`).
+/// One layer in a concrete slot's `prior`-chaining stack (layer 0 = root concrete impl,
+/// layer `k` = cooperative `uses_prior: true` wrapper referencing `@prior.<path>` = layer `k - 1`).
 #[derive(Clone, Debug)]
 pub struct SlotLayer {
     pub source_spec: SpecHash,
     pub contract: Term,
     pub term: Term,
     pub deps: Vec<ReadDep>,
-    pub uses_base: bool,
+    pub uses_prior: bool,
     pub interface_hash: InterfaceHash,
     pub impl_hash: ImplHash,
 }
@@ -32,29 +34,26 @@ pub enum ResolvedSlot {
         contract: Term,
         interface_hash: InterfaceHash,
     },
-    /// Concrete QTT term slot with its C3 `base`-chaining layer stack and two-part hashes.
+    /// Concrete QTT term slot with its `prior`-chaining layer stack and two-part hashes.
     Term {
         contract: Term,
-        /// Non-empty C3 layer stack (`layers[0]` is base impl; `layers.last()` is outermost wrapper).
+        /// Non-empty layer stack (`layers[0]` is base impl; `layers.last()` is outermost wrapper).
         layers: Vec<SlotLayer>,
         interface_hash: InterfaceHash,
         impl_hash: ImplHash,
         /// `true` if `replace` altered the slot's contract/type vs. its ancestor.
         contract_replaced: bool,
     },
-    /// Nested open object composed from its introducing `SpecNode` + all C3-ordered `extend` deltas.
-    NestedObject {
-        /// Content hash of the fully composed nested `SpecNode` (with late-bound parents resolved).
-        resolved_spec_hash: SpecHash,
-        /// Recursively resolved slots of the nested object.
-        object: Box<ResolvedObject>,
-        interface_hash: InterfaceHash,
-        impl_hash: ImplHash,
-    },
-    /// User-declared inductive `data` type registered into `glam-kernel`'s `Env` at check time.
+    /// Resolved open inductive `:data` variant object (constructors canonically sorted by name).
     DataDecl {
         params: Vec<(Usage, Term)>,
         ctors: Vec<CtorDecl>,
+        interface_hash: InterfaceHash,
+        impl_hash: ImplHash,
+    },
+    /// Resolved open extensible `:struct` record schema (fields canonically sorted by name).
+    StructDecl {
+        fields: Vec<(String, Term)>,
         interface_hash: InterfaceHash,
         impl_hash: ImplHash,
     },
@@ -65,8 +64,8 @@ impl ResolvedSlot {
         match self {
             ResolvedSlot::Abstract { interface_hash, .. }
             | ResolvedSlot::Term { interface_hash, .. }
-            | ResolvedSlot::NestedObject { interface_hash, .. }
-            | ResolvedSlot::DataDecl { interface_hash, .. } => *interface_hash,
+            | ResolvedSlot::DataDecl { interface_hash, .. }
+            | ResolvedSlot::StructDecl { interface_hash, .. } => *interface_hash,
         }
     }
 
@@ -74,8 +73,8 @@ impl ResolvedSlot {
         match self {
             ResolvedSlot::Abstract { .. } => None,
             ResolvedSlot::Term { impl_hash, .. }
-            | ResolvedSlot::NestedObject { impl_hash, .. }
-            | ResolvedSlot::DataDecl { impl_hash, .. } => Some(*impl_hash),
+            | ResolvedSlot::DataDecl { impl_hash, .. }
+            | ResolvedSlot::StructDecl { impl_hash, .. } => Some(*impl_hash),
         }
     }
 
@@ -97,9 +96,8 @@ impl ResolvedSlot {
         }
     }
 
-    /// Elaborate the slot's C3 `base`-chaining layer stack into a single closed core QTT
-    /// `Let`-telescope (`let @base = layer_0 in let @base = layer_1 in ... layer_n`),
-    /// ready for `glam_kernel::whnf` reduction or downstream transparent unfolding.
+    /// Elaborate the slot's `prior`-chaining layer stack into a single closed core QTT
+    /// `Let`-telescope (`let @prior = layer_0 in let @prior = layer_1 in ... layer_n`).
     pub fn elaborate_term(&self, path: &SlotPath) -> Option<Term> {
         let ResolvedSlot::Term { layers, .. } = self else {
             return None;
@@ -108,18 +106,17 @@ impl ResolvedSlot {
     }
 }
 
-/// Fold a non-empty C3 layer prefix `layers[0..=end]` into a QTT `Let`-telescope wiring
-/// every `@base.<path>` reference in layer `k` to the value of layer `k - 1`.
+/// Fold a non-empty layer prefix `layers[0..=end]` into a QTT `Let`-telescope wiring
+/// every `@prior.<path>` reference in layer `k` to the value of layer `k - 1`.
 pub(crate) fn elaborate_layers(path: &SlotPath, layers: &[SlotLayer]) -> Term {
     debug_assert!(!layers.is_empty());
-    let base_sym = path.base_symbol();
+    let prior_sym = path.prior_symbol(0);
     if layers.len() == 1 {
         return layers[0].term.clone();
     }
-    // Build from outermost (`layers[last]`) inward so each layer `k` sees `Var(0)` = layer `k - 1`.
-    let mut acc = replace_global_with_var(&layers[layers.len() - 1].term, &base_sym, 0);
+    let mut acc = replace_global_with_var(&layers[layers.len() - 1].term, &prior_sym, 0);
     for k in (1..layers.len() - 1).rev() {
-        let layer_body = replace_global_with_var(&layers[k].term, &base_sym, 0);
+        let layer_body = replace_global_with_var(&layers[k].term, &prior_sym, 0);
         acc = Term::let_in(Usage::Many, layers[k].contract.clone(), layer_body, acc);
     }
     Term::let_in(
@@ -130,8 +127,6 @@ pub(crate) fn elaborate_layers(path: &SlotPath, layers: &[SlotLayer]) -> Term {
     )
 }
 
-/// Replace `Term::Global(target)` with `Term::Var(depth)` (incrementing `depth` under binders)
-/// while shifting existing free de Bruijn variables `>= depth` up by 1 to accommodate the new `Let` binder.
 fn replace_global_with_var(term: &Term, target: &str, depth: usize) -> Term {
     match term {
         Term::Var(i) => {
@@ -148,7 +143,20 @@ fn replace_global_with_var(term: &Term, target: &str, depth: usize) -> Term {
     }
 }
 
-/// Fully linearized and slot-resolved view of an open object.
+fn shift_vars(term: &Term, amount: usize, cutoff: usize) -> Term {
+    match term {
+        Term::Var(i) => {
+            if *i >= cutoff {
+                Term::Var(*i + amount)
+            } else {
+                Term::Var(*i)
+            }
+        }
+        _ => term.map_children(&mut |binders, child| shift_vars(child, amount, cutoff + binders)),
+    }
+}
+
+/// Fully linearized and slot-resolved view of an open object (unified prefix-object tree).
 #[derive(Clone, Debug)]
 pub struct ResolvedObject {
     pub root_spec: SpecHash,
@@ -157,140 +165,274 @@ pub struct ResolvedObject {
     pub unfulfilled_abstracts: Vec<SlotPath>,
 }
 
-/// Origin-tagged clause collected in base-to-derived order for one slot path.
-struct AppliedClause<'a> {
-    source_spec: SpecHash,
-    raw_path: &'a SlotPath,
-    edge_map: &'a EdgeMap,
-    kind: &'a ClauseKind,
+/// A flattened, prefix-resolved, `EdgeMap`-mapped leaf clause ready for lattice resolution.
+#[derive(Clone, Debug)]
+struct FlatClause {
+    source: MappedSpec,
+    kind: FlatClauseKind,
 }
 
-/// Parameter list and constructors of a resolved `(data ...)` declaration.
-type DataDef = (Vec<(Usage, Term)>, Vec<CtorDecl>);
+#[derive(Clone, Debug)]
+enum FlatClauseKind {
+    Abstract {
+        contract: Term,
+        deps: Vec<ReadDep>,
+    },
+    Default {
+        contract: Option<Term>,
+        body: SlotBody,
+    },
+    Introduce {
+        contract: Term,
+        body: SlotBody,
+    },
+    Override {
+        contract: Option<Term>,
+        body: SlotBody,
+        uses_prior: bool,
+    },
+    Replace {
+        contract: Term,
+        body: SlotBody,
+    },
+    Remove,
+}
 
-/// Resolve an object (`root`) from `store`, returning its C3 MRO, resolved slots,
-/// two-part hashes, and any unfulfilled `abstract` slots.
+/// Parent-list edit attached to a sub-object prefix via `Extend(SpecDelta)`.
+#[derive(Clone, Debug)]
+struct SubParentOp {
+    source: MappedSpec,
+    add_parents: Vec<ParentEdge>,
+    remove_parents: Vec<SpecHash>,
+    replace_parents: Option<Vec<ParentEdge>>,
+}
+
+/// Typed parameter/field list paired with its read dependencies.
+type TypedFieldsWithDeps = (Vec<(Usage, Term)>, Vec<ReadDep>);
+
+/// Fully resolved open `:data` schema metadata used during Phase 5 lowering.
+#[derive(Clone, Debug)]
+struct ResolvedDataInfo {
+    params: Vec<(Usage, Term)>,
+    ctors: Vec<CtorDecl>,
+    ctor_index: BTreeMap<String, usize>,
+}
+
+/// Fully resolved open `:struct` schema metadata used during Phase 5 lowering.
+#[derive(Clone, Debug)]
+struct ResolvedStructInfo {
+    fields: Vec<(String, Term)>,
+    field_set: BTreeSet<String>,
+}
+
+/// Resolve an object (`root`) from `store`, returning its C3 MRO, unified resolved slots
+/// (including lowered open `:data`/`:struct` schemas), two-part hashes, and unfulfilled abstracts.
 pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedObject, ObjError> {
     let mro = linearize(store, root)?;
 
-    let mut clauses_by_path: BTreeMap<SlotPath, Vec<(SpecHash, SlotPath, EdgeMap, ClauseKind)>> =
-        BTreeMap::new();
-    let mut ancestor_map: BTreeMap<SpecHash, HashSet<SpecHash>> = BTreeMap::new();
+    // Phase 0: Build exact `MappedSpec`-keyed ancestor map (fixes distinct-EdgeMap diamond bug!).
+    let mut ancestors: HashMap<MappedSpec, HashSet<MappedSpec>> = HashMap::new();
     for ms in &mro {
         let mut anc = HashSet::new();
-        collect_ancestors(store, ms.spec, &mut anc);
-        ancestor_map.insert(ms.spec, anc);
+        collect_mapped_ancestors(store, ms, &mut anc);
+        ancestors.insert(ms.clone(), anc);
     }
+
+    // Phase 1: Flatten all clauses & `Extend` blocks in base-to-derived MRO order,
+    // resolving relative lexical `depth` AND applying `ms.edge_map` to BOTH contracts and bodies!
+    let mut clauses_by_path: BTreeMap<SlotPath, Vec<FlatClause>> = BTreeMap::new();
+    let mut sub_parents: BTreeMap<SlotPath, Vec<SubParentOp>> = BTreeMap::new();
 
     for ms in mro.iter().rev() {
         let node = store
             .get(&ms.spec)
             .ok_or(ObjError::UnknownSpec(ms.spec))?
             .clone();
-        for clause in node.clauses {
-            let mapped_path = ms.edge_map.defs().apply_leaf(&clause.path).map_err(|f| {
-                ObjError::ForbiddenPath {
-                    path: f.path,
-                    matched_prefix: f.matched_prefix,
-                    role: "define",
-                }
-            })?;
-            clauses_by_path.entry(mapped_path).or_default().push((
-                ms.spec,
-                clause.path,
-                ms.edge_map.clone(),
-                clause.kind,
-            ));
-        }
+        flatten_clauses(
+            &node.clauses,
+            &SlotPath(Vec::new()),
+            ms,
+            &mut clauses_by_path,
+            &mut sub_parents,
+        )?;
     }
 
-    // Phase 1: Check 6-form conflict lattice and build per-slot layer stacks, nested specs, or data decls.
-    let mut pending_nested: BTreeMap<SlotPath, SpecNode> = BTreeMap::new();
+    // Phase 2: Unified prefix-object inheritance (including `:data` & `:struct` inheritance!).
+    if !sub_parents.is_empty() {
+        resolve_sub_prefix_inheritance(store, &mut clauses_by_path, &sub_parents, &mut ancestors)?;
+    }
+
+    // Phase 3: Apply the 7-form conflict lattice per leaf path!
+    let mut resolved_abstracts: BTreeMap<SlotPath, (Term, Vec<ReadDep>)> = BTreeMap::new();
     let mut resolved_terms: BTreeMap<SlotPath, PendingTermSlot> = BTreeMap::new();
-    let mut resolved_abstracts: BTreeMap<SlotPath, Term> = BTreeMap::new();
-    let mut resolved_data: BTreeMap<SlotPath, DataDef> = BTreeMap::new();
+    let mut data_headers: BTreeMap<SlotPath, TypedFieldsWithDeps> = BTreeMap::new();
+    let mut ctor_fields: BTreeMap<SlotPath, TypedFieldsWithDeps> = BTreeMap::new();
+    let mut struct_headers: BTreeSet<SlotPath> = BTreeSet::new();
+    let mut struct_fields: BTreeMap<SlotPath, (Term, Vec<ReadDep>)> = BTreeMap::new();
 
-    for (path, raw_clauses) in &clauses_by_path {
-        let applied: Vec<AppliedClause<'_>> = raw_clauses
-            .iter()
-            .map(|(spec, raw_path, em, kind)| AppliedClause {
-                source_spec: *spec,
-                raw_path,
-                edge_map: em,
-                kind,
-            })
-            .collect();
-        match resolve_single_slot_clauses(path, &applied, &ancestor_map)? {
-            SlotResolution::Abstract(contract) => {
-                resolved_abstracts.insert(path.clone(), contract);
+    for (path, stream) in &clauses_by_path {
+        match resolve_single_slot_clauses(path, stream, &ancestors)? {
+            SlotOutcome::Removed => {}
+            SlotOutcome::Abstract(contract, deps) => {
+                resolved_abstracts.insert(path.clone(), (contract, deps));
             }
-            SlotResolution::Term(slot) => {
-                resolved_terms.insert(path.clone(), slot);
+            SlotOutcome::Term(pending) => {
+                resolved_terms.insert(path.clone(), pending);
             }
-            SlotResolution::Nested(composed_spec) => {
-                pending_nested.insert(path.clone(), composed_spec);
+            SlotOutcome::DataSchema(params, deps) => {
+                data_headers.insert(path.clone(), (params, deps));
             }
-            SlotResolution::Data { params, ctors } => {
-                resolved_data.insert(path.clone(), (params, ctors));
+            SlotOutcome::CtorField(fields, deps) => {
+                ctor_fields.insert(path.clone(), (fields, deps));
+            }
+            SlotOutcome::StructSchema => {
+                struct_headers.insert(path.clone());
+            }
+            SlotOutcome::StructField(field_ty, deps) => {
+                struct_fields.insert(path.clone(), (field_ty, deps));
             }
         }
     }
 
-    // Phase 2: Resolve nested objects in topological order of `LateBound` parent references.
-    let nested_order = topo_sort_nested(&pending_nested)?;
-    let mut resolved_nested_hashes: BTreeMap<SlotPath, SpecHash> = BTreeMap::new();
-    let mut resolved_nested_objs: BTreeMap<SlotPath, ResolvedObject> = BTreeMap::new();
-
-    for path in nested_order {
-        let mut spec = pending_nested.remove(&path).expect("present");
-        for edge in &mut spec.parents {
-            if let ParentEdge::LateBound {
-                target_slot,
-                edge_map,
-            } = edge
+    // Phase 4: Assemble open `:data` and `:struct` schemas from surviving named child slots!
+    let mut raw_data_schemas: BTreeMap<SlotPath, ResolvedDataInfo> = BTreeMap::new();
+    for (dpath, (params, _)) in data_headers {
+        let mut ctors = Vec::new();
+        let mut ctor_index = BTreeMap::new();
+        for (cpath, (fields, _)) in &ctor_fields {
+            if cpath.parent().as_ref() == Some(&dpath)
+                && let Some(cname) = cpath.leaf_name()
             {
-                let target_hash = resolved_nested_hashes
-                    .get(target_slot)
-                    .copied()
-                    .ok_or_else(|| ObjError::UnresolvedLateBoundParent(target_slot.clone()))?;
-                *edge = ParentEdge::Static {
-                    spec: target_hash,
-                    edge_map: edge_map.clone(),
-                };
+                let idx = ctors.len();
+                ctor_index.insert(cname.to_string(), idx);
+                ctors.push(CtorDecl {
+                    name: cname.to_string(),
+                    fields: fields.clone(),
+                });
             }
         }
-        let concrete_hash = store.insert(spec);
-        let resolved_child = resolve_object(store, concrete_hash)?;
-        resolved_nested_hashes.insert(path.clone(), concrete_hash);
-        resolved_nested_objs.insert(path, resolved_child);
+        raw_data_schemas.insert(
+            dpath,
+            ResolvedDataInfo {
+                params,
+                ctors,
+                ctor_index,
+            },
+        );
     }
 
-    // Phase 3: Compute `InterfaceHash` for all slots, then per-layer `ImplHash` topologically.
-    let mut iface_hashes: BTreeMap<SlotPath, InterfaceHash> = BTreeMap::new();
-    for (p, contract) in &resolved_abstracts {
-        iface_hashes.insert(p.clone(), hash_interface(contract));
+    let mut raw_struct_schemas: BTreeMap<SlotPath, ResolvedStructInfo> = BTreeMap::new();
+    for spath in struct_headers {
+        let mut fields = Vec::new();
+        let mut field_set = BTreeSet::new();
+        for (fpath, (fty, _)) in &struct_fields {
+            if fpath.parent().as_ref() == Some(&spath)
+                && let Some(fname) = fpath.leaf_name()
+            {
+                field_set.insert(fname.to_string());
+                fields.push((fname.to_string(), fty.clone()));
+            }
+        }
+        raw_struct_schemas.insert(spath, ResolvedStructInfo { fields, field_set });
     }
-    for (p, t) in &resolved_terms {
+
+    // Phase 5: Lower high-level constructs (`@ctor`, `@match`, `@with`, Data/Struct type refs)
+    // down to pure `glam-kernel::Term`!
+    // First lower field types inside `:struct` schemas (in case one struct contains another struct/data!)
+    // in topological order, then lower `:data` constructor field types, then all contracts & terms!
+    let mut lowered_structs = raw_struct_schemas.clone();
+    // Iterate until fixed point (max 8 passes handles deeply nested struct-in-struct schemas cleanly).
+    for _ in 0..8 {
+        let snap_s = lowered_structs.clone();
+        let mut changed = false;
+        for info in lowered_structs.values_mut() {
+            for (_, fty) in &mut info.fields {
+                let next = lower_term(fty, &raw_data_schemas, &snap_s)?;
+                if next != *fty {
+                    *fty = next;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut lowered_data = raw_data_schemas.clone();
+    for info in lowered_data.values_mut() {
+        for (_, pty) in &mut info.params {
+            *pty = lower_term(pty, &raw_data_schemas, &lowered_structs)?;
+        }
+        for ctor in &mut info.ctors {
+            for (_, fty) in &mut ctor.fields {
+                *fty = lower_term(fty, &raw_data_schemas, &lowered_structs)?;
+            }
+        }
+    }
+
+    let mut lowered_abstracts: BTreeMap<SlotPath, Term> = BTreeMap::new();
+    for (p, (ct, _)) in resolved_abstracts {
+        lowered_abstracts.insert(p, lower_term(&ct, &lowered_data, &lowered_structs)?);
+    }
+
+    let mut lowered_terms: BTreeMap<SlotPath, PendingTermSlot> = BTreeMap::new();
+    for (p, mut pt) in resolved_terms {
+        pt.contract = lower_term(&pt.contract, &lowered_data, &lowered_structs)?;
+        for layer in &mut pt.layers {
+            layer.contract = lower_term(&layer.contract, &lowered_data, &lowered_structs)?;
+            layer.term = lower_term(&layer.term, &lowered_data, &lowered_structs)?;
+            // Prune `ReadDep` entries pointing at `DataSchema`/`StructSchema` child markers
+            // that were subsumed into their parent schema, replacing them with the parent schema dep.
+            let mut norm_deps = Vec::with_capacity(layer.deps.len());
+            for d in &layer.deps {
+                let dp = d.path();
+                if let Some(parent) = dp.parent()
+                    && (lowered_data.contains_key(&parent) || lowered_structs.contains_key(&parent))
+                    && !lowered_terms.contains_key(dp)
+                    && !lowered_abstracts.contains_key(dp)
+                    && !lowered_data.contains_key(dp)
+                    && !lowered_structs.contains_key(dp)
+                {
+                    norm_deps.push(d.with_depth_and_path(0, parent));
+                } else {
+                    norm_deps.push(d.clone());
+                }
+            }
+            norm_deps.sort();
+            norm_deps.dedup();
+            layer.deps = norm_deps;
+        }
+        lowered_terms.insert(p, pt);
+    }
+
+    // Phase 6: Compute two-part hashes (`InterfaceHash`, `ImplHash`) & assemble `ResolvedObject`.
+    let mut iface_hashes: BTreeMap<SlotPath, InterfaceHash> = BTreeMap::new();
+    for (p, ct) in &lowered_abstracts {
+        iface_hashes.insert(p.clone(), hash_interface(ct));
+    }
+    for (p, t) in &lowered_terms {
         iface_hashes.insert(p.clone(), hash_interface(&t.contract));
     }
-    for (p, child) in &resolved_nested_objs {
-        iface_hashes.insert(p.clone(), hash_nested_interface(child));
-    }
     let mut data_hashes: BTreeMap<SlotPath, (InterfaceHash, ImplHash)> = BTreeMap::new();
-    for (p, (params, ctors)) in &resolved_data {
-        let (ih, mh) = hash_data_decl(params, ctors);
+    for (p, info) in &lowered_data {
+        let (ih, mh) = hash_data_decl(&info.params, &info.ctors);
         iface_hashes.insert(p.clone(), ih);
         data_hashes.insert(p.clone(), (ih, mh));
     }
+    let mut struct_hashes: BTreeMap<SlotPath, (InterfaceHash, ImplHash)> = BTreeMap::new();
+    for (p, info) in &lowered_structs {
+        let (ih, mh) = hash_struct_decl(&info.fields);
+        iface_hashes.insert(p.clone(), ih);
+        struct_hashes.insert(p.clone(), (ih, mh));
+    }
 
-    let (term_layers, impl_hashes) =
-        compute_layer_and_impl_hashes(&resolved_terms, &resolved_nested_objs, &iface_hashes)?;
+    let (term_layers, impl_hashes) = compute_layer_and_impl_hashes(&lowered_terms, &iface_hashes)?;
 
-    // Assemble final `ResolvedObject`.
     let mut slots = BTreeMap::new();
     let mut unfulfilled_abstracts = Vec::new();
 
-    for (p, contract) in resolved_abstracts {
+    for (p, contract) in lowered_abstracts {
         unfulfilled_abstracts.push(p.clone());
         let interface_hash = iface_hashes[&p];
         slots.insert(
@@ -301,7 +443,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             },
         );
     }
-    for (p, t) in resolved_terms {
+    for (p, t) in lowered_terms {
         let interface_hash = iface_hashes[&p];
         let impl_hash = impl_hashes[&p];
         let layers = term_layers[&p].clone();
@@ -316,30 +458,24 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             },
         );
     }
-    for (p, child) in resolved_nested_objs {
-        let interface_hash = iface_hashes[&p];
-        let impl_hash = impl_hashes[&p];
-        let resolved_spec_hash = resolved_nested_hashes[&p];
-        for sub_abs in &child.unfulfilled_abstracts {
-            unfulfilled_abstracts.push(p.join(sub_abs));
-        }
+    for (p, info) in lowered_data {
+        let (interface_hash, impl_hash) = data_hashes[&p];
         slots.insert(
             p,
-            ResolvedSlot::NestedObject {
-                resolved_spec_hash,
-                object: Box::new(child),
+            ResolvedSlot::DataDecl {
+                params: info.params,
+                ctors: info.ctors,
                 interface_hash,
                 impl_hash,
             },
         );
     }
-    for (p, (params, ctors)) in resolved_data {
-        let (interface_hash, impl_hash) = data_hashes[&p];
+    for (p, info) in lowered_structs {
+        let (interface_hash, impl_hash) = struct_hashes[&p];
         slots.insert(
             p,
-            ResolvedSlot::DataDecl {
-                params,
-                ctors,
+            ResolvedSlot::StructDecl {
+                fields: info.fields,
                 interface_hash,
                 impl_hash,
             },
@@ -354,12 +490,1372 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     })
 }
 
+// ============================================================================
+// Phase 0 & 1 Helpers: Ancestry, `Extend` Flattening, Relative `depth` & `EdgeMap`
+// ============================================================================
+
+fn collect_mapped_ancestors(store: &SpecStore, ms: &MappedSpec, out: &mut HashSet<MappedSpec>) {
+    if let Some(node) = store.get(&ms.spec) {
+        for edge in &node.parents {
+            if let ParentEdge::Static { spec, edge_map } = edge {
+                let parent_ms = MappedSpec {
+                    spec: *spec,
+                    edge_map: ms.edge_map.compose(edge_map),
+                };
+                if out.insert(parent_ms.clone()) {
+                    collect_mapped_ancestors(store, &parent_ms, out);
+                }
+            }
+        }
+    }
+}
+
+fn flatten_clauses(
+    clauses: &[SlotClause],
+    raw_prefix: &SlotPath,
+    ms: &MappedSpec,
+    out_clauses: &mut BTreeMap<SlotPath, Vec<FlatClause>>,
+    out_parents: &mut BTreeMap<SlotPath, Vec<SubParentOp>>,
+) -> Result<(), ObjError> {
+    for clause in clauses {
+        let raw_full = if raw_prefix.is_empty() {
+            clause.path.clone()
+        } else {
+            raw_prefix.join(&clause.path)
+        };
+
+        match &clause.kind {
+            ClauseKind::Extend(delta) => {
+                let mapped_prefix = if raw_full.is_empty() {
+                    SlotPath(Vec::new())
+                } else {
+                    ms.edge_map
+                        .defs()
+                        .apply_dir_prefix(&raw_full)
+                        .map_err(|f| ObjError::ForbiddenPath {
+                            path: f.path,
+                            matched_prefix: f.matched_prefix,
+                            role: "extend-prefix",
+                        })?
+                };
+
+                // Record parent-graph edits attached to `mapped_prefix` (remapping ALL `LateBound` edges!).
+                if !delta.add_parents.is_empty()
+                    || !delta.remove_parents.is_empty()
+                    || delta.replace_parents.is_some()
+                {
+                    let mut add_mapped = Vec::with_capacity(delta.add_parents.len());
+                    for pe in &delta.add_parents {
+                        add_mapped.push(map_parent_edge(pe, &raw_full, &ms.edge_map)?);
+                    }
+                    let repl_mapped = match &delta.replace_parents {
+                        Some(ps) => {
+                            let mut v = Vec::with_capacity(ps.len());
+                            for pe in ps {
+                                v.push(map_parent_edge(pe, &raw_full, &ms.edge_map)?);
+                            }
+                            Some(v)
+                        }
+                        None => None,
+                    };
+                    out_parents
+                        .entry(mapped_prefix)
+                        .or_default()
+                        .push(SubParentOp {
+                            source: ms.clone(),
+                            add_parents: add_mapped,
+                            remove_parents: delta.remove_parents.clone(),
+                            replace_parents: repl_mapped,
+                        });
+                }
+
+                // Recursively flatten inner clauses at lexical prefix `raw_full`!
+                flatten_clauses(&delta.clauses, &raw_full, ms, out_clauses, out_parents)?;
+            }
+            ClauseKind::RemoveTree => {
+                let mapped_prefix =
+                    ms.edge_map
+                        .defs()
+                        .apply_dir_prefix(&raw_full)
+                        .map_err(|f| ObjError::ForbiddenPath {
+                            path: f.path,
+                            matched_prefix: f.matched_prefix,
+                            role: "remove-tree",
+                        })?;
+                // Retract every currently known leaf clause at or beneath `mapped_prefix`,
+                // AND mark `mapped_prefix` itself removed if nothing existed yet (so RemoveUndefined triggers).
+                let matching_paths: Vec<SlotPath> = out_clauses
+                    .keys()
+                    .filter(|p| p.starts_with(&mapped_prefix))
+                    .cloned()
+                    .collect();
+                if matching_paths.is_empty() {
+                    out_clauses
+                        .entry(mapped_prefix.clone())
+                        .or_default()
+                        .push(FlatClause {
+                            source: ms.clone(),
+                            kind: FlatClauseKind::Remove,
+                        });
+                } else {
+                    for mp in matching_paths {
+                        out_clauses.entry(mp).or_default().push(FlatClause {
+                            source: ms.clone(),
+                            kind: FlatClauseKind::Remove,
+                        });
+                    }
+                }
+                // Clear sub-object parents under `mapped_prefix`.
+                let matching_parents: Vec<SlotPath> = out_parents
+                    .keys()
+                    .filter(|p| p.starts_with(&mapped_prefix))
+                    .cloned()
+                    .collect();
+                for mp in matching_parents {
+                    out_parents.entry(mp).or_default().push(SubParentOp {
+                        source: ms.clone(),
+                        add_parents: Vec::new(),
+                        remove_parents: Vec::new(),
+                        replace_parents: Some(Vec::new()),
+                    });
+                }
+            }
+            ClauseKind::Remove => {
+                let mapped_path = ms.edge_map.defs().apply_leaf(&raw_full).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "remove",
+                    }
+                })?;
+                out_clauses
+                    .entry(mapped_path)
+                    .or_default()
+                    .push(FlatClause {
+                        source: ms.clone(),
+                        kind: FlatClauseKind::Remove,
+                    });
+            }
+            ClauseKind::Abstract { contract, deps } => {
+                let mapped_path = ms.edge_map.defs().apply_leaf(&raw_full).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "define",
+                    }
+                })?;
+                let (m_ct, m_deps) = transform_term_and_deps(
+                    contract,
+                    deps,
+                    raw_prefix,
+                    &raw_full,
+                    &mapped_path,
+                    &ms.edge_map,
+                )?;
+                out_clauses
+                    .entry(mapped_path)
+                    .or_default()
+                    .push(FlatClause {
+                        source: ms.clone(),
+                        kind: FlatClauseKind::Abstract {
+                            contract: m_ct,
+                            deps: m_deps,
+                        },
+                    });
+            }
+            ClauseKind::Default { contract, body } => {
+                let mapped_path = ms.edge_map.defs().apply_leaf(&raw_full).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "define",
+                    }
+                })?;
+                let m_ct = match contract {
+                    Some(c) => Some(transform_term_only(
+                        c,
+                        raw_prefix,
+                        &raw_full,
+                        &mapped_path,
+                        &ms.edge_map,
+                    )?),
+                    None => None,
+                };
+                let m_body =
+                    transform_body(body, raw_prefix, &raw_full, &mapped_path, &ms.edge_map)?;
+                out_clauses
+                    .entry(mapped_path)
+                    .or_default()
+                    .push(FlatClause {
+                        source: ms.clone(),
+                        kind: FlatClauseKind::Default {
+                            contract: m_ct,
+                            body: m_body,
+                        },
+                    });
+            }
+            ClauseKind::Introduce { contract, body } => {
+                let mapped_path = ms.edge_map.defs().apply_leaf(&raw_full).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "define",
+                    }
+                })?;
+                let m_ct = transform_term_only(
+                    contract,
+                    raw_prefix,
+                    &raw_full,
+                    &mapped_path,
+                    &ms.edge_map,
+                )?;
+                let m_body =
+                    transform_body(body, raw_prefix, &raw_full, &mapped_path, &ms.edge_map)?;
+                out_clauses
+                    .entry(mapped_path)
+                    .or_default()
+                    .push(FlatClause {
+                        source: ms.clone(),
+                        kind: FlatClauseKind::Introduce {
+                            contract: m_ct,
+                            body: m_body,
+                        },
+                    });
+            }
+            ClauseKind::Override {
+                contract,
+                body,
+                uses_prior,
+            } => {
+                let mapped_path = ms.edge_map.defs().apply_leaf(&raw_full).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "define",
+                    }
+                })?;
+                let m_ct = match contract {
+                    Some(c) => Some(transform_term_only(
+                        c,
+                        raw_prefix,
+                        &raw_full,
+                        &mapped_path,
+                        &ms.edge_map,
+                    )?),
+                    None => None,
+                };
+                let m_body =
+                    transform_body(body, raw_prefix, &raw_full, &mapped_path, &ms.edge_map)?;
+                out_clauses
+                    .entry(mapped_path)
+                    .or_default()
+                    .push(FlatClause {
+                        source: ms.clone(),
+                        kind: FlatClauseKind::Override {
+                            contract: m_ct,
+                            body: m_body,
+                            uses_prior: *uses_prior,
+                        },
+                    });
+            }
+            ClauseKind::Replace { contract, body } => {
+                let mapped_path = ms.edge_map.defs().apply_leaf(&raw_full).map_err(|f| {
+                    ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "define",
+                    }
+                })?;
+                let m_ct = transform_term_only(
+                    contract,
+                    raw_prefix,
+                    &raw_full,
+                    &mapped_path,
+                    &ms.edge_map,
+                )?;
+                let m_body =
+                    transform_body(body, raw_prefix, &raw_full, &mapped_path, &ms.edge_map)?;
+                out_clauses
+                    .entry(mapped_path)
+                    .or_default()
+                    .push(FlatClause {
+                        source: ms.clone(),
+                        kind: FlatClauseKind::Replace {
+                            contract: m_ct,
+                            body: m_body,
+                        },
+                    });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn map_parent_edge(
+    edge: &ParentEdge,
+    raw_prefix: &SlotPath,
+    outer_edge_map: &EdgeMap,
+) -> Result<ParentEdge, ObjError> {
+    match edge {
+        ParentEdge::Static { spec, edge_map } => Ok(ParentEdge::Static {
+            spec: *spec,
+            edge_map: edge_map.clone(),
+        }),
+        ParentEdge::LateBound {
+            depth,
+            target_slot,
+            edge_map,
+        } => {
+            // Resolve relative `depth` against the lexical `raw_prefix` where `(:add-parent ...)` was written!
+            // Note: `(:extend ExtExpr (:add-parent ^Expr))` has `raw_prefix = ["ExtExpr"]`, `depth = 1` -> `["Expr"]`!
+            // Also accept `depth = 0` target if written directly from root (`(:extend ExtExpr (:add-parent Expr))`? Wait:
+            // under strict "1 segment = 1 ^", `(:extend ExtExpr (:add-parent ^Expr))` resolves to `["Expr"]`!)
+            let resolved_local = SlotPath::resolve_relative(raw_prefix, *depth, target_slot);
+            let mapped = match resolved_local {
+                Ok(abs_in_spec) => outer_edge_map
+                    .refs()
+                    .apply_dir_prefix(&abs_in_spec)
+                    .map_err(|f| ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: "late-bound-parent",
+                    })?,
+                Err((rem_d, rel)) => {
+                    // Escapes mounted spec: climb out of mount prefix if any.
+                    if let Some(Some(mp)) = outer_edge_map.refs().rules.get(&Vec::<String>::new()) {
+                        let msp = SlotPath(mp.clone());
+                        match SlotPath::resolve_relative(&msp, rem_d, &rel) {
+                            Ok(p) => p,
+                            Err((d2, r2)) => {
+                                return Ok(ParentEdge::LateBound {
+                                    depth: d2,
+                                    target_slot: r2,
+                                    edge_map: edge_map.clone(),
+                                });
+                            }
+                        }
+                    } else {
+                        return Ok(ParentEdge::LateBound {
+                            depth: rem_d,
+                            target_slot: rel,
+                            edge_map: edge_map.clone(),
+                        });
+                    }
+                }
+            };
+            Ok(ParentEdge::LateBound {
+                depth: 0,
+                target_slot: mapped,
+                edge_map: edge_map.clone(),
+            })
+        }
+    }
+}
+
+fn transform_body(
+    body: &SlotBody,
+    raw_prefix: &SlotPath,
+    raw_full: &SlotPath,
+    mapped_path: &SlotPath,
+    edge_map: &EdgeMap,
+) -> Result<SlotBody, ObjError> {
+    match body {
+        SlotBody::Term { term, deps } => {
+            let (t, d) =
+                transform_term_and_deps(term, deps, raw_prefix, raw_full, mapped_path, edge_map)?;
+            Ok(SlotBody::Term { term: t, deps: d })
+        }
+        SlotBody::DataSchema { params, deps } => {
+            let mut m_params = Vec::with_capacity(params.len());
+            for (u, ty) in params {
+                m_params.push((
+                    *u,
+                    transform_term_only(ty, raw_prefix, raw_full, mapped_path, edge_map)?,
+                ));
+            }
+            let m_deps = transform_deps(deps, raw_prefix, edge_map)?;
+            Ok(SlotBody::DataSchema {
+                params: m_params,
+                deps: m_deps,
+            })
+        }
+        SlotBody::CtorField { fields, deps } => {
+            let mut m_fields = Vec::with_capacity(fields.len());
+            for (u, ty) in fields {
+                m_fields.push((
+                    *u,
+                    transform_term_only(ty, raw_prefix, raw_full, mapped_path, edge_map)?,
+                ));
+            }
+            let m_deps = transform_deps(deps, raw_prefix, edge_map)?;
+            Ok(SlotBody::CtorField {
+                fields: m_fields,
+                deps: m_deps,
+            })
+        }
+        SlotBody::StructSchema => Ok(SlotBody::StructSchema),
+        SlotBody::StructField { field_ty, deps } => {
+            let m_ty = transform_term_only(field_ty, raw_prefix, raw_full, mapped_path, edge_map)?;
+            let m_deps = transform_deps(deps, raw_prefix, edge_map)?;
+            Ok(SlotBody::StructField {
+                field_ty: m_ty,
+                deps: m_deps,
+            })
+        }
+    }
+}
+
+fn transform_deps(
+    deps: &[ReadDep],
+    raw_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+) -> Result<Vec<ReadDep>, ObjError> {
+    let mut out = Vec::with_capacity(deps.len());
+    for d in deps {
+        let local_d = match SlotPath::resolve_relative(raw_prefix, d.depth(), d.path()) {
+            Ok(abs) => d.with_depth_and_path(0, abs),
+            Err((excess, rel)) => d.with_depth_and_path(excess, rel),
+        };
+        let mapped =
+            local_d
+                .map_edge(edge_map)
+                .map_err(|(is_prior, f)| ObjError::ForbiddenPath {
+                    path: f.path,
+                    matched_prefix: f.matched_prefix,
+                    role: if is_prior {
+                        "prior-reference"
+                    } else {
+                        "reference"
+                    },
+                })?;
+        out.push(mapped);
+    }
+    Ok(out)
+}
+
+fn transform_term_and_deps(
+    term: &Term,
+    deps: &[ReadDep],
+    raw_prefix: &SlotPath,
+    raw_full: &SlotPath,
+    mapped_path: &SlotPath,
+    edge_map: &EdgeMap,
+) -> Result<(Term, Vec<ReadDep>), ObjError> {
+    let mapped_deps = transform_deps(deps, raw_prefix, edge_map)?;
+    let mapped_term = transform_term_only(term, raw_prefix, raw_full, mapped_path, edge_map)?;
+    Ok((mapped_term, mapped_deps))
+}
+
+/// Resolve relative lexical `depth` against `raw_prefix` and apply `edge_map` to EVERY slot
+/// reference inside `term` (including `Term::Global`, `Term::Ctor` sentinel names,
+/// `@match:<data>` and `@with:<struct>` sentinels, and `Term::DataTy` names!).
+fn transform_term_only(
+    term: &Term,
+    raw_prefix: &SlotPath,
+    raw_full: &SlotPath,
+    mapped_path: &SlotPath,
+    edge_map: &EdgeMap,
+) -> Result<Term, ObjError> {
+    // Map one relative slot reference `(is_prior, depth, path)` through `raw_prefix` + `edge_map`.
+    let map_slot_ref = |is_prior: bool, depth: usize, rel: &SlotPath| -> Result<String, ObjError> {
+        let local = SlotPath::resolve_relative(raw_prefix, depth, rel);
+        let mapped = match local {
+            Ok(abs_in_spec) => {
+                // Direct self-prior reference (`_foo` inside `foo`) maps straight to `mapped_path`.
+                if is_prior && abs_in_spec == *raw_full {
+                    return Ok(mapped_path.prior_symbol(0));
+                }
+                let pm = if is_prior {
+                    edge_map.defs()
+                } else {
+                    edge_map.refs()
+                };
+                if abs_in_spec.is_empty() {
+                    return Ok(if is_prior {
+                        SlotPath(Vec::new()).prior_symbol(0)
+                    } else {
+                        SlotPath(Vec::new()).final_symbol(0)
+                    });
+                }
+                let res = pm
+                    .apply_leaf(&abs_in_spec)
+                    .map_err(|f| ObjError::ForbiddenPath {
+                        path: f.path,
+                        matched_prefix: f.matched_prefix,
+                        role: if is_prior {
+                            "prior-reference"
+                        } else {
+                            "reference"
+                        },
+                    })?;
+                if is_prior {
+                    res.prior_symbol(0)
+                } else {
+                    res.final_symbol(0)
+                }
+            }
+            Err((excess, rel_p)) => {
+                // Escapes mounted spec: climb out of any mount prefix in `edge_map`.
+                let pm = if is_prior {
+                    edge_map.defs()
+                } else {
+                    edge_map.refs()
+                };
+                if let Some(Some(mp)) = pm.rules.get(&Vec::<String>::new()) {
+                    let msp = SlotPath(mp.clone());
+                    match SlotPath::resolve_relative(&msp, excess, &rel_p) {
+                        Ok(res) => {
+                            if is_prior {
+                                res.prior_symbol(0)
+                            } else {
+                                res.final_symbol(0)
+                            }
+                        }
+                        Err((rem_d, rem_p)) => {
+                            if is_prior {
+                                rem_p.prior_symbol(rem_d)
+                            } else {
+                                rem_p.final_symbol(rem_d)
+                            }
+                        }
+                    }
+                } else if is_prior {
+                    rel_p.prior_symbol(excess)
+                } else {
+                    rel_p.final_symbol(excess)
+                }
+            }
+        };
+        Ok(mapped)
+    };
+
+    fn walk<F>(term: &Term, map_ref: &F, edge_map: &EdgeMap) -> Result<Term, ObjError>
+    where
+        F: Fn(bool, usize, &SlotPath) -> Result<String, ObjError>,
+    {
+        match term {
+            Term::Global(name) => {
+                if let Some(rest) = name.strip_prefix("@match:") {
+                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest) {
+                        let mapped = map_ref(false, depth, &path)?;
+                        return Ok(Term::Global(format!("@match:{mapped}")));
+                    }
+                    return Ok(term.clone());
+                }
+                if let Some(rest) = name.strip_prefix("@with:") {
+                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest) {
+                        let mapped = map_ref(false, depth, &path)?;
+                        return Ok(Term::Global(format!("@with:{mapped}")));
+                    }
+                    return Ok(term.clone());
+                }
+                if is_ambient_builtin_global(name) {
+                    return Ok(term.clone());
+                }
+                if let Some(gref) = parse_slot_symbol(name) {
+                    match gref {
+                        GlobalSlotRef::Final { depth, path } => {
+                            // Also check explicit forbid rules even when raw_prefix is empty.
+                            if depth == 0
+                                && !path.is_empty()
+                                && let Some(pfx) = edge_map.refs().explicit_forbid_match(&path)
+                            {
+                                return Err(ObjError::ForbiddenPath {
+                                    path,
+                                    matched_prefix: pfx,
+                                    role: "reference",
+                                });
+                            }
+                            return Ok(Term::Global(map_ref(false, depth, &path)?));
+                        }
+                        GlobalSlotRef::Prior { depth, path } => {
+                            if depth == 0
+                                && !path.is_empty()
+                                && let Some(pfx) = edge_map.defs().explicit_forbid_match(&path)
+                            {
+                                return Err(ObjError::ForbiddenPath {
+                                    path,
+                                    matched_prefix: pfx,
+                                    role: "prior-reference",
+                                });
+                            }
+                            return Ok(Term::Global(map_ref(true, depth, &path)?));
+                        }
+                    }
+                }
+                Ok(term.clone())
+            }
+            Term::DataTy { name, args } => {
+                let mut m_args = Vec::with_capacity(args.len());
+                for a in args {
+                    m_args.push(walk(a, map_ref, edge_map)?);
+                }
+                let m_name =
+                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(name) {
+                        map_ref(false, depth, &path)?
+                    } else {
+                        name.clone()
+                    };
+                Ok(Term::DataTy {
+                    name: m_name,
+                    args: m_args,
+                })
+            }
+            Term::Ctor {
+                data_name,
+                ctor_idx,
+                type_args,
+                fields,
+            } => {
+                let mut m_ta = Vec::with_capacity(type_args.len());
+                for a in type_args {
+                    m_ta.push(walk(a, map_ref, edge_map)?);
+                }
+                let mut m_fields = Vec::with_capacity(fields.len());
+                for f in fields {
+                    m_fields.push(walk(f, map_ref, edge_map)?);
+                }
+                let m_dn = if let Some((dpart, cname)) = data_name.split_once("::") {
+                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(dpart) {
+                        format!("{}::{cname}", map_ref(false, depth, &path)?)
+                    } else {
+                        data_name.clone()
+                    }
+                } else if let Some(GlobalSlotRef::Final { depth, path }) =
+                    parse_slot_symbol(data_name)
+                {
+                    map_ref(false, depth, &path)?
+                } else {
+                    data_name.clone()
+                };
+                Ok(Term::Ctor {
+                    data_name: m_dn,
+                    ctor_idx: *ctor_idx,
+                    type_args: m_ta,
+                    fields: m_fields,
+                })
+            }
+            _ => {
+                let mut err: Option<ObjError> = None;
+                let res = term.map_children(&mut |_, child| {
+                    if err.is_some() {
+                        return child.clone();
+                    }
+                    match walk(child, map_ref, edge_map) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            err = Some(e);
+                            child.clone()
+                        }
+                    }
+                });
+                if let Some(e) = err { Err(e) } else { Ok(res) }
+            }
+        }
+    }
+
+    walk(term, &map_slot_ref, edge_map)
+}
+
+/// Ambient kernel/eval builtins that are NOT object slots (never remapped by `PathMap`).
+pub(crate) fn is_ambient_builtin_global(name: &str) -> bool {
+    matches!(
+        name,
+        "Dir"
+            | "Blob"
+            | "Cursor"
+            | "Obligation"
+            | "dir_empty"
+            | "dir_insert_blob"
+            | "dir_insert_dir"
+            | "dir_insert_lazy_blob"
+            | "array_tabulate"
+            | "array_map"
+            | "array_reduce"
+            | "array_scan"
+            | "array_u32_to_bytes_le"
+            | "array_get"
+            | "array_set"
+            | "array_len"
+            | "for_range"
+            | "iterate_until"
+            | "par_pair"
+            | "bytes_concat"
+            | "wrap_cycles"
+            | "wrap_taint"
+    )
+}
+
+// ============================================================================
+// Phase 2: Unified Prefix-Object Inheritance (`LateBound` & `Static` Sub-Parents)
+// ============================================================================
+
+fn resolve_sub_prefix_inheritance(
+    store: &mut SpecStore,
+    clauses_by_path: &mut BTreeMap<SlotPath, Vec<FlatClause>>,
+    sub_parents: &BTreeMap<SlotPath, Vec<SubParentOp>>,
+    ancestors: &mut HashMap<MappedSpec, HashSet<MappedSpec>>,
+) -> Result<(), ObjError> {
+    // 1. Compute effective parent list for every prefix with sub-parent operations.
+    let mut eff_parents: BTreeMap<SlotPath, Vec<ParentEdge>> = BTreeMap::new();
+    for (prefix, ops) in sub_parents {
+        let mut parents: Vec<ParentEdge> = Vec::new();
+        for op in ops {
+            if let Some(repl) = &op.replace_parents {
+                parents = repl.clone();
+            }
+            if !op.remove_parents.is_empty() {
+                parents.retain(|e| match e {
+                    ParentEdge::Static { spec, .. } => !op.remove_parents.contains(spec),
+                    ParentEdge::LateBound { .. } => true,
+                });
+            }
+            parents.extend(op.add_parents.iter().cloned());
+        }
+        eff_parents.insert(prefix.clone(), parents);
+    }
+
+    // 2. Gather all prefixes participating (those with parents + any `LateBound` targets).
+    let mut all_prefixes: BTreeSet<SlotPath> = eff_parents.keys().cloned().collect();
+    let mut late_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
+    for (prefix, edges) in &eff_parents {
+        for edge in edges {
+            if let ParentEdge::LateBound { target_slot, .. } = edge {
+                all_prefixes.insert(target_slot.clone());
+                late_deps
+                    .entry(prefix.clone())
+                    .or_default()
+                    .push(target_slot.clone());
+            }
+        }
+    }
+
+    // 3. Topological sort over `late_deps` (catching cycles!).
+    let mut visited = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    let mut order = Vec::with_capacity(all_prefixes.len());
+
+    fn dfs_prefix(
+        p: &SlotPath,
+        late_deps: &BTreeMap<SlotPath, Vec<SlotPath>>,
+        visited: &mut BTreeSet<SlotPath>,
+        visiting: &mut BTreeSet<SlotPath>,
+        order: &mut Vec<SlotPath>,
+    ) -> Result<(), ObjError> {
+        if visited.contains(p) {
+            return Ok(());
+        }
+        if !visiting.insert(p.clone()) {
+            return Err(ObjError::LateBoundParentCycle(p.clone()));
+        }
+        if let Some(deps) = late_deps.get(p) {
+            for d in deps {
+                dfs_prefix(d, late_deps, visited, visiting, order)?;
+            }
+        }
+        visiting.remove(p);
+        visited.insert(p.clone());
+        order.push(p.clone());
+        Ok(())
+    }
+
+    for p in &all_prefixes {
+        dfs_prefix(p, &late_deps, &mut visited, &mut visiting, &mut order)?;
+    }
+
+    // 4. For each prefix in topological order:
+    //    - Build a local `SpecNode` capturing `p`'s local clauses (rewriting `p.*` refs to `@local.*`
+    //      for open self-recursion!) + `p`'s resolved `Static` parent edges.
+    //    - Insert into `store` so downstream children (including diamond joins!) get exact C3 dedup!
+    //    - If `p` has non-empty `parents`, linearize `p`'s `SpecHash`, mount all ancestor clauses
+    //      back onto `p` (rebinding `@local.*` -> `p.*`), and prepend them in C3 order!
+    let mut prefix_spec_hashes: BTreeMap<SlotPath, SpecHash> = BTreeMap::new();
+    // Remember which host `MappedSpec`s authored `p`'s own clauses so we link them as descendants!
+    let mut prefix_host_sources: BTreeMap<SlotPath, Vec<MappedSpec>> = BTreeMap::new();
+
+    for prefix in order {
+        let raw_edges = eff_parents.get(&prefix).cloned().unwrap_or_default();
+        let mut resolved_edges = Vec::with_capacity(raw_edges.len());
+        for edge in raw_edges {
+            match edge {
+                ParentEdge::Static { spec, edge_map } => {
+                    resolved_edges.push(ParentEdge::Static { spec, edge_map });
+                }
+                ParentEdge::LateBound {
+                    target_slot,
+                    edge_map,
+                    ..
+                } => {
+                    let Some(&target_sh) = prefix_spec_hashes.get(&target_slot) else {
+                        return Err(ObjError::UnresolvedLateBoundParent(target_slot));
+                    };
+                    // Also check target actually existed (either had clauses or parents).
+                    let target_exists = clauses_by_path.keys().any(|k| k.starts_with(&target_slot))
+                        || eff_parents.contains_key(&target_slot);
+                    if !target_exists {
+                        return Err(ObjError::UnresolvedLateBoundParent(target_slot));
+                    }
+                    resolved_edges.push(ParentEdge::Static {
+                        spec: target_sh,
+                        edge_map,
+                    });
+                }
+            }
+        }
+
+        // Collect all host clauses currently under `prefix` into `prefix`'s relative `SpecNode`
+        // (BEFORE prepending inherited clauses, so `prefix`'s own `SpecNode` only stores its own delta!).
+        let own_paths: Vec<SlotPath> = clauses_by_path
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+
+        let mut local_clauses = Vec::new();
+        let mut host_sources = Vec::new();
+        for full_p in &own_paths {
+            let rel_p = full_p.strip_prefix(&prefix).expect("starts_with");
+            if let Some(stream) = clauses_by_path.get(full_p) {
+                for fc in stream {
+                    if !host_sources.contains(&fc.source) {
+                        host_sources.push(fc.source.clone());
+                    }
+                    local_clauses.push(SlotClause::new(
+                        rel_p.clone(),
+                        flat_clause_to_local_kind(&fc.kind, &prefix),
+                    ));
+                }
+            }
+        }
+        prefix_host_sources.insert(prefix.clone(), host_sources.clone());
+
+        let local_spec = SpecNode {
+            parents: resolved_edges.clone(),
+            clauses: local_clauses,
+        };
+        let p_sh = store.insert(local_spec);
+        prefix_spec_hashes.insert(prefix.clone(), p_sh);
+
+        if !resolved_edges.is_empty() {
+            let p_mro = linearize(store, p_sh)?;
+
+            // Collect mapped ancestry inside `p_mro` (keyed by Mounted `MappedSpec` under `prefix`).
+            let mut sub_anc_local: HashMap<MappedSpec, HashSet<MappedSpec>> = HashMap::new();
+            for sm in &p_mro {
+                let mut s = HashSet::new();
+                collect_mapped_ancestors(store, sm, &mut s);
+                sub_anc_local.insert(sm.clone(), s);
+            }
+
+            // Inherited specs are every entry in `p_mro` EXCEPT `p_mro[0]` (`p_sh` itself).
+            let mut inherited_by_path: BTreeMap<SlotPath, Vec<FlatClause>> = BTreeMap::new();
+            let mut inherited_sources: HashSet<MappedSpec> = HashSet::new();
+
+            for sm in p_mro.iter().skip(1).rev() {
+                // Distinguish this sub-object's inherited `MappedSpec` by mounting its `edge_map`
+                // under `prefix` for ancestry tracking!
+                let mounted_source = MappedSpec {
+                    spec: sm.spec,
+                    edge_map: EdgeMap::mount(prefix.0.clone()).compose(&sm.edge_map),
+                };
+                inherited_sources.insert(mounted_source.clone());
+
+                // Record ancestor links among inherited specs!
+                let mut anc_set = HashSet::new();
+                if let Some(raw_ancs) = sub_anc_local.get(sm) {
+                    for ra in raw_ancs {
+                        anc_set.insert(MappedSpec {
+                            spec: ra.spec,
+                            edge_map: EdgeMap::mount(prefix.0.clone()).compose(&ra.edge_map),
+                        });
+                    }
+                }
+                ancestors
+                    .entry(mounted_source.clone())
+                    .or_default()
+                    .extend(anc_set);
+
+                let snode = store
+                    .get(&sm.spec)
+                    .ok_or(ObjError::UnknownSpec(sm.spec))?
+                    .clone();
+
+                for cl in &snode.clauses {
+                    // Apply `sm.edge_map` on relative path, then mount under `prefix`!
+                    let rel_mapped = if cl.path.is_empty() {
+                        SlotPath(Vec::new())
+                    } else {
+                        sm.edge_map.defs().apply_leaf(&cl.path).map_err(|f| {
+                            ObjError::ForbiddenPath {
+                                path: f.path,
+                                matched_prefix: f.matched_prefix,
+                                role: "inherited-subobject",
+                            }
+                        })?
+                    };
+                    let mounted_path = prefix.join(&rel_mapped);
+                    let mounted_kind =
+                        remount_local_clause_kind(&cl.kind, &prefix, &sm.edge_map, &mounted_path)?;
+                    inherited_by_path
+                        .entry(mounted_path)
+                        .or_default()
+                        .push(FlatClause {
+                            source: mounted_source.clone(),
+                            kind: mounted_kind,
+                        });
+                }
+            }
+
+            // Link every host source that authored clauses on `prefix` as a descendant of ALL
+            // `inherited_sources` (so host `override`/`remove` cleanly supersedes inherited clauses!).
+            for hs in &host_sources {
+                ancestors
+                    .entry(hs.clone())
+                    .or_default()
+                    .extend(inherited_sources.iter().cloned());
+            }
+            // Also link any host `SubParentOp` sources for `prefix`.
+            if let Some(ops) = sub_parents.get(&prefix) {
+                for op in ops {
+                    ancestors
+                        .entry(op.source.clone())
+                        .or_default()
+                        .extend(inherited_sources.iter().cloned());
+                }
+            }
+
+            // Prepend inherited clauses BEFORE `prefix`'s own host clauses!
+            for (mp, mut inh_stream) in inherited_by_path {
+                if let Some(existing) = clauses_by_path.get_mut(&mp) {
+                    inh_stream.append(existing);
+                    *existing = inh_stream;
+                } else {
+                    clauses_by_path.insert(mp, inh_stream);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Convert a host-level `FlatClauseKind` under `prefix` into a relative `ClauseKind`
+/// where any internal reference to `prefix` or `prefix.*` becomes `@local` / `@local.*`
+/// (enabling open self-recursion when inherited by another prefix `Q`!).
+fn flat_clause_to_local_kind(kind: &FlatClauseKind, prefix: &SlotPath) -> ClauseKind {
+    match kind {
+        FlatClauseKind::Abstract { contract, deps } => ClauseKind::Abstract {
+            contract: relativize_term(contract, prefix),
+            deps: relativize_deps(deps, prefix),
+        },
+        FlatClauseKind::Default { contract, body } => ClauseKind::Default {
+            contract: contract.as_ref().map(|c| relativize_term(c, prefix)),
+            body: relativize_body(body, prefix),
+        },
+        FlatClauseKind::Introduce { contract, body } => ClauseKind::Introduce {
+            contract: relativize_term(contract, prefix),
+            body: relativize_body(body, prefix),
+        },
+        FlatClauseKind::Override {
+            contract,
+            body,
+            uses_prior,
+        } => ClauseKind::Override {
+            contract: contract.as_ref().map(|c| relativize_term(c, prefix)),
+            body: relativize_body(body, prefix),
+            uses_prior: *uses_prior,
+        },
+        FlatClauseKind::Replace { contract, body } => ClauseKind::Replace {
+            contract: relativize_term(contract, prefix),
+            body: relativize_body(body, prefix),
+        },
+        FlatClauseKind::Remove => ClauseKind::Remove,
+    }
+}
+
+fn relativize_body(body: &SlotBody, prefix: &SlotPath) -> SlotBody {
+    match body {
+        SlotBody::Term { term, deps } => SlotBody::Term {
+            term: relativize_term(term, prefix),
+            deps: relativize_deps(deps, prefix),
+        },
+        SlotBody::DataSchema { params, deps } => SlotBody::DataSchema {
+            params: params
+                .iter()
+                .map(|(u, ty)| (*u, relativize_term(ty, prefix)))
+                .collect(),
+            deps: relativize_deps(deps, prefix),
+        },
+        SlotBody::CtorField { fields, deps } => SlotBody::CtorField {
+            fields: fields
+                .iter()
+                .map(|(u, ty)| (*u, relativize_term(ty, prefix)))
+                .collect(),
+            deps: relativize_deps(deps, prefix),
+        },
+        SlotBody::StructSchema => SlotBody::StructSchema,
+        SlotBody::StructField { field_ty, deps } => SlotBody::StructField {
+            field_ty: relativize_term(field_ty, prefix),
+            deps: relativize_deps(deps, prefix),
+        },
+    }
+}
+
+fn relativize_sym(sym: &str, prefix: &SlotPath) -> String {
+    if let Some(rest) = sym.strip_prefix("@match:") {
+        return format!("@match:{}", relativize_sym(rest, prefix));
+    }
+    if let Some(rest) = sym.strip_prefix("@with:") {
+        return format!("@with:{}", relativize_sym(rest, prefix));
+    }
+    if is_ambient_builtin_global(sym) || sym.starts_with("@root.") {
+        return sym.to_string();
+    }
+    if let Some(gref) = parse_slot_symbol(sym) {
+        match gref {
+            GlobalSlotRef::Final { depth: 0, path } => {
+                if let Some(sub) = path.strip_prefix(prefix) {
+                    return sub.final_symbol(0);
+                }
+                return format!("@root.{sym}");
+            }
+            GlobalSlotRef::Prior { depth: 0, path } => {
+                if let Some(sub) = path.strip_prefix(prefix) {
+                    return sub.prior_symbol(0);
+                }
+                return format!("@root.{sym}");
+            }
+            _ => return format!("@root.{sym}"),
+        }
+    }
+    sym.to_string()
+}
+
+fn relativize_term(term: &Term, prefix: &SlotPath) -> Term {
+    match term {
+        Term::Global(name) => Term::Global(relativize_sym(name, prefix)),
+        Term::DataTy { name, args } => Term::DataTy {
+            name: relativize_sym(name, prefix),
+            args: args.iter().map(|a| relativize_term(a, prefix)).collect(),
+        },
+        Term::Ctor {
+            data_name,
+            ctor_idx,
+            type_args,
+            fields,
+        } => {
+            let new_dn = if let Some((dp, cn)) = data_name.split_once("::") {
+                format!("{}::{cn}", relativize_sym(dp, prefix))
+            } else {
+                relativize_sym(data_name, prefix)
+            };
+            Term::Ctor {
+                data_name: new_dn,
+                ctor_idx: *ctor_idx,
+                type_args: type_args
+                    .iter()
+                    .map(|a| relativize_term(a, prefix))
+                    .collect(),
+                fields: fields.iter().map(|f| relativize_term(f, prefix)).collect(),
+            }
+        }
+        _ => term.map_children(&mut |_, child| relativize_term(child, prefix)),
+    }
+}
+
+fn relativize_deps(deps: &[ReadDep], prefix: &SlotPath) -> Vec<ReadDep> {
+    deps.iter()
+        .map(|d| {
+            if d.depth() == 0 {
+                if let Some(sub) = d.path().strip_prefix(prefix) {
+                    return d.with_depth_and_path(0, sub);
+                }
+                let mut segs = vec!["@root".to_string()];
+                segs.extend(d.path().0.iter().cloned());
+                return d.with_depth_and_path(0, SlotPath(segs));
+            }
+            d.clone()
+        })
+        .collect()
+}
+
+fn remount_local_clause_kind(
+    kind: &ClauseKind,
+    target_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+    mounted_path: &SlotPath,
+) -> Result<FlatClauseKind, ObjError> {
+    match kind {
+        ClauseKind::Abstract { contract, deps } => Ok(FlatClauseKind::Abstract {
+            contract: remount_local_term(contract, target_prefix, edge_map)?,
+            deps: remount_local_deps(deps, target_prefix, edge_map)?,
+        }),
+        ClauseKind::Default { contract, body } => Ok(FlatClauseKind::Default {
+            contract: match contract {
+                Some(c) => Some(remount_local_term(c, target_prefix, edge_map)?),
+                None => None,
+            },
+            body: remount_local_body(body, target_prefix, edge_map, mounted_path)?,
+        }),
+        ClauseKind::Introduce { contract, body } => Ok(FlatClauseKind::Introduce {
+            contract: remount_local_term(contract, target_prefix, edge_map)?,
+            body: remount_local_body(body, target_prefix, edge_map, mounted_path)?,
+        }),
+        ClauseKind::Override {
+            contract,
+            body,
+            uses_prior,
+        } => Ok(FlatClauseKind::Override {
+            contract: match contract {
+                Some(c) => Some(remount_local_term(c, target_prefix, edge_map)?),
+                None => None,
+            },
+            body: remount_local_body(body, target_prefix, edge_map, mounted_path)?,
+            uses_prior: *uses_prior,
+        }),
+        ClauseKind::Replace { contract, body } => Ok(FlatClauseKind::Replace {
+            contract: remount_local_term(contract, target_prefix, edge_map)?,
+            body: remount_local_body(body, target_prefix, edge_map, mounted_path)?,
+        }),
+        ClauseKind::Remove | ClauseKind::RemoveTree => Ok(FlatClauseKind::Remove),
+        ClauseKind::Extend(_) => Ok(FlatClauseKind::Remove),
+    }
+}
+
+fn remount_local_body(
+    body: &SlotBody,
+    target_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+    _mounted_path: &SlotPath,
+) -> Result<SlotBody, ObjError> {
+    match body {
+        SlotBody::Term { term, deps } => Ok(SlotBody::Term {
+            term: remount_local_term(term, target_prefix, edge_map)?,
+            deps: remount_local_deps(deps, target_prefix, edge_map)?,
+        }),
+        SlotBody::DataSchema { params, deps } => {
+            let mut mp = Vec::with_capacity(params.len());
+            for (u, ty) in params {
+                mp.push((*u, remount_local_term(ty, target_prefix, edge_map)?));
+            }
+            Ok(SlotBody::DataSchema {
+                params: mp,
+                deps: remount_local_deps(deps, target_prefix, edge_map)?,
+            })
+        }
+        SlotBody::CtorField { fields, deps } => {
+            let mut mf = Vec::with_capacity(fields.len());
+            for (u, ty) in fields {
+                mf.push((*u, remount_local_term(ty, target_prefix, edge_map)?));
+            }
+            Ok(SlotBody::CtorField {
+                fields: mf,
+                deps: remount_local_deps(deps, target_prefix, edge_map)?,
+            })
+        }
+        SlotBody::StructSchema => Ok(SlotBody::StructSchema),
+        SlotBody::StructField { field_ty, deps } => Ok(SlotBody::StructField {
+            field_ty: remount_local_term(field_ty, target_prefix, edge_map)?,
+            deps: remount_local_deps(deps, target_prefix, edge_map)?,
+        }),
+    }
+}
+
+fn remount_local_sym(
+    sym: &str,
+    target_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+) -> Result<String, ObjError> {
+    if let Some(rest) = sym.strip_prefix("@match:") {
+        return Ok(format!(
+            "@match:{}",
+            remount_local_sym(rest, target_prefix, edge_map)?
+        ));
+    }
+    if let Some(rest) = sym.strip_prefix("@with:") {
+        return Ok(format!(
+            "@with:{}",
+            remount_local_sym(rest, target_prefix, edge_map)?
+        ));
+    }
+    if let Some(anchored) = sym.strip_prefix("@root.") {
+        return Ok(anchored.to_string());
+    }
+    if is_ambient_builtin_global(sym) {
+        return Ok(sym.to_string());
+    }
+    if let Some(gref) = parse_slot_symbol(sym) {
+        match gref {
+            GlobalSlotRef::Final { depth: 0, path } => {
+                if path.is_empty() {
+                    return Ok(target_prefix.final_symbol(0));
+                }
+                let mapped =
+                    edge_map
+                        .refs()
+                        .apply_leaf(&path)
+                        .map_err(|f| ObjError::ForbiddenPath {
+                            path: f.path,
+                            matched_prefix: f.matched_prefix,
+                            role: "reference",
+                        })?;
+                return Ok(target_prefix.join(&mapped).final_symbol(0));
+            }
+            GlobalSlotRef::Prior { depth: 0, path } => {
+                if path.is_empty() {
+                    return Ok(target_prefix.prior_symbol(0));
+                }
+                let mapped =
+                    edge_map
+                        .defs()
+                        .apply_leaf(&path)
+                        .map_err(|f| ObjError::ForbiddenPath {
+                            path: f.path,
+                            matched_prefix: f.matched_prefix,
+                            role: "prior-reference",
+                        })?;
+                return Ok(target_prefix.join(&mapped).prior_symbol(0));
+            }
+            GlobalSlotRef::Final { depth, path } => {
+                return Ok(
+                    match SlotPath::resolve_relative(target_prefix, depth, &path) {
+                        Ok(p) => p.final_symbol(0),
+                        Err((rem_d, rem_p)) => rem_p.final_symbol(rem_d),
+                    },
+                );
+            }
+            GlobalSlotRef::Prior { depth, path } => {
+                return Ok(
+                    match SlotPath::resolve_relative(target_prefix, depth, &path) {
+                        Ok(p) => p.prior_symbol(0),
+                        Err((rem_d, rem_p)) => rem_p.prior_symbol(rem_d),
+                    },
+                );
+            }
+        }
+    }
+    Ok(sym.to_string())
+}
+
+fn remount_local_term(
+    term: &Term,
+    target_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+) -> Result<Term, ObjError> {
+    match term {
+        Term::Global(name) => Ok(Term::Global(remount_local_sym(
+            name,
+            target_prefix,
+            edge_map,
+        )?)),
+        Term::DataTy { name, args } => {
+            let mut ma = Vec::with_capacity(args.len());
+            for a in args {
+                ma.push(remount_local_term(a, target_prefix, edge_map)?);
+            }
+            Ok(Term::DataTy {
+                name: remount_local_sym(name, target_prefix, edge_map)?,
+                args: ma,
+            })
+        }
+        Term::Ctor {
+            data_name,
+            ctor_idx,
+            type_args,
+            fields,
+        } => {
+            let mut mta = Vec::with_capacity(type_args.len());
+            for a in type_args {
+                mta.push(remount_local_term(a, target_prefix, edge_map)?);
+            }
+            let mut mf = Vec::with_capacity(fields.len());
+            for f in fields {
+                mf.push(remount_local_term(f, target_prefix, edge_map)?);
+            }
+            let new_dn = if let Some((dp, cn)) = data_name.split_once("::") {
+                format!("{}::{cn}", remount_local_sym(dp, target_prefix, edge_map)?)
+            } else {
+                remount_local_sym(data_name, target_prefix, edge_map)?
+            };
+            Ok(Term::Ctor {
+                data_name: new_dn,
+                ctor_idx: *ctor_idx,
+                type_args: mta,
+                fields: mf,
+            })
+        }
+        _ => {
+            let mut err: Option<ObjError> = None;
+            let res = term.map_children(&mut |_, child| {
+                if err.is_some() {
+                    return child.clone();
+                }
+                match remount_local_term(child, target_prefix, edge_map) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        err = Some(e);
+                        child.clone()
+                    }
+                }
+            });
+            if let Some(e) = err { Err(e) } else { Ok(res) }
+        }
+    }
+}
+
+fn remount_local_deps(
+    deps: &[ReadDep],
+    target_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+) -> Result<Vec<ReadDep>, ObjError> {
+    let mut out = Vec::with_capacity(deps.len());
+    for d in deps {
+        if d.path().0.first().map(String::as_str) == Some("@root") {
+            let orig = SlotPath(d.path().0[1..].to_vec());
+            out.push(d.with_depth_and_path(0, orig));
+        } else if d.depth() == 0 {
+            let sub = d.path();
+            let mapped = if sub.is_empty() {
+                target_prefix.clone()
+            } else {
+                let pm = if d.is_prior() {
+                    edge_map.defs()
+                } else {
+                    edge_map.refs()
+                };
+                let rel = pm.apply_leaf(sub).map_err(|f| ObjError::ForbiddenPath {
+                    path: f.path,
+                    matched_prefix: f.matched_prefix,
+                    role: if d.is_prior() {
+                        "prior-reference"
+                    } else {
+                        "reference"
+                    },
+                })?;
+                target_prefix.join(&rel)
+            };
+            out.push(d.with_depth_and_path(0, mapped));
+        } else {
+            let next = match SlotPath::resolve_relative(target_prefix, d.depth(), d.path()) {
+                Ok(p) => d.with_depth_and_path(0, p),
+                Err((rem_d, rem_p)) => d.with_depth_and_path(rem_d, rem_p),
+            };
+            out.push(next);
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Phase 3: 7-Form Conflict Lattice Resolution (Symmetric `Remove` + Re-Introduce!)
+// ============================================================================
+
 struct PendingLayer {
     source_spec: SpecHash,
     contract: Term,
     term: Term,
     deps: Vec<ReadDep>,
-    uses_base: bool,
+    uses_prior: bool,
 }
 
 struct PendingTermSlot {
@@ -368,139 +1864,182 @@ struct PendingTermSlot {
     contract_replaced: bool,
 }
 
-enum SlotResolution {
-    Abstract(Term),
+enum SlotOutcome {
+    Removed,
+    Abstract(Term, Vec<ReadDep>),
     Term(PendingTermSlot),
-    Nested(SpecNode),
-    Data {
-        params: Vec<(Usage, Term)>,
-        ctors: Vec<CtorDecl>,
-    },
+    DataSchema(Vec<(Usage, Term)>, Vec<ReadDep>),
+    CtorField(Vec<(Usage, Term)>, Vec<ReadDep>),
+    StructSchema,
+    StructField(Term, Vec<ReadDep>),
 }
 
-fn collect_ancestors(store: &SpecStore, spec: SpecHash, out: &mut HashSet<SpecHash>) {
-    if let Some(node) = store.get(&spec) {
-        for edge in &node.parents {
-            if let ParentEdge::Static { spec: p, .. } = edge
-                && out.insert(*p)
-            {
-                collect_ancestors(store, *p, out);
-            }
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BranchAction {
+    Modified,
+    Removed,
 }
 
-/// Apply the 6-form conflict lattice (`abstract`, `default`, `introduce`, `override`, `extend`, `replace`).
+fn is_ancestor_or_same(
+    prev: &MappedSpec,
+    cur: &MappedSpec,
+    ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
+) -> bool {
+    prev == cur || ancestors.get(cur).is_some_and(|a| a.contains(prev))
+}
+
 fn resolve_single_slot_clauses(
     path: &SlotPath,
-    clauses: &[AppliedClause<'_>],
-    ancestors: &BTreeMap<SpecHash, HashSet<SpecHash>>,
-) -> Result<SlotResolution, ObjError> {
-    let mut declared = false;
-    let mut strong_introducers: Vec<SpecHash> = Vec::new();
+    clauses: &[FlatClause],
+    ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
+) -> Result<SlotOutcome, ObjError> {
+    let mut ever_declared = false;
+    let mut currently_removed = false;
+    let mut strong_introducers: Vec<MappedSpec> = Vec::new();
     let mut contract: Option<Term> = None;
+    let mut abstract_deps: Vec<ReadDep> = Vec::new();
     let mut active_layers: Vec<PendingLayer> = Vec::new();
+    let mut active_data_schema: Option<TypedFieldsWithDeps> = None;
+    let mut active_ctor_field: Option<TypedFieldsWithDeps> = None;
+    let mut active_struct_schema = false;
+    let mut active_struct_field: Option<(Term, Vec<ReadDep>)> = None;
     let mut is_default_only = false;
-    let mut active_nested: Option<SpecNode> = None;
-    let mut active_data: Option<DataDef> = None;
-    // Track incomparable sibling branches that supplied a non-`default` modification.
-    // A non-`base` override discards any incomparable sibling (whether that sibling wrapped or replaced),
-    // raising `DiamondOverrideConflict` unless explicitly resolved by `replace`.
-    let mut active_override_branches: Vec<SpecHash> = Vec::new();
-    let mut pending_diamond_conflict: Option<(SpecHash, SpecHash)> = None;
+    let mut active_branches: Vec<(MappedSpec, BranchAction)> = Vec::new();
+    let mut pending_conflict: Option<(SpecHash, SpecHash)> = None;
     let mut contract_replaced = false;
 
+    let clear_concrete = |layers: &mut Vec<PendingLayer>,
+                          ds: &mut Option<TypedFieldsWithDeps>,
+                          cf: &mut Option<TypedFieldsWithDeps>,
+                          ss: &mut bool,
+                          sf: &mut Option<(Term, Vec<ReadDep>)>| {
+        layers.clear();
+        *ds = None;
+        *cf = None;
+        *ss = false;
+        *sf = None;
+    };
+
     for cl in clauses {
-        match cl.kind {
-            ClauseKind::Abstract { contract: c } => {
-                declared = true;
+        match &cl.kind {
+            FlatClauseKind::Abstract { contract: c, deps } => {
+                ever_declared = true;
+                currently_removed = false;
                 if contract.is_none() {
                     contract = Some(c.clone());
+                    abstract_deps = deps.clone();
                 }
             }
-            ClauseKind::Default { contract: c, body } => {
-                declared = true;
+            FlatClauseKind::Default { contract: c, body } => {
+                ever_declared = true;
+                if currently_removed {
+                    continue;
+                }
                 if contract.is_none()
                     && let Some(ct) = c
                 {
                     contract = Some(ct.clone());
                 }
-                // `default` yields silently if a strong concrete definition already exists.
-                if (active_layers.is_empty() || is_default_only)
-                    && active_nested.is_none()
-                    && active_data.is_none()
-                {
-                    match body {
-                        SlotBody::Term { term, deps } => {
-                            let (mapped_term, mapped_deps) =
-                                map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
-                            let layer_ct = contract.clone().unwrap_or(Term::Type(0));
-                            active_layers = vec![PendingLayer {
-                                source_spec: cl.source_spec,
-                                contract: layer_ct,
-                                term: mapped_term,
-                                deps: mapped_deps,
-                                uses_base: false,
-                            }];
-                            is_default_only = true;
-                        }
-                        SlotBody::NestedSpec(spec) => {
-                            active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
-                            is_default_only = true;
-                        }
-                        SlotBody::DataDecl { params, ctors } => {
-                            active_data = Some((params.clone(), ctors.clone()));
-                            is_default_only = true;
-                        }
-                    }
+                let has_strong = !is_default_only
+                    && (!active_layers.is_empty()
+                        || active_data_schema.is_some()
+                        || active_ctor_field.is_some()
+                        || active_struct_schema
+                        || active_struct_field.is_some());
+                if !has_strong {
+                    clear_concrete(
+                        &mut active_layers,
+                        &mut active_data_schema,
+                        &mut active_ctor_field,
+                        &mut active_struct_schema,
+                        &mut active_struct_field,
+                    );
+                    apply_body(
+                        body,
+                        cl.source.spec,
+                        contract.clone().unwrap_or(Term::Type(0)),
+                        false,
+                        &mut active_layers,
+                        &mut active_data_schema,
+                        &mut active_ctor_field,
+                        &mut active_struct_schema,
+                        &mut active_struct_field,
+                    );
+                    is_default_only = true;
                 }
             }
-            ClauseKind::Introduce { contract: c, body } => {
-                if !strong_introducers.is_empty() {
+            FlatClauseKind::Introduce { contract: c, body } => {
+                // Allow clean re-introduction after a descendant `Remove`!
+                if !currently_removed && !strong_introducers.is_empty() {
                     return Err(ObjError::AmbiguousIntroduction {
                         path: path.clone(),
-                        first: strong_introducers[0],
-                        second: cl.source_spec,
+                        first: strong_introducers[0].spec,
+                        second: cl.source.spec,
                     });
                 }
-                strong_introducers.push(cl.source_spec);
-                declared = true;
+                if currently_removed {
+                    // Check for incomparable sibling `Remove` vs `Introduce`!
+                    active_branches
+                        .retain(|(prev, _)| !is_ancestor_or_same(prev, &cl.source, ancestors));
+                    if let Some((prev, _)) = active_branches.first() {
+                        pending_conflict = Some((prev.spec, cl.source.spec));
+                    } else {
+                        pending_conflict = None;
+                    }
+                    strong_introducers.clear();
+                    currently_removed = false;
+                }
+                strong_introducers.push(cl.source.clone());
+                ever_declared = true;
                 contract = Some(c.clone());
                 is_default_only = false;
-                match body {
-                    SlotBody::Term { term, deps } => {
-                        let (mapped_term, mapped_deps) =
-                            map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
-                        active_layers = vec![PendingLayer {
-                            source_spec: cl.source_spec,
-                            contract: c.clone(),
-                            term: mapped_term,
-                            deps: mapped_deps,
-                            uses_base: false,
-                        }];
-                        active_nested = None;
-                        active_data = None;
-                    }
-                    SlotBody::NestedSpec(spec) => {
-                        active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
-                        active_layers.clear();
-                        active_data = None;
-                    }
-                    SlotBody::DataDecl { params, ctors } => {
-                        active_data = Some((params.clone(), ctors.clone()));
-                        active_layers.clear();
-                        active_nested = None;
-                    }
-                }
+                active_branches.push((cl.source.clone(), BranchAction::Modified));
+                clear_concrete(
+                    &mut active_layers,
+                    &mut active_data_schema,
+                    &mut active_ctor_field,
+                    &mut active_struct_schema,
+                    &mut active_struct_field,
+                );
+                apply_body(
+                    body,
+                    cl.source.spec,
+                    c.clone(),
+                    false,
+                    &mut active_layers,
+                    &mut active_data_schema,
+                    &mut active_ctor_field,
+                    &mut active_struct_schema,
+                    &mut active_struct_field,
+                );
             }
-            ClauseKind::Override {
+            FlatClauseKind::Override {
                 contract: c,
                 body,
-                uses_base,
+                uses_prior,
             } => {
-                if !declared {
+                if !ever_declared {
                     return Err(ObjError::OverrideUndefined(path.clone()));
                 }
+                // Prune ancestor/same-spec branches (fixes same-spec sequential override bug!).
+                active_branches
+                    .retain(|(prev, _)| !is_ancestor_or_same(prev, &cl.source, ancestors));
+
+                if currently_removed {
+                    // If `Remove` was an ancestor (no incomparable branch left), overriding a
+                    // removed slot is `OverrideUndefined`! If `Remove` was on an incomparable
+                    // diamond branch, record symmetric `DiamondConflict`!
+                    if let Some((prev, _)) = active_branches
+                        .iter()
+                        .find(|(_, act)| *act == BranchAction::Removed)
+                    {
+                        pending_conflict = Some((prev.spec, cl.source.spec));
+                        active_branches.push((cl.source.clone(), BranchAction::Modified));
+                        continue;
+                    }
+                    return Err(ObjError::OverrideUndefined(path.clone()));
+                }
+
                 if let Some(new_c) = c {
                     if let Some(existing_c) = &contract
                         && existing_c != new_c
@@ -514,346 +2053,451 @@ fn resolve_single_slot_clauses(
                     contract = Some(new_c.clone());
                 }
 
-                // Prune any previous override branch that is an ancestor of `cl.source_spec`.
-                let my_ancestors = ancestors.get(&cl.source_spec);
-                active_override_branches
-                    .retain(|prev| !my_ancestors.is_some_and(|a| a.contains(prev)));
-
-                if !*uses_base && !active_override_branches.is_empty() {
-                    // This non-`base` override would silently discard an incomparable sibling override!
-                    pending_diamond_conflict = Some((active_override_branches[0], cl.source_spec));
+                // Check for competing incomparable branches (either non-`prior` override vs
+                // sibling override, OR override vs sibling `Remove`!).
+                if let Some((prev, _)) = active_branches
+                    .iter()
+                    .find(|(_, act)| !*uses_prior || *act == BranchAction::Removed)
+                {
+                    pending_conflict = Some((prev.spec, cl.source.spec));
                 }
-                active_override_branches.push(cl.source_spec);
+                active_branches.push((cl.source.clone(), BranchAction::Modified));
                 is_default_only = false;
 
-                match body {
-                    SlotBody::Term { term, deps } => {
-                        if *uses_base && active_layers.is_empty() {
-                            return Err(ObjError::BaseUndefined(path.clone()));
-                        }
-                        let (mapped_term, mapped_deps) =
-                            map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
-                        let layer_ct = contract.clone().unwrap_or(Term::Type(0));
-                        let layer = PendingLayer {
-                            source_spec: cl.source_spec,
-                            contract: layer_ct,
-                            term: mapped_term,
-                            deps: mapped_deps,
-                            uses_base: *uses_base,
-                        };
-                        if *uses_base {
-                            active_layers.push(layer);
-                        } else {
-                            active_layers = vec![layer];
-                        }
-                        active_nested = None;
-                    }
-                    SlotBody::NestedSpec(spec) => {
-                        active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
-                        active_layers.clear();
-                        active_data = None;
-                    }
-                    SlotBody::DataDecl { params, ctors } => {
-                        active_data = Some((params.clone(), ctors.clone()));
-                        active_layers.clear();
-                        active_nested = None;
-                    }
+                if let SlotBody::Term { .. } = body
+                    && *uses_prior
+                    && active_layers.is_empty()
+                {
+                    return Err(ObjError::PriorUndefined(path.clone()));
                 }
+                let layer_ct = contract.clone().unwrap_or(Term::Type(0));
+                if !*uses_prior {
+                    clear_concrete(
+                        &mut active_layers,
+                        &mut active_data_schema,
+                        &mut active_ctor_field,
+                        &mut active_struct_schema,
+                        &mut active_struct_field,
+                    );
+                }
+                apply_body(
+                    body,
+                    cl.source.spec,
+                    layer_ct,
+                    *uses_prior,
+                    &mut active_layers,
+                    &mut active_data_schema,
+                    &mut active_ctor_field,
+                    &mut active_struct_schema,
+                    &mut active_struct_field,
+                );
             }
-            ClauseKind::Extend(delta) => {
-                let Some(nested) = active_nested.as_mut() else {
-                    return Err(ObjError::ExtendNonObject(path.clone()));
-                };
-                apply_spec_delta(nested, delta, cl.edge_map)?;
-            }
-            ClauseKind::Replace { contract: c, body } => {
-                if !declared {
+            FlatClauseKind::Replace { contract: c, body } => {
+                if !ever_declared {
                     return Err(ObjError::OverrideUndefined(path.clone()));
                 }
-                // `replace` explicitly resolves any diamond conflict and allows changing contracts.
-                active_override_branches.clear();
-                active_override_branches.push(cl.source_spec);
-                pending_diamond_conflict = None;
+                // `Replace` explicitly resolves any diamond conflict (including `Remove` vs `Override`).
+                active_branches.clear();
+                active_branches.push((cl.source.clone(), BranchAction::Modified));
+                pending_conflict = None;
+                currently_removed = false;
                 is_default_only = false;
                 if contract.as_ref() != Some(c) {
                     contract_replaced = true;
                 }
                 contract = Some(c.clone());
-                match body {
-                    SlotBody::Term { term, deps } => {
-                        let (mapped_term, mapped_deps) =
-                            map_term_and_deps(term, deps, cl.raw_path, path, cl.edge_map)?;
-                        active_layers = vec![PendingLayer {
-                            source_spec: cl.source_spec,
-                            contract: c.clone(),
-                            term: mapped_term,
-                            deps: mapped_deps,
-                            uses_base: false,
-                        }];
-                        active_nested = None;
-                        active_data = None;
-                    }
-                    SlotBody::NestedSpec(spec) => {
-                        active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
-                        active_layers.clear();
-                        active_data = None;
-                    }
-                    SlotBody::DataDecl { params, ctors } => {
-                        active_data = Some((params.clone(), ctors.clone()));
-                        active_layers.clear();
-                        active_nested = None;
-                    }
+                clear_concrete(
+                    &mut active_layers,
+                    &mut active_data_schema,
+                    &mut active_ctor_field,
+                    &mut active_struct_schema,
+                    &mut active_struct_field,
+                );
+                apply_body(
+                    body,
+                    cl.source.spec,
+                    c.clone(),
+                    false,
+                    &mut active_layers,
+                    &mut active_data_schema,
+                    &mut active_ctor_field,
+                    &mut active_struct_schema,
+                    &mut active_struct_field,
+                );
+            }
+            FlatClauseKind::Remove => {
+                if !ever_declared {
+                    return Err(ObjError::RemoveUndefined(path.clone()));
                 }
+                // Prune any branches that are ancestors (or same spec) of `cl.source`.
+                active_branches
+                    .retain(|(prev, _)| !is_ancestor_or_same(prev, &cl.source, ancestors));
+
+                // If slot was already cleanly removed by an *ancestor* (no incomparable sibling
+                // branches and no pending diamond conflict to resolve), removing again is `RemoveUndefined`!
+                if currently_removed && pending_conflict.is_none() && active_branches.is_empty() {
+                    return Err(ObjError::RemoveUndefined(path.clone()));
+                }
+
+                // Check for incomparable sibling `Modified` branch (symmetric DiamondConflict!).
+                if let Some((prev, _)) = active_branches
+                    .iter()
+                    .find(|(_, act)| *act == BranchAction::Modified)
+                {
+                    pending_conflict = Some((prev.spec, cl.source.spec));
+                } else {
+                    // Either clean descendant `Remove` (resolving any ancestor conflict, like `Replace`!)
+                    // OR idempotent diamond `Remove` vs `Remove`!
+                    pending_conflict = None;
+                }
+
+                active_branches.push((cl.source.clone(), BranchAction::Removed));
+                currently_removed = true;
+                strong_introducers.clear();
+                is_default_only = false;
+                clear_concrete(
+                    &mut active_layers,
+                    &mut active_data_schema,
+                    &mut active_ctor_field,
+                    &mut active_struct_schema,
+                    &mut active_struct_field,
+                );
             }
         }
     }
 
-    if let Some((first, second)) = pending_diamond_conflict {
-        return Err(ObjError::DiamondOverrideConflict {
+    if let Some((first, second)) = pending_conflict {
+        return Err(ObjError::DiamondConflict {
             path: path.clone(),
             first,
             second,
         });
     }
 
-    if let Some((params, ctors)) = active_data {
-        return Ok(SlotResolution::Data { params, ctors });
+    if currently_removed {
+        return Ok(SlotOutcome::Removed);
     }
-    if let Some(nested) = active_nested {
-        return Ok(SlotResolution::Nested(nested));
+    if let Some((params, deps)) = active_data_schema {
+        return Ok(SlotOutcome::DataSchema(params, deps));
+    }
+    if let Some((fields, deps)) = active_ctor_field {
+        return Ok(SlotOutcome::CtorField(fields, deps));
+    }
+    if active_struct_schema {
+        return Ok(SlotOutcome::StructSchema);
+    }
+    if let Some((fty, deps)) = active_struct_field {
+        return Ok(SlotOutcome::StructField(fty, deps));
     }
     if !active_layers.is_empty() {
         let ct = contract.unwrap_or(Term::Type(0));
-        return Ok(SlotResolution::Term(PendingTermSlot {
+        return Ok(SlotOutcome::Term(PendingTermSlot {
             contract: ct,
             layers: active_layers,
             contract_replaced,
         }));
     }
     let ct = contract.ok_or_else(|| ObjError::OverrideUndefined(path.clone()))?;
-    Ok(SlotResolution::Abstract(ct))
+    Ok(SlotOutcome::Abstract(ct, abstract_deps))
 }
 
-fn map_term_and_deps(
+#[allow(clippy::too_many_arguments)]
+fn apply_body(
+    body: &SlotBody,
+    source_spec: SpecHash,
+    layer_ct: Term,
+    uses_prior: bool,
+    active_layers: &mut Vec<PendingLayer>,
+    active_data_schema: &mut Option<TypedFieldsWithDeps>,
+    active_ctor_field: &mut Option<TypedFieldsWithDeps>,
+    active_struct_schema: &mut bool,
+    active_struct_field: &mut Option<(Term, Vec<ReadDep>)>,
+) {
+    match body {
+        SlotBody::Term { term, deps } => {
+            let layer = PendingLayer {
+                source_spec,
+                contract: layer_ct,
+                term: term.clone(),
+                deps: deps.clone(),
+                uses_prior,
+            };
+            if uses_prior {
+                active_layers.push(layer);
+            } else {
+                *active_layers = vec![layer];
+            }
+        }
+        SlotBody::DataSchema { params, deps } => {
+            *active_data_schema = Some((params.clone(), deps.clone()));
+        }
+        SlotBody::CtorField { fields, deps } => {
+            *active_ctor_field = Some((fields.clone(), deps.clone()));
+        }
+        SlotBody::StructSchema => {
+            *active_struct_schema = true;
+        }
+        SlotBody::StructField { field_ty, deps } => {
+            *active_struct_field = Some((field_ty.clone(), deps.clone()));
+        }
+    }
+}
+
+// ============================================================================
+// Phase 5: Lowering Named `:ctor`, Named `:match`, Polymorphic `:with`, & Schemas
+// ============================================================================
+
+fn lower_term(
     term: &Term,
-    deps: &[ReadDep],
-    raw_slot_path: &SlotPath,
-    mapped_slot_path: &SlotPath,
-    edge_map: &EdgeMap,
-) -> Result<(Term, Vec<ReadDep>), ObjError> {
-    if edge_map.is_identity() {
-        return Ok((term.clone(), deps.to_vec()));
-    }
-    let mut rewrites = BTreeMap::new();
-    let mut mapped_deps = Vec::with_capacity(deps.len());
-    for d in deps {
-        let new_dep = d
-            .map_edge(edge_map)
-            .map_err(|(is_base, f)| ObjError::ForbiddenPath {
-                path: f.path,
-                matched_prefix: f.matched_prefix,
-                role: if is_base {
-                    "base-reference"
+    data_schemas: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    struct_schemas: &BTreeMap<SlotPath, ResolvedStructInfo>,
+) -> Result<Term, ObjError> {
+    match term {
+        // 1. Named `:match` sentinel: `App(Global("@match:<DataPath>"), RecordVal([("__scrut__", s), ("__motive__", m), ("arm:<Ctor>", lam_body)...]))`
+        Term::App { fun, arg } if matches!(&**fun, Term::Global(g) if g.starts_with("@match:")) => {
+            let Term::Global(g) = &**fun else {
+                unreachable!()
+            };
+            let dpath = SlotPath::from_dotted(g.strip_prefix("@match:").unwrap());
+            let Some(dinfo) = data_schemas.get(&dpath) else {
+                return Err(ObjError::NotADataSchema(dpath));
+            };
+            let Term::RecordVal(entries) = &**arg else {
+                return Err(ObjError::NotADataSchema(dpath));
+            };
+            let mut scrut: Option<Term> = None;
+            let mut motive: Option<Term> = None;
+            let mut arms: Vec<MatchArm> = Vec::new();
+            for (k, v) in entries {
+                if k == "__scrut__" {
+                    scrut = Some(lower_term(v, data_schemas, struct_schemas)?);
+                } else if k == "__motive__" {
+                    motive = Some(lower_term(v, data_schemas, struct_schemas)?);
+                } else if let Some(cname) = k.strip_prefix("arm:") {
+                    let Some(&cidx) = dinfo.ctor_index.get(cname) else {
+                        return Err(ObjError::UnknownCtor {
+                            data: dpath.clone(),
+                            ctor: cname.to_string(),
+                        });
+                    };
+                    let arity = dinfo.ctors[cidx].fields.len();
+                    let body_raw = peel_arm_lambdas(v, arity)?;
+                    let body = lower_term(&body_raw, data_schemas, struct_schemas)?;
+                    arms.push(MatchArm {
+                        ctor_idx: cidx,
+                        field_count: arity,
+                        body,
+                    });
+                }
+            }
+            arms.sort_by_key(|a| a.ctor_idx);
+            Ok(Term::Match {
+                scrutinee: Box::new(scrut.ok_or_else(|| ObjError::NotADataSchema(dpath.clone()))?),
+                ret_ty: Box::new(motive.ok_or(ObjError::NotADataSchema(dpath))?),
+                arms,
+            })
+        }
+
+        // 2. Polymorphic `:with` sentinel: `App(App(Global("@with:<StructPath>"), scrut), RecordVal(updates))`
+        Term::App { fun, arg }
+            if matches!(
+                &**fun,
+                Term::App { fun: inner, .. }
+                    if matches!(&**inner, Term::Global(g) if g.starts_with("@with:"))
+            ) =>
+        {
+            let Term::App {
+                fun: inner,
+                arg: scrut_raw,
+            } = &**fun
+            else {
+                unreachable!()
+            };
+            let Term::Global(g) = &**inner else {
+                unreachable!()
+            };
+            let spath = SlotPath::from_dotted(g.strip_prefix("@with:").unwrap());
+            let Some(sinfo) = struct_schemas.get(&spath) else {
+                return Err(ObjError::NotAStructSchema(spath));
+            };
+            let Term::RecordVal(raw_updates) = &**arg else {
+                return Err(ObjError::NotAStructSchema(spath));
+            };
+            let mut updates: BTreeMap<String, Term> = BTreeMap::new();
+            for (fname, fval) in raw_updates {
+                if !sinfo.field_set.contains(fname) {
+                    return Err(ObjError::UnknownField {
+                        schema: spath.clone(),
+                        field: fname.clone(),
+                    });
+                }
+                let lowered_val = lower_term(fval, data_schemas, struct_schemas)?;
+                updates.insert(fname.clone(), lowered_val);
+            }
+            let scrut = lower_term(scrut_raw, data_schemas, struct_schemas)?;
+            let mut out_fields = Vec::with_capacity(sinfo.fields.len());
+            for (fname, _) in &sinfo.fields {
+                if let Some(uval) = updates.get(fname) {
+                    // Shift free vars up by 1 because `Let` binds `Var(0) = scrut`.
+                    out_fields.push((fname.clone(), shift_vars(uval, 1, 0)));
                 } else {
-                    "reference"
-                },
-            })?;
-        match (d, &new_dep) {
-            (
-                ReadDep::Interface(old_p) | ReadDep::Impl(old_p),
-                ReadDep::Interface(new_p) | ReadDep::Impl(new_p),
-            ) => {
-                let old = old_p.to_dotted();
-                let new = new_p.to_dotted();
-                if old != new {
-                    rewrites.insert(old, new);
+                    out_fields.push((
+                        fname.clone(),
+                        Term::Proj {
+                            expr: Box::new(Term::Var(0)),
+                            field: fname.clone(),
+                        },
+                    ));
                 }
             }
-            (
-                ReadDep::BaseInterface(old_p) | ReadDep::BaseImpl(old_p),
-                ReadDep::BaseInterface(new_p) | ReadDep::BaseImpl(new_p),
-            ) => {
-                let old = old_p.base_symbol();
-                let new = new_p.base_symbol();
-                if old != new {
-                    rewrites.insert(old, new);
+            Ok(Term::let_in(
+                Usage::Many,
+                Term::RecordTy(sinfo.fields.clone()),
+                scrut,
+                Term::RecordVal(out_fields),
+            ))
+        }
+
+        // 3. Named constructor application: `Term::Ctor { data_name: "<DataPath>::<CtorName>", ctor_idx: usize::MAX, .. }`
+        Term::Ctor {
+            data_name,
+            ctor_idx,
+            type_args,
+            fields,
+        } => {
+            let mut l_ta = Vec::with_capacity(type_args.len());
+            for a in type_args {
+                l_ta.push(lower_term(a, data_schemas, struct_schemas)?);
+            }
+            let mut l_fields = Vec::with_capacity(fields.len());
+            for f in fields {
+                l_fields.push(lower_term(f, data_schemas, struct_schemas)?);
+            }
+            if let Some((dpart, cname)) = data_name.split_once("::") {
+                let dpath = SlotPath::from_dotted(dpart);
+                let Some(dinfo) = data_schemas.get(&dpath) else {
+                    return Err(ObjError::NotADataSchema(dpath));
+                };
+                let Some(&resolved_idx) = dinfo.ctor_index.get(cname) else {
+                    return Err(ObjError::UnknownCtor {
+                        data: dpath,
+                        ctor: cname.to_string(),
+                    });
+                };
+                Ok(Term::Ctor {
+                    data_name: dpath.to_dotted(),
+                    ctor_idx: resolved_idx,
+                    type_args: l_ta,
+                    fields: l_fields,
+                })
+            } else {
+                Ok(Term::Ctor {
+                    data_name: data_name.clone(),
+                    ctor_idx: *ctor_idx,
+                    type_args: l_ta,
+                    fields: l_fields,
+                })
+            }
+        }
+
+        // 4. Parameterized `DataSchema` type application (`App(Global(D), arg)` -> `DataTy { name: D, args }`)
+        Term::App { fun, arg } => {
+            // Check if spine head is a `DataSchema` name.
+            if let Some((dpath, mut raw_args)) = extract_data_app_spine(term, data_schemas) {
+                let mut l_args = Vec::with_capacity(raw_args.len());
+                for a in raw_args.drain(..) {
+                    l_args.push(lower_term(&a, data_schemas, struct_schemas)?);
+                }
+                return Ok(Term::DataTy {
+                    name: dpath.to_dotted(),
+                    args: l_args,
+                });
+            }
+            Ok(Term::App {
+                fun: Box::new(lower_term(fun, data_schemas, struct_schemas)?),
+                arg: Box::new(lower_term(arg, data_schemas, struct_schemas)?),
+            })
+        }
+
+        // 5. Bare schema type reference (`Global("Expr")` -> `DataTy`, `Global("Rv64State")` -> `RecordTy`)!
+        Term::Global(name) => {
+            if !is_ambient_builtin_global(name) && !name.starts_with('@') && !name.starts_with('^')
+            {
+                let sp = SlotPath::from_dotted(name);
+                if data_schemas.contains_key(&sp) {
+                    return Ok(Term::DataTy {
+                        name: sp.to_dotted(),
+                        args: Vec::new(),
+                    });
+                }
+                if let Some(sinfo) = struct_schemas.get(&sp) {
+                    return Ok(Term::RecordTy(sinfo.fields.clone()));
                 }
             }
-            _ => {}
+            Ok(term.clone())
         }
-        mapped_deps.push(new_dep);
-    }
-    // Always wire `@base.<raw_slot_path>` -> `@base.<mapped_slot_path>` (mapped via `defs`),
-    // even if `deps` omitted an explicit `BaseInterface` entry.
-    if raw_slot_path != mapped_slot_path {
-        rewrites
-            .entry(raw_slot_path.base_symbol())
-            .or_insert_with(|| mapped_slot_path.base_symbol());
-    }
-    // Enforce hard-forbid `None` rules against any direct `Term::Global` reference too!
-    check_forbidden_globals(term, edge_map)?;
-    let mapped_term = if rewrites.is_empty() {
-        term.clone()
-    } else {
-        rewrite_globals(term, &rewrites)
-    };
-    Ok((mapped_term, mapped_deps))
-}
 
-fn check_forbidden_globals(term: &Term, edge_map: &EdgeMap) -> Result<(), ObjError> {
-    if let Term::Global(name) = term {
-        if let Some(base_dotted) = name.strip_prefix("@base.") {
-            let sp = SlotPath::from_dotted(base_dotted);
-            if let Some(pfx) = edge_map.defs().explicit_forbid_match(&sp) {
-                return Err(ObjError::ForbiddenPath {
-                    path: sp,
-                    matched_prefix: pfx,
-                    role: "base-reference",
-                });
-            }
-        } else {
-            let sp = SlotPath::from_dotted(name);
-            if let Some(pfx) = edge_map.refs().explicit_forbid_match(&sp) {
-                return Err(ObjError::ForbiddenPath {
-                    path: sp,
-                    matched_prefix: pfx,
-                    role: "reference",
-                });
-            }
-        }
-        return Ok(());
-    }
-    term.try_visit_children(&mut |_, child| check_forbidden_globals(child, edge_map))
-}
-
-fn map_nested_spec(spec: &SpecNode, edge_map: &EdgeMap) -> Result<SpecNode, ObjError> {
-    if edge_map.is_identity() {
-        return Ok(spec.clone());
-    }
-    let mut out = SpecNode {
-        parents: Vec::with_capacity(spec.parents.len()),
-        clauses: spec.clauses.clone(),
-    };
-    for edge in &spec.parents {
-        match edge {
-            ParentEdge::Static {
-                spec: sh,
-                edge_map: em,
-            } => out.parents.push(ParentEdge::Static {
-                spec: *sh,
-                edge_map: em.clone(),
-            }),
-            ParentEdge::LateBound {
-                target_slot,
-                edge_map: em,
-            } => {
-                let mapped_target = edge_map.refs().apply_leaf(target_slot).map_err(|f| {
-                    ObjError::ForbiddenPath {
-                        path: f.path,
-                        matched_prefix: f.matched_prefix,
-                        role: "late-bound-parent",
+        // 6. Recurse into all other term shapes.
+        _ => {
+            let mut err: Option<ObjError> = None;
+            let res = term.map_children(&mut |_, child| {
+                if err.is_some() {
+                    return child.clone();
+                }
+                match lower_term(child, data_schemas, struct_schemas) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        err = Some(e);
+                        child.clone()
                     }
-                })?;
-                out.parents.push(ParentEdge::LateBound {
-                    target_slot: mapped_target,
-                    edge_map: em.clone(),
+                }
+            });
+            if let Some(e) = err { Err(e) } else { Ok(res) }
+        }
+    }
+}
+
+fn extract_data_app_spine(
+    term: &Term,
+    data_schemas: &BTreeMap<SlotPath, ResolvedDataInfo>,
+) -> Option<(SlotPath, Vec<Term>)> {
+    let mut args = Vec::new();
+    let mut cur = term;
+    while let Term::App { fun, arg } = cur {
+        args.push((**arg).clone());
+        cur = fun;
+    }
+    if let Term::Global(name) = cur {
+        let sp = SlotPath::from_dotted(name);
+        if let Some(info) = data_schemas.get(&sp)
+            && !info.params.is_empty()
+        {
+            args.reverse();
+            return Some((sp, args));
+        }
+    }
+    None
+}
+
+fn peel_arm_lambdas(term: &Term, arity: usize) -> Result<Term, ObjError> {
+    let mut cur = term;
+    for _ in 0..arity {
+        match cur {
+            Term::Lam { body, .. } => cur = body,
+            _ => {
+                return Err(ObjError::UnknownCtor {
+                    data: SlotPath::single("<match>"),
+                    ctor: format!("arm binder count mismatch (expected {arity} binders)"),
                 });
             }
         }
     }
-    Ok(out)
+    Ok(cur.clone())
 }
 
-fn rewrite_globals(term: &Term, rewrites: &BTreeMap<String, String>) -> Term {
-    if let Term::Global(name) = term {
-        return Term::Global(rewrites.get(name).cloned().unwrap_or_else(|| name.clone()));
-    }
-    term.map_children(&mut |_, child| rewrite_globals(child, rewrites))
-}
-
-fn apply_spec_delta(
-    target: &mut SpecNode,
-    delta: &SpecDelta,
-    edge_map: &EdgeMap,
-) -> Result<(), ObjError> {
-    if let Some(repl) = &delta.replace_parents {
-        target.parents = repl.clone();
-    }
-    if !delta.remove_parents.is_empty() {
-        target.parents.retain(|edge| match edge {
-            ParentEdge::Static { spec, .. } => !delta.remove_parents.contains(spec),
-            ParentEdge::LateBound { .. } => true,
-        });
-    }
-    for edge in &delta.add_parents {
-        let mapped_edge = match edge {
-            ParentEdge::Static { spec, edge_map: em } => ParentEdge::Static {
-                spec: *spec,
-                edge_map: em.clone(),
-            },
-            ParentEdge::LateBound {
-                target_slot,
-                edge_map: em,
-            } => {
-                let mapped_target = edge_map.refs().apply_leaf(target_slot).map_err(|f| {
-                    ObjError::ForbiddenPath {
-                        path: f.path,
-                        matched_prefix: f.matched_prefix,
-                        role: "late-bound-parent",
-                    }
-                })?;
-                ParentEdge::LateBound {
-                    target_slot: mapped_target,
-                    edge_map: em.clone(),
-                }
-            }
-        };
-        target.parents.push(mapped_edge);
-    }
-    for clause in &delta.clauses {
-        target.clauses.push(clause.clone());
-    }
-    Ok(())
-}
-
-fn topo_sort_nested(nested: &BTreeMap<SlotPath, SpecNode>) -> Result<Vec<SlotPath>, ObjError> {
-    let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
-    let mut visiting: BTreeSet<SlotPath> = BTreeSet::new();
-    let mut order = Vec::with_capacity(nested.len());
-
-    fn dfs(
-        path: &SlotPath,
-        nested: &BTreeMap<SlotPath, SpecNode>,
-        visited: &mut BTreeSet<SlotPath>,
-        visiting: &mut BTreeSet<SlotPath>,
-        order: &mut Vec<SlotPath>,
-    ) -> Result<(), ObjError> {
-        if visited.contains(path) {
-            return Ok(());
-        }
-        if !visiting.insert(path.clone()) {
-            return Err(ObjError::LateBoundParentCycle(path.clone()));
-        }
-        if let Some(spec) = nested.get(path) {
-            for edge in &spec.parents {
-                if let ParentEdge::LateBound { target_slot, .. } = edge
-                    && nested.contains_key(target_slot)
-                {
-                    dfs(target_slot, nested, visited, visiting, order)?;
-                }
-            }
-        }
-        visiting.remove(path);
-        visited.insert(path.clone());
-        order.push(path.clone());
-        Ok(())
-    }
-
-    for path in nested.keys() {
-        dfs(path, nested, &mut visited, &mut visiting, &mut order)?;
-    }
-    Ok(order)
-}
+// ============================================================================
+// Phase 6: Hashing & Layer `ImplHash` Computation
+// ============================================================================
 
 fn hash_interface(contract: &Term) -> InterfaceHash {
     let mut h = InterfaceHash::hasher();
@@ -861,189 +2505,160 @@ fn hash_interface(contract: &Term) -> InterfaceHash {
     InterfaceHash::from_digest(h.finish())
 }
 
-fn hash_nested_interface(child: &ResolvedObject) -> InterfaceHash {
-    let mut h = InterfaceHash::hasher();
-    h.write_usize(child.slots.len());
-    for (p, s) in &child.slots {
-        p.encode(&mut h);
-        h.write_digest(s.interface_hash().digest());
+fn hash_data_decl(params: &[(Usage, Term)], ctors: &[CtorDecl]) -> (InterfaceHash, ImplHash) {
+    let mut ih = InterfaceHash::hasher();
+    ih.write_u8(0xDA).write_usize(params.len());
+    for (u, ty) in params {
+        ih.write_u8(u.tag());
+        ty.encode(&mut ih);
     }
-    InterfaceHash::from_digest(h.finish())
+    ih.write_usize(ctors.len());
+    for c in ctors {
+        ih.write_str(&c.name).write_usize(c.fields.len());
+        for (u, ty) in &c.fields {
+            ih.write_u8(u.tag());
+            ty.encode(&mut ih);
+        }
+    }
+    let d = ih.finish();
+    (InterfaceHash::from_digest(d), ImplHash::from_digest(d))
+}
+
+fn hash_struct_decl(fields: &[(String, Term)]) -> (InterfaceHash, ImplHash) {
+    let mut ih = InterfaceHash::hasher();
+    ih.write_u8(0x57).write_usize(fields.len());
+    for (name, ty) in fields {
+        ih.write_str(name);
+        ty.encode(&mut ih);
+    }
+    let d = ih.finish();
+    (InterfaceHash::from_digest(d), ImplHash::from_digest(d))
 }
 
 type LayerMap = BTreeMap<SlotPath, Vec<SlotLayer>>;
 
 fn compute_layer_and_impl_hashes(
     terms: &BTreeMap<SlotPath, PendingTermSlot>,
-    nested: &BTreeMap<SlotPath, ResolvedObject>,
     iface_hashes: &BTreeMap<SlotPath, InterfaceHash>,
 ) -> Result<(LayerMap, BTreeMap<SlotPath, ImplHash>), ObjError> {
     let mut impl_out: BTreeMap<SlotPath, ImplHash> = BTreeMap::new();
     let mut layer_out: LayerMap = BTreeMap::new();
+    let mut visiting: BTreeSet<SlotPath> = BTreeSet::new();
 
-    for (p, child) in nested {
-        let mut h = ImplHash::hasher();
-        h.write_digest(child.root_spec.digest());
-        h.write_usize(child.slots.len());
-        for (sp, ss) in &child.slots {
-            sp.encode(&mut h);
-            h.write_digest(ss.interface_hash().digest());
-            if let Some(ih) = ss.impl_hash() {
-                h.write_u8(1).write_digest(ih.digest());
-            } else {
-                h.write_u8(0);
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        path: &SlotPath,
+        terms: &BTreeMap<SlotPath, PendingTermSlot>,
+        iface_hashes: &BTreeMap<SlotPath, InterfaceHash>,
+        impl_out: &mut BTreeMap<SlotPath, ImplHash>,
+        layer_out: &mut LayerMap,
+        visiting: &mut BTreeSet<SlotPath>,
+    ) -> Result<ImplHash, ObjError> {
+        if let Some(&h) = impl_out.get(path) {
+            return Ok(h);
         }
-        impl_out.insert(p.clone(), ImplHash::from_digest(h.finish()));
+        if !visiting.insert(path.clone()) {
+            return Err(ObjError::SlotDependencyCycle(path.clone()));
+        }
+
+        let slot = &terms[path];
+        let mut built_layers = Vec::with_capacity(slot.layers.len());
+        let mut prev_iface: Option<InterfaceHash> = None;
+        let mut prev_impl: Option<ImplHash> = None;
+
+        for layer in &slot.layers {
+            let layer_iface = hash_interface(&layer.contract);
+            let mut h = ImplHash::hasher();
+            h.write_digest(layer_iface.digest());
+            layer.term.encode(&mut h);
+            h.write_bool(layer.uses_prior);
+
+            let mut sorted_deps = layer.deps.clone();
+            sorted_deps.sort();
+            sorted_deps.dedup();
+            h.write_usize(sorted_deps.len());
+
+            for dep in &sorted_deps {
+                match dep {
+                    ReadDep::Interface { path: dp, .. } => {
+                        let dep_ih = iface_hashes.get(dp).copied().ok_or_else(|| {
+                            ObjError::MissingDependency {
+                                from: path.clone(),
+                                missing: dp.clone(),
+                            }
+                        })?;
+                        h.write_u8(0);
+                        dp.encode(&mut h);
+                        h.write_digest(dep_ih.digest());
+                    }
+                    ReadDep::Impl { path: dp, .. } => {
+                        let dep_mh = if let Some(&cached) = impl_out.get(dp) {
+                            cached
+                        } else if terms.contains_key(dp) {
+                            visit(dp, terms, iface_hashes, impl_out, layer_out, visiting)?
+                        } else if let Some(&ih) = iface_hashes.get(dp) {
+                            ImplHash::from_digest(ih.digest())
+                        } else {
+                            return Err(ObjError::MissingDependency {
+                                from: path.clone(),
+                                missing: dp.clone(),
+                            });
+                        };
+                        h.write_u8(1);
+                        dp.encode(&mut h);
+                        h.write_digest(dep_mh.digest());
+                    }
+                    ReadDep::PriorInterface { path: dp, .. } => {
+                        let Some(pih) = prev_iface else {
+                            return Err(ObjError::PriorUndefined(dp.clone()));
+                        };
+                        h.write_u8(2);
+                        dp.encode(&mut h);
+                        h.write_digest(pih.digest());
+                    }
+                    ReadDep::PriorImpl { path: dp, .. } => {
+                        let Some(pmh) = prev_impl else {
+                            return Err(ObjError::PriorUndefined(dp.clone()));
+                        };
+                        h.write_u8(3);
+                        dp.encode(&mut h);
+                        h.write_digest(pmh.digest());
+                    }
+                }
+            }
+
+            let layer_impl = ImplHash::from_digest(h.finish());
+            built_layers.push(SlotLayer {
+                source_spec: layer.source_spec,
+                contract: layer.contract.clone(),
+                term: layer.term.clone(),
+                deps: sorted_deps,
+                uses_prior: layer.uses_prior,
+                interface_hash: layer_iface,
+                impl_hash: layer_impl,
+            });
+            prev_iface = Some(layer_iface);
+            prev_impl = Some(layer_impl);
+        }
+
+        visiting.remove(path);
+        let final_impl = prev_impl.expect("at least one layer");
+        layer_out.insert(path.clone(), built_layers);
+        impl_out.insert(path.clone(), final_impl);
+        Ok(final_impl)
     }
 
-    let mut visiting: BTreeSet<SlotPath> = BTreeSet::new();
-    for p in terms.keys() {
-        compute_term_layers(
-            p,
+    let keys: Vec<SlotPath> = terms.keys().cloned().collect();
+    for p in keys {
+        visit(
+            &p,
             terms,
             iface_hashes,
-            &mut layer_out,
             &mut impl_out,
+            &mut layer_out,
             &mut visiting,
         )?;
     }
+
     Ok((layer_out, impl_out))
-}
-
-fn compute_term_layers(
-    path: &SlotPath,
-    terms: &BTreeMap<SlotPath, PendingTermSlot>,
-    iface_hashes: &BTreeMap<SlotPath, InterfaceHash>,
-    layer_out: &mut LayerMap,
-    impl_out: &mut BTreeMap<SlotPath, ImplHash>,
-    visiting: &mut BTreeSet<SlotPath>,
-) -> Result<ImplHash, ObjError> {
-    if let Some(&cached) = impl_out.get(path) {
-        return Ok(cached);
-    }
-    if !visiting.insert(path.clone()) {
-        return Err(ObjError::SlotDependencyCycle(path.clone()));
-    }
-
-    let slot = &terms[path];
-    let mut built_layers: Vec<SlotLayer> = Vec::with_capacity(slot.layers.len());
-    // Compute each layer's `impl_hash` independently so cooperative layers cache per-layer!
-    // Simultaneously compute the whole-slot `impl_hash` (combining all layer hashes so
-    // `ReadDep::Impl` consumers see changes in any layer).
-    let mut slot_impl_h = ImplHash::hasher();
-    slot_impl_h.write_usize(slot.layers.len());
-
-    for (idx, pending) in slot.layers.iter().enumerate() {
-        let layer_iface = hash_interface(&pending.contract);
-        let mut sorted_deps = pending.deps.clone();
-        sorted_deps.sort();
-        sorted_deps.dedup();
-
-        let mut lh = ImplHash::hasher();
-        pending.contract.encode(&mut lh);
-        pending.term.encode(&mut lh);
-        lh.write_bool(pending.uses_base);
-        lh.write_usize(sorted_deps.len());
-
-        // If `uses_base`, include the prior layer's InterfaceHash (default opaque) or
-        // ImplHash (when `ReadDep::BaseImpl` is requested).
-        if pending.uses_base && idx > 0 {
-            let prev = &built_layers[idx - 1];
-            let transparent_base = sorted_deps
-                .iter()
-                .any(|d| matches!(d, ReadDep::BaseImpl(bp) if bp == path));
-            if transparent_base {
-                lh.write_u8(1).write_digest(prev.impl_hash.digest());
-            } else {
-                lh.write_u8(0).write_digest(prev.interface_hash.digest());
-            }
-        }
-
-        for dep in &sorted_deps {
-            match dep {
-                ReadDep::Interface(dp) => {
-                    lh.write_u8(0);
-                    dp.encode(&mut lh);
-                    if let Some(&ih) = iface_hashes.get(dp) {
-                        lh.write_digest(ih.digest());
-                    }
-                }
-                ReadDep::Impl(dp) => {
-                    lh.write_u8(1);
-                    dp.encode(&mut lh);
-                    if terms.contains_key(dp) {
-                        let dep_impl = compute_term_layers(
-                            dp,
-                            terms,
-                            iface_hashes,
-                            layer_out,
-                            impl_out,
-                            visiting,
-                        )?;
-                        lh.write_digest(dep_impl.digest());
-                    } else if let Some(&cached_impl) = impl_out.get(dp) {
-                        lh.write_digest(cached_impl.digest());
-                    } else if let Some(&ih) = iface_hashes.get(dp) {
-                        lh.write_digest(ih.digest());
-                    }
-                }
-                ReadDep::BaseInterface(bp) => {
-                    lh.write_u8(2);
-                    bp.encode(&mut lh);
-                }
-                ReadDep::BaseImpl(bp) => {
-                    lh.write_u8(3);
-                    bp.encode(&mut lh);
-                }
-            }
-        }
-
-        let layer_impl = ImplHash::from_digest(lh.finish());
-        slot_impl_h.write_digest(layer_impl.digest());
-        built_layers.push(SlotLayer {
-            source_spec: pending.source_spec,
-            contract: pending.contract.clone(),
-            term: pending.term.clone(),
-            deps: pending.deps.clone(),
-            uses_base: pending.uses_base,
-            interface_hash: layer_iface,
-            impl_hash: layer_impl,
-        });
-    }
-
-    visiting.remove(path);
-    let slot_impl = ImplHash::from_digest(slot_impl_h.finish());
-    layer_out.insert(path.clone(), built_layers);
-    impl_out.insert(path.clone(), slot_impl);
-    Ok(slot_impl)
-}
-
-fn hash_data_decl(params: &[(Usage, Term)], ctors: &[CtorDecl]) -> (InterfaceHash, ImplHash) {
-    let mut ih = InterfaceHash::hasher();
-    let mut mh = ImplHash::hasher();
-    ih.write_u8(2).write_usize(params.len());
-    mh.write_u8(2).write_usize(params.len());
-    for (u, ty) in params {
-        ih.write_u8(u.tag());
-        ty.encode(&mut ih);
-        mh.write_u8(u.tag());
-        ty.encode(&mut mh);
-    }
-    ih.write_usize(ctors.len());
-    mh.write_usize(ctors.len());
-    for c in ctors {
-        ih.write_str(&c.name).write_usize(c.fields.len());
-        mh.write_str(&c.name).write_usize(c.fields.len());
-        for (u, ty) in &c.fields {
-            ih.write_u8(u.tag());
-            ty.encode(&mut ih);
-            mh.write_u8(u.tag());
-            ty.encode(&mut mh);
-        }
-    }
-    (
-        InterfaceHash::from_digest(ih.finish()),
-        ImplHash::from_digest(mh.finish()),
-    )
 }

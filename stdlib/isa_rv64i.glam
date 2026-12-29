@@ -1,470 +1,391 @@
 ; Pure-glam Linux RV64I ELF64 assembler with:
-; - Target-specific `Rv64State` (RV64I regs + SMT Array `Mem` + ghost linear `open_frames`)
-; - Single-source linear `Rv64Cursor` pairing 32-bit RV64I encoding with symbolic execution
+; - Open extensible `:struct Rv64State` (RV64I regs + SMT Array `Mem` + ghost `open_frames`)
+;   updated polymorphically via `(:with ^Rv64State $st ...)`!
+; - Single-source linear `Rv64Cursor` (`:data`) pairing 32-bit RV64I encoding with symbolic execution
 ; - Real conditional branch (`beq a0, x0, +8`) discharging a typed label contract (`L_after_guard`)
-;   on the taken edge AND refining the fall-through path condition (`a0 != 0`)!
-; - Real code-body mutants (`forget_restore_s0`, `off_by_one_add`, `leak_frame`) killed by Hoare VCs!
-(tx (author "glam-stdlib")
-    (message "Author single-source VerifiedCursor RV64I ISA with typed branch label & QF_ABV proofs")
+;   on the taken edge AND refining the fall-through path condition (`s0 != 0`)!
+; - Real code-body mutants (`forget_restore_s0`, `off_by_one_return`, `leak_frame_obligation`)
+(:tx (:author "glam-stdlib")
+     (:message "Author single-source open-schema VerifiedCursor RV64I ISA with typed branch label & QF_ABV proofs")
 
   ; Configurable ABI & arithmetic slots (1-slot downstream overrides!)
-  (introduce abi.stack_align : U64 = 16)
-  (introduce app.arg_a       : I32 = 19i32)
-  (introduce app.arg_b       : I32 = 23i32)
+  (:introduce abi.stack_align : :U64 = 16)
+  (:introduce app.arg_a       : :I32 = 19i32)
+  (:introduce app.arg_b       : :I32 = 23i32)
   ; "Hello from glam RV64I!\n" (23 bytes)
-  (introduce app.message     : Bytes = #x"48656c6c6f2066726f6d20676c616d205256363449210a")
+  (:introduce app.message     : :Bytes = #x"48656c6c6f2066726f6d20676c616d205256363449210a")
 
-  ; Pure-glam RV64I 32-bit little-endian instruction bit-encoders
-  (introduce rv64.enc_addi : (-> (w U32) (w U32) (w I32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w imm : I32))
-      (let (w uimm : U32) (and.u32 (cast.i32.u32 imm) 0xfffu32)
-        (or.u32
-          (shl.u32 uimm 20u32)
-          (or.u32 (shl.u32 rs1 15u32)
-                  (or.u32 (shl.u32 rd 7u32) 0x13u32))))))
+  ; Target-specific open RV64I machine state (fields canonically sorted by name)
+  (:struct Rv64State
+    (a0          : ^Expr)
+    (a1          : ^Expr)
+    (a2          : ^Expr)
+    (a7          : ^Expr)
+    (mem         : ^Mem)
+    (open_frames : ^Expr)
+    (ra          : ^Expr)
+    (s0          : ^Expr)
+    (sp          : ^Expr)
+    (t0          : ^Expr))
 
-  (introduce rv64.enc_add : (-> (w U32) (w U32) (w U32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w rs2 : U32))
-      (or.u32
-        (shl.u32 rs2 20u32)
-        (or.u32 (shl.u32 rs1 15u32)
-                (or.u32 (shl.u32 rd 7u32) 0x33u32)))))
+  ; Linear (`! :Bytes`) verified cursor for RV64I
+  (:data Rv64Cursor ()
+    (MkRv64Cursor (! :Bytes) ($ ^Rv64State) ($ ^PredList) ($ ^VCList)))
 
-  (introduce rv64.enc_sd : (-> (w U32) (w U32) (w I32) U32) =
-    (lam ((w rs2 : U32) (w rs1 : U32) (w imm : I32))
-      (let* ((w uimm : U32 (and.u32 (cast.i32.u32 imm) 0xfffu32))
-             (w hi   : U32 (and.u32 (shr.u32 uimm 5u32) 0x7fu32))
-             (w lo   : U32 (and.u32 uimm 0x1fu32)))
-        (or.u32
-          (shl.u32 hi 25u32)
-          (or.u32 (shl.u32 rs2 20u32)
-                  (or.u32 (shl.u32 rs1 15u32)
-                          (or.u32 (shl.u32 3u32 12u32)
-                                  (or.u32 (shl.u32 lo 7u32) 0x23u32))))))))
+  (:extend rv64
+    ; Pure-glam RV64I 32-bit little-endian instruction bit-encoders
+    (:introduce enc_addi : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let ($uimm : :U32) (:and.u32 (:cast.i32.u32 $imm) 0xfffu32)
+          (:or.u32
+            (:shl.u32 $uimm 20u32)
+            (:or.u32 (:shl.u32 $rs1 15u32)
+                     (:or.u32 (:shl.u32 $rd 7u32) 0x13u32))))))
 
-  (introduce rv64.enc_ld : (-> (w U32) (w U32) (w I32) U32) =
-    (lam ((w rd : U32) (w rs1 : U32) (w imm : I32))
-      (let (w uimm : U32) (and.u32 (cast.i32.u32 imm) 0xfffu32)
-        (or.u32
-          (shl.u32 uimm 20u32)
-          (or.u32 (shl.u32 rs1 15u32)
-                  (or.u32 (shl.u32 3u32 12u32)
-                          (or.u32 (shl.u32 rd 7u32) 0x03u32)))))))
+    (:introduce enc_add : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:or.u32
+          (:shl.u32 $rs2 20u32)
+          (:or.u32 (:shl.u32 $rs1 15u32)
+                   (:or.u32 (:shl.u32 $rd 7u32) 0x33u32)))))
 
-  (introduce rv64.enc_auipc : (-> (w U32) (w U32) U32) =
-    (lam ((w rd : U32) (w imm20 : U32))
-      (or.u32 (shl.u32 imm20 12u32)
-              (or.u32 (shl.u32 rd 7u32) 0x17u32))))
+    (:introduce enc_sd : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rs2 : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let* (($uimm : :U32 (:and.u32 (:cast.i32.u32 $imm) 0xfffu32))
+                ($hi   : :U32 (:and.u32 (:shr.u32 $uimm 5u32) 0x7fu32))
+                ($lo   : :U32 (:and.u32 $uimm 0x1fu32)))
+          (:or.u32
+            (:shl.u32 $hi 25u32)
+            (:or.u32 (:shl.u32 $rs2 20u32)
+                     (:or.u32 (:shl.u32 $rs1 15u32)
+                              (:or.u32 (:shl.u32 3u32 12u32)
+                                       (:or.u32 (:shl.u32 $lo 7u32) 0x23u32))))))))
 
-  ; B-type `beq rs1, x0, imm13` (even byte offset in [-4096, 4094])
-  (introduce rv64.enc_beqz : (-> (w U32) (w I32) U32) =
-    (lam ((w rs1 : U32) (w imm : I32))
-      (let* ((w u     : U32 (cast.i32.u32 imm))
-             (w b12   : U32 (and.u32 (shr.u32 u 12u32) 1u32))
-             (w b10_5 : U32 (and.u32 (shr.u32 u 5u32) 0x3fu32))
-             (w b4_1  : U32 (and.u32 (shr.u32 u 1u32) 0xfu32))
-             (w b11   : U32 (and.u32 (shr.u32 u 11u32) 1u32)))
-        (or.u32 (shl.u32 b12 31u32)
-          (or.u32 (shl.u32 b10_5 25u32)
-            (or.u32 (shl.u32 rs1 15u32)
-              (or.u32 (shl.u32 b4_1 8u32)
-                (or.u32 (shl.u32 b11 7u32) 0x63u32))))))))
+    (:introduce enc_ld : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let ($uimm : :U32) (:and.u32 (:cast.i32.u32 $imm) 0xfffu32)
+          (:or.u32
+            (:shl.u32 $uimm 20u32)
+            (:or.u32 (:shl.u32 $rs1 15u32)
+                     (:or.u32 (:shl.u32 3u32 12u32)
+                              (:or.u32 (:shl.u32 $rd 7u32) 0x03u32)))))))
 
-  (introduce rv64.enc_ecall : U32 = 0x00000073u32)
+    (:introduce enc_auipc : (:-> ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($imm20 : :U32))
+        (:or.u32 (:shl.u32 $imm20 12u32)
+                 (:or.u32 (:shl.u32 $rd 7u32) 0x17u32))))
 
-  ; Target-specific RV64I machine state (physical ABI regs + SMT Array mem + ghost `open_frames`)
-  (introduce Rv64State : (Type 0) =
-    (Record
-      (ra (Data Expr))
-      (sp (Data Expr))
-      (s0 (Data Expr))
-      (t0 (Data Expr))
-      (a0 (Data Expr))
-      (a1 (Data Expr))
-      (a2 (Data Expr))
-      (a7 (Data Expr))
-      (mem (Data Mem))
-      (open_frames (Data Expr))))
+    ; B-type `beq rs1, x0, imm13` (even byte offset in [-4096, 4094])
+    (:introduce enc_beqz : (:-> ($ :U32) ($ :I32) :U32) =
+      (:lam (($rs1 : :U32) ($imm : :I32))
+        (:let* (($u     : :U32 (:cast.i32.u32 $imm))
+                ($b12   : :U32 (:and.u32 (:shr.u32 $u 12u32) 1u32))
+                ($b10_5 : :U32 (:and.u32 (:shr.u32 $u 5u32) 0x3fu32))
+                ($b4_1  : :U32 (:and.u32 (:shr.u32 $u 1u32) 0xfu32))
+                ($b11   : :U32 (:and.u32 (:shr.u32 $u 11u32) 1u32)))
+          (:or.u32 (:shl.u32 $b12 31u32)
+            (:or.u32 (:shl.u32 $b10_5 25u32)
+              (:or.u32 (:shl.u32 $rs1 15u32)
+                (:or.u32 (:shl.u32 $b4_1 8u32)
+                  (:or.u32 (:shl.u32 $b11 7u32) 0x63u32))))))))
 
-  ; Linear (`1 Bytes`) verified cursor for RV64I
-  (data Rv64Cursor ()
-    (MkRv64Cursor
-      (1 Bytes)
-      (w (Record
-           (ra (Data Expr))
-           (sp (Data Expr))
-           (s0 (Data Expr))
-           (t0 (Data Expr))
-           (a0 (Data Expr))
-           (a1 (Data Expr))
-           (a2 (Data Expr))
-           (a7 (Data Expr))
-           (mem (Data Mem))
-           (open_frames (Data Expr))))
-      (w (Data PredList))
-      (w (Data VCList))))
+    (:introduce enc_ecall : :U32 = 0x00000073u32)
 
-  (introduce rv64.init_cursor : (Data Rv64Cursor) =
-    (ctor Rv64Cursor 0 ()
-      #x""
-      (record
-        (ra (self.logic.sym "rv64.init.ra"))
-        (sp (self.logic.sym "rv64.init.sp"))
-        (s0 (self.logic.sym "rv64.init.s0"))
-        (t0 (self.logic.const 0))
-        (a0 (self.logic.sym "rv64.init.a0"))
-        (a1 (self.logic.sym "rv64.init.a1"))
-        (a2 (self.logic.sym "rv64.init.a2"))
-        (a7 (self.logic.sym "rv64.init.a7"))
-        (mem (self.logic.init_mem "rv64.init.mem"))
-        (open_frames (self.logic.const 0)))
-      (self.logic.pcons
-        (self.logic.aligned (self.logic.sym "rv64.init.sp") 16)
-        self.logic.pnil)
-      (self.logic.vcons
-        (self.logic.vc "rv64_abi_align_ge16_pow2" self.logic.pnil
-          (if (and (le.u64 16 self.abi.stack_align)
-                   (eq.u64 (and.u64 self.abi.stack_align (sub.u64 self.abi.stack_align 1)) 0))
-            self.logic.true
-            self.logic.false))
-        self.logic.vnil)))
+    (:introduce init_cursor : ^Rv64Cursor =
+      (:ctor ^Rv64Cursor.MkRv64Cursor
+        #x""
+        (:record
+          (a0 (^logic.sym "rv64.init.a0"))
+          (a1 (^logic.sym "rv64.init.a1"))
+          (a2 (^logic.sym "rv64.init.a2"))
+          (a7 (^logic.sym "rv64.init.a7"))
+          (mem (^logic.init_mem "rv64.init.mem"))
+          (open_frames (^logic.const 0))
+          (ra (^logic.sym "rv64.init.ra"))
+          (s0 (^logic.sym "rv64.init.s0"))
+          (sp (^logic.sym "rv64.init.sp"))
+          (t0 (^logic.const 0)))
+        (^logic.pcons
+          (^logic.aligned (^logic.sym "rv64.init.sp") 16)
+          ^logic.pnil)
+        (^logic.vcons
+          (^logic.vc "rv64_abi_align_ge16_pow2" ^logic.pnil
+            (:if (:and (:le.u64 16 ^abi.stack_align)
+                       (:eq.u64 (:and.u64 ^abi.stack_align (:sub.u64 ^abi.stack_align 1)) 0))
+              ^logic.true
+              ^logic.false))
+          ^logic.vnil)))
 
-  ; Single-source paired RV64I instruction emitters!
-  (introduce rv64.prologue_alloc : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (let* ((w fpos    : I32 (cast.u64.i32 self.abi.stack_align))
-                 (w fneg    : I32 (sub.i32 0i32 fpos))
-                 (w new_sp  : (Data Expr) (self.logic.sub (proj st sp) (self.logic.const self.abi.stack_align)))
-                 (w addr_ra : (Data Expr) (self.logic.add new_sp (self.logic.const 8)))
-                 (w mem1    : (Data Mem) (self.logic.store (proj st mem) addr_ra (proj st ra)))
-                 (w mem2    : (Data Mem) (self.logic.store mem1 new_sp (proj st s0))))
-            (ctor Rv64Cursor 0 ()
-              (bytes-push-u32
-                (bytes-push-u32
-                  (bytes-push-u32 buf (self.rv64.enc_addi 2u32 2u32 fneg))
-                  (self.rv64.enc_sd 1u32 2u32 8i32))
-                (self.rv64.enc_sd 8u32 2u32 0i32))
-              (record
-                (ra (proj st ra))
-                (sp new_sp)
-                (s0 (proj st s0))
-                (t0 (proj st t0))
-                (a0 (proj st a0))
-                (a1 (proj st a1))
-                (a2 (proj st a2))
-                (a7 (proj st a7))
-                (mem mem2)
-                (open_frames (self.logic.add (proj st open_frames) (self.logic.const 1))))
-              path
-              (self.logic.vcons
-                (self.logic.vc "rv64_prologue_sp_aligned16" path
-                  (self.logic.aligned new_sp 16))
-                vcs)))))))
+    ; Single-source paired RV64I instruction emitters using polymorphic `(:with ^Rv64State $st ...)`!
+    (:introduce prologue_alloc : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let* (($fpos    : :I32 (:cast.u64.i32 ^abi.stack_align))
+                    ($fneg    : :I32 (:sub.i32 0i32 $fpos))
+                    ($new_sp  : ^Expr (^logic.sub (:proj $st sp) (^logic.const ^abi.stack_align)))
+                    ($addr_ra : ^Expr (^logic.add $new_sp (^logic.const 8)))
+                    ($mem1    : ^Mem (^logic.store (:proj $st mem) $addr_ra (:proj $st ra)))
+                    ($mem2    : ^Mem (^logic.store $mem1 $new_sp (:proj $st s0))))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes-push-u32
+                  (:bytes-push-u32
+                    (:bytes-push-u32 !buf (enc_addi 2u32 2u32 $fneg))
+                    (enc_sd 1u32 2u32 8i32))
+                  (enc_sd 8u32 2u32 0i32))
+                (:with ^Rv64State $st
+                  (sp $new_sp)
+                  (mem $mem2)
+                  (open_frames (^logic.add (:proj $st open_frames) (^logic.const 1))))
+                $path
+                (^logic.vcons
+                  (^logic.vc "rv64_prologue_sp_aligned16" $path
+                    (^logic.aligned $new_sp 16))
+                  $vcs)))))))
 
-  (introduce rv64.load_args_and_add_s0 : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (let* ((w ea  : (Data Expr) (self.logic.const (cast.i32.u64 self.app.arg_a)))
-                 (w eb  : (Data Expr) (self.logic.const (cast.i32.u64 self.app.arg_b)))
-                 (w sum : (Data Expr) (self.logic.add ea eb)))
-            (ctor Rv64Cursor 0 ()
-              (bytes-push-u32
-                (bytes-push-u32
-                  (bytes-push-u32 buf (self.rv64.enc_addi 10u32 0u32 self.app.arg_a))
-                  (self.rv64.enc_addi 11u32 0u32 self.app.arg_b))
-                (self.rv64.enc_add 8u32 10u32 11u32))
-              (record
-                (ra (proj st ra))
-                (sp (proj st sp))
-                (s0 sum)
-                (t0 (proj st t0))
-                (a0 ea)
-                (a1 eb)
-                (a2 (proj st a2))
-                (a7 (proj st a7))
-                (mem (proj st mem))
-                (open_frames (proj st open_frames)))
-              path
-              vcs))))))
+    (:introduce load_args_and_add_s0 : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let* (($ea  : ^Expr (^logic.const (:cast.i32.u64 ^app.arg_a)))
+                    ($eb  : ^Expr (^logic.const (:cast.i32.u64 ^app.arg_b)))
+                    ($sum : ^Expr (^logic.add $ea $eb)))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes-push-u32
+                  (:bytes-push-u32
+                    (:bytes-push-u32 !buf (enc_addi 10u32 0u32 ^app.arg_a))
+                    (enc_addi 11u32 0u32 ^app.arg_b))
+                  (enc_add 8u32 10u32 11u32))
+                (:with ^Rv64State $st
+                  (s0 $sum)
+                  (a0 $ea)
+                  (a1 $eb))
+                $path
+                $vcs))))))
 
-  ; Typed label contract for `L_after_guard`:
-  ; requires stack aligned, 1 active linear frame, and saved `ra`/`s0` intact in memory!
-  (introduce rv64.label_after_guard_pred : (-> (w (unfold self.Rv64State)) (Data Pred)) =
-    (lam (w st : (unfold self.Rv64State))
-      (self.logic.and
-        (self.logic.aligned (proj st sp) 16)
-        (self.logic.and
-          (self.logic.eq (proj st open_frames) (self.logic.const 1))
-          (self.logic.and
-            (self.logic.eq (self.logic.select (proj st mem) (proj st sp)) (self.logic.sym "rv64.init.s0"))
-            (self.logic.eq
-              (self.logic.select (proj st mem) (self.logic.add (proj st sp) (self.logic.const 8)))
-              (self.logic.sym "rv64.init.ra")))))))
+    ; Typed label contract for `L_after_guard`:
+    ; requires stack aligned, 1 active linear frame, and saved `ra`/`s0` intact in memory!
+    (:introduce label_after_guard_pred : (:-> ($ ^Rv64State) ^Pred) =
+      (:lam ($st : ^Rv64State)
+        (^logic.and
+          (^logic.aligned (:proj $st sp) 16)
+          (^logic.and
+            (^logic.eq (:proj $st open_frames) (^logic.const 1))
+            (^logic.and
+              (^logic.eq (^logic.select (:proj $st mem) (:proj $st sp)) (^logic.sym "rv64.init.s0"))
+              (^logic.eq
+                (^logic.select (:proj $st mem) (^logic.add (:proj $st sp) (^logic.const 8)))
+                (^logic.sym "rv64.init.ra")))))))
 
-  ; Real B-type conditional branch `beqz s0, +8` to typed label `L_after_guard`:
-  ; 1. Emits real RV64I `beq s0, x0, +8` machine word,
-  ; 2. Discharges taken-edge VC `(path /\ s0 == 0) ==> P(L_after_guard)`,
-  ; 3. Refines fall-through path condition to `PCons (Ne s0 0) path`!
-  (introduce rv64.branch_beqz_s0_to_guard : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (let* ((w st_typed   : (unfold self.Rv64State) st)
-                 (w taken_path : (Data PredList)
-                   (self.logic.pcons (self.logic.eq (proj st_typed s0) (self.logic.const 0)) path)))
-            (ctor Rv64Cursor 0 ()
-              (bytes-push-u32 buf (self.rv64.enc_beqz 8u32 8i32))
-              st_typed
-              (self.logic.pcons (self.logic.ne (proj st_typed s0) (self.logic.const 0)) path)
-              (self.logic.vcons
-                (self.logic.vc "beqz_taken::L_after_guard" taken_path
-                  (self.rv64.label_after_guard_pred st_typed))
-                vcs)))))))
+    ; Real B-type conditional branch `beqz s0, +8` to typed label `L_after_guard`:
+    ; 1. Emits real RV64I `beq s0, x0, +8` machine word,
+    ; 2. Discharges taken-edge VC `(path /\ s0 == 0) ==> P(L_after_guard)`,
+    ; 3. Refines fall-through path condition to `PCons (Ne s0 0) path`!
+    (:introduce branch_beqz_s0_to_guard : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($taken_path : ^PredList)
+              (^logic.pcons (^logic.eq (:proj $st s0) (^logic.const 0)) $path)
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes-push-u32 !buf (enc_beqz 8u32 8i32))
+                $st
+                (^logic.pcons (^logic.ne (:proj $st s0) (^logic.const 0)) $path)
+                (^logic.vcons
+                  (^logic.vc "beqz_taken::L_after_guard" $taken_path
+                    (label_after_guard_pred $st))
+                  $vcs)))))))
 
-  ; Fall-through instruction `addi t0, x0, 1` (only runs when `s0 != 0`!), followed by
-  ; placing typed label `L_after_guard` (discharging fall-through VC `path ==> P(L_after_guard)`!).
-  (introduce rv64.mark_nonzero_and_define_guard : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (let (w st2 : (unfold self.Rv64State))
-            (record
-              (ra (proj st ra))
-              (sp (proj st sp))
-              (s0 (proj st s0))
-              (t0 (self.logic.const 1))
-              (a0 (proj st a0))
-              (a1 (proj st a1))
-              (a2 (proj st a2))
-              (a7 (proj st a7))
-              (mem (proj st mem))
-              (open_frames (proj st open_frames)))
-            (ctor Rv64Cursor 0 ()
-              (bytes-push-u32 buf (self.rv64.enc_addi 5u32 0u32 1i32))
-              st2
-              path
-              (self.logic.vcons
-                (self.logic.vc "fallthrough::L_after_guard" path
-                  (self.rv64.label_after_guard_pred st2))
-                vcs)))))))
+    ; Fall-through instruction `addi t0, x0, 1` (only runs when `s0 != 0`!), followed by
+    ; placing typed label `L_after_guard` (discharging fall-through VC `path ==> P(L_after_guard)`!).
+    (:introduce mark_nonzero_and_define_guard : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($st2 : ^Rv64State)
+              (:with ^Rv64State $st (t0 (^logic.const 1)))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes-push-u32 !buf (enc_addi 5u32 0u32 1i32))
+                $st2
+                $path
+                (^logic.vcons
+                  (^logic.vc "fallthrough::L_after_guard" $path
+                    (label_after_guard_pred $st2))
+                  $vcs)))))))
 
-  ; Linux RV64 SYS_write(fd=1, buf=auipc+msg_rel, len=msg_len), a7=64 (`s0` preserved!)
-  (introduce rv64.emit_write_msg : (-> (1 (Data Rv64Cursor)) (w I32) (Data Rv64Cursor)) =
-    (lam ((1 c : (Data Rv64Cursor)) (w msg_rel : I32))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (let (w msg_len : I32) (cast.u64.i32 (bytes-len self.app.message))
-            (ctor Rv64Cursor 0 ()
-              (bytes-push-u32
-                (bytes-push-u32
-                  (bytes-push-u32
-                    (bytes-push-u32
-                      (bytes-push-u32
-                        (bytes-push-u32 buf (self.rv64.enc_addi 10u32 0u32 1i32))
-                        (self.rv64.enc_auipc 11u32 0u32))
-                      (self.rv64.enc_addi 11u32 11u32 msg_rel))
-                    (self.rv64.enc_addi 12u32 0u32 msg_len))
-                  (self.rv64.enc_addi 17u32 0u32 64i32))
-                self.rv64.enc_ecall)
-              (record
-                (ra (proj st ra))
-                (sp (proj st sp))
-                (s0 (proj st s0))
-                (t0 (proj st t0))
-                (a0 (self.logic.const (bytes-len self.app.message)))
-                (a1 (self.logic.sym "rv64.rodata.msg"))
-                (a2 (self.logic.const (bytes-len self.app.message)))
-                (a7 (self.logic.const 64))
-                (mem (proj st mem))
-                (open_frames (proj st open_frames)))
-              path
-              (self.logic.vcons
-                (self.logic.vc "rv64_write_sp_aligned16" path
-                  (self.logic.aligned (proj st sp) 16))
-                vcs)))))))
+    ; Linux RV64 SYS_write(fd=1, buf=auipc+msg_rel, len=msg_len), a7=64 (`s0` preserved!)
+    (:introduce emit_write_msg : (:-> (! ^Rv64Cursor) ($ :I32) ^Rv64Cursor) =
+      (:lam ((!c : ^Rv64Cursor) ($msg_rel : :I32))
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($msg_len : :I32) (:cast.u64.i32 (:bytes-len ^app.message))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes-push-u32
+                  (:bytes-push-u32
+                    (:bytes-push-u32
+                      (:bytes-push-u32
+                        (:bytes-push-u32
+                          (:bytes-push-u32 !buf (enc_addi 10u32 0u32 1i32))
+                          (enc_auipc 11u32 0u32))
+                        (enc_addi 11u32 11u32 $msg_rel))
+                      (enc_addi 12u32 0u32 $msg_len))
+                    (enc_addi 17u32 0u32 64i32))
+                  enc_ecall)
+                (:with ^Rv64State $st
+                  (a0 (^logic.const (:bytes-len ^app.message)))
+                  (a1 (^logic.sym "rv64.rodata.msg"))
+                  (a2 (^logic.const (:bytes-len ^app.message)))
+                  (a7 (^logic.const 64)))
+                $path
+                (^logic.vcons
+                  (^logic.vc "rv64_write_sp_aligned16" $path
+                    (^logic.aligned (:proj $st sp) 16))
+                  $vcs)))))))
 
-  ; Move sum `s0 -> a0`, restore `s0` & `ra` from `mem[sp]`/`mem[sp+8]`, release stack frame!
-  (introduce rv64.move_s0_to_a0 : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (ctor Rv64Cursor 0 ()
-            (bytes-push-u32 buf (self.rv64.enc_addi 10u32 8u32 0i32))
-            (record
-              (ra (proj st ra))
-              (sp (proj st sp))
-              (s0 (proj st s0))
-              (t0 (proj st t0))
-              (a0 (proj st s0))
-              (a1 (proj st a1))
-              (a2 (proj st a2))
-              (a7 (proj st a7))
-              (mem (proj st mem))
-              (open_frames (proj st open_frames)))
-            path
-            vcs)))))
+    ; Move sum `s0 -> a0`, restore `s0` & `ra` from `mem[sp]`/`mem[sp+8]`, release stack frame!
+    (:introduce move_s0_to_a0 : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes-push-u32 !buf (enc_addi 10u32 8u32 0i32))
+              (:with ^Rv64State $st (a0 (:proj $st s0)))
+              $path
+              $vcs)))))
 
-  (introduce rv64.epilogue_restore_s0 : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (ctor Rv64Cursor 0 ()
-            (bytes-push-u32 buf (self.rv64.enc_ld 8u32 2u32 0i32))
-            (record
-              (ra (proj st ra))
-              (sp (proj st sp))
-              (s0 (self.logic.select (proj st mem) (proj st sp)))
-              (t0 (proj st t0))
-              (a0 (proj st a0))
-              (a1 (proj st a1))
-              (a2 (proj st a2))
-              (a7 (proj st a7))
-              (mem (proj st mem))
-              (open_frames (proj st open_frames)))
-            path
-            vcs)))))
+    (:introduce epilogue_restore_s0 : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes-push-u32 !buf (enc_ld 8u32 2u32 0i32))
+              (:with ^Rv64State $st
+                (s0 (^logic.select (:proj $st mem) (:proj $st sp))))
+              $path
+              $vcs)))))
 
-  (introduce rv64.epilogue_restore_ra_and_sp : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (let* ((w fpos    : I32 (cast.u64.i32 self.abi.stack_align))
-                 (w addr_ra : (Data Expr) (self.logic.add (proj st sp) (self.logic.const 8))))
-            (ctor Rv64Cursor 0 ()
-              (bytes-push-u32
-                (bytes-push-u32 buf (self.rv64.enc_ld 1u32 2u32 8i32))
-                (self.rv64.enc_addi 2u32 2u32 fpos))
-              (record
-                (ra (self.logic.select (proj st mem) addr_ra))
-                (sp (self.logic.add (proj st sp) (self.logic.const self.abi.stack_align)))
-                (s0 (proj st s0))
-                (t0 (proj st t0))
-                (a0 (proj st a0))
-                (a1 (proj st a1))
-                (a2 (proj st a2))
-                (a7 (proj st a7))
-                (mem (proj st mem))
-                (open_frames (self.logic.sub (proj st open_frames) (self.logic.const 1))))
-              path
-              vcs))))))
+    (:introduce epilogue_restore_ra_and_sp : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let* (($fpos    : :I32 (:cast.u64.i32 ^abi.stack_align))
+                    ($addr_ra : ^Expr (^logic.add (:proj $st sp) (^logic.const 8))))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes-push-u32
+                  (:bytes-push-u32 !buf (enc_ld 1u32 2u32 8i32))
+                  (enc_addi 2u32 2u32 $fpos))
+                (:with ^Rv64State $st
+                  (ra (^logic.select (:proj $st mem) $addr_ra))
+                  (sp (^logic.add (:proj $st sp) (^logic.const ^abi.stack_align)))
+                  (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
+                $path
+                $vcs))))))
 
-  ; Emit `SYS_exit` (`a7 = 93`, `ecall`) and discharge `L_exit` postcondition VCs!
-  (introduce rv64.emit_exit_and_verify : (-> (1 (Data Rv64Cursor)) (Data Rv64Cursor)) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Data Rv64Cursor)
-        (arm 0 (buf st path vcs)
-          (let (w expected_sum : (Data Expr))
-            (self.logic.add
-              (self.logic.const (cast.i32.u64 self.app.arg_a))
-              (self.logic.const (cast.i32.u64 self.app.arg_b)))
-            (ctor Rv64Cursor 0 ()
-              (bytes-push-u32
-                (bytes-push-u32 buf (self.rv64.enc_addi 17u32 0u32 93i32))
-                self.rv64.enc_ecall)
-              (record
-                (ra (proj st ra))
-                (sp (proj st sp))
-                (s0 (proj st s0))
-                (t0 (proj st t0))
-                (a0 (proj st a0))
-                (a1 (proj st a1))
-                (a2 (proj st a2))
-                (a7 (self.logic.const 93))
-                (mem (proj st mem))
-                (open_frames (proj st open_frames)))
-              path
-              (self.logic.vcons
-                (self.logic.vc "L_exit::sp_preserved" path
-                  (self.logic.eq (proj st sp) (self.logic.sym "rv64.init.sp")))
-                (self.logic.vcons
-                  (self.logic.vc "L_exit::ra_preserved" path
-                    (self.logic.eq (proj st ra) (self.logic.sym "rv64.init.ra")))
-                  (self.logic.vcons
-                    (self.logic.vc "L_exit::s0_preserved" path
-                      (self.logic.eq (proj st s0) (self.logic.sym "rv64.init.s0")))
-                    (self.logic.vcons
-                      (self.logic.vc "L_exit::linear_frames_balanced" path
-                        (self.logic.eq (proj st open_frames) (self.logic.const 0)))
-                      (self.logic.vcons
-                        (self.logic.vc "L_exit::a0_equals_sum" path
-                          (self.logic.eq (proj st a0) expected_sum))
-                        vcs)))))))))))
+    ; Emit `SYS_exit` (`a7 = 93`, `ecall`) and discharge `L_exit` postcondition VCs!
+    (:introduce emit_exit_and_verify : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($expected_sum : ^Expr)
+              (^logic.add
+                (^logic.const (:cast.i32.u64 ^app.arg_a))
+                (^logic.const (:cast.i32.u64 ^app.arg_b)))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes-push-u32
+                  (:bytes-push-u32 !buf (enc_addi 17u32 0u32 93i32))
+                  enc_ecall)
+                (:with ^Rv64State $st (a7 (^logic.const 93)))
+                $path
+                (^logic.vcons
+                  (^logic.vc "L_exit::sp_preserved" $path
+                    (^logic.eq (:proj $st sp) (^logic.sym "rv64.init.sp")))
+                  (^logic.vcons
+                    (^logic.vc "L_exit::ra_preserved" $path
+                      (^logic.eq (:proj $st ra) (^logic.sym "rv64.init.ra")))
+                    (^logic.vcons
+                      (^logic.vc "L_exit::s0_preserved" $path
+                        (^logic.eq (:proj $st s0) (^logic.sym "rv64.init.s0")))
+                      (^logic.vcons
+                        (^logic.vc "L_exit::linear_frames_balanced" $path
+                          (^logic.eq (:proj $st open_frames) (^logic.const 0)))
+                        (^logic.vcons
+                          (^logic.vc "L_exit::a0_equals_sum" $path
+                            (^logic.eq (:proj $st a0) $expected_sum))
+                          $vcs)))))))))))
 
-  ; 20-instruction single-source linear `(seq (&c : (Data Rv64Cursor)) ...)` RV64I program!
+    ; Consume linear `Rv64Cursor` ONCE into finalized `{ bytes, vcs }` artifact+proof bundle!
+    (:introduce finish : (:-> (! ^Rv64Cursor) (:Record (bytes :Bytes) (vcs ^VCList))) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor (:Record (bytes :Bytes) (vcs ^VCList))
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:record (bytes !buf) (vcs $vcs)))))))
+
+  ; 20-instruction single-source linear `(:seq (!c : ^Rv64Cursor) ...)` RV64I program!
   ; Note instruction layout: prologue(3) + add(3) + beqz(1) + addi_t0(1) = 8 insns (32 bytes);
   ; inside `emit_write_msg`: `addi a0,0,1` is #8 (off 32), `auipc a1,0` is #9 (byte offset 36)!
-  (introduce app.emit_prog : (-> (w I32) (Data Rv64Cursor)) =
-    (lam (w msg_rel : I32)
-      (let (1 c : (Data Rv64Cursor)) self.rv64.init_cursor
-        (seq (&c : (Data Rv64Cursor))
-          (self.rv64.prologue_alloc)
-          (self.rv64.load_args_and_add_s0)
-          (self.rv64.branch_beqz_s0_to_guard)
-          (self.rv64.mark_nonzero_and_define_guard)
-          (self.rv64.emit_write_msg msg_rel)
-          (self.rv64.move_s0_to_a0)
-          (self.rv64.epilogue_restore_s0)
-          (self.rv64.epilogue_restore_ra_and_sp)
-          (self.rv64.emit_exit_and_verify)))))
+  (:extend app
+    (:introduce emit_prog : (:-> ($ :I32) ^Rv64Cursor) =
+      (:lam ($msg_rel : :I32)
+        (:let (!c : ^Rv64Cursor) ^rv64.init_cursor
+          (:seq (!c : ^Rv64Cursor)
+            (^rv64.prologue_alloc)
+            (^rv64.load_args_and_add_s0)
+            (^rv64.branch_beqz_s0_to_guard)
+            (^rv64.mark_nonzero_and_define_guard)
+            (^rv64.emit_write_msg $msg_rel)
+            (^rv64.move_s0_to_a0)
+            (^rv64.epilogue_restore_s0)
+            (^rv64.epilogue_restore_ra_and_sp)
+            (^rv64.emit_exit_and_verify)))))
 
-  ; Consume linear `Rv64Cursor` ONCE into finalized `{ bytes, vcs }` artifact+proof bundle!
-  (introduce rv64.finish : (-> (1 (Data Rv64Cursor)) (Record (bytes Bytes) (vcs (Data VCList)))) =
-    (lam (1 c : (Data Rv64Cursor))
-      (match c (Record (bytes Bytes) (vcs (Data VCList)))
-        (arm 0 (buf st path vcs)
-          (record (bytes buf) (vcs vcs))))))
+    ; Automatic 2-pass layout (`auipc` sits at instruction #9 = byte offset 36) + single `app.built`!
+    (:introduce code_len : :U64 =
+      (:bytes-len (:proj (^rv64.finish (emit_prog 0i32)) bytes)))
+    (:introduce msg_rel  : :I32 = (:cast.u64.i32 (:sub.u64 code_len 36)))
+    (:introduce built    : (:Record (bytes :Bytes) (vcs ^VCList)) =
+      (^rv64.finish (emit_prog msg_rel)))
+    (:introduce code     : :Bytes = (:proj built bytes))
 
-  ; Automatic 2-pass layout (`auipc` sits at instruction #9 = byte offset 36) + single `app.built`!
-  (introduce app.code_len : U64 =
-    (bytes-len (proj (self.rv64.finish (self.app.emit_prog 0i32)) bytes)))
-  (introduce app.msg_rel  : I32 = (cast.u64.i32 (sub.u64 self.app.code_len 36)))
-  (introduce app.built    : (Record (bytes Bytes) (vcs (Data VCList))) =
-    (self.rv64.finish (self.app.emit_prog self.app.msg_rel)))
-  (introduce app.code     : Bytes = (proj self.app.built bytes))
+    ; 100% typed `VCList` projected directly from `app.built` — ZERO shadow model!
+    (:introduce META.proof.hoare : ^VCList = (:proj built vcs))
+    (:introduce META.tactic.hoare : :Str = "symbolic-qfabv-rv64i")
+
+    ; REAL code-body AND ABI/ELF mutants — explicitly scoped to exact target VCs!
+    (:introduce META.mutant.forget_restore_s0 : :Str =
+      "(:mutant (:expect-vc app.META.proof.hoare \"L_exit::s0_preserved\") (:override rv64.epilogue_restore_s0 = (:lam (!c : Rv64Cursor) !c)))")
+    (:introduce META.mutant.leak_frame_obligation : :Str =
+      "(:mutant (:expect-vc app.META.proof.hoare \"L_exit::linear_frames_balanced\") (:override rv64.epilogue_restore_ra_and_sp = (:lam (!c : Rv64Cursor) !c)))")
+    (:introduce META.mutant.off_by_one_return : :Str =
+      "(:mutant (:expect-vc app.META.proof.hoare \"L_exit::a0_equals_sum\") (:override rv64.move_s0_to_a0 = (:lam (!c : Rv64Cursor) (:match !c Rv64Cursor Rv64Cursor (:arm MkRv64Cursor (!buf $st $path $vcs) (:ctor Rv64Cursor.MkRv64Cursor (:bytes-push-u32 !buf (rv64.enc_addi 10u32 8u32 1i32)) (:with Rv64State $st (a0 (logic.add (:proj $st s0) (logic.const 1)))) $path $vcs))))))")
+    (:introduce META.mutant.unaligned_stack : :Str =
+      "(:mutant (:expect-vc app.META.proof.hoare \"rv64_abi_align_ge16_pow2\") (:override abi.stack_align = 12))")
+    (:introduce META.mutant.unaligned_elf_vaddr : :Str =
+      "(:mutant (:expect-vc elf.META.proof.layout \"elf_base_page_aligned\") (:override elf.base_vaddr = 0x400008))"))
 
   ; Fulfill inherited `std/elf64` abstract slots for EM_RISCV (243)
-  (override elf.e_machine = 243u16)
-  (override elf.payload   = (bytes-concat self.app.code self.app.message))
+  (:override elf.e_machine = 243u16)
+  (:override elf.payload   = (:bytes-concat app.code app.message))
 
   ; Live computed docs & sandboxed HTML view
-  (override META.doc.summary =
-    (str-concat
+  (:override META.doc.summary =
+    (:str-concat
       "Verified pure-glam Linux RV64I ELF64 binary (sum="
-      (str-from-u64 (cast.i32.u64 (add.i32 self.app.arg_a self.app.arg_b)))
+      (:str-from-u64 (:cast.i32.u64 (:add.i32 app.arg_a app.arg_b)))
       ", stack_align="
-      (str-from-u64 self.abi.stack_align)
+      (:str-from-u64 abi.stack_align)
       ", size="
-      (str-from-u64 self.elf.total_size)
+      (:str-from-u64 elf.total_size)
       " B)"))
-  (introduce META.doc.tags : Str = "rv64i,elf64,linux,verified,hoare,typed-vc,branch-label,pure-glam")
-  (introduce META.view.html : Str =
-    (str-concat
+  (:introduce META.doc.tags : :Str = "rv64i,elf64,linux,verified,hoare,typed-vc,branch-label,pure-glam")
+  (:introduce META.view.html : :Str =
+    (:str-concat
       "<section><h2>Pure-glam Linux RV64I ELF64 (Single-Source VerifiedCursor)</h2><ul>"
       "<li><code>e_machine = 243 (EM_RISCV)</code></li>"
-      "<li><code>abi.stack_align = " (str-from-u64 self.abi.stack_align) "</code></li>"
+      "<li><code>abi.stack_align = " (:str-from-u64 abi.stack_align) "</code></li>"
       "<li><code>app.arg_a + app.arg_b = "
-      (str-from-u64 (cast.i32.u64 (add.i32 self.app.arg_a self.app.arg_b)))
+      (:str-from-u64 (:cast.i32.u64 (:add.i32 app.arg_a app.arg_b)))
       "</code></li></ul></section>"))
 
-  ; 100% typed `(Data VCList)` projected directly from `app.built` — ZERO shadow model!
-  (introduce app.META.proof.hoare : (Data VCList) = (proj self.app.built vcs))
-  (introduce app.META.tactic.hoare : Str = "symbolic-qfabv-rv64i")
-
-  ; REAL code-body AND ABI/ELF mutants — explicitly scoped to exact target VCs (O(cone) & zero accidental kills)!
-  (introduce app.META.mutant.forget_restore_s0 : Str =
-    "(mutant (expect-vc app.META.proof.hoare \"L_exit::s0_preserved\") (override rv64.epilogue_restore_s0 = (lam (1 c : (Data Rv64Cursor)) c)))")
-  (introduce app.META.mutant.leak_frame_obligation : Str =
-    "(mutant (expect-vc app.META.proof.hoare \"L_exit::linear_frames_balanced\") (override rv64.epilogue_restore_ra_and_sp = (lam (1 c : (Data Rv64Cursor)) c)))")
-  (introduce app.META.mutant.off_by_one_return : Str =
-    "(mutant (expect-vc app.META.proof.hoare \"L_exit::a0_equals_sum\") (override rv64.move_s0_to_a0 = (lam (1 c : (Data Rv64Cursor)) (match c (Data Rv64Cursor) (arm 0 (buf st path vcs) (ctor Rv64Cursor 0 () (bytes-push-u32 buf (self.rv64.enc_addi 10u32 8u32 1i32)) (record (ra (proj st ra)) (sp (proj st sp)) (s0 (proj st s0)) (t0 (proj st t0)) (a0 (self.logic.add (proj st s0) (self.logic.const 1))) (a1 (proj st a1)) (a2 (proj st a2)) (a7 (proj st a7)) (mem (proj st mem)) (open_frames (proj st open_frames))) path vcs))))))")
-  (introduce app.META.mutant.unaligned_stack : Str =
-    "(mutant (expect-vc app.META.proof.hoare \"rv64_abi_align_ge16_pow2\") (override abi.stack_align = 12))")
-  (introduce app.META.mutant.unaligned_elf_vaddr : Str =
-    "(mutant (expect-vc elf.META.proof.layout \"elf_base_page_aligned\") (override elf.base_vaddr = 0x400008))")
-
-  (introduce META.out : Dir =
-    (dir_insert_dir dir_empty "bin"
-      (dir_insert_lazy_blob dir_empty "hello_rv64i" (lazy self.elf.binary)))))
+  (:introduce META.out : :Dir =
+    (:dir_insert_dir :dir_empty "bin"
+      (:dir_insert_lazy_blob :dir_empty "hello_rv64i" (:lazy elf.binary)))))
