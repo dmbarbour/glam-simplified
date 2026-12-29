@@ -8,11 +8,12 @@ This document captures the working foundation beneath assembly styles (such as d
 
 To keep the Trusted Computing Base (TCB) tiny while eliminating the closure/dispatch overhead and static opacity of ambient first-class monads (`Eff(\api -> ...)`), `glam` splits responsibilities across two layers:
 
-### A. Built Into the Tiny Kernel: Quantitative Type Theory (`0 / 1 / ω`)
-Every binder carries a usage multiplicity:
+### A. Built Into the Tiny Kernel: Quantitative Type Theory (`0 / 1 / ω`) + Linear vs. Unique Disciplines
+Every binder carries a usage multiplicity (`~` = `0`, `!` = `1`, `$` = `ω`), paired with object-scoped subjective opacity (`:opaque`) distinguishing two substructural disciplines:
 - **`0` (Erased)**: Types, proofs, ghost machine state, data-representation descriptors, and Hoare assertions. Guaranteed erased from runtime evaluation and emitted artifacts—formalizing *Zero Abstraction Floor* and *Proof Erasure*.
-- **`1` (Linear)**: Non-overlapping ownership. Enables zero-copy in-place mutation under the hood, disjoint cursor splitting, separation-logic resource tracking, linear label definitions, and undischarged proof obligations that cannot be silently dropped. *(Discardable resources like lazy buffers expose an explicit affine `drop` so lazy slicing can skip them; proof obligations and live label definitions withhold `drop`.)*
-- **`ω` (Unrestricted)**: Pure, copyable, content-addressed values and lazy persistent trees.
+- **`:linear` (`1`, Future-Facing Obligation / Capability)**: Opaque outside `(:extend T ...)`; must be discharged exactly once and cannot be implicitly dropped, duplicated, or frozen into `ω` (e.g., `Obligation`, `LabelDef`, frame-balance tokens). Across mutually-exclusive branches (`:if`, `:match`, or sequential `:alt`), *each* branch consumes the same outer linear obligations because at most one branch commits.
+- **`:unique` (`1`, Past-Facing No-Aliasing / In-Place Mutation)**: Opaque outside `(:extend T ...)`; statically unique ownership enabling `O(1)` alias-free in-place updates (`MutBytes`, `MutArray`, `LinearBuilder`), explicit affine `drop`, and `O(1)` zero-copy `freeze` into an immutable `ω` value. **Forbidden to capture across speculative (`:alt`) or parallel (`par_*` / `ArgMin`) forks**—preventing aliasing races and avoiding hidden COW/RC.
+- **`ω` (Unrestricted)**: Pure, copyable, content-addressed immutable values and lazy persistent trees, freely shared across `:alt` and parallel/GPU branches.
 
 ### B. Proven Concepts (Library-Defined, Runtime-Accelerated)
 Concurrency and accumulation structures are **not** hardcoded assembly primitives—they are user-extensible objects with **proven algebraic laws** whose parallel execution rules follow directly from those proofs:
@@ -26,8 +27,10 @@ Concurrency and accumulation structures are **not** hardcoded assembly primitive
    - Write-once shared regions (`Pool<K, V>` with a conflict `Top` element), sets, bags, Datalog fact tables, deterministic `argmin` parallel search reducers, and proof-obligation bags (`VCSet`) are all proven instances of this single mechanism.
 3. **Scoped Local State (`1 s : StateToken`)**
    - Private, `ST`-style in-place mutable state strictly bounded to a lexical scope, never leaking across parallel siblings.
-4. **Scoped Search / Control**
-   - Backtracking (`.alt`/`.cut`/`.fail`) and optional delimited continuations (`.shift`/`.reset`) are explicitly scoped capabilities—pay-as-you-go, never penalizing pure direct-style code outside the scope. Exhaustive parallel/GPU search stays reproducible via deterministic `argmin` monoidal reduction; time-bounded/heuristic search pins a deterministic witness/choice trace in the code DB.
+4. **Scoped Total Search & Control**
+   - Backtracking (`:alt` / `:cut` / `:fail`), scoped exception handlers, and optional delimited continuations (`:shift` / `:reset`) are **100% total** scoped capabilities (e.g., `(:search-first ...)` -> `Option A`, `(:search-best ...)` -> `Option A`, `:try`/`:catch` elaborating to second-class CPS/`Either`)—never introducing untracked divergence (`⊥`) into proofs and never penalizing pure code outside the scope.
+   - Because outer `:unique` handles cannot be captured across `:alt` or `par_*`, search branches either: (a) allocate branch-local `:unique` builders inside a bump-arena mark (`O(1)` rewind on `:fail`) and return a `Monoid` delta applied once to the outer cursor, (b) `freeze` read-only inputs to `ω` (`O(1)` zero-copy) before branching, (c) use arena-allocated persistent `ω` tries/ropes, or (d) for *sequential-only* DFS, accept an explicit `Reversible` (`checkpoint`/`restore`) trail capability statically forbidden inside parallel `ArgMin`.
+   - Exhaustive parallel/GPU search stays reproducible via deterministic `ArgMin` monoidal reduction; time-bounded/heuristic search pins a deterministic witness/choice trace in the code DB.
 5. **Exact Rationals & Acceleration Boundary**
    - Exact rational arithmetic is available at assembly time so rounding or precision loss is always explicit. Performance-critical pure reference functions (e.g., GPU search kernels, emulators, bulk generators) may be substituted by native/hardware accelerators via configuration without altering observable results.
 

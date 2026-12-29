@@ -40,9 +40,7 @@ Canonical slot keys are **pure structured paths** of non-empty segments (zero mi
 - **`prior`** refers to the immediately preceding layer of a slot—uniformly covering both C3 cooperative wrapping across ancestors **and** sequential overrides within a single object/transaction (surface syntax: `_foo`, `_a.b`).
 - **Relative lexical `depth`** (`depth = 0` = current prefix, `depth = 1` = parent `^`, `depth = k` = `k` path segments up):
   - **1 path segment = 1 `^` level, always** — ensuring `(:extend a.b ...)` and `(:extend a (:extend b ...))` have identical scoping.
-  - Inside prefix `P` of length `L`:
-    - `depth <= L` resolves internally to `P[..L - depth] ++ path` (invariant under mounting!).
-    - `depth > L` escapes the mounted spec with residual `excess = depth - L`, climbing upward from the host's mountpoint or passing through `EdgeMap::refs()`.
+  - **Strict lexical scope (`depth <= L`)**: Inside prefix `P` of length `L`, `depth <= L` resolves internally to `P[..L - depth] ++ path` *before* `EdgeMap` runs (so internal `^` links move rigidly with any mounted subtree). Reaching past a spec's own root (`depth > L`) is **forbidden** (`ExcessParentDepth`)—upholding **Inverted Access Control**: a mounted module never peeks into its host's enclosing namespace; any external host input is declared `:abstract` at `depth = 0` and wired explicitly by the client via selective-lift `EdgeMap` or a host-scoped `:extend` override.
 
 ---
 
@@ -85,3 +83,10 @@ Variant data types and structured records are **first-class prefix-objects** in 
 - **`InterfaceHash`**: Contract/type (or resolved `:data`/`:struct` schema) hash; opaque default dependency for `O(1)` incremental reuse.
 - **`ImplHash`**: Concrete body/elaboration hash; opted into via `(:unfold ...)` or checked for runtime evaluation cones (`eval_cone_hash`).
 - **Two-Mode Checking**: Contract-preserving overrides stay on the `O(1)` modular fast path; `replace` / schema changes re-check only affected dependents while preserving Absolute Control.
+
+---
+
+## 6. Subjective Abstraction, Substructural Disciplines & Second-Class Trait Bundles
+
+- **Object-Scoped Subjective Opacity**: Substructural guarantees require that consumer code cannot inspect and clone raw representations behind the producer's back. An `:opaque` `:data` or `:struct` schema (with resource discipline `:linear` for undischarged obligations or `:unique` for alias-free in-place mutation) exposes its constructors/fields **only** inside `(:extend T ...)` (methods directly extending `T`, which may expose `drop`, `clone`, or `O(1)` `freeze` -> `ω`). Outside `T`, consumers see an abstract interface unless a system-level client explicitly opts into `:unfold T` (recorded in `ReadDep::Impl` and controllable via `EdgeMap`/Inverted Access Control).
+- **Second-Class Object-Based Traits (Method Bundles)**: Algebras and capability interfaces (`Monoid`, `CommutativeMonoid`, `JoinSemilattice`, `Reversible`, `CursorOps`) are ordinary open prefix-object protocols (with `:abstract` types, methods, and `0`-erased law slots)—eliminating global coherence/orphan rules so multiple instances (e.g., `U64Sum`, `U64Prod`, `U64Max`) coexist and remain deeply overridable. Passing a trait bundle to a second-class function desugars/flattens at elaboration time into flat second-class function, type, and erased-proof parameters—zero escaping closures and zero runtime vtable overhead.

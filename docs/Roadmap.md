@@ -68,16 +68,35 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 
 ---
 
-## Phase 5 — Scale (100k+ Slots), GC, `glam fuse` & Distribution
+## Phase 4.5 — Unified Object Model, Substructural Hardening & Core Ergonomics *(In Progress)*
+> **Goal:** Solidify the object/type-theory boundary, eliminate silent semantic traps, and stress-test ergonomic dependent-type patterns before scaling to 100k+ slots and JIT/GPGPU.
+
+- **Completed:**
+  - Unified prefix-object hierarchy (`(:introduce a.b ...)` == `(:extend a (:introduce b ...))`), open extensible `:data` & `:struct` schemas with type inheritance (`ExtExpr` inheriting `^Expr`, `TracedState` inheriting `^State`), polymorphic `(:with Struct $st ...)`, non-monotonic 7th conflict lattice form (`:remove` / `:remove-tree`), `final`/`prior` + strict lexical `depth` (`^` forbidden to escape a spec's root), and context-free QTT-sigil syntax (`:kw`, `$x`, `!c`, `~p`).
+  - Name-based `VC`/`Pred`/`Expr` decoding via `ResolvedObject` (`glam-verify::vc_value`) and full migration of all 7 `stdlib/*.glam` modules.
+  - Design lock-in for subjective `:opaque` + `:linear` vs. `:unique` resource disciplines, second-class object-based trait/method bundles, bump-arena `O(1)` backtrack rewind + ping-pong loop arenas, and total type-first integer overflow semantics.
+  - Cone-of-effect stress-test gating & parallel fast gate ([`scripts/check.sh`](../scripts/check.sh), [`scripts/metrics.py`](../scripts/metrics.py), [`guardrails.toml`](../guardrails.toml)): single parallel `--lib --tests` fast pass + content-hashed source cones in `results/metrics.sqlite` cutting warm gate from `26.99s` to `~9.8s`.
+  - Multi-function QTT `0`-erased **Units-of-Measure stressor** ([`stdlib/units_stress.glam`](../stdlib/units_stress.glam), `units_of_measure_stress.rs`): 4D `(Bytes, Words, Cycles, Insns)` algebra across 9 functions, 5/5 QTT dimensional-safety mutants killed, verified `0`-erasure, and fixed dependent telescope scoping in multi-binder `:lam`/`:pi`.
+- **Up Next:**
+  - **Dependent-type & UoM ergonomics** (surfaced by `units_stress.glam`): symbolic abelian-group normalization on erased integer exponents (`0 + ~b == ~b`, `~b - ~b == 0`, commutativity), erased implicit-argument synthesis (`_`) in `glam-obj`, and ranged integers (`Range`/`Fin`).
+  - **Type-first total arithmetic & overflow discipline**: migrate primops to `:u64.add.wrap` / `:u64.add.exact` / `:u64.add.carry` / `:u64.mul.wide` / `:u64.add.opt` / total `:u64.div.*` (plus optional assembly-time exact `Int`/`Rat` and scoped total `:try`/`:catch` or indexed `:shift`/`:reset` effects).
+  - **Subjective `:opaque` + `:linear` / `:unique` enforcement & second-class trait bundles** (`Monoid`, `CommutativeMonoid`, `Reversible`, `CursorOps` flattened at elaboration time with zero global orphan rules).
+  - **Crypto-agile surface `@<alg>:<hex>` & single-hash `SpecHash` unification** (`glam-obj` `SpecHash` carrying `HashAlg` / unifying with `CasEnvelope` `ContentHash`).
+  - **Pure-`glam` library milestones**: operational AoS <-> SoA `Refines Rep Spec` column-refinement stressor; lifting multi-section `Cursor.split` + propositional Hoare splicing + `WriteOncePool` + Knaster-Tarski branch relaxation from Rust into `stdlib/*.glam`; productive codata (`CoIter F`) + scoped `:alt`/`:fail`/`:cut` + ping-pong/rewind arena runtime.
+
+---
+
+## Phase 5 — Scale (100k+ Slots), GC, `glam fuse`, LSP & Distribution
 > **Goal:** Scale `$GLAM_HOME` smoothly to whole-system assemblies and multi-machine workflows. *(Mostly autonomous.)*
 
 - True `O(change)` parent-overlay `ResolvedObject` caching in `glam-db` (benchmarked at 100k+ slots).
 - Mark-and-sweep CAS GC (`glam gc`) walking `envelope.refs` from all `refs` + pinned witnesses.
 - `glam push`, PKI-signed bundles & trusted CAs (upgrading `TrustedExternally`).
-- `glam fuse` lazy filesystem projection (read-only Merkle browsing first, then editable slot projections wired into draft transactions).
+- `glam fuse` lazy filesystem projection (read-only Merkle browsing first, then editable slot projections wired into draft transactions) and LSP / IDE projection over `$GLAM_HOME`.
 
 ---
 
 ## Phase 6 — Post-Bootstrap Hardening *(Low Priority / Long Term)*
 - Lean 4 1-to-1 formalization mirroring `glam-kernel` TCB.
+- NaN-free `F32`/`F64` (strict IEEE-754 RNE, SoA validity bitmasks, pure-`glam` transcendentals).
 - JIT / GPGPU backend for the staged evaluator (or self-hosted `glam` compiling itself) and distributed build/proof caches across machines.
