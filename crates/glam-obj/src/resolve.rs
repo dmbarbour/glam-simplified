@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use glam_hash::{ImplHash, InterfaceHash, SpecHash};
-use glam_kernel::{Term, Usage};
+use glam_kernel::{CtorDecl, Term, Usage};
 
 use crate::ObjError;
 use crate::c3::{MappedSpec, linearize};
@@ -51,6 +51,13 @@ pub enum ResolvedSlot {
         interface_hash: InterfaceHash,
         impl_hash: ImplHash,
     },
+    /// User-declared inductive `data` type registered into `glam-kernel`'s `Env` at check time.
+    DataDecl {
+        params: Vec<(Usage, Term)>,
+        ctors: Vec<CtorDecl>,
+        interface_hash: InterfaceHash,
+        impl_hash: ImplHash,
+    },
 }
 
 impl ResolvedSlot {
@@ -58,16 +65,17 @@ impl ResolvedSlot {
         match self {
             ResolvedSlot::Abstract { interface_hash, .. }
             | ResolvedSlot::Term { interface_hash, .. }
-            | ResolvedSlot::NestedObject { interface_hash, .. } => *interface_hash,
+            | ResolvedSlot::NestedObject { interface_hash, .. }
+            | ResolvedSlot::DataDecl { interface_hash, .. } => *interface_hash,
         }
     }
 
     pub fn impl_hash(&self) -> Option<ImplHash> {
         match self {
             ResolvedSlot::Abstract { .. } => None,
-            ResolvedSlot::Term { impl_hash, .. } | ResolvedSlot::NestedObject { impl_hash, .. } => {
-                Some(*impl_hash)
-            }
+            ResolvedSlot::Term { impl_hash, .. }
+            | ResolvedSlot::NestedObject { impl_hash, .. }
+            | ResolvedSlot::DataDecl { impl_hash, .. } => Some(*impl_hash),
         }
     }
 
@@ -157,6 +165,9 @@ struct AppliedClause<'a> {
     kind: &'a ClauseKind,
 }
 
+/// Parameter list and constructors of a resolved `(data ...)` declaration.
+type DataDef = (Vec<(Usage, Term)>, Vec<CtorDecl>);
+
 /// Resolve an object (`root`) from `store`, returning its C3 MRO, resolved slots,
 /// two-part hashes, and any unfulfilled `abstract` slots.
 pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedObject, ObjError> {
@@ -193,10 +204,11 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         }
     }
 
-    // Phase 1: Check 6-form conflict lattice and build per-slot layer stacks or nested specs.
+    // Phase 1: Check 6-form conflict lattice and build per-slot layer stacks, nested specs, or data decls.
     let mut pending_nested: BTreeMap<SlotPath, SpecNode> = BTreeMap::new();
     let mut resolved_terms: BTreeMap<SlotPath, PendingTermSlot> = BTreeMap::new();
     let mut resolved_abstracts: BTreeMap<SlotPath, Term> = BTreeMap::new();
+    let mut resolved_data: BTreeMap<SlotPath, DataDef> = BTreeMap::new();
 
     for (path, raw_clauses) in &clauses_by_path {
         let applied: Vec<AppliedClause<'_>> = raw_clauses
@@ -217,6 +229,9 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             }
             SlotResolution::Nested(composed_spec) => {
                 pending_nested.insert(path.clone(), composed_spec);
+            }
+            SlotResolution::Data { params, ctors } => {
+                resolved_data.insert(path.clone(), (params, ctors));
             }
         }
     }
@@ -260,6 +275,12 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     }
     for (p, child) in &resolved_nested_objs {
         iface_hashes.insert(p.clone(), hash_nested_interface(child));
+    }
+    let mut data_hashes: BTreeMap<SlotPath, (InterfaceHash, ImplHash)> = BTreeMap::new();
+    for (p, (params, ctors)) in &resolved_data {
+        let (ih, mh) = hash_data_decl(params, ctors);
+        iface_hashes.insert(p.clone(), ih);
+        data_hashes.insert(p.clone(), (ih, mh));
     }
 
     let (term_layers, impl_hashes) =
@@ -312,6 +333,18 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             },
         );
     }
+    for (p, (params, ctors)) in resolved_data {
+        let (interface_hash, impl_hash) = data_hashes[&p];
+        slots.insert(
+            p,
+            ResolvedSlot::DataDecl {
+                params,
+                ctors,
+                interface_hash,
+                impl_hash,
+            },
+        );
+    }
 
     Ok(ResolvedObject {
         root_spec: root,
@@ -339,6 +372,10 @@ enum SlotResolution {
     Abstract(Term),
     Term(PendingTermSlot),
     Nested(SpecNode),
+    Data {
+        params: Vec<(Usage, Term)>,
+        ctors: Vec<CtorDecl>,
+    },
 }
 
 fn collect_ancestors(store: &SpecStore, spec: SpecHash, out: &mut HashSet<SpecHash>) {
@@ -365,6 +402,7 @@ fn resolve_single_slot_clauses(
     let mut active_layers: Vec<PendingLayer> = Vec::new();
     let mut is_default_only = false;
     let mut active_nested: Option<SpecNode> = None;
+    let mut active_data: Option<DataDef> = None;
     // Track incomparable sibling branches that supplied a non-`default` modification.
     // A non-`base` override discards any incomparable sibling (whether that sibling wrapped or replaced),
     // raising `DiamondOverrideConflict` unless explicitly resolved by `replace`.
@@ -388,7 +426,10 @@ fn resolve_single_slot_clauses(
                     contract = Some(ct.clone());
                 }
                 // `default` yields silently if a strong concrete definition already exists.
-                if (active_layers.is_empty() || is_default_only) && active_nested.is_none() {
+                if (active_layers.is_empty() || is_default_only)
+                    && active_nested.is_none()
+                    && active_data.is_none()
+                {
                     match body {
                         SlotBody::Term { term, deps } => {
                             let (mapped_term, mapped_deps) =
@@ -405,6 +446,10 @@ fn resolve_single_slot_clauses(
                         }
                         SlotBody::NestedSpec(spec) => {
                             active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
+                            is_default_only = true;
+                        }
+                        SlotBody::DataDecl { params, ctors } => {
+                            active_data = Some((params.clone(), ctors.clone()));
                             is_default_only = true;
                         }
                     }
@@ -434,10 +479,17 @@ fn resolve_single_slot_clauses(
                             uses_base: false,
                         }];
                         active_nested = None;
+                        active_data = None;
                     }
                     SlotBody::NestedSpec(spec) => {
                         active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
                         active_layers.clear();
+                        active_data = None;
+                    }
+                    SlotBody::DataDecl { params, ctors } => {
+                        active_data = Some((params.clone(), ctors.clone()));
+                        active_layers.clear();
+                        active_nested = None;
                     }
                 }
             }
@@ -499,6 +551,12 @@ fn resolve_single_slot_clauses(
                     SlotBody::NestedSpec(spec) => {
                         active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
                         active_layers.clear();
+                        active_data = None;
+                    }
+                    SlotBody::DataDecl { params, ctors } => {
+                        active_data = Some((params.clone(), ctors.clone()));
+                        active_layers.clear();
+                        active_nested = None;
                     }
                 }
             }
@@ -533,10 +591,17 @@ fn resolve_single_slot_clauses(
                             uses_base: false,
                         }];
                         active_nested = None;
+                        active_data = None;
                     }
                     SlotBody::NestedSpec(spec) => {
                         active_nested = Some(map_nested_spec(spec, cl.edge_map)?);
                         active_layers.clear();
+                        active_data = None;
+                    }
+                    SlotBody::DataDecl { params, ctors } => {
+                        active_data = Some((params.clone(), ctors.clone()));
+                        active_layers.clear();
+                        active_nested = None;
                     }
                 }
             }
@@ -551,6 +616,9 @@ fn resolve_single_slot_clauses(
         });
     }
 
+    if let Some((params, ctors)) = active_data {
+        return Ok(SlotResolution::Data { params, ctors });
+    }
     if let Some(nested) = active_nested {
         return Ok(SlotResolution::Nested(nested));
     }
@@ -949,4 +1017,33 @@ fn compute_term_layers(
     layer_out.insert(path.clone(), built_layers);
     impl_out.insert(path.clone(), slot_impl);
     Ok(slot_impl)
+}
+
+fn hash_data_decl(params: &[(Usage, Term)], ctors: &[CtorDecl]) -> (InterfaceHash, ImplHash) {
+    let mut ih = InterfaceHash::hasher();
+    let mut mh = ImplHash::hasher();
+    ih.write_u8(2).write_usize(params.len());
+    mh.write_u8(2).write_usize(params.len());
+    for (u, ty) in params {
+        ih.write_u8(u.tag());
+        ty.encode(&mut ih);
+        mh.write_u8(u.tag());
+        ty.encode(&mut mh);
+    }
+    ih.write_usize(ctors.len());
+    mh.write_usize(ctors.len());
+    for c in ctors {
+        ih.write_str(&c.name).write_usize(c.fields.len());
+        mh.write_str(&c.name).write_usize(c.fields.len());
+        for (u, ty) in &c.fields {
+            ih.write_u8(u.tag());
+            ty.encode(&mut ih);
+            mh.write_u8(u.tag());
+            ty.encode(&mut mh);
+        }
+    }
+    (
+        InterfaceHash::from_digest(ih.finish()),
+        ImplHash::from_digest(mh.finish()),
+    )
 }

@@ -15,7 +15,7 @@
 - **AI-Native Authoring & Code Database (`glam-obj`, `glam-db`, `glam-cli`):**
   - Canonical S-expression transactions (`glam tx`) and lossless projection (`glam view --src`) with named binders, linear `(seq (&c : Ty) ...)` sugar, automatic `Interface` footprints (`self.<p>`/`@base.<p>` + `(unfold ...)`), reserved `META` sandbox, and `--json` machine diagnostics.
   - Crypto-agile `CasEnvelope`s (`HashAlg::Blake3_256` + `RefIdx(u32)` indirection), two-tier SQLite WAL (`durable.sqlite` + `cache.sqlite` + `blobs/`), 3-tier multi-agent OCC (`glam land`), `glam-bundle-v1` (eager proof verification by default), and concurrent HTTP `/v1/...` + sandboxed HTML UI (`glam serve`).
-- **Dual-ISA Pure-`glam` Standard Library (`stdlib/`):** Shared [`stdlib/elf64.glam`](stdlib/elf64.glam) inherited by content hash (`SpecHash`) from both [`stdlib/isa_x86_64.glam`](stdlib/isa_x86_64.glam) (native Linux x86-64 ELF64) and [`stdlib/isa_rv64i.glam`](stdlib/isa_rv64i.glam) (Linux RV64I ELF64).
+- **Dual-ISA Pure-`glam` Standard Library (`stdlib/`):** Target-agnostic SMT-LIB2 (`QF_ABV`) Logic IR in [`stdlib/logic.glam`](stdlib/logic.glam), shared [`stdlib/elf64.glam`](stdlib/elf64.glam), and single-source linear `VerifiedCursor` targets [`stdlib/isa_x86_64.glam`](stdlib/isa_x86_64.glam) (native Linux x86-64 ELF64) and [`stdlib/isa_rv64i.glam`](stdlib/isa_rv64i.glam) (Linux RV64I ELF64 with typed branch labels & ghost frame obligations).
 
 ---
 
@@ -45,14 +45,18 @@ cargo build --release -p glam-cli
 # Assemble, verify, mutate, extract, and run a pure-glam Linux x86-64 ELF64 binary
 export GLAM_HOME=/tmp/glam-elf
 ./target/release/glam init
+./target/release/glam project new logic
+./target/release/glam tx stdlib/logic.glam --into logic/head
+LOGIC_SPEC=$(./target/release/glam query spec-hash logic/head)
 ./target/release/glam project new elf64
+./target/release/glam tx --into elf64/head -e "(add-parent @$LOGIC_SPEC)"
 ./target/release/glam tx stdlib/elf64.glam --into elf64/head
 ELF_SPEC=$(./target/release/glam query spec-hash elf64/head)
 ./target/release/glam project new hello_x86
 ./target/release/glam tx --into hello_x86/head -e "(add-parent @$ELF_SPEC)"
 ./target/release/glam tx stdlib/isa_x86_64.glam --into hello_x86/head
 ./target/release/glam verify hello_x86/head --json
-./target/release/glam mutate hello_x86/head --timeout-ms 500 --json
+./target/release/glam mutate hello_x86/head --timeout-ms 1500 --json
 ./target/release/glam extract hello_x86/head -o /tmp/glam-out
 chmod +x /tmp/glam-out/bin/hello_x86_64 && /tmp/glam-out/bin/hello_x86_64; echo "exit=$?"
 ```

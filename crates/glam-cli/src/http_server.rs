@@ -337,6 +337,9 @@ fn render_project_html(
             ResolvedSlot::NestedObject { object, .. } => {
                 ("object", format!("{} nested slots", object.slots.len()))
             }
+            ResolvedSlot::DataDecl { ctors, .. } => {
+                ("data", format!("{} constructors", ctors.len()))
+            }
         };
         let impl_s = slot
             .impl_hash()

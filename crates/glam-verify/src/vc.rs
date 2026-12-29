@@ -7,12 +7,87 @@ use std::collections::{BTreeMap, HashMap};
 use glam_eval::{CommutativeMonoid, JoinSemilattice, Monoid};
 use glam_hash::{CanonicalHasher, GoalHash};
 
-/// Symbolic 64-bit bitvector expression over machine state & abstract parameters.
+/// Symbolic 64-bit byte/word-addressed memory array (SMT-LIB2 `(Array (_ BitVec 64) (_ BitVec 64))`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SymMem {
+    /// Initial uninterpreted memory array (e.g. `"init.mem"`).
+    Init(String),
+    /// Pure functional store `(store mem addr val)`.
+    Store(Box<SymMem>, Box<SymExpr>, Box<SymExpr>),
+}
+
+impl SymMem {
+    pub fn store(mem: SymMem, addr: SymExpr, val: SymExpr) -> SymMem {
+        SymMem::Store(
+            Box::new(mem.simplify()),
+            Box::new(addr.simplify()),
+            Box::new(val.simplify()),
+        )
+    }
+
+    pub fn simplify(&self) -> SymMem {
+        match self {
+            SymMem::Init(s) => SymMem::Init(s.clone()),
+            SymMem::Store(m, a, v) => SymMem::Store(
+                Box::new(m.simplify()),
+                Box::new(a.simplify()),
+                Box::new(v.simplify()),
+            ),
+        }
+    }
+
+    pub fn instantiate(&self, bindings: &BTreeMap<String, SymExpr>) -> SymMem {
+        match self {
+            SymMem::Init(s) => SymMem::Init(s.clone()),
+            SymMem::Store(m, a, v) => SymMem::store(
+                m.instantiate(bindings),
+                a.instantiate(bindings),
+                v.instantiate(bindings),
+            ),
+        }
+    }
+
+    pub fn subst_sym(&self, sym: &str, replacement: &SymExpr) -> SymMem {
+        match self {
+            SymMem::Init(s) => SymMem::Init(s.clone()),
+            SymMem::Store(m, a, v) => SymMem::store(
+                m.subst_sym(sym, replacement),
+                a.subst_sym(sym, replacement),
+                v.subst_sym(sym, replacement),
+            ),
+        }
+    }
+
+    pub fn encode(&self, h: &mut CanonicalHasher) {
+        match self {
+            SymMem::Init(s) => {
+                h.write_u8(0).write_str(s);
+            }
+            SymMem::Store(m, a, v) => {
+                h.write_u8(1);
+                m.encode(h);
+                a.encode(h);
+                v.encode(h);
+            }
+        }
+    }
+
+    pub fn to_smt2(&self) -> String {
+        match self {
+            SymMem::Init(s) => format!("mem_{}", smt_ident(s)),
+            SymMem::Store(m, a, v) => {
+                format!("(store {} {} {})", m.to_smt2(), a.to_smt2(), v.to_smt2())
+            }
+        }
+    }
+}
+
+/// Symbolic 64-bit bitvector expression over target-agnostic symbols & memory arrays.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SymExpr {
     /// Concrete 64-bit constant.
     Const(u64),
-    /// Symbolic entry value of register `r` (e.g., `a0_in`, `sp_in`, `ra_in`, `s0_in`).
+    /// Symbolic entry value of numeric register `r` (legacy Scenario A compat).
     InitReg(u8),
     /// Symbolic parameter (e.g., `"frame_sz"`, `"stack_align"`), instantiated during Hoare splice.
     Param(String),
@@ -22,6 +97,24 @@ pub enum SymExpr {
     Add(Box<SymExpr>, Box<SymExpr>),
     /// Wrapping 64-bit subtraction `a - b (mod 2^64)`.
     Sub(Box<SymExpr>, Box<SymExpr>),
+    /// Target-agnostic symbolic 64-bit variable (e.g., `"x86.init.rsp"`, `"rv64.init.s0"`).
+    Sym(String),
+    /// Bitwise AND `bvand`.
+    And(Box<SymExpr>, Box<SymExpr>),
+    /// Bitwise OR `bvor`.
+    Or(Box<SymExpr>, Box<SymExpr>),
+    /// Bitwise XOR `bvxor`.
+    Xor(Box<SymExpr>, Box<SymExpr>),
+    /// Logical shift left `bvshl`.
+    Shl(Box<SymExpr>, Box<SymExpr>),
+    /// Logical shift right `bvlshr`.
+    LShr(Box<SymExpr>, Box<SymExpr>),
+    /// Arithmetic shift right `bvashr`.
+    AShr(Box<SymExpr>, Box<SymExpr>),
+    /// Wrapping 64-bit multiplication `bvmul`.
+    Mul(Box<SymExpr>, Box<SymExpr>),
+    /// Memory array load `(select mem addr)` with McCarthy read-over-write simplification.
+    Select(Box<SymMem>, Box<SymExpr>),
 }
 
 impl SymExpr {
@@ -33,6 +126,10 @@ impl SymExpr {
         SymExpr::Sub(Box::new(a), Box::new(b)).simplify()
     }
 
+    pub fn select(mem: SymMem, addr: SymExpr) -> SymExpr {
+        SymExpr::Select(Box::new(mem), Box::new(addr)).simplify()
+    }
+
     /// Instantiate symbolic parameters (used during out-of-order Hoare splicing!).
     pub fn instantiate(&self, bindings: &BTreeMap<String, SymExpr>) -> SymExpr {
         match self {
@@ -42,14 +139,199 @@ impl SymExpr {
                 .unwrap_or_else(|| SymExpr::Param(name.clone())),
             SymExpr::Add(a, b) => SymExpr::bv_add(a.instantiate(bindings), b.instantiate(bindings)),
             SymExpr::Sub(a, b) => SymExpr::bv_sub(a.instantiate(bindings), b.instantiate(bindings)),
+            SymExpr::And(a, b) => SymExpr::And(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            )
+            .simplify(),
+            SymExpr::Or(a, b) => SymExpr::Or(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            )
+            .simplify(),
+            SymExpr::Xor(a, b) => SymExpr::Xor(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            )
+            .simplify(),
+            SymExpr::Shl(a, b) => SymExpr::Shl(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            )
+            .simplify(),
+            SymExpr::LShr(a, b) => SymExpr::LShr(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            )
+            .simplify(),
+            SymExpr::AShr(a, b) => SymExpr::AShr(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            )
+            .simplify(),
+            SymExpr::Mul(a, b) => SymExpr::Mul(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            )
+            .simplify(),
+            SymExpr::Select(m, a) => {
+                SymExpr::select(m.instantiate(bindings), a.instantiate(bindings))
+            }
             other => other.clone(),
         }
     }
 
-    /// Canonical algebraic simplification in the ring `Z / 2^64 Z`:
-    /// flattens sums/differences into `(sorted symbolic terms, constant offset)` so
-    /// `(sp_in - 16) + 16` simplifies directly to `sp_in` (zero Transport Hell!).
+    pub fn subst_sym(&self, target: &str, replacement: &SymExpr) -> SymExpr {
+        match self {
+            SymExpr::Sym(s) if s == target => replacement.clone(),
+            SymExpr::Add(a, b) => SymExpr::bv_add(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            SymExpr::Sub(a, b) => SymExpr::bv_sub(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            SymExpr::And(a, b) => SymExpr::And(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            )
+            .simplify(),
+            SymExpr::Or(a, b) => SymExpr::Or(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            )
+            .simplify(),
+            SymExpr::Xor(a, b) => SymExpr::Xor(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            )
+            .simplify(),
+            SymExpr::Shl(a, b) => SymExpr::Shl(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            )
+            .simplify(),
+            SymExpr::LShr(a, b) => SymExpr::LShr(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            )
+            .simplify(),
+            SymExpr::AShr(a, b) => SymExpr::AShr(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            )
+            .simplify(),
+            SymExpr::Mul(a, b) => SymExpr::Mul(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            )
+            .simplify(),
+            SymExpr::Select(m, a) => SymExpr::select(
+                m.subst_sym(target, replacement),
+                a.subst_sym(target, replacement),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Canonical algebraic & McCarthy read-over-write simplification in `Z / 2^64 Z`.
     pub fn simplify(&self) -> SymExpr {
+        // First reduce non-linear bitvector & array operations bottom-up.
+        match self {
+            SymExpr::And(a, b) => {
+                let (sa, sb) = (a.simplify(), b.simplify());
+                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                    return SymExpr::Const(x & y);
+                }
+                if sa == SymExpr::Const(0) || sb == SymExpr::Const(0) {
+                    return SymExpr::Const(0);
+                }
+                if sa == sb {
+                    return sa;
+                }
+                return SymExpr::And(Box::new(sa), Box::new(sb));
+            }
+            SymExpr::Or(a, b) => {
+                let (sa, sb) = (a.simplify(), b.simplify());
+                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                    return SymExpr::Const(x | y);
+                }
+                if sa == SymExpr::Const(0) {
+                    return sb;
+                }
+                if sb == SymExpr::Const(0) {
+                    return sa;
+                }
+                if sa == sb {
+                    return sa;
+                }
+                return SymExpr::Or(Box::new(sa), Box::new(sb));
+            }
+            SymExpr::Xor(a, b) => {
+                let (sa, sb) = (a.simplify(), b.simplify());
+                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                    return SymExpr::Const(x ^ y);
+                }
+                if sa == sb {
+                    return SymExpr::Const(0);
+                }
+                if sa == SymExpr::Const(0) {
+                    return sb;
+                }
+                if sb == SymExpr::Const(0) {
+                    return sa;
+                }
+                return SymExpr::Xor(Box::new(sa), Box::new(sb));
+            }
+            SymExpr::Shl(a, b) => {
+                let (sa, sb) = (a.simplify(), b.simplify());
+                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                    return SymExpr::Const(if *y >= 64 {
+                        0
+                    } else {
+                        x.wrapping_shl(*y as u32)
+                    });
+                }
+                return SymExpr::Shl(Box::new(sa), Box::new(sb));
+            }
+            SymExpr::LShr(a, b) => {
+                let (sa, sb) = (a.simplify(), b.simplify());
+                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                    return SymExpr::Const(if *y >= 64 { 0 } else { x >> (*y as u32) });
+                }
+                return SymExpr::LShr(Box::new(sa), Box::new(sb));
+            }
+            SymExpr::AShr(a, b) => {
+                let (sa, sb) = (a.simplify(), b.simplify());
+                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                    let sh = (*y).min(63) as u32;
+                    return SymExpr::Const(((*x as i64) >> sh) as u64);
+                }
+                return SymExpr::AShr(Box::new(sa), Box::new(sb));
+            }
+            SymExpr::Mul(a, b) => {
+                let (sa, sb) = (a.simplify(), b.simplify());
+                if let (SymExpr::Const(x), SymExpr::Const(y)) = (&sa, &sb) {
+                    return SymExpr::Const(x.wrapping_mul(*y));
+                }
+                if sa == SymExpr::Const(0) || sb == SymExpr::Const(0) {
+                    return SymExpr::Const(0);
+                }
+                if sa == SymExpr::Const(1) {
+                    return sb;
+                }
+                if sb == SymExpr::Const(1) {
+                    return sa;
+                }
+                return SymExpr::Mul(Box::new(sa), Box::new(sb));
+            }
+            SymExpr::Select(m, addr) => {
+                return simplify_select(m, &addr.simplify());
+            }
+            _ => {}
+        }
+
         let mut coeffs: BTreeMap<SymAtom, i128> = BTreeMap::new();
         let mut const_acc: u64 = 0;
         collect_linear(self, 1, &mut coeffs, &mut const_acc);
@@ -88,7 +370,6 @@ impl SymExpr {
             (None, c) => SymExpr::Const(c),
             (Some(e), 0) => e,
             (Some(e), c) => {
-                // Keep small negative offsets readable as `Sub(e, k)` (e.g., `sp - 16`).
                 let signed = c as i64;
                 if signed < 0 && signed > -4096 {
                     SymExpr::Sub(Box::new(e), Box::new(SymExpr::Const((-signed) as u64)))
@@ -123,6 +404,49 @@ impl SymExpr {
                 a.encode(h);
                 b.encode(h);
             }
+            SymExpr::Sym(s) => {
+                h.write_u8(6).write_str(s);
+            }
+            SymExpr::And(a, b) => {
+                h.write_u8(7);
+                a.encode(h);
+                b.encode(h);
+            }
+            SymExpr::Or(a, b) => {
+                h.write_u8(8);
+                a.encode(h);
+                b.encode(h);
+            }
+            SymExpr::Xor(a, b) => {
+                h.write_u8(9);
+                a.encode(h);
+                b.encode(h);
+            }
+            SymExpr::Shl(a, b) => {
+                h.write_u8(10);
+                a.encode(h);
+                b.encode(h);
+            }
+            SymExpr::LShr(a, b) => {
+                h.write_u8(11);
+                a.encode(h);
+                b.encode(h);
+            }
+            SymExpr::AShr(a, b) => {
+                h.write_u8(12);
+                a.encode(h);
+                b.encode(h);
+            }
+            SymExpr::Mul(a, b) => {
+                h.write_u8(13);
+                a.encode(h);
+                b.encode(h);
+            }
+            SymExpr::Select(m, a) => {
+                h.write_u8(14);
+                m.encode(h);
+                a.encode(h);
+            }
         }
     }
 
@@ -131,12 +455,60 @@ impl SymExpr {
         match self {
             SymExpr::Const(v) => format!("(_ bv{v} 64)"),
             SymExpr::InitReg(r) => format!("init_x{r}"),
-            SymExpr::Param(s) => format!("param_{s}"),
+            SymExpr::Param(s) => format!("param_{}", smt_ident(s)),
             SymExpr::PoolAddr(k) => format!("pool_{k}"),
             SymExpr::Add(a, b) => format!("(bvadd {} {})", a.to_smt2(), b.to_smt2()),
             SymExpr::Sub(a, b) => format!("(bvsub {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::Sym(s) => format!("sym_{}", smt_ident(s)),
+            SymExpr::And(a, b) => format!("(bvand {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::Or(a, b) => format!("(bvor {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::Xor(a, b) => format!("(bvxor {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::Shl(a, b) => format!("(bvshl {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::LShr(a, b) => format!("(bvlshr {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::AShr(a, b) => format!("(bvashr {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::Mul(a, b) => format!("(bvmul {} {})", a.to_smt2(), b.to_smt2()),
+            SymExpr::Select(m, a) => format!("(select {} {})", m.to_smt2(), a.to_smt2()),
         }
     }
+}
+
+/// McCarthy read-over-write simplification for `(select mem addr)`:
+/// - `select(store(m, a, v), b)` -> `v` when `a - b == 0`
+/// - `select(store(m, a, v), b)` -> `select(m, b)` when `a - b == Const(k)` with `k != 0` (disjoint slots!)
+fn simplify_select(mem: &SymMem, addr: &SymExpr) -> SymExpr {
+    match mem {
+        SymMem::Init(s) => {
+            SymExpr::Select(Box::new(SymMem::Init(s.clone())), Box::new(addr.clone()))
+        }
+        SymMem::Store(inner, store_addr, val) => {
+            let sa = store_addr.simplify();
+            let diff = SymExpr::bv_sub(sa.clone(), addr.clone()).simplify();
+            match diff {
+                SymExpr::Const(0) => val.simplify(),
+                SymExpr::Const(_) => simplify_select(inner, addr),
+                _ => SymExpr::Select(
+                    Box::new(SymMem::Store(
+                        Box::new(inner.simplify()),
+                        Box::new(sa),
+                        Box::new(val.simplify()),
+                    )),
+                    Box::new(addr.clone()),
+                ),
+            }
+        }
+    }
+}
+
+fn smt_ident(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -144,6 +516,8 @@ enum SymAtom {
     InitReg(u8),
     Param(String),
     PoolAddr(u64),
+    Sym(String),
+    Opaque(SymExpr),
 }
 
 impl SymAtom {
@@ -152,6 +526,8 @@ impl SymAtom {
             SymAtom::InitReg(r) => SymExpr::InitReg(r),
             SymAtom::Param(s) => SymExpr::Param(s),
             SymAtom::PoolAddr(k) => SymExpr::PoolAddr(k),
+            SymAtom::Sym(s) => SymExpr::Sym(s),
+            SymAtom::Opaque(e) => e,
         }
     }
 }
@@ -179,6 +555,9 @@ fn collect_linear(
         SymExpr::PoolAddr(k) => {
             *coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0) += sign;
         }
+        SymExpr::Sym(s) => {
+            *coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0) += sign;
+        }
         SymExpr::Add(a, b) => {
             collect_linear(a, sign, coeffs, const_acc);
             collect_linear(b, sign, coeffs, const_acc);
@@ -187,10 +566,22 @@ fn collect_linear(
             collect_linear(a, sign, coeffs, const_acc);
             collect_linear(b, -sign, coeffs, const_acc);
         }
+        other => {
+            let simp = other.simplify();
+            if let SymExpr::Const(v) = simp {
+                if sign > 0 {
+                    *const_acc = const_acc.wrapping_add(v);
+                } else {
+                    *const_acc = const_acc.wrapping_sub(v);
+                }
+            } else {
+                *coeffs.entry(SymAtom::Opaque(simp)).or_insert(0) += sign;
+            }
+        }
     }
 }
 
-/// First-order machine-state predicate (erased `0` at runtime).
+/// First-order machine-state predicate (SMT-LIB2 `QF_ABV` aligned, erased `0` at runtime).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Pred {
     True,
@@ -200,6 +591,13 @@ pub enum Pred {
     /// `expr % align == 0` (where `align` is a power of two).
     Aligned(SymExpr, u64),
     And(Vec<Pred>),
+    ULt(SymExpr, SymExpr),
+    ULe(SymExpr, SymExpr),
+    SLt(SymExpr, SymExpr),
+    SLe(SymExpr, SymExpr),
+    Not(Box<Pred>),
+    Or(Vec<Pred>),
+    Implies(Box<Pred>, Box<Pred>),
 }
 
 impl Pred {
@@ -240,6 +638,63 @@ impl Pred {
             Pred::Ne(a, b) => Pred::ne(a.instantiate(bindings), b.instantiate(bindings)),
             Pred::Aligned(e, a) => Pred::aligned(e.instantiate(bindings), *a),
             Pred::And(ps) => Pred::and(ps.iter().map(|p| p.instantiate(bindings)).collect()),
+            Pred::ULt(a, b) => Pred::ULt(a.instantiate(bindings), b.instantiate(bindings)),
+            Pred::ULe(a, b) => Pred::ULe(a.instantiate(bindings), b.instantiate(bindings)),
+            Pred::SLt(a, b) => Pred::SLt(a.instantiate(bindings), b.instantiate(bindings)),
+            Pred::SLe(a, b) => Pred::SLe(a.instantiate(bindings), b.instantiate(bindings)),
+            Pred::Not(p) => Pred::Not(Box::new(p.instantiate(bindings))),
+            Pred::Or(ps) => Pred::Or(ps.iter().map(|p| p.instantiate(bindings)).collect()),
+            Pred::Implies(a, b) => Pred::Implies(
+                Box::new(a.instantiate(bindings)),
+                Box::new(b.instantiate(bindings)),
+            ),
+        }
+    }
+
+    pub fn subst_sym(&self, target: &str, replacement: &SymExpr) -> Pred {
+        match self {
+            Pred::True => Pred::True,
+            Pred::False => Pred::False,
+            Pred::Eq(a, b) => Pred::eq(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            Pred::Ne(a, b) => Pred::ne(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            Pred::Aligned(e, a) => Pred::aligned(e.subst_sym(target, replacement), *a),
+            Pred::And(ps) => Pred::and(
+                ps.iter()
+                    .map(|p| p.subst_sym(target, replacement))
+                    .collect(),
+            ),
+            Pred::ULt(a, b) => Pred::ULt(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            Pred::ULe(a, b) => Pred::ULe(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            Pred::SLt(a, b) => Pred::SLt(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            Pred::SLe(a, b) => Pred::SLe(
+                a.subst_sym(target, replacement),
+                b.subst_sym(target, replacement),
+            ),
+            Pred::Not(p) => Pred::Not(Box::new(p.subst_sym(target, replacement))),
+            Pred::Or(ps) => Pred::Or(
+                ps.iter()
+                    .map(|p| p.subst_sym(target, replacement))
+                    .collect(),
+            ),
+            Pred::Implies(a, b) => Pred::Implies(
+                Box::new(a.subst_sym(target, replacement)),
+                Box::new(b.subst_sym(target, replacement)),
+            ),
         }
     }
 
@@ -271,6 +726,41 @@ impl Pred {
                     p.encode(h);
                 }
             }
+            Pred::ULt(a, b) => {
+                h.write_u8(6);
+                a.encode(h);
+                b.encode(h);
+            }
+            Pred::ULe(a, b) => {
+                h.write_u8(7);
+                a.encode(h);
+                b.encode(h);
+            }
+            Pred::SLt(a, b) => {
+                h.write_u8(8);
+                a.encode(h);
+                b.encode(h);
+            }
+            Pred::SLe(a, b) => {
+                h.write_u8(9);
+                a.encode(h);
+                b.encode(h);
+            }
+            Pred::Not(p) => {
+                h.write_u8(10);
+                p.encode(h);
+            }
+            Pred::Or(ps) => {
+                h.write_u8(11).write_usize(ps.len());
+                for p in ps {
+                    p.encode(h);
+                }
+            }
+            Pred::Implies(a, b) => {
+                h.write_u8(12);
+                a.encode(h);
+                b.encode(h);
+            }
         }
     }
 
@@ -285,9 +775,25 @@ impl Pred {
                 format!("(= (bvand {} (_ bv{mask} 64)) (_ bv0 64))", e.to_smt2())
             }
             Pred::And(ps) => {
+                if ps.is_empty() {
+                    return "true".into();
+                }
                 let parts: Vec<String> = ps.iter().map(Pred::to_smt2).collect();
                 format!("(and {})", parts.join(" "))
             }
+            Pred::ULt(a, b) => format!("(bvult {} {})", a.to_smt2(), b.to_smt2()),
+            Pred::ULe(a, b) => format!("(bvule {} {})", a.to_smt2(), b.to_smt2()),
+            Pred::SLt(a, b) => format!("(bvslt {} {})", a.to_smt2(), b.to_smt2()),
+            Pred::SLe(a, b) => format!("(bvsle {} {})", a.to_smt2(), b.to_smt2()),
+            Pred::Not(p) => format!("(not {})", p.to_smt2()),
+            Pred::Or(ps) => {
+                if ps.is_empty() {
+                    return "false".into();
+                }
+                let parts: Vec<String> = ps.iter().map(Pred::to_smt2).collect();
+                format!("(or {})", parts.join(" "))
+            }
+            Pred::Implies(a, b) => format!("(=> {} {})", a.to_smt2(), b.to_smt2()),
         }
     }
 }
@@ -374,18 +880,29 @@ impl VerificationCondition {
         GoalHash::from_digest(h.finish())
     }
 
-    /// Render a complete, self-contained SMT-LIB2 `(set-logic QF_BV)` query (check-sat of `¬goal`).
+    /// Render a complete, self-contained SMT-LIB2 `(set-logic QF_BV|QF_ABV)` query (`check-sat` of `¬goal`).
     pub fn to_smt2_query(&self) -> String {
         let relevant = self.relevant_assumptions();
-        let mut vars = BTreeMap::<String, ()>::new();
+        let mut bv_vars = BTreeMap::<String, ()>::new();
+        let mut mem_vars = BTreeMap::<String, ()>::new();
         for a in &relevant {
-            collect_pred_vars(a, &mut vars);
+            collect_pred_vars_split(a, &mut bv_vars, &mut mem_vars);
         }
-        collect_pred_vars(&self.goal, &mut vars);
+        collect_pred_vars_split(&self.goal, &mut bv_vars, &mut mem_vars);
 
-        let mut s = String::from("(set-logic QF_BV)\n");
-        for v in vars.keys() {
+        let logic = if mem_vars.is_empty() {
+            "QF_BV"
+        } else {
+            "QF_ABV"
+        };
+        let mut s = format!("(set-logic {logic})\n");
+        for v in bv_vars.keys() {
             s.push_str(&format!("(declare-const {v} (_ BitVec 64))\n"));
+        }
+        for m in mem_vars.keys() {
+            s.push_str(&format!(
+                "(declare-const {m} (Array (_ BitVec 64) (_ BitVec 64)))\n"
+            ));
         }
         for a in &relevant {
             s.push_str(&format!("(assert {})\n", a.to_smt2()));
@@ -399,36 +916,92 @@ impl VerificationCondition {
 }
 
 fn collect_pred_vars(p: &Pred, out: &mut BTreeMap<String, ()>) {
+    let mut mems = BTreeMap::new();
+    collect_pred_vars_split(p, out, &mut mems);
+    out.extend(mems);
+}
+
+fn collect_pred_vars_split(
+    p: &Pred,
+    bv_out: &mut BTreeMap<String, ()>,
+    mem_out: &mut BTreeMap<String, ()>,
+) {
     match p {
         Pred::True | Pred::False => {}
-        Pred::Eq(a, b) | Pred::Ne(a, b) => {
-            collect_expr_vars(a, out);
-            collect_expr_vars(b, out);
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => {
+            collect_expr_vars(a, bv_out, mem_out);
+            collect_expr_vars(b, bv_out, mem_out);
         }
-        Pred::Aligned(e, _) => collect_expr_vars(e, out),
-        Pred::And(ps) => {
+        Pred::Aligned(e, _) => collect_expr_vars(e, bv_out, mem_out),
+        Pred::Not(sub) => collect_pred_vars_split(sub, bv_out, mem_out),
+        Pred::And(ps) | Pred::Or(ps) => {
             for sub in ps {
-                collect_pred_vars(sub, out);
+                collect_pred_vars_split(sub, bv_out, mem_out);
             }
+        }
+        Pred::Implies(a, b) => {
+            collect_pred_vars_split(a, bv_out, mem_out);
+            collect_pred_vars_split(b, bv_out, mem_out);
         }
     }
 }
 
-fn collect_expr_vars(e: &SymExpr, out: &mut BTreeMap<String, ()>) {
+fn collect_mem_vars(
+    m: &SymMem,
+    bv_out: &mut BTreeMap<String, ()>,
+    mem_out: &mut BTreeMap<String, ()>,
+) {
+    match m {
+        SymMem::Init(s) => {
+            mem_out.insert(format!("mem_{}", smt_ident(s)), ());
+        }
+        SymMem::Store(inner, a, v) => {
+            collect_mem_vars(inner, bv_out, mem_out);
+            collect_expr_vars(a, bv_out, mem_out);
+            collect_expr_vars(v, bv_out, mem_out);
+        }
+    }
+}
+
+fn collect_expr_vars(
+    e: &SymExpr,
+    bv_out: &mut BTreeMap<String, ()>,
+    mem_out: &mut BTreeMap<String, ()>,
+) {
     match e {
         SymExpr::Const(_) => {}
         SymExpr::InitReg(r) => {
-            out.insert(format!("init_x{r}"), ());
+            bv_out.insert(format!("init_x{r}"), ());
         }
         SymExpr::Param(p) => {
-            out.insert(format!("param_{p}"), ());
+            bv_out.insert(format!("param_{}", smt_ident(p)), ());
         }
         SymExpr::PoolAddr(k) => {
-            out.insert(format!("pool_{k}"), ());
+            bv_out.insert(format!("pool_{k}"), ());
         }
-        SymExpr::Add(a, b) | SymExpr::Sub(a, b) => {
-            collect_expr_vars(a, out);
-            collect_expr_vars(b, out);
+        SymExpr::Sym(s) => {
+            bv_out.insert(format!("sym_{}", smt_ident(s)), ());
+        }
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => {
+            collect_expr_vars(a, bv_out, mem_out);
+            collect_expr_vars(b, bv_out, mem_out);
+        }
+        SymExpr::Select(m, a) => {
+            collect_mem_vars(m, bv_out, mem_out);
+            collect_expr_vars(a, bv_out, mem_out);
         }
     }
 }
@@ -554,16 +1127,48 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
             trace.push("ex_falso(False)".into());
             return Ok(());
         }
-        if let Pred::Eq(l, r) = a
-            && let (SymExpr::Const(c1), SymExpr::Const(c2)) = (l.simplify(), r.simplify())
-            && c1 != c2
+        if let Pred::Eq(l, r) = a {
+            let d = SymExpr::bv_sub(l.clone(), r.clone()).simplify();
+            if let SymExpr::Const(c) = d
+                && c != 0
+            {
+                trace.push(format!("ex_falso(eq_diff={c})"));
+                return Ok(());
+            }
+            for b in assumps {
+                if let Pred::Ne(nl, nr) = b {
+                    let nd = SymExpr::bv_sub(nl.clone(), nr.clone()).simplify();
+                    let neg_nd = SymExpr::bv_sub(nr.clone(), nl.clone()).simplify();
+                    if d == nd || d == neg_nd {
+                        trace.push("ex_falso(eq_ne_conflict)".into());
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Pred::Ne(l, r) = a
+            && SymExpr::bv_sub(l.clone(), r.clone()).simplify() == SymExpr::Const(0)
         {
-            trace.push(format!("ex_falso({c1}!={c2})"));
+            trace.push("ex_falso(ne_self)".into());
             return Ok(());
         }
     }
 
-    match goal {
+    // Substitute direct `Sym(k) == rhs` equalities from assumptions into `goal` (one pass).
+    let mut rewritten_goal = goal.clone();
+    for a in assumps {
+        match a {
+            Pred::Eq(SymExpr::Sym(k), rhs) if !mentions_sym(rhs, k) => {
+                rewritten_goal = rewritten_goal.subst_sym(k, rhs);
+            }
+            Pred::Eq(lhs, SymExpr::Sym(k)) if !mentions_sym(lhs, k) => {
+                rewritten_goal = rewritten_goal.subst_sym(k, lhs);
+            }
+            _ => {}
+        }
+    }
+
+    match &rewritten_goal {
         Pred::True => {
             trace.push("trivial(True)".into());
             Ok(())
@@ -574,6 +1179,134 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
                 discharge_goal(assumps, p, trace)?;
             }
             Ok(())
+        }
+        Pred::Or(ps) => {
+            for p in ps {
+                let mut sub_trace = Vec::new();
+                if discharge_goal(assumps, p, &mut sub_trace).is_ok() {
+                    trace.extend(sub_trace);
+                    return Ok(());
+                }
+            }
+            Err(format!(
+                "no disjunct of {} could be proved",
+                rewritten_goal.to_smt2()
+            ))
+        }
+        Pred::Implies(lhs, rhs) => {
+            let mut extended = assumps.to_vec();
+            flatten_and(lhs, &mut extended);
+            discharge_goal(&extended, rhs, trace)
+        }
+        Pred::Not(inner) => match &**inner {
+            Pred::True => Err("cannot prove (not true)".into()),
+            Pred::False => {
+                trace.push("not_false".into());
+                Ok(())
+            }
+            Pred::Not(sub) => discharge_goal(assumps, sub, trace),
+            Pred::Eq(a, b) => discharge_goal(assumps, &Pred::ne(a.clone(), b.clone()), trace),
+            Pred::Ne(a, b) => discharge_goal(assumps, &Pred::eq(a.clone(), b.clone()), trace),
+            other => {
+                if assumps.iter().any(|a| a == &rewritten_goal) {
+                    trace.push("assumption_not".into());
+                    Ok(())
+                } else {
+                    Err(format!("cannot prove (not {})", other.to_smt2()))
+                }
+            }
+        },
+        Pred::ULt(a, b) => {
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (a.simplify(), b.simplify()) {
+                return if x < y {
+                    trace.push("const_ult".into());
+                    Ok(())
+                } else {
+                    Err(format!("const {x} < {y} is false"))
+                };
+            }
+            if assumps.iter().any(|p| p == &rewritten_goal) {
+                trace.push("assumption_ult".into());
+                return Ok(());
+            }
+            Err(format!(
+                "cannot prove (bvult {} {})",
+                a.to_smt2(),
+                b.to_smt2()
+            ))
+        }
+        Pred::ULe(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if sa == sb {
+                trace.push("ule_refl".into());
+                return Ok(());
+            }
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (sa, sb) {
+                return if x <= y {
+                    trace.push("const_ule".into());
+                    Ok(())
+                } else {
+                    Err(format!("const {x} <= {y} is false"))
+                };
+            }
+            if assumps.iter().any(|p| p == &rewritten_goal) {
+                trace.push("assumption_ule".into());
+                return Ok(());
+            }
+            Err(format!(
+                "cannot prove (bvule {} {})",
+                a.to_smt2(),
+                b.to_smt2()
+            ))
+        }
+        Pred::SLt(a, b) => {
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (a.simplify(), b.simplify()) {
+                return if (x as i64) < (y as i64) {
+                    trace.push("const_slt".into());
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "const {} < {} (signed) is false",
+                        x as i64, y as i64
+                    ))
+                };
+            }
+            if assumps.iter().any(|p| p == &rewritten_goal) {
+                trace.push("assumption_slt".into());
+                return Ok(());
+            }
+            Err(format!(
+                "cannot prove (bvslt {} {})",
+                a.to_smt2(),
+                b.to_smt2()
+            ))
+        }
+        Pred::SLe(a, b) => {
+            let (sa, sb) = (a.simplify(), b.simplify());
+            if sa == sb {
+                trace.push("sle_refl".into());
+                return Ok(());
+            }
+            if let (SymExpr::Const(x), SymExpr::Const(y)) = (sa, sb) {
+                return if (x as i64) <= (y as i64) {
+                    trace.push("const_sle".into());
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "const {} <= {} (signed) is false",
+                        x as i64, y as i64
+                    ))
+                };
+            }
+            if assumps.iter().any(|p| p == &rewritten_goal) {
+                trace.push("assumption_sle".into());
+                return Ok(());
+            }
+            Err(format!(
+                "cannot prove (bvsle {} {})",
+                a.to_smt2(),
+                b.to_smt2()
+            ))
         }
         Pred::Eq(lhs, rhs) => {
             let diff = SymExpr::bv_sub(lhs.clone(), rhs.clone()).simplify();
@@ -639,7 +1372,6 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
                 }
                 return Err(format!("constant {c} is not aligned to {align}"));
             }
-            // Check if `simp == base ± k` where `Aligned(base, A)` with `A >= align` and `k % align == 0`.
             for a in assumps {
                 if let Pred::Aligned(base, base_align) = a
                     && base_align.is_power_of_two()
@@ -647,8 +1379,6 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
                 {
                     let delta = SymExpr::bv_sub(simp.clone(), base.clone()).simplify();
                     if let SymExpr::Const(k) = delta {
-                        // In mod-2^64 arithmetic, `(base + k) % align == 0` iff `k % align == 0`
-                        // (since `align | 2^64` for every power-of-two `align <= 2^63`).
                         if k % align == 0 {
                             trace.push(format!(
                                 "align_preserve(base%{base_align}==0, delta%{align}==0)"
@@ -666,6 +1396,32 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
                 "cannot prove {} aligned to {align}",
                 simp.to_smt2()
             ))
+        }
+    }
+}
+
+fn mentions_sym(e: &SymExpr, target: &str) -> bool {
+    match e {
+        SymExpr::Sym(s) => s == target,
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => mentions_sym(a, target) || mentions_sym(b, target),
+        SymExpr::Select(m, a) => mentions_sym_mem(m, target) || mentions_sym(a, target),
+        _ => false,
+    }
+}
+
+fn mentions_sym_mem(m: &SymMem, target: &str) -> bool {
+    match m {
+        SymMem::Init(_) => false,
+        SymMem::Store(inner, a, v) => {
+            mentions_sym_mem(inner, target) || mentions_sym(a, target) || mentions_sym(v, target)
         }
     }
 }

@@ -132,6 +132,7 @@ version = "0.1.0"
 dependencies = [
  "glam-eval",
  "glam-hash",
+ "glam-kernel",
  "glam-obj",
 ]
 

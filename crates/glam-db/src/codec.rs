@@ -8,12 +8,12 @@ use glam_hash::{
     ArtifactHash, CasEnvelope, ContentHash, Digest, GoalHash, HashAlg, ImplHash, InterfaceHash,
     NodeKind, RefIdx, SpecHash, WireReader, WireWriter,
 };
-use glam_kernel::{IntKind, MatchArm, PrimOp, Term, Usage};
+use glam_kernel::{CtorDecl, IntKind, MatchArm, PrimOp, Term, Usage};
 use glam_obj::{
     ClauseKind, EdgeMap, ParentEdge, PathMap, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta,
     SpecNode,
 };
-use glam_verify::{Pred, SymExpr, VerificationCondition};
+use glam_verify::{Pred, SymExpr, SymMem, VerificationCondition};
 
 use crate::error::DbError;
 use crate::types::{CommitNode, FootprintSummary};
@@ -841,6 +841,21 @@ where
             w.write_u8(1);
             write_spec_node_body(w, refs, spec, lookup);
         }
+        SlotBody::DataDecl { params, ctors } => {
+            w.write_u8(2).write_u32(params.len() as u32);
+            for (u, ty) in params {
+                write_usage(w, *u);
+                write_term(w, ty);
+            }
+            w.write_u32(ctors.len() as u32);
+            for c in ctors {
+                w.write_str(&c.name).write_u32(c.fields.len() as u32);
+                for (u, ty) in &c.fields {
+                    write_usage(w, *u);
+                    write_term(w, ty);
+                }
+            }
+        }
     }
 }
 
@@ -863,6 +878,25 @@ where
             Ok(SlotBody::Term { term, deps })
         }
         1 => Ok(SlotBody::NestedSpec(read_spec_node_body(r, refs, lookup)?)),
+        2 => {
+            let plen = r.read_u32()? as usize;
+            let mut params = Vec::with_capacity(plen.min(32));
+            for _ in 0..plen {
+                params.push((read_usage(r)?, read_term(r)?));
+            }
+            let clen = r.read_u32()? as usize;
+            let mut ctors = Vec::with_capacity(clen.min(64));
+            for _ in 0..clen {
+                let name = r.read_str()?;
+                let flen = r.read_u32()? as usize;
+                let mut fields = Vec::with_capacity(flen.min(64));
+                for _ in 0..flen {
+                    fields.push((read_usage(r)?, read_term(r)?));
+                }
+                ctors.push(CtorDecl { name, fields });
+            }
+            Ok(SlotBody::DataDecl { params, ctors })
+        }
         b => Err(glam_hash::HashError::InvalidWireTag("SlotBody", b).into()),
     }
 }
@@ -1253,6 +1287,32 @@ where
     })
 }
 
+fn write_sym_mem(w: &mut WireWriter, m: &SymMem) {
+    match m {
+        SymMem::Init(s) => {
+            w.write_u8(0).write_str(s);
+        }
+        SymMem::Store(inner, a, v) => {
+            w.write_u8(1);
+            write_sym_mem(w, inner);
+            write_sym_expr(w, a);
+            write_sym_expr(w, v);
+        }
+    }
+}
+
+fn read_sym_mem(r: &mut WireReader<'_>) -> Result<SymMem, DbError> {
+    Ok(match r.read_u8()? {
+        0 => SymMem::Init(r.read_str()?),
+        1 => SymMem::Store(
+            Box::new(read_sym_mem(r)?),
+            Box::new(read_sym_expr(r)?),
+            Box::new(read_sym_expr(r)?),
+        ),
+        b => return Err(glam_hash::HashError::InvalidWireTag("SymMem", b).into()),
+    })
+}
+
 /// Encode a `SymExpr` canonically for bundle proof re-verification.
 fn write_sym_expr(w: &mut WireWriter, e: &SymExpr) {
     match e {
@@ -1278,6 +1338,49 @@ fn write_sym_expr(w: &mut WireWriter, e: &SymExpr) {
             write_sym_expr(w, a);
             write_sym_expr(w, b);
         }
+        SymExpr::Sym(s) => {
+            w.write_u8(6).write_str(s);
+        }
+        SymExpr::And(a, b) => {
+            w.write_u8(7);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        SymExpr::Or(a, b) => {
+            w.write_u8(8);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        SymExpr::Xor(a, b) => {
+            w.write_u8(9);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        SymExpr::Shl(a, b) => {
+            w.write_u8(10);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        SymExpr::LShr(a, b) => {
+            w.write_u8(11);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        SymExpr::AShr(a, b) => {
+            w.write_u8(12);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        SymExpr::Mul(a, b) => {
+            w.write_u8(13);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        SymExpr::Select(m, a) => {
+            w.write_u8(14);
+            write_sym_mem(w, m);
+            write_sym_expr(w, a);
+        }
     }
 }
 
@@ -1289,6 +1392,15 @@ fn read_sym_expr(r: &mut WireReader<'_>) -> Result<SymExpr, DbError> {
         3 => SymExpr::PoolAddr(r.read_u64()?),
         4 => SymExpr::Add(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
         5 => SymExpr::Sub(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        6 => SymExpr::Sym(r.read_str()?),
+        7 => SymExpr::And(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        8 => SymExpr::Or(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        9 => SymExpr::Xor(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        10 => SymExpr::Shl(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        11 => SymExpr::LShr(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        12 => SymExpr::AShr(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        13 => SymExpr::Mul(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        14 => SymExpr::Select(Box::new(read_sym_mem(r)?), Box::new(read_sym_expr(r)?)),
         b => return Err(glam_hash::HashError::InvalidWireTag("SymExpr", b).into()),
     })
 }
@@ -1321,6 +1433,41 @@ fn write_pred(w: &mut WireWriter, p: &Pred) {
                 write_pred(w, sub);
             }
         }
+        Pred::ULt(a, b) => {
+            w.write_u8(6);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        Pred::ULe(a, b) => {
+            w.write_u8(7);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        Pred::SLt(a, b) => {
+            w.write_u8(8);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        Pred::SLe(a, b) => {
+            w.write_u8(9);
+            write_sym_expr(w, a);
+            write_sym_expr(w, b);
+        }
+        Pred::Not(sub) => {
+            w.write_u8(10);
+            write_pred(w, sub);
+        }
+        Pred::Or(ps) => {
+            w.write_u8(11).write_u32(ps.len() as u32);
+            for sub in ps {
+                write_pred(w, sub);
+            }
+        }
+        Pred::Implies(a, b) => {
+            w.write_u8(12);
+            write_pred(w, a);
+            write_pred(w, b);
+        }
     }
 }
 
@@ -1342,6 +1489,20 @@ fn read_pred(r: &mut WireReader<'_>) -> Result<Pred, DbError> {
             }
             Pred::And(ps)
         }
+        6 => Pred::ULt(read_sym_expr(r)?, read_sym_expr(r)?),
+        7 => Pred::ULe(read_sym_expr(r)?, read_sym_expr(r)?),
+        8 => Pred::SLt(read_sym_expr(r)?, read_sym_expr(r)?),
+        9 => Pred::SLe(read_sym_expr(r)?, read_sym_expr(r)?),
+        10 => Pred::Not(Box::new(read_pred(r)?)),
+        11 => {
+            let len = r.read_u32()? as usize;
+            let mut ps = Vec::with_capacity(len.min(128));
+            for _ in 0..len {
+                ps.push(read_pred(r)?);
+            }
+            Pred::Or(ps)
+        }
+        12 => Pred::Implies(Box::new(read_pred(r)?), Box::new(read_pred(r)?)),
         b => return Err(glam_hash::HashError::InvalidWireTag("Pred", b).into()),
     })
 }

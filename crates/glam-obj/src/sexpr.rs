@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use glam_hash::{Digest, SpecHash};
-use glam_kernel::{IntKind, MatchArm, PrimOp, Term, Usage};
+use glam_kernel::{CtorDecl, IntKind, MatchArm, PrimOp, Term, Usage};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
 use crate::resolve::{ResolvedObject, ResolvedSlot};
@@ -1178,6 +1178,59 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
             }
             ClauseKind::Extend(sub)
         }
+        "data" => {
+            // `(data Name ((m p : T) ...) (Ctor0 FieldTy0 ...) (Ctor1 ...))`
+            let Sexpr::List(param_items) = rest
+                .first()
+                .ok_or_else(|| SexprError::elab("`data` expects parameter list `(...)`"))?
+            else {
+                return Err(SexprError::elab("`data` parameters must be a list"));
+            };
+            let mut ctx = ElabCtx::default();
+            let mut params = Vec::with_capacity(param_items.len());
+            for p in param_items {
+                let (m, pname, pty) = ctx.parse_typed_binder(p)?;
+                ctx.locals.push(pname);
+                params.push((m, pty));
+            }
+            let mut ctors = Vec::with_capacity(rest.len().saturating_sub(1));
+            for c_sexpr in &rest[1..] {
+                let Sexpr::List(cparts) = c_sexpr else {
+                    return Err(SexprError::elab(
+                        "`data` constructor must be `(CtorName FieldTy...)`",
+                    ));
+                };
+                let cname = expect_atom(
+                    cparts
+                        .first()
+                        .ok_or_else(|| SexprError::elab("empty constructor"))?,
+                    "constructor name",
+                )?
+                .to_string();
+                let mut fields = Vec::with_capacity(cparts.len() - 1);
+                for f in &cparts[1..] {
+                    let (fm, fty) = match f {
+                        Sexpr::List(pair) if pair.len() == 2 => {
+                            if let Ok(m) = parse_usage_sexpr(&pair[0]) {
+                                (m, ctx.elab_term(&pair[1])?)
+                            } else {
+                                (Usage::Many, ctx.elab_term(f)?)
+                            }
+                        }
+                        _ => (Usage::Many, ctx.elab_term(f)?),
+                    };
+                    fields.push((fm, fty));
+                }
+                ctors.push(CtorDecl {
+                    name: cname,
+                    fields,
+                });
+            }
+            ClauseKind::Introduce {
+                contract: Term::Type(0),
+                body: SlotBody::data_decl(params, ctors),
+            }
+        }
         other => return Err(SexprError::elab(format!("unknown clause verb '{other}'"))),
     };
     Ok(SlotClause::new(path, kind))
@@ -1199,11 +1252,9 @@ fn parse_contract_and_body(
         }
     };
 
+    let mut ctx = ElabCtx::default();
     let contract = match contract_sexpr {
-        Some(cs) => {
-            let mut ctx = ElabCtx::default();
-            Some(ctx.elab_term(cs)?)
-        }
+        Some(cs) => Some(ctx.elab_term(cs)?),
         None => None,
     };
 
@@ -1230,7 +1281,6 @@ fn parse_contract_and_body(
         return Ok((contract, SlotBody::NestedSpec(node), false));
     }
 
-    let mut ctx = ElabCtx::default();
     let term = ctx.elab_term(body_sexpr)?;
     let deps = ctx.into_read_deps();
     let uses_base = deps
@@ -1663,7 +1713,6 @@ pub fn print_resolved_slot(
             contract, layers, ..
         } => {
             let mut out = String::new();
-            let contract_s = print_term(contract, &empty, &empty, known_slots);
             for (i, layer) in layers.iter().enumerate() {
                 let mut impl_deps = BTreeSet::new();
                 let mut base_impl_deps = BTreeSet::new();
@@ -1678,6 +1727,7 @@ pub fn print_resolved_slot(
                         _ => {}
                     }
                 }
+                let contract_s = print_term(contract, &impl_deps, &base_impl_deps, known_slots);
                 let body_s = print_term(&layer.term, &impl_deps, &base_impl_deps, known_slots);
                 if i > 0 {
                     out.push('\n');
@@ -1703,6 +1753,37 @@ pub fn print_resolved_slot(
                 path.to_dotted(),
                 indented.trim_end()
             )
+        }
+        ResolvedSlot::DataDecl { params, ctors, .. } => {
+            let mut locals = Vec::new();
+            let mut out = format!("(data {} (", path.to_dotted());
+            for (i, (u, ty)) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let pname = format!("p{i}");
+                out.push_str(&format!("({} {pname} : ", fmt_usage(*u)));
+                fmt_term(ty, &mut locals, &empty, &empty, known_slots, &mut out);
+                out.push(')');
+                locals.push(pname);
+            }
+            out.push(')');
+            for c in ctors {
+                out.push_str(&format!(" ({}", c.name));
+                for (u, fty) in &c.fields {
+                    out.push(' ');
+                    if *u == Usage::Many {
+                        fmt_term(fty, &mut locals, &empty, &empty, known_slots, &mut out);
+                    } else {
+                        out.push_str(&format!("({} ", fmt_usage(*u)));
+                        fmt_term(fty, &mut locals, &empty, &empty, known_slots, &mut out);
+                        out.push(')');
+                    }
+                }
+                out.push(')');
+            }
+            out.push(')');
+            out
         }
     }
 }
@@ -2018,5 +2099,41 @@ mod tests {
             );
             assert_eq!(s1.impl_hash(), s2.impl_hash(), "impl hash drift on {p}");
         }
+    }
+
+    #[test]
+    fn sexpr_user_data_decl_and_lossless_roundtrip() {
+        let src = r#"
+            (tx (author "test") (message "user-declared inductive data")
+              (data Expr ()
+                (Const U64)
+                (Add (Data Expr) (Data Expr)))
+              (introduce e : (Data Expr) =
+                (ctor Expr 1 () (ctor Expr 0 () 19) (ctor Expr 0 () 23))))
+        "#;
+        let doc = parse_tx_sexpr(src).expect("parse data tx");
+        let mut store = SpecStore::new();
+        let mut spec = SpecNode::new();
+        spec.clauses = doc.delta.clauses;
+        let root = store.insert(spec);
+        let mut cache = CheckCache::new();
+        let rep = check_object(&mut store, &mut cache, &Env::new(), root)
+            .expect("user-declared (data ...) QTT-checks cleanly");
+        assert_eq!(rep.checked_slots, 1);
+
+        let printed = print_resolved_object(&rep.resolved);
+        assert!(printed.contains("(data Expr () (Const U64) (Add (Data Expr) (Data Expr)))"));
+        let reparsed = parse_delta_sexpr(&printed).expect("reparse printed data decl");
+        let mut store2 = SpecStore::new();
+        let mut spec2 = SpecNode::new();
+        spec2.clauses = reparsed.clauses;
+        let root2 = store2.insert(spec2);
+        let mut cache2 = CheckCache::new();
+        let rep2 = check_object(&mut store2, &mut cache2, &Env::new(), root2)
+            .expect("reparsed (data ...) QTT-checks cleanly");
+        assert_eq!(
+            rep.resolved.slots[&SlotPath::single("Expr")].interface_hash(),
+            rep2.resolved.slots[&SlotPath::single("Expr")].interface_hash()
+        );
     }
 }
