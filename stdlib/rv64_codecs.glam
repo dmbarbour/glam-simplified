@@ -1,0 +1,132 @@
+; Phase 4 Stress Test #3: Bit-Exact RV64I Instruction Encoder/Decoder Codec Proofs
+; Inherits `std/logic` (`stdlib/logic.glam`).
+;
+; Closes the shadow-model gap by proving bit-exact `decode(encode(...)) == (...)` across ALL
+; valid registers (`0..32`) and two's-complement signed immediates (`[-2048, 2047]` for I-type,
+; even `[-4096, 4094]` with scattered bitfields for B-type) via Tier 2 Bit-Blaster + CaDiCaL + LRAT!
+(tx (author "glam-stdlib")
+    (message "Author bit-exact RV64I I-type & B-type encoder/decoder codec round-trip proofs")
+
+  ; Symbolic RV64I I-type encoder: `imm[11:0]@31:20 | rs1@19:15 | funct3@14:12 | rd@11:7 | op@6:0`
+  (introduce codec.rs1_shift : U64 = 15)
+
+  (introduce codec.enc_itype : (-> (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w op : (Data Expr)) (w rd : (Data Expr)) (w f3 : (Data Expr)) (w rs1 : (Data Expr)) (w imm : (Data Expr)))
+      (let* ((w imm12 : (Data Expr) (self.logic.bvand imm (self.logic.const 0xfff)))
+             (w f_imm : (Data Expr) (self.logic.shl imm12 (self.logic.const 20)))
+             (w f_rs1 : (Data Expr) (self.logic.shl (self.logic.bvand rs1 (self.logic.const 0x1f)) (self.logic.const self.codec.rs1_shift)))
+             (w f_f3  : (Data Expr) (self.logic.shl (self.logic.bvand f3 (self.logic.const 7)) (self.logic.const 12)))
+             (w f_rd  : (Data Expr) (self.logic.shl (self.logic.bvand rd (self.logic.const 0x1f)) (self.logic.const 7)))
+             (w f_op  : (Data Expr) (self.logic.bvand op (self.logic.const 0x7f))))
+        (self.logic.bvor f_imm
+          (self.logic.bvor f_rs1
+            (self.logic.bvor f_f3
+              (self.logic.bvor f_rd f_op)))))))
+
+  ; Symbolic RV64I I-type decoder (with exact 12-bit two's-complement sign extension!)
+  (introduce codec.dec_itype_imm : (-> (w (Data Expr)) (Data Expr)) =
+    (lam (w word : (Data Expr))
+      (self.logic.ashr (self.logic.shl word (self.logic.const 32)) (self.logic.const 52))))
+
+  ; Symbolic RV64I B-type encoder: scatters signed 13-bit even `off` into `imm[12|10:5|4:1|11]`!
+  (introduce codec.enc_btype_bit11 : (-> (w (Data Expr)) (Data Expr)) =
+    (lam (w off : (Data Expr))
+      (self.logic.shl
+        (self.logic.bvand (self.logic.lshr off (self.logic.const 11)) (self.logic.const 1))
+        (self.logic.const 7))))
+
+  (introduce codec.enc_btype : (-> (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w f3 : (Data Expr)) (w rs1 : (Data Expr)) (w rs2 : (Data Expr)) (w off : (Data Expr)))
+      (let* ((w b12   : (Data Expr) (self.logic.shl (self.logic.bvand (self.logic.lshr off (self.logic.const 12)) (self.logic.const 1)) (self.logic.const 31)))
+             (w b10_5 : (Data Expr) (self.logic.shl (self.logic.bvand (self.logic.lshr off (self.logic.const 5)) (self.logic.const 0x3f)) (self.logic.const 25)))
+             (w f_rs2 : (Data Expr) (self.logic.shl (self.logic.bvand rs2 (self.logic.const 0x1f)) (self.logic.const 20)))
+             (w f_rs1 : (Data Expr) (self.logic.shl (self.logic.bvand rs1 (self.logic.const 0x1f)) (self.logic.const 15)))
+             (w f_f3  : (Data Expr) (self.logic.shl (self.logic.bvand f3 (self.logic.const 7)) (self.logic.const 12)))
+             (w b4_1  : (Data Expr) (self.logic.shl (self.logic.bvand (self.logic.lshr off (self.logic.const 1)) (self.logic.const 0xf)) (self.logic.const 8)))
+             (w b11   : (Data Expr) (self.codec.enc_btype_bit11 off)))
+        (self.logic.bvor b12
+          (self.logic.bvor b10_5
+            (self.logic.bvor f_rs2
+              (self.logic.bvor f_rs1
+                (self.logic.bvor f_f3
+                  (self.logic.bvor b4_1
+                    (self.logic.bvor b11 (self.logic.const 0x63)))))))))))
+
+  ; Symbolic RV64I B-type offset decoder (reassembles scattered bits + 13-bit sign-extension!)
+  (introduce codec.dec_btype_off : (-> (w (Data Expr)) (Data Expr)) =
+    (lam (w word : (Data Expr))
+      (let* ((w b12   : (Data Expr) (self.logic.shl (self.logic.bvand (self.logic.lshr word (self.logic.const 31)) (self.logic.const 1)) (self.logic.const 12)))
+             (w b11   : (Data Expr) (self.logic.shl (self.logic.bvand (self.logic.lshr word (self.logic.const 7)) (self.logic.const 1)) (self.logic.const 11)))
+             (w b10_5 : (Data Expr) (self.logic.shl (self.logic.bvand (self.logic.lshr word (self.logic.const 25)) (self.logic.const 0x3f)) (self.logic.const 5)))
+             (w b4_1  : (Data Expr) (self.logic.shl (self.logic.bvand (self.logic.lshr word (self.logic.const 8)) (self.logic.const 0xf)) (self.logic.const 1)))
+             (w raw13 : (Data Expr) (self.logic.bvor b12 (self.logic.bvor b11 (self.logic.bvor b10_5 b4_1)))))
+        (self.logic.ashr (self.logic.shl raw13 (self.logic.const 51)) (self.logic.const 51)))))
+
+  ; Codec round-trip VCs over ALL valid registers and ALL signed 12/13-bit immediates!
+  (introduce codec.META.proof.rv64_codecs : (Data VCList) =
+    (let* ((w op  : (Data Expr) (self.logic.sym "rv.op"))
+           (w rd  : (Data Expr) (self.logic.sym "rv.rd"))
+           (w f3  : (Data Expr) (self.logic.sym "rv.f3"))
+           (w rs1 : (Data Expr) (self.logic.sym "rv.rs1"))
+           (w rs2 : (Data Expr) (self.logic.sym "rv.rs2"))
+           (w imm : (Data Expr) (self.logic.sym "rv.imm"))
+           (w off : (Data Expr) (self.logic.sym "rv.off"))
+           (w wi  : (Data Expr) (self.codec.enc_itype op rd f3 rs1 imm))
+           (w wb  : (Data Expr) (self.codec.enc_btype f3 rs1 rs2 off))
+           ; -2048 as two's-complement U64 = 0xfffffffffffff800; -4096 = 0xfffffffffffff000
+           (w vc_itype : (Data VC)
+             (self.logic.vc "rv64_itype_roundtrip"
+               (self.logic.pcons (self.logic.ult op (self.logic.const 128))
+                 (self.logic.pcons (self.logic.ult rd (self.logic.const 32))
+                   (self.logic.pcons (self.logic.ult f3 (self.logic.const 8))
+                     (self.logic.pcons (self.logic.ult rs1 (self.logic.const 32))
+                       (self.logic.pcons (self.logic.sle (self.logic.const 0xfffffffffffff800) imm)
+                         (self.logic.pcons (self.logic.sle imm (self.logic.const 2047))
+                           self.logic.pnil))))))
+               (self.logic.and
+                 (self.logic.eq (self.logic.bvand wi (self.logic.const 0x7f)) op)
+                 (self.logic.and
+                   (self.logic.eq (self.logic.bvand (self.logic.lshr wi (self.logic.const 7)) (self.logic.const 0x1f)) rd)
+                   (self.logic.and
+                     (self.logic.eq (self.logic.bvand (self.logic.lshr wi (self.logic.const 12)) (self.logic.const 7)) f3)
+                     (self.logic.and
+                       (self.logic.eq (self.logic.bvand (self.logic.lshr wi (self.logic.const 15)) (self.logic.const 0x1f)) rs1)
+                       (self.logic.eq (self.codec.dec_itype_imm wi) imm)))))))
+           (w vc_btype : (Data VC)
+             (self.logic.vc "rv64_btype_roundtrip"
+               (self.logic.pcons (self.logic.ult f3 (self.logic.const 8))
+                 (self.logic.pcons (self.logic.ult rs1 (self.logic.const 32))
+                   (self.logic.pcons (self.logic.ult rs2 (self.logic.const 32))
+                     (self.logic.pcons (self.logic.aligned off 2)
+                       (self.logic.pcons (self.logic.sle (self.logic.const 0xfffffffffffff000) off)
+                         (self.logic.pcons (self.logic.sle off (self.logic.const 4094))
+                           self.logic.pnil))))))
+               (self.logic.and
+                 (self.logic.eq (self.logic.bvand wb (self.logic.const 0x7f)) (self.logic.const 0x63))
+                 (self.logic.and
+                   (self.logic.eq (self.logic.bvand (self.logic.lshr wb (self.logic.const 12)) (self.logic.const 7)) f3)
+                   (self.logic.and
+                     (self.logic.eq (self.logic.bvand (self.logic.lshr wb (self.logic.const 15)) (self.logic.const 0x1f)) rs1)
+                     (self.logic.and
+                       (self.logic.eq (self.logic.bvand (self.logic.lshr wb (self.logic.const 20)) (self.logic.const 0x1f)) rs2)
+                       (self.logic.eq (self.codec.dec_btype_off wb) off))))))))
+      (self.logic.vcons vc_itype
+        (self.logic.vcons vc_btype self.logic.vnil))))
+
+  (introduce codec.META.tactic.rv64_codecs : Str = "lrat-qfabv-codecs")
+
+  ; Mutants catching subtle bitfield bugs that small concrete tests miss!
+  ; 1. Dropping bit-11 in RV64I B-type passes `+8`, `+16`, etc. — fails ONLY on negative or >= 2048 offsets!
+  (introduce codec.META.mutant.drop_btype_bit11 : Str =
+    "(mutant (expect-vc codec.META.proof.rv64_codecs \"rv64_btype_roundtrip\") (override codec.enc_btype_bit11 = (lam (w off : (Data Expr)) (self.logic.const 0))))")
+
+  ; 2. Misshifted `rs1` bitfield in I-type
+  (introduce codec.META.mutant.misshift_itype_rs1 : Str =
+    "(mutant (expect-vc codec.META.proof.rv64_codecs \"rv64_itype_roundtrip\") (override codec.rs1_shift = 14))")
+
+  ; 3. Unsigned `lshr` instead of sign-extending `ashr` in I-type decoder (fails on negative imm!)
+  (introduce codec.META.mutant.unsigned_decode_itype_imm : Str =
+    "(mutant (expect-vc codec.META.proof.rv64_codecs \"rv64_itype_roundtrip\") (override codec.dec_itype_imm = (lam (w word : (Data Expr)) (self.logic.lshr (self.logic.shl word (self.logic.const 32)) (self.logic.const 52)))))")
+
+  (override META.doc.summary =
+    "Bit-exact RV64I I-type & scattered B-type encoder/decoder round-trip proofs (LRAT-certified)"))

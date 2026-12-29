@@ -13,4 +13,5 @@ glam-kernel = { path = "../glam-kernel" }
 glam-obj = { path = "../glam-obj" }
 glam-eval = { path = "../glam-eval" }
 glam-verify = { path = "../glam-verify" }
+glam-solver = { path = "../glam-solver" }
 rusqlite = { version = "0.32", features = ["bundled"] }

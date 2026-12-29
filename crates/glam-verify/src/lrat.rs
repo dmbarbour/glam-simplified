@@ -1,0 +1,649 @@
+//! Zero-dependency, linear-time LRAT (Linear Resolution Asymmetric Tautology)
+//! proof checker (`#![forbid(unsafe_code)]`).
+//!
+//! This module is part of `glam`'s minimal verification TCB: untrusted SAT solvers
+//! (e.g. CaDiCaL in `glam-solver`) emit LRAT refutation proofs, and `verify_lrat`
+//! independently checks every RUP/RAT derivation step until the empty clause `⊥`
+//! is reached. Verification runs in `O(proof size)` using generation-stamped
+//! assignments (zero search, zero solver trust).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// A DIMACS CNF formula: 1-indexed variables, signed `i32` literals (`+v` / `-v`),
+/// and 1-indexed original clauses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CnfFormula {
+    pub num_vars: u32,
+    pub clauses: Vec<Vec<i32>>,
+}
+
+impl CnfFormula {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn new_var(&mut self) -> i32 {
+        self.num_vars += 1;
+        self.num_vars as i32
+    }
+
+    pub fn add_clause(&mut self, clause: Vec<i32>) -> u64 {
+        for &lit in &clause {
+            let v = lit.unsigned_abs();
+            if v > self.num_vars {
+                self.num_vars = v;
+            }
+        }
+        self.clauses.push(clause);
+        self.clauses.len() as u64
+    }
+
+    /// Render formula in standard DIMACS CNF format.
+    pub fn to_dimacs(&self) -> String {
+        let mut out = format!("p cnf {} {}\n", self.num_vars, self.clauses.len());
+        for cl in &self.clauses {
+            for &lit in cl {
+                let _ = write!(out, "{lit} ");
+            }
+            out.push_str("0\n");
+        }
+        out
+    }
+}
+
+/// One step in an LRAT refutation proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LratStep {
+    /// Add clause `id` with literals `lits` justified by `hints`
+    /// (positive clause IDs = RUP unit propagations; negative clause IDs `-rid`
+    /// start a RAT resolution group against active clause `rid` containing `-lits[0]`).
+    Add {
+        id: u64,
+        lits: Vec<i32>,
+        hints: Vec<i64>,
+    },
+    /// Delete active clauses with the listed IDs.
+    Delete { ids: Vec<u64> },
+}
+
+/// Parsed/serialized LRAT proof certificate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LratProof {
+    pub steps: Vec<LratStep>,
+}
+
+impl LratProof {
+    /// Parse standard ASCII LRAT format (as produced by CaDiCaL, Varisat, `drat-trim`).
+    pub fn parse_ascii(input: &str) -> Result<Self, String> {
+        let mut steps = Vec::new();
+        for (lineno, raw) in input.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
+            }
+            let mut toks = line.split_whitespace();
+            let first = toks
+                .next()
+                .ok_or_else(|| format!("lrat line {}: empty", lineno + 1))?;
+
+            if first == "d" {
+                let ids = parse_delete_ids(&mut toks, lineno + 1)?;
+                steps.push(LratStep::Delete { ids });
+                continue;
+            }
+
+            let id: u64 = first
+                .parse()
+                .map_err(|e| format!("lrat line {}: bad clause id '{first}': {e}", lineno + 1))?;
+            let Some(second) = toks.next() else {
+                return Err(format!("lrat line {}: truncated step", lineno + 1));
+            };
+
+            if second == "d" {
+                let ids = parse_delete_ids(&mut toks, lineno + 1)?;
+                steps.push(LratStep::Delete { ids });
+                continue;
+            }
+
+            let mut lits = Vec::new();
+            let mut cur = Some(second);
+            while let Some(tok) = cur {
+                let v: i32 = tok
+                    .parse()
+                    .map_err(|e| format!("lrat line {}: bad literal '{tok}': {e}", lineno + 1))?;
+                if v == 0 {
+                    break;
+                }
+                lits.push(v);
+                cur = toks.next();
+            }
+
+            let mut hints = Vec::new();
+            for tok in toks {
+                let h: i64 = tok
+                    .parse()
+                    .map_err(|e| format!("lrat line {}: bad hint '{tok}': {e}", lineno + 1))?;
+                if h == 0 {
+                    break;
+                }
+                hints.push(h);
+            }
+
+            steps.push(LratStep::Add { id, lits, hints });
+        }
+        Ok(Self { steps })
+    }
+
+    /// Serialize to canonical ASCII LRAT format for `NodeKind::Witness` storage.
+    pub fn to_ascii(&self) -> String {
+        let mut out = String::new();
+        let mut last_id = 1u64;
+        for step in &self.steps {
+            match step {
+                LratStep::Add { id, lits, hints } => {
+                    last_id = *id;
+                    let _ = write!(out, "{id}");
+                    for &l in lits {
+                        let _ = write!(out, " {l}");
+                    }
+                    out.push_str(" 0");
+                    for &h in hints {
+                        let _ = write!(out, " {h}");
+                    }
+                    out.push_str(" 0\n");
+                }
+                LratStep::Delete { ids } => {
+                    let _ = write!(out, "{last_id} d");
+                    for &did in ids {
+                        let _ = write!(out, " {did}");
+                    }
+                    out.push_str(" 0\n");
+                }
+            }
+        }
+        out
+    }
+}
+
+fn parse_delete_ids<'a>(
+    toks: &mut impl Iterator<Item = &'a str>,
+    lineno: usize,
+) -> Result<Vec<u64>, String> {
+    let mut ids = Vec::new();
+    for tok in toks {
+        let id: u64 = tok
+            .parse()
+            .map_err(|e| format!("lrat line {lineno}: bad delete id '{tok}': {e}"))?;
+        if id == 0 {
+            break;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Statistics returned after successful LRAT proof verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LratCheckStats {
+    pub steps_checked: usize,
+    pub rup_steps: usize,
+    pub rat_steps: usize,
+    pub deletions: usize,
+}
+
+/// Generation-stamped partial Boolean assignment (`O(1)` reset per check).
+struct StampAssign {
+    /// For each 1-indexed variable `v`: `(generation, assigned_true)`.
+    marks: Vec<(u64, bool)>,
+    gen_id: u64,
+}
+
+impl StampAssign {
+    fn new(num_vars: usize) -> Self {
+        Self {
+            marks: vec![(0, false); num_vars + 1],
+            gen_id: 0,
+        }
+    }
+
+    fn ensure_var(&mut self, var: usize) {
+        if var >= self.marks.len() {
+            self.marks.resize(var + 1, (0, false));
+        }
+    }
+
+    fn next_gen(&mut self) {
+        self.gen_id += 1;
+    }
+
+    /// Returns `Some(true)` if `lit` is satisfied, `Some(false)` if falsified, `None` if unassigned.
+    #[inline]
+    fn eval(&self, lit: i32) -> Option<bool> {
+        let v = lit.unsigned_abs() as usize;
+        if v >= self.marks.len() {
+            return None;
+        }
+        let (g, val) = self.marks[v];
+        if g != self.gen_id {
+            return None;
+        }
+        Some(if lit > 0 { val } else { !val })
+    }
+
+    /// Assign `lit = true`. Returns `false` if `lit` was already assigned `false` (contradiction).
+    #[inline]
+    fn set_true(&mut self, lit: i32) -> bool {
+        let v = lit.unsigned_abs() as usize;
+        self.ensure_var(v);
+        let want = lit > 0;
+        let (g, cur) = self.marks[v];
+        if g == self.gen_id {
+            return cur == want;
+        }
+        self.marks[v] = (self.gen_id, want);
+        true
+    }
+}
+
+/// Fast `O(1)` dense clause database with automatic sparse fallback.
+struct ClauseDb {
+    dense: Vec<Option<Vec<i32>>>,
+    sparse: HashMap<u64, Vec<i32>>,
+}
+
+const DENSE_LIMIT: u64 = 2_000_000;
+
+impl ClauseDb {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            dense: Vec::with_capacity(cap.min(DENSE_LIMIT as usize)),
+            sparse: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: u64) -> bool {
+        if id < DENSE_LIMIT {
+            self.dense.get(id as usize).is_some_and(Option::is_some)
+        } else {
+            self.sparse.contains_key(&id)
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: u64) -> Option<&[i32]> {
+        if id < DENSE_LIMIT {
+            self.dense.get(id as usize).and_then(|o| o.as_deref())
+        } else {
+            self.sparse.get(&id).map(Vec::as_slice)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u64, cl: Vec<i32>) {
+        if id < DENSE_LIMIT {
+            let idx = id as usize;
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, None);
+            }
+            self.dense[idx] = Some(cl);
+        } else {
+            self.sparse.insert(id, cl);
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u64) {
+        if id < DENSE_LIMIT {
+            if let Some(slot) = self.dense.get_mut(id as usize) {
+                *slot = None;
+            }
+        } else {
+            self.sparse.remove(&id);
+        }
+    }
+
+    fn iter_active(&self) -> impl Iterator<Item = (u64, &[i32])> {
+        let d = self
+            .dense
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.as_deref().map(|cl| (i as u64, cl)));
+        let s = self.sparse.iter().map(|(&id, cl)| (id, cl.as_slice()));
+        d.chain(s)
+    }
+}
+
+/// Independently verify an LRAT refutation proof against `formula`.
+///
+/// Succeeds iff every derivation step is sound (RUP or RAT with complete resolution coverage)
+/// and the proof derives the empty clause `⊥`.
+pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckStats, String> {
+    let mut db = ClauseDb::with_capacity(formula.clauses.len() + proof.steps.len() + 4);
+    let mut has_input_empty = false;
+    for (idx, cl) in formula.clauses.iter().enumerate() {
+        let cid = (idx as u64) + 1;
+        if cl.is_empty() {
+            has_input_empty = true;
+        }
+        db.insert(cid, cl.clone());
+    }
+
+    let mut assign = StampAssign::new(formula.num_vars as usize);
+    let mut stats = LratCheckStats {
+        steps_checked: 0,
+        rup_steps: 0,
+        rat_steps: 0,
+        deletions: 0,
+    };
+
+    if has_input_empty && proof.steps.is_empty() {
+        return Ok(stats);
+    }
+
+    let mut derived_empty = has_input_empty;
+
+    for step in &proof.steps {
+        match step {
+            LratStep::Delete { ids } => {
+                for &did in ids {
+                    db.remove(did);
+                    stats.deletions += 1;
+                }
+            }
+            LratStep::Add { id, lits, hints } => {
+                stats.steps_checked += 1;
+                if *id == 0 || db.contains(*id) {
+                    return Err(format!("invalid or duplicate LRAT clause id {id}"));
+                }
+
+                // Split hints into leading RUP hints and optional RAT groups `(neg_id, pos_hints)`.
+                let first_neg = hints.iter().position(|&h| h < 0);
+                let rup_hints = match first_neg {
+                    Some(pos) => &hints[..pos],
+                    None => hints.as_slice(),
+                };
+
+                // Check RUP under `¬C`.
+                assign.next_gen();
+                let mut tautology = false;
+                for &lit in lits {
+                    if !assign.set_true(-lit) {
+                        // `lit` and `-lit` both occur in `C` -> tautological clause.
+                        tautology = true;
+                        break;
+                    }
+                }
+
+                let rup_ok = if tautology {
+                    true
+                } else {
+                    replay_rup_hints(&db, &mut assign, rup_hints, *id)?
+                };
+
+                if rup_ok {
+                    stats.rup_steps += 1;
+                } else if let Some(neg_start) = first_neg {
+                    // RAT verification on pivot `p = lits[0]`.
+                    let Some(&pivot) = lits.first() else {
+                        return Err(format!("clause {id}: empty clause cannot use RAT hints"));
+                    };
+                    verify_rat_groups(
+                        &db,
+                        &mut assign,
+                        lits,
+                        rup_hints,
+                        &hints[neg_start..],
+                        pivot,
+                        *id,
+                    )?;
+                    stats.rat_steps += 1;
+                } else {
+                    return Err(format!(
+                        "LRAT clause {id}: RUP failed (hints did not derive conflict)"
+                    ));
+                }
+
+                if lits.is_empty() {
+                    derived_empty = true;
+                    db.insert(*id, Vec::new());
+                    break;
+                }
+                db.insert(*id, lits.clone());
+            }
+        }
+    }
+
+    if !derived_empty {
+        return Err("LRAT proof ended without deriving the empty clause".into());
+    }
+    Ok(stats)
+}
+
+/// Replay positive RUP hint IDs under `assign`.
+/// Returns `Ok(true)` if a conflict was reached, `Ok(false)` if propagation finished
+/// without conflict (allowing RAT fallback), or `Err` if a hint clause was missing or non-unit.
+fn replay_rup_hints(
+    db: &ClauseDb,
+    assign: &mut StampAssign,
+    hints: &[i64],
+    step_id: u64,
+) -> Result<bool, String> {
+    for &h in hints {
+        if h <= 0 {
+            return Err(format!(
+                "LRAT clause {step_id}: unexpected non-positive RUP hint {h}"
+            ));
+        }
+        let cid = h as u64;
+        let cl = db.get(cid).ok_or_else(|| {
+            format!("LRAT clause {step_id}: references missing/deleted hint {cid}")
+        })?;
+        let mut unassigned_lit: Option<i32> = None;
+        let mut unassigned_count = 0usize;
+        let mut satisfied = false;
+
+        for &lit in cl {
+            match assign.eval(lit) {
+                Some(true) => {
+                    satisfied = true;
+                    break;
+                }
+                Some(false) => {}
+                None => {
+                    unassigned_lit = Some(lit);
+                    unassigned_count += 1;
+                    if unassigned_count > 1 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if satisfied {
+            // Hint clause is already satisfied under current assignment (harmless no-op if
+            // solver over-hinted; never weakens soundness since it propagates nothing).
+            continue;
+        }
+        match unassigned_count {
+            0 => return Ok(true), // Conflict derived!
+            1 => {
+                let u = unassigned_lit.unwrap();
+                if !assign.set_true(u) {
+                    return Ok(true);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "LRAT clause {step_id}: hint clause {cid} is neither unit nor falsified"
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Verify RAT proof groups `[-rid_1, h..., -rid_2, h...]` on pivot `pivot = lits[0]`.
+fn verify_rat_groups(
+    db: &ClauseDb,
+    assign: &mut StampAssign,
+    lits: &[i32],
+    rup_hints: &[i64],
+    rat_tail: &[i64],
+    pivot: i32,
+    step_id: u64,
+) -> Result<(), String> {
+    // Parse `-rid` groups.
+    let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
+    for &h in rat_tail {
+        if h < 0 {
+            groups.push(((-h) as u64, Vec::new()));
+        } else if let Some(last) = groups.last_mut() {
+            last.1.push(h);
+        } else {
+            return Err(format!(
+                "LRAT clause {step_id}: RAT tail does not start with negative clause id"
+            ));
+        }
+    }
+
+    // Collect every active clause containing `-pivot` that is NOT already blocked under `¬C + rup`.
+    let neg_pivot = -pivot;
+    let mut covered: HashSet<u64> = HashSet::with_capacity(groups.len());
+
+    // Verify each declared RAT resolution candidate.
+    for (rid, sub_hints) in &groups {
+        let Some(rcl) = db.get(*rid) else {
+            return Err(format!(
+                "LRAT clause {step_id}: RAT hint references missing clause {rid}"
+            ));
+        };
+        if !rcl.contains(&neg_pivot) {
+            return Err(format!(
+                "LRAT clause {step_id}: RAT clause {rid} does not contain negated pivot {neg_pivot}"
+            ));
+        }
+        covered.insert(*rid);
+
+        // Fresh assignment: `¬C`, then `¬(rcl \ {-pivot})`, then `rup_hints`, then `sub_hints`.
+        assign.next_gen();
+        let mut conflict = false;
+        for &l in lits {
+            if !assign.set_true(-l) {
+                conflict = true;
+                break;
+            }
+        }
+        if !conflict {
+            for &l in rcl {
+                if l != neg_pivot && !assign.set_true(-l) {
+                    conflict = true;
+                    break;
+                }
+            }
+        }
+        if !conflict && replay_rup_hints(db, assign, rup_hints, step_id)? {
+            conflict = true;
+        }
+        if !conflict && replay_rup_hints(db, assign, sub_hints, step_id)? {
+            conflict = true;
+        }
+        if !conflict {
+            return Err(format!(
+                "LRAT clause {step_id}: RAT resolvent against clause {rid} did not reach conflict"
+            ));
+        }
+    }
+
+    // Completeness check: every active clause containing `-pivot` must either be in `covered`
+    // or already trivially blocked (contain some literal `q != -pivot` whose negation is in `C`
+    // or derived by `rup_hints`).
+    assign.next_gen();
+    for &l in lits {
+        let _ = assign.set_true(-l);
+    }
+    let _ = replay_rup_hints(db, assign, rup_hints, step_id)?;
+    for (cid, cl) in db.iter_active() {
+        if covered.contains(&cid) || !cl.contains(&neg_pivot) {
+            continue;
+        }
+        let blocked = cl
+            .iter()
+            .any(|&l| l != neg_pivot && assign.eval(l) == Some(true));
+        if !blocked {
+            return Err(format!(
+                "LRAT clause {step_id}: RAT step omitted active clause {cid} containing {neg_pivot}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_valid_rup_lrat_proof_and_rejects_corrupted_proof() {
+        // Unsatisfiable pigeonhole-1: (x1) & (-x1 | x2) & (-x2)
+        let mut cnf = CnfFormula::new();
+        cnf.add_clause(vec![1]); // 1
+        cnf.add_clause(vec![-1, 2]); // 2
+        cnf.add_clause(vec![-2]); // 3
+
+        let proof_txt = "\
+4 2 0 1 2 0
+5 0 4 3 0
+";
+        let proof = LratProof::parse_ascii(proof_txt).expect("parse");
+        let stats = verify_lrat(&cnf, &proof).expect("valid LRAT proof must verify");
+        assert_eq!(stats.rup_steps, 2);
+
+        // Round-trip ASCII serialization.
+        let rt = LratProof::parse_ascii(&proof.to_ascii()).expect("reparse");
+        assert!(verify_lrat(&cnf, &rt).is_ok());
+
+        // Bogus/corrupted proof missing a required hint MUST be rejected!
+        let bad_proof = LratProof::parse_ascii("4 0 1 3 0\n").expect("parse bad");
+        assert!(
+            verify_lrat(&cnf, &bad_proof).is_err(),
+            "corrupted LRAT proof MUST be rejected"
+        );
+    }
+
+    #[test]
+    fn verifies_rat_step_and_rejects_missing_rat_candidate() {
+        // Formula: (1, 2), (-1, 2), (1, -2), (-1, -2)
+        let mut cnf = CnfFormula::new();
+        cnf.add_clause(vec![1, 2]); // 1
+        cnf.add_clause(vec![-1, 2]); // 2
+        cnf.add_clause(vec![1, -2]); // 3
+        cnf.add_clause(vec![-1, -2]); // 4
+
+        // Derive (2) via RUP (hints 1, 2), then (-2) via RUP (hints 3, 4), delete 1..4, derive empty.
+        let proof = LratProof::parse_ascii(
+            "\
+5 2 0 1 2 0
+6 -2 0 3 4 0
+6 d 1 2 3 4 0
+7 0 5 6 0
+",
+        )
+        .expect("parse");
+        let stats = verify_lrat(&cnf, &proof).expect("valid");
+        assert_eq!(stats.deletions, 4);
+
+        // Test RAT addition of pure literal (3) on satisfiable-extended formula, and missing candidate rejection:
+        let mut cnf2 = CnfFormula::new();
+        cnf2.add_clause(vec![-3, 1]); // 1
+        cnf2.add_clause(vec![-1]); // 2
+        // Add (3) via RAT on pivot 3? No, (-3, 1) & (-1) implies (-3), so adding (3) MUST FAIL RAT!
+        let forged_rat = LratProof::parse_ascii("3 3 0 -1 2 0\n4 0 3 1 2 0\n").expect("parse");
+        assert!(
+            verify_lrat(&cnf2, &forged_rat).is_err(),
+            "forged RAT step MUST be rejected"
+        );
+    }
+}

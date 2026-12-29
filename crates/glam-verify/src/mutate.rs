@@ -95,38 +95,89 @@ impl MutationReport {
     }
 }
 
-/// Execute `mutants` with a strict hard per-mutant timeout and content-addressed verdict cache.
+/// Execute `mutants` in parallel (bounded by CPU parallelism) with a strict hard
+/// per-mutant timeout, deterministic output ordering, and content-addressed verdict caching.
 pub fn run_law_mutations(
     mutants: Vec<LawMutant>,
     cache: &mut MutationCache,
     per_mutant_timeout: Duration,
 ) -> MutationReport {
     let t0 = Instant::now();
-    let mut results = Vec::with_capacity(mutants.len());
+    let total = mutants.len();
+    let mut outcomes: Vec<Option<(String, FactHash, MutantOutcome, bool)>> = vec![None; total];
+    let mut to_run: Vec<(usize, LawMutant)> = Vec::new();
+
+    for (idx, m) in mutants.into_iter().enumerate() {
+        if let Some(prev) = cache.verdicts.get(&m.mutant_hash) {
+            outcomes[idx] = Some((m.name, m.mutant_hash, prev.clone(), true));
+        } else {
+            to_run.push((idx, m));
+        }
+    }
+
+    let max_par = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .max(1);
+
+    // Run uncached mutants in parallel batches of `max_par`, each with its own hard timeout.
+    let mut pending = to_run.into_iter();
+    loop {
+        let mut batch = Vec::with_capacity(max_par);
+        for _ in 0..max_par {
+            let Some((idx, m)) = pending.next() else {
+                break;
+            };
+            let (tx, rx) = mpsc::channel();
+            let check_fn = m.check_fn;
+            let started = Instant::now();
+            thread::spawn(move || {
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check_fn));
+                let outcome = match out {
+                    Ok(Ok(())) => MutantOutcome::Survived,
+                    Ok(Err(reason)) => MutantOutcome::Killed { reason },
+                    Err(_) => MutantOutcome::Killed {
+                        reason: "mutant triggered assertion/panic".into(),
+                    },
+                };
+                let _ = tx.send(outcome);
+            });
+            batch.push((idx, m.name, m.mutant_hash, started, rx));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for (idx, name, mhash, started, rx) in batch {
+            let remaining = per_mutant_timeout.saturating_sub(started.elapsed());
+            let res = match rx.recv_timeout(remaining) {
+                Ok(outcome) => outcome,
+                Err(_) => MutantOutcome::TimedOut {
+                    limit_ms: per_mutant_timeout.as_millis() as u64,
+                },
+            };
+            outcomes[idx] = Some((name, mhash, res, false));
+        }
+    }
+
+    let mut results = Vec::with_capacity(total);
     let mut killed = 0;
     let mut survived = 0;
     let mut timed_out = 0;
     let mut cached = 0;
 
-    for m in mutants {
-        let outcome = if let Some(prev) = cache.verdicts.get(&m.mutant_hash) {
+    for slot in outcomes.into_iter().flatten() {
+        let (name, mhash, outcome, was_cached) = slot;
+        if was_cached {
             cached += 1;
-            prev.clone()
-        } else {
-            let res = run_with_timeout(m.check_fn, per_mutant_timeout);
-            // Never cache `TimedOut` unless explicitly desired; cache deterministic Killed/Survived.
-            if !matches!(res, MutantOutcome::TimedOut { .. }) {
-                cache.verdicts.insert(m.mutant_hash, res.clone());
-            }
-            res
-        };
-
+        } else if !matches!(outcome, MutantOutcome::TimedOut { .. }) {
+            cache.verdicts.insert(mhash, outcome.clone());
+        }
         match &outcome {
             MutantOutcome::Killed { .. } => killed += 1,
             MutantOutcome::Survived => survived += 1,
             MutantOutcome::TimedOut { .. } => timed_out += 1,
         }
-        results.push((m.name, outcome));
+        results.push((name, outcome));
     }
 
     MutationReport {
@@ -136,29 +187,5 @@ pub fn run_law_mutations(
         timed_out,
         cached,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }
-}
-
-fn run_with_timeout(
-    f: Box<dyn Fn() -> Result<(), String> + Send + 'static>,
-    timeout: Duration,
-) -> MutantOutcome {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        let outcome = match out {
-            Ok(Ok(())) => MutantOutcome::Survived,
-            Ok(Err(reason)) => MutantOutcome::Killed { reason },
-            Err(_) => MutantOutcome::Killed {
-                reason: "mutant triggered assertion/panic".into(),
-            },
-        };
-        let _ = tx.send(outcome);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(outcome) => outcome,
-        Err(_) => MutantOutcome::TimedOut {
-            limit_ms: timeout.as_millis() as u64,
-        },
     }
 }

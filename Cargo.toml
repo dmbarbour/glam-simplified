@@ -6,6 +6,7 @@ members = [
     "crates/glam-obj",
     "crates/glam-eval",
     "crates/glam-verify",
+    "crates/glam-solver",
     "crates/glam-db",
     "crates/glam-cli",
 ]
@@ -20,6 +21,9 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.dev.package.rustsat-cadical]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

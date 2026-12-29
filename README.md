@@ -2,7 +2,7 @@
 
 `glam` is a purely functional, staged, general-purpose assembly language and AI-native content-addressed code database. It pairs open-fixpoint multiple inheritance, Quantitative Type Theory (`0`/`1`/`ω`), dual-level formal verification (generator types + proof-carrying binary Hoare/SMT certificates), parallel algebraic emission, and a multi-agent transactional code store.
 
-> **Status:** Phases 0–3 complete. Core crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`, `glam-db`, `glam-cli`) plus pure-`glam` `stdlib/` (`elf64.glam`, `isa_x86_64.glam`, `isa_rv64i.glam`) assemble, Hoare-verify, law-mutate, extract, and execute real Linux `x86-64` and `RV64I` ELF64 binaries under `#![forbid(unsafe_code)]` Rust with strict build, latency, and TCB guardrails.
+> **Status:** Phases 0–4 complete. Core crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`, `glam-solver`, `glam-db`, `glam-cli`) plus pure-`glam` `stdlib/` (`logic.glam`, `elf64.glam`, `isa_x86_64.glam`, `isa_rv64i.glam`, `tlv_proto.glam`, `rv64_codecs.glam`, `loops_rv64i.glam`) assemble, LRAT-certify (`QF_ABV`), law-mutate, bundle/re-verify offline, superoptimize (`ArgMin`), extract, and execute real Linux `x86-64` and `RV64I` ELF64 binaries under `#![forbid(unsafe_code)]` Rust with strict build, latency, and TCB guardrails.
 
 ---
 
@@ -27,8 +27,9 @@
 | `glam-kernel` | Tiny QTT (`0`/`1`/`ω`) checker & strict `Prop` irrelevance TCB (`<= 2,500` LOC cap) | None |
 | `glam-obj` | Open-object specs, C3 MRO, 6-form conflict lattice, cooperative `@base`, incremental cache | None |
 | `glam-eval` | `Monoid`/`JoinSemilattice` algebraic concurrency, lazy `BlobRope`/`Dir`, RV64I/RVC relaxation | None |
-| `glam-verify` | BV64 symbolic Hoare VCs, cone-of-influence pruning, SMT-LIB2 export, sidecar PCC, law mutation | None |
-| `glam-db` | SQLite WAL store, `CommitNode` DAG, 3-tier OCC, discovery index, `glam-bundle-v1` | `rusqlite` (`bundled`) |
+| `glam-verify` | `QF_ABV` Hoare VCs, zero-dep bit-blaster + linear-time LRAT checker, parallel `ArgMin` search, scoped law mutation | None |
+| `glam-solver` | Isolated untrusted discovery: CaDiCaL 2.2.1 (in-memory LRAT tracing + RUP trimming) & optional `z3`/`cvc5` SMT adapter | `rustsat`, `rustsat-cadical` |
+| `glam-db` | SQLite WAL store, `CommitNode` DAG, 3-tier OCC, discovery index, offline-LRAT `glam-bundle-v1` | `rusqlite` (`bundled`) |
 | `glam-cli` | Thin `glam` binary: CLI verbs, `:<macro>` user profiles, `glam shell`, stdlib `glam serve`/`pull` | Workspace only |
 
 ---
@@ -75,6 +76,7 @@ Global selection flags & environment variables:
 - [`docs/FoundationAndEffects.md`](docs/FoundationAndEffects.md) — QTT kernel, algebraic concurrency, Hoare splicing, law mutation
 - [`docs/DataAndAcceleration.md`](docs/DataAndAcceleration.md) — Second-class functions, `IsFlat` + `data`, operational refinements, NaN-free floats, coalgebras
 - [`docs/AuthoringAndSpecs.md`](docs/AuthoringAndSpecs.md) — Canonical S-expr authoring IR, automatic `Interface` footprints, `META` sandbox
+- [`docs/VerificationAndSearch.md`](docs/VerificationAndSearch.md) — 3-tier `QF_ABV` verification, zero-dep LRAT checking, `ArgMin` superoptimization & stress tests
 - [`docs/CodeDatabase.md`](docs/CodeDatabase.md) — Crypto-agile `CasEnvelope`, `$GLAM_HOME`, multi-agent OCC, `/v1/...` HTTP API
 - [`docs/BootstrapAndGuardrails.md`](docs/BootstrapAndGuardrails.md) — Acyclic crate DAG, `guardrails.toml`, SQLite telemetry
 - [`docs/Roadmap.md`](docs/Roadmap.md) — Phased implementation plan & design sessions

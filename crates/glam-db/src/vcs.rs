@@ -829,7 +829,7 @@ impl GlamDb {
             verify_cache.insert_cert(to_verify_cert(&c));
         }
 
-        let solver = BuiltInSymbolicSolver;
+        let solver = glam_solver::default_tiered_solver(Duration::from_secs(5));
         let mut report = verify_vc_set(&solver, &mut verify_cache, &all_vcs)
             .map_err(|(goal, reason)| DbError::ProofVerificationFailed { goal, reason })?;
 
@@ -839,17 +839,38 @@ impl GlamDb {
             let pairs: Vec<String> = tactics.iter().map(|(k, v)| format!("{k}={v}")).collect();
             format!(" [tactics: {}]", pairs.join(", "))
         };
+        let append_tactic = |trace: &str| -> String {
+            if tactic_tag.is_empty() || trace.contains("[tactics:") {
+                return trace.to_string();
+            }
+            if trace.starts_with("lrat-v1:\n") {
+                if trace.ends_with('\n') {
+                    format!("{trace}c{tactic_tag}\n")
+                } else {
+                    format!("{trace}\nc{tactic_tag}\n")
+                }
+            } else {
+                format!("{trace}{tactic_tag}")
+            }
+        };
 
         let mut witness_hashes = Vec::new();
         for cert in &mut report.certificates {
-            if !tactic_tag.is_empty() && !cert.witness_trace.contains("[tactics:") {
-                cert.witness_trace.push_str(&tactic_tag);
-            }
+            cert.witness_trace = append_tactic(&cert.witness_trace);
+            let is_external = cert.backend.starts_with("external:");
             self.backend.put_proof_cert(&StoredProofCert {
                 goal_hash: cert.goal_hash,
                 checker_ver: CHECKER_VERSION.into(),
-                status: VerificationStatus::VerifiedLocally,
-                trust_source: None,
+                status: if is_external {
+                    VerificationStatus::TrustedExternally
+                } else {
+                    VerificationStatus::VerifiedLocally
+                },
+                trust_source: if is_external {
+                    Some(cert.backend.clone())
+                } else {
+                    None
+                },
                 backend: cert.backend.clone(),
                 witness_trace: cert.witness_trace.clone(),
                 project: project.to_string(),
@@ -862,7 +883,7 @@ impl GlamDb {
                         vc: vc.clone(),
                         claimed_goal: *gh,
                         backend: cert.backend.clone(),
-                        witness_trace: format!("{}{}", cert.witness_trace, tactic_tag),
+                        witness_trace: append_tactic(&cert.witness_trace),
                     },
                     HashAlg::Blake3_256,
                 );
@@ -1083,7 +1104,8 @@ impl GlamDb {
                             }
                         }
                         let mut vcache = (*vcache_seed).clone();
-                        verify_vc_set(&BuiltInSymbolicSolver, &mut vcache, &vcs)
+                        let solver = glam_solver::default_tiered_solver(per_mutant_timeout);
+                        verify_vc_set(&solver, &mut vcache, &vcs)
                             .map(|_| ())
                             .map_err(|(n, r)| format!("killed by scoped VC {n}: {r}"))
                     }
@@ -1116,7 +1138,7 @@ impl GlamDb {
                         {
                             return Ok(());
                         }
-                        let solver = BuiltInSymbolicSolver;
+                        let solver = glam_solver::default_tiered_solver(per_mutant_timeout);
                         for (gh, vc) in vcs.iter() {
                             if vc.name != *vc_name {
                                 continue;
@@ -1180,7 +1202,8 @@ impl GlamDb {
                             }
                         }
                         let mut vcache = (*vcache_seed).clone();
-                        verify_vc_set(&BuiltInSymbolicSolver, &mut vcache, &vcs)
+                        let solver = glam_solver::default_tiered_solver(per_mutant_timeout);
+                        verify_vc_set(&solver, &mut vcache, &vcs)
                             .map(|_| ())
                             .map_err(|(n, r)| format!("killed by VC {n}: {r}"))
                     }

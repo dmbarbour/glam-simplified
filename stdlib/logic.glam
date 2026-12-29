@@ -66,6 +66,27 @@
   (introduce logic.sub : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
     (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 3 () a b)))
 
+  (introduce logic.bvand : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 4 () a b)))
+
+  (introduce logic.bvor : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 5 () a b)))
+
+  (introduce logic.bvxor : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 6 () a b)))
+
+  (introduce logic.shl : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 7 () a b)))
+
+  (introduce logic.lshr : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 8 () a b)))
+
+  (introduce logic.ashr : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 9 () a b)))
+
+  (introduce logic.mul : (-> (w (Data Expr)) (w (Data Expr)) (Data Expr)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Expr 10 () a b)))
+
   (introduce logic.select : (-> (w (Data Mem)) (w (Data Expr)) (Data Expr)) =
     (lam ((w m : (Data Mem)) (w a : (Data Expr))) (ctor Expr 11 () m a)))
 
@@ -85,11 +106,29 @@
   (introduce logic.ne : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
     (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 3 () a b)))
 
+  (introduce logic.ult : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 4 () a b)))
+
+  (introduce logic.ule : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 5 () a b)))
+
+  (introduce logic.slt : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 6 () a b)))
+
+  (introduce logic.sle : (-> (w (Data Expr)) (w (Data Expr)) (Data Pred)) =
+    (lam ((w a : (Data Expr)) (w b : (Data Expr))) (ctor Pred 7 () a b)))
+
   (introduce logic.aligned : (-> (w (Data Expr)) (w U64) (Data Pred)) =
     (lam ((w e : (Data Expr)) (w align : U64)) (ctor Pred 8 () e align)))
 
+  (introduce logic.not : (-> (w (Data Pred)) (Data Pred)) =
+    (lam (w p : (Data Pred)) (ctor Pred 9 () p)))
+
   (introduce logic.and : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
     (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 10 () a b)))
+
+  (introduce logic.or : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
+    (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 11 () a b)))
 
   (introduce logic.implies : (-> (w (Data Pred)) (w (Data Pred)) (Data Pred)) =
     (lam ((w a : (Data Pred)) (w b : (Data Pred))) (ctor Pred 12 () a b)))
