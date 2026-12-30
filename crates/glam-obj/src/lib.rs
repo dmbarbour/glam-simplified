@@ -1516,4 +1516,371 @@ mod tests {
             "AUD-037a: 600-deep nested Term wire payload must return Err instead of recursing unboundedly"
         );
     }
+
+    #[test]
+    fn audit_o2_c3_resolve_lattice_remount_edgemap_and_traits() {
+        let mut store = SpecStore::new();
+
+        // AUD-038: Duplicate direct identical parent must NOT trigger spurious InconsistentMro!
+        let base = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("x"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(1), vec![]),
+            },
+        )));
+        let dup_child = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(base.clone()))
+                .with_parent(ParentEdge::static_parent(base.clone())),
+        );
+        resolve_object(&mut store, dup_child)
+            .expect("AUD-038: duplicate direct identical parent must deduplicate cleanly in C3");
+
+        // AUD-039: Static sub-parent containing `Extend` must flatten its inner clauses, not emit Remove!
+        let sub_with_ext_doc =
+            parse_tx_sexpr("(:tx (:extend inner (:introduce val : :U64 = 77)))").unwrap();
+        let sub_with_ext = store.insert(SpecNode {
+            parents: sub_with_ext_doc.delta.add_parents,
+            clauses: sub_with_ext_doc.delta.clauses,
+        });
+        let host_ext = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("pkg"),
+            ClauseKind::Extend(SpecDelta {
+                add_parents: vec![ParentEdge::static_parent(sub_with_ext)],
+                ..Default::default()
+            }),
+        )));
+        let r_ext = resolve_object(&mut store, host_ext)
+            .expect("AUD-039: resolve static sub-parent Extend");
+        assert!(
+            r_ext
+                .slots
+                .contains_key(&SlotPath::new(["pkg", "inner", "val"])),
+            "AUD-039: nested Extend inside static sub-parent must produce pkg.inner.val"
+        );
+
+        // AUD-040: Static sub-parent inside `Extend` MUST obey enclosing `EdgeMap` firewall!
+        let evil_lib = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("bad"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(666), vec![]),
+            },
+        )));
+        let plugin_sub = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("sub"),
+            ClauseKind::Extend(SpecDelta {
+                add_parents: vec![ParentEdge::static_parent(evil_lib)],
+                ..Default::default()
+            }),
+        )));
+        let firewalled = store.insert(SpecNode::new().with_parent(ParentEdge::split_mapped(
+            plugin_sub,
+            PathMap::mount(["p"]).forbid_prefix(["sub", "bad"]),
+            PathMap::mount(["p"]),
+        )));
+        assert!(
+            matches!(
+                resolve_object(&mut store, firewalled),
+                Err(ObjError::ForbiddenPath { .. })
+            ),
+            "AUD-040: static sub-parent inside Extend must NOT bypass enclosing EdgeMap firewall"
+        );
+
+        // AUD-041: RemoveTree on a sub-object with Phase-2 inherited slots must remove inherited slots too!
+        let sub_base = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("k"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(5), vec![]),
+            },
+        )));
+        let host_with_sub = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("m"),
+            ClauseKind::Extend(SpecDelta {
+                add_parents: vec![ParentEdge::static_parent(sub_base)],
+                ..Default::default()
+            }),
+        )));
+        let host_rm = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(host_with_sub))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("m"),
+                    ClauseKind::RemoveTree,
+                )),
+        );
+        let r_rm =
+            resolve_object(&mut store, host_rm).expect("AUD-041: RemoveTree over inherited sub");
+        assert!(
+            !r_rm.slots.contains_key(&SlotPath::new(["m", "k"])),
+            "AUD-041: RemoveTree must remove Phase-2 inherited slot m.k"
+        );
+
+        // AUD-042a: Remove followed by Abstract with new type must update contract (not keep stale U64!)
+        let b_rm = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(base.clone()))
+                .with_clause(SlotClause::new(SlotPath::single("x"), ClauseKind::Remove)),
+        );
+        let c_abs = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(b_rm.clone()))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("x"),
+                    ClauseKind::Abstract {
+                        contract: Term::BoolTy,
+                        deps: vec![],
+                    },
+                )),
+        );
+        let r_abs = resolve_object(&mut store, c_abs).expect("AUD-042a: Abstract after Remove");
+        match &r_abs.slots[&SlotPath::single("x")] {
+            ResolvedSlot::Abstract { contract, .. } => assert_eq!(
+                *contract,
+                Term::BoolTy,
+                "AUD-042a: Abstract after Remove must use new Bool contract, not stale U64"
+            ),
+            other => panic!("expected Abstract, got {other:?}"),
+        }
+
+        // AUD-042b: Diamond symmetry between `Remove + re-Introduce` (B) and `Override(uses_prior)` (C)!
+        let b_reset = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(b_rm))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("x"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(2), vec![]),
+                    },
+                )),
+        );
+        let c_coop = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(base.clone()))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("x"),
+                    ClauseKind::Override {
+                        contract: None,
+                        body: SlotBody::term(
+                            Term::Global("@prior.x".into()),
+                            vec![ReadDep::prior_interface(SlotPath::single("x"))],
+                        ),
+                        uses_prior: true,
+                    },
+                )),
+        );
+        let join_bc = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(b_reset.clone()))
+                .with_parent(ParentEdge::static_parent(c_coop.clone())),
+        );
+        let join_cb = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(c_coop))
+                .with_parent(ParentEdge::static_parent(b_reset)),
+        );
+        assert!(
+            matches!(
+                resolve_object(&mut store, join_bc),
+                Err(ObjError::DiamondConflict { .. })
+            ),
+            "AUD-042b: (B: reset, C: coop) must report DiamondConflict symmetrically"
+        );
+        assert!(
+            matches!(
+                resolve_object(&mut store, join_cb),
+                Err(ObjError::DiamondConflict { .. })
+            ),
+            "AUD-042b: (C: coop, B: reset) must report DiamondConflict symmetrically"
+        );
+
+        // AUD-042c: Diamond AmbiguousIntroduction resolved by explicit `Replace` in join!
+        let intro_1 = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("dup"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(1), vec![]),
+            },
+        )));
+        let intro_2 = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("dup"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(2), vec![]),
+            },
+        )));
+        let join_repl = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(intro_1))
+                .with_parent(ParentEdge::static_parent(intro_2))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("dup"),
+                    ClauseKind::Replace {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(3), vec![]),
+                    },
+                )),
+        );
+        resolve_object(&mut store, join_repl)
+            .expect("AUD-042c: Replace in join must resolve diamond AmbiguousIntroduction");
+
+        // AUD-043a: Cross-slot `@prior.other` must be rejected!
+        let cross_prior = store.insert(
+            SpecNode::new()
+                .with_parent(ParentEdge::static_parent(base))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("y"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(
+                            Term::Global("@prior.x".into()),
+                            vec![ReadDep::prior_interface(SlotPath::single("x"))],
+                        ),
+                    },
+                )),
+        );
+        assert!(
+            resolve_object(&mut store, cross_prior).is_err(),
+            "AUD-043a: cross-slot @prior.x inside y must be rejected"
+        );
+
+        // AUD-043b: Same-slot transparent `PriorImpl` must expose lower layer's `deps` in CheckCache!
+        let tx_prior_impl = parse_tx_sexpr(
+            "(:tx
+               (:introduce helper : :U64 = 10)
+               (:introduce f : :U64 = (:unfold helper))
+               (:override f = (:let (~p : (:Eq :U64 (:unfold _f) 10)) (:refl :U64 10) (:unfold _f))))",
+        )
+        .unwrap();
+        let spec_pi = store.insert(SpecNode {
+            parents: tx_prior_impl.delta.add_parents,
+            clauses: tx_prior_impl.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), spec_pi)
+            .expect("AUD-043b: transparent PriorImpl must include lower layer deps in local_env");
+
+        // AUD-044: `(:bundle Trait Inst)` with `:struct` member + standalone `@bundle:` rejection!
+        let tx_bundle_struct = parse_tx_sexpr(
+            "(:tx
+               (:extend T
+                 (:abstract S : (:Type 0))
+                 (:abstract val : S))
+               (:extend I
+                 (:struct S (n : :U64))
+                 (:introduce val : S = (:new S (n 42))))
+               (:introduce use_t : (:pi (:using $m : T) :U64)
+                 = (:lam (:using $m : T) 1))
+               (:introduce run : :U64 = (use_t (:bundle T I))))",
+        )
+        .unwrap();
+        let spec_bs = store.insert(SpecNode {
+            parents: tx_bundle_struct.delta.add_parents,
+            clauses: tx_bundle_struct.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), spec_bs)
+            .expect("AUD-044a: (:bundle T I) must lower struct schema member I.S");
+
+        let tx_bad_bundle = parse_tx_sexpr(
+            "(:tx
+               (:extend T (:abstract v : :U64))
+               (:extend I (:introduce v : :U64 = 1))
+               (:introduce leak : :U64 = (:bundle T I)))",
+        )
+        .unwrap();
+        let spec_bb = store.insert(SpecNode {
+            parents: tx_bad_bundle.delta.add_parents,
+            clauses: tx_bad_bundle.delta.clauses,
+        });
+        assert!(
+            resolve_object(&mut store, spec_bb).is_err(),
+            "AUD-044d: standalone (:bundle T I) outside App must be rejected"
+        );
+
+        // AUD-045: Forbidding top-level `x` must NOT falsely forbid `sub.x` inside `(:extend sub ...)`!
+        let tx_sub_x = parse_tx_sexpr(
+            "(:tx
+               (:extend sub
+                 (:introduce x : :U64 = 9)
+                 (:introduce y : :U64 = x)))",
+        )
+        .unwrap();
+        let spec_sub_x = store.insert(SpecNode {
+            parents: tx_sub_x.delta.add_parents,
+            clauses: tx_sub_x.delta.clauses,
+        });
+        let spec_sub_x_fw = store.insert(SpecNode::new().with_parent(ParentEdge::split_mapped(
+            spec_sub_x,
+            PathMap::identity(),
+            PathMap::identity().forbid_prefix(["x"]),
+        )));
+        check_object(
+            &mut store,
+            &mut CheckCache::new(),
+            &Env::new(),
+            spec_sub_x_fw,
+        )
+        .expect("AUD-045: forbidding top-level `x` must NOT reject `sub.x` inside extend sub");
+
+        // AUD-051: Contract using `(:unfold OpaqueStruct)` must NOT trigger false OpaqueTypeViolation!
+        let tx_unfold_ct = parse_tx_sexpr(
+            "(:tx
+               (:struct :opaque Box (v : :U64))
+               (:introduce peek : (:-> ($ (:unfold Box)) :U64)
+                 = (:lam ($b : (:unfold Box)) (:proj $b v))))",
+        )
+        .unwrap();
+        let spec_uc = store.insert(SpecNode {
+            parents: tx_unfold_ct.delta.add_parents,
+            clauses: tx_unfold_ct.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), spec_uc)
+            .expect("AUD-051: contract using (:unfold Box) must pass opaque access check");
+
+        // AUD-052: Outer inheriting Inner from BaseOuter while Outer.Inner inherits Mixin!
+        let tx_outer_base = parse_tx_sexpr(
+            "(:tx
+               (:extend Inner (:introduce a : :U64 = 1)))",
+        )
+        .unwrap();
+        let outer_base = store.insert(SpecNode {
+            parents: tx_outer_base.delta.add_parents,
+            clauses: tx_outer_base.delta.clauses,
+        });
+        let mixin_inner = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("b"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(2), vec![]),
+            },
+        )));
+        let host_nested = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("Outer"),
+            ClauseKind::Extend(SpecDelta {
+                add_parents: vec![ParentEdge::static_parent(outer_base)],
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("Inner"),
+                    ClauseKind::Extend(SpecDelta {
+                        add_parents: vec![ParentEdge::static_parent(mixin_inner)],
+                        ..Default::default()
+                    }),
+                )],
+                ..Default::default()
+            }),
+        )));
+        let r_nested =
+            resolve_object(&mut store, host_nested).expect("AUD-052: nested Outer/Inner");
+        assert!(
+            r_nested
+                .slots
+                .contains_key(&SlotPath::new(["Outer", "Inner", "a"]))
+        );
+        assert!(
+            r_nested
+                .slots
+                .contains_key(&SlotPath::new(["Outer", "Inner", "b"]))
+        );
+    }
 }
