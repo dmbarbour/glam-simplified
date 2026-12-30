@@ -284,7 +284,24 @@ fn ambient_synth_env() -> Env {
             Term::arrow(
                 Usage::Many,
                 Term::StrTy,
-                Term::arrow(Usage::Many, dir_ty.clone(), dir_ty),
+                Term::arrow(Usage::Many, dir_ty.clone(), dir_ty.clone()),
+            ),
+        ),
+    );
+    // `dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> Dir`
+    env.insert_opaque(
+        "dir_tabulate_lazy",
+        Term::arrow(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::arrow(
+                Usage::Many,
+                Term::arrow(
+                    Usage::Many,
+                    u64_ty.clone(),
+                    Term::sigma(Usage::Many, Term::StrTy, Term::lazy_ty(Term::BytesTy)),
+                ),
+                dir_ty,
             ),
         ),
     );
@@ -450,6 +467,31 @@ fn ambient_synth_env() -> Env {
     // `for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
     env.insert_opaque(
         "for_range",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::arrow(
+                Usage::Many,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::Many,
+                    Term::Var(0),
+                    Term::arrow(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::Many,
+                            u64_ty.clone(),
+                            Term::arrow(Usage::Many, Term::Var(0), Term::Var(0)),
+                        ),
+                        Term::Var(0),
+                    ),
+                ),
+            ),
+        ),
+    );
+    // `for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
+    env.insert_opaque(
+        "for_range_lin",
         Term::pi(
             Usage::Zero,
             Term::Type(0),

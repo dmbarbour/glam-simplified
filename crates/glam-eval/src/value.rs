@@ -18,6 +18,7 @@ use crate::artifact::{BlobRope, Dir};
 pub enum ArrayBuf {
     U8(Vec<u8>),
     U32(Vec<u32>),
+    I32(Vec<i32>),
     U64(Vec<u64>),
     Generic(Vec<Value>),
 }
@@ -27,6 +28,7 @@ impl ArrayBuf {
         match self {
             ArrayBuf::U8(v) => v.len(),
             ArrayBuf::U32(v) => v.len(),
+            ArrayBuf::I32(v) => v.len(),
             ArrayBuf::U64(v) => v.len(),
             ArrayBuf::Generic(v) => v.len(),
         }
@@ -40,6 +42,9 @@ impl ArrayBuf {
         match self {
             ArrayBuf::U8(v) => v.get(idx).map(|&x| Value::Int(IntKind::U8, x as u64)),
             ArrayBuf::U32(v) => v.get(idx).map(|&x| Value::Int(IntKind::U32, x as u64)),
+            ArrayBuf::I32(v) => v
+                .get(idx)
+                .map(|&x| Value::Int(IntKind::I32, IntKind::I32.normalize(x as i64 as u64))),
             ArrayBuf::U64(v) => v.get(idx).map(|&x| Value::Int(IntKind::U64, x)),
             ArrayBuf::Generic(v) => v.get(idx).cloned(),
         }
@@ -60,6 +65,10 @@ impl ArrayBuf {
             }
             (ArrayBuf::U32(v), Value::Int(IntKind::U32, x)) => {
                 v[idx] = x as u32;
+                Ok(())
+            }
+            (ArrayBuf::I32(v), Value::Int(IntKind::I32, x)) => {
+                v[idx] = IntKind::I32.as_i64(x) as i32;
                 Ok(())
             }
             (ArrayBuf::U64(v), Value::Int(IntKind::U64, x)) => {
@@ -104,6 +113,20 @@ impl ArrayBuf {
                     vals.into_iter()
                         .map(|v| match v {
                             Value::Int(_, x) => x as u32,
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                )
+            }
+            Some(Value::Int(IntKind::I32, _))
+                if vals
+                    .iter()
+                    .all(|v| matches!(v, Value::Int(IntKind::I32, _))) =>
+            {
+                ArrayBuf::I32(
+                    vals.into_iter()
+                        .map(|v| match v {
+                            Value::Int(IntKind::I32, x) => IntKind::I32.as_i64(x) as i32,
                             _ => unreachable!(),
                         })
                         .collect(),
@@ -280,6 +303,12 @@ impl Value {
                         h.write_u8(1);
                         for &x in v {
                             h.write_u32(x);
+                        }
+                    }
+                    ArrayBuf::I32(v) => {
+                        h.write_u8(4);
+                        for &x in v {
+                            h.write_u32(x as u32);
                         }
                     }
                     ArrayBuf::U64(v) => {

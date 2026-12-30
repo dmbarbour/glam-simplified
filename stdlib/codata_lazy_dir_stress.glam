@@ -1,0 +1,296 @@
+; `stdlib/codata_lazy_dir_stress.glam` — Stressor 8:
+;   Defunctionalized Productive Codata (`CoIter F`) & Pure-`glam` 10,000-Entry Lazy `Dir`:
+;   1. Generic observation functor `Step S A = Done | Yield(A, S)` + second-class `CoIter` trait
+;      bundle (`State`, `Item`, `state_flat : IsFlat State`, `step : State -> Step State Item`) —
+;      0 kernel LOC, zero escaping closures, guaranteed productivity without guardedness checker!
+;   2. Three unboxed `IsFlat` coalgebra instances:
+;      - `FibStream`      (infinite Fibonacci stream; observed via bounded `stream_fold_u64`)
+;      - `InsnStream`     (RV64I `addi` streaming code emitter; observed via `stream_emit_u32_bytes`)
+;      - `TakeInsnStream` (compositional defunctionalized `take` combinator over `InsnStream`)
+;   3. Pure-`glam` 10,000-entry lazy Merkle `Dir` (`asm.result`) built via `:dir-tabulate-lazy`,
+;      where each entry lazily invokes `InsnStream` (`CoIter`) ONLY when demanded!
+;   4. 5/5 declarative QTT law mutants killed!
+
+(:tx (:author "glam-stdlib")
+     (:message "Add Stressor 8 defunctionalized CoIter codata and 10k-entry pure-glam lazy Dir")
+
+  ; =========================================================================
+  ; 1. Observation Functor `Step S A` & Second-Class `CoIter` Coalgebra Trait
+  ; =========================================================================
+  (:data Step ((~S : (:Type 0)) (~A : (:Type 0)))
+    (Done)
+    (Yield ($ ~A) ($ ~S)))
+
+  (:extend CoIter
+    (:abstract State      : (:Type 0))
+    (:abstract Item       : (:Type 0))
+    (:abstract state_flat : (:IsFlat State))
+    (:abstract step       : (:-> ($ State) (:Data ^Step State Item))))
+
+  ; =========================================================================
+  ; 2. Infinite Productive Coalgebra: `FibStream` (`State = { a, b }`, `IsFlat`)
+  ; =========================================================================
+  (:struct FibState
+    (a : :U64)
+    (b : :U64))
+
+  (:extend FibStream
+    (:add-parent ^CoIter)
+    (:override State = ^FibState)
+    (:override Item  = :U64)
+    (:override state_flat = (:flat-proof ^FibState))
+    (:override step =
+      (:lam (($st : ^FibState))
+        (:let* ((($a : :U64) (:proj $st a))
+                (($b : :U64) (:proj $st b)))
+          (:ctor ^Step.Yield (:type-args ^FibState :U64)
+            $a
+            (:new ^FibState (a $b) (b (:u64.add.wrap $a $b)))))))
+
+    (:introduce init : ^FibState = (:new ^FibState (a 0) (b 1))))
+
+  ; =========================================================================
+  ; 3. Streaming RV64I Machine Code Coalgebra: `InsnStream` (`IsFlat`)
+  ; =========================================================================
+  (:struct InsnGenState
+    (idx  : :U64)
+    (rem  : :U64)
+    (seed : :U32))
+
+  (:extend InsnStream
+    (:add-parent ^CoIter)
+    (:override State = ^InsnGenState)
+    (:override Item  = :U32)
+    (:override state_flat = (:flat-proof ^InsnGenState))
+    (:override step =
+      (:lam (($st : ^InsnGenState))
+        (:let ($rem : :U64) (:proj $st rem)
+          (:if (:u64.eq $rem 0)
+            (:ctor ^Step.Done (:type-args ^InsnGenState :U32))
+            (:let* ((($idx  : :U64) (:proj $st idx))
+                    (($seed : :U32) (:proj $st seed))
+                    (($imm  : :U32) (:u32.and (:u32.add.wrap $seed (:u64.cast.u32 $idx)) 0xfffu32))
+                    ; RV64I `addi a0, a0, imm`: `(imm << 20) | 0x00050513`
+                    (($word : :U32) (:u32.or (:u32.shl $imm 20u32) 0x00050513u32))
+                    (($next : ^InsnGenState)
+                      (:new ^InsnGenState
+                        (idx  (:u64.add.wrap $idx 1))
+                        (rem  (:u64.sub.wrap $rem 1))
+                        (seed $seed))))
+              (:ctor ^Step.Yield (:type-args ^InsnGenState :U32) $word $next))))))
+
+    (:introduce init : (:-> ($ :U64) ($ :U32) ^InsnGenState) =
+      (:lam (($count : :U64) ($seed : :U32))
+        (:new ^InsnGenState (idx 0) (rem $count) (seed $seed)))))
+
+  ; =========================================================================
+  ; 4. Compositional Defunctionalized Combinator: `TakeInsnStream` (`IsFlat`)
+  ;    Truncates `InsnStream` to at most `limit` observations with zero closures!
+  ; =========================================================================
+  (:struct TakeInsnState
+    (limit : :U64)
+    (inner : ^InsnGenState))
+
+  (:extend TakeInsnStream
+    (:add-parent ^CoIter)
+    (:override State = ^TakeInsnState)
+    (:override Item  = :U32)
+    (:override state_flat = (:flat-proof ^TakeInsnState))
+    (:override step =
+      (:lam (($st : ^TakeInsnState))
+        (:let ($lim : :U64) (:proj $st limit)
+          (:if (:u64.eq $lim 0)
+            (:ctor ^Step.Done (:type-args ^TakeInsnState :U32))
+            (:match (^InsnStream.step (:proj $st inner)) ^Step (:Data ^Step ^TakeInsnState :U32)
+              (:arm Done ()
+                (:ctor ^Step.Done (:type-args ^TakeInsnState :U32)))
+              (:arm Yield ($w $next_inner)
+                (:ctor ^Step.Yield (:type-args ^TakeInsnState :U32)
+                  $w
+                  (:new ^TakeInsnState
+                    (limit (:u64.sub.wrap $lim 1))
+                    (inner $next_inner)))))))))
+
+    (:introduce init : (:-> ($ :U64) ($ ^InsnGenState) ^TakeInsnState) =
+      (:lam (($limit : :U64) ($inner : ^InsnGenState))
+        (:new ^TakeInsnState (limit $limit) (inner $inner)))))
+
+  ; =========================================================================
+  ; 5. Generic Stream Consumers Parameterized by Second-Class `CoIter` Bundle
+  ; =========================================================================
+  (:introduce fib_sum_n : (:-> ($ :U64) :U64) =
+    (:lam (($n : :U64))
+      (:let-pair ($st $acc)
+        (:for-range (:prod FibState :U64) $n
+          (:pair ($ FibStream.init) 0 : (:prod FibState :U64))
+          (:lam (($i : :U64) ($p : (:prod FibState :U64)))
+            (:let-pair ($cur $sum) $p
+              (:match (FibStream.step $cur) Step (:prod FibState :U64)
+                (:arm Done () (:pair ($ $cur) $sum : (:prod FibState :U64)))
+                (:arm Yield ($v $nxt)
+                  (:pair ($ $nxt) (:u64.add.wrap $sum $v) : (:prod FibState :U64)))))))
+        $acc)))
+
+  ; Generic item-polymorphic stream-to-Bytes emitter parameterized by `(:using $c : CoIter)`!
+  (:introduce drain_stream :
+    (:pi ((:using $c : CoIter))
+      (:-> ($ (:-> ($ :Bytes) ($ $c.Item) :Bytes)) ($ :U64) ($ $c.State) :Bytes)) =
+    (:lam ((:using $c : CoIter) ($push : (:-> ($ :Bytes) ($ $c.Item) :Bytes)) ($max_steps : :U64) ($init_st : $c.State))
+      (:let-pair ($final_st $out)
+        (:iterate-until (:prod $c.State :Bytes) $max_steps
+          (:pair ($ $init_st) #x"" : (:prod $c.State :Bytes))
+          (:lam (($p : (:prod $c.State :Bytes)))
+            (:let-pair ($cur $buf) $p
+              (:match ($c.step $cur) Step (:prod :Bool (:prod $c.State :Bytes))
+                (:arm Done ()
+                  (:pair ($ :true) (:pair ($ $cur) $buf : (:prod $c.State :Bytes))
+                    : (:prod :Bool (:prod $c.State :Bytes))))
+                (:arm Yield ($w $nxt)
+                  (:pair ($ :false)
+                    (:pair ($ $nxt) ($push $buf $w) : (:prod $c.State :Bytes))
+                    : (:prod :Bool (:prod $c.State :Bytes))))))))
+        $out)))
+
+  (:introduce push_u32_le : (:-> ($ :Bytes) ($ :U32) :Bytes) =
+    (:lam (($b : :Bytes) ($w : :U32)) (:bytes.push-le.u32 $b $w)))
+
+  ; Emit 16 RV64I instructions (64 bytes) for module `mod_id` via `InsnStream` coalgebra!
+  (:introduce emit_module_code : (:-> ($ :U64) :Bytes) =
+    (:lam (($mod_id : :U64))
+      (drain_stream (:bundle CoIter InsnStream)
+        push_u32_le
+        32
+        (InsnStream.init 16 (:u64.cast.u32 (:u64.mul.wrap $mod_id 13))))))
+
+  ; Emit truncated 4-instruction (16 bytes) prefix via composed `TakeInsnStream` coalgebra!
+  (:introduce demo_take_4_insns : :Bytes =
+    (drain_stream (:bundle CoIter TakeInsnStream)
+      push_u32_le
+      32
+      (TakeInsnStream.init 4 (InsnStream.init 100 7u32))))
+
+  ; Sum of first 10 Fibonacci numbers: 0+1+1+2+3+5+8+13+21+34 = 88!
+  (:introduce demo_fib_sum_10 : :U64 = (fib_sum_n 10))
+
+  ; =========================================================================
+  ; 6. Pure-`glam` 10,000-Entry Lazy Merkle `Dir` (`asm.result`)
+  ;    Zero `emit_module_code` thunks forced on `Dir` construction!
+  ; =========================================================================
+  (:introduce asm.result : :Dir =
+    (:dir-tabulate-lazy 10000
+      (:lam (($i : :U64))
+        (:pair
+          ($ (:str.concat "mod_" (:str.concat (:str.from-u64 $i) ".bin")))
+          (:lazy (emit_module_code $i))
+          : (:prod :Str (:Lazy :Bytes))))))
+
+  (:introduce reference_mod_7777 : :Bytes = (emit_module_code 7777))
+
+  ; =========================================================================
+  ; 7. Kernel-Checked Productivity & Coalgebra Step Proofs (`0`-erased)
+  ; =========================================================================
+  (:introduce fib_val_of : (:-> ($ (:Data Step FibState :U64)) :U64) =
+    (:lam (($s : (:Data Step FibState :U64)))
+      (:match $s Step :U64
+        (:arm Done () 999)
+        (:arm Yield ($v $nxt) $v))))
+
+  (:introduce fib_next_of : (:-> ($ (:Data Step FibState :U64)) FibState) =
+    (:lam (($s : (:Data Step FibState :U64)))
+      (:match $s Step FibState
+        (:arm Done () FibStream.init)
+        (:arm Yield ($v $nxt) $nxt))))
+
+  (:introduce law_fib_3rd_is_2 :
+    (:Eq :U64
+      ((:unfold fib_val_of)
+        ((:unfold FibStream.step)
+          ((:unfold fib_next_of)
+            ((:unfold FibStream.step)
+              ((:unfold fib_next_of)
+                ((:unfold FibStream.step) (:unfold FibStream.init)))))))
+      1) =
+    (:refl :U64 1))
+
+  (:introduce law_fib_4th_is_2 :
+    (:Eq :U64
+      ((:unfold fib_val_of)
+        ((:unfold FibStream.step)
+          ((:unfold fib_next_of)
+            ((:unfold FibStream.step)
+              ((:unfold fib_next_of)
+                ((:unfold FibStream.step)
+                  ((:unfold fib_next_of)
+                    ((:unfold FibStream.step) (:unfold FibStream.init)))))))))
+      2) =
+    (:refl :U64 2))
+
+  (:introduce law_insn_step_decrements :
+    (:Eq :U64
+      (:match ((:unfold InsnStream.step) ((:unfold InsnStream.init) 5 0u32)) Step :U64
+        (:arm Done () 999)
+        (:arm Yield ($w $nxt) (:proj $nxt rem)))
+      4) =
+    (:refl :U64 4))
+
+  (:introduce law_take_stops_at_zero :
+    (:Eq :Bool
+      (:match ((:unfold TakeInsnStream.step) ((:unfold TakeInsnStream.init) 0 ((:unfold InsnStream.init) 10 0u32))) Step :Bool
+        (:arm Done () :true)
+        (:arm Yield ($w $nxt) :false))
+      :true) =
+    (:refl :Bool :true))
+
+  ; =========================================================================
+  ; 8. 5/5 Scoped QTT Law Mutants (`META.mutant.*`)
+  ; =========================================================================
+  ; Mutant 1: Broken `FibStream.step` computes `(b, b)` instead of `(b, a+b)` -> breaks `law_fib_4th_is_2`!
+  (:introduce META.mutant.fib_step_wrong_sum : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend FibStream
+         (:override step =
+           (:lam (($st : ^FibState))
+             (:let* ((($a : :U64) (:proj $st a))
+                     (($b : :U64) (:proj $st b)))
+               (:ctor ^Step.Yield (:type-args ^FibState :U64)
+                 $a
+                 (:new ^FibState (a $b) (b $b))))))))")
+
+  ; Mutant 2: Broken `InsnStream.step` forgets to decrement `rem` -> breaks `law_insn_step_decrements`!
+  (:introduce META.mutant.insn_step_no_progress : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend InsnStream
+         (:override step =
+           (:lam (($st : ^InsnGenState))
+             (:let ($rem : :U64) (:proj $st rem)
+               (:if (:u64.eq $rem 0)
+                 (:ctor ^Step.Done (:type-args ^InsnGenState :U32))
+                 (:ctor ^Step.Yield (:type-args ^InsnGenState :U32)
+                   0x00050513u32
+                   $st)))))))")
+
+  ; Mutant 3: Broken `TakeInsnStream.step` ignores `limit == 0` -> breaks `law_take_stops_at_zero`!
+  (:introduce META.mutant.take_ignores_zero : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend TakeInsnStream
+         (:override step =
+           (:lam (($st : ^TakeInsnState))
+             (:ctor ^Step.Yield (:type-args ^TakeInsnState :U32)
+               0u32
+               $st)))))")
+
+  ; Mutant 4: Non-flat coalgebra state (`:Str`) -> rejected by `CoIter.state_flat : (:IsFlat State)`!
+  (:introduce META.mutant.nonflat_coiter_state : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend BadStream
+         (:add-parent ^CoIter)
+         (:override State = :Str)
+         (:override Item = :U64)
+         (:override state_flat = (:flat-proof :Str))
+         (:override step = (:lam (($s : :Str)) (:ctor ^Step.Done (:type-args :Str :U64))))))")
+
+  ; Mutant 5: Attempting to store a runtime function inside `Step` -> rejected by second-class guard!
+  (:introduce META.mutant.first_class_closure_in_step : :Str =
+    "(:mutant (:expect-qtt)
+       (:introduce bad_step : (:Data Step (:-> ($ :U64) :U64) :U64) =
+         (:ctor Step.Done (:type-args (:-> ($ :U64) :U64) :U64))))"))

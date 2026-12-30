@@ -1,0 +1,641 @@
+; `stdlib/speculate_crdt_stress.glam` — Stressor 10:
+;   1. Speculative `(:speculate ...)` over `:unique` handles WITHOUT RC or full copies:
+;      - `DeltaBuilder`   (parallel-safe append delta + `O(1)` bump-arena rewind on failed primary)
+;      - `OverlayBuilder` (parallel-safe random-access dirty-mask overlay + `par_pair` reads on `&rb`)
+;      - `Reversible`     (sequential-only in-place mutation + undo trail rollback)
+;   2. Scoped `ST` local mutables (`for_range_lin` over `:unique STArray` + `freeze`)
+;      & 2,000-step ping-pong loop arena workload (`demo_ping_pong_2000`)
+;   3. Pure-`glam` Parallel CRDTs (`JoinSemilattice` trait bundle, `WriteOncePool4` deduplication
+;      with conflict `Top`, deterministic tie-breaking `ArgMin`), verified 1T == 4T bit-identical
+;   4. Pure-`glam` `Cursor.split` (body-before-prologue) + propositional Hoare splicing (`META.proof.hoare_splice`)
+;   5. Pure-`glam` Knaster-Tarski monotone branch relaxation (`iterate_until` + parallel Blelloch `array_scan`)
+;   6. 6/6 genuine scoped QTT + LRAT law mutants killed!
+
+(:tx (:author "glam-stdlib")
+     (:message "Add Stressor 10 speculate/DeltaBuilder/OverlayBuilder/Reversible, ST, CRDTs, Hoare splice, and relaxation")
+
+  ; =========================================================================
+  ; 1. Speculative `DeltaBuilder` + `(:speculate ...)` + Bump-Arena Rewind
+  ; =========================================================================
+  (:struct :opaque :unique CodeBuf
+    (bytes : :Bytes)
+    (count : :U64))
+
+  (:struct :opaque :unique BufDelta
+    (patch : :Bytes)
+    (added : :U64))
+
+  (:extend BufDelta
+    (:introduce empty : . = (:new . (patch #x"") (added 0)))
+
+    (:introduce push_u8 : (:-> (! .) ($ :U8) .) =
+      (:lam ((!d : .) ($b : :U8))
+        (:match !d . .
+          (:arm Mk ($added $patch)
+            (:new .
+              (patch (:bytes.push-le.u8 $patch $b))
+              (added (:u64.add.wrap $added 1)))))))
+
+    (:introduce drop : (:-> (! .) :Unit) =
+      (:lam ((!d : .))
+        (:match !d . :Unit (:arm Mk ($a $p) ())))))
+
+  (:extend CodeBuf
+    (:introduce empty : . = (:new . (bytes #x"") (count 0)))
+
+    (:introduce len : (:-> ($ (:& .)) :U64) =
+      (:lam ((&b : (:& .))) (:proj &b count)))
+
+    (:introduce push_u8 : (:-> (! .) ($ :U8) .) =
+      (:lam ((!b : .) ($v : :U8))
+        (:match !b . .
+          (:arm Mk ($bytes $count)
+            (:new .
+              (bytes (:bytes.push-le.u8 $bytes $v))
+              (count (:u64.add.wrap $count 1)))))))
+
+    (:introduce apply_delta : (:-> (! .) (! ^BufDelta) .) =
+      (:lam ((!b : .) (!d : ^BufDelta))
+        (:match !b . .
+          (:arm Mk ($bytes $count)
+            (:match !d (:unfold ^BufDelta) .
+              (:arm Mk ($added $patch)
+                (:new .
+                  (bytes (:bytes.concat $bytes $patch))
+                  (count (:u64.add.wrap $count $added)))))))))
+
+    (:introduce freeze : (:-> (! .) :Bytes) =
+      (:lam ((!b : .))
+        (:match !b . :Bytes (:arm Mk ($bytes $count) $bytes)))))
+
+  ; Primary branch allocates transient symbolic pairs + pushes into branch-local `!d`, then FAILS
+  ; (`false`), triggering `O(1)` bump-arena rewind! Fallback succeeds and commits `!win` ONCE into `!buf`.
+  (:introduce demo_speculate_delta : :Bytes =
+    (:let* (((!buf : CodeBuf) (CodeBuf.empty))
+            ((!buf : CodeBuf) (CodeBuf.push_u8 !buf 0xAAu8))
+            ((!buf : CodeBuf)
+              (:speculate !buf as &rb with (!d : BufDelta) (BufDelta.empty)
+                ; Primary branch: builds transient symbolic work then rejects -> triggers arena rewind!
+                (:let* ((($base_len : :U64) (CodeBuf.len &rb))
+                        (($junk1 : (:prod :U64 :U64)) (:pair ($ $base_len) 111 : (:prod :U64 :U64)))
+                        (($junk2 : (:prod :U64 :U64)) (:pair ($ $base_len) 222 : (:prod :U64 :U64)))
+                        (($junk3 : (:prod (:prod :U64 :U64) (:prod :U64 :U64)))
+                          (:pair ($ $junk1) $junk2 : (:prod (:prod :U64 :U64) (:prod :U64 :U64))))
+                        ((!d : BufDelta) (BufDelta.push_u8 !d 0xFFu8))
+                        ((!d : BufDelta) (BufDelta.push_u8 !d 0xEEu8)))
+                  (:pair ($ :false) !d : (:prod :Bool BufDelta)))
+                ; Fallback branch: reads `&rb` cleanly and commits `[0x11, 0x22]`!
+                (:let* ((($base_len : :U64) (CodeBuf.len &rb))
+                        ((!d : BufDelta) (BufDelta.push_u8 !d (:u64.cast.u8 (:u64.add.wrap 0x10 $base_len))))
+                        ((!d : BufDelta) (BufDelta.push_u8 !d 0x22u8)))
+                  (:pair ($ :true) !d : (:prod :Bool BufDelta)))
+                ($ok !win)
+                (:if $ok
+                  (CodeBuf.apply_delta !buf !win)
+                  (:let ($u : :Unit) (BufDelta.drop !win) !buf)))))
+      (CodeBuf.freeze !buf)))
+
+  ; =========================================================================
+  ; 2. Parallel-Safe Random-Access `OverlayBuilder` (dirty bitmask + overlay array)
+  ; =========================================================================
+  (:struct :opaque :unique RegBank
+    (regs : (:Array 8 :U64)))
+
+  (:struct :opaque :unique RegOverlay
+    (dirty : :U64)
+    (vals  : (:Array 8 :U64)))
+
+  (:extend RegBank
+    (:introduce zeroed : . =
+      (:new . (regs (:array-tabulate :U64 8 (:lam (($i : :U64)) (:u64.mul.wrap $i 10))))))
+
+    (:introduce get : (:-> ($ (:& .)) ($ :U64) :U64) =
+      (:lam ((&rb : (:& .)) ($idx : :U64))
+        (:array-get :U64 8 (:proj &rb regs) $idx)))
+
+    (:introduce apply_overlay : (:-> (! .) (! ^RegOverlay) .) =
+      (:lam ((!rb : .) (!ov : ^RegOverlay))
+        (:match !rb . .
+          (:arm Mk ($regs)
+            (:match !ov (:unfold ^RegOverlay) .
+              (:arm Mk ($dirty $vals)
+                (:new .
+                  (regs
+                    (:array-tabulate :U64 8
+                      (:lam (($i : :U64))
+                        (:let ($bit : :U64) (:u64.shl 1 $i)
+                          (:if (:u64.ne (:u64.and $dirty $bit) 0)
+                            (:array-get :U64 8 $vals $i)
+                            (:array-get :U64 8 $regs $i)))))))))))))
+
+    (:introduce sum_freeze : (:-> (! .) :U64) =
+      (:lam ((!rb : .))
+        (:match !rb . :U64
+          (:arm Mk ($regs)
+            (:array-reduce :U64 8 0 (:lam (($a : :U64) ($b : :U64)) (:u64.add.wrap $a $b)) $regs))))))
+
+  (:extend RegOverlay
+    (:introduce empty : . =
+      (:new . (dirty 0) (vals (:array-tabulate :U64 8 (:lam (($i : :U64)) 0)))))
+
+    (:introduce write : (:-> (! .) ($ :U64) ($ :U64) .) =
+      (:lam ((!ov : .) ($idx : :U64) ($v : :U64))
+        (:match !ov . .
+          (:arm Mk ($dirty $vals)
+            (:new .
+              (dirty (:u64.or $dirty (:u64.shl 1 $idx)))
+              (vals  (:array-set :U64 8 $vals $idx $v)))))))
+
+    (:introduce read : (:-> ($ (:& ^RegBank)) ($ (:& .)) ($ :U64) :U64) =
+      (:lam ((&base : (:& ^RegBank)) (&ov : (:& .)) ($idx : :U64))
+        (:if (:u64.ne (:u64.and (:proj &ov dirty) (:u64.shl 1 $idx)) 0)
+          (:array-get :U64 8 (:proj &ov vals) $idx)
+          (^RegBank.get &base $idx))))
+
+    (:introduce drop : (:-> (! .) :Unit) =
+      (:lam ((!ov : .))
+        (:match !ov . :Unit (:arm Mk ($d $v) ())))))
+
+  ; Speculates random-access writes on `RegBank` (`[0,10,20,30,40,50,60,70]`, sum=280):
+  ; Primary tries writing reg[2]=999 then fails; fallback writes reg[2]=100 and reg[5]=200 (reading
+  ; `&rb` + `&!ov`!) -> final sum = 280 - 20 + 100 - 50 + 200 = 510!
+  (:introduce demo_speculate_overlay : :U64 =
+    (:let* (((!regs : RegBank) (RegBank.zeroed))
+            ; Parallel read-only observation on `&rb` before speculating!
+            (($par_check : :U64)
+              (:borrow !regs as &rb in
+                (:let-pair ($r1 $r7) (:par-pair :U64 :U64 (RegBank.get &rb 1) (RegBank.get &rb 7))
+                  (:u64.add.wrap $r1 $r7))))
+            ((!regs : RegBank)
+              (:speculate !regs as &rb with (!ov : RegOverlay) (RegOverlay.empty)
+                (:let* (((!ov : RegOverlay) (RegOverlay.write !ov 2 999))
+                        (($v2 : :U64) (RegOverlay.read &rb &!ov 2)))
+                  (:pair ($ (:u64.lt $v2 500)) !ov : (:prod :Bool RegOverlay)))
+                (:let* (((!ov : RegOverlay) (RegOverlay.write !ov 2 100))
+                        (($r5_orig : :U64) (RegOverlay.read &rb &!ov 5))
+                        ((!ov : RegOverlay) (RegOverlay.write !ov 5 (:u64.add.wrap $r5_orig 150))))
+                  (:pair ($ :true) !ov : (:prod :Bool RegOverlay)))
+                ($ok !win)
+                (:if $ok
+                  (RegBank.apply_overlay !regs !win)
+                  (:let ($u : :Unit) (RegOverlay.drop !win) !regs)))))
+      (:u64.add.wrap (RegBank.sum_freeze !regs) $par_check)))
+
+  ; =========================================================================
+  ; 3. Sequential-Only `Reversible` Undo Trail (`checkpoint` / `write` / `rollback`)
+  ; =========================================================================
+  (:data UndoLog ()
+    (UNil)
+    (UCons ($ :U64) ($ :U64) ($ .)))
+
+  (:struct :opaque :unique TrailRegs
+    (regs : (:Array 8 :U64))
+    (log  : ^UndoLog))
+
+  (:extend TrailRegs
+    (:introduce init : . =
+      (:new .
+        (regs (:array-tabulate :U64 8 (:lam (($i : :U64)) (:u64.add.wrap $i 1))))
+        (log  (:ctor ^UndoLog.UNil))))
+
+    (:introduce write_logged : (:-> (! .) ($ :U64) ($ :U64) .) =
+      (:lam ((!tr : .) ($idx : :U64) ($v : :U64))
+        (:match !tr . .
+          (:arm Mk ($log $regs)
+            (:let ($old : :U64) (:array-get :U64 8 $regs $idx)
+              (:new .
+                (regs (:array-set :U64 8 $regs $idx $v))
+                (log  (:ctor ^UndoLog.UCons $idx $old $log))))))))
+
+    (:introduce rollback : (:-> (! .) .) =
+      (:lam ((!tr : .))
+        (:match !tr . .
+          (:arm Mk ($log $regs)
+            (:let-pair ($final_regs $final_log)
+              (:iterate-until (:prod (:Array 8 :U64) ^UndoLog) 32
+                (:pair ($ $regs) $log : (:prod (:Array 8 :U64) ^UndoLog))
+                (:lam (($st : (:prod (:Array 8 :U64) ^UndoLog)))
+                  (:let-pair ($cur_r $cur_l) $st
+                    (:match $cur_l ^UndoLog (:prod :Bool (:prod (:Array 8 :U64) ^UndoLog))
+                      (:arm UNil ()
+                        (:pair ($ :true) (:pair ($ $cur_r) (:ctor ^UndoLog.UNil) : (:prod (:Array 8 :U64) ^UndoLog))
+                          : (:prod :Bool (:prod (:Array 8 :U64) ^UndoLog))))
+                      (:arm UCons ($idx $old $rest)
+                        (:pair ($ :false)
+                          (:pair ($ (:array-set :U64 8 $cur_r $idx $old)) $rest : (:prod (:Array 8 :U64) ^UndoLog))
+                          : (:prod :Bool (:prod (:Array 8 :U64) ^UndoLog))))))))
+              (:new . (regs $final_regs) (log $final_log)))))))
+
+    (:introduce sum_freeze : (:-> (! .) :U64) =
+      (:lam ((!tr : .))
+        (:match !tr . :U64
+          (:arm Mk ($log $regs)
+            (:array-reduce :U64 8 0 (:lam (($a : :U64) ($b : :U64)) (:u64.add.wrap $a $b)) $regs))))))
+
+  ; Initial `[1..8]` sum=36; writes 3 tentative edits then rolls back -> exact 36 restored!
+  (:introduce demo_reversible_rollback : :U64 =
+    (:let* (((!tr : TrailRegs) (TrailRegs.init))
+            ((!tr : TrailRegs) (TrailRegs.write_logged !tr 0 500))
+            ((!tr : TrailRegs) (TrailRegs.write_logged !tr 3 900))
+            ((!tr : TrailRegs) (TrailRegs.write_logged !tr 0 777))
+            ((!tr : TrailRegs) (TrailRegs.rollback !tr)))
+      (TrailRegs.sum_freeze !tr)))
+
+  ; =========================================================================
+  ; 4. Scoped `ST` Local Mutables (`for_range_lin`) + 2,000-Step Ping-Pong Loop
+  ; =========================================================================
+  (:struct :opaque :unique STArray
+    (arr : (:Array 16 :U64)))
+
+  (:extend STArray
+    (:introduce new_zero : . =
+      (:new . (arr (:array-tabulate :U64 16 (:lam (($i : :U64)) 0)))))
+
+    (:introduce set : (:-> (! .) ($ :U64) ($ :U64) .) =
+      (:lam ((!s : .) ($i : :U64) ($v : :U64))
+        (:match !s . .
+          (:arm Mk ($arr)
+            (:new . (arr (:array-set :U64 16 $arr $i $v)))))))
+
+    (:introduce freeze : (:-> (! .) (:Array 16 :U64)) =
+      (:lam ((!s : .))
+        (:match !s . (:Array 16 :U64) (:arm Mk ($arr) $arr)))))
+
+  ; Scoped `ST` run: fills `arr[i] = i*i` in-place via `:for-range-lin` over `:unique STArray`,
+  ; freezes to immutable `Array 16 U64`, and sums `0^2 + 1^2 + ... + 15^2 = 1240`!
+  (:introduce demo_st_local_mutables : :U64 =
+    (:let* (((!st : STArray) (STArray.new_zero))
+            ((!st : STArray)
+              (:for-range-lin STArray 16 !st
+                (:lam (($i : :U64) (!cur : STArray))
+                  (STArray.set !cur $i (:u64.mul.wrap $i $i)))))
+            (($frozen : (:Array 16 :U64)) (STArray.freeze !st)))
+      (:array-reduce :U64 16 0 (:lam (($a : :U64) ($b : :U64)) (:u64.add.wrap $a $b)) $frozen)))
+
+  ; 2,000-iteration loop allocating 4 transient symbolic nodes per iteration while keeping
+  ; live state O(1) (`{ sum, last }`) -> verifies ping-pong arena keeps `peak_live_nodes` bounded!
+  (:struct LoopAcc (sum : :U64) (last : :U64))
+  (:introduce demo_ping_pong_2000 : :U64 =
+    (:let ($res : LoopAcc)
+      (:for-range LoopAcc 2000 (:new LoopAcc (sum 0) (last 0))
+        (:lam (($i : :U64) ($acc : LoopAcc))
+          (:let* ((($t1 : (:prod :U64 :U64)) (:pair ($ $i) (:proj $acc last) : (:prod :U64 :U64)))
+                  (($t2 : (:prod :U64 :U64)) (:pair ($ (:u64.add.wrap $i 1)) (:proj $acc sum) : (:prod :U64 :U64)))
+                  (($t3 : (:prod (:prod :U64 :U64) (:prod :U64 :U64)))
+                    (:pair ($ $t1) $t2 : (:prod (:prod :U64 :U64) (:prod :U64 :U64)))))
+            (:let-pair ($p1 $p2) $t3
+              (:let-pair ($k $prev) $p1
+                (:let-pair ($kp1 $s) $p2
+                  (:new LoopAcc (sum (:u64.add.wrap $s $k)) (last $kp1))))))))
+      (:proj $res sum)))
+
+  ; =========================================================================
+  ; 5. Pure-`glam` Parallel CRDTs (`JoinSemilattice`, `WriteOncePool4`, `ArgMin`)
+  ; =========================================================================
+  (:extend JoinSemilattice
+    (:abstract Carrier : (:Type 0))
+    (:abstract bottom  : Carrier)
+    (:abstract join    : (:-> ($ Carrier) ($ Carrier) Carrier)))
+
+  ; Write-Once Slot CRDT: `PEmpty | PBound(v) | PConflict(lo, hi)`
+  (:data PoolSlot ()
+    (PEmpty)
+    (PBound    ($ :U64))
+    (PConflict ($ :U64) ($ :U64)))
+
+  (:extend PoolSlot
+    (:introduce join : (:-> ($ .) ($ .) .) =
+      (:lam (($a : .) ($b : .))
+        (:match $a . .
+          (:arm PEmpty () $b)
+          (:arm PBound ($va)
+            (:match $b . .
+              (:arm PEmpty () (:ctor .PBound $va))
+              (:arm PBound ($vb)
+                (:if (:u64.eq $va $vb)
+                  (:ctor .PBound $va)
+                  (:if (:u64.lt $va $vb)
+                    (:ctor .PConflict $va $vb)
+                    (:ctor .PConflict $vb $va))))
+              (:arm PConflict ($lo $hi)
+                (:if (:u64.lt $va $lo)
+                  (:ctor .PConflict $va $lo)
+                  (:if (:u64.lt $va $hi)
+                    (:ctor .PConflict $lo $va)
+                    (:ctor .PConflict $lo $hi))))))
+          (:arm PConflict ($la $ha)
+            (:match $b . .
+              (:arm PEmpty () (:ctor .PConflict $la $ha))
+              (:arm PBound ($vb)
+                (:if (:u64.lt $vb $la)
+                  (:ctor .PConflict $vb $la)
+                  (:if (:u64.lt $vb $ha)
+                    (:ctor .PConflict $la $vb)
+                    (:ctor .PConflict $la $ha))))
+              (:arm PConflict ($lb $hb)
+                (:if (:u64.lt $la $lb)
+                  (:ctor .PConflict $la (:if (:u64.lt $ha $lb) $ha $lb))
+                  (:ctor .PConflict $lb (:if (:u64.lt $hb $la) $hb $la)))))))))
+
+    (:introduce score : (:-> ($ .) :U64) =
+      (:lam (($s : .))
+        (:match $s . :U64
+          (:arm PEmpty () 0)
+          (:arm PBound ($v) $v)
+          (:arm PConflict ($lo $hi) 999999)))))
+
+  (:struct Pool4 (k0 : ^PoolSlot) (k1 : ^PoolSlot) (k2 : ^PoolSlot) (k3 : ^PoolSlot))
+
+  (:extend WriteOncePool4
+    (:add-parent ^JoinSemilattice)
+    (:override Carrier = ^Pool4)
+    (:override bottom  =
+      (:new ^Pool4
+        (k0 (:ctor ^PoolSlot.PEmpty)) (k1 (:ctor ^PoolSlot.PEmpty))
+        (k2 (:ctor ^PoolSlot.PEmpty)) (k3 (:ctor ^PoolSlot.PEmpty))))
+    (:override join =
+      (:lam (($a : ^Pool4) ($b : ^Pool4))
+        (:new ^Pool4
+          (k0 (^PoolSlot.join (:proj $a k0) (:proj $b k0)))
+          (k1 (^PoolSlot.join (:proj $a k1) (:proj $b k1)))
+          (k2 (^PoolSlot.join (:proj $a k2) (:proj $b k2)))
+          (k3 (^PoolSlot.join (:proj $a k3) (:proj $b k3))))))
+
+    (:introduce single : (:-> ($ :U64) ($ :U64) ^Pool4) =
+      (:lam (($key : :U64) ($val : :U64))
+        (:let ($slot : ^PoolSlot) (:ctor ^PoolSlot.PBound $val)
+          (:if (:u64.eq $key 0)
+            (:with ^Pool4 bottom (k0 $slot))
+            (:if (:u64.eq $key 1)
+              (:with ^Pool4 bottom (k1 $slot))
+              (:if (:u64.eq $key 2)
+                (:with ^Pool4 bottom (k2 $slot))
+                (:with ^Pool4 bottom (k3 $slot)))))))))
+
+  ; Deterministic `ArgMin` CRDT: `(None | Best(cost, tag))` breaking equal-cost ties by smaller `tag`!
+  (:data ArgMinVal ()
+    (ANone)
+    (ABest ($ :U64) ($ :U64)))
+
+  (:extend ArgMinCRDT
+    (:add-parent ^JoinSemilattice)
+    (:override Carrier = ^ArgMinVal)
+    (:override bottom  = (:ctor ^ArgMinVal.ANone))
+    (:override join =
+      (:lam (($a : ^ArgMinVal) ($b : ^ArgMinVal))
+        (:match $a ^ArgMinVal ^ArgMinVal
+          (:arm ANone () $b)
+          (:arm ABest ($ca $ta)
+            (:match $b ^ArgMinVal ^ArgMinVal
+              (:arm ANone () (:ctor ^ArgMinVal.ABest $ca $ta))
+              (:arm ABest ($cb $tb)
+                (:if (:u64.lt $ca $cb)
+                  (:ctor ^ArgMinVal.ABest $ca $ta)
+                  (:if (:u64.lt $cb $ca)
+                    (:ctor ^ArgMinVal.ABest $cb $tb)
+                    (:if (:u64.le $ta $tb)
+                      (:ctor ^ArgMinVal.ABest $ca $ta)
+                      (:ctor ^ArgMinVal.ABest $cb $tb)))))))))))
+
+  ; Generic parallel CRDT reducer over 64 workers parameterized by `(:using $l : JoinSemilattice)`!
+  (:introduce par_crdt_reduce_64 :
+    (:pi ((:using $l : JoinSemilattice))
+      (:-> ($ (:Array 64 $l.Carrier)) $l.Carrier)) =
+    (:lam ((:using $l : JoinSemilattice) ($xs : (:Array 64 $l.Carrier)))
+      (:array-reduce $l.Carrier 64 $l.bottom $l.join $xs)))
+
+  ; 64 parallel workers write deduplicated constants `key = i & 3`, `val = 100 + key*10`
+  ; -> idempotent deduplication yields `(100, 110, 120, 130)` sum = 460 (1T == 4T)!
+  (:introduce demo_par_pool_dedup : :U64 =
+    (:let* ((($contribs : (:Array 64 Pool4))
+              (:array-tabulate Pool4 64
+                (:lam (($i : :U64))
+                  (:let ($k : :U64) (:u64.and $i 3)
+                    (WriteOncePool4.single $k (:u64.add.wrap 100 (:u64.mul.wrap $k 10)))))))
+            (($merged : Pool4)
+              (par_crdt_reduce_64 (:bundle JoinSemilattice WriteOncePool4) $contribs)))
+      (:u64.add.wrap (PoolSlot.score (:proj $merged k0))
+        (:u64.add.wrap (PoolSlot.score (:proj $merged k1))
+          (:u64.add.wrap (PoolSlot.score (:proj $merged k2))
+                         (PoolSlot.score (:proj $merged k3)))))))
+
+  ; 64 parallel candidates: `cost = 5` at `i=17`, `i=41`, `i=5` -> deterministic tie-break wins `tag=5`!
+  (:introduce demo_par_argmin : :U64 =
+    (:let* ((($cands : (:Array 64 ArgMinVal))
+              (:array-tabulate ArgMinVal 64
+                (:lam (($i : :U64))
+                  (:let ($cost : :U64)
+                    (:if (:bool.or (:u64.eq $i 5) (:bool.or (:u64.eq $i 17) (:u64.eq $i 41)))
+                      5
+                      (:u64.add.wrap 10 (:u64.and $i 15)))
+                    (:ctor ArgMinVal.ABest $cost $i)))))
+            (($best : ArgMinVal)
+              (par_crdt_reduce_64 (:bundle JoinSemilattice ArgMinCRDT) $cands)))
+      (:match $best ArgMinVal :U64
+        (:arm ANone () 0)
+        (:arm ABest ($c $t) (:u64.add.wrap (:u64.mul.wrap $c 1000) $t)))))
+
+  ; Kernel-checked algebraic CRDT laws (`0`-erased)!
+  (:introduce law_argmin_comm :
+    (:Eq ArgMinVal
+      ((:unfold ArgMinCRDT.join) (:ctor ArgMinVal.ABest 5 17) (:ctor ArgMinVal.ABest 5 9))
+      ((:unfold ArgMinCRDT.join) (:ctor ArgMinVal.ABest 5 9) (:ctor ArgMinVal.ABest 5 17))) =
+    (:refl ArgMinVal (:ctor ArgMinVal.ABest 5 9)))
+
+  (:introduce law_pool_dedup_idem :
+    (:Eq PoolSlot
+      ((:unfold PoolSlot.join) (:ctor PoolSlot.PBound 42) (:ctor PoolSlot.PBound 42))
+      (:ctor PoolSlot.PBound 42)) =
+    (:refl PoolSlot (:ctor PoolSlot.PBound 42)))
+
+  (:introduce law_pool_conflict_comm :
+    (:Eq PoolSlot
+      ((:unfold PoolSlot.join) (:ctor PoolSlot.PBound 77) (:ctor PoolSlot.PBound 12))
+      ((:unfold PoolSlot.join) (:ctor PoolSlot.PBound 12) (:ctor PoolSlot.PBound 77))) =
+    (:refl PoolSlot (:ctor PoolSlot.PConflict 12 77)))
+
+  ; =========================================================================
+  ; 6. Pure-`glam` `Cursor.split` (Body-Before-Prologue) + Propositional Hoare Splicing
+  ; =========================================================================
+  (:data :opaque :linear SpliceOblig ()
+    (Mk ($ :U64) ($ :U64)))
+
+  (:struct :opaque :linear AsmCursor
+    (bytes    : :Bytes)
+    (frame_sz : :U64))
+
+  (:extend SpliceOblig
+    (:introduce issue : (:-> ($ :U64) ($ :U64) .) =
+      (:lam (($pro_frame : :U64) ($need_frame : :U64))
+        (:ctor .Mk $pro_frame $need_frame)))
+
+    (:introduce discharge : (:-> (! .) :Bool) =
+      (:lam ((!ob : .))
+        (:match !ob . :Bool
+          (:arm Mk ($pro $need) (:u64.le $need $pro))))))
+
+  (:extend AsmCursor
+    (:introduce empty : . = (:new . (bytes #x"") (frame_sz 0)))
+
+    (:introduce emit : (:-> (! .) ($ :Bytes) .) =
+      (:lam ((!c : .) ($b : :Bytes))
+        (:match !c . .
+          (:arm Mk ($bytes $fsz)
+            (:new . (bytes (:bytes.concat $bytes $b)) (frame_sz $fsz))))))
+
+    (:introduce set_frame : (:-> (! .) ($ :U64) .) =
+      (:lam ((!c : .) ($fsz : :U64))
+        (:match !c . .
+          (:arm Mk ($bytes $old)
+            (:new . (bytes $bytes) (frame_sz $fsz))))))
+
+    ; Out-of-order `Cursor.split` returning `(prefix_cursor, suffix_cursor)` linearly!
+    (:introduce split : (:-> (! .) (:sigma (!p : .) .)) =
+      (:lam ((!c : .))
+        (:pair (! !c) (empty) : (:sigma (!p : .) .))))
+
+    ; Splice `prologue` + `body` while linearly discharging the propositional Hoare obligation!
+    (:introduce concat_verified : (:-> (! .) (! .) (! ^SpliceOblig) .) =
+      (:lam ((!pro : .) (!body : .) (!ob : ^SpliceOblig))
+        (:let ($ok : :Bool) (^SpliceOblig.discharge !ob)
+          (:match !pro . .
+            (:arm Mk ($pb $pf)
+              (:match !body . .
+                (:arm Mk ($bb $bf)
+                  (:new .
+                    (bytes (:bytes.concat $pb $bb))
+                    (frame_sz (:if $ok $pf 0))))))))))
+
+    (:introduce finish : (:-> (! .) :Bytes) =
+      (:lam ((!c : .))
+        (:match !c . :Bytes (:arm Mk ($bytes $fsz) $bytes)))))
+
+  ; Shared constants verified by `META.proof.hoare_splice` (single source of truth!)
+  (:introduce splice_pro_frame  : :U64 = 32)
+  (:introduce splice_need_frame : :U64 = 32)
+
+  ; Emits BODY first, then PROLOGUE after body, then splices + discharges linear `SpliceOblig`!
+  (:introduce demo_cursor_split_splice : :Bytes =
+    (:let* (((!c0 : AsmCursor) (AsmCursor.empty))
+            ((!sp : (:sigma (!p : AsmCursor) AsmCursor)) (AsmCursor.split !c0)))
+      (:let-pair (!pro !body) !sp
+        (:let* (((!body : AsmCursor) (AsmCursor.emit !body #x"1305a502")) ; body first!
+                ((!pro  : AsmCursor) (AsmCursor.set_frame !pro splice_pro_frame))
+                ((!pro  : AsmCursor) (AsmCursor.emit !pro #x"130101fe"))  ; prologue after!
+                ((!ob   : SpliceOblig) (SpliceOblig.issue splice_pro_frame splice_need_frame))
+                ((!full : AsmCursor) (AsmCursor.concat_verified !pro !body !ob)))
+          (AsmCursor.finish !full)))))
+
+  ; Propositional Hoare splicing VC (`Post(prologue) ==> Pre(body)`):
+  ; `sp_init` 16-byte aligned /\ `sp_init >= 64` ==> `sp_pro = sp_init - pro_frame` is 16-byte aligned
+  ; AND reserves at least `need_frame` bytes without underflow!
+  (:introduce META.proof.hoare_splice : VCList =
+    (:let* ((($sp_init : Expr) (logic.sym "sp_init"))
+            (($pro_f   : Expr) (logic.const splice_pro_frame))
+            (($need_f  : Expr) (logic.const splice_need_frame))
+            (($sp_pro  : Expr) (logic.sub $sp_init $pro_f)))
+      (logic.vcons
+        (logic.vc "vc_prologue_body_splice"
+          (logic.pcons (logic.aligned $sp_init 16)
+          (logic.pcons (logic.ule (logic.const 64) $sp_init) logic.pnil))
+          (logic.and
+            (logic.aligned $sp_pro 16)
+            (logic.and
+              (logic.ule $need_f $pro_f)
+              (logic.ule (logic.add $sp_pro $need_f) $sp_init))))
+        logic.vnil)))
+
+  ; =========================================================================
+  ; 7. Pure-`glam` Knaster-Tarski Monotone Branch Relaxation (`iterate_until` + `array_scan`)
+  ;    8-slot program: slot 0 = branch -> target 7 (starts 2B c.beqz, reach 254B);
+  ;    slot 2 = branch -> target 5 (starts 2B c.beqz, reach 254B);
+  ;    slot 4 = 300-byte body block (forces BOTH branches to relax `2B -> 4B` monotonically!).
+  ; =========================================================================
+  (:introduce relax_add : (:-> ($ :U64) ($ :U64) :U64) =
+    (:lam (($a : :U64) ($b : :U64)) (:u64.add.wrap $a $b)))
+
+  (:introduce demo_knaster_tarski_relax : :U64 =
+    (:let* ((($init_widths : (:Array 8 :U64))
+              (:array-tabulate :U64 8
+                (:lam (($i : :U64))
+                  (:if (:bool.or (:u64.eq $i 0) (:u64.eq $i 2))
+                    2
+                    (:if (:u64.eq $i 4) 300 4)))))
+            (($final_widths : (:Array 8 :U64))
+              (:iterate-until (:Array 8 :U64) 16 $init_widths
+                (:lam (($ws : (:Array 8 :U64)))
+                  (:let-pair ($offs $tot) (:array-scan :U64 8 0 relax_add $ws)
+                    (:let* ((($w0    : :U64) (:array-get :U64 8 $ws 0))
+                            (($d0    : :U64) (:u64.sub.wrap (:array-get :U64 8 $offs 7) (:array-get :U64 8 $offs 0)))
+                            (($nw0   : :U64) (:if (:bool.and (:u64.eq $w0 2) (:u64.lt 254 $d0)) 4 $w0))
+                            (($w2    : :U64) (:array-get :U64 8 $ws 2))
+                            (($d2    : :U64) (:u64.sub.wrap (:array-get :U64 8 $offs 5) (:array-get :U64 8 $offs 2)))
+                            (($nw2   : :U64) (:if (:bool.and (:u64.eq $w2 2) (:u64.lt 254 $d2)) 4 $w2))
+                            (($done  : :Bool) (:bool.and (:u64.eq $nw0 $w0) (:u64.eq $nw2 $w2)))
+                            (($next1 : (:Array 8 :U64)) (:array-set :U64 8 $ws 0 $nw0))
+                            (($next2 : (:Array 8 :U64)) (:array-set :U64 8 $next1 2 $nw2)))
+                      (:pair ($ $done) $next2 : (:prod :Bool (:Array 8 :U64)))))))))
+      (:let-pair ($offs $total) (:array-scan :U64 8 0 relax_add $final_widths)
+        ; Initial total = 2+4+2+4+300+4+4+4 = 324; both branches relax 2->4 => total = 328!
+        $total)))
+
+  ; =========================================================================
+  ; 8. 6/6 Scoped QTT + LRAT Law Mutants (`META.mutant.*`)
+  ; =========================================================================
+  ; Mutant 1: Capturing owned `:unique !buf` directly inside `:try-alt` -> `UniqueCapturedInSpeculation`!
+  (:introduce META.mutant.speculate_captures_unique : :Str =
+    "(:mutant (:expect-qtt)
+       (:introduce bad_spec : :Bytes =
+         (:let (!buf : CodeBuf) (CodeBuf.empty)
+           (:let-pair ($ok $res)
+             (:try-alt
+               (:pair ($ :false) (CodeBuf.freeze !buf) : (:prod :Bool :Bytes))
+               (:pair ($ :true)  (CodeBuf.freeze !buf) : (:prod :Bool :Bytes)))
+             $res))))")
+
+  ; Mutant 2: Duplicating `:unique !st` in `ST` -> `MultiplicityViolation`!
+  (:introduce META.mutant.st_duplicates_unique : :Str =
+    "(:mutant (:expect-qtt)
+       (:introduce bad_st : (:Array 16 :U64) =
+         (:let (!st : STArray) (STArray.new_zero)
+           (:let ($a : (:Array 16 :U64)) (STArray.freeze !st)
+             (STArray.freeze !st)))))")
+
+  ; Mutant 3: Dropping `:linear SpliceOblig` without discharging -> `MultiplicityViolation`!
+  (:introduce META.mutant.cursor_drops_splice_oblig : :Str =
+    "(:mutant (:expect-qtt)
+       (:introduce bad_drop_ob : :U64 =
+         (:let (!ob : SpliceOblig) (SpliceOblig.issue 32 32)
+           0)))")
+
+  ; Mutant 4: Breaking `ArgMin` equal-cost tie-break (`>=` instead of `<=`) -> breaks `law_argmin_comm`!
+  (:introduce META.mutant.argmin_broken_tiebreak : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend ArgMinCRDT
+         (:override join =
+           (:lam (($a : ^ArgMinVal) ($b : ^ArgMinVal))
+             (:match $a ^ArgMinVal ^ArgMinVal
+               (:arm ANone () $b)
+               (:arm ABest ($ca $ta)
+                 (:match $b ^ArgMinVal ^ArgMinVal
+                   (:arm ANone () (:ctor ^ArgMinVal.ABest $ca $ta))
+                   (:arm ABest ($cb $tb)
+                     (:if (:u64.lt $ca $cb)
+                       (:ctor ^ArgMinVal.ABest $ca $ta)
+                       (:ctor ^ArgMinVal.ABest $cb $tb))))))))))")
+
+  ; Mutant 5: Making `PoolSlot.join` silently overwrite instead of `PConflict` -> breaks `law_pool_conflict_comm`!
+  (:introduce META.mutant.pool_ignores_conflict : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend PoolSlot
+         (:override join =
+           (:lam (($a : .) ($b : .))
+             (:match $a . .
+               (:arm PEmpty () $b)
+               (:arm PBound ($va) (:ctor .PBound $va))
+               (:arm PConflict ($lo $hi) (:ctor .PConflict $lo $hi)))))))")
+
+  ; Mutant 6: Prologue frame too small (`16 < 32`) -> killed by CaDiCaL LRAT `vc_prologue_body_splice`!
+  (:introduce META.mutant.hoare_splice_small_frame : :Str =
+    "(:mutant (:expect-vc META.proof.hoare_splice \"vc_prologue_body_splice\")
+       (:override splice_pro_frame = 16))"))

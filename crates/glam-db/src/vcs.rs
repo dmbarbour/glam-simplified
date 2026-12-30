@@ -1326,6 +1326,19 @@ impl GlamDb {
         out_dir: &Path,
         target_slot: Option<&SlotPath>,
     ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
+        self.extract_spec_artifacts_entry(root_spec_cas, project, out_dir, target_slot, None)
+    }
+
+    /// Extract either the full pure artifact tree (`entry_path = None`) OR a single
+    /// lazy file slice (`entry_path = Some("sub/file.bin")`) without forcing sibling thunks!
+    pub fn extract_spec_artifacts_entry(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
+        out_dir: &Path,
+        target_slot: Option<&SlotPath>,
+        entry_path: Option<&str>,
+    ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
         let obj = self.resolve_spec(root_spec_cas)?;
         let mut written = Vec::new();
         let mut primary_hash: Option<ArtifactHash> = None;
@@ -1346,6 +1359,28 @@ impl GlamDb {
             })?;
             match val {
                 Value::Dir(dir) => {
+                    if let Some(rel) = entry_path {
+                        let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+                        let Some(Artifact::Blob(blob)) = dir.open_path(&segs) else {
+                            return Err(DbError::InvalidInput(format!(
+                                "lazy entry '{rel}' not found in {}",
+                                out_slot.to_dotted()
+                            )));
+                        };
+                        let bytes = blob.to_bytes();
+                        let bh = blob.content_hash();
+                        self.backend.put_artifact_blob(bh, project, &bytes)?;
+                        let mut dest = out_dir.to_path_buf();
+                        for s in &segs {
+                            dest.push(s);
+                        }
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&dest, &bytes)?;
+                        written.push(dest);
+                        return Ok((bh, written));
+                    }
                     primary_hash = Some(dir.content_hash());
                     for (segs, blob) in dir.collect_blobs() {
                         let bytes = blob.to_bytes();

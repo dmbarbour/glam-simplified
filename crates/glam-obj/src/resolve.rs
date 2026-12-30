@@ -543,8 +543,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 let dp = d.path();
                 if let Some(parent) = dp.parent()
                     && (lowered_data.contains_key(&parent) || lowered_structs.contains_key(&parent))
-                    && !lowered_terms.contains_key(dp)
-                    && !lowered_abstracts.contains_key(dp)
+                    && !lowered_contracts.contains_key(dp)
                     && !lowered_data.contains_key(dp)
                     && !lowered_structs.contains_key(dp)
                 {
@@ -1367,6 +1366,7 @@ pub(crate) fn is_ambient_builtin_global(name: &str) -> bool {
             | "dir_insert_blob"
             | "dir_insert_dir"
             | "dir_insert_lazy_blob"
+            | "dir_tabulate_lazy"
             | "array_tabulate"
             | "array_map"
             | "array_reduce"
@@ -1376,6 +1376,7 @@ pub(crate) fn is_ambient_builtin_global(name: &str) -> bool {
             | "array_set"
             | "array_len"
             | "for_range"
+            | "for_range_lin"
             | "iterate_until"
             | "par_pair"
             | "bytes_concat"

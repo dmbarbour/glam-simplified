@@ -4,6 +4,7 @@
 //! `BlobRope`/`Dir` output trees, and a direct-style RV64I fragment + branch-relaxation library.
 
 pub mod algebra;
+pub mod arena;
 pub mod artifact;
 pub mod asm;
 pub mod builder;
@@ -11,6 +12,7 @@ pub mod eval;
 pub mod value;
 
 pub use algebra::{ArgMin, CommutativeMonoid, JoinSemilattice, Monoid, PoolEntry, WriteOncePool};
+pub use arena::{ArenaStats, ArenaTracker};
 pub use artifact::{Artifact, BlobRope, Dir, LazyArtifact};
 pub use asm::{FragmentBuf, FragmentItem, LabelId, LayoutError, LinkedBinary, layout_and_relax};
 pub use builder::{LinearBuilder, par_emit, reduce_balanced};

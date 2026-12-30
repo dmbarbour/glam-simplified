@@ -1306,6 +1306,7 @@ fn cmd_extract(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let mut out_dir: Option<PathBuf> = None;
     let mut target_slot: Option<SlotPath> = None;
+    let mut entry_path: Option<String> = None;
     let mut target_ref: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1320,28 +1321,35 @@ fn cmd_extract(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 target_slot = Some(SlotPath::from_dotted(s));
                 i += 2;
             }
+            "-e" | "--entry" => {
+                let e = args.get(i + 1).ok_or("--entry requires a relative path")?;
+                entry_path = Some(e.clone());
+                i += 2;
+            }
             other if !other.starts_with('-') && target_ref.is_none() => {
                 target_ref = Some(other);
                 i += 1;
             }
             other => {
                 return Err(format!(
-                    "unexpected extract argument '{other}' (usage: glam extract [<ref>] [--target <slot>] -o <out-dir>)"
+                    "unexpected extract argument '{other}' (usage: glam extract [<ref>] [--target <slot>] [--entry <path>] -o <out-dir>)"
                 ));
             }
         }
     }
-    let out_dir = out_dir.ok_or("usage: glam extract [<ref>] [--target <slot>] -o <out-dir>")?;
+    let out_dir = out_dir
+        .ok_or("usage: glam extract [<ref>] [--target <slot>] [--entry <path>] -o <out-dir>")?;
     let resolved = resolve_cli_layers(&db, &ctx.projects, target_ref)?;
     let proj = &resolved.project_label;
     let ref_name = &resolved.ref_label;
     // Strictly pure extraction: never touches `<user>/head`!
     let (bin_hash, files) = db
-        .extract_spec_artifacts_target(
+        .extract_spec_artifacts_entry(
             &resolved.root_spec_cas,
             proj,
             &out_dir,
             target_slot.as_ref(),
+            entry_path.as_deref(),
         )
         .map_err(|e| e.to_string())?;
     println!(

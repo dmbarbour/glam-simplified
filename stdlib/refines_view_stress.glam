@@ -1,0 +1,479 @@
+; `stdlib/refines_view_stress.glam` — Stressor 6:
+;   Generalized Operational Data Refinement (`Refines Rep Spec` — AoS <-> SoA <-> Bit-Packed Views)
+;   1. Symbolic `glam-kernel` `0`-erased commuting proofs over flat 3-lane AoS vs SoA (`Insn3AoS` <-> `Insn3SoA`):
+;      - Item-level observation (`get_item_1 s == (abs s).e1`)
+;      - Item-level update (`abs (set_item_1 s v) == spec_set_1 (abs s) v`)
+;      - Column-level coalesced transform (`abs (shift_imms s d) == spec_shift_imms (abs s) d`)
+;      - Downstream `:extend SoA3` adding fused `shift_imms_twice` with Abelian `def_eq` proof!
+;   2. Scalable 64-element unboxed bulk views over ONE second-class trait bundle (`InsnStreamView`, 0 kernel LOC):
+;      - `AoSView`    (`Array 64 InsnRec`)
+;      - `SoAView`    (`{ ops: Array 64 U8, rds: Array 64 U8, rs1s: Array 64 U8, imms: Array 64 I32 }` -> unboxed `ArrayBuf::I32`!)
+;      - `PackedView` (`Array 64 U32` bit-packing `(op:7, rd:5, rs1:5, imm12:12)` into 1 machine word!)
+;      - Generic algorithms (`relocate_and_checksum`, `count_opcode`) run unchanged across all 3 views
+;        and produce bit-identical results on 1T and 4T parallel evaluation!
+;   3. Universal 2^32 LRAT-certified bit-packed field commuting proofs (`META.proof.packed_refines`)
+;   4. 6/6 scoped QTT + LRAT law mutants killed!
+
+(:tx (:author "glam-stdlib")
+     (:message "Add Stressor 6 generalized AoS/SoA/bit-packed Refines views and commuting proofs")
+
+  ; =========================================================================
+  ; 1. Logical Flat Instruction Spec (`InsnRec`, `IsFlat`)
+  ; =========================================================================
+  (:struct InsnRec
+    (op  : :U8)
+    (rd  : :U8)
+    (rs1 : :U8)
+    (imm : :I32))
+
+  (:introduce insn_rec_flat : (:IsFlat InsnRec) = (:flat-proof InsnRec))
+
+  (:introduce insn_with_imm : (:-> ($ InsnRec) ($ :I32) InsnRec) =
+    (:lam (($x : InsnRec) ($k : :I32))
+      (:with InsnRec $x (imm $k))))
+
+  (:introduce insn_shift_imm : (:-> ($ InsnRec) ($ :I32) InsnRec) =
+    (:lam (($x : InsnRec) ($d : :I32))
+      (:with InsnRec $x (imm (:i32.add.wrap (:proj $x imm) $d)))))
+
+  ; Symbolic item-level laws verified in `glam-kernel` for ALL `~x : InsnRec, ~k, ~a, ~b : I32`!
+  (:introduce law_with_imm_get :
+    (:pi ((~x : InsnRec) (~k : :I32))
+      (:Eq :I32 (:proj ((:unfold insn_with_imm) ~x ~k) imm) ~k)) =
+    (:lam ((~x : InsnRec) (~k : :I32))
+      (:refl :I32 ~k)))
+
+  (:introduce law_with_imm_preserves_rd :
+    (:pi ((~x : InsnRec) (~k : :I32))
+      (:Eq :U8 (:proj ((:unfold insn_with_imm) ~x ~k) rd) (:proj ~x rd))) =
+    (:lam ((~x : InsnRec) (~k : :I32))
+      (:refl :U8 (:proj ~x rd))))
+
+  (:introduce law_shift_imm_compose :
+    (:pi ((~x : InsnRec) (~a : :I32) (~b : :I32))
+      (:Eq :I32
+        (:proj ((:unfold insn_shift_imm) ((:unfold insn_shift_imm) ~x ~a) ~b) imm)
+        (:proj ((:unfold insn_shift_imm) ~x (:i32.add.wrap ~a ~b)) imm))) =
+    (:lam ((~x : InsnRec) (~a : :I32) (~b : :I32))
+      (:refl :I32 (:i32.add.wrap (:proj ~x imm) (:i32.add.wrap ~a ~b)))))
+
+  ; =========================================================================
+  ; 2. Symbolic Kernel-Proved AoS <-> SoA Operational Refinement (`Insn3AoS` <-> `Insn3SoA`)
+  ; =========================================================================
+  (:struct Insn3AoS
+    (e0 : ^InsnRec)
+    (e1 : ^InsnRec)
+    (e2 : ^InsnRec))
+
+  (:struct Insn3SoA
+    (op0  : :U8)  (op1  : :U8)  (op2  : :U8)
+    (rd0  : :U8)  (rd1  : :U8)  (rd2  : :U8)
+    (rs0  : :U8)  (rs1  : :U8)  (rs2  : :U8)
+    (imm0 : :I32) (imm1 : :I32) (imm2 : :I32))
+
+  (:extend AoS3
+    (:introduce rep_flat : (:IsFlat ^Insn3AoS) = (:flat-proof ^Insn3AoS))
+
+    (:introduce get1 : (:-> ($ ^Insn3AoS) ^InsnRec) =
+      (:lam (($a : ^Insn3AoS)) (:proj $a e1)))
+
+    (:introduce set1 : (:-> ($ ^Insn3AoS) ($ ^InsnRec) ^Insn3AoS) =
+      (:lam (($a : ^Insn3AoS) ($v : ^InsnRec))
+        (:record (e0 (:proj $a e0)) (e1 $v) (e2 (:proj $a e2)))))
+
+    (:introduce shift_imms : (:-> ($ ^Insn3AoS) ($ :I32) ^Insn3AoS) =
+      (:lam (($a : ^Insn3AoS) ($d : :I32))
+        (:record
+          (e0 ((:unfold ^insn_shift_imm) (:proj $a e0) $d))
+          (e1 ((:unfold ^insn_shift_imm) (:proj $a e1) $d))
+          (e2 ((:unfold ^insn_shift_imm) (:proj $a e2) $d))))))
+
+  (:extend SoA3
+    (:introduce rep_flat : (:IsFlat ^Insn3SoA) = (:flat-proof ^Insn3SoA))
+
+    ; Erased/logical abstraction function `abs : Insn3SoA -> Insn3AoS`
+    (:introduce abs : (:-> ($ ^Insn3SoA) ^Insn3AoS) =
+      (:lam (($s : ^Insn3SoA))
+        (:new ^Insn3AoS
+          (e0 (:new ^InsnRec (op (:proj $s op0)) (rd (:proj $s rd0)) (rs1 (:proj $s rs0)) (imm (:proj $s imm0))))
+          (e1 (:new ^InsnRec (op (:proj $s op1)) (rd (:proj $s rd1)) (rs1 (:proj $s rs1)) (imm (:proj $s imm1))))
+          (e2 (:new ^InsnRec (op (:proj $s op2)) (rd (:proj $s rd2)) (rs1 (:proj $s rs2)) (imm (:proj $s imm2)))))))
+
+    ; Bijective encoder `encode : Insn3AoS -> Insn3SoA`
+    (:introduce encode : (:-> ($ ^Insn3AoS) ^Insn3SoA) =
+      (:lam (($a : ^Insn3AoS))
+        (:new ^Insn3SoA
+          (op0  (:proj (:proj $a e0) op))  (op1  (:proj (:proj $a e1) op))  (op2  (:proj (:proj $a e2) op))
+          (rd0  (:proj (:proj $a e0) rd))  (rd1  (:proj (:proj $a e1) rd))  (rd2  (:proj (:proj $a e2) rd))
+          (rs0  (:proj (:proj $a e0) rs1)) (rs1  (:proj (:proj $a e1) rs1)) (rs2  (:proj (:proj $a e2) rs1))
+          (imm0 (:proj (:proj $a e0) imm)) (imm1 (:proj (:proj $a e1) imm)) (imm2 (:proj (:proj $a e2) imm)))))
+
+    ; Item-level SoA observation (touches ONLY lane 1, zero full-container decode!)
+    (:introduce get1 : (:-> ($ ^Insn3SoA) ^InsnRec) =
+      (:lam (($s : ^Insn3SoA))
+        (:new ^InsnRec (op (:proj $s op1)) (rd (:proj $s rd1)) (rs1 (:proj $s rs1)) (imm (:proj $s imm1)))))
+
+    ; Item-level SoA update (mutates ONLY lane 1 across the 4 columns!)
+    (:introduce set1 : (:-> ($ ^Insn3SoA) ($ ^InsnRec) ^Insn3SoA) =
+      (:lam (($s : ^Insn3SoA) ($v : ^InsnRec))
+        (:with ^Insn3SoA $s
+          (op1  (:proj $v op))
+          (rd1  (:proj $v rd))
+          (rs1  (:proj $v rs1))
+          (imm1 (:proj $v imm)))))
+
+    ; Column-level coalesced transform (touches ONLY `imm0/imm1/imm2`, zero touch to `op`/`rd`/`rs`!)
+    (:introduce shift_imms : (:-> ($ ^Insn3SoA) ($ :I32) ^Insn3SoA) =
+      (:lam (($s : ^Insn3SoA) ($d : :I32))
+        (:with ^Insn3SoA $s
+          (imm0 (:i32.add.wrap (:proj $s imm0) $d))
+          (imm1 (:i32.add.wrap (:proj $s imm1) $d))
+          (imm2 (:i32.add.wrap (:proj $s imm2) $d)))))
+
+    ; 0-erased item-level observation commuting theorem: `get1 s == AoS3.get1 (abs s)`
+    (:introduce law_get1_commutes :
+      (:pi ((~s : ^Insn3SoA))
+        (:Eq ^InsnRec
+          ((:unfold get1) ~s)
+          ((:unfold ^AoS3.get1) ((:unfold abs) ~s)))) =
+      (:lam ((~s : ^Insn3SoA))
+        (:refl ^InsnRec ((:unfold get1) ~s))))
+
+    ; 0-erased item-level update commuting theorem: `abs (set1 s v) == AoS3.set1 (abs s) v`
+    (:introduce law_set1_commutes :
+      (:pi ((~s : ^Insn3SoA) (~v : ^InsnRec))
+        (:Eq ^Insn3AoS
+          ((:unfold abs) ((:unfold set1) ~s ~v))
+          ((:unfold ^AoS3.set1) ((:unfold abs) ~s) ~v))) =
+      (:lam ((~s : ^Insn3SoA) (~v : ^InsnRec))
+        (:refl ^Insn3AoS ((:unfold abs) ((:unfold set1) ~s ~v)))))
+
+    ; 0-erased column-level map commuting theorem: `abs (shift_imms s d) == AoS3.shift_imms (abs s) d`
+    (:introduce law_shift_imms_commutes :
+      (:pi ((~s : ^Insn3SoA) (~d : :I32))
+        (:Eq ^Insn3AoS
+          ((:unfold abs) ((:unfold shift_imms) ~s ~d))
+          ((:unfold ^AoS3.shift_imms) ((:unfold abs) ~s) ~d))) =
+      (:lam ((~s : ^Insn3SoA) (~d : :I32))
+        (:refl ^Insn3AoS ((:unfold abs) ((:unfold shift_imms) ~s ~d)))))
+
+    ; 0-erased item-level roundtrip on `encode`: `get1 (encode a) == AoS3.get1 a`
+    (:introduce law_encode_get1 :
+      (:pi ((~a : ^Insn3AoS))
+        (:Eq ^InsnRec
+          ((:unfold get1) ((:unfold encode) ~a))
+          ((:unfold ^AoS3.get1) ~a))) =
+      (:lam ((~a : ^Insn3AoS))
+        (:refl ^InsnRec ((:unfold ^AoS3.get1) ~a)))))
+
+  ; Downstream non-invasive extension adding a fused 2-pass column op with Abelian proof!
+  (:extend SoA3
+    (:introduce shift_imms_twice : (:-> ($ ^Insn3SoA) ($ :I32) ($ :I32) ^Insn3SoA) =
+      (:lam (($s : ^Insn3SoA) ($d1 : :I32) ($d2 : :I32))
+        ((:unfold shift_imms) ((:unfold shift_imms) $s $d1) $d2)))
+
+    (:introduce law_shift_twice_fused :
+      (:pi ((~s : ^Insn3SoA) (~d1 : :I32) (~d2 : :I32))
+        (:Eq ^Insn3AoS
+          ((:unfold abs) ((:unfold shift_imms_twice) ~s ~d1 ~d2))
+          ((:unfold abs) ((:unfold shift_imms) ~s (:i32.add.wrap ~d1 ~d2))))) =
+      (:lam ((~s : ^Insn3SoA) (~d1 : :I32) (~d2 : :I32))
+        (:refl ^Insn3AoS ((:unfold abs) ((:unfold shift_imms) ~s (:i32.add.wrap ~d1 ~d2)))))))
+
+  ; =========================================================================
+  ; 3. Bit-Packed Machine Word Refinement (`PackedWord = U32` refining `InsnRec`)
+  ;    Layout: bits [6:0] = op (7b), [11:7] = rd (5b), [16:12] = rs1 (5b), [28:17] = imm12 (12b)
+  ; =========================================================================
+  (:extend PackedWord
+    (:introduce rep_flat : (:IsFlat :U32) = (:flat-proof :U32))
+
+    (:introduce pack : (:-> ($ ^InsnRec) :U32) =
+      (:lam (($x : ^InsnRec))
+        (:let* ((($op  : :U32) (:u32.and (:u8.cast.u32 (:proj $x op)) 0x7fu32))
+                (($rd  : :U32) (:u32.shl (:u32.and (:u8.cast.u32 (:proj $x rd)) 0x1fu32) 7u32))
+                (($rs1 : :U32) (:u32.shl (:u32.and (:u8.cast.u32 (:proj $x rs1)) 0x1fu32) 12u32))
+                (($imm : :U32) (:u32.shl (:u32.and (:i32.cast.u32 (:proj $x imm)) 0xfffu32) 17u32)))
+          (:u32.or $op (:u32.or $rd (:u32.or $rs1 $imm))))))
+
+    (:introduce get_op : (:-> ($ :U32) :U8) =
+      (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and $w 0x7fu32))))
+
+    (:introduce get_rd : (:-> ($ :U32) :U8) =
+      (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and (:u32.shr $w 7u32) 0x1fu32))))
+
+    (:introduce get_rs1 : (:-> ($ :U32) :U8) =
+      (:lam (($w : :U32)) (:u32.cast.u8 (:u32.and (:u32.shr $w 12u32) 0x1fu32))))
+
+    ; Sign-extending 12-bit immediate via arithmetic shift `(w << 3) >>s 20` -> exact `I32[-2048..2047]`!
+    (:introduce get_imm : (:-> ($ :U32) :I32) =
+      (:lam (($w : :U32))
+        (:i32.shr (:u32.cast.i32 (:u32.shl $w 3u32)) 20i32)))
+
+    (:introduce unpack : (:-> ($ :U32) ^InsnRec) =
+      (:lam (($w : :U32))
+        (:new ^InsnRec (op (get_op $w)) (rd (get_rd $w)) (rs1 (get_rs1 $w)) (imm (get_imm $w)))))
+
+    (:introduce set_rd : (:-> ($ :U32) ($ :U8) :U32) =
+      (:lam (($w : :U32) ($r : :U8))
+        (:let ($cleared : :U32) (:u32.and $w 0xfffff07fu32)
+          (:u32.or $cleared (:u32.shl (:u32.and (:u8.cast.u32 $r) 0x1fu32) 7u32)))))
+
+    (:introduce set_imm : (:-> ($ :U32) ($ :I32) :U32) =
+      (:lam (($w : :U32) ($k : :I32))
+        (:let ($cleared : :U32) (:u32.and $w 0xe001ffffu32)
+          (:u32.or $cleared (:u32.shl (:u32.and (:i32.cast.u32 $k) 0xfffu32) 17u32)))))
+
+    ; Constants mirrored into the QF_ABV LRAT proof (so law mutants mutate ONE source of truth!)
+    (:introduce rd_clear_mask  : :U64 = 0xfffff07f)
+    (:introduce rd_shift       : :U64 = 7)
+    (:introduce rs1_shift      : :U64 = 12)
+    (:introduce imm_clear_mask : :U64 = 0xe001ffff)
+    (:introduce imm_field_mask : :U64 = 0xfff))
+
+  ; Universal 2^32 LRAT proofs verifying `PackedWord` field roundtrips & non-interference!
+  (:introduce META.proof.packed_refines : VCList =
+    (:let* ((($w      : Expr) (logic.sym "w"))
+            (($op     : Expr) (logic.sym "op"))
+            (($rd     : Expr) (logic.sym "rd"))
+            (($rs1    : Expr) (logic.sym "rs1"))
+            (($imm    : Expr) (logic.sym "imm"))
+            (($new_rd : Expr) (logic.sym "new_rd"))
+            (($new_im : Expr) (logic.sym "new_imm"))
+            (($rd_sh  : Expr) (logic.const PackedWord.rd_shift))
+            (($rs_sh  : Expr) (logic.const PackedWord.rs1_shift))
+            (($rd_clr : Expr) (logic.const PackedWord.rd_clear_mask))
+            (($im_clr : Expr) (logic.const PackedWord.imm_clear_mask))
+            (($im_msk : Expr) (logic.const PackedWord.imm_field_mask))
+            ; Symbolic `pack(op, rd, rs1, imm)`
+            (($packed : Expr)
+              (logic.bvor (logic.bvand $op (logic.const 0x7f))
+                (logic.bvor (logic.shl (logic.bvand $rd (logic.const 0x1f)) $rd_sh)
+                  (logic.bvor (logic.shl (logic.bvand $rs1 (logic.const 0x1f)) $rs_sh)
+                              (logic.shl (logic.bvand $imm $im_msk) (logic.const 17))))))
+            ; Symbolic `set_rd(w, new_rd)` and `set_imm(w, new_imm)`
+            (($w_rd : Expr)
+              (logic.bvor (logic.bvand $w $rd_clr)
+                          (logic.shl (logic.bvand $new_rd (logic.const 0x1f)) $rd_sh)))
+            (($w_im : Expr)
+              (logic.bvor (logic.bvand $w $im_clr)
+                          (logic.shl (logic.bvand $new_im $im_msk) (logic.const 17)))))
+      (logic.vcons
+        (logic.vc "vc_pack_unpack_roundtrip"
+          (logic.pcons (logic.ult $op  (logic.const 128))
+          (logic.pcons (logic.ult $rd  (logic.const 32))
+          (logic.pcons (logic.ult $rs1 (logic.const 32))
+          (logic.pcons (logic.ult $imm (logic.const 4096)) logic.pnil))))
+          (logic.and
+            (logic.and
+              (logic.eq (logic.bvand $packed (logic.const 0x7f)) $op)
+              (logic.eq (logic.bvand (logic.lshr $packed (logic.const 7)) (logic.const 0x1f)) $rd))
+            (logic.and
+              (logic.eq (logic.bvand (logic.lshr $packed (logic.const 12)) (logic.const 0x1f)) $rs1)
+              (logic.eq (logic.bvand (logic.lshr $packed (logic.const 17)) (logic.const 0xfff)) $imm))))
+      (logic.vcons
+        (logic.vc "vc_set_rd_commutes"
+          (logic.pcons (logic.ult $new_rd (logic.const 32)) logic.pnil)
+          (logic.and
+            (logic.and
+              (logic.eq (logic.bvand $w_rd (logic.const 0x7f))
+                        (logic.bvand $w    (logic.const 0x7f)))
+              (logic.eq (logic.bvand (logic.lshr $w_rd (logic.const 7)) (logic.const 0x1f)) $new_rd))
+            (logic.and
+              (logic.eq (logic.bvand (logic.lshr $w_rd (logic.const 12)) (logic.const 0x1f))
+                        (logic.bvand (logic.lshr $w    (logic.const 12)) (logic.const 0x1f)))
+              (logic.eq (logic.bvand (logic.lshr $w_rd (logic.const 17)) (logic.const 0xfff))
+                        (logic.bvand (logic.lshr $w    (logic.const 17)) (logic.const 0xfff))))))
+      (logic.vcons
+        (logic.vc "vc_set_imm_commutes"
+          (logic.pcons (logic.ult $new_im (logic.const 4096)) logic.pnil)
+          (logic.and
+            (logic.and
+              (logic.eq (logic.bvand $w_im (logic.const 0x7f))
+                        (logic.bvand $w    (logic.const 0x7f)))
+              (logic.eq (logic.bvand (logic.lshr $w_im (logic.const 7)) (logic.const 0x1f))
+                        (logic.bvand (logic.lshr $w    (logic.const 7)) (logic.const 0x1f))))
+            (logic.and
+              (logic.eq (logic.bvand (logic.lshr $w_im (logic.const 12)) (logic.const 0x1f))
+                        (logic.bvand (logic.lshr $w    (logic.const 12)) (logic.const 0x1f)))
+              (logic.eq (logic.bvand (logic.lshr $w_im (logic.const 17)) (logic.const 0xfff)) $new_im))))
+        logic.vnil)))))
+
+  ; =========================================================================
+  ; 4. Scalable 64-Element Generalized View Trait (`InsnStreamView`, 0 Kernel LOC!)
+  ; =========================================================================
+  (:introduce StreamLen : :U64 = 64)
+
+  (:extend InsnStreamView
+    (:abstract Rep          : (:Type 0))
+    (:abstract rep_flat     : (:IsFlat Rep))
+    (:abstract from_spec    : (:-> ($ (:Array 64 ^InsnRec)) Rep))
+    (:abstract get_item     : (:-> ($ Rep) ($ :U64) ^InsnRec))
+    (:abstract set_item     : (:-> ($ Rep) ($ :U64) ($ ^InsnRec) Rep))
+    (:abstract get_imm_col  : (:-> ($ Rep) (:Array 64 :I32)))
+    (:abstract shift_imms   : (:-> ($ Rep) ($ :I32) Rep)))
+
+  ; View 1: AoS (`Array 64 InsnRec`)
+  (:extend AoSView
+    (:add-parent ^InsnStreamView)
+    (:override Rep = (:Array 64 ^InsnRec))
+    (:override rep_flat = (:flat-proof (:Array 64 ^InsnRec)))
+    (:override from_spec = (:lam (($a : (:Array 64 ^InsnRec))) $a))
+    (:override get_item =
+      (:lam (($r : (:Array 64 ^InsnRec)) ($i : :U64))
+        (:array-get ^InsnRec 64 $r $i)))
+    (:override set_item =
+      (:lam (($r : (:Array 64 ^InsnRec)) ($i : :U64) ($v : ^InsnRec))
+        (:array-set ^InsnRec 64 $r $i $v)))
+    (:override get_imm_col =
+      (:lam (($r : (:Array 64 ^InsnRec)))
+        (:array-map ^InsnRec :I32 64 (:lam (($x : ^InsnRec)) (:proj $x imm)) $r)))
+    (:override shift_imms =
+      (:lam (($r : (:Array 64 ^InsnRec)) ($d : :I32))
+        (:array-map ^InsnRec ^InsnRec 64
+          (:lam (($x : ^InsnRec)) (^insn_shift_imm $x $d))
+          $r))))
+
+  ; View 2: SoA (`{ ops: Array 64 U8, rds: Array 64 U8, rs1s: Array 64 U8, imms: Array 64 I32 }`)
+  ; `imms` is stored in unboxed `ArrayBuf::I32`; `shift_imms` touches ONLY `imms` in parallel!
+  (:struct SoA64
+    (ops  : (:Array 64 :U8))
+    (rds  : (:Array 64 :U8))
+    (rs1s : (:Array 64 :U8))
+    (imms : (:Array 64 :I32)))
+
+  (:extend SoAView
+    (:add-parent ^InsnStreamView)
+    (:override Rep = ^SoA64)
+    (:override rep_flat = (:flat-proof ^SoA64))
+    (:override from_spec =
+      (:lam (($a : (:Array 64 ^InsnRec)))
+        (:new ^SoA64
+          (ops  (:array-map ^InsnRec :U8  64 (:lam (($x : ^InsnRec)) (:proj $x op))  $a))
+          (rds  (:array-map ^InsnRec :U8  64 (:lam (($x : ^InsnRec)) (:proj $x rd))  $a))
+          (rs1s (:array-map ^InsnRec :U8  64 (:lam (($x : ^InsnRec)) (:proj $x rs1)) $a))
+          (imms (:array-map ^InsnRec :I32 64 (:lam (($x : ^InsnRec)) (:proj $x imm)) $a)))))
+    (:override get_item =
+      (:lam (($r : ^SoA64) ($i : :U64))
+        (:new ^InsnRec
+          (op  (:array-get :U8  64 (:proj $r ops)  $i))
+          (rd  (:array-get :U8  64 (:proj $r rds)  $i))
+          (rs1 (:array-get :U8  64 (:proj $r rs1s) $i))
+          (imm (:array-get :I32 64 (:proj $r imms) $i)))))
+    (:override set_item =
+      (:lam (($r : ^SoA64) ($i : :U64) ($v : ^InsnRec))
+        (:new ^SoA64
+          (ops  (:array-set :U8  64 (:proj $r ops)  $i (:proj $v op)))
+          (rds  (:array-set :U8  64 (:proj $r rds)  $i (:proj $v rd)))
+          (rs1s (:array-set :U8  64 (:proj $r rs1s) $i (:proj $v rs1)))
+          (imms (:array-set :I32 64 (:proj $r imms) $i (:proj $v imm))))))
+    (:override get_imm_col =
+      (:lam (($r : ^SoA64)) (:proj $r imms)))
+    (:override shift_imms =
+      (:lam (($r : ^SoA64) ($d : :I32))
+        (:new ^SoA64
+          (ops  (:proj $r ops))
+          (rds  (:proj $r rds))
+          (rs1s (:proj $r rs1s))
+          (imms (:array-map :I32 :I32 64 (:lam (($x : :I32)) (:i32.add.wrap $x $d)) (:proj $r imms)))))))
+
+  ; View 3: Bit-Packed Machine Words (`Array 64 U32`)
+  (:extend PackedView
+    (:add-parent ^InsnStreamView)
+    (:override Rep = (:Array 64 :U32))
+    (:override rep_flat = (:flat-proof (:Array 64 :U32)))
+    (:override from_spec =
+      (:lam (($a : (:Array 64 ^InsnRec)))
+        (:array-map ^InsnRec :U32 64 ^PackedWord.pack $a)))
+    (:override get_item =
+      (:lam (($r : (:Array 64 :U32)) ($i : :U64))
+        (^PackedWord.unpack (:array-get :U32 64 $r $i))))
+    (:override set_item =
+      (:lam (($r : (:Array 64 :U32)) ($i : :U64) ($v : ^InsnRec))
+        (:array-set :U32 64 $r $i (^PackedWord.pack $v))))
+    (:override get_imm_col =
+      (:lam (($r : (:Array 64 :U32)))
+        (:array-map :U32 :I32 64 ^PackedWord.get_imm $r)))
+    (:override shift_imms =
+      (:lam (($r : (:Array 64 :U32)) ($d : :I32))
+        (:array-map :U32 :U32 64
+          (:lam (($w : :U32))
+            (^PackedWord.set_imm $w (:i32.add.wrap (^PackedWord.get_imm $w) $d)))
+          $r))))
+
+  ; Generic view-polymorphic pipeline: runs UNCHANGED over AoS, SoA, AND Bit-Packed!
+  (:introduce sample_spec : (:Array 64 InsnRec) =
+    (:array-tabulate InsnRec 64
+      (:lam (($i : :U64))
+        (:new InsnRec
+          (op  (:u64.cast.u8 (:u64.add.wrap 19 (:u64.and $i 7))))
+          (rd  (:u64.cast.u8 (:u64.and $i 31)))
+          (rs1 (:u64.cast.u8 (:u64.and (:u64.add.wrap $i 3) 31)))
+          (imm (:i32.sub.wrap (:u64.cast.i32 (:u64.mul.wrap $i 4)) 100i32))))))
+
+  (:introduce run_view_pipeline :
+    (:pi ((:using $v : InsnStreamView))
+      (:-> ($ (:Array 64 InsnRec)) :U64)) =
+    (:lam ((:using $v : InsnStreamView) ($spec : (:Array 64 InsnRec)))
+      (:let* ((($r0   : $v.Rep) ($v.from_spec $spec))
+              (($r1   : $v.Rep) ($v.shift_imms $r0 16i32))
+              (($r2   : $v.Rep) ($v.set_item $r1 7 (:new InsnRec (op 51u8) (rd 10u8) (rs1 11u8) (imm -32i32))))
+              (($it7  : InsnRec) ($v.get_item $r2 7))
+              (($imms : (:Array 64 :I32)) ($v.get_imm_col $r2))
+              (($sum  : :I32)
+                (:array-reduce :I32 64 0i32
+                  (:lam (($a : :I32) ($b : :I32)) (:i32.add.wrap $a $b))
+                  $imms)))
+        (:u64.add.wrap
+          (:u64.mul.wrap (:u8.cast.u64 (:proj $it7 rd)) 1000000)
+          (:u64.add.wrap
+            (:u64.mul.wrap (:u8.cast.u64 (:proj $it7 rs1)) 10000)
+            (:i32.cast.u64 (:i32.add.wrap $sum 10000i32)))))))
+
+  (:introduce demo_aos_checksum    : :U64 = (run_view_pipeline (:bundle InsnStreamView AoSView)    sample_spec))
+  (:introduce demo_soa_checksum    : :U64 = (run_view_pipeline (:bundle InsnStreamView SoAView)    sample_spec))
+  (:introduce demo_packed_checksum : :U64 = (run_view_pipeline (:bundle InsnStreamView PackedView) sample_spec))
+
+  ; =========================================================================
+  ; 5. 6 Scoped Law Mutants (`META.mutant.*`: 3 QTT + 3 LRAT VC!)
+  ; =========================================================================
+  ; Mutant 1: `SoA3.set1` forgets to update `imm1` -> breaks `law_set1_commutes`!
+  (:introduce META.mutant.soa_set_drops_imm : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend SoA3
+         (:override set1 =
+           (:lam (($s : ^Insn3SoA) ($v : ^InsnRec))
+             (:with ^Insn3SoA $s
+               (op1 (:proj $v op))
+               (rd1 (:proj $v rd))
+               (rs1 (:proj $v rs1)))))))")
+
+  ; Mutant 2: `SoA3.shift_imms` forgets lane 2 -> breaks `law_shift_imms_commutes`!
+  (:introduce META.mutant.soa_col_map_drops_lane2 : :Str =
+    "(:mutant (:expect-qtt)
+       (:extend SoA3
+         (:override shift_imms =
+           (:lam (($s : ^Insn3SoA) ($d : :I32))
+             (:with ^Insn3SoA $s
+               (imm0 (:i32.add.wrap (:proj $s imm0) $d))
+               (imm1 (:i32.add.wrap (:proj $s imm1) $d)))))))")
+
+  ; Mutant 3: Trying to prove `:IsFlat` for non-flat `:Str` -> rejected by kernel `NotFlatType`!
+  (:introduce META.mutant.nonflat_rep_rejected : :Str =
+    "(:mutant (:expect-qtt)
+       (:introduce bad_flat : (:IsFlat :Str) = (:flat-proof :Str)))")
+
+  ; Mutant 4: Corrupted `rd_clear_mask` overlaps `rs1` bit 12 -> killed by LRAT `vc_set_rd_commutes`!
+  (:introduce META.mutant.packed_set_rd_corrupts_rs1 : :Str =
+    "(:mutant (:expect-vc META.proof.packed_refines \"vc_set_rd_commutes\")
+       (:override PackedWord.rd_clear_mask = 0xffffe07f))")
+
+  ; Mutant 5: Swapped `rd_shift` and `rs1_shift` -> killed by LRAT `vc_pack_unpack_roundtrip`!
+  (:introduce META.mutant.packed_swap_rd_rs1 : :Str =
+    "(:mutant (:expect-vc META.proof.packed_refines \"vc_pack_unpack_roundtrip\")
+       (:override PackedWord.rd_shift = 12)
+       (:override PackedWord.rs1_shift = 7))")
+
+  ; Mutant 6: Narrow 11-bit `imm_field_mask` (0x7ff) -> killed by LRAT `vc_set_imm_commutes`!
+  (:introduce META.mutant.packed_imm_mask_too_narrow : :Str =
+    "(:mutant (:expect-vc META.proof.packed_refines \"vc_set_imm_commutes\")
+       (:override PackedWord.imm_field_mask = 0x7ff))"))

@@ -37,12 +37,8 @@ impl IntKind {
     pub const fn tag(self) -> u8 {
         self as u8
     }
-    pub const fn from_tag(tag: u8) -> Option<Self> {
-        if (tag as usize) < 8 {
-            Some(Self::ALL[tag as usize])
-        } else {
-            None
-        }
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Self::ALL.get(tag as usize).copied()
     }
     pub const fn name(self) -> &'static str {
         Self::NAMES[self.tag() as usize]
@@ -110,15 +106,9 @@ impl ArithOp {
     pub const fn tag(self) -> u8 {
         self as u8
     }
-
-    pub const fn from_tag(tag: u8) -> Option<Self> {
-        if (tag as usize) < 5 {
-            Some(Self::ALL[tag as usize])
-        } else {
-            None
-        }
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Self::ALL.get(tag as usize).copied()
     }
-
     pub const fn name(self) -> &'static str {
         Self::NAMES[self.tag() as usize]
     }
@@ -227,6 +217,9 @@ pub enum PrimOp {
     BytesLen,
     BytesConcat,
     BytesPushLe(IntKind),
+    BytesSlice,
+    BytesGet,
+    BytesEq,
 }
 
 impl PrimOp {
@@ -263,6 +256,15 @@ impl PrimOp {
             Self::BytesLen => (vec![BytesTy], IntTy(IntKind::U64)),
             Self::BytesConcat => (vec![BytesTy, BytesTy], BytesTy),
             Self::BytesPushLe(k) => (vec![BytesTy, IntTy(k)], BytesTy),
+            Self::BytesSlice => (
+                vec![BytesTy, IntTy(IntKind::U64), IntTy(IntKind::U64)],
+                BytesTy,
+            ),
+            Self::BytesGet => (
+                vec![BytesTy, IntTy(IntKind::U64)],
+                Term::sigma(Usage::Many, BoolTy, IntTy(IntKind::U8)),
+            ),
+            Self::BytesEq => (vec![BytesTy, BytesTy], BoolTy),
         }
     }
 
@@ -356,6 +358,25 @@ impl PrimOp {
                 let le = k.normalize(*v).to_le_bytes();
                 Some(Term::BytesVal([b.as_slice(), &le[..k.byte_len()]].concat()))
             }
+            (
+                Self::BytesSlice,
+                [
+                    Term::BytesVal(b),
+                    Term::IntVal(IntKind::U64, off),
+                    Term::IntVal(IntKind::U64, len),
+                ],
+            ) => {
+                let s = (*off as usize).min(b.len());
+                let e = s.saturating_add(*len as usize).min(b.len());
+                Some(Term::BytesVal(b[s..e].to_vec()))
+            }
+            (Self::BytesGet, [Term::BytesVal(b), Term::IntVal(IntKind::U64, i)]) => {
+                Some(pair_bool_int(
+                    IntKind::U8,
+                    b.get(*i as usize).map_or((false, 0), |&v| (true, v as u64)),
+                ))
+            }
+            (Self::BytesEq, [Term::BytesVal(a), Term::BytesVal(b)]) => Some(Term::BoolVal(a == b)),
             _ => None,
         }
     }
@@ -389,6 +410,9 @@ impl PrimOp {
             Self::IntAddCarry(k) => &[24, k.tag()],
             Self::IntSubBorrow(k) => &[25, k.tag()],
             Self::IntMulWide(k) => &[26, k.tag()],
+            Self::BytesSlice => &[27],
+            Self::BytesGet => &[28],
+            Self::BytesEq => &[29],
         };
         for &b in bytes {
             h.write_u8(b);
