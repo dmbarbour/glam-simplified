@@ -40,7 +40,13 @@ fdur=$(python3 -c "print(f'{$ft1 - $ft0:.4f}')")
 echo "  fast suite: ${fdur}s"
 python3 scripts/metrics.py record --metric fast_tests_s --scope workspace --value "$fdur" --unit s
 
+t1=$(python3 -c 'import time; print(time.monotonic())')
+fast_gate_s=$(python3 -c "print(f'{$t1 - $t0:.4f}')")
+echo "==> total fast gate (fmt + clippy + fast suite): ${fast_gate_s}s"
+python3 scripts/metrics.py record --metric fast_gate_s --scope workspace --value "$fast_gate_s" --unit s
+
 echo "==> cone-of-effect stress tests"
+st0=$(python3 -c 'import time; print(time.monotonic())')
 PLAN_FLAG=()
 if [[ "$FORCE_ALL_STRESS" -eq 1 ]]; then
     PLAN_FLAG=(--all)
@@ -77,6 +83,10 @@ for (pkg, target), items in groups.items():
             "--duration-s", f"{dur:.4f}",
         ])
 PY
+st1=$(python3 -c 'import time; print(time.monotonic())')
+sdur=$(python3 -c "print(f'{$st1 - $st0:.4f}')")
+echo "  stress suite: ${sdur}s"
+python3 scripts/metrics.py record --metric stress_tests_s --scope workspace --value "$sdur" --unit s
 
 echo "==> measure glam-kernel TCB LOC"
 kernel_loc=$(python3 -c '
@@ -97,11 +107,6 @@ print(total)
 ')
 echo "  glam-kernel non-test LOC: $kernel_loc"
 python3 scripts/metrics.py record --metric kernel_loc --scope glam-kernel --value "$kernel_loc" --unit loc
-
-t1=$(python3 -c 'import time; print(time.monotonic())')
-total_s=$(python3 -c "print(f'{$t1 - $t0:.4f}')")
-echo "==> total fast gate: ${total_s}s"
-python3 scripts/metrics.py record --metric fast_gate_s --scope workspace --value "$total_s" --unit s
 
 echo "==> check guardrails"
 python3 scripts/metrics.py check-guardrails

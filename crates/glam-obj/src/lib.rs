@@ -6,6 +6,7 @@
 
 pub mod c3;
 pub mod cache;
+pub mod infer;
 pub mod path;
 pub mod resolve;
 pub mod sexpr;
@@ -80,6 +81,10 @@ pub enum ObjError {
     MissingDependency {
         from: SlotPath,
         missing: SlotPath,
+    },
+    CannotInferImplicit {
+        slot: SlotPath,
+        reason: String,
     },
     KernelCheckFailed {
         slot: SlotPath,

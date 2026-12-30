@@ -3,11 +3,12 @@
 //!   across 9 interacting functions (`words_to_bytes`, `frame_bytes`, `code_bytes`,
 //!   `total_footprint`, `fetch_cycles`, `exec_cycles`, `total_cycles`, `effective_bw`,
 //!   `code_share_pct`) + polymorphic `uom.{add,sub,mul,div,double,scale}`.
-//! - Verifies 5/5 dimensional-safety & erasure-leak QTT mutants are killed cleanly.
+//! - Verifies 6/6 dimensional-safety, symbolic-abelian & erasure-leak QTT mutants are killed cleanly.
 //! - Verifies 1-slot downstream hardware override (`RV64I 8 B/word` -> `RV32I 4 B/word`)
 //!   recomputes exact dimensional results and live docs automatically.
-//! - Explicitly probes & documents the current symbolic-exponent boundary of `glam-kernel::whnf`
-//!   (`0 + ~b == ~b` / `~b - ~b == 0` requires abelian exponent normalization in a future kernel pass).
+//! - Verifies symbolic Abelian-group exponent identities (`~b - ~b == 0i32`, `0i32 + ~b == ~b`,
+//!   `~b1 + ~b2 == ~b2 + ~b1`, `(~b1 + ~b2) - ~b2 == ~b1`), `:alias` type synonyms, and
+//!   `(:auto ...)` / `:_` erased implicit-argument synthesis!
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -126,14 +127,14 @@ fn stress_test_4_units_of_measure_arithmetic() {
         "expected Qty with 1 runtime field (4 erased dims): {qty_val}"
     );
 
-    // 4. Kill 5/5 dimensional-safety & 0-erasure QTT law mutants!
+    // 4. Kill 6/6 dimensional-safety, symbolic-abelian & 0-erasure QTT law mutants!
     let mrep = run_glam(
         &home,
         &["mutate", "units/head", "--timeout-ms", "2000", "--json"],
     );
     assert!(
-        mrep.contains("\"killed\":5") && mrep.contains("\"survived\":0"),
-        "expected 5/5 dimensional-safety mutants killed by QTT: {mrep}"
+        mrep.contains("\"killed\":6") && mrep.contains("\"survived\":0"),
+        "expected 6/6 dimensional-safety mutants killed by QTT: {mrep}"
     );
 
     // 5. 1-slot downstream hardware override: RV64I (8 B/word) -> RV32I (4 B/word)!
@@ -145,7 +146,7 @@ fn stress_test_4_units_of_measure_arithmetic() {
             "--into",
             "units/head",
             "-e",
-            "(:override hw.bytes_per_word = (uom.mk 1i32 -1i32 0i32 0i32 4))",
+            "(:override hw.bytes_per_word = (:auto uom.mk 4))",
             "-m",
             "switch target word size from 8 B/word to 4 B/word (RV32I)",
         ],
@@ -166,29 +167,22 @@ fn stress_test_4_units_of_measure_arithmetic() {
         "{doc}"
     );
 
-    // 6. Probe symbolic-exponent abelian identity boundary (`~b - ~b == 0i32` in generic `ratio` via `uom.div`):
-    //    `glam-kernel::whnf` currently folds concrete constants `(IntVal, IntVal)` in O(1),
-    //    so symbolic `(:sub.i32 ~b ~b)` does NOT yet normalize to `0i32` — document this clearly!
-    let symbolic_ratio = Command::new(glam_bin())
-        .arg("--home")
-        .arg(&home)
-        .args([
-            "tx",
-            "--into",
-            "units/head",
-            "-e",
-            r#"(:introduce uom.sym_ratio :
-                 (:pi (~b : :I32) (:pi (~w : :I32) (:pi (~c : :I32) (:pi (~k : :I32)
-                   (:-> ($ (:Data Qty ~b ~w ~c ~k)) ($ (:Data Qty ~b ~w ~c ~k)) (:Data Qty 0i32 0i32 0i32 0i32)))))) =
-                 (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32)
-                        ($x : (:Data Qty ~b ~w ~c ~k)) ($y : (:Data Qty ~b ~w ~c ~k)))
-                   (uom.div ~b ~w ~c ~k ~b ~w ~c ~k $x $y)))"#,
-        ])
-        .output()
-        .expect("probe symbolic ratio");
+    // 6. Verify symbolic Abelian-group identities (`~b - ~b == 0`, `0 + ~b == ~b`,
+    //    `~b1 + ~b2 == ~b2 + ~b1`, `(~b1 + ~b2) - ~b2 == ~b1`) execute & typecheck cleanly!
+    let sym_roundtrip = run_glam(
+        &home,
+        &[
+            "-p",
+            "units",
+            "-p",
+            "(:introduce check_roundtrip : :U64 = (:auto uom.raw (:auto uom.sym_mul_div_cancel calc.sample_buf calc.sample_cycles_q)))",
+            "eval",
+            "check_roundtrip",
+        ],
+    );
     assert!(
-        !symbolic_ratio.status.success(),
-        "expected symbolic `~b - ~b == 0` to expose missing abelian-group normalization in kernel whnf"
+        sym_roundtrip.contains("= 64 "),
+        "expected (64 * 92) / 92 = 64 via symbolic cancel: {sym_roundtrip}"
     );
 
     let _ = fs::remove_dir_all(&home);

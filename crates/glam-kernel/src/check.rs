@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::prim::IntKind;
+use crate::prim::{IntKind, PrimOp};
 use crate::term::Term;
 use crate::usage::{Usage, UsageVec};
 
@@ -243,6 +243,35 @@ pub fn infer_closed(env: &Env, term: &Term) -> Result<Term, KernelError> {
     let mut ctx = Vec::new();
     let (ty, _usages) = infer(env, &mut ctx, term, Usage::One)?;
     Ok(ty)
+}
+
+fn locals_to_ctx(locals: &[(Usage, Term)]) -> Vec<LocalEntry> {
+    locals
+        .iter()
+        .map(|(m, t)| LocalEntry {
+            mult: *m,
+            ty: t.clone(),
+        })
+        .collect()
+}
+
+/// Infer the type of `term` under explicit local binder types (`locals[0]` = outermost).
+pub fn infer_with_locals(
+    env: &Env,
+    locals: &[(Usage, Term)],
+    term: &Term,
+) -> Result<Term, KernelError> {
+    Ok(infer(env, &mut locals_to_ctx(locals), term, Usage::Zero)?.0)
+}
+
+/// Check definitional equality of `a` and `b` under explicit local binder types.
+pub fn def_eq_with_locals(
+    env: &Env,
+    locals: &[(Usage, Term)],
+    a: &Term,
+    b: &Term,
+) -> Result<bool, KernelError> {
+    def_eq(env, &mut locals_to_ctx(locals), a, b, DEFAULT_FUEL)
 }
 
 /// Check whether `ty` is guaranteed fixed-stride unboxed (`IsFlat`) for JIT/GPGPU kernels.
@@ -1212,6 +1241,9 @@ fn def_eq(
     if wa == wb {
         return Ok(true);
     }
+    if let Some(k) = abelian_kind(&wa).or_else(|| abelian_kind(&wb)) {
+        return abelian_eq(env, ctx, k, &wa, &wb, fuel - 1);
+    }
     match (&wa, &wb) {
         (
             Term::Pi {
@@ -1390,4 +1422,90 @@ fn def_eq(
             && def_eq(env, ctx, r1, r2, fuel - 1)?),
         _ => Ok(false),
     }
+}
+
+fn abelian_kind(t: &Term) -> Option<IntKind> {
+    match t {
+        Term::PrimOp {
+            op: PrimOp::IntAdd(k) | PrimOp::IntSub(k),
+            args,
+        } if args.len() == 2 => Some(*k),
+        _ => None,
+    }
+}
+
+fn flatten_abelian(
+    env: &Env,
+    k: IntKind,
+    term: &Term,
+    sign: u64,
+    const_acc: &mut u64,
+    atoms: &mut Vec<(Term, u64)>,
+    fuel: usize,
+) -> Result<(), KernelError> {
+    if fuel == 0 {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
+    match whnf(env, term, fuel)? {
+        Term::IntVal(k2, v) if k2 == k => {
+            *const_acc = k.normalize(const_acc.wrapping_add(sign.wrapping_mul(k.normalize(v))));
+        }
+        Term::PrimOp {
+            op: PrimOp::IntAdd(k2),
+            args,
+        } if k2 == k && args.len() == 2 => {
+            flatten_abelian(env, k, &args[0], sign, const_acc, atoms, fuel - 1)?;
+            flatten_abelian(env, k, &args[1], sign, const_acc, atoms, fuel - 1)?;
+        }
+        Term::PrimOp {
+            op: PrimOp::IntSub(k2),
+            args,
+        } if k2 == k && args.len() == 2 => {
+            let neg = k.normalize(0u64.wrapping_sub(sign));
+            flatten_abelian(env, k, &args[0], sign, const_acc, atoms, fuel - 1)?;
+            flatten_abelian(env, k, &args[1], neg, const_acc, atoms, fuel - 1)?;
+        }
+        other => atoms.push((other, sign)),
+    }
+    Ok(())
+}
+
+/// Exact Abelian-group equivalence in `(ℤ / 2^w ℤ, +, -, 0)` for fixed-width `IntAdd`/`IntSub`.
+fn abelian_eq(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    k: IntKind,
+    a: &Term,
+    b: &Term,
+    fuel: usize,
+) -> Result<bool, KernelError> {
+    if fuel == 0 {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
+    let (mut const_diff, mut atoms) = (0u64, Vec::new());
+    flatten_abelian(env, k, a, 1, &mut const_diff, &mut atoms, fuel)?;
+    flatten_abelian(
+        env,
+        k,
+        b,
+        k.normalize(u64::MAX),
+        &mut const_diff,
+        &mut atoms,
+        fuel,
+    )?;
+    if const_diff != 0 {
+        return Ok(false);
+    }
+    let mut merged: Vec<(Term, u64)> = Vec::new();
+    for (atom, coeff) in atoms {
+        if let Some((_, tot)) = merged
+            .iter_mut()
+            .find(|(rep, _)| def_eq(env, ctx, rep, &atom, fuel - 1).unwrap_or(false))
+        {
+            *tot = k.normalize(tot.wrapping_add(coeff));
+        } else {
+            merged.push((atom, k.normalize(coeff)));
+        }
+    }
+    Ok(merged.iter().all(|(_, c)| *c == 0))
 }

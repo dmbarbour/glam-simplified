@@ -1,0 +1,217 @@
+; Stressor 5 — Ranged Integers (`Range` / `Fin`) & Zero-Cost `IsFlat` Refinements (`stdlib/ranged_int_stress.glam`).
+; Inherits `std/logic` (`stdlib/logic.glam`).
+;
+; Demonstrates:
+; - Zero-cost `0`-erased ranged integers (`RangeU8`, `RangeI32`, `Fin n`) via parameterized `:alias`,
+; - `IsFlat` fixed-stride GPU/JIT layout proofs on `Reg5 = U8[0..31]`, `Imm12 = I32[-2048..2047]`,
+;   `Fin 8`, and flat RV64I instruction record `ITypeInsn = { rd: Reg5, rs1: Reg5, imm: Imm12 }`,
+; - Ergonomic `(:auto ...)` / `:_` synthesis that automatically discharges concrete range bounds
+;   via `(:refl :Bool :true)` in `O(1)` inside `glam-kernel` while rejecting out-of-range values,
+; - Bounds-checked-at-compile-time `Fin n` array indexing (`fin.array_get`) + RV64I I-type encoding,
+; - Typed `VCList` LRAT proof checking bit-exact encoding + 6/6 scoped QTT & VC mutants!
+(:tx (:author "glam-stdlib")
+     (:message "Author Stressor 5: zero-cost Range/Fin ranged integers, IsFlat layouts, and RV64I I-type encoder")
+
+  ; ===========================================================================
+  ; 1. Parameterized Zero-Cost Ranged Integer & `Fin n` Type Aliases
+  ; ===========================================================================
+  (:alias (RangeU8 (~lo : :U8) (~hi : :U8)) =
+    (:sigma ($v : :U8) (:Eq :Bool (:and (:le.u8 ~lo $v) (:le.u8 $v ~hi)) :true)))
+
+  (:alias (RangeI32 (~lo : :I32) (~hi : :I32)) =
+    (:sigma ($v : :I32) (:Eq :Bool (:and (:le.i32 ~lo $v) (:le.i32 $v ~hi)) :true)))
+
+  (:alias (Fin (~n : :U64)) =
+    (:sigma ($i : :U64) (:Eq :Bool (:lt.u64 $i ~n) :true)))
+
+  ; Concrete ISA hardware range types
+  (:alias Reg5    = (RangeU8 0u8 31u8))
+  (:alias Imm12   = (RangeI32 -2048i32 2047i32))
+  (:alias Shamt5  = (RangeU8 0u8 31u8))
+  (:alias Funct3  = (RangeU8 0u8 7u8))
+
+  ; Flat RV64I I-type instruction record — 100% unboxed fixed-stride (`IsFlat`)!
+  (:struct ITypeInsn
+    (rd     : ^Reg5)
+    (rs1    : ^Reg5)
+    (funct3 : ^Funct3)
+    (imm    : ^Imm12))
+
+  ; ===========================================================================
+  ; 2. Zero-Cost `IsFlat` Layout Witnesses (proving GPU/JIT unboxed eligibility)
+  ; ===========================================================================
+  (:extend flat
+    (:introduce reg5_is_flat   : (:IsFlat ^Reg5)      = :_)
+    (:introduce imm12_is_flat  : (:IsFlat ^Imm12)     = :_)
+    (:introduce fin8_is_flat   : (:IsFlat (^Fin 8))   = :_)
+    (:introduce itype_is_flat  : (:IsFlat ^ITypeInsn) = :_))
+
+  ; ===========================================================================
+  ; 3. Ergonomic `Range` & `Fin` Constructors / Extractors / Safe `Fin` Indexing
+  ; ===========================================================================
+  (:extend range
+    ; `(:auto ^range.u8_mk 2u8)` infers `~lo`, `~hi` from expected type AND synthesizes `~pf`!
+    (:introduce u8_mk :
+      (:pi ((~lo : :U8) (~hi : :U8) ($v : :U8)
+            (~pf : (:Eq :Bool (:and (:le.u8 ~lo $v) (:le.u8 $v ~hi)) :true)))
+        (^RangeU8 ~lo ~hi)) =
+      (:lam ((~lo : :U8) (~hi : :U8) ($v : :U8)
+             (~pf : (:Eq :Bool (:and (:le.u8 ~lo $v) (:le.u8 $v ~hi)) :true)))
+        (:pair $v ~pf : (^RangeU8 ~lo ~hi))))
+
+    (:introduce u8_val :
+      (:pi ((~lo : :U8) (~hi : :U8))
+        (:-> ($ (^RangeU8 ~lo ~hi)) :U8)) =
+      (:lam ((~lo : :U8) (~hi : :U8) ($r : (^RangeU8 ~lo ~hi)))
+        (:let-pair ($v ~pf) $r $v)))
+
+    (:introduce i32_mk :
+      (:pi ((~lo : :I32) (~hi : :I32) ($v : :I32)
+            (~pf : (:Eq :Bool (:and (:le.i32 ~lo $v) (:le.i32 $v ~hi)) :true)))
+        (^RangeI32 ~lo ~hi)) =
+      (:lam ((~lo : :I32) (~hi : :I32) ($v : :I32)
+             (~pf : (:Eq :Bool (:and (:le.i32 ~lo $v) (:le.i32 $v ~hi)) :true)))
+        (:pair $v ~pf : (^RangeI32 ~lo ~hi))))
+
+    (:introduce i32_val :
+      (:pi ((~lo : :I32) (~hi : :I32))
+        (:-> ($ (^RangeI32 ~lo ~hi)) :I32)) =
+      (:lam ((~lo : :I32) (~hi : :I32) ($r : (^RangeI32 ~lo ~hi)))
+        (:let-pair ($v ~pf) $r $v))))
+
+  (:extend fin
+    (:introduce mk :
+      (:pi ((~n : :U64) ($i : :U64) (~pf : (:Eq :Bool (:lt.u64 $i ~n) :true)))
+        (^Fin ~n)) =
+      (:lam ((~n : :U64) ($i : :U64) (~pf : (:Eq :Bool (:lt.u64 $i ~n) :true)))
+        (:pair $i ~pf : (^Fin ~n))))
+
+    (:introduce val :
+      (:pi ((~n : :U64)) (:-> ($ (^Fin ~n)) :U64)) =
+      (:lam ((~n : :U64) ($f : (^Fin ~n)))
+        (:let-pair ($i ~pf) $f $i)))
+
+    ; Zero-runtime-bounds-check `Fin n` indexed array lookup!
+    (:introduce array_get :
+      (:pi ((~T : (:Type 0)) (~n : :U64))
+        (:-> ($ (:Array ~n ~T)) ($ (^Fin ~n)) ~T)) =
+      (:lam ((~T : (:Type 0)) (~n : :U64) ($arr : (:Array ~n ~T)) ($idx : (^Fin ~n)))
+        (:array_get ~T ~n $arr (:auto val $idx))))
+
+    ; Proof-carrying symbolic index shift: `(n + 1)` vs `(1 + n)` via kernel Abelian `def_eq`!
+    (:introduce cast_comm :
+      (:pi ((~a : :U64) (~b : :U64))
+        (:-> ($ (^Fin (:add.u64 ~a ~b))) (^Fin (:add.u64 ~b ~a)))) =
+      (:lam ((~a : :U64) (~b : :U64) ($f : (^Fin (:add.u64 ~a ~b))))
+        $f)))
+
+  ; ===========================================================================
+  ; 4. Type-Safe RV64I I-Type Encoder & `Fin`-Indexed Register ABI Table
+  ; ===========================================================================
+  (:extend rv64
+    ; Named ABI registers (all statically verified in `0..=31` via auto-synthesized `Refl`!)
+    (:introduce x_zero : ^Reg5 = (:auto ^range.u8_mk 0u8))
+    (:introduce x_ra   : ^Reg5 = (:auto ^range.u8_mk 1u8))
+    (:introduce x_sp   : ^Reg5 = (:auto ^range.u8_mk 2u8))
+    (:introduce x_a0   : ^Reg5 = (:auto ^range.u8_mk 10u8))
+    (:introduce x_a1   : ^Reg5 = (:auto ^range.u8_mk 11u8))
+    (:introduce x_t6   : ^Reg5 = (:auto ^range.u8_mk 31u8))
+
+    (:introduce imm_shift : :U32 = 20u32)
+
+    ; Type-safe I-type encoder: impossible to pass out-of-range register or 12-bit immediate!
+    (:introduce encode_itype : (:-> ($ ^ITypeInsn) :U32) =
+      (:lam ($insn : ^ITypeInsn)
+        (:let* (($rd_u32  : :U32 (:cast.u8.u32 (:auto ^range.u8_val (:proj $insn rd))))
+                ($rs1_u32 : :U32 (:cast.u8.u32 (:auto ^range.u8_val (:proj $insn rs1))))
+                ($f3_u32  : :U32 (:cast.u8.u32 (:auto ^range.u8_val (:proj $insn funct3))))
+                ($imm_u32 : :U32 (:and.u32 (:cast.i32.u32 (:auto ^range.i32_val (:proj $insn imm))) 0xfffu32)))
+          (:or.u32
+            (:or.u32
+              (:or.u32 (:shl.u32 $imm_u32 imm_shift) (:shl.u32 $rs1_u32 15u32))
+              (:or.u32 (:shl.u32 $f3_u32 12u32) (:shl.u32 $rd_u32 7u32)))
+            0x13u32))))
+
+    ; `addi sp, sp, -16` => 0xff01_0113
+    (:introduce insn_alloc_frame : ^ITypeInsn =
+      (:record
+        (funct3 (:auto ^range.u8_mk 0u8))
+        (imm    (:auto ^range.i32_mk -16i32))
+        (rd     x_sp)
+        (rs1    x_sp)))
+
+    ; `addi a0, a1, 2047` (max positive signed 12-bit imm!) => 0x7ff5_8513
+    (:introduce insn_max_imm : ^ITypeInsn =
+      (:record
+        (funct3 (:auto ^range.u8_mk 0u8))
+        (imm    (:auto ^range.i32_mk 2047i32))
+        (rd     x_a0)
+        (rs1    x_a1)))
+
+    ; `addi t6, zero, -2048` (min negative signed 12-bit imm!) => 0x8000_0f93
+    (:introduce insn_min_imm : ^ITypeInsn =
+      (:record
+        (funct3 (:auto ^range.u8_mk 0u8))
+        (imm    (:auto ^range.i32_mk -2048i32))
+        (rd     x_t6)
+        (rs1    x_zero)))
+
+    (:introduce word_alloc_frame : :U32 = (encode_itype insn_alloc_frame))
+    (:introduce word_max_imm     : :U32 = (encode_itype insn_max_imm))
+    (:introduce word_min_imm     : :U32 = (encode_itype insn_min_imm))
+
+    ; `Fin 4`-indexed constant table of encoded instructions (zero runtime bounds checks!)
+    (:introduce prog_lut : (:Array 4 :U32) =
+      (:array_tabulate :U32 4
+        (:lam ($i : :U64)
+          (:if (:eq.u64 $i 0) word_alloc_frame
+            (:if (:eq.u64 $i 1) word_max_imm
+              (:if (:eq.u64 $i 2) word_min_imm
+                0x0000_0013u32))))))
+
+    (:introduce idx_0 : (^Fin 4) = (:auto ^fin.mk 0))
+    (:introduce idx_1 : (^Fin 4) = (:auto ^fin.mk 1))
+    (:introduce idx_2 : (^Fin 4) = (:auto ^fin.mk 2))
+
+    (:introduce lut_word_0 : :U32 = (:auto ^fin.array_get prog_lut idx_0))
+    (:introduce lut_word_1 : :U32 = (:auto ^fin.array_get prog_lut idx_1))
+    (:introduce lut_word_2 : :U32 = (:auto ^fin.array_get prog_lut idx_2))
+
+    ; =========================================================================
+    ; 5. Typed VC Proof Checking Bit-Exact Encodings & Range Fits
+    ; =========================================================================
+    (:introduce META.proof.ranged_codec : ^VCList =
+      (^logic.vcons
+        (^logic.vc "ranged_addi_sp_neg16_exact" ^logic.pnil
+          (^logic.eq (^logic.const (:cast.u32.u64 lut_word_0)) (^logic.const 0xff01_0113)))
+        (^logic.vcons
+          (^logic.vc "ranged_addi_max_imm2047_exact" ^logic.pnil
+            (^logic.eq (^logic.const (:cast.u32.u64 lut_word_1)) (^logic.const 0x7ff5_8513)))
+          (^logic.vcons
+            (^logic.vc "ranged_addi_min_imm_neg2048_exact" ^logic.pnil
+              (^logic.eq (^logic.const (:cast.u32.u64 lut_word_2)) (^logic.const 0x8000_0f93)))
+            ^logic.vnil))))
+
+    ; =========================================================================
+    ; 6. 6 Scoped Mutants (5 QTT Range/Fin/Flat Mutants + 1 VC Codec Mutant)
+    ; =========================================================================
+    (:introduce META.mutant.reg_out_of_range_32 : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_reg : Reg5 = (:auto range.u8_mk 32u8)))")
+
+    (:introduce META.mutant.imm_too_high_2048 : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_hi : Imm12 = (:auto range.i32_mk 2048i32)))")
+
+    (:introduce META.mutant.imm_too_low_neg2049 : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_lo : Imm12 = (:auto range.i32_mk -2049i32)))")
+
+    (:introduce META.mutant.fin_out_of_bounds_4 : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_idx : (Fin 4) = (:auto fin.mk 4)))")
+
+    (:introduce META.mutant.non_flat_str : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_flat : (:IsFlat :Str) = (:flat-proof :Str)))")
+
+    (:introduce META.mutant.bad_imm_shift_19 : :Str =
+      "(:mutant (:expect-vc rv64.META.proof.ranged_codec \"ranged_addi_sp_neg16_exact\") (:override rv64.imm_shift = 19u32))"))
+
+  (:override META.doc.summary =
+    "Stressor 5: Zero-cost Range/Fin ranged integers, IsFlat layouts, and RV64I I-type encoder"))

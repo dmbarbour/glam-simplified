@@ -13,7 +13,8 @@ pub mod term;
 pub mod usage;
 
 pub use check::{
-    CtorDecl, Decl, Env, InductiveDecl, KernelError, check, infer_closed, is_flat_type, whnf,
+    CtorDecl, Decl, Env, InductiveDecl, KernelError, check, def_eq_with_locals, infer_closed,
+    infer_with_locals, is_flat_type, whnf,
 };
 pub use prim::{IntKind, PrimOp};
 pub use term::{MatchArm, Term};
@@ -512,5 +513,74 @@ mod tests {
             check(&env, &bad_rec, &sum_ty),
             Err(KernelError::NonStructuralRecursion)
         ));
+    }
+
+    #[test]
+    fn symbolic_abelian_group_normalization_in_def_eq() {
+        let env = Env::new();
+        let i32_ty = Term::i32_ty();
+        let add_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntAdd(IntKind::I32), vec![x, y]);
+        let sub_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntSub(IntKind::I32), vec![x, y]);
+
+        // `∀ (~a ~b : I32). Eq I32 ((a + b) - b) a` via `refl`!
+        let cancel_ty = Term::pi(
+            Usage::Zero,
+            i32_ty.clone(),
+            Term::pi(
+                Usage::Zero,
+                i32_ty.clone(),
+                Term::eq(
+                    i32_ty.clone(),
+                    sub_i32(add_i32(Term::Var(1), Term::Var(0)), Term::Var(0)),
+                    Term::Var(1),
+                ),
+            ),
+        );
+        let cancel_pf = Term::lam(
+            Usage::Zero,
+            i32_ty.clone(),
+            Term::lam(
+                Usage::Zero,
+                i32_ty.clone(),
+                Term::refl(i32_ty.clone(), Term::Var(1)),
+            ),
+        );
+        check(&env, &cancel_pf, &cancel_ty).expect("(a + b) - b == a");
+
+        // Commutativity + identity + cancellation: `0 + (a + b) == (b + a) + (c - c)`
+        let locals = vec![
+            (Usage::Zero, i32_ty.clone()),
+            (Usage::Zero, i32_ty.clone()),
+            (Usage::Zero, i32_ty.clone()),
+        ];
+        let lhs = add_i32(Term::i32_val(0), add_i32(Term::Var(2), Term::Var(1)));
+        let rhs = add_i32(
+            add_i32(Term::Var(1), Term::Var(2)),
+            sub_i32(Term::Var(0), Term::Var(0)),
+        );
+        assert!(def_eq_with_locals(&env, &locals, &lhs, &rhs).unwrap());
+
+        // Modular U8 wraparound: `255u8 + 1u8 + x == x`
+        let u8_locals = vec![(Usage::Zero, Term::u8_ty())];
+        let wrap_lhs = Term::prim(
+            PrimOp::IntAdd(IntKind::U8),
+            vec![
+                Term::prim(
+                    PrimOp::IntAdd(IntKind::U8),
+                    vec![Term::u8_val(255), Term::u8_val(1)],
+                ),
+                Term::Var(0),
+            ],
+        );
+        assert!(def_eq_with_locals(&env, &u8_locals, &wrap_lhs, &Term::Var(0)).unwrap());
+
+        // Soundness: unequal expressions MUST be rejected!
+        let bad_rhs = sub_i32(Term::Var(2), Term::Var(1));
+        assert!(!def_eq_with_locals(&env, &locals, &lhs, &bad_rhs).unwrap());
+        let off1 = add_i32(Term::Var(2), Term::i32_val(1));
+        assert!(!def_eq_with_locals(&env, &locals, &Term::Var(2), &off1).unwrap());
+        // Cross-width mismatch: `a - a` (I32) != `0u64` (U64)
+        let zero_i32 = sub_i32(Term::Var(2), Term::Var(2));
+        assert!(!def_eq_with_locals(&env, &locals, &zero_i32, &Term::u64_val(0)).unwrap());
     }
 }

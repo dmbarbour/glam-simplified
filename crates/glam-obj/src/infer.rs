@@ -1,0 +1,1265 @@
+//! Phase 5.5 erased implicit-argument synthesis (`:_`, `(:auto ...)`, and omitted
+//! `:ctor` `(:type-args ...)`), running entirely inside `glam-obj` before `glam-kernel`
+//! so the kernel TCB stays 100% explicit and adds 0 LOC for implicit inference.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use glam_kernel::{
+    CtorDecl, Env, MatchArm, Term, Usage, def_eq_with_locals, infer_with_locals, is_flat_type, whnf,
+};
+
+use crate::ObjError;
+use crate::path::SlotPath;
+use crate::resolve::{PendingTermSlot, ResolvedDataInfo, is_ambient_builtin_global};
+use crate::spec::ReadDep;
+
+const META_PREFIX: &str = "@meta:";
+const WHNF_FUEL: usize = 512;
+
+/// True iff `contract` is a type-level synonym (`Type u` or `Pi(..., Type u)`).
+pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
+    match contract {
+        Term::Type(_) => true,
+        Term::Pi { body_ty, .. } => is_type_alias_contract(body_ty),
+        _ => false,
+    }
+}
+
+/// Synthesize all `:_` (`@infer`), `(:auto ...)` (`@auto`), and omitted `:ctor` `type_args`
+/// across all concrete slot layers in `lowered_terms` before Phase 6 hashing.
+pub(crate) fn synthesize_object_implicits(
+    lowered_terms: &mut BTreeMap<SlotPath, PendingTermSlot>,
+    lowered_abstracts: &BTreeMap<SlotPath, Term>,
+    lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    type_aliases: &BTreeSet<SlotPath>,
+) -> Result<(), ObjError> {
+    // Fast-path: check if ANY layer in the object needs implicit synthesis at all!
+    let any_needed = lowered_terms.values().any(|pt| {
+        pt.layers
+            .iter()
+            .any(|l| needs_synthesis(&l.term, lowered_data))
+    });
+    if !any_needed {
+        return Ok(());
+    }
+
+    // Build shared synthesis environment (ambient builtins + inductives + abstracts + terms,
+    // with type aliases inserted transparently so `whnf` unfolds `Bytes`/`Reg5`/`Fin`!).
+    let base_env = build_synth_env(lowered_terms, lowered_abstracts, lowered_data, type_aliases);
+    let slot_names: BTreeSet<SlotPath> = lowered_terms
+        .keys()
+        .chain(lowered_abstracts.keys())
+        .chain(lowered_data.keys())
+        .cloned()
+        .collect();
+
+    let paths: Vec<SlotPath> = lowered_terms.keys().cloned().collect();
+    for path in paths {
+        let layer_count = lowered_terms[&path].layers.len();
+        for idx in 0..layer_count {
+            let needs = needs_synthesis(&lowered_terms[&path].layers[idx].term, lowered_data);
+            if !needs {
+                continue;
+            }
+            let (uses_prior, prev_contract, contract, raw_term) = {
+                let pt = &lowered_terms[&path];
+                let l = &pt.layers[idx];
+                let pc = (l.uses_prior && idx > 0).then(|| pt.layers[idx - 1].contract.clone());
+                (l.uses_prior, pc, l.contract.clone(), l.term.clone())
+            };
+            let mut env = base_env.clone();
+            if uses_prior && let Some(pc) = prev_contract {
+                env.insert_opaque(path.prior_symbol(0), pc);
+            }
+
+            let mut locals = Vec::new();
+            let mut synth = SynthCtx {
+                env: &env,
+                data: lowered_data,
+                slot: &path,
+                next_meta: 0,
+            };
+            let resolved_term = synth.synth_term(&mut locals, &raw_term, Some(&contract))?;
+
+            // Ensure any globals introduced by synthesized implicit arguments are recorded in `deps`.
+            let mut extra_globals = BTreeSet::new();
+            collect_term_globals(&resolved_term, &mut extra_globals);
+            let layer = &mut lowered_terms.get_mut(&path).unwrap().layers[idx];
+            layer.term = resolved_term;
+            for g in extra_globals {
+                if is_ambient_builtin_global(&g) || g.starts_with('@') {
+                    continue;
+                }
+                let sp = SlotPath::from_dotted(&g);
+                if slot_names.contains(&sp) {
+                    let dep = if type_aliases.contains(&sp) {
+                        ReadDep::Impl { depth: 0, path: sp }
+                    } else {
+                        ReadDep::Interface { depth: 0, path: sp }
+                    };
+                    if !layer.deps.contains(&dep) {
+                        layer.deps.push(dep);
+                    }
+                }
+            }
+            layer.deps.sort();
+            layer.deps.dedup();
+        }
+    }
+    Ok(())
+}
+
+fn needs_synthesis(term: &Term, data: &BTreeMap<SlotPath, ResolvedDataInfo>) -> bool {
+    match term {
+        Term::Global(name) if name == "@infer" || name == "@auto" => true,
+        Term::Ctor {
+            data_name,
+            type_args,
+            fields,
+            ..
+        } => {
+            let sp = SlotPath::from_dotted(data_name);
+            let missing_ta =
+                type_args.is_empty() && data.get(&sp).is_some_and(|info| !info.params.is_empty());
+            missing_ta
+                || type_args.iter().any(|a| needs_synthesis(a, data))
+                || fields.iter().any(|f| needs_synthesis(f, data))
+        }
+        _ => term
+            .try_visit_children(&mut |_, c| {
+                if needs_synthesis(c, data) {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err(),
+    }
+}
+
+fn build_synth_env(
+    lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
+    lowered_abstracts: &BTreeMap<SlotPath, Term>,
+    lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    type_aliases: &BTreeSet<SlotPath>,
+) -> Env {
+    let mut env = ambient_synth_env();
+    for (p, info) in lowered_data {
+        let _ = env.register_inductive(p.to_dotted(), info.params.clone(), info.ctors.clone());
+    }
+    for (p, ct) in lowered_abstracts {
+        env.insert_opaque(p.to_dotted(), ct.clone());
+    }
+    for (p, pt) in lowered_terms {
+        if type_aliases.contains(p)
+            && let Some(last) = pt.layers.last()
+        {
+            env.insert_transparent(p.to_dotted(), pt.contract.clone(), last.term.clone());
+        } else {
+            env.insert_opaque(p.to_dotted(), pt.contract.clone());
+        }
+    }
+    env
+}
+
+/// Minimal ambient runtime builtin signatures matching `glam_eval::std_eval_env()`
+/// so `(:auto :array_get $arr $i)` / `(:auto :array_tabulate $n $f)` work seamlessly!
+fn ambient_synth_env() -> Env {
+    let mut env = Env::new();
+    let u64_ty = Term::u64_ty();
+    let u32_ty = Term::u32_ty();
+    let dir_ty = Term::Global("Dir".into());
+    env.insert_opaque("Dir", Term::Type(0));
+    env.insert_opaque("Blob", Term::Type(0));
+    env.insert_opaque("Cursor", Term::Type(0));
+    env.insert_opaque(
+        "Obligation",
+        Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
+    );
+    env.insert_opaque(
+        "wrap_cycles",
+        Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
+    );
+    env.insert_opaque(
+        "wrap_taint",
+        Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
+    );
+    env.insert_opaque("dir_empty", dir_ty.clone());
+    env.insert_opaque(
+        "dir_insert_blob",
+        Term::arrow(
+            Usage::Many,
+            dir_ty.clone(),
+            Term::arrow(
+                Usage::Many,
+                Term::StrTy,
+                Term::arrow(Usage::Many, Term::BytesTy, dir_ty.clone()),
+            ),
+        ),
+    );
+    env.insert_opaque(
+        "dir_insert_lazy_blob",
+        Term::arrow(
+            Usage::Many,
+            dir_ty.clone(),
+            Term::arrow(
+                Usage::Many,
+                Term::StrTy,
+                Term::arrow(Usage::Many, Term::lazy_ty(Term::BytesTy), dir_ty.clone()),
+            ),
+        ),
+    );
+    env.insert_opaque(
+        "dir_insert_dir",
+        Term::arrow(
+            Usage::Many,
+            dir_ty.clone(),
+            Term::arrow(
+                Usage::Many,
+                Term::StrTy,
+                Term::arrow(Usage::Many, dir_ty.clone(), dir_ty),
+            ),
+        ),
+    );
+    // `array_tabulate : (0 T : Type 0) -> (n : U64) -> (U64 -> T) -> Array n T`
+    env.insert_opaque(
+        "array_tabulate",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::pi(
+                Usage::Many,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::Many,
+                    Term::arrow(Usage::Many, u64_ty.clone(), Term::Var(1)),
+                    Term::array_ty(Term::Var(0), Term::Var(1)),
+                ),
+            ),
+        ),
+    );
+    // `array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
+    env.insert_opaque(
+        "array_get",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::Many,
+                    Term::array_ty(Term::Var(0), Term::Var(1)),
+                    Term::arrow(Usage::Many, u64_ty.clone(), Term::Var(1)),
+                ),
+            ),
+        ),
+    );
+    // `array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
+    env.insert_opaque(
+        "array_set",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::One,
+                    Term::array_ty(Term::Var(0), Term::Var(1)),
+                    Term::arrow(
+                        Usage::Many,
+                        u64_ty.clone(),
+                        Term::arrow(
+                            Usage::Many,
+                            Term::Var(1),
+                            Term::array_ty(Term::Var(0), Term::Var(1)),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    // `array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
+    env.insert_opaque(
+        "array_map",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::pi(
+                Usage::Zero,
+                Term::Type(0),
+                Term::pi(
+                    Usage::Zero,
+                    u64_ty.clone(),
+                    Term::arrow(
+                        Usage::Many,
+                        Term::arrow(Usage::Many, Term::Var(2), Term::Var(1)),
+                        Term::arrow(
+                            Usage::Many,
+                            Term::array_ty(Term::Var(0), Term::Var(2)),
+                            Term::array_ty(Term::Var(0), Term::Var(1)),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    // `array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
+    env.insert_opaque(
+        "array_reduce",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::Many,
+                    Term::Var(1),
+                    Term::arrow(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::Many,
+                            Term::Var(1),
+                            Term::arrow(Usage::Many, Term::Var(1), Term::Var(1)),
+                        ),
+                        Term::arrow(
+                            Usage::One,
+                            Term::array_ty(Term::Var(0), Term::Var(1)),
+                            Term::Var(1),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    // `array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
+    env.insert_opaque(
+        "array_scan",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::Many,
+                    Term::Var(1),
+                    Term::arrow(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::Many,
+                            Term::Var(1),
+                            Term::arrow(Usage::Many, Term::Var(1), Term::Var(1)),
+                        ),
+                        Term::arrow(
+                            Usage::One,
+                            Term::array_ty(Term::Var(0), Term::Var(1)),
+                            Term::sigma(
+                                Usage::Many,
+                                Term::array_ty(Term::Var(0), Term::Var(1)),
+                                Term::Var(2),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    );
+    // `array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
+    env.insert_opaque(
+        "array_u32_to_bytes_le",
+        Term::pi(
+            Usage::Zero,
+            u64_ty.clone(),
+            Term::arrow(
+                Usage::One,
+                Term::array_ty(Term::Var(0), u32_ty),
+                Term::BytesTy,
+            ),
+        ),
+    );
+    // `for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
+    env.insert_opaque(
+        "for_range",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::arrow(
+                Usage::Many,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::One,
+                    Term::Var(0),
+                    Term::arrow(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::Many,
+                            u64_ty.clone(),
+                            Term::arrow(Usage::One, Term::Var(0), Term::Var(0)),
+                        ),
+                        Term::Var(0),
+                    ),
+                ),
+            ),
+        ),
+    );
+    // `iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
+    env.insert_opaque(
+        "iterate_until",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::arrow(
+                Usage::Many,
+                u64_ty,
+                Term::arrow(
+                    Usage::One,
+                    Term::Var(0),
+                    Term::arrow(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::One,
+                            Term::Var(0),
+                            Term::sigma(Usage::Many, Term::BoolTy, Term::Var(1)),
+                        ),
+                        Term::Var(0),
+                    ),
+                ),
+            ),
+        ),
+    );
+    // `par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
+    env.insert_opaque(
+        "par_pair",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::pi(
+                Usage::Zero,
+                Term::Type(0),
+                Term::arrow(
+                    Usage::One,
+                    Term::Var(1),
+                    Term::arrow(
+                        Usage::One,
+                        Term::Var(0),
+                        Term::sigma(Usage::One, Term::Var(1), Term::Var(1)),
+                    ),
+                ),
+            ),
+        ),
+    );
+    env
+}
+
+struct SynthCtx<'a> {
+    env: &'a Env,
+    data: &'a BTreeMap<SlotPath, ResolvedDataInfo>,
+    slot: &'a SlotPath,
+    next_meta: usize,
+}
+
+impl<'a> SynthCtx<'a> {
+    fn fresh_meta(&mut self) -> (usize, Term) {
+        let id = self.next_meta;
+        self.next_meta += 1;
+        (id, Term::Global(format!("{META_PREFIX}{id}")))
+    }
+
+    fn err(&self, reason: impl Into<String>) -> ObjError {
+        ObjError::CannotInferImplicit {
+            slot: self.slot.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn synth_term(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        // Standalone `:_` hole guided by expected type (e.g. `(:refl ...)` or `(:flat-proof ...)`!)
+        if matches!(term, Term::Global(g) if g == "@infer") {
+            let Some(exp) = expected else {
+                return Err(self.err("standalone `:_` has no expected type"));
+            };
+            return self.try_auto_proof(locals, exp)?.ok_or_else(|| {
+                self.err(format!("cannot synthesize `:_` for expected type {exp:?}"))
+            });
+        }
+
+        match term {
+            Term::Lam {
+                mult,
+                param_ty,
+                body,
+            } => {
+                let exp_body = expected.and_then(|e| match whnf(self.env, e, WHNF_FUEL).ok()? {
+                    Term::Pi { body_ty, .. } => Some(*body_ty),
+                    _ => None,
+                });
+                locals.push((*mult, (**param_ty).clone()));
+                let sb = self.synth_term(locals, body, exp_body.as_ref());
+                locals.pop();
+                Ok(Term::lam(*mult, (**param_ty).clone(), sb?))
+            }
+            Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } => {
+                let sv = self.synth_term(locals, val, Some(ty))?;
+                locals.push((*mult, (**ty).clone()));
+                let exp_b = expected.map(|e| e.shift(1, 0));
+                let sb = self.synth_term(locals, body, exp_b.as_ref());
+                locals.pop();
+                Ok(Term::let_in(*mult, (**ty).clone(), sv, sb?))
+            }
+            Term::Pair {
+                fst_mult,
+                fst,
+                snd,
+                sigma_ty,
+            } => {
+                let (exp_fst, exp_snd_tmpl) = match whnf(self.env, sigma_ty, WHNF_FUEL).ok() {
+                    Some(Term::Sigma { fst_ty, snd_ty, .. }) => (Some(*fst_ty), Some(*snd_ty)),
+                    _ => (None, None),
+                };
+                let sf = self.synth_term(locals, fst, exp_fst.as_ref())?;
+                let exp_snd = exp_snd_tmpl.map(|s| s.subst_top(&sf));
+                let ss = self.synth_term(locals, snd, exp_snd.as_ref())?;
+                Ok(Term::pair(*fst_mult, sf, ss, (**sigma_ty).clone()))
+            }
+            Term::LetPair { pair, body } => {
+                let sp = self.synth_term(locals, pair, None)?;
+                let pair_ty = infer_with_locals(self.env, locals, &sp)
+                    .ok()
+                    .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok());
+                if let Some(Term::Sigma {
+                    fst_mult,
+                    fst_ty,
+                    snd_ty,
+                }) = pair_ty
+                {
+                    locals.push((fst_mult, *fst_ty));
+                    locals.push((Usage::Many, *snd_ty));
+                    let exp_b = expected.map(|e| e.shift(2, 0));
+                    let sb = self.synth_term(locals, body, exp_b.as_ref());
+                    locals.pop();
+                    locals.pop();
+                    Ok(Term::let_pair(sp, sb?))
+                } else {
+                    Ok(Term::let_pair(sp, (**body).clone()))
+                }
+            }
+            Term::If {
+                cond,
+                then_br,
+                else_br,
+            } => Ok(Term::If {
+                cond: Box::new(self.synth_term(locals, cond, Some(&Term::BoolTy))?),
+                then_br: Box::new(self.synth_term(locals, then_br, expected)?),
+                else_br: Box::new(self.synth_term(locals, else_br, expected)?),
+            }),
+            Term::PrimOp { op, args } => {
+                let (arg_tys, _) = op.signature();
+                let mut out = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    out.push(self.synth_term(locals, a, arg_tys.get(i))?);
+                }
+                Ok(Term::prim(*op, out))
+            }
+            Term::RecordVal(fields) => {
+                let exp_fields: BTreeMap<String, Term> = expected
+                    .and_then(|e| match whnf(self.env, e, WHNF_FUEL).ok()? {
+                        Term::RecordTy(fs) => Some(fs.into_iter().collect()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    out.push((k.clone(), self.synth_term(locals, v, exp_fields.get(k))?));
+                }
+                Ok(Term::RecordVal(out))
+            }
+            Term::Proj { expr, field } => Ok(Term::proj(
+                self.synth_term(locals, expr, None)?,
+                field.clone(),
+            )),
+            Term::LazyVal(inner) => {
+                let exp_in = expected.and_then(|e| match whnf(self.env, e, WHNF_FUEL).ok()? {
+                    Term::LazyTy(t) => Some(*t),
+                    _ => None,
+                });
+                Ok(Term::lazy_val(self.synth_term(
+                    locals,
+                    inner,
+                    exp_in.as_ref(),
+                )?))
+            }
+            Term::Force(inner) => Ok(Term::force(self.synth_term(locals, inner, None)?)),
+            Term::Ctor {
+                data_name,
+                ctor_idx,
+                type_args,
+                fields,
+            } => self.synth_ctor(locals, data_name, *ctor_idx, type_args, fields, expected),
+            Term::Match {
+                scrutinee,
+                ret_ty,
+                arms,
+            } => self.synth_match(locals, scrutinee, ret_ty, arms),
+            Term::Rec {
+                mult,
+                arg_ty,
+                ret_ty,
+                body,
+            } => {
+                let fn_ty = Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone());
+                locals.push((Usage::Many, fn_ty));
+                locals.push((*mult, arg_ty.shift(1, 0)));
+                let exp_b = ret_ty.shift(1, 1);
+                let sb = self.synth_term(locals, body, Some(&exp_b));
+                locals.pop();
+                locals.pop();
+                Ok(Term::Rec {
+                    mult: *mult,
+                    arg_ty: arg_ty.clone(),
+                    ret_ty: ret_ty.clone(),
+                    body: Box::new(sb?),
+                })
+            }
+            Term::App { .. } => self.synth_app_spine(locals, term, expected),
+            _ => Ok(term.clone()),
+        }
+    }
+
+    fn synth_match(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        scrutinee: &Term,
+        ret_ty: &Term,
+        arms: &[MatchArm],
+    ) -> Result<Term, ObjError> {
+        let s_scrut = self.synth_term(locals, scrutinee, None)?;
+        let scrut_info = infer_with_locals(self.env, locals, &s_scrut)
+            .ok()
+            .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok())
+            .and_then(|w| match w {
+                Term::DataTy { name, args } => {
+                    let decl = self.env.get_inductive(&name)?.clone();
+                    Some((decl.ctors, args))
+                }
+                _ => None,
+            });
+        let mut s_arms = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let exp_body = ret_ty.shift(arm.field_count as isize, 0);
+            let pushed = if let Some((ref ctors, ref type_args)) = scrut_info
+                && let Some(ctor) = ctors.get(arm.ctor_idx)
+                && ctor.fields.len() == arm.field_count
+            {
+                for (fm, fty) in &ctor.fields {
+                    locals.push((*fm, subst_params(fty, type_args)));
+                }
+                ctor.fields.len()
+            } else {
+                0
+            };
+            let sb = if pushed == arm.field_count {
+                self.synth_term(locals, &arm.body, Some(&exp_body))
+            } else {
+                Ok(arm.body.clone())
+            };
+            for _ in 0..pushed {
+                locals.pop();
+            }
+            s_arms.push(MatchArm {
+                ctor_idx: arm.ctor_idx,
+                field_count: arm.field_count,
+                body: sb?,
+            });
+        }
+        Ok(Term::Match {
+            scrutinee: Box::new(s_scrut),
+            ret_ty: Box::new(ret_ty.clone()),
+            arms: s_arms,
+        })
+    }
+
+    fn synth_ctor(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        data_name: &str,
+        ctor_idx: usize,
+        type_args: &[Term],
+        fields: &[Term],
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let sp = SlotPath::from_dotted(data_name);
+        let Some(info) = self.data.get(&sp) else {
+            return Ok(Term::Ctor {
+                data_name: data_name.to_string(),
+                ctor_idx,
+                type_args: type_args.to_vec(),
+                fields: fields.to_vec(),
+            });
+        };
+        let eff_ta: Vec<Term> = if type_args.is_empty() && !info.params.is_empty() {
+            vec![Term::Global("@infer".into()); info.params.len()]
+        } else {
+            type_args.to_vec()
+        };
+        let has_infer = eff_ta
+            .iter()
+            .any(|t| matches!(t, Term::Global(g) if g == "@infer"));
+        if !has_infer {
+            let mut s_fields = Vec::with_capacity(fields.len());
+            let ctor: Option<&CtorDecl> = info.ctors.get(ctor_idx);
+            for (i, f) in fields.iter().enumerate() {
+                let exp_f = ctor
+                    .and_then(|c| c.fields.get(i))
+                    .map(|(_, fty)| subst_params(fty, &eff_ta));
+                s_fields.push(self.synth_term(locals, f, exp_f.as_ref())?);
+            }
+            return Ok(Term::Ctor {
+                data_name: data_name.to_string(),
+                ctor_idx,
+                type_args: eff_ta,
+                fields: s_fields,
+            });
+        }
+
+        let mut meta_ids: Vec<(usize, Term)> = Vec::new();
+        let mut pat_ta: Vec<Term> = Vec::with_capacity(eff_ta.len());
+        for (i, ta) in eff_ta.iter().enumerate() {
+            if matches!(ta, Term::Global(g) if g == "@infer") {
+                let (id, m) = self.fresh_meta();
+                let pty = info
+                    .params
+                    .get(i)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or(Term::Type(0));
+                meta_ids.push((id, pty));
+                pat_ta.push(m);
+            } else {
+                pat_ta.push(ta.clone());
+            }
+        }
+
+        let mut sols: BTreeMap<usize, Term> = BTreeMap::new();
+        if let Some(exp) = expected {
+            let pat_ret = Term::DataTy {
+                name: data_name.to_string(),
+                args: pat_ta.clone(),
+            };
+            self.unify(locals, &pat_ret, exp, 0, &mut sols)?;
+        }
+
+        let mut s_fields = Vec::with_capacity(fields.len());
+        let ctor = info.ctors.get(ctor_idx);
+        for (i, f) in fields.iter().enumerate() {
+            let exp_pat = ctor
+                .and_then(|c| c.fields.get(i))
+                .map(|(_, fty)| subst_params(fty, &pat_ta))
+                .map(|t| subst_metas(&t, &sols));
+            let exp_clean = exp_pat.as_ref().filter(|t| !contains_meta(t));
+            let sf = self.synth_term(locals, f, exp_clean)?;
+            if let Some(ep) = &exp_pat
+                && let Ok(got_ty) = infer_with_locals(self.env, locals, &sf)
+            {
+                self.unify(locals, ep, &got_ty, 0, &mut sols)?;
+            }
+            s_fields.push(sf);
+        }
+
+        for (id, mty) in &meta_ids {
+            if !sols.contains_key(id) {
+                let resolved_mty = subst_metas(mty, &sols);
+                if let Some(pf) = self.try_auto_proof(locals, &resolved_mty)? {
+                    sols.insert(*id, pf);
+                } else {
+                    return Err(self.err(format!(
+                        "could not infer type argument for `:ctor {data_name}`"
+                    )));
+                }
+            }
+        }
+
+        let final_ta: Vec<Term> = pat_ta.iter().map(|t| subst_metas(t, &sols)).collect();
+        Ok(Term::Ctor {
+            data_name: data_name.to_string(),
+            ctor_idx,
+            type_args: final_ta,
+            fields: s_fields,
+        })
+    }
+
+    fn synth_app_spine(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let mut spine = Vec::new();
+        let mut head = term;
+        while let Term::App { fun, arg } = head {
+            spine.push(arg.as_ref());
+            head = fun.as_ref();
+        }
+        spine.reverse();
+
+        let is_auto = matches!(head, Term::Global(g) if g == "@auto");
+        let (real_head, raw_args): (&Term, &[&Term]) = if is_auto {
+            if spine.is_empty() {
+                return Err(self.err("`:auto` requires a callee"));
+            }
+            (spine[0], &spine[1..])
+        } else {
+            (head, &spine)
+        };
+
+        let s_head = self.synth_term(locals, real_head, None)?;
+        let has_infer = is_auto
+            || raw_args
+                .iter()
+                .any(|a| matches!(a, Term::Global(g) if g == "@infer"));
+        if !has_infer {
+            // Even without holes at this level, propagate expected parameter types downward!
+            let mut cur_ty = infer_with_locals(self.env, locals, &s_head).ok();
+            let mut out = s_head;
+            for a in raw_args {
+                let param_exp =
+                    cur_ty
+                        .as_ref()
+                        .and_then(|t| match whnf(self.env, t, WHNF_FUEL).ok()? {
+                            Term::Pi { param_ty, .. } => Some(*param_ty),
+                            _ => None,
+                        });
+                let sa = self.synth_term(locals, a, param_exp.as_ref())?;
+                cur_ty = cur_ty.and_then(|t| match whnf(self.env, &t, WHNF_FUEL).ok()? {
+                    Term::Pi { body_ty, .. } => Some(body_ty.subst_top(&sa)),
+                    _ => None,
+                });
+                out = Term::app(out, sa);
+            }
+            return Ok(out);
+        }
+
+        let head_ty = infer_with_locals(self.env, locals, &s_head).map_err(|e| {
+            self.err(format!(
+                "cannot infer callee type for implicit synthesis: {e}"
+            ))
+        })?;
+
+        // Build effective argument list (for `:auto`, interleave `@infer` for every `Usage::Zero` Pi binder!).
+        let mut eff_args: Vec<Term> = Vec::new();
+        if is_auto {
+            let mut probe_ty = head_ty.clone();
+            let mut exp_idx = 0usize;
+            while exp_idx < raw_args.len() {
+                let w = whnf(self.env, &probe_ty, WHNF_FUEL)
+                    .map_err(|e| self.err(format!("whnf failed during `:auto`: {e}")))?;
+                let Term::Pi { mult, body_ty, .. } = w else {
+                    return Err(self.err(format!(
+                        "`:auto` callee expects fewer arguments (got {} explicit)",
+                        raw_args.len()
+                    )));
+                };
+                if mult == Usage::Zero {
+                    let (_, dummy_meta) = self.fresh_meta();
+                    eff_args.push(Term::Global("@infer".into()));
+                    probe_ty = body_ty.subst_top(&dummy_meta);
+                } else {
+                    eff_args.push(raw_args[exp_idx].clone());
+                    probe_ty = body_ty.subst_top(raw_args[exp_idx]);
+                    exp_idx += 1;
+                }
+            }
+            // Also insert trailing `Usage::Zero` binders (e.g. proof obligations `~pf : Eq ...`)
+            // unless the expected type itself expects a `Usage::Zero` `Pi`!
+            let exp_wants_zero_pi = expected
+                .and_then(|e| whnf(self.env, e, WHNF_FUEL).ok())
+                .is_some_and(|w| {
+                    matches!(
+                        w,
+                        Term::Pi {
+                            mult: Usage::Zero,
+                            ..
+                        }
+                    )
+                });
+            if !exp_wants_zero_pi {
+                loop {
+                    let Ok(Term::Pi {
+                        mult: Usage::Zero,
+                        body_ty,
+                        ..
+                    }) = whnf(self.env, &probe_ty, WHNF_FUEL)
+                    else {
+                        break;
+                    };
+                    let (_, dummy_meta) = self.fresh_meta();
+                    eff_args.push(Term::Global("@infer".into()));
+                    probe_ty = body_ty.subst_top(&dummy_meta);
+                }
+            }
+        } else {
+            eff_args.extend(raw_args.iter().map(|a| (*a).clone()));
+        }
+
+        // Solve `@infer` holes along the `Pi` telescope using argument types + expected return type!
+        let mut cur_ty = head_ty;
+        let mut sols: BTreeMap<usize, Term> = BTreeMap::new();
+        let mut metas: Vec<(usize, Term)> = Vec::new();
+        let mut built_args: Vec<(Option<(Term, Term)>, Term)> = Vec::with_capacity(eff_args.len());
+
+        for arg in &eff_args {
+            let cur_sub = subst_metas(&cur_ty, &sols);
+            let w = whnf(self.env, &cur_sub, WHNF_FUEL)
+                .map_err(|e| self.err(format!("whnf failed in application: {e}")))?;
+            let Term::Pi {
+                mult,
+                param_ty,
+                body_ty,
+            } = w
+            else {
+                return Err(self.err(format!(
+                    "expected Pi while synthesizing implicit args, got {w:?}"
+                )));
+            };
+            if matches!(arg, Term::Global(g) if g == "@infer") {
+                if mult != Usage::Zero {
+                    return Err(
+                        self.err("`:_` / `:auto` can only synthesize `0`-erased (`~`) parameters")
+                    );
+                }
+                let (id, m) = self.fresh_meta();
+                metas.push((id, (*param_ty).clone()));
+                built_args.push((None, m.clone()));
+                cur_ty = body_ty.subst_top(&m);
+            } else {
+                let p_sub = subst_metas(&param_ty, &sols);
+                let p_has_meta = contains_meta(&p_sub);
+                let exp_arg = (!p_has_meta).then_some(&p_sub);
+                match self.synth_term(locals, arg, exp_arg) {
+                    Ok(sa) => {
+                        if let Ok(got_ty) = infer_with_locals(self.env, locals, &sa) {
+                            self.unify(locals, &p_sub, &got_ty, 0, &mut sols)?;
+                        }
+                        built_args.push((None, sa.clone()));
+                        cur_ty = body_ty.subst_top(&sa);
+                    }
+                    Err(_) if p_has_meta => {
+                        // Defer synthesis until later arguments / expected return type solve metas!
+                        let (_, placeholder) = self.fresh_meta();
+                        built_args.push((
+                            Some((arg.clone(), (*param_ty).clone())),
+                            placeholder.clone(),
+                        ));
+                        cur_ty = body_ty.subst_top(&placeholder);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Also unify the call's return type against `expected` (solves return-determined metas like `(:auto uom.mk 8)`!).
+        if let Some(exp) = expected {
+            let ret_sub = subst_metas(&cur_ty, &sols);
+            self.unify(locals, &ret_sub, exp, 0, &mut sols)?;
+        }
+
+        // Pass 2: synthesize any deferred explicit arguments now that metas are solved!
+        for (deferred, slot_arg) in &mut built_args {
+            if let Some((raw_arg, raw_pty)) = deferred.take() {
+                let exp_p = subst_metas(&raw_pty, &sols);
+                let exp_clean = (!contains_meta(&exp_p)).then_some(&exp_p);
+                let sa = self.synth_term(locals, &raw_arg, exp_clean)?;
+                if let Ok(got_ty) = infer_with_locals(self.env, locals, &sa) {
+                    self.unify(locals, &exp_p, &got_ty, 0, &mut sols)?;
+                }
+                if let Some(pid) = parse_meta(slot_arg) {
+                    sols.insert(pid, sa.clone());
+                }
+                *slot_arg = sa;
+            }
+        }
+
+        // Re-solve proof metas (`Eq` via `def_eq` -> `Refl`, `IsFlat` -> `FlatProof`) in order!
+        for (id, raw_mty) in &metas {
+            if !sols.contains_key(id) {
+                let resolved_mty = subst_metas(raw_mty, &sols);
+                if contains_meta(&resolved_mty) {
+                    return Err(self.err(format!(
+                        "unsolved implicit argument ?{id} (dependent type still has unsolved metas: {resolved_mty:?})"
+                    )));
+                }
+                if let Some(pf) = self.try_auto_proof(locals, &resolved_mty)? {
+                    sols.insert(*id, pf);
+                } else {
+                    return Err(self.err(format!(
+                        "could not synthesize implicit argument ?{id} of type {resolved_mty:?}"
+                    )));
+                }
+            }
+        }
+
+        // Rebuild final fully explicit application spine!
+        let mut out = s_head;
+        for (_, a) in built_args {
+            out = Term::app(out, subst_metas(&a, &sols));
+        }
+        Ok(out)
+    }
+
+    fn try_auto_proof(
+        &self,
+        locals: &[(Usage, Term)],
+        expected_ty: &Term,
+    ) -> Result<Option<Term>, ObjError> {
+        let w = whnf(self.env, expected_ty, WHNF_FUEL)
+            .map_err(|e| self.err(format!("whnf failed during proof synthesis: {e}")))?;
+        match w {
+            Term::Eq { ty, lhs, rhs } => {
+                if def_eq_with_locals(self.env, locals, &lhs, &rhs).unwrap_or(false) {
+                    Ok(Some(Term::refl(*ty, *lhs)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Term::IsFlat(inner) => {
+                if is_flat_type(self.env, &inner) {
+                    Ok(Some(Term::flat_proof(*inner)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// First-order structural unification of `pat` (containing `@meta:<id>`) against `tgt`
+    /// at binder nesting `depth` relative to the metas' creation scope.
+    fn unify(
+        &self,
+        locals: &mut Vec<(Usage, Term)>,
+        pat: &Term,
+        tgt: &Term,
+        depth: usize,
+        sols: &mut BTreeMap<usize, Term>,
+    ) -> Result<(), ObjError> {
+        let p_sub = subst_metas(pat, sols);
+        if let Some(id) = parse_meta(&p_sub) {
+            if let Some(unshifted) = unshift_free(tgt, depth) {
+                if let Some(prev) = sols.get(&id) {
+                    if !def_eq_with_locals(self.env, locals, prev, &unshifted).unwrap_or(false) {
+                        return Err(self.err(format!(
+                            "conflicting solutions for implicit ?{id}: {prev:?} vs {unshifted:?}"
+                        )));
+                    }
+                } else if !contains_meta(&unshifted) {
+                    sols.insert(id, unshifted);
+                }
+            }
+            return Ok(());
+        }
+
+        let wp = whnf(self.env, &p_sub, WHNF_FUEL).unwrap_or(p_sub);
+        if let Some(id) = parse_meta(&wp) {
+            if let Some(unshifted) = unshift_free(tgt, depth)
+                && !contains_meta(&unshifted)
+            {
+                sols.entry(id).or_insert(unshifted);
+            }
+            return Ok(());
+        }
+        let wt = whnf(self.env, tgt, WHNF_FUEL).unwrap_or_else(|_| tgt.clone());
+
+        match (&wp, &wt) {
+            (Term::DataTy { name: n1, args: a1 }, Term::DataTy { name: n2, args: a2 })
+                if n1 == n2 && a1.len() == a2.len() =>
+            {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(locals, x, y, depth, sols)?;
+                }
+            }
+            (
+                Term::ArrayTy {
+                    len: l1,
+                    elem_ty: e1,
+                },
+                Term::ArrayTy {
+                    len: l2,
+                    elem_ty: e2,
+                },
+            ) => {
+                self.unify(locals, l1, l2, depth, sols)?;
+                self.unify(locals, e1, e2, depth, sols)?;
+            }
+            (
+                Term::Sigma {
+                    fst_mult: m1,
+                    fst_ty: f1,
+                    snd_ty: s1,
+                },
+                Term::Sigma {
+                    fst_mult: m2,
+                    fst_ty: f2,
+                    snd_ty: s2,
+                },
+            ) if m1 == m2 => {
+                self.unify(locals, f1, f2, depth, sols)?;
+                locals.push((*m2, (**f2).clone()));
+                let r = self.unify(locals, s1, s2, depth + 1, sols);
+                locals.pop();
+                r?;
+            }
+            (
+                Term::Pi {
+                    mult: m1,
+                    param_ty: p1,
+                    body_ty: b1,
+                },
+                Term::Pi {
+                    mult: m2,
+                    param_ty: p2,
+                    body_ty: b2,
+                },
+            ) if m1 == m2 => {
+                self.unify(locals, p1, p2, depth, sols)?;
+                locals.push((*m2, (**p2).clone()));
+                let r = self.unify(locals, b1, b2, depth + 1, sols);
+                locals.pop();
+                r?;
+            }
+            (Term::RecordTy(f1), Term::RecordTy(f2)) if f1.len() == f2.len() => {
+                for ((k1, t1), (k2, t2)) in f1.iter().zip(f2.iter()) {
+                    if k1 == k2 {
+                        self.unify(locals, t1, t2, depth, sols)?;
+                    }
+                }
+            }
+            (Term::LazyTy(a), Term::LazyTy(b)) | (Term::IsFlat(a), Term::IsFlat(b)) => {
+                self.unify(locals, a, b, depth, sols)?;
+            }
+            (
+                Term::Eq {
+                    ty: t1,
+                    lhs: l1,
+                    rhs: r1,
+                },
+                Term::Eq {
+                    ty: t2,
+                    lhs: l2,
+                    rhs: r2,
+                },
+            ) => {
+                self.unify(locals, t1, t2, depth, sols)?;
+                self.unify(locals, l1, l2, depth, sols)?;
+                self.unify(locals, r1, r2, depth, sols)?;
+            }
+            (Term::App { fun: f1, arg: a1 }, Term::App { fun: f2, arg: a2 }) => {
+                self.unify(locals, f1, f2, depth, sols)?;
+                self.unify(locals, a1, a2, depth, sols)?;
+            }
+            (Term::PrimOp { op: o1, args: a1 }, Term::PrimOp { op: o2, args: a2 })
+                if o1 == o2 && a1.len() == a2.len() =>
+            {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify(locals, x, y, depth, sols)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn parse_meta(t: &Term) -> Option<usize> {
+    match t {
+        Term::Global(s) => s.strip_prefix(META_PREFIX)?.parse().ok(),
+        _ => None,
+    }
+}
+
+fn contains_meta(t: &Term) -> bool {
+    if parse_meta(t).is_some() {
+        return true;
+    }
+    t.try_visit_children(&mut |_, c| if contains_meta(c) { Err(()) } else { Ok(()) })
+        .is_err()
+}
+
+fn subst_metas(t: &Term, sols: &BTreeMap<usize, Term>) -> Term {
+    if sols.is_empty() {
+        return t.clone();
+    }
+    fn walk(t: &Term, sols: &BTreeMap<usize, Term>, depth: usize) -> Term {
+        if let Some(id) = parse_meta(t)
+            && let Some(sol) = sols.get(&id)
+        {
+            return sol.shift(depth as isize, 0);
+        }
+        t.map_children(&mut |b, c| walk(c, sols, depth + b))
+    }
+    walk(t, sols, 0)
+}
+
+/// Unshift `term` out of `depth` inner binders if it does not reference any of them (`Var(0..depth)`).
+fn unshift_free(term: &Term, depth: usize) -> Option<Term> {
+    if depth == 0 {
+        return Some(term.clone());
+    }
+    fn mentions_inner(t: &Term, inner: usize, cutoff: usize) -> bool {
+        match t {
+            Term::Var(i) => *i >= cutoff && *i < cutoff + inner,
+            _ => t
+                .try_visit_children(&mut |b, c| {
+                    if mentions_inner(c, inner, cutoff + b) {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err(),
+        }
+    }
+    if mentions_inner(term, depth, 0) {
+        None
+    } else {
+        Some(term.shift(-(depth as isize), 0))
+    }
+}
+
+fn subst_params(ty: &Term, args: &[Term]) -> Term {
+    let mut cur = ty.clone();
+    for arg in args.iter().rev() {
+        cur = cur.subst_top(arg);
+    }
+    cur
+}
+
+pub(crate) fn collect_term_globals(term: &Term, out: &mut BTreeSet<String>) {
+    match term {
+        Term::Global(n) => {
+            out.insert(n.clone());
+        }
+        Term::DataTy { name, args } => {
+            out.insert(name.clone());
+            for a in args {
+                collect_term_globals(a, out);
+            }
+        }
+        _ => {
+            let _ = term.try_visit_children(&mut |_, c| {
+                collect_term_globals(c, out);
+                Ok::<(), ()>(())
+            });
+        }
+    }
+}

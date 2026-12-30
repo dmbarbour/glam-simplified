@@ -495,6 +495,7 @@ impl ElabCtx {
         // 2. Builtin keyword / core type / ambient builtin (`:name`)
         if let Some(kw) = a.strip_prefix(':') {
             match kw {
+                "_" => return Ok(Term::Global("@infer".into())),
                 "Prop" => return Ok(Term::Prop),
                 "Unit" => return Ok(Term::UnitTy),
                 "Bool" => return Ok(Term::BoolTy),
@@ -547,6 +548,19 @@ impl ElabCtx {
                     expect_len(":Type", items, 2)?;
                     let u = parse_u64_expr(&items[1])? as u32;
                     return Ok(Term::Type(u));
+                }
+                "auto" => {
+                    if items.len() < 2 {
+                        return Err(SexprError::elab(
+                            "`:auto` requires a callee: `(:auto fn arg1 ...)`",
+                        ));
+                    }
+                    let mut acc =
+                        Term::app(Term::Global("@auto".into()), self.elab_term(&items[1])?);
+                    for a in &items[2..] {
+                        acc = Term::app(acc, self.elab_term(a)?);
+                    }
+                    return Ok(acc);
                 }
                 "unfold" => {
                     expect_len(":unfold", items, 2)?;
@@ -1506,6 +1520,69 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
         return Err(SexprError::elab("slot clause too short"));
     }
     let verb = expect_atom(&parts[0], "clause verb")?;
+
+    // Transparent type alias sugar:
+    // - `(:alias Name = TypeExpr)`
+    // - `(:alias (Name (~p1 : Ty1) ...) = TypeExpr)`
+    if verb == ":alias" {
+        if parts.len() != 4 || !matches!(&parts[2], Sexpr::Atom(a) if a == "=") {
+            return Err(SexprError::elab(
+                "`:alias` syntax: `(:alias Name = TypeExpr)` or `(:alias (Name (~p : Ty) ...) = TypeExpr)`",
+            ));
+        }
+        let mut ctx = ElabCtx::default();
+        match &parts[1] {
+            Sexpr::Atom(raw_path) => {
+                let path = if raw_path == "." {
+                    SlotPath(Vec::new())
+                } else {
+                    SlotPath::from_dotted(raw_path)
+                };
+                let body_ty = ctx.elab_term(&parts[3])?;
+                return Ok(SlotClause::new(
+                    path,
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::term(body_ty, ctx.into_read_deps()),
+                    },
+                ));
+            }
+            Sexpr::List(sig) if sig.len() >= 2 => {
+                let raw_path = expect_atom(&sig[0], "alias name")?;
+                let path = if raw_path == "." {
+                    SlotPath(Vec::new())
+                } else {
+                    SlotPath::from_dotted(raw_path)
+                };
+                let mut binders = Vec::with_capacity(sig.len() - 1);
+                for b in &sig[1..] {
+                    let (mult, name, pty) = ctx.parse_typed_binder(b)?;
+                    ctx.push_local(mult, name)?;
+                    binders.push((mult, pty));
+                }
+                let mut body = ctx.elab_term(&parts[3])?;
+                let mut contract = Term::Type(0);
+                for (mult, pty) in binders.into_iter().rev() {
+                    ctx.pop_local();
+                    contract = Term::pi(mult, pty.clone(), contract);
+                    body = Term::lam(mult, pty, body);
+                }
+                return Ok(SlotClause::new(
+                    path,
+                    ClauseKind::Introduce {
+                        contract,
+                        body: SlotBody::term(body, ctx.into_read_deps()),
+                    },
+                ));
+            }
+            _ => {
+                return Err(SexprError::elab(
+                    "`:alias` head must be `Name` or `(Name (~p : Ty) ...)`",
+                ));
+            }
+        }
+    }
+
     let raw_path = expect_atom(&parts[1], "slot path")?;
     let path = if raw_path == "." {
         SlotPath(Vec::new())
