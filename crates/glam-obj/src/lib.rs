@@ -2322,4 +2322,424 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r2_s2_cache_struct_cycle_edgemap_infer_and_printer() {
+        let mut store = SpecStore::new();
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\nsrc={src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+        let uri = |h: &SpecHash| format!("@{h}");
+
+        // ------------------------------------------------------------------
+        // R2-S2-01: CheckCache poisoning & eval_cone_hash across opaque PriorInterface layer!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = CheckCache::new();
+            let base1 = insert_tx(&mut store, "(:tx (:introduce f : :U64 = 1))");
+            let mid1 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:override f = (:u64.add.wrap _f 1)))",
+                    uri(&base1)
+                ),
+            );
+            let top1_pf = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {})
+                       (:introduce pf : (:Eq :U64 (:unfold f) 2) = (:refl :U64 2)))",
+                    uri(&mid1)
+                ),
+            );
+            let top1_ov = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {})
+                       (:override f = (:let (~p : (:Eq :U64 (:unfold _f) 2)) (:refl :U64 2) 0)))",
+                    uri(&mid1)
+                ),
+            );
+            let rep1 = check_object(&mut store, &mut cache, &Env::new(), top1_pf)
+                .expect("R2-S2-01: top1_pf must check cleanly");
+            check_object(&mut store, &mut cache, &Env::new(), top1_ov)
+                .expect("R2-S2-01: top1_ov must check cleanly");
+            let cone1 = eval_cone_hash(&rep1.resolved, &SlotPath::new(["pf"]));
+
+            let base2 = insert_tx(&mut store, "(:tx (:introduce f : :U64 = 999))");
+            let mid2 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:override f = (:u64.add.wrap _f 1)))",
+                    uri(&base2)
+                ),
+            );
+            let top2_pf = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {})
+                       (:introduce pf : (:Eq :U64 (:unfold f) 2) = (:refl :U64 2)))",
+                    uri(&mid2)
+                ),
+            );
+            let top2_ov = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {})
+                       (:override f = (:let (~p : (:Eq :U64 (:unfold _f) 2)) (:refl :U64 2) 0)))",
+                    uri(&mid2)
+                ),
+            );
+            let res2 = resolve_object(&mut store, top2_pf.clone()).unwrap();
+            let cone2 = eval_cone_hash(&res2, &SlotPath::new(["pf"]));
+            assert_ne!(
+                cone1, cone2,
+                "R2-S2-01: eval_cone_hash must change when lower layer L0 mutates beneath PriorInterface L1"
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &Env::new(), top2_pf).is_err(),
+                "R2-S2-01: CheckCache must NOT return stale Ok on Impl(f) when lower layer L0 mutates"
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &Env::new(), top2_ov).is_err(),
+                "R2-S2-01: CheckCache must NOT return stale Ok on PriorImpl(f) when lower layer L0 mutates"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-02: Cyclic non-nominal :struct must return SlotDependencyCycle (no OOM)!
+        // ------------------------------------------------------------------
+        {
+            let loop_s = insert_tx(&mut store, "(:tx (:struct Loop (x : .)))");
+            assert!(
+                matches!(
+                    resolve_object(&mut store, loop_s),
+                    Err(ObjError::SlotDependencyCycle(_))
+                ),
+                "R2-S2-02a: 1-field cyclic non-nominal :struct must return SlotDependencyCycle"
+            );
+            let tree_s = insert_tx(&mut store, "(:tx (:struct Tree (l : .) (r : .)))");
+            assert!(
+                matches!(
+                    resolve_object(&mut store, tree_s),
+                    Err(ObjError::SlotDependencyCycle(_))
+                ),
+                "R2-S2-02b: 2-field cyclic non-nominal :struct must return SlotDependencyCycle without OOM"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-03: ExcessParentDepth & EdgeMap firewall bypass in Phase 2!
+        // ------------------------------------------------------------------
+        {
+            let evil = insert_tx(&mut store, "(:tx (:introduce leak : :U64 = ^secret))");
+            let host = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx
+                       (:introduce secret : :U64 = 999)
+                       (:extend sub (:add-parent {} (:map (:rule * :forbid)))))",
+                    uri(&evil)
+                ),
+            );
+            assert!(
+                resolve_object(&mut store, host).is_err(),
+                "R2-S2-03: out-of-spec ^secret inside static sub-parent must fail with ExcessParentDepth"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-04: EdgeMap firewall bypass on LateBound & split remap on Static!
+        // ------------------------------------------------------------------
+        {
+            let plugin = insert_tx(
+                &mut store,
+                "(:tx
+                   (:extend Proto
+                     (:introduce bad : :U64 = 666)
+                     (:introduce ok : :U64 = 1))
+                   (:extend sub (:add-parent ^Proto)))",
+            );
+            let fw = store.insert(SpecNode {
+                parents: vec![ParentEdge::split_mapped(
+                    plugin,
+                    PathMap::mount(["p"]).forbid_prefix(["sub", "bad"]),
+                    PathMap::mount(["p"]),
+                )],
+                clauses: vec![],
+            });
+            assert!(
+                matches!(
+                    resolve_object(&mut store, fw),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R2-S2-04a: outer forbid_prefix firewall must propagate to LateBound sub-parent"
+            );
+
+            // Split defs/refs on Static sub-parent: defs -> a.sub.*, refs -> b.sub.*
+            let child = insert_tx(&mut store, "(:tx (:introduce x : :U64 = y))");
+            let mid = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend sub (:add-parent {})))", uri(&child)),
+            );
+            let split_host = store.insert(SpecNode {
+                parents: vec![ParentEdge::split_mapped(
+                    mid,
+                    PathMap::mount(["a"]),
+                    PathMap::mount(["b"]),
+                )],
+                clauses: parse_tx_sexpr("(:tx (:introduce b.sub.y : :U64 = 7))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let r_split = resolve_object(&mut store, split_host.clone())
+                .expect("R2-S2-04b: split EdgeMap on Static sub-parent must resolve");
+            assert!(
+                r_split
+                    .slots
+                    .contains_key(&SlotPath::new(["a", "sub", "x"])),
+                "R2-S2-04b: def must land under a.sub.x"
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), split_host)
+                .expect("R2-S2-04b: ref inside a.sub.x must point to b.sub.y, not a.sub.y");
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-05: Deeply nested (:extend ...) must return depth error (no stack overflow)!
+        // ------------------------------------------------------------------
+        {
+            let deep_ext = format!("{}{}", "(:extend a ".repeat(64), ")".repeat(64));
+            assert!(
+                parse_tx_sexpr(&format!("(:tx {deep_ext})")).is_err(),
+                "R2-S2-05: 64-deep (:extend ...) must fail with max depth error"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-06: synth_ctor must synthesize fields of nominal :struct (:new / :with)!
+        // ------------------------------------------------------------------
+        {
+            let nom_auto = insert_tx(
+                &mut store,
+                "(:tx
+                   (:introduce id : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T)
+                     = (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+                   (:struct :linear Buf (len : :U64))
+                   (:introduce mk : Buf = (:new Buf (len (:auto id 42)))))",
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), nom_auto).expect(
+                "R2-S2-06: (:auto ...) inside nominal :struct :new must synthesize cleanly",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-07: synth_term synthesizes Let.ty & Pass-1 contracts update base_env!
+        // ------------------------------------------------------------------
+        {
+            let ann_and_pass1 = insert_tx(
+                &mut store,
+                "(:tx
+                   (:introduce id : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T)
+                     = (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+                   (:introduce helper : (:pi ((~n : :U64) ($pf : (:Eq :U64 ~n 1))) :U64)
+                     = (:lam ((~n : :U64) ($pf : (:Eq :U64 ~n 1))) 1))
+                   (:introduce A : (:Eq :U64 (:auto (:unfold id) 1) 1) = (:refl :U64 1))
+                   (:introduce B : :U64 = (:let (~pf : (:Eq :U64 (:auto (:unfold id) 1) 1)) (:refl :U64 1) 0))
+                   (:introduce C : :U64 = (:auto helper A)))",
+            );
+            check_object(
+                &mut store,
+                &mut CheckCache::new(),
+                &Env::new(),
+                ann_and_pass1,
+            )
+            .expect("R2-S2-07: Let.ty synthesis and Pass-1 base_env update must both succeed");
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-08: Dependent :data param substitution in synth_ctor!
+        // ------------------------------------------------------------------
+        {
+            let dep_ctor = insert_tx(
+                &mut store,
+                "(:tx
+                   (:data ZeroBox ((~n : :U64) (~pf : (:Eq :U64 ~n 0)))
+                     (Mk ($ :U64)))
+                   (:introduce mk : (:Data ZeroBox 0 (:refl :U64 0))
+                     = (:ctor ZeroBox.Mk (:type-args 0 :_) 42)))",
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), dep_ctor).expect(
+                "R2-S2-08: dependent :data param ~pf must substitute ~n = 0 before :_ synthesis",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-09: Nested Extend parents in Phase 2 + RemoveTree vs Proto & order!
+        // ------------------------------------------------------------------
+        {
+            // (a) Nested Extend parents inside Phase-2 static sub-parent
+            let inner_base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let mixin = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Inner (:add-parent {})))", uri(&inner_base)),
+            );
+            let host = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Sub (:add-parent {})))", uri(&mixin)),
+            );
+            let r_nest = resolve_object(&mut store, host).unwrap();
+            assert!(
+                r_nest
+                    .slots
+                    .contains_key(&SlotPath::new(["Sub", "Inner", "x"])),
+                "R2-S2-09a: nested Extend parent inside Phase-2 static sub-parent must not be dropped"
+            );
+
+            // (b) RemoveTree before Introduce in same spec must fail RemoveUndefined, not delete Introduce!
+            let rt_before = insert_tx(
+                &mut store,
+                "(:tx (:remove-tree a) (:introduce a : :U64 = 1))",
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, rt_before),
+                    Err(ObjError::RemoveUndefined(_))
+                ),
+                "R2-S2-09b: (:remove-tree a) before (:introduce a) must fail with RemoveUndefined"
+            );
+
+            // (c) Child (:remove-tree Proto.a) must apply before Sub inherits ^Proto!
+            let proto_base = insert_tx(
+                &mut store,
+                "(:tx
+                   (:introduce Proto.a.x : :U64 = 1)
+                   (:introduce Proto.keep : :U64 = 2)
+                   (:extend Sub (:add-parent ^Proto)))",
+            );
+            let proto_child = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:remove-tree Proto.a))",
+                    uri(&proto_base)
+                ),
+            );
+            let r_pc = resolve_object(&mut store, proto_child).unwrap();
+            assert!(
+                !r_pc.slots.contains_key(&SlotPath::new(["Sub", "a", "x"])),
+                "R2-S2-09c: Child (:remove-tree Proto.a) must remove Sub.a.x inherited via ^Proto"
+            );
+            assert!(
+                r_pc.slots.contains_key(&SlotPath::new(["Sub", "keep"])),
+                "R2-S2-09c: Sub.keep must remain intact"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-10: Printer roundtrip (:unfold on :opaque Ctor/Match & same-arity Match schemas)!
+        // ------------------------------------------------------------------
+        {
+            let pr_spec = insert_tx(
+                &mut store,
+                "(:tx
+                   (:data :opaque Secret () (Mk ($ :U64)))
+                   (:data Color () (Red) (Green))
+                   (:data Dir () (Left) (Right))
+                   (:introduce test_unfold : :U64
+                     = (:match (:ctor (:unfold Secret.Mk) 42) (:unfold Secret) :U64
+                         (:arm Mk ($v) $v)))
+                   (:introduce test_dir : (:-> ($ Dir) :U64)
+                     = (:lam ($d : Dir)
+                         (:match $d Dir :U64
+                           (:arm Left () 1)
+                           (:arm Right () 2)))))",
+            );
+            let r_pr = check_object(&mut store, &mut CheckCache::new(), &Env::new(), pr_spec)
+                .expect("R2-S2-10: original spec must check");
+            let printed = sexpr::print_resolved_object(&r_pr.resolved);
+            let reparsed = insert_tx(&mut store, &format!("(:tx {printed})"));
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), reparsed).unwrap_or_else(
+                |e| panic!("R2-S2-10: printed object failed roundtrip check: {e}\n{printed}"),
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-11a & 11b: Transitive non-alias contract deps + Introduce over Abstract/Override!
+        // ------------------------------------------------------------------
+        {
+            // 11a: K referenced in P's contract must enter C's local_env!
+            let trans_ct = insert_tx(
+                &mut store,
+                "(:tx
+                   (:introduce K : :U64 = 4)
+                   (:introduce P : (:sigma (!x : :U64) (:Eq :U64 K K))
+                     = (:pair (! 1) (:refl :U64 K) : (:sigma (!x : :U64) (:Eq :U64 K K))))
+                   (:introduce C : :U64 = (:let-pair (!x ~pf) P !x)))",
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), trans_ct).expect(
+                "R2-S2-11a: transitive non-alias contract dep K must be visible when checking C",
+            );
+
+            // 11b: Introduce must NOT silently overwrite Override/Replace or change Abstract contract!
+            let abs_a = insert_tx(&mut store, "(:tx (:abstract x : :U64))");
+            let ov_b = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:override x = 1))", uri(&abs_a)),
+            );
+            let bad_c = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:introduce x : :Bool = :true))",
+                    uri(&ov_b)
+                ),
+            );
+            assert!(
+                resolve_object(&mut store, bad_c).is_err(),
+                "R2-S2-11b: Introduce must NOT silently overwrite Override and change contract"
+            );
+            let bad_abs_intro = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:introduce x : :Bool = :true))",
+                    uri(&abs_a)
+                ),
+            );
+            assert!(
+                resolve_object(&mut store, bad_abs_intro).is_err(),
+                "R2-S2-11b: Introduce must NOT silently change Abstract contract from U64 to Bool"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S2-Low1: Cyclic SpecStore with mounting EdgeMap must return InheritanceCycle (no stack overflow)!
+        // ------------------------------------------------------------------
+        {
+            let mut cyc_store = SpecStore::new();
+            let fake_h = SpecHash::from_content_hash(
+                glam_hash::ContentHash::new(glam_hash::HashAlg::Blake3_256, vec![0x5a; 32])
+                    .unwrap(),
+            );
+            cyc_store.insert_with_hash(
+                fake_h.clone(),
+                SpecNode {
+                    parents: vec![ParentEdge::Static {
+                        spec: fake_h.clone(),
+                        edge_map: EdgeMap::mount(["sub"]),
+                    }],
+                    clauses: vec![],
+                },
+            );
+            assert!(
+                matches!(
+                    linearize(&cyc_store, fake_h),
+                    Err(ObjError::InheritanceCycle(_))
+                ),
+                "R2-S2-Low1: cyclic mounting EdgeMap must fail with InheritanceCycle, not stack overflow"
+            );
+        }
+    }
 }

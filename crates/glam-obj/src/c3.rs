@@ -37,7 +37,7 @@ impl MappedSpec {
 /// `Static` edges first (see `resolve::resolve_object`).
 pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, ObjError> {
     let mut memo: HashMap<MappedSpec, Vec<MappedSpec>> = HashMap::new();
-    let mut visiting: HashSet<MappedSpec> = HashSet::new();
+    let mut visiting: HashSet<SpecHash> = HashSet::new();
     linearize_node(store, MappedSpec::root(root), &mut memo, &mut visiting)
 }
 
@@ -45,12 +45,12 @@ fn linearize_node(
     store: &SpecStore,
     node: MappedSpec,
     memo: &mut HashMap<MappedSpec, Vec<MappedSpec>>,
-    visiting: &mut HashSet<MappedSpec>,
+    visiting: &mut HashSet<SpecHash>,
 ) -> Result<Vec<MappedSpec>, ObjError> {
     if let Some(cached) = memo.get(&node) {
         return Ok(cached.clone());
     }
-    if !visiting.insert(node.clone()) {
+    if !visiting.insert(node.spec.clone()) {
         return Err(ObjError::InheritanceCycle(node.spec));
     }
 
@@ -74,7 +74,7 @@ fn linearize_node(
             ParentEdge::LateBound {
                 depth, target_slot, ..
             } => {
-                visiting.remove(&node);
+                visiting.remove(&node.spec);
                 if *depth > 0 {
                     return Err(ObjError::ExcessParentDepth {
                         prefix: crate::path::SlotPath(Vec::new()),
@@ -92,19 +92,31 @@ fn linearize_node(
     } else {
         let mut seqs: Vec<VecDeque<MappedSpec>> = Vec::with_capacity(direct_parents.len() + 1);
         for parent in &direct_parents {
-            let pmro = linearize_node(store, parent.clone(), memo, visiting)?;
+            let pmro = match linearize_node(store, parent.clone(), memo, visiting) {
+                Ok(p) => p,
+                Err(e) => {
+                    visiting.remove(&node.spec);
+                    return Err(e);
+                }
+            };
             seqs.push(VecDeque::from(pmro));
         }
         seqs.push(VecDeque::from(direct_parents));
 
-        let merged = c3_merge(seqs, node.spec.clone())?;
+        let merged = match c3_merge(seqs, node.spec.clone()) {
+            Ok(m) => m,
+            Err(e) => {
+                visiting.remove(&node.spec);
+                return Err(e);
+            }
+        };
         let mut full = Vec::with_capacity(1 + merged.len());
         full.push(node.clone());
         full.extend(merged);
         full
     };
 
-    visiting.remove(&node);
+    visiting.remove(&node.spec);
     memo.insert(node, mro.clone());
     Ok(mro)
 }

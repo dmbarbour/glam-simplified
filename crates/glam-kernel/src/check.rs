@@ -726,6 +726,11 @@ pub fn type_resource_mode(env: &Env, ty: &Term) -> ResourceMode {
         .unwrap_or_else(|_| ResourceMode::LINEAR.join(ResourceMode::UNIQUE))
 }
 
+/// Returns `true` iff `ty` is concretely copyable in `glam-kernel` (matches `Borrow`/`Match`/`Proj`).
+pub fn is_copyable_type(env: &Env, ty: &Term) -> bool {
+    type_props(env, ty, 16).is_ok_and(|(_, copyable, _)| copyable)
+}
+
 fn ind<'a>(env: &'a Env, n: &str) -> Result<&'a InductiveDecl, KernelError> {
     env.get_inductive(n)
         .ok_or_else(|| KernelError::UnknownInductive(n.into()))
