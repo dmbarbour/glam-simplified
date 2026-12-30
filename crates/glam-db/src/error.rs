@@ -36,6 +36,7 @@ pub enum DbError {
         ref_name: String,
     },
     InvalidInput(String),
+    LimitExceeded(String),
 }
 
 impl fmt::Display for DbError {
@@ -68,6 +69,7 @@ impl fmt::Display for DbError {
                 write!(f, "CAS ref conflict on {project}/{ref_name}")
             }
             DbError::InvalidInput(msg) => write!(f, "{msg}"),
+            DbError::LimitExceeded(msg) => write!(f, "limit exceeded: {msg}"),
         }
     }
 }

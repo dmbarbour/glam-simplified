@@ -66,7 +66,20 @@ impl CliContext {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static JSON_ERROR_EMITTED: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_json_emitted() {
+    JSON_ERROR_EMITTED.store(true, Ordering::SeqCst);
+}
+
+pub fn take_json_emitted() -> bool {
+    JSON_ERROR_EMITTED.swap(false, Ordering::SeqCst)
+}
+
 pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
+    JSON_ERROR_EMITTED.store(false, Ordering::SeqCst);
     if args.is_empty() || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
         print_help();
         return Ok(());
@@ -76,11 +89,14 @@ pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
     // User-defined CLI macro syntax: `glam :<macro>` (explicitly disabled under `--pure`!).
     if let Some(macro_name) = cmd.strip_prefix(':') {
+        if !rest.is_empty() {
+            return Err(format!("unexpected macro argument '{}'", rest[0]));
+        }
         return cmd_user_macro(ctx, macro_name);
     }
 
     match cmd {
-        "init" => cmd_init(ctx),
+        "init" => cmd_init(ctx, rest),
         "seed-demo" => cmd_seed_demo(ctx, rest),
         "project" => cmd_project(ctx, rest),
         "draft" => cmd_draft(ctx, rest),
@@ -100,7 +116,7 @@ pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         "remote" => cmd_remote(ctx, rest),
         "pull" => cmd_pull(ctx, rest),
         "cache" => cmd_cache(ctx, rest),
-        "shell" => cmd_shell(ctx),
+        "shell" => cmd_shell(ctx, rest),
         "serve" => cmd_serve(ctx, rest),
         other => Err(format!("unknown command '{other}' (run `glam help`)")),
     }
@@ -110,7 +126,10 @@ fn open_db(ctx: &CliContext) -> Result<GlamDb, String> {
     GlamDb::open(&ctx.home).map_err(|e| e.to_string())
 }
 
-fn cmd_init(ctx: &CliContext) -> Result<(), String> {
+fn cmd_init(ctx: &CliContext, args: &[String]) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("unexpected init argument '{extra}'"));
+    }
     let db = open_db(ctx)?;
     let proj = ctx.primary_project("init")?;
     let user = ctx.primary_user("init")?;
@@ -161,13 +180,34 @@ fn cmd_project(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("new") => {
-            let name = args.get(1).ok_or_else(|| {
+            let mut name: Option<&str> = None;
+            let mut from_src: Option<&str> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--from" => {
+                        let v = args
+                            .get(i + 1)
+                            .filter(|s| !s.starts_with('-'))
+                            .ok_or_else(|| "--from requires a ref".to_string())?;
+                        from_src = Some(v.as_str());
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown project new flag '{other}'"));
+                    }
+                    other if name.is_none() => {
+                        name = Some(other);
+                        i += 1;
+                    }
+                    other => return Err(format!("unexpected project new argument '{other}'")),
+                }
+            }
+            let name = name.ok_or_else(|| {
                 "usage: glam project new <name> [--from <project/ref>]".to_string()
             })?;
-            let from_commit = if let Some(idx) = args.iter().position(|a| a == "--from") {
-                let src = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "--from requires a ref".to_string())?;
+            validate_ref_target(name, "head").map_err(|e| e.to_string())?;
+            let from_commit = if let Some(src) = from_src {
                 let default_proj = ctx
                     .projects
                     .first()
@@ -216,15 +256,32 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let proj = ctx.primary_project("draft")?;
     match args.first().map(String::as_str) {
         Some("open") => {
-            let name = args
-                .get(1)
-                .ok_or_else(|| "usage: glam draft open <name> [--from <ref>]".to_string())?;
-            let from_ref = args
-                .iter()
-                .position(|a| a == "--from")
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str)
-                .unwrap_or("head");
+            let mut name: Option<&str> = None;
+            let mut from_ref = "head";
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--from" => {
+                        from_ref = args
+                            .get(i + 1)
+                            .filter(|s| !s.starts_with('-'))
+                            .ok_or_else(|| "--from requires a ref".to_string())?
+                            .as_str();
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown draft open flag '{other}'"));
+                    }
+                    other if name.is_none() => {
+                        name = Some(other);
+                        i += 1;
+                    }
+                    other => return Err(format!("unexpected draft open argument '{other}'")),
+                }
+            }
+            let name =
+                name.ok_or_else(|| "usage: glam draft open <name> [--from <ref>]".to_string())?;
+            validate_ref_target(proj, name).map_err(|e| e.to_string())?;
             let entry = db
                 .open_draft(proj, name, from_ref)
                 .map_err(|e| e.to_string())?;
@@ -488,6 +545,7 @@ fn cmd_tx(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         && json_mode
     {
         println!("{{\"status\":\"error\",\"error\":{}}}", json::escape(e));
+        mark_json_emitted();
     }
     res
 }
@@ -680,6 +738,7 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     json::str_array(&deps),
                     json::escape(&error)
                 );
+                mark_json_emitted();
             }
             Err(format!(
                 "[tier-2 REJECTED] target={} changed_deps=[{}]: {error}",
@@ -710,6 +769,7 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     json::escape(&target_head.to_uri_string()),
                     items.join(",")
                 );
+                mark_json_emitted();
             }
             let mut msg = format!(
                 "[tier-3 WRITE CONFLICT] against target {}:\n",
@@ -730,6 +790,7 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     json::escape(&expected.to_uri_string()),
                     json::escape(&actual.to_uri_string())
                 );
+                mark_json_emitted();
             }
             Err(format!(
                 "[strict-cas MISMATCH] expected {}, actual {}",
@@ -909,6 +970,7 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     json::escape(ref_name),
                     json::escape(&e.to_string())
                 );
+                mark_json_emitted();
             }
             return Err(e.to_string());
         }
@@ -995,6 +1057,7 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     json::escape(ref_name),
                     json::escape(&e.to_string())
                 );
+                mark_json_emitted();
             }
             return Err(e.to_string());
         }
@@ -1042,6 +1105,9 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         }
     }
     if !rep.all_caught() {
+        if json_mode {
+            mark_json_emitted();
+        }
         return Err(format!(
             "{} mutant(s) survived, {} panicked, {} unexpected timeout(s)!",
             rep.survived, rep.panicked, rep.unexpected_timed_out
@@ -1587,6 +1653,9 @@ fn cmd_import(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             other => return Err(format!("unexpected import argument '{other}'")),
         }
     }
+    if trust && lazy {
+        return Err("cannot specify both --lazy-proofs and --trust-proofs".into());
+    }
     let path = path.ok_or(
         "usage: glam import <file.glam> [--as <project/ref>] [--lazy-proofs | --trust-proofs]",
     )?;
@@ -1601,9 +1670,17 @@ fn cmd_import(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         Some((p, r)) => (p, r),
         None => (s, "head"),
     });
+    let mut protected_users: Vec<&str> = vec!["user"];
+    for u in &ctx.users {
+        if let Some(pfx) = crate::layers::extract_user_project_prefix(u)
+            && !protected_users.contains(&pfx)
+        {
+            protected_users.push(pfx);
+        }
+    }
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let sum = db
-        .import_bundle(&bytes, as_override, &mode)
+        .import_bundle_with_protected_users(&bytes, as_override, &protected_users, &mode)
         .map_err(|e| e.to_string())?;
     println!(
         "Imported {path}: envelopes={}, verified_locally={}, unverified_candidates={}, trusted_externally={}",
@@ -1720,6 +1797,9 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
         }
     }
+    if trust_proofs && lazy_proofs {
+        return Err("cannot specify both --lazy-proofs and --trust-proofs".into());
+    }
     let remote_or_url = *pos
         .first()
         .ok_or("usage: glam pull <remote|url> <project/ref|hash> [--as <project/ref>]")?;
@@ -1749,6 +1829,9 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     };
 
     let (root_hash, tracking_info) = if let Some((rproj, rref)) = target.split_once('/') {
+        if as_target.is_none() {
+            validate_ref_target(rproj, rref).map_err(|e| e.to_string())?;
+        }
         match fetch_remote_ref(&base_url, rproj, rref, None)? {
             RemoteRefStatus::Updated {
                 commit_hash,
@@ -1782,27 +1865,42 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let sum = pull_cas_wavefront(&db, &base_url, &root_hash, proj_hint, &mode)?;
 
     if let Some((rproj, rref, ch, sh, etag)) = tracking_info {
+        let (local_proj, local_ref) = as_target.unwrap_or((rproj.clone(), rref.clone()));
+        validate_ref_target(&local_proj, &local_ref).map_err(|e| e.to_string())?;
+        let env = db
+            .get_envelope(&ch)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("pulled hash {ch} missing from store"))?;
+        if env.kind != NodeKind::Commit {
+            return Err(format!(
+                "remote ref '{rproj}/{rref}' returned {} envelope {ch}, expected commit",
+                env.kind.name()
+            ));
+        }
+        glam_db::unpack_commit_envelope(&env).map_err(|e| e.to_string())?;
+
         db.upsert_remote_ref(&RemoteRefEntry {
             remote: remote_name.clone(),
-            project: rproj.clone(),
-            ref_name: rref.clone(),
+            project: rproj,
+            ref_name: rref,
             commit_hash: ch.clone(),
             root_spec_hash: sh,
             etag,
             checked_at: now_unix_s(),
         })
         .map_err(|e| e.to_string())?;
-        let (local_proj, local_ref) = as_target.unwrap_or((rproj, rref));
         db.upsert_ref(&RefEntry {
             project: local_proj.clone(),
             ref_name: local_ref.clone(),
             kind: RefKind::RemoteTracking,
-            commit_hash: ch,
+            commit_hash: ch.clone(),
             base_commit: None,
             change_id: None,
             updated_at: now_unix_s(),
         })
         .map_err(|e| e.to_string())?;
+        db.refresh_discovery_for_ref(&local_proj, &local_ref, &ch)
+            .map_err(|e| e.to_string())?;
         println!(
             "Pulled {local_proj}/{local_ref} -> {} (fetched={}, already_local={}, waves={}, proofs_verified={})",
             sum.root_hash.short_hex(),
@@ -1812,6 +1910,7 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             sum.proofs_verified
         );
     } else if let Some((local_proj, local_ref)) = as_target {
+        validate_ref_target(&local_proj, &local_ref).map_err(|e| e.to_string())?;
         let env = db
             .get_envelope(&root_hash)
             .map_err(|e| e.to_string())?
@@ -1822,6 +1921,7 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 env.kind.name()
             ));
         }
+        glam_db::unpack_commit_envelope(&env).map_err(|e| e.to_string())?;
         db.upsert_ref(&RefEntry {
             project: local_proj.clone(),
             ref_name: local_ref.clone(),
@@ -1832,6 +1932,8 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             updated_at: now_unix_s(),
         })
         .map_err(|e| e.to_string())?;
+        db.refresh_discovery_for_ref(&local_proj, &local_ref, &root_hash)
+            .map_err(|e| e.to_string())?;
         println!(
             "Pulled CAS closure -> {local_proj}/{local_ref} ({}, fetched={}, already_local={}, waves={}, proofs_verified={})",
             sum.root_hash.short_hex(),
@@ -1959,6 +2061,11 @@ fn cmd_cache(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     }
                     other => return Err(format!("unknown cache clear argument '{other}'")),
                 }
+            }
+            if only == Some("proofs") && keep_proofs {
+                return Err(
+                    "conflicting flags: --only proofs cannot be combined with --keep-proofs".into(),
+                );
             }
             let n = db
                 .clear_cache(only, keep_proofs)
@@ -2136,7 +2243,10 @@ fn split_shell_pipeline(input: &str) -> Result<Vec<String>, String> {
     Ok(steps)
 }
 
-fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
+fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("unexpected shell argument '{extra}'"));
+    }
     let db = open_db(ctx)?;
     let mut cur_proj = ctx
         .projects
@@ -2184,14 +2294,17 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
         match tokens[0].as_str() {
             "quit" | "exit" => break,
             "use" => {
-                if let Some(arg) = tokens.get(1) {
-                    if let Some((p, r)) = arg.split_once('/') {
-                        cur_proj = p.to_string();
-                        cur_ref = r.to_string();
-                    } else {
-                        cur_ref = arg.clone();
+                let Some(arg) = tokens.get(1) else {
+                    eprintln!("usage: use <project/ref|ref>");
+                    continue;
+                };
+                match db.resolve_target(&cur_proj, Some(arg)) {
+                    Ok((resolved_proj, resolved_ref, _)) => {
+                        cur_proj = resolved_proj;
+                        cur_ref = resolved_ref;
+                        cwd_prefix.clear();
                     }
-                    cwd_prefix.clear();
+                    Err(e) => eprintln!("error: {e}"),
                 }
             }
             "cd" => match tokens.get(1).map(String::as_str) {
@@ -2228,8 +2341,10 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
                     "Shell commands: use <proj/ref>, cd <path|..|/>, ls, view, check, verify, mutate, query ..., diff ..., cache ..., :<macro>, quit"
                 );
             }
-            _ => {
-                let target_spec = if cur_ref == "head" {
+            sub_cmd => {
+                let is_project_scoped =
+                    matches!(sub_cmd, "init" | "draft" | "edit" | "tx" | "land");
+                let target_spec = if is_project_scoped || cur_ref == "head" {
                     cur_proj.clone()
                 } else {
                     format!("{cur_proj}/{cur_ref}")

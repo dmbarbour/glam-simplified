@@ -27,8 +27,8 @@ use glam_verify::{
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
 use crate::bundle::{
-    CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode,
-    decode_and_import_bundle_with_policy, encode_bundle, validate_ref_target,
+    CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode, decode_and_import_bundle_full,
+    encode_bundle, validate_ref_target,
 };
 use crate::codec::{
     WitnessPayload, format_term_brief, pack_commit_envelope, pack_witness_envelope,
@@ -161,9 +161,33 @@ pub fn collect_single_proof_slot_vcs(
         }
     }
 
+    // Reject verification if ANY unfulfilled `:abstract` axiom lies in this proof's transitive
+    // dependency cone (prevents bogus abstract axioms from proving `1 == 2`, `R2-S5-01`)!
+    if !obj.unfulfilled_abstracts.is_empty() {
+        let deps = slot_transitive_deps(obj, path);
+        let used_abstracts: Vec<String> = obj
+            .unfulfilled_abstracts
+            .iter()
+            .filter(|a| deps.contains(*a))
+            .map(SlotPath::to_dotted)
+            .collect();
+        if !used_abstracts.is_empty() {
+            return Err(DbError::ProofVerificationFailed {
+                goal: path.to_dotted(),
+                reason: format!(
+                    "proof depends on unfulfilled abstract axiom(s): {}",
+                    used_abstracts.join(", ")
+                ),
+            });
+        }
+    }
+
     match slot {
+        // Only actual proposition types (`Eq`, `IsFlat`) qualify as QTT proofs — NEVER bare
+        // `Term::Prop` (which is the sort of propositions, so `(:Eq :U64 1 2) : :Prop` is a
+        // statement, not a proof, `R2-S5-01`)!
         ResolvedSlot::Term {
-            contract: Term::Prop | Term::Eq { .. },
+            contract: Term::Eq { .. } | Term::IsFlat(..),
             ..
         } => {
             vcs.push(VerificationCondition::new(
@@ -222,7 +246,7 @@ pub fn collect_single_proof_slot_vcs(
         }
         _ => Err(DbError::ProofVerificationFailed {
             goal: path.to_dotted(),
-            reason: "META.proof.* slot must have contract VC/VCList, Str, or Prop/Eq".into(),
+            reason: "META.proof.* slot must have contract VC/VCList, Str, Eq, or IsFlat".into(),
         }),
     }
 }
@@ -861,7 +885,11 @@ impl GlamDb {
         let tactic_tag = if tactics.is_empty() {
             String::new()
         } else {
-            let pairs: Vec<String> = tactics.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            // Sanitize `\r`/`\n` so multi-line `META.tactic.*` never corrupts `lrat-v1:` comments (`R2-S5-Low14`).
+            let pairs: Vec<String> = tactics
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.replace(['\r', '\n'], " ")))
+                .collect();
             format!(" [tactics: {}]", pairs.join(", "))
         };
         let append_tactic = |trace: &str| -> String {
@@ -1376,7 +1404,6 @@ impl GlamDb {
         let mut written = Vec::new();
         let mut primary_hash: Option<ArtifactHash> = None;
 
-        // 1. Evaluate pure-glam target slot (default `asm.result`, or explicit `--target <slot>`).
         let default_out = SlotPath::new(["asm", "result"]);
         let out_slot = target_slot.unwrap_or(&default_out);
         if target_slot.is_some() && !obj.slots.contains_key(out_slot) {
@@ -1385,6 +1412,24 @@ impl GlamDb {
                 out_slot.to_dotted()
             )));
         }
+
+        // 0. Verify all declarative `META.proof.*` / `fn_log_add` obligations BEFORE writing ANY
+        //    files to `out_dir`, so a failing proof never leaves unverified binaries on disk (`R2-S5-12`)!
+        let has_fn_log_add =
+            target_slot.is_none() && obj.slots.contains_key(&SlotPath::single("fn_log_add"));
+        let pre_verified = if entry_path.is_none() {
+            let (vcs, _, count) = collect_object_vcs(&obj)?;
+            if count > 0 || has_fn_log_add {
+                let (rep, _, stack_align) = self.verify_spec_hoare(root_spec_cas, project)?;
+                Some((vcs, count, rep, stack_align))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 1. Evaluate pure-glam target slot (default `asm.result`, or explicit `--target <slot>`).
         if obj.slots.contains_key(out_slot) {
             let ev = ObjectEvaluator::new(obj.clone(), EvalConfig::default());
             let val = ev.eval_slot(out_slot).map_err(|e| {
@@ -1465,6 +1510,12 @@ impl GlamDb {
                     }
                 }
                 Value::Bytes(bytes) => {
+                    if let Some(rel) = entry_path {
+                        return Err(DbError::InvalidInput(format!(
+                            "--entry '{rel}' cannot be used because {} evaluated to Bytes (expected a Dir)",
+                            out_slot.to_dotted()
+                        )));
+                    }
                     let blob = glam_eval::BlobRope::from_bytes(bytes.clone());
                     let bh = blob.content_hash();
                     primary_hash = Some(bh);
@@ -1484,8 +1535,14 @@ impl GlamDb {
         }
 
         // 2. If Scenario A's `fn_log_add` is present (and using default target), also extract verified PCC bundle.
-        if target_slot.is_none() && obj.slots.contains_key(&SlotPath::single("fn_log_add")) {
-            let (verify_report, _, stack_align) = self.verify_spec_hoare(root_spec_cas, project)?;
+        if has_fn_log_add {
+            let (verify_report, stack_align) = match &pre_verified {
+                Some((_, _, rep, align)) => (rep.clone(), *align),
+                None => {
+                    let (rep, _, align) = self.verify_spec_hoare(root_spec_cas, project)?;
+                    (rep, align)
+                }
+            };
             let (frag, pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
             let (pcc_dir, bin_hash) = package_pcc_dir(&frag, &pool, &verify_report.certificates)
                 .map_err(|e| DbError::InvalidInput(format!("layout/relax failed: {e:?}")))?;
@@ -1512,38 +1569,37 @@ impl GlamDb {
             }
         }
 
-        // 3. If pure-glam `META.proof.*` obligations exist, verify them and write sidecar
-        //    `proofs/obligations.{cert,smt2}` (even if `fn_log_add` is also present — AUD-082)!
-        if let Some(art_hash) = primary_hash {
-            let (vcs, _, count) = collect_object_vcs(&obj)?;
-            if count > 0 {
-                let (rep, _, _) = self.verify_spec_hoare(root_spec_cas, project)?;
-                let mut cert_txt = format!("artifact_blake3={art_hash}\n");
-                for c in &rep.certificates {
-                    cert_txt.push_str(&format!(
-                        "cert goal={} backend={} trace={}\n",
-                        c.goal_hash, c.backend, c.witness_trace
-                    ));
+        // 3. If pure-glam `META.proof.*` obligations exist, write sidecar `proofs/obligations.{cert,smt2}`
+        //    reusing the upfront verified report (AUD-082, R2-S5-12)!
+        if let Some(art_hash) = primary_hash
+            && let Some((vcs, count, rep, _)) = pre_verified
+            && count > 0
+        {
+            let mut cert_txt = format!("artifact_blake3={art_hash}\n");
+            for c in &rep.certificates {
+                cert_txt.push_str(&format!(
+                    "cert goal={} backend={} trace={}\n",
+                    c.goal_hash, c.backend, c.witness_trace
+                ));
+            }
+            let mut smt_txt = String::new();
+            for (_, vc) in vcs.iter() {
+                smt_txt.push_str(&vc.to_smt2_query());
+                smt_txt.push('\n');
+            }
+            for (rel_path, content) in [
+                ("proofs/obligations.cert", cert_txt.into_bytes()),
+                ("proofs/obligations.smt2", smt_txt.into_bytes()),
+            ] {
+                let blob = glam_eval::BlobRope::from_bytes(content.clone());
+                self.backend
+                    .put_artifact_blob(blob.content_hash(), project, &content)?;
+                let dest = out_dir.join(rel_path);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
                 }
-                let mut smt_txt = String::new();
-                for (_, vc) in vcs.iter() {
-                    smt_txt.push_str(&vc.to_smt2_query());
-                    smt_txt.push('\n');
-                }
-                for (rel_path, content) in [
-                    ("proofs/obligations.cert", cert_txt.into_bytes()),
-                    ("proofs/obligations.smt2", smt_txt.into_bytes()),
-                ] {
-                    let blob = glam_eval::BlobRope::from_bytes(content.clone());
-                    self.backend
-                        .put_artifact_blob(blob.content_hash(), project, &content)?;
-                    let dest = out_dir.join(rel_path);
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&dest, &content)?;
-                    written.push(dest);
-                }
+                fs::write(&dest, &content)?;
+                written.push(dest);
             }
         }
 
@@ -1616,7 +1672,6 @@ impl GlamDb {
         let parent_resolved = self.resolve_commit(&parent_commit_h)?;
 
         let new_spec_cas = self.apply_delta_to_spec(&parent_commit.root_spec, &delta)?;
-        let write_set = collect_delta_writes(&delta);
 
         // Hydrate & typecheck outside the SQLite write lock!
         let (mut store, new_root_sh) = self.hydrate_spec_store(&new_spec_cas)?;
@@ -1633,8 +1688,17 @@ impl GlamDb {
             }
         }
 
-        // Compute exact static `read_set` against `parent_resolved` for all written slots.
-        let read_set = compute_edit_read_set(&parent_resolved, &report.resolved, &write_set);
+        // Union syntactic `collect_delta_writes` with actual resolved slot changes so `<parents>`
+        // mutations and open `:data`/`:struct` schema extensions record the exact affected schema
+        // and inherited slot paths (`R2-S5-03`, `R2-S5-04`)!
+        let mut write_set = collect_delta_writes(&delta);
+        write_set.extend(diff_resolved_slot_paths(&parent_resolved, &report.resolved));
+        write_set.sort();
+        write_set.dedup();
+
+        // Compute exact static `read_set` against `parent_resolved` for all written slots + raw delta deps.
+        let read_set =
+            compute_edit_read_set(&parent_resolved, &report.resolved, &write_set, Some(&delta));
 
         let new_commit_h = self.put_commit(&CommitNode {
             parents: vec![parent_commit_h.clone()],
@@ -1727,6 +1791,8 @@ impl GlamDb {
             writes: draft_writes,
             remove_trees: draft_remove_trees,
             reads: draft_reads,
+            has_parent_mut: draft_has_parent_mut,
+            has_destructive_parent_mut: draft_has_destructive_parent_mut,
         } = self.collect_draft_chain(&base_commit_h, &draft_commit_h)?;
 
         for _attempt in 0..16 {
@@ -1775,9 +1841,30 @@ impl GlamDb {
                 });
             }
 
-            // Collect intervening writes, RemoveTree prefixes, and reads on `target_ref`.
-            let (intervening_writes, intervening_remove_trees, intervening_reads) =
-                self.collect_intervening_changes(&base_commit_h, &target_head)?;
+            // Replaying destructive `remove_parents`/`replace_parents` onto a diverged `target_head`
+            // would silently corrupt `target_head`'s lightweight parent wrapper (`R2-S5-03`)!
+            if draft_has_destructive_parent_mut {
+                let p_path = SlotPath::single("<parents>");
+                return Ok(LandOutcome::Tier3WriteConflict {
+                    target_head,
+                    conflicting_paths: vec![p_path.clone()],
+                    details: vec![ConflictDetail {
+                        path: p_path,
+                        base_repr: "base parent graph".into(),
+                        ours_repr: "destructive remove_parents/replace_parents".into(),
+                        theirs_repr: "diverged target head".into(),
+                    }],
+                });
+            }
+
+            // Collect intervening writes, RemoveTree prefixes, reads, and history metadata on `target_ref`.
+            let InterveningChanges {
+                writes: intervening_writes,
+                remove_trees: intervening_remove_trees,
+                reads: intervening_reads,
+                reached_base,
+                has_parent_mut: intervening_has_parent_mut,
+            } = self.collect_intervening_changes(&base_commit_h, &target_head)?;
 
             // Check Tier 3 Write-Write Conflict (exact overlap + RemoveTree ancestor/descendant overlap)!
             let mut conflict_set: BTreeSet<SlotPath> = draft_writes
@@ -1826,9 +1913,13 @@ impl GlamDb {
                 });
             }
 
-            // Check Semantic Read-Write Footprint (OCC) in BOTH directions:
+            // Check Semantic Read-Write Footprint (OCC) in BOTH directions + Write-Skew (`R2-S5-02`):
             //   1. `R(draft) ∩ W(target)` (draft's read dependencies changed on target)
             //   2. `W(draft) ∩ R(target)` (target's intervening reads depend on draft's writes — AUD-075)
+            //   3. Write-skew: any existing downstream QTT / `*.META.proof.*` observer whose transitive
+            //      dependency cone touches BOTH `W(draft)` and `W(target)` (`R2-S5-02`)!
+            //   4. Parent graph mutations (`R2-S5-03`), diverged history (`!reached_base`), and
+            //      `artifact_guard` on either side (`R2-S5-Low16`) always escalate out of Tier 1!
             let target_resolved = self.resolve_commit(&target_head)?;
             let mut changed_deps = Vec::new();
             for (dp, expected_iface) in &draft_reads.interfaces {
@@ -1849,8 +1940,14 @@ impl GlamDb {
                     changed_deps.push(dp.clone());
                 }
             }
-            if draft_reads.artifact_guard.is_some() {
+            if draft_reads.artifact_guard.is_some() || intervening_reads.artifact_guard.is_some() {
                 changed_deps.push(SlotPath::single("<artifact_guard>"));
+            }
+            if draft_has_parent_mut || intervening_has_parent_mut {
+                changed_deps.push(SlotPath::single("<parents>"));
+            }
+            if !reached_base {
+                changed_deps.push(SlotPath::single("<diverged_history>"));
             }
             for dp in intervening_reads
                 .interfaces
@@ -1861,6 +1958,25 @@ impl GlamDb {
                     && !changed_deps.contains(dp)
                 {
                     changed_deps.push(dp.clone());
+                }
+            }
+            // Write-skew detection (`R2-S5-02`): check every existing observer in `target_resolved`!
+            let draft_touched = |p: &SlotPath| -> bool {
+                draft_writes.contains(p) || path_under_any_prefix(p, &draft_remove_trees)
+            };
+            let target_touched = |p: &SlotPath| -> bool {
+                intervening_writes.contains(p)
+                    || path_under_any_prefix(p, &intervening_remove_trees)
+            };
+            for obs in target_resolved.slots.keys() {
+                if draft_touched(obs) {
+                    continue;
+                }
+                let cone = slot_transitive_deps(&target_resolved, obs);
+                let hits_draft = cone.iter().any(&draft_touched);
+                let hits_target = target_touched(obs) || cone.iter().any(&target_touched);
+                if hits_draft && hits_target && !changed_deps.contains(obs) {
+                    changed_deps.push(obs.clone());
                 }
             }
 
@@ -1953,34 +2069,25 @@ impl GlamDb {
                 }
             }
 
+            let merged_delta = merge_deltas(&draft_deltas);
+            let mut refreshed_writes: Vec<SlotPath> = draft_writes.iter().cloned().collect();
+            refreshed_writes.extend(diff_resolved_slot_paths(
+                &target_resolved,
+                &check_report.resolved,
+            ));
+            refreshed_writes.sort();
+            refreshed_writes.dedup();
             let refreshed_reads = compute_edit_read_set(
                 &target_resolved,
                 &check_report.resolved,
-                &draft_writes.iter().cloned().collect::<Vec<_>>(),
+                &refreshed_writes,
+                Some(&merged_delta),
             );
-            let merged_delta = merge_deltas(&draft_deltas);
-            let rebased_commit_h = self.put_commit(&CommitNode {
-                parents: vec![target_head.clone()],
-                root_spec: rebased_spec,
-                delta: Some(merged_delta),
-                read_set: refreshed_reads,
-                write_set: draft_writes.iter().cloned().collect(),
-                witnesses: vec![],
-                change_id: draft_entry.change_id.clone(),
-                author: draft_commit.author.clone(),
-                message: format!(
-                    "{} (tier-2 re-verified onto {})",
-                    draft_commit.message,
-                    target_head.short_hex()
-                ),
-                timestamp_s: now_unix_s(),
-            })?;
 
-            // Generalized Tier 2 Hoare re-verification (AUD-075): if ANY `*.META.proof.*` slot's
-            // `eval_cone` overlaps changed/written slots (or `fn_log_add` + `abi.stack_align`),
-            // re-verify proofs before landing!
+            // Generalized Tier 2 Hoare re-verification (AUD-075, R2-S5-Low16): run BEFORE
+            // writing the rebased commit so newly verified `witness_hashes` are persisted on it!
             let mut affected_slots: BTreeSet<SlotPath> = changed_deps.iter().cloned().collect();
-            affected_slots.extend(draft_writes.iter().cloned());
+            affected_slots.extend(refreshed_writes.iter().cloned());
             affected_slots.extend(intervening_writes.iter().cloned());
             let mut all_remove_trees: BTreeSet<SlotPath> = draft_remove_trees.clone();
             all_remove_trees.extend(intervening_remove_trees.iter().cloned());
@@ -1999,21 +2106,43 @@ impl GlamDb {
                 if affected_slots.contains(p) || path_under_any_prefix(p, &all_remove_trees) {
                     return true;
                 }
-                let cone = eval_cone(&check_report.resolved, p);
+                let cone = slot_transitive_deps(&check_report.resolved, p);
                 cone.iter().any(|c| {
                     affected_slots.contains(c) || path_under_any_prefix(c, &all_remove_trees)
                 })
             });
 
-            if (fn_log_add_affected || any_meta_proof_affected)
-                && let Err(e) = self.verify_commit_hoare(&rebased_commit_h, project)
-            {
-                return Ok(LandOutcome::Tier2VerificationFailed {
-                    target_head,
-                    changed_deps,
-                    error: format!("Hoare re-verification failed: {e}"),
-                });
-            }
+            let verified_witnesses = if fn_log_add_affected || any_meta_proof_affected {
+                match self.verify_spec_hoare(&rebased_spec, project) {
+                    Ok((_, wits, _)) => wits,
+                    Err(e) => {
+                        return Ok(LandOutcome::Tier2VerificationFailed {
+                            target_head,
+                            changed_deps,
+                            error: format!("Hoare re-verification failed: {e}"),
+                        });
+                    }
+                }
+            } else {
+                draft_commit.witnesses.clone()
+            };
+
+            let rebased_commit_h = self.put_commit(&CommitNode {
+                parents: vec![target_head.clone()],
+                root_spec: rebased_spec,
+                delta: Some(merged_delta),
+                read_set: refreshed_reads,
+                write_set: refreshed_writes,
+                witnesses: verified_witnesses,
+                change_id: draft_entry.change_id.clone(),
+                author: draft_commit.author.clone(),
+                message: format!(
+                    "{} (tier-2 re-verified onto {})",
+                    draft_commit.message,
+                    target_head.short_hex()
+                ),
+                timestamp_s: now_unix_s(),
+            })?;
 
             match self.backend.cas_swap_ref(
                 Some(&target_head),
@@ -2110,21 +2239,35 @@ impl GlamDb {
         let mut writes = BTreeSet::new();
         let mut remove_trees = BTreeSet::new();
         let mut reads = FootprintSummary::default();
+        let mut has_parent_mut = false;
+        let mut has_destructive_parent_mut = false;
         for c in chain {
             if let Some(d) = c.delta {
+                if delta_has_parent_mut(&d) {
+                    has_parent_mut = true;
+                }
+                if delta_has_destructive_parent_mut(&d) {
+                    has_destructive_parent_mut = true;
+                }
                 for pfx in collect_delta_remove_trees(&d) {
                     remove_trees.insert(pfx);
                 }
                 deltas.push(d);
             }
-            for w in c.write_set {
-                writes.insert(w);
-            }
+            // Omit reads of slots written earlier in this SAME draft chain (`R2-S5-Low16`):
+            // those values came from the draft itself, not from `base`/`target_head`!
             for (p, h) in c.read_set.interfaces {
-                reads.interfaces.entry(p).or_insert(h);
+                if !writes.contains(&p) {
+                    reads.interfaces.entry(p).or_insert(h);
+                }
             }
             for (p, h) in c.read_set.impls {
-                reads.impls.entry(p).or_insert(h);
+                if !writes.contains(&p) {
+                    reads.impls.entry(p).or_insert(h);
+                }
+            }
+            for w in c.write_set {
+                writes.insert(w);
             }
             if c.read_set.artifact_guard.is_some() {
                 reads.artifact_guard = c.read_set.artifact_guard;
@@ -2135,6 +2278,8 @@ impl GlamDb {
             writes,
             remove_trees,
             reads,
+            has_parent_mut,
+            has_destructive_parent_mut,
         })
     }
 
@@ -2142,10 +2287,11 @@ impl GlamDb {
         &self,
         base: &ContentHash,
         target_head: &ContentHash,
-    ) -> Result<(BTreeSet<SlotPath>, BTreeSet<SlotPath>, FootprintSummary), DbError> {
+    ) -> Result<InterveningChanges, DbError> {
         let mut writes = BTreeSet::new();
         let mut remove_trees = BTreeSet::new();
         let mut reads = FootprintSummary::default();
+        let mut has_parent_mut = false;
         let mut cur = target_head.clone();
         let mut reached_base = false;
         for _ in 0..1024 {
@@ -2155,6 +2301,9 @@ impl GlamDb {
             }
             let c = self.get_commit(&cur)?;
             if let Some(d) = &c.delta {
+                if delta_has_parent_mut(d) {
+                    has_parent_mut = true;
+                }
                 for pfx in collect_delta_remove_trees(d) {
                     remove_trees.insert(pfx);
                 }
@@ -2168,6 +2317,9 @@ impl GlamDb {
             for (p, h) in &c.read_set.impls {
                 reads.impls.entry(p.clone()).or_insert(*h);
             }
+            if c.read_set.artifact_guard.is_some() {
+                reads.artifact_guard = c.read_set.artifact_guard;
+            }
             match c.parents.first() {
                 Some(p) => cur = p.clone(),
                 None => break,
@@ -2179,7 +2331,13 @@ impl GlamDb {
                 writes.insert(entry.path);
             }
         }
-        Ok((writes, remove_trees, reads))
+        Ok(InterveningChanges {
+            writes,
+            remove_trees,
+            reads,
+            reached_base,
+            has_parent_mut,
+        })
     }
 
     // =========================================================================
@@ -2276,8 +2434,21 @@ impl GlamDb {
         roots: &[ContentHash],
         include_witnesses: bool,
     ) -> Result<Vec<CasEnvelope>, DbError> {
+        self.collect_closure_topo_bounded(roots, include_witnesses, usize::MAX, usize::MAX)
+    }
+
+    /// Bounded zero-parse topological traversal aborting early before OOM if `max_envelopes` or
+    /// `max_bytes` is exceeded (`R2-S5-08`).
+    pub fn collect_closure_topo_bounded(
+        &self,
+        roots: &[ContentHash],
+        include_witnesses: bool,
+        max_envelopes: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<CasEnvelope>, DbError> {
         let mut visited = HashSet::new();
         let mut out = Vec::new();
+        let mut approx_bytes = 0usize;
         for root in roots {
             let mut stack: Vec<(ContentHash, Option<CasEnvelope>)> = vec![(root.clone(), None)];
             while let Some((hash, ready_env)) = stack.pop() {
@@ -2295,6 +2466,20 @@ impl GlamDb {
                 if env.kind == NodeKind::Witness && !include_witnesses {
                     continue;
                 }
+                if out.len().saturating_add(stack.len()).saturating_add(1) > max_envelopes
+                    && visited.len() > max_envelopes
+                {
+                    return Err(DbError::LimitExceeded(format!(
+                        "CAS closure exceeds {max_envelopes} envelope limit"
+                    )));
+                }
+                let env_est = env.body.len().saturating_add(env.refs.len() * 36 + 64);
+                approx_bytes = approx_bytes.saturating_add(env_est);
+                if approx_bytes > max_bytes {
+                    return Err(DbError::LimitExceeded(format!(
+                        "CAS closure exceeds {max_bytes} byte limit"
+                    )));
+                }
                 let children = env.refs.clone();
                 stack.push((hash, Some(env)));
                 for child in children.into_iter().rev() {
@@ -2305,6 +2490,22 @@ impl GlamDb {
             }
         }
         Ok(out)
+    }
+
+    /// Refresh `discovery_index` rows for `(project, ref_name)` from `commit_hash` (`R2-S5-11`).
+    pub fn refresh_discovery_for_ref(
+        &self,
+        project: &str,
+        ref_name: &str,
+        commit_hash: &ContentHash,
+    ) -> Result<(), DbError> {
+        if let Ok(resolved) = self.resolve_commit(commit_hash) {
+            let records = build_discovery_records(project, ref_name, &resolved);
+            let _ = self
+                .backend
+                .replace_discovery_records(project, ref_name, &records);
+        }
+        Ok(())
     }
 
     /// Export a commit or spec closure (plus optional verified witnesses) into `glam-bundle-v1` bytes.
@@ -2326,12 +2527,17 @@ impl GlamDb {
             .iter()
             .filter(|e| e.kind == NodeKind::Witness)
             .count();
-        let hints =
-            if !ref_name.is_empty() && !ref_name.starts_with('@') && !ref_name.starts_with('<') {
-                vec![(project.to_string(), ref_name.to_string(), root_hash.clone())]
-            } else {
-                vec![]
-            };
+        // Only emit a `0x02` ref hint when `root_hash` is an actual `NodeKind::Commit` and
+        // `(project, ref_name)` is a valid ref target (`R2-S5-Low15`).
+        let root_is_commit = self
+            .backend
+            .get_envelope(root_hash)?
+            .is_some_and(|e| e.kind == NodeKind::Commit);
+        let hints = if root_is_commit && validate_ref_target(project, ref_name).is_ok() {
+            vec![(project.to_string(), ref_name.to_string(), root_hash.clone())]
+        } else {
+            vec![]
+        };
         let bytes = encode_bundle(&envelopes, &hints);
         let summary = ExportSummary {
             envelopes: envelopes.len(),
@@ -2344,23 +2550,33 @@ impl GlamDb {
 
     /// Import a `glam-bundle-v1` archive (verifies all proofs eagerly by default!).
     /// Validates ref targets, protects `user` from untrusted bundle ref hints (AUD-074),
-    /// binds `--as` even on hintless commit bundles, and refreshes `discovery_index` (AUD-081).
+    /// binds `--as` atomically in Phase 1 (`R2-S5-06`), and refreshes `discovery_index` (AUD-081).
     pub fn import_bundle(
         &self,
         bytes: &[u8],
         project_override: Option<(&str, &str)>,
         mode: &ProofImportMode,
     ) -> Result<ImportSummary, DbError> {
-        if let Some((proj, ref_name)) = project_override {
-            validate_ref_target(proj, ref_name)?;
-        }
+        self.import_bundle_with_protected_users(bytes, project_override, &["user"], mode)
+    }
+
+    /// Import a `glam-bundle-v1` archive protecting `"user"` plus any custom `-u` profile names
+    /// from untrusted `0x02` ref hints, validating `--as` and Commit bodies atomically in Phase 1 (`R2-S5-06`).
+    pub fn import_bundle_with_protected_users(
+        &self,
+        bytes: &[u8],
+        project_override: Option<(&str, &str)>,
+        protected_users: &[&str],
+        mode: &ProofImportMode,
+    ) -> Result<ImportSummary, DbError> {
         let project_hint = project_override.map(|(p, _)| p).unwrap_or("imported");
-        let summary = decode_and_import_bundle_with_policy(
+        let summary = decode_and_import_bundle_full(
             &self.backend,
             bytes,
             project_hint,
+            project_override,
+            protected_users,
             mode,
-            project_override.is_some(),
         )?;
 
         let mut refs_to_bind: Vec<(String, String, ContentHash)> = Vec::new();
@@ -2375,24 +2591,9 @@ impl GlamDb {
                         "bundle contains no commit envelope to bind to '{proj}/{ref_name}'"
                     ))
                 })?;
-            let env = self
-                .backend
-                .get_envelope(&commit_h)?
-                .ok_or_else(|| DbError::UnknownCasNode(commit_h.clone()))?;
-            if env.kind != NodeKind::Commit {
-                return Err(DbError::InvalidBundle(format!(
-                    "target hash {commit_h} for '{proj}/{ref_name}' is {}, expected commit",
-                    env.kind.name()
-                )));
-            }
             refs_to_bind.push((proj.to_string(), ref_name.to_string(), commit_h));
         } else {
             for (proj, ref_name, commit_h) in &summary.ref_hints {
-                if proj == "user" {
-                    return Err(DbError::InvalidBundle(format!(
-                        "refusing to apply untrusted bundle ref hint targeting protected 'user/{ref_name}' (pass --as explicitly to override)"
-                    )));
-                }
                 refs_to_bind.push((proj.clone(), ref_name.clone(), commit_h.clone()));
             }
         }
@@ -2407,12 +2608,7 @@ impl GlamDb {
                 change_id: None,
                 updated_at: now_unix_s(),
             })?;
-            if let Ok(resolved) = self.resolve_commit(&commit_h) {
-                let records = build_discovery_records(&proj, &ref_name, &resolved);
-                let _ = self
-                    .backend
-                    .replace_discovery_records(&proj, &ref_name, &records);
-            }
+            self.refresh_discovery_for_ref(&proj, &ref_name, &commit_h)?;
         }
         Ok(summary)
     }
@@ -2474,11 +2670,144 @@ impl GlamDb {
     }
 }
 
+struct InterveningChanges {
+    writes: BTreeSet<SlotPath>,
+    remove_trees: BTreeSet<SlotPath>,
+    reads: FootprintSummary,
+    reached_base: bool,
+    has_parent_mut: bool,
+}
+
 struct DraftChain {
     deltas: Vec<SpecDelta>,
     writes: BTreeSet<SlotPath>,
     remove_trees: BTreeSet<SlotPath>,
     reads: FootprintSummary,
+    has_parent_mut: bool,
+    has_destructive_parent_mut: bool,
+}
+
+fn delta_has_parent_mut(delta: &SpecDelta) -> bool {
+    if !delta.add_parents.is_empty()
+        || !delta.remove_parents.is_empty()
+        || delta.replace_parents.is_some()
+    {
+        return true;
+    }
+    delta
+        .clauses
+        .iter()
+        .any(|c| matches!(&c.kind, ClauseKind::Extend(sub) if delta_has_parent_mut(sub)))
+}
+
+fn delta_has_destructive_parent_mut(delta: &SpecDelta) -> bool {
+    if !delta.remove_parents.is_empty() || delta.replace_parents.is_some() {
+        return true;
+    }
+    delta.clauses.iter().any(
+        |c| matches!(&c.kind, ClauseKind::Extend(sub) if delta_has_destructive_parent_mut(sub)),
+    )
+}
+
+/// Structural (non-transitive) equality check on a `ResolvedSlot`'s own definition, ignoring
+/// transitive `InterfaceHash`/`ImplHash` cascades from `(:unfold ...)` dependencies (`R2-S5-02`).
+fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
+    match (old, new) {
+        (
+            ResolvedSlot::Abstract { contract: c1, .. },
+            ResolvedSlot::Abstract { contract: c2, .. },
+        ) => c1 != c2,
+        (
+            ResolvedSlot::Term {
+                contract: c1,
+                layers: l1,
+                ..
+            },
+            ResolvedSlot::Term {
+                contract: c2,
+                layers: l2,
+                ..
+            },
+        ) => {
+            c1 != c2
+                || l1.len() != l2.len()
+                || l1.iter().zip(l2.iter()).any(|(a, b)| a.term != b.term)
+        }
+        (
+            ResolvedSlot::DataDecl {
+                params: p1,
+                ctors: c1,
+                is_opaque: o1,
+                mode: m1,
+                ..
+            },
+            ResolvedSlot::DataDecl {
+                params: p2,
+                ctors: c2,
+                is_opaque: o2,
+                mode: m2,
+                ..
+            },
+        ) => p1 != p2 || c1 != c2 || o1 != o2 || m1 != m2,
+        (
+            ResolvedSlot::StructDecl {
+                fields: f1,
+                is_opaque: o1,
+                mode: m1,
+                ..
+            },
+            ResolvedSlot::StructDecl {
+                fields: f2,
+                is_opaque: o2,
+                mode: m2,
+                ..
+            },
+        ) => f1 != f2 || o1 != o2 || m1 != m2,
+        _ => true,
+    }
+}
+
+/// Fast in-memory diff of every `SlotPath` added, removed, or structurally modified between
+/// two already-resolved objects (`R2-S5-03`, `R2-S5-04`), without falsely pulling in unmodified
+/// downstream `(:unfold ...)` observers as write-write conflicts.
+fn diff_resolved_slot_paths(old: &ResolvedObject, new: &ResolvedObject) -> Vec<SlotPath> {
+    let mut changed = Vec::new();
+    for (p, new_slot) in &new.slots {
+        match old.slots.get(p) {
+            None => changed.push(p.clone()),
+            Some(old_slot) => {
+                if slot_structurally_changed(old_slot, new_slot) {
+                    changed.push(p.clone());
+                }
+            }
+        }
+    }
+    for p in old.slots.keys() {
+        if !new.slots.contains_key(p) {
+            changed.push(p.clone());
+        }
+    }
+    changed
+}
+
+/// Complete transitive dependency cone of `root` in `obj` covering BOTH static QTT `all_deps()`
+/// (including `Usage::Zero` proof/contract references and unfulfilled abstracts) AND `eval_cone`
+/// (`R2-S5-01`, `R2-S5-02`).
+fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotPath> {
+    let mut visited: BTreeSet<SlotPath> = eval_cone(obj, root).into_iter().collect();
+    let mut stack: Vec<SlotPath> = vec![root.clone()];
+    stack.extend(visited.iter().cloned());
+    while let Some(cur) = stack.pop() {
+        if let Some(slot) = obj.slots.get(&cur) {
+            for dep in slot.all_deps() {
+                let dp = dep.path().clone();
+                if visited.insert(dp.clone()) {
+                    stack.push(dp);
+                }
+            }
+        }
+    }
+    visited
 }
 
 fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
@@ -2642,6 +2971,7 @@ fn compute_edit_read_set(
     parent_resolved: &ResolvedObject,
     new_resolved: &ResolvedObject,
     write_set: &[SlotPath],
+    delta: Option<&SpecDelta>,
 ) -> FootprintSummary {
     let mut fp = FootprintSummary::default();
     let write_lookup: BTreeSet<&SlotPath> = write_set.iter().collect();
@@ -2665,10 +2995,10 @@ fn compute_edit_read_set(
                     }
                 }
             }
-            // For declarative proof slots, record the full runtime `eval_cone` against
+            // For declarative proof slots, record the full transitive dependency cone against
             // `parent_resolved` so concurrent edits to any transitive dependency escalate to Tier 2.
             if match_meta_slot(wp, "proof").is_some() {
-                for dp in eval_cone(new_resolved, wp) {
+                for dp in slot_transitive_deps(new_resolved, wp) {
                     if !write_lookup.contains(&dp)
                         && let Some(target) = parent_resolved.slots.get(&dp)
                     {
@@ -2677,6 +3007,20 @@ fn compute_edit_read_set(
                             fp.impls.insert(dp, ih);
                         }
                     }
+                }
+            }
+        }
+    }
+    // Also merge raw delta `ReadDep`s (covers `Abstract`, `DataDecl`, `StructDecl`, `CtorField`,
+    // `StructField` referencing type aliases whose `ResolvedSlot::all_deps()` is empty, `R2-S5-04`)!
+    if let Some(d) = delta {
+        for dp in collect_delta_reads(d) {
+            if !write_lookup.contains(&dp)
+                && let Some(target) = parent_resolved.slots.get(&dp)
+            {
+                fp.interfaces.insert(dp.clone(), target.interface_hash());
+                if let Some(ih) = target.impl_hash() {
+                    fp.impls.insert(dp, ih);
                 }
             }
         }
