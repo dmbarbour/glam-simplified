@@ -11,11 +11,25 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use glam_db::{GlamDb, eval_str_slot, format_term_brief};
 use glam_hash::{ContentHash, HashAlg};
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
+
+use crate::json;
+
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_BUNDLE_ENVELOPES: usize = 10_000;
+const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
@@ -31,6 +45,7 @@ pub struct HttpResponse {
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub head_only: bool,
 }
 
 impl HttpResponse {
@@ -44,6 +59,7 @@ impl HttpResponse {
                 "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self' data:; base-uri 'none'".into(),
             )],
             body: html.into_bytes(),
+            head_only: false,
         }
     }
 
@@ -54,6 +70,7 @@ impl HttpResponse {
             content_type: "application/json; charset=utf-8",
             headers: vec![],
             body: json.into_bytes(),
+            head_only: false,
         }
     }
 
@@ -70,6 +87,7 @@ impl HttpResponse {
                 ("ETag".into(), format!("\"{etag}\"")),
             ],
             body: bytes,
+            head_only: false,
         }
     }
 
@@ -80,6 +98,7 @@ impl HttpResponse {
             content_type: "application/json; charset=utf-8",
             headers: vec![("ETag".into(), format!("\"{etag}\""))],
             body: Vec::new(),
+            head_only: false,
         }
     }
 
@@ -90,6 +109,7 @@ impl HttpResponse {
             content_type: "text/plain; charset=utf-8",
             headers: vec![],
             body: format!("{status} {status_text}: {msg}\n").into_bytes(),
+            head_only: false,
         }
     }
 
@@ -106,12 +126,21 @@ impl HttpResponse {
             write!(stream, "{k}: {v}\r\n")?;
         }
         stream.write_all(b"\r\n")?;
-        stream.write_all(&self.body)?;
+        if !self.head_only && self.status != 304 {
+            stream.write_all(&self.body)?;
+        }
         stream.flush()
     }
 }
 
-/// Start the concurrent WAL-backed HTTP server on `bind_addr`.
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Start the concurrent WAL-backed HTTP server on `bind_addr` (bounded connections + timeouts).
 pub fn serve_forever(
     home: PathBuf,
     bind_addr: &str,
@@ -131,17 +160,74 @@ pub fn serve_forever(
     eprintln!("  UI:   http://{local}/   http://{local}/cache");
     eprintln!("  API:  http://{local}/v1/projects   /v1/refs/<proj>/<ref>   /v1/cas/<alg>/<hex>");
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
-        let Ok(stream) = incoming else {
+        let Ok(mut stream) = incoming else {
             continue;
         };
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "too many concurrent connections",
+            )
+            .write_to(&mut stream);
+            continue;
+        }
+        let guard = ConnGuard(Arc::clone(&active_conns));
         let home_clone = home.clone();
         let user_clone = user_specs.clone();
         thread::spawn(move || {
+            let _guard = guard;
             let _ = handle_connection(stream, &home_clone, &user_clone, pure);
         });
     }
     Ok(())
+}
+
+enum ParseError {
+    Io(std::io::Error),
+    UriTooLong,
+    HeadersTooLarge,
+    BadRequest(&'static str),
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> Result<Option<(String, usize)>, ParseError> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf().map_err(ParseError::Io)?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                return Err(ParseError::HeadersTooLarge);
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = avail.len();
+            if buf.len() + take > max_bytes {
+                return Err(ParseError::HeadersTooLarge);
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(take);
+        }
+    }
+    let byte_len = buf.len();
+    let s = String::from_utf8(buf).map_err(|_| ParseError::BadRequest("non-UTF8 request"))?;
+    Ok(Some((s, byte_len)))
 }
 
 pub fn handle_connection(
@@ -150,8 +236,27 @@ pub fn handle_connection(
     user_specs: &[String],
     pure: bool,
 ) -> std::io::Result<()> {
-    let Some(req) = parse_request(&stream)? else {
-        return Ok(());
+    let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+    let req = match parse_request(&stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(ParseError::Io(e)) => return Err(e),
+        Err(ParseError::UriTooLong) => {
+            return HttpResponse::err(414, "URI Too Long", "request line exceeds 8 KiB")
+                .write_to(&mut stream);
+        }
+        Err(ParseError::HeadersTooLarge) => {
+            return HttpResponse::err(
+                431,
+                "Request Header Fields Too Large",
+                "request headers exceed server limits",
+            )
+            .write_to(&mut stream);
+        }
+        Err(ParseError::BadRequest(msg)) => {
+            return HttpResponse::err(400, "Bad Request", msg).write_to(&mut stream);
+        }
     };
     let resp = match GlamDb::open(home) {
         Ok(db) => handle_request(&db, &req, user_specs, pure),
@@ -160,25 +265,31 @@ pub fn handle_connection(
     resp.write_to(&mut stream)
 }
 
-fn parse_request(stream: &TcpStream) -> std::io::Result<Option<HttpRequest>> {
+fn parse_request(stream: &TcpStream) -> Result<Option<HttpRequest>, ParseError> {
     let mut reader = BufReader::new(stream);
-    let mut first_line = String::new();
-    let n = reader.read_line(&mut first_line)?;
-    if n == 0 {
+    let Some((first_line, _)) =
+        read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES).map_err(|e| match e {
+            ParseError::HeadersTooLarge => ParseError::UriTooLong,
+            other => other,
+        })?
+    else {
         return Ok(None);
-    }
+    };
     let parts: Vec<&str> = first_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return Ok(None);
+        return Err(ParseError::BadRequest("malformed HTTP request line"));
     }
     let method = parts[0].to_string();
     let raw_path = parts[1].split('?').next().unwrap_or("/").to_string();
     let mut headers = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+    let mut total_hdr_bytes = 0usize;
+    while let Some((line, n)) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        total_hdr_bytes = total_hdr_bytes.saturating_add(n);
+        if total_hdr_bytes > MAX_TOTAL_HEADER_BYTES || headers.len() >= MAX_HEADER_COUNT {
+            return Err(ParseError::HeadersTooLarge);
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
@@ -191,6 +302,10 @@ fn parse_request(stream: &TcpStream) -> std::io::Result<Option<HttpRequest>> {
     }))
 }
 
+fn is_hidden_user_project(project: &str, user_specs: &[String]) -> bool {
+    project == "user" || user_specs.iter().any(|u| u == project)
+}
+
 /// Pure, unit-testable HTTP request router.
 pub fn handle_request(
     db: &GlamDb,
@@ -201,7 +316,18 @@ pub fn handle_request(
     if req.method != "GET" && req.method != "HEAD" {
         return HttpResponse::err(405, "Method Not Allowed", "only GET/HEAD supported");
     }
+    let is_head = req.method == "HEAD";
+    let mut resp = route_get_request(db, req, user_specs, pure);
+    resp.head_only = is_head;
+    resp
+}
 
+fn route_get_request(
+    db: &GlamDb,
+    req: &HttpRequest,
+    user_specs: &[String],
+    pure: bool,
+) -> HttpResponse {
     let path = req.path.as_str();
     if path == "/" {
         return render_index_html(db, user_specs, pure);
@@ -220,7 +346,7 @@ pub fn handle_request(
     }
     if let Some(rest) = path.strip_prefix("/v1/refs/") {
         if let Some((proj, ref_name)) = rest.split_once('/') {
-            return api_v1_ref(db, proj, ref_name, req);
+            return api_v1_ref(db, proj, ref_name, req, user_specs);
         }
         return HttpResponse::err(400, "Bad Request", "expected /v1/refs/<project>/<ref>");
     }
@@ -261,16 +387,17 @@ fn render_index_html(db: &GlamDb, user_specs: &[String], pure: bool) -> HttpResp
     let css = user_theme_css(db, user_specs, pure);
     let mut rows = String::new();
     for r in &refs {
+        if is_hidden_user_project(&r.project, user_specs) {
+            continue;
+        }
+        let proj_url = html_attr_escape(&url_path_encode(&r.project, false));
+        let ref_url = html_attr_escape(&url_path_encode(&r.ref_name, true));
         rows.push_str(&format!(
-            "<tr><td><a href=\"/p/{}/{}\">{}/{}</a></td><td>{}</td><td><code>{}</code></td><td><a href=\"/v1/refs/{}/{}\">JSON</a></td></tr>",
-            html_escape(&r.project),
-            html_escape(&r.ref_name),
+            "<tr><td><a href=\"/p/{proj_url}/{ref_url}\">{}/{}</a></td><td>{}</td><td><code>{}</code></td><td><a href=\"/v1/refs/{proj_url}/{ref_url}\">JSON</a></td></tr>",
             html_escape(&r.project),
             html_escape(&r.ref_name),
             r.kind.as_str(),
             r.commit_hash.short_hex(),
-            html_escape(&r.project),
-            html_escape(&r.ref_name),
         ));
     }
     let html = format!(
@@ -290,6 +417,9 @@ fn render_project_html(
     user_specs: &[String],
     pure: bool,
 ) -> HttpResponse {
+    if is_hidden_user_project(project, user_specs) {
+        return HttpResponse::err(404, "Not Found", &format!("{project}/{ref_name}"));
+    }
     let Some(entry) = db.get_ref(project, ref_name).ok().flatten() else {
         return HttpResponse::err(404, "Not Found", &format!("{project}/{ref_name}"));
     };
@@ -350,17 +480,17 @@ fn render_project_html(
         ));
     }
 
+    let proj_url = html_attr_escape(&url_path_encode(project, false));
+    let ref_url = html_attr_escape(&url_path_encode(ref_name, true));
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}/{}</title><style>{css}</style></head>\
-         <body><p><a href=\"/\">&larr; All Projects</a> | <a href=\"/cache\">Cache</a> | <a href=\"/v1/refs/{}/{}\">Ref JSON</a></p>\
+         <body><p><a href=\"/\">&larr; All Projects</a> | <a href=\"/cache\">Cache</a> | <a href=\"/v1/refs/{proj_url}/{ref_url}\">Ref JSON</a></p>\
          <h1>{}/{}</h1>\
          <p><strong>Commit:</strong> <code>{}</code> — {}<br><strong>Summary:</strong> {}<br><strong>Tags:</strong> <code>{}</code><br><strong>C3 MRO depth:</strong> {} | <strong>Unfulfilled abstracts:</strong> {}</p>\
          {iframe_block}\
          <h2>Resolved Slots ({})</h2>\
          <table><thead><tr><th>SlotPath</th><th>Kind</th><th>Value / Contract</th><th>InterfaceHash</th><th>ImplHash</th></tr></thead><tbody>{slot_rows}</tbody></table>\
          </body></html>",
-        html_escape(project),
-        html_escape(ref_name),
         html_escape(project),
         html_escape(ref_name),
         html_escape(project),
@@ -445,15 +575,15 @@ fn api_v1_projects(db: &GlamDb, user_specs: &[String]) -> HttpResponse {
     };
     let mut items = Vec::new();
     for r in refs {
-        if r.project == "user" || user_specs.iter().any(|u| u == &r.project) {
+        if is_hidden_user_project(&r.project, user_specs) {
             continue;
         }
         items.push(format!(
-            "{{\"project\":\"{}\",\"ref\":\"{}\",\"kind\":\"{}\",\"commit\":\"{}\",\"updated_at\":{}}}",
-            json_escape(&r.project),
-            json_escape(&r.ref_name),
-            r.kind.as_str(),
-            r.commit_hash.to_uri_string(),
+            "{{\"project\":{},\"ref\":{},\"kind\":{},\"commit\":{},\"updated_at\":{}}}",
+            json::escape(&r.project),
+            json::escape(&r.ref_name),
+            json::escape(r.kind.as_str()),
+            json::escape(&r.commit_hash.to_uri_string()),
             r.updated_at
         ));
     }
@@ -463,7 +593,16 @@ fn api_v1_projects(db: &GlamDb, user_specs: &[String]) -> HttpResponse {
     ))
 }
 
-fn api_v1_ref(db: &GlamDb, project: &str, ref_name: &str, req: &HttpRequest) -> HttpResponse {
+fn api_v1_ref(
+    db: &GlamDb,
+    project: &str,
+    ref_name: &str,
+    req: &HttpRequest,
+    user_specs: &[String],
+) -> HttpResponse {
+    if is_hidden_user_project(project, user_specs) {
+        return HttpResponse::err(404, "Not Found", &format!("{project}/{ref_name}"));
+    }
     let Some(entry) = db.get_ref(project, ref_name).ok().flatten() else {
         return HttpResponse::err(404, "Not Found", &format!("{project}/{ref_name}"));
     };
@@ -478,16 +617,16 @@ fn api_v1_ref(db: &GlamDb, project: &str, ref_name: &str, req: &HttpRequest) -> 
         Ok(c) => c,
         Err(e) => return HttpResponse::err(500, "Internal Server Error", &e.to_string()),
     };
-    let json = format!(
-        "{{\"project\":\"{}\",\"ref\":\"{}\",\"kind\":\"{}\",\"commit\":\"{}\",\"root_spec\":\"{}\",\"updated_at\":{}}}",
-        json_escape(&entry.project),
-        json_escape(&entry.ref_name),
-        entry.kind.as_str(),
-        entry.commit_hash.to_uri_string(),
-        commit.root_spec.to_uri_string(),
+    let body = format!(
+        "{{\"project\":{},\"ref\":{},\"kind\":{},\"commit\":{},\"root_spec\":{},\"updated_at\":{}}}",
+        json::escape(&entry.project),
+        json::escape(&entry.ref_name),
+        json::escape(entry.kind.as_str()),
+        json::escape(&entry.commit_hash.to_uri_string()),
+        json::escape(&commit.root_spec.to_uri_string()),
         entry.updated_at
     );
-    let mut resp = HttpResponse::ok_json(json);
+    let mut resp = HttpResponse::ok_json(body);
     resp.headers.push(("ETag".into(), format!("\"{etag}\"")));
     resp.headers
         .push(("Cache-Control".into(), "no-cache".into()));
@@ -523,7 +662,25 @@ fn api_v1_bundle(db: &GlamDb, alg_s: &str, hex_s: &str) -> HttpResponse {
     };
     match db.collect_closure_topo(std::slice::from_ref(&hash), true) {
         Ok(envelopes) => {
+            let approx_bytes: usize = envelopes
+                .iter()
+                .map(|e| e.body.len().saturating_add(e.refs.len() * 36 + 64))
+                .sum();
+            if envelopes.len() > MAX_BUNDLE_ENVELOPES || approx_bytes > MAX_BUNDLE_BYTES {
+                return HttpResponse::err(
+                    413,
+                    "Payload Too Large",
+                    "closure exceeds HTTP bundle limit; use /v1/cas wavefront pull",
+                );
+            }
             let bundle = glam_db::encode_bundle(&envelopes, &[]);
+            if bundle.len() > MAX_BUNDLE_BYTES {
+                return HttpResponse::err(
+                    413,
+                    "Payload Too Large",
+                    "encoded bundle exceeds 64 MiB HTTP limit",
+                );
+            }
             HttpResponse::ok_immutable_bytes(bundle, hash.to_uri_string())
         }
         Err(e) => HttpResponse::err(404, "Not Found", &e.to_string()),
@@ -541,9 +698,23 @@ fn html_escape(s: &str) -> String {
 }
 
 fn html_attr_escape(s: &str) -> String {
-    html_escape(s).replace('"', "&quot;")
+    html_escape(s).replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-fn json_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn url_path_encode(s: &str, allow_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (allow_slash && b == b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }

@@ -373,24 +373,23 @@ pub fn resolve_user_config(
     if pure || user_specs.is_empty() {
         return Ok(None);
     }
-    match resolve_cli_layers(db, user_specs, None) {
-        Ok(target) => {
-            let obj = db
-                .resolve_spec(&target.root_spec_cas)
-                .map_err(|e| e.to_string())?;
-            let label = if user_specs.len() == 1 && is_plain_project_name(&user_specs[0]) {
-                format!("{}/head", user_specs[0])
-            } else {
-                format!("{}/{}", target.project_label, target.ref_label)
-            };
-            Ok(Some((label, obj)))
-        }
-        Err(e) => {
-            if require_present {
-                Err(e)
-            } else {
-                Ok(None)
-            }
-        }
+    // Only allow a missing single plain default user profile (e.g. `user/head` before `glam init`)
+    // to return `Ok(None)`; propagate all syntax, IO, and multi-layer errors loudly (AUD-078)!
+    if !require_present
+        && user_specs.len() == 1
+        && is_plain_project_name(&user_specs[0])
+        && db.get_ref(&user_specs[0], "head").ok().flatten().is_none()
+    {
+        return Ok(None);
     }
+    let target = resolve_cli_layers(db, user_specs, None)?;
+    let obj = db
+        .resolve_spec(&target.root_spec_cas)
+        .map_err(|e| e.to_string())?;
+    let label = if user_specs.len() == 1 && is_plain_project_name(&user_specs[0]) {
+        format!("{}/head", user_specs[0])
+    } else {
+        format!("{}/{}", target.project_label, target.ref_label)
+    };
+    Ok(Some((label, obj)))
 }

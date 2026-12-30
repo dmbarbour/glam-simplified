@@ -1109,6 +1109,13 @@ impl StorageBackend for SqliteBackend {
     }
 
     fn clear_cache(&self, category: Option<&str>, keep_proofs: bool) -> Result<u64, DbError> {
+        if let Some(cat) = category
+            && !matches!(cat, "facts" | "proofs" | "mutations" | "index" | "blobs")
+        {
+            return Err(DbError::InvalidInput(format!(
+                "unknown cache category '{cat}' (expected: facts, proofs, mutations, index, blobs)"
+            )));
+        }
         let mut deleted = 0u64;
         let run_all = category.is_none();
         let cat = category.unwrap_or("");

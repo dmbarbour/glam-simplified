@@ -5,8 +5,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::thread;
+use std::time::Duration;
 
 use glam_db::{
     CHECKER_VERSION, GlamDb, ProofImportMode, StorageBackend, StoredProofCert, VerificationStatus,
@@ -14,6 +15,10 @@ use glam_db::{
 };
 use glam_hash::{CasEnvelope, ContentHash, NodeKind};
 use glam_verify::{VerifyOutcome, verify_witness_locally};
+
+const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PULL_ENVELOPES: usize = 100_000;
 
 /// Result of resolving a remote ref with optional `If-None-Match`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,8 +48,11 @@ struct RawHttpResp {
     body: Vec<u8>,
 }
 
-fn parse_http_url(base_url: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_http_url(base_url: &str) -> Result<(String, String), String> {
     let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
+        return Err("invalid control character in HTTP URL".into());
+    }
     let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
         format!("only http:// URLs supported in stdlib client (got '{base_url}')")
     })?;
@@ -52,12 +60,74 @@ fn parse_http_url(base_url: &str) -> Result<(String, String), String> {
         Some((hp, p)) => (hp.to_string(), format!("/{}", p.trim_end_matches('/'))),
         None => (rest.to_string(), String::new()),
     };
-    let addr = if host_port.contains(':') {
+    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
+        return Err(format!("invalid HTTP host in '{base_url}'"));
+    }
+    let addr = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((_, tail)) = after_bracket.split_once(']') else {
+            return Err(format!("unclosed IPv6 bracket in '{base_url}'"));
+        };
+        if tail.is_empty() {
+            format!("{host_port}:80")
+        } else if tail.starts_with(':') {
+            host_port
+        } else {
+            return Err(format!("invalid IPv6 host:port '{host_port}'"));
+        }
+    } else if host_port.contains(':') {
         host_port
     } else {
         format!("{host_port}:80")
     };
     Ok((addr, base_path))
+}
+
+fn validate_http_token(label: &str, value: &str, forbid_whitespace: bool) -> Result<(), String> {
+    if value.contains('\r')
+        || value.contains('\n')
+        || value.contains('\0')
+        || (forbid_whitespace && value.chars().any(char::is_whitespace))
+    {
+        return Err(format!("invalid characters in HTTP {label}"));
+    }
+    Ok(())
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked transfer-encoding size line".into());
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "non-UTF8 chunk size line".to_string())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid hex chunk size '{hex_part}'"))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            // Optional trailer headers terminated by CRLF (or immediate CRLF).
+            if raw.len() >= pos + 2 && &raw[pos..pos + 2] == b"\r\n" {
+                return Ok(out);
+            }
+            if raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err("truncated chunked transfer-encoding terminator".into());
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
+            return Err("chunked HTTP response exceeds 64 MiB limit".into());
+        }
+        let end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| "chunk size overflow".to_string())?;
+        if end + 2 > raw.len() || &raw[end..end + 2] != b"\r\n" {
+            return Err("truncated or malformed chunk data".into());
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2;
+    }
 }
 
 fn http_get(
@@ -66,9 +136,28 @@ fn http_get(
     extra_headers: &[(&str, &str)],
 ) -> Result<RawHttpResp, String> {
     let (addr, base_path) = parse_http_url(base_url)?;
+    validate_http_token("path", path, true)?;
     let full_path = format!("{base_path}{path}");
-    let mut stream =
-        TcpStream::connect(&addr).map_err(|e| format!("connect {addr} failed: {e}"))?;
+    validate_http_token("request path", &full_path, true)?;
+    for (k, v) in extra_headers {
+        validate_http_token("header name", k, true)?;
+        validate_http_token("header value", v, false)?;
+    }
+
+    let sock_addr = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {addr} failed: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no socket address resolved for {addr}"))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, HTTP_CLIENT_TIMEOUT)
+        .map_err(|e| format!("connect {addr} failed: {e}"))?;
+    stream
+        .set_read_timeout(Some(HTTP_CLIENT_TIMEOUT))
+        .map_err(|e| format!("set read timeout failed: {e}"))?;
+    stream
+        .set_write_timeout(Some(HTTP_CLIENT_TIMEOUT))
+        .map_err(|e| format!("set write timeout failed: {e}"))?;
+
     write!(
         stream,
         "GET {full_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
@@ -82,8 +171,15 @@ fn http_get(
 
     let mut raw = Vec::new();
     stream
+        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read response failed: {e}"))?;
+    if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(format!(
+            "HTTP response exceeds {} byte safety cap",
+            MAX_HTTP_RESPONSE_BYTES
+        ));
+    }
 
     let header_end = raw
         .windows(4)
@@ -107,7 +203,31 @@ fn http_get(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let body = raw[header_end + 4..].to_vec();
+    let raw_body = &raw[header_end + 4..];
+    let body = if headers
+        .get("transfer-encoding")
+        .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
+    {
+        decode_chunked_body(raw_body)?
+    } else if let Some(cl_str) = headers.get("content-length") {
+        let expected: usize = cl_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid Content-Length header '{cl_str}'"))?;
+        if status != 304 && raw_body.len() < expected {
+            return Err(format!(
+                "truncated HTTP response body: expected {expected} bytes, got {}",
+                raw_body.len()
+            ));
+        }
+        if status != 304 && raw_body.len() > expected {
+            raw_body[..expected].to_vec()
+        } else {
+            raw_body.to_vec()
+        }
+    } else {
+        raw_body.to_vec()
+    };
     Ok(RawHttpResp {
         status,
         headers,
@@ -172,6 +292,11 @@ pub fn pull_cas_wavefront(
         for h in frontier.drain(..) {
             if !seen.insert(h.clone()) {
                 continue;
+            }
+            if seen.len() > MAX_PULL_ENVELOPES {
+                return Err(format!(
+                    "remote CAS closure exceeds {MAX_PULL_ENVELOPES} envelope safety cap"
+                ));
             }
             if db.backend().has_envelope(&h).map_err(|e| e.to_string())? {
                 already_local += 1;
@@ -320,10 +445,74 @@ fn fetch_single_envelope(
     Ok((hash.clone(), env))
 }
 
+fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(bytes.get(i + 1..i + 5)?).ok()?;
+                        let cp = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(cp)?);
+                        i += 4;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            _ => {
+                let s = std::str::from_utf8(&bytes[i..]).ok()?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = json.find(&needle)? + needle.len();
-    let rest = &json[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let (tok, next) = parse_json_string_at(bytes, i)?;
+            let mut j = next;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if tok == key {
+                    let (val, _) = parse_json_string_at(bytes, j)?;
+                    return Some(val);
+                }
+                i = j;
+                continue;
+            }
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
