@@ -40,7 +40,9 @@ max_doubling_ratio = 2.6
 
 [tcb]
 # Source LOC cap (non-blank, non-comment lines) for `glam-kernel`
-kernel_max_loc = 2500
+# (Raised from 2500 -> 3000 after Pre-Phase-5 audit added sound mutual-inductive SCC
+#  strict positivity, universe leveling, borrow/substructural guards, and def_eq congruence.)
+kernel_max_loc = 3000
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
