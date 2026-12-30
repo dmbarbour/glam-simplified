@@ -90,9 +90,12 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 
 ---
 
-## Phase 5 — Scale (100k+ Slots), GC, `glam fuse`, LSP & Distribution
-> **Goal:** Scale `$GLAM_HOME` smoothly to whole-system assemblies and multi-machine workflows. *(Mostly autonomous.)*
+## Phase 5 — Scale (100k+ Slots), Full TCO, GC, `glam fuse`, LSP & Distribution
+> **Goal:** Scale `$GLAM_HOME` and deep pure-`glam` recursion smoothly to whole-system assemblies and multi-machine workflows. *(Mostly autonomous.)*
 
+- **Full Tail-Call Optimization (TCO) & Accumulator-Passing Structural Recursion:**
+  - `O(1)`-stack trampoline TCO in `glam-eval` for `Term::Rec` across tail positions (`:let`, `:if`, `:match`, `:let-pair`, `:borrow`) so deep inductive traversals (100k+ nodes) never overflow the host stack (`0` kernel LOC).
+  - Multi-argument / accumulator-passing structural `:rec` (designated structurally decreasing inductive argument plus arbitrary tail-updated accumulators, keeping non-structural tail loops total via `iterate_until` or well-founded measure proofs).
 - True `O(change)` parent-overlay `ResolvedObject` caching in `glam-db` (benchmarked at 100k+ slots).
 - Mark-and-sweep CAS GC (`glam gc`) walking `envelope.refs` from all `refs` + pinned witnesses (reclaiming anonymous CLI composite specs).
 - `glam push`, PKI-signed bundles & trusted CAs (upgrading `TrustedExternally`).

@@ -34,7 +34,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> cargo test (parallel fast workspace suite)"
 ft0=$(python3 -c 'import time; print(time.monotonic())')
-timeout 30 cargo test --workspace --lib --tests -- --skip stress_test_
+python3 scripts/run_tests.py fast
 ft1=$(python3 -c 'import time; print(time.monotonic())')
 fdur=$(python3 -c "print(f'{$ft1 - $ft0:.4f}')")
 echo "  fast suite: ${fdur}s"
@@ -51,38 +51,7 @@ PLAN_FLAG=()
 if [[ "$FORCE_ALL_STRESS" -eq 1 ]]; then
     PLAN_FLAG=(--all)
 fi
-python3 - "${PLAN_FLAG[@]}" <<'PY'
-import json, subprocess, sys, time
-
-plan_cmd = ["python3", "scripts/metrics.py", "stress-plan"] + sys.argv[1:]
-plan = json.loads(subprocess.check_output(plan_cmd).decode())
-
-# Group due stress tests by (package, target) so each test binary runs its due tests in parallel!
-groups: dict[tuple[str, str], list[dict]] = {}
-for item in plan:
-    if not item["run"]:
-        print(f"  [skip] {item['name']} ({item['reason']}, cone={item['cone_hash'][:12]})")
-    else:
-        groups.setdefault((item["package"], item["target"]), []).append(item)
-
-for (pkg, target), items in groups.items():
-    names = [i["name"] for i in items]
-    print(f"  [run ] {pkg}/{target}: {', '.join(names)} ({items[0]['reason']})")
-    t0 = time.monotonic()
-    cmd = ["timeout", "45", "cargo", "test", "-p", pkg, "--test", target, "--"] + names
-    res = subprocess.run(cmd)
-    if res.returncode != 0:
-        sys.exit(res.returncode)
-    dur = time.monotonic() - t0
-    print(f"  [pass] {pkg}/{target} in {dur:.2f}s")
-    for item in items:
-        subprocess.check_call([
-            "python3", "scripts/metrics.py", "stress-record",
-            "--name", item["name"],
-            "--cone-hash", item["cone_hash"],
-            "--duration-s", f"{dur:.4f}",
-        ])
-PY
+python3 scripts/run_tests.py stress "${PLAN_FLAG[@]}"
 st1=$(python3 -c 'import time; print(time.monotonic())')
 sdur=$(python3 -c "print(f'{$st1 - $st0:.4f}')")
 echo "  stress suite: ${sdur}s"
