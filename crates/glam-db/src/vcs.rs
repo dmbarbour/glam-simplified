@@ -1364,9 +1364,48 @@ impl GlamDb {
             })?;
             match val {
                 Value::Dir(dir) => {
+                    fs::create_dir_all(out_dir)?;
+                    let canon_out = fs::canonicalize(out_dir)?;
+                    let safe_dest = |segs: &[&str]| -> Result<PathBuf, DbError> {
+                        if segs.is_empty() {
+                            return Err(DbError::InvalidInput("empty extract path".into()));
+                        }
+                        let mut cur = canon_out.clone();
+                        for (i, s) in segs.iter().enumerate() {
+                            glam_eval::validate_dir_entry_name(s).map_err(DbError::InvalidInput)?;
+                            cur.push(s);
+                            if cur
+                                .symlink_metadata()
+                                .is_ok_and(|m| m.file_type().is_symlink())
+                            {
+                                return Err(DbError::InvalidInput(format!(
+                                    "refusing to traverse symlink at '{}'",
+                                    cur.display()
+                                )));
+                            }
+                            if i + 1 < segs.len() {
+                                fs::create_dir_all(&cur)?;
+                                let resolved = fs::canonicalize(&cur)?;
+                                if !resolved.starts_with(&canon_out) {
+                                    return Err(DbError::InvalidInput(format!(
+                                        "extract path escapes output directory: '{}'",
+                                        cur.display()
+                                    )));
+                                }
+                            }
+                        }
+                        Ok(cur)
+                    };
+
                     if let Some(rel) = entry_path {
                         let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-                        let Some(Artifact::Blob(blob)) = dir.open_path(&segs) else {
+                        for s in &segs {
+                            glam_eval::validate_dir_entry_name(s).map_err(DbError::InvalidInput)?;
+                        }
+                        let opened = dir.try_open_path(&segs).map_err(|e| {
+                            DbError::InvalidInput(format!("lazy entry '{rel}' eval failed: {e}"))
+                        })?;
+                        let Some(Artifact::Blob(blob)) = opened else {
                             return Err(DbError::InvalidInput(format!(
                                 "lazy entry '{rel}' not found in {}",
                                 out_slot.to_dotted()
@@ -1375,29 +1414,24 @@ impl GlamDb {
                         let bytes = blob.to_bytes();
                         let bh = blob.content_hash();
                         self.backend.put_artifact_blob(bh, project, &bytes)?;
-                        let mut dest = out_dir.to_path_buf();
-                        for s in &segs {
-                            dest.push(s);
-                        }
-                        if let Some(parent) = dest.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
+                        let dest = safe_dest(&segs)?;
                         fs::write(&dest, &bytes)?;
                         written.push(dest);
                         return Ok((bh, written));
                     }
-                    primary_hash = Some(dir.content_hash());
-                    for (segs, blob) in dir.collect_blobs() {
+                    let dir_hash = dir
+                        .try_content_hash()
+                        .map_err(|e| DbError::InvalidInput(format!("lazy Dir hash failed: {e}")))?;
+                    primary_hash = Some(dir_hash);
+                    let blobs = dir.try_collect_blobs().map_err(|e| {
+                        DbError::InvalidInput(format!("lazy Dir extraction failed: {e}"))
+                    })?;
+                    for (segs, blob) in blobs {
+                        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
                         let bytes = blob.to_bytes();
                         self.backend
                             .put_artifact_blob(blob.content_hash(), project, &bytes)?;
-                        let mut dest = out_dir.to_path_buf();
-                        for seg in &segs {
-                            dest.push(seg);
-                        }
-                        if let Some(parent) = dest.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
+                        let dest = safe_dest(&seg_refs)?;
                         fs::write(&dest, &bytes)?;
                         written.push(dest);
                     }

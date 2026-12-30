@@ -530,13 +530,18 @@ impl ObjectEvaluator {
     }
 
     /// Evaluate a concrete slot by `SlotPath`, memoizing its first-order `Value`.
+    ///
+    /// Skips memoizing values that contain a `Dir` (whose lazy thunks capture `Arc<Self>`)
+    /// to prevent strong reference cycles leaking `ObjectEvaluator` (AUD-058).
     pub fn eval_slot(self: &Arc<Self>, path: &SlotPath) -> Result<Value, EvalError> {
         if let Some(cached) = self.memo.read().unwrap().get(path) {
             return Ok(cached.clone());
         }
         let elab = self.resolve_global_eval_term(&path.to_dotted())?;
         let val = self.eval_term(&elab, &[])?;
-        self.memo.write().unwrap().insert(path.clone(), val.clone());
+        if !value_contains_dir(&val) {
+            self.memo.write().unwrap().insert(path.clone(), val.clone());
+        }
         Ok(val)
     }
 
@@ -1240,10 +1245,11 @@ impl ObjectEvaluator {
                         "dir_insert_blob expected Bytes".into(),
                     ));
                 };
-                dir.insert(
+                dir.try_insert(
                     entry_name,
                     LazyArtifact::eager(Artifact::Blob(BlobRope::from_bytes(bytes))),
-                );
+                )
+                .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir)))
             }
             // `dir_insert_dir dir name subdir`
@@ -1259,7 +1265,8 @@ impl ObjectEvaluator {
                         "dir_insert_dir expected sub Dir".into(),
                     ));
                 };
-                dir.insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)));
+                dir.try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
+                    .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir)))
             }
             // `dir_insert_lazy_blob dir name lazy_bytes` — evaluates ONLY when opened!
@@ -1280,15 +1287,21 @@ impl ObjectEvaluator {
                     ));
                 };
                 let me = Arc::clone(self);
-                dir.insert(
+                dir.try_insert(
                     entry_name,
-                    LazyArtifact::lazy(move || {
+                    LazyArtifact::lazy_fallible(move || {
                         match me.eval_term(&handle.expr, &handle.env_data) {
-                            Ok(Value::Bytes(bytes)) => Artifact::Blob(BlobRope::from_bytes(bytes)),
-                            _ => Artifact::Blob(BlobRope::from_bytes(Vec::new())),
+                            Ok(Value::Bytes(bytes)) => {
+                                Ok(Artifact::Blob(BlobRope::from_bytes(bytes)))
+                            }
+                            Ok(other) => Err(format!(
+                                "lazy Dir entry expected Bytes, evaluated to {other}"
+                            )),
+                            Err(e) => Err(e.to_string()),
                         }
                     }),
-                );
+                )
+                .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir)))
             }
             // `dir_tabulate_lazy n f` — builds an `O(N)` lazy Merkle `Dir` with ZERO forced thunks!
@@ -1321,17 +1334,21 @@ impl ObjectEvaluator {
                         ));
                     };
                     let me = Arc::clone(self);
-                    dir.insert(
+                    dir.try_insert(
                         entry_name,
-                        LazyArtifact::lazy(move || {
+                        LazyArtifact::lazy_fallible(move || {
                             match me.eval_term(&handle.expr, &handle.env_data) {
                                 Ok(Value::Bytes(bytes)) => {
-                                    Artifact::Blob(BlobRope::from_bytes(bytes))
+                                    Ok(Artifact::Blob(BlobRope::from_bytes(bytes)))
                                 }
-                                _ => Artifact::Blob(BlobRope::from_bytes(Vec::new())),
+                                Ok(other) => Err(format!(
+                                    "lazy Dir entry expected Bytes, evaluated to {other}"
+                                )),
+                                Err(e) => Err(e.to_string()),
                             }
                         }),
-                    );
+                    )
+                    .map_err(EvalError::PrimOpError)?;
                 }
                 Ok(Some(Value::Dir(dir)))
             }
@@ -1568,6 +1585,19 @@ impl ObjectEvaluator {
             out.extend(p?);
         }
         Ok((out, total))
+    }
+}
+
+/// True iff `val` transitively holds a `Value::Dir` (whose lazy thunks may capture `Arc<ObjectEvaluator>`).
+fn value_contains_dir(val: &Value) -> bool {
+    match val {
+        Value::Dir(_) => true,
+        Value::Pair(a, b) => value_contains_dir(a) || value_contains_dir(b),
+        Value::Record(fs) => fs.iter().any(|(_, v)| value_contains_dir(v)),
+        Value::Data { fields, .. } => fields.iter().any(value_contains_dir),
+        Value::Array(ArrayBuf::Generic(xs)) => xs.iter().any(value_contains_dir),
+        Value::Lazy(lh) => lh.env_data.iter().any(value_contains_dir),
+        _ => false,
     }
 }
 

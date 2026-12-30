@@ -13,7 +13,7 @@ pub mod value;
 
 pub use algebra::{ArgMin, CommutativeMonoid, JoinSemilattice, Monoid, PoolEntry, WriteOncePool};
 pub use arena::{ArenaStats, ArenaTracker};
-pub use artifact::{Artifact, BlobRope, Dir, LazyArtifact};
+pub use artifact::{Artifact, BlobRope, Dir, LazyArtifact, validate_dir_entry_name};
 pub use asm::{FragmentBuf, FragmentItem, LabelId, LayoutError, LinkedBinary, layout_and_relax};
 pub use builder::{LinearBuilder, par_emit, reduce_balanced};
 pub use eval::{EvalConfig, EvalError, ObjectEvaluator, eval_prim_value, std_eval_env};
@@ -758,6 +758,127 @@ mod tests {
                 .eval_slot(&SlotPath::single("loop_sum"))
                 .unwrap_err(),
             EvalError::StepBudgetExhausted(5)
+        );
+    }
+
+    #[test]
+    fn audit_e1_dir_traversal_fallible_lazy_cycle_pool_and_rope() {
+        use std::sync::Arc;
+
+        // AUD-059: WriteOncePool JoinSemilattice laws (idempotence + associativity + ensure order)!
+        let mut p1 = WriteOncePool::new();
+        p1.ensure(1u64, 20u64);
+        p1.ensure(1u64, 10u64);
+        let mut p2 = WriteOncePool::new();
+        p2.ensure(1u64, 10u64);
+        p2.ensure(1u64, 20u64);
+        assert_eq!(
+            p1, p2,
+            "AUD-059a: WriteOncePool::ensure must produce canonical sorted Conflict order"
+        );
+        let idemp = p1.clone().combine(p1.clone());
+        assert_eq!(
+            idemp, p1,
+            "AUD-059b: WriteOncePool::combine must be idempotent on Conflict(10, 20)"
+        );
+        let mut p_val = WriteOncePool::new();
+        p_val.ensure(1u64, 10u64);
+        assert_eq!(
+            p1.clone().combine(p_val),
+            p1,
+            "AUD-059c: Conflict(10, 20) ⊔ Value(10) must stay Conflict(10, 20), not Conflict(10, 10)"
+        );
+
+        // AUD-060: BlobRope::read_slice must not overflow on `offset + usize::MAX`
+        let rope = BlobRope::from_bytes(b"hello".to_vec());
+        assert_eq!(rope.read_slice(2, usize::MAX), b"llo");
+        let short_lazy = BlobRope::lazy(4, || b"hi".to_vec());
+        assert_eq!(
+            short_lazy.content_hash(),
+            BlobRope::from_bytes(short_lazy.to_bytes()).content_hash(),
+            "AUD-060: LazyLeaf content_hash must equal hash of its materialized bytes"
+        );
+
+        // AUD-058: Evaluating a lazy Dir slot must NOT leak ObjectEvaluator via Arc reference cycle!
+        let mut store = glam_obj::SpecStore::new();
+        let tx = glam_obj::parse_tx_sexpr(
+            "(:tx
+               (:introduce root : :Dir
+                 = (:dir-insert-lazy-blob :dir-empty \"a.bin\" (:lazy #x\"deadbeef\"))))",
+        )
+        .unwrap();
+        let sh = store.insert(glam_obj::SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let res = glam_obj::resolve_object(&mut store, sh).unwrap();
+        let weak_ev = {
+            let ev = ObjectEvaluator::new(res, EvalConfig::default());
+            let w = Arc::downgrade(&ev);
+            let _val = ev.eval_slot(&glam_obj::SlotPath::single("root")).unwrap();
+            w
+        };
+        assert!(
+            weak_ev.upgrade().is_none(),
+            "AUD-058: ObjectEvaluator must NOT leak via Arc reference cycle after evaluating lazy Dir"
+        );
+
+        // AUD-056: Dir entry validation must reject traversal/empty/control names!
+        let mut d = Dir::new();
+        for bad_name in ["", ".", "..", "../pwn", "a/b", "a\\b", "a\0b"] {
+            assert!(
+                d.try_insert(
+                    bad_name,
+                    LazyArtifact::eager(Artifact::Blob(BlobRope::Empty))
+                )
+                .is_err(),
+                "AUD-056: Dir::try_insert must reject unsafe name {bad_name:?}"
+            );
+        }
+        let tx_trav = glam_obj::parse_tx_sexpr(
+            "(:tx (:introduce bad : :Dir = (:dir-insert-blob :dir-empty \"../escape\" #x\"41\")))",
+        )
+        .unwrap();
+        let sh_trav = store.insert(glam_obj::SpecNode {
+            parents: tx_trav.delta.add_parents,
+            clauses: tx_trav.delta.clauses,
+        });
+        let res_trav = glam_obj::resolve_object(&mut store, sh_trav).unwrap();
+        let ev_trav = ObjectEvaluator::new(res_trav, EvalConfig::default());
+        assert!(
+            ev_trav
+                .eval_slot(&glam_obj::SlotPath::single("bad"))
+                .is_err(),
+            "AUD-056: dir_insert_blob with '../escape' must return EvalError"
+        );
+
+        // AUD-057: Fallible LazyArtifact must propagate StepBudgetExhausted instead of returning 0-byte blob!
+        let tx_budget = glam_obj::parse_tx_sexpr(
+            "(:tx
+               (:introduce root : :Dir
+                 = (:dir-insert-lazy-blob :dir-empty \"fail.bin\"
+                     (:lazy (:bytes.concat #x\"01\" (:bytes.concat #x\"02\" (:bytes.concat #x\"03\" #x\"04\")))))))",
+        )
+        .unwrap();
+        let sh_b = store.insert(glam_obj::SpecNode {
+            parents: tx_budget.delta.add_parents,
+            clauses: tx_budget.delta.clauses,
+        });
+        let res_b = glam_obj::resolve_object(&mut store, sh_b).unwrap();
+        let ev_b = ObjectEvaluator::new(
+            res_b,
+            EvalConfig {
+                max_steps: 6,
+                ..Default::default()
+            },
+        );
+        let Value::Dir(lazy_dir) = ev_b.eval_slot(&glam_obj::SlotPath::single("root")).unwrap()
+        else {
+            panic!("expected Dir");
+        };
+        assert!(
+            lazy_dir.try_open_path(&["fail.bin"]).is_err(),
+            "AUD-057: exhausted step budget in lazy Dir thunk MUST return Err, not silent empty blob!"
         );
     }
 }

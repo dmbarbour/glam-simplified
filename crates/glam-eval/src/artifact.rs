@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glam_hash::ArtifactHash;
 
@@ -14,18 +14,31 @@ use crate::algebra::Monoid;
 
 type LazyChunkFn = Arc<dyn Fn() -> Arc<[u8]> + Send + Sync>;
 
+/// Validate a single `Dir` entry name against path traversal, empty names,
+/// separators, and control characters (`AUD-056`).
+pub fn validate_dir_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("invalid Dir entry name '{name}'"));
+    }
+    if name.contains('/') || name.contains('\\') || name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "Dir entry name '{name}' contains forbidden separator or control character"
+        ));
+    }
+    Ok(())
+}
+
 /// Lazy persistent Merkle rope of raw bytes (`O(log N)` slicing, zero-copy concat).
 #[derive(Clone)]
 pub enum BlobRope {
     Empty,
     Leaf {
         bytes: Arc<[u8]>,
-        hash: ArtifactHash,
     },
     /// Deferred leaf whose generator only runs when a read overlaps this slice.
     LazyLeaf {
         len: usize,
-        cache: Arc<OnceLock<(Arc<[u8]>, ArtifactHash)>>,
+        cache: Arc<OnceLock<Arc<[u8]>>>,
         thunk: LazyChunkFn,
     },
     Concat {
@@ -44,10 +57,8 @@ impl BlobRope {
         if bytes.is_empty() {
             return BlobRope::Empty;
         }
-        let hash = hash_leaf(&bytes);
         BlobRope::Leaf {
             bytes: Arc::from(bytes),
-            hash,
         }
     }
 
@@ -72,7 +83,10 @@ impl BlobRope {
             (BlobRope::Empty, _) => right,
             (_, BlobRope::Empty) => left,
             _ => {
-                let len = left.len() + right.len();
+                let len = left
+                    .len()
+                    .checked_add(right.len())
+                    .expect("BlobRope byte length overflow");
                 BlobRope::Concat {
                     left: Arc::new(left),
                     right: Arc::new(right),
@@ -126,23 +140,37 @@ impl BlobRope {
         out
     }
 
+    fn force_lazy_leaf<'a>(
+        len: usize,
+        cache: &'a OnceLock<Arc<[u8]>>,
+        thunk: &LazyChunkFn,
+    ) -> &'a Arc<[u8]> {
+        cache.get_or_init(|| {
+            let raw = thunk();
+            if raw.len() == len {
+                raw
+            } else {
+                // Guarantee `len() == to_bytes().len() == stream_raw()` length (AUD-060).
+                let mut fixed = raw.to_vec();
+                fixed.resize(len, 0);
+                Arc::from(fixed)
+            }
+        })
+    }
+
     fn read_into(&self, offset: usize, count: usize, out: &mut Vec<u8>) {
         if count == 0 || offset >= self.len() {
             return;
         }
         match self {
             BlobRope::Empty => {}
-            BlobRope::Leaf { bytes, .. } => {
-                let end = (offset + count).min(bytes.len());
+            BlobRope::Leaf { bytes } => {
+                let end = offset.saturating_add(count).min(bytes.len());
                 out.extend_from_slice(&bytes[offset..end]);
             }
-            BlobRope::LazyLeaf { cache, thunk, .. } => {
-                let (bytes, _) = cache.get_or_init(|| {
-                    let b = thunk();
-                    let h = hash_leaf(&b);
-                    (b, h)
-                });
-                let end = (offset + count).min(bytes.len());
+            BlobRope::LazyLeaf { len, cache, thunk } => {
+                let bytes = Self::force_lazy_leaf(*len, cache, thunk);
+                let end = offset.saturating_add(count).min(bytes.len());
                 out.extend_from_slice(&bytes[offset..end]);
             }
             BlobRope::Concat { left, right, .. } => {
@@ -180,13 +208,9 @@ impl BlobRope {
     fn stream_raw(&self, hasher: &mut glam_hash::blake3::Blake3Hasher) {
         match self {
             BlobRope::Empty => {}
-            BlobRope::Leaf { bytes, .. } => hasher.update(bytes),
-            BlobRope::LazyLeaf { cache, thunk, .. } => {
-                let (bytes, _) = cache.get_or_init(|| {
-                    let b = thunk();
-                    let lh = hash_leaf(&b);
-                    (b, lh)
-                });
+            BlobRope::Leaf { bytes } => hasher.update(bytes),
+            BlobRope::LazyLeaf { len, cache, thunk } => {
+                let bytes = Self::force_lazy_leaf(*len, cache, thunk);
                 hasher.update(bytes);
             }
             BlobRope::Concat { left, right, .. } => {
@@ -207,12 +231,6 @@ impl Monoid for BlobRope {
     }
 }
 
-fn hash_leaf(bytes: &[u8]) -> ArtifactHash {
-    ArtifactHash::from_digest(glam_hash::Digest::from_bytes(glam_hash::blake3::hash(
-        bytes,
-    )))
-}
-
 /// Primitive output artifact node: either a lazy `BlobRope` or a lazy `Dir`.
 #[derive(Clone)]
 pub enum Artifact {
@@ -220,37 +238,76 @@ pub enum Artifact {
     Dir(Dir),
 }
 
-type LazyArtifactFn = Arc<dyn Fn() -> Artifact + Send + Sync>;
+type LazyArtifactFn = Box<dyn FnOnce() -> Result<Artifact, String> + Send + Sync>;
+
+struct LazyArtifactInner {
+    cache: OnceLock<Result<Artifact, String>>,
+    thunk: Mutex<Option<LazyArtifactFn>>,
+}
 
 /// Deferred entry inside a `Dir`—only evaluated when that path is opened/extracted!
+///
+/// Propagates evaluation errors explicitly (never caching silent 0-byte blobs on failure, AUD-057)
+/// and drops its closure immediately upon forcing to release captured state.
 #[derive(Clone)]
 pub struct LazyArtifact {
-    cache: Arc<OnceLock<Artifact>>,
-    thunk: LazyArtifactFn,
+    inner: Arc<LazyArtifactInner>,
 }
 
 impl LazyArtifact {
     pub fn eager(art: Artifact) -> Self {
-        let cache = Arc::new(OnceLock::new());
-        let _ = cache.set(art);
+        let cache = OnceLock::new();
+        let _ = cache.set(Ok(art));
         Self {
-            cache,
-            thunk: Arc::new(|| Artifact::Blob(BlobRope::Empty)),
+            inner: Arc::new(LazyArtifactInner {
+                cache,
+                thunk: Mutex::new(None),
+            }),
         }
     }
 
     pub fn lazy<F>(generator: F) -> Self
     where
-        F: Fn() -> Artifact + Send + Sync + 'static,
+        F: FnOnce() -> Artifact + Send + Sync + 'static,
+    {
+        Self::lazy_fallible(move || Ok(generator()))
+    }
+
+    pub fn lazy_fallible<F>(generator: F) -> Self
+    where
+        F: FnOnce() -> Result<Artifact, String> + Send + Sync + 'static,
     {
         Self {
-            cache: Arc::new(OnceLock::new()),
-            thunk: Arc::new(generator),
+            inner: Arc::new(LazyArtifactInner {
+                cache: OnceLock::new(),
+                thunk: Mutex::new(Some(Box::new(generator))),
+            }),
+        }
+    }
+
+    /// Force this entry, propagating any evaluation error rather than fabricating empty bytes (AUD-057).
+    pub fn try_get(&self) -> Result<&Artifact, String> {
+        let res = self.inner.cache.get_or_init(|| {
+            let thunk = self
+                .inner
+                .thunk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            match thunk {
+                Some(f) => f(),
+                None => Err("lazy artifact thunk missing".into()),
+            }
+        });
+        match res {
+            Ok(a) => Ok(a),
+            Err(e) => Err(e.clone()),
         }
     }
 
     pub fn get(&self) -> &Artifact {
-        self.cache.get_or_init(|| (self.thunk)())
+        self.try_get()
+            .expect("LazyArtifact evaluation failed (use try_get for fallible lazy thunks)")
     }
 }
 
@@ -265,8 +322,21 @@ impl Dir {
         Self::default()
     }
 
+    /// Insert an entry after validating `name` against path traversal and control chars (AUD-056).
+    pub fn try_insert(
+        &mut self,
+        name: impl Into<String>,
+        entry: LazyArtifact,
+    ) -> Result<(), String> {
+        let name = name.into();
+        validate_dir_entry_name(&name)?;
+        self.entries.insert(name, entry);
+        Ok(())
+    }
+
     pub fn insert(&mut self, name: impl Into<String>, entry: LazyArtifact) {
-        self.entries.insert(name.into(), entry);
+        self.try_insert(name, entry)
+            .expect("Dir::insert called with invalid entry name");
     }
 
     pub fn len(&self) -> usize {
@@ -282,21 +352,31 @@ impl Dir {
         self.entries.keys().map(String::as_str)
     }
 
-    /// Lazily resolve a path like `&["bin", "fn_0042"]`, evaluating ONLY entries along that path.
-    pub fn open_path(&self, path: &[&str]) -> Option<Artifact> {
-        let (&first, rest) = path.split_first()?;
-        let entry = self.entries.get(first)?.get();
+    /// Lazily resolve `path`, propagating any lazy-thunk evaluation error explicitly (AUD-057).
+    pub fn try_open_path(&self, path: &[&str]) -> Result<Option<Artifact>, String> {
+        let Some((&first, rest)) = path.split_first() else {
+            return Ok(None);
+        };
+        let Some(lazy_entry) = self.entries.get(first) else {
+            return Ok(None);
+        };
+        let entry = lazy_entry.try_get()?;
         if rest.is_empty() {
-            return Some(entry.clone());
+            return Ok(Some(entry.clone()));
         }
         match entry {
-            Artifact::Dir(sub) => sub.open_path(rest),
-            Artifact::Blob(_) => None,
+            Artifact::Dir(sub) => sub.try_open_path(rest),
+            Artifact::Blob(_) => Ok(None),
         }
     }
 
-    /// Deterministic BLAKE3-256 `ArtifactHash` of this directory tree.
-    pub fn content_hash(&self) -> ArtifactHash {
+    /// Lazily resolve a path like `&["bin", "fn_0042"]`, evaluating ONLY entries along that path.
+    pub fn open_path(&self, path: &[&str]) -> Option<Artifact> {
+        self.try_open_path(path).ok().flatten()
+    }
+
+    /// Deterministic BLAKE3-256 `ArtifactHash` of this directory tree (propagating thunk errors).
+    pub fn try_content_hash(&self) -> Result<ArtifactHash, String> {
         let mut hasher = glam_hash::blake3::Blake3Hasher::new();
         hasher.update(ArtifactHash::DOMAIN_TAG);
         hasher.update(&[1u8]); // Dir discriminator
@@ -304,31 +384,67 @@ impl Dir {
         for (name, entry) in &self.entries {
             hasher.update(&(name.len() as u64).to_le_bytes());
             hasher.update(name.as_bytes());
-            hasher.update(entry.get().content_hash().digest().as_bytes());
+            hasher.update(entry.try_get()?.try_content_hash()?.digest().as_bytes());
         }
-        ArtifactHash::from_digest(glam_hash::Digest::from_bytes(hasher.finalize()))
+        Ok(ArtifactHash::from_digest(glam_hash::Digest::from_bytes(
+            hasher.finalize(),
+        )))
+    }
+
+    /// Deterministic BLAKE3-256 `ArtifactHash` of this directory tree.
+    pub fn content_hash(&self) -> ArtifactHash {
+        match self.try_content_hash() {
+            Ok(h) => h,
+            Err(err) => {
+                // Distinguish failed dirs deterministically from valid blobs/dirs in infallible contexts.
+                let mut hasher = glam_hash::blake3::Blake3Hasher::new();
+                hasher.update(ArtifactHash::DOMAIN_TAG);
+                hasher.update(&[0xFFu8]);
+                hasher.update(err.as_bytes());
+                ArtifactHash::from_digest(glam_hash::Digest::from_bytes(hasher.finalize()))
+            }
+        }
+    }
+
+    /// Recursively collect all `(path_segments, BlobRope)` leaves in sorted order, propagating errors.
+    pub fn try_collect_blobs(&self) -> Result<Vec<(Vec<String>, BlobRope)>, String> {
+        let mut out = Vec::new();
+        self.try_collect_blobs_rec(&mut Vec::new(), &mut out)?;
+        Ok(out)
+    }
+
+    fn try_collect_blobs_rec(
+        &self,
+        prefix: &mut Vec<String>,
+        out: &mut Vec<(Vec<String>, BlobRope)>,
+    ) -> Result<(), String> {
+        for (name, entry) in &self.entries {
+            validate_dir_entry_name(name)?;
+            prefix.push(name.clone());
+            match entry.try_get()? {
+                Artifact::Blob(b) => out.push((prefix.clone(), b.clone())),
+                Artifact::Dir(sub) => sub.try_collect_blobs_rec(prefix, out)?,
+            }
+            prefix.pop();
+        }
+        Ok(())
     }
 
     /// Recursively collect all `(path_segments, BlobRope)` leaves in sorted order.
     pub fn collect_blobs(&self) -> Vec<(Vec<String>, BlobRope)> {
-        let mut out = Vec::new();
-        self.collect_blobs_rec(&mut Vec::new(), &mut out);
-        out
-    }
-
-    fn collect_blobs_rec(&self, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, BlobRope)>) {
-        for (name, entry) in &self.entries {
-            prefix.push(name.clone());
-            match entry.get() {
-                Artifact::Blob(b) => out.push((prefix.clone(), b.clone())),
-                Artifact::Dir(sub) => sub.collect_blobs_rec(prefix, out),
-            }
-            prefix.pop();
-        }
+        self.try_collect_blobs()
+            .expect("Dir::collect_blobs failed (use try_collect_blobs for fallible lazy thunks)")
     }
 }
 
 impl Artifact {
+    pub fn try_content_hash(&self) -> Result<ArtifactHash, String> {
+        match self {
+            Artifact::Blob(b) => Ok(b.content_hash()),
+            Artifact::Dir(d) => d.try_content_hash(),
+        }
+    }
+
     pub fn content_hash(&self) -> ArtifactHash {
         match self {
             Artifact::Blob(b) => b.content_hash(),
@@ -359,7 +475,7 @@ impl fmt::Debug for Artifact {
 
 impl fmt::Debug for LazyArtifact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(val) = self.cache.get() {
+        if let Some(val) = self.inner.cache.get() {
             f.debug_tuple("LazyArtifact::Forced").field(val).finish()
         } else {
             write!(f, "LazyArtifact::Pending")
