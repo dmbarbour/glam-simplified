@@ -1038,4 +1038,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&home_atomic);
     }
+
+    #[test]
+    fn audit_o1_wire_pred_depth_and_iterative_dag_traversal() {
+        use glam_hash::{CasEnvelope, HashAlg, NodeKind, WireWriter};
+        use glam_obj::{
+            ClauseKind, ParentEdge, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+        };
+
+        // AUD-037b: 600-deep nested Pred::Not witness envelope must return MaxDepthExceeded (no stack overflow)
+        let mut w = WireWriter::new();
+        w.write_str("deep_pred").write_u32(0); // name, 0 assumptions
+        for _ in 0..600 {
+            w.write_u8(10); // Pred::Not
+        }
+        w.write_u8(0); // Pred::True
+        w.write_raw(&[0u8; 32]); // claimed_goal
+        w.write_str("b").write_str("t");
+        let deep_wit = CasEnvelope::new(
+            NodeKind::Witness,
+            HashAlg::Blake3_256,
+            vec![],
+            w.into_bytes(),
+        );
+        assert!(
+            matches!(
+                codec::unpack_witness_envelope(&deep_wit),
+                Err(DbError::Hash(glam_hash::HashError::MaxDepthExceeded(_)))
+            ),
+            "AUD-037b: deeply nested Pred wire payload must fail cleanly with MaxDepthExceeded"
+        );
+
+        // AUD-037c: 1500-deep spec DAG chain must traverse iteratively without stack overflow
+        let home = temp_home("audit_o1_deep_dag");
+        let db = GlamDb::open(&home).expect("open");
+        let mut store = SpecStore::new();
+        let mut cur = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("s0"),
+            ClauseKind::Introduce {
+                contract: glam_kernel::Term::u64_ty(),
+                body: SlotBody::term(glam_kernel::Term::u64_val(0), vec![]),
+            },
+        )));
+        for i in 1..=1500usize {
+            cur = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(cur))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single(format!("s{i}")),
+                        ClauseKind::Introduce {
+                            contract: glam_kernel::Term::u64_ty(),
+                            body: SlotBody::term(glam_kernel::Term::u64_val(i as u64), vec![]),
+                        },
+                    )),
+            );
+        }
+        let root_cas = db
+            .put_spec_tree(&store, cur)
+            .expect("iterative put_spec_tree");
+        let (hydrated, _) = db.hydrate_spec_store(&root_cas).expect("iterative hydrate");
+        assert!(hydrated.len() == 1501);
+        let topo = db
+            .collect_closure_topo(std::slice::from_ref(&root_cas), false)
+            .expect("iterative collect_closure_topo");
+        assert_eq!(topo.len(), 1501);
+        assert_eq!(topo.last().unwrap().content_hash(), root_cas);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

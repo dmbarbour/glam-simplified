@@ -9,13 +9,58 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash};
+use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash, WireWriter};
 use glam_kernel::{CtorDecl, Env, Usage, check, type_resource_mode};
 
 use crate::ObjError;
+use crate::envelope::write_term;
 use crate::path::SlotPath;
 use crate::resolve::{ResolvedObject, ResolvedSlot, elaborate_layers, resolve_object};
 use crate::spec::{ReadDep, SpecStore};
+
+/// Deterministic cryptographic fingerprint of a kernel `Env` (all decls + inductives)
+/// so `CheckCache` never returns stale hits across distinct `base_env`s (AUD-034).
+fn hash_base_env(env: &Env) -> Digest {
+    let mut w = WireWriter::new();
+    let decls: Vec<_> = env.iter_decls().collect();
+    w.write_u32(decls.len() as u32);
+    for (name, decl) in decls {
+        w.write_str(name);
+        write_term(&mut w, &decl.ty);
+        match &decl.body {
+            None => {
+                w.write_u8(0);
+            }
+            Some(body) => {
+                w.write_u8(1);
+                write_term(&mut w, body);
+            }
+        }
+    }
+    let inds: Vec<_> = env.iter_inductives().collect();
+    w.write_u32(inds.len() as u32);
+    for (name, ind) in inds {
+        w.write_str(name)
+            .write_u8(ind.mode.tag())
+            .write_u32(ind.level);
+        w.write_u32(ind.params.len() as u32);
+        for (u, pty) in &ind.params {
+            w.write_u8(u.tag());
+            write_term(&mut w, pty);
+        }
+        w.write_u32(ind.ctors.len() as u32);
+        for ctor in &ind.ctors {
+            w.write_str(&ctor.name).write_u32(ctor.fields.len() as u32);
+            for (u, fty) in &ctor.fields {
+                w.write_u8(u.tag());
+                write_term(&mut w, fty);
+            }
+        }
+    }
+    let mut h = CanonicalHasher::new(b"glam:base-env:v1");
+    h.write_bytes(w.as_slice());
+    h.finish()
+}
 
 /// Persistent/in-memory derived cache of verified per-layer `FactHash`es.
 #[derive(Clone, Debug, Default)]
@@ -147,6 +192,7 @@ fn check_resolved(
     let _ = pre_mode_env.register_inductive_group(pre_group);
 
     let mut ind_group = Vec::new();
+    let mut schema_worklist: Vec<String> = Vec::new();
     for (path, slot) in &obj.slots {
         match slot {
             ResolvedSlot::DataDecl {
@@ -160,6 +206,16 @@ fn check_resolved(
                 data_digest_h
                     .write_path(&path.0)
                     .write_digest(interface_hash.digest());
+                let mut refs = BTreeSet::new();
+                for (_, pty) in params {
+                    crate::infer::collect_term_globals(pty, &mut refs);
+                }
+                for c in ctors {
+                    for (_, fty) in &c.fields {
+                        crate::infer::collect_term_globals(fty, &mut refs);
+                    }
+                }
+                schema_worklist.extend(refs);
                 ind_group.push((path.to_dotted(), params.clone(), ctors.clone(), *mode));
             }
             ResolvedSlot::StructDecl {
@@ -173,9 +229,11 @@ fn check_resolved(
                 data_digest_h
                     .write_path(&path.0)
                     .write_digest(interface_hash.digest());
+                let mut refs = BTreeSet::new();
                 let ctor_fields: Vec<(Usage, _)> = fields
                     .iter()
                     .map(|(_, fty)| {
+                        crate::infer::collect_term_globals(fty, &mut refs);
                         let u = if type_resource_mode(&pre_mode_env, fty).is_substructural() {
                             Usage::One
                         } else {
@@ -184,6 +242,7 @@ fn check_resolved(
                         (u, fty.clone())
                     })
                     .collect();
+                schema_worklist.extend(refs);
                 ind_group.push((
                     path.to_dotted(),
                     Vec::new(),
@@ -197,6 +256,48 @@ fn check_resolved(
             _ => {}
         }
     }
+    // Fold transitively referenced `:alias` bodies into `data_digest` so editing an alias
+    // used by any `:data` or nominal `:struct` invalidates dependent cache keys (AUD-035).
+    if has_data {
+        let mut seen_schema_refs: BTreeSet<String> = BTreeSet::new();
+        let mut alias_refs: BTreeSet<SlotPath> = BTreeSet::new();
+        while let Some(g) = schema_worklist.pop() {
+            if !seen_schema_refs.insert(g.clone()) {
+                continue;
+            }
+            let gsp = SlotPath::from_dotted(&g);
+            if let Some(ResolvedSlot::Term {
+                contract, layers, ..
+            }) = obj.slots.get(&gsp)
+                && crate::infer::is_type_alias_contract(contract)
+            {
+                alias_refs.insert(gsp);
+                let mut next = BTreeSet::new();
+                crate::infer::collect_term_globals(contract, &mut next);
+                for l in layers {
+                    crate::infer::collect_term_globals(&l.term, &mut next);
+                }
+                schema_worklist.extend(next);
+            } else if let Some(ResolvedSlot::StructDecl { fields, .. }) = obj.slots.get(&gsp) {
+                let mut next = BTreeSet::new();
+                for (_, fty) in fields {
+                    crate::infer::collect_term_globals(fty, &mut next);
+                }
+                schema_worklist.extend(next);
+            }
+        }
+        data_digest_h.write_usize(alias_refs.len());
+        for ap in alias_refs {
+            if let Some(slot) = obj.slots.get(&ap) {
+                data_digest_h
+                    .write_path(&ap.0)
+                    .write_digest(slot.interface_hash().digest());
+                if let Some(ih) = slot.impl_hash() {
+                    data_digest_h.write_digest(ih.digest());
+                }
+            }
+        }
+    }
     schema_env
         .register_inductive_group(ind_group)
         .map_err(|(name, err)| ObjError::KernelCheckFailed {
@@ -205,6 +306,7 @@ fn check_resolved(
         })?;
     env_with_data.copy_inductives_from(&schema_env);
     let data_digest = has_data.then(|| data_digest_h.finish());
+    let base_env_digest = hash_base_env(base_env);
 
     for (path, slot) in &obj.slots {
         match slot {
@@ -214,7 +316,8 @@ fn check_resolved(
             ResolvedSlot::Term { layers, .. } => {
                 for (idx, layer) in layers.iter().enumerate() {
                     let mut fh = FactHash::hasher();
-                    fh.write_digest(layer.interface_hash.digest())
+                    fh.write_digest(base_env_digest)
+                        .write_digest(layer.interface_hash.digest())
                         .write_digest(layer.impl_hash.digest());
                     if let Some(dd) = data_digest {
                         fh.write_digest(dd);

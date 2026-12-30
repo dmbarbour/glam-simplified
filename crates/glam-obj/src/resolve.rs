@@ -494,6 +494,18 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         .filter(|(_, pt)| crate::infer::is_type_alias_contract(&pt.contract))
         .map(|(p, _)| p.clone())
         .collect();
+    let alias_body_globals: BTreeMap<SlotPath, BTreeSet<String>> = type_aliases
+        .iter()
+        .map(|ap| {
+            let mut g = BTreeSet::new();
+            if let Some(pt) = resolved_terms.get(ap) {
+                for l in &pt.layers {
+                    crate::infer::collect_term_globals(&l.term, &mut g);
+                }
+            }
+            (ap.clone(), g)
+        })
+        .collect();
 
     // Precompute lowered contracts of all abstract and term slots so callers referencing
     // a slot whose contract mentions a type alias automatically pull in `ReadDep::Impl(alias)`.
@@ -569,42 +581,63 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     norm_deps.push(ReadDep::Interface { depth: 0, path: bp });
                 }
             }
-            // Also pull in any type aliases exposed by lowering `:struct` / `:data` schemas
-            // into `layer.contract` / `layer.term`, OR mentioned in any referenced slot's contract!
-            let mut mentioned = BTreeSet::new();
-            crate::infer::collect_term_globals(&layer.contract, &mut mentioned);
-            crate::infer::collect_term_globals(&layer.term, &mut mentioned);
+            // Also pull in any type aliases (and schemas) transitively exposed by lowering
+            // `:struct` / `:data` schemas or `:ctor` references into `layer.contract` / `layer.term`,
+            // OR mentioned in any referenced slot's contract (AUD-035)!
+            let mut worklist: Vec<String> = Vec::new();
+            let mut initial = BTreeSet::new();
+            crate::infer::collect_term_globals(&layer.contract, &mut initial);
+            crate::infer::collect_term_globals(&layer.term, &mut initial);
             for d in &norm_deps {
                 if let Some(dep_ct) = lowered_contracts.get(d.path()) {
-                    crate::infer::collect_term_globals(dep_ct, &mut mentioned);
+                    crate::infer::collect_term_globals(dep_ct, &mut initial);
                 }
             }
-            for g in mentioned {
+            worklist.extend(initial);
+            let mut seen_globals: BTreeSet<String> = BTreeSet::new();
+            while let Some(g) = worklist.pop() {
+                if !seen_globals.insert(g.clone()) {
+                    continue;
+                }
                 let gsp = SlotPath::from_dotted(&g);
                 if type_aliases.contains(&gsp) {
                     norm_deps.push(ReadDep::Impl {
                         depth: 0,
+                        path: gsp.clone(),
+                    });
+                    if let Some(alias_ct) = lowered_contracts.get(&gsp) {
+                        let mut next = BTreeSet::new();
+                        crate::infer::collect_term_globals(alias_ct, &mut next);
+                        worklist.extend(next);
+                    }
+                    if let Some(ag) = alias_body_globals.get(&gsp) {
+                        worklist.extend(ag.iter().cloned());
+                    }
+                } else if let Some(dinfo) = lowered_data.get(&gsp) {
+                    norm_deps.push(ReadDep::Interface {
+                        depth: 0,
                         path: gsp,
                     });
-                } else if let Some(dinfo) = lowered_data.get(&gsp) {
-                    let mut dglobals = BTreeSet::new();
+                    let mut next = BTreeSet::new();
                     for (_, pty) in &dinfo.params {
-                        crate::infer::collect_term_globals(pty, &mut dglobals);
+                        crate::infer::collect_term_globals(pty, &mut next);
                     }
                     for c in &dinfo.ctors {
                         for (_, fty) in &c.fields {
-                            crate::infer::collect_term_globals(fty, &mut dglobals);
+                            crate::infer::collect_term_globals(fty, &mut next);
                         }
                     }
-                    for dg in dglobals {
-                        let dgsp = SlotPath::from_dotted(&dg);
-                        if type_aliases.contains(&dgsp) {
-                            norm_deps.push(ReadDep::Impl {
-                                depth: 0,
-                                path: dgsp,
-                            });
-                        }
+                    worklist.extend(next);
+                } else if let Some(sinfo) = lowered_structs.get(&gsp) {
+                    norm_deps.push(ReadDep::Interface {
+                        depth: 0,
+                        path: gsp,
+                    });
+                    let mut next = BTreeSet::new();
+                    for (_, fty) in &sinfo.fields {
+                        crate::infer::collect_term_globals(fty, &mut next);
                     }
+                    worklist.extend(next);
                 }
             }
             norm_deps.sort();

@@ -20,6 +20,29 @@ use crate::ObjError;
 use crate::path::{EdgeMap, PathMap, SlotPath};
 use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta, SpecNode};
 
+/// Hard recursion cap on untrusted wire AST decoding to prevent stack-overflow DoS (AUD-037).
+pub const MAX_WIRE_DEPTH: usize = 256;
+/// Hard nesting cap on recursive `ClauseKind::Extend(SpecDelta)` decoding.
+pub const MAX_DELTA_DEPTH: usize = 32;
+
+#[inline]
+fn encode_ctor_idx(idx: usize) -> u32 {
+    if idx == usize::MAX {
+        u32::MAX
+    } else {
+        idx.min((u32::MAX - 1) as usize) as u32
+    }
+}
+
+#[inline]
+fn decode_ctor_idx(raw: u32) -> usize {
+    if raw == u32::MAX {
+        usize::MAX
+    } else {
+        raw as usize
+    }
+}
+
 /// Deduplicating table mapping outbound `ContentHash` dependencies to compact `RefIdx(u32)`.
 #[derive(Default)]
 pub struct RefTable {
@@ -534,7 +557,7 @@ pub fn write_term(w: &mut WireWriter, t: &Term) {
         } => {
             w.write_u8(35)
                 .write_str(data_name)
-                .write_u32(*ctor_idx as u32)
+                .write_u32(encode_ctor_idx(*ctor_idx))
                 .write_u32(type_args.len() as u32);
             for a in type_args {
                 write_term(w, a);
@@ -554,7 +577,7 @@ pub fn write_term(w: &mut WireWriter, t: &Term) {
             write_term(w, ret_ty);
             w.write_u32(arms.len() as u32);
             for arm in arms {
-                w.write_u32(arm.ctor_idx as u32)
+                w.write_u32(encode_ctor_idx(arm.ctor_idx))
                     .write_u32(arm.field_count as u32);
                 write_term(w, &arm.body);
             }
@@ -589,188 +612,535 @@ pub fn write_term(w: &mut WireWriter, t: &Term) {
     }
 }
 
+enum TermFrame {
+    Unary(u8),
+    Proj,
+    Binary {
+        tag: u8,
+        usage: Usage,
+        first: Option<Term>,
+    },
+    Ternary {
+        tag: u8,
+        usage: Usage,
+        args: Vec<Term>,
+    },
+    PrimOp {
+        op: PrimOp,
+        total: usize,
+        args: Vec<Term>,
+    },
+    DataTy {
+        name: String,
+        total: usize,
+        args: Vec<Term>,
+    },
+    Record {
+        is_val: bool,
+        total: usize,
+        cur_name: String,
+        fields: Vec<(String, Term)>,
+    },
+    Ctor {
+        data_name: String,
+        ctor_idx: usize,
+        tlen: usize,
+        flen: usize,
+        type_args: Vec<Term>,
+        fields: Vec<Term>,
+    },
+    Match {
+        scrutinee: Option<Term>,
+        ret_ty: Option<Term>,
+        total_arms: usize,
+        cur_arm: Option<(usize, usize)>,
+        arms: Vec<MatchArm>,
+    },
+}
+
+/// Iteratively decode a `Term` from `WireReader` using an explicit heap frame stack
+/// (`O(1)` call stack regardless of nesting, hard depth cap `MAX_WIRE_DEPTH`).
 pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
-    let tag = r.read_u8().map_err(ObjError::WireDecode)?;
-    Ok(match tag {
-        0 => Term::Type(r.read_u32().map_err(ObjError::WireDecode)?),
-        1 => Term::Prop,
-        2 => Term::Var(r.read_u32().map_err(ObjError::WireDecode)? as usize),
-        3 => Term::Global(r.read_str().map_err(ObjError::WireDecode)?),
-        4 => Term::Pi {
-            mult: read_usage(r)?,
-            param_ty: Box::new(read_term(r)?),
-            body_ty: Box::new(read_term(r)?),
-        },
-        5 => Term::Lam {
-            mult: read_usage(r)?,
-            param_ty: Box::new(read_term(r)?),
-            body: Box::new(read_term(r)?),
-        },
-        6 => Term::App {
-            fun: Box::new(read_term(r)?),
-            arg: Box::new(read_term(r)?),
-        },
-        7 => Term::Let {
-            mult: read_usage(r)?,
-            ty: Box::new(read_term(r)?),
-            val: Box::new(read_term(r)?),
-            body: Box::new(read_term(r)?),
-        },
-        8 => Term::Sigma {
-            fst_mult: read_usage(r)?,
-            fst_ty: Box::new(read_term(r)?),
-            snd_ty: Box::new(read_term(r)?),
-        },
-        9 => Term::Pair {
-            fst_mult: read_usage(r)?,
-            fst: Box::new(read_term(r)?),
-            snd: Box::new(read_term(r)?),
-            sigma_ty: Box::new(read_term(r)?),
-        },
-        10 => Term::LetPair {
-            pair: Box::new(read_term(r)?),
-            body: Box::new(read_term(r)?),
-        },
-        11 => Term::UnitTy,
-        12 => Term::UnitVal,
-        13 => Term::BoolTy,
-        14 => Term::BoolVal(r.read_bool().map_err(ObjError::WireDecode)?),
-        15 => Term::If {
-            cond: Box::new(read_term(r)?),
-            then_br: Box::new(read_term(r)?),
-            else_br: Box::new(read_term(r)?),
-        },
-        16 => Term::IntTy(read_int_kind(r)?),
-        17 => Term::IntVal(
-            read_int_kind(r)?,
-            r.read_u64().map_err(ObjError::WireDecode)?,
-        ),
-        18 => Term::Eq {
-            ty: Box::new(read_term(r)?),
-            lhs: Box::new(read_term(r)?),
-            rhs: Box::new(read_term(r)?),
-        },
-        19 => Term::Refl {
-            ty: Box::new(read_term(r)?),
-            val: Box::new(read_term(r)?),
-        },
-        20 => Term::StrTy,
-        21 => Term::StrVal(r.read_str().map_err(ObjError::WireDecode)?),
-        22 => Term::BytesTy,
-        23 => {
-            let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            Term::BytesVal(r.read_exact(len).map_err(ObjError::WireDecode)?.to_vec())
-        }
-        24 => {
-            let op = read_prim_op(r)?;
-            let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let mut args = Vec::with_capacity(len.min(16));
-            for _ in 0..len {
-                args.push(read_term(r)?);
-            }
-            Term::PrimOp { op, args }
-        }
-        25 => {
-            let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let mut fields = Vec::with_capacity(len.min(64));
-            for _ in 0..len {
-                fields.push((r.read_str().map_err(ObjError::WireDecode)?, read_term(r)?));
-            }
-            Term::RecordTy(fields)
-        }
-        26 => {
-            let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let mut fields = Vec::with_capacity(len.min(64));
-            for _ in 0..len {
-                fields.push((r.read_str().map_err(ObjError::WireDecode)?, read_term(r)?));
-            }
-            Term::RecordVal(fields)
-        }
-        27 => Term::Proj {
-            expr: Box::new(read_term(r)?),
-            field: r.read_str().map_err(ObjError::WireDecode)?,
-        },
-        28 => Term::ArrayTy {
-            len: Box::new(read_term(r)?),
-            elem_ty: Box::new(read_term(r)?),
-        },
-        29 => Term::LazyTy(Box::new(read_term(r)?)),
-        30 => Term::LazyVal(Box::new(read_term(r)?)),
-        31 => Term::Force(Box::new(read_term(r)?)),
-        32 => Term::IsFlat(Box::new(read_term(r)?)),
-        33 => Term::FlatProof(Box::new(read_term(r)?)),
-        34 => {
-            let name = r.read_str().map_err(ObjError::WireDecode)?;
-            let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let mut args = Vec::with_capacity(len.min(16));
-            for _ in 0..len {
-                args.push(read_term(r)?);
-            }
-            Term::DataTy { name, args }
-        }
-        35 => {
-            let data_name = r.read_str().map_err(ObjError::WireDecode)?;
-            let ctor_idx = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let tlen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let mut type_args = Vec::with_capacity(tlen.min(16));
-            for _ in 0..tlen {
-                type_args.push(read_term(r)?);
-            }
-            let flen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let mut fields = Vec::with_capacity(flen.min(64));
-            for _ in 0..flen {
-                fields.push(read_term(r)?);
-            }
-            Term::Ctor {
-                data_name,
-                ctor_idx,
-                type_args,
-                fields,
-            }
-        }
-        36 => {
-            let scrutinee = Box::new(read_term(r)?);
-            let ret_ty = Box::new(read_term(r)?);
-            let alen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-            let mut arms = Vec::with_capacity(alen.min(64));
-            for _ in 0..alen {
-                let ctor_idx = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-                let field_count = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-                let body = read_term(r)?;
-                arms.push(MatchArm {
-                    ctor_idx,
-                    field_count,
-                    body,
-                });
-            }
-            Term::Match {
-                scrutinee,
-                ret_ty,
-                arms,
-            }
-        }
-        37 => Term::Rec {
-            mult: read_usage(r)?,
-            arg_ty: Box::new(read_term(r)?),
-            ret_ty: Box::new(read_term(r)?),
-            body: Box::new(read_term(r)?),
-        },
-        38 => Term::BorrowTy(Box::new(read_term(r)?)),
-        39 => Term::Borrow {
-            target: Box::new(read_term(r)?),
-            obs: Box::new(read_term(r)?),
-            cont: Box::new(read_term(r)?),
-        },
-        40 => Term::TryAlt {
-            primary: Box::new(read_term(r)?),
-            fallback: Box::new(read_term(r)?),
-        },
-        other => {
-            return Err(ObjError::WireDecode(HashError::InvalidWireTag(
-                "Term", other,
+    let mut frames: Vec<TermFrame> = Vec::new();
+    'decode: loop {
+        if frames.len() >= MAX_WIRE_DEPTH {
+            return Err(ObjError::WireDecode(HashError::MaxDepthExceeded(
+                MAX_WIRE_DEPTH,
             )));
         }
-    })
+        let tag = r.read_u8().map_err(ObjError::WireDecode)?;
+        let mut completed: Term = match tag {
+            0 => Term::Type(r.read_u32().map_err(ObjError::WireDecode)?),
+            1 => Term::Prop,
+            2 => Term::Var(r.read_u32().map_err(ObjError::WireDecode)? as usize),
+            3 => Term::Global(r.read_str().map_err(ObjError::WireDecode)?),
+            4 | 5 | 8 => {
+                let usage = read_usage(r)?;
+                frames.push(TermFrame::Binary {
+                    tag,
+                    usage,
+                    first: None,
+                });
+                continue 'decode;
+            }
+            6 | 10 | 19 | 28 | 40 => {
+                frames.push(TermFrame::Binary {
+                    tag,
+                    usage: Usage::Many,
+                    first: None,
+                });
+                continue 'decode;
+            }
+            7 | 9 | 37 => {
+                let usage = read_usage(r)?;
+                frames.push(TermFrame::Ternary {
+                    tag,
+                    usage,
+                    args: Vec::with_capacity(3),
+                });
+                continue 'decode;
+            }
+            11 => Term::UnitTy,
+            12 => Term::UnitVal,
+            13 => Term::BoolTy,
+            14 => Term::BoolVal(r.read_bool().map_err(ObjError::WireDecode)?),
+            15 | 18 | 39 => {
+                frames.push(TermFrame::Ternary {
+                    tag,
+                    usage: Usage::Many,
+                    args: Vec::with_capacity(3),
+                });
+                continue 'decode;
+            }
+            16 => Term::IntTy(read_int_kind(r)?),
+            17 => Term::IntVal(
+                read_int_kind(r)?,
+                r.read_u64().map_err(ObjError::WireDecode)?,
+            ),
+            20 => Term::StrTy,
+            21 => Term::StrVal(r.read_str().map_err(ObjError::WireDecode)?),
+            22 => Term::BytesTy,
+            23 => {
+                let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                Term::BytesVal(r.read_exact(len).map_err(ObjError::WireDecode)?.to_vec())
+            }
+            24 => {
+                let op = read_prim_op(r)?;
+                let total = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                if total == 0 {
+                    Term::PrimOp {
+                        op,
+                        args: Vec::new(),
+                    }
+                } else {
+                    frames.push(TermFrame::PrimOp {
+                        op,
+                        total,
+                        args: Vec::with_capacity(total.min(16)),
+                    });
+                    continue 'decode;
+                }
+            }
+            25 | 26 => {
+                let is_val = tag == 26;
+                let total = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                if total == 0 {
+                    if is_val {
+                        Term::RecordVal(Vec::new())
+                    } else {
+                        Term::RecordTy(Vec::new())
+                    }
+                } else {
+                    let cur_name = r.read_str().map_err(ObjError::WireDecode)?;
+                    frames.push(TermFrame::Record {
+                        is_val,
+                        total,
+                        cur_name,
+                        fields: Vec::with_capacity(total.min(64)),
+                    });
+                    continue 'decode;
+                }
+            }
+            27 => {
+                frames.push(TermFrame::Proj);
+                continue 'decode;
+            }
+            29 | 30 | 31 | 32 | 33 | 38 => {
+                frames.push(TermFrame::Unary(tag));
+                continue 'decode;
+            }
+            34 => {
+                let name = r.read_str().map_err(ObjError::WireDecode)?;
+                let total = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                if total == 0 {
+                    Term::DataTy {
+                        name,
+                        args: Vec::new(),
+                    }
+                } else {
+                    frames.push(TermFrame::DataTy {
+                        name,
+                        total,
+                        args: Vec::with_capacity(total.min(16)),
+                    });
+                    continue 'decode;
+                }
+            }
+            35 => {
+                let data_name = r.read_str().map_err(ObjError::WireDecode)?;
+                let ctor_idx = decode_ctor_idx(r.read_u32().map_err(ObjError::WireDecode)?);
+                let tlen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                if tlen > 0 {
+                    frames.push(TermFrame::Ctor {
+                        data_name,
+                        ctor_idx,
+                        tlen,
+                        flen: usize::MAX, // read after type_args finish
+                        type_args: Vec::with_capacity(tlen.min(16)),
+                        fields: Vec::new(),
+                    });
+                    continue 'decode;
+                }
+                let flen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                if flen == 0 {
+                    Term::Ctor {
+                        data_name,
+                        ctor_idx,
+                        type_args: Vec::new(),
+                        fields: Vec::new(),
+                    }
+                } else {
+                    frames.push(TermFrame::Ctor {
+                        data_name,
+                        ctor_idx,
+                        tlen: 0,
+                        flen,
+                        type_args: Vec::new(),
+                        fields: Vec::with_capacity(flen.min(64)),
+                    });
+                    continue 'decode;
+                }
+            }
+            36 => {
+                frames.push(TermFrame::Match {
+                    scrutinee: None,
+                    ret_ty: None,
+                    total_arms: 0,
+                    cur_arm: None,
+                    arms: Vec::new(),
+                });
+                continue 'decode;
+            }
+            other => {
+                return Err(ObjError::WireDecode(HashError::InvalidWireTag(
+                    "Term", other,
+                )));
+            }
+        };
+
+        // Deliver `completed` upward through finished parent frames.
+        while let Some(frame) = frames.pop() {
+            completed = match frame {
+                TermFrame::Unary(29) => Term::LazyTy(Box::new(completed)),
+                TermFrame::Unary(30) => Term::LazyVal(Box::new(completed)),
+                TermFrame::Unary(31) => Term::Force(Box::new(completed)),
+                TermFrame::Unary(32) => Term::IsFlat(Box::new(completed)),
+                TermFrame::Unary(33) => Term::FlatProof(Box::new(completed)),
+                TermFrame::Unary(38) => Term::BorrowTy(Box::new(completed)),
+                TermFrame::Unary(_) => unreachable!(),
+                TermFrame::Proj => {
+                    let field = r.read_str().map_err(ObjError::WireDecode)?;
+                    Term::Proj {
+                        expr: Box::new(completed),
+                        field,
+                    }
+                }
+                TermFrame::Binary {
+                    tag,
+                    usage,
+                    first: None,
+                } => {
+                    frames.push(TermFrame::Binary {
+                        tag,
+                        usage,
+                        first: Some(completed),
+                    });
+                    continue 'decode;
+                }
+                TermFrame::Binary {
+                    tag,
+                    usage,
+                    first: Some(a),
+                } => match tag {
+                    4 => Term::Pi {
+                        mult: usage,
+                        param_ty: Box::new(a),
+                        body_ty: Box::new(completed),
+                    },
+                    5 => Term::Lam {
+                        mult: usage,
+                        param_ty: Box::new(a),
+                        body: Box::new(completed),
+                    },
+                    6 => Term::App {
+                        fun: Box::new(a),
+                        arg: Box::new(completed),
+                    },
+                    8 => Term::Sigma {
+                        fst_mult: usage,
+                        fst_ty: Box::new(a),
+                        snd_ty: Box::new(completed),
+                    },
+                    10 => Term::LetPair {
+                        pair: Box::new(a),
+                        body: Box::new(completed),
+                    },
+                    19 => Term::Refl {
+                        ty: Box::new(a),
+                        val: Box::new(completed),
+                    },
+                    28 => Term::ArrayTy {
+                        len: Box::new(a),
+                        elem_ty: Box::new(completed),
+                    },
+                    40 => Term::TryAlt {
+                        primary: Box::new(a),
+                        fallback: Box::new(completed),
+                    },
+                    _ => unreachable!(),
+                },
+                TermFrame::Ternary {
+                    tag,
+                    usage,
+                    mut args,
+                } => {
+                    args.push(completed);
+                    if args.len() < 3 {
+                        frames.push(TermFrame::Ternary { tag, usage, args });
+                        continue 'decode;
+                    }
+                    let mut it = args.into_iter();
+                    let a = it.next().unwrap();
+                    let b = it.next().unwrap();
+                    let c = it.next().unwrap();
+                    match tag {
+                        7 => Term::Let {
+                            mult: usage,
+                            ty: Box::new(a),
+                            val: Box::new(b),
+                            body: Box::new(c),
+                        },
+                        9 => Term::Pair {
+                            fst_mult: usage,
+                            fst: Box::new(a),
+                            snd: Box::new(b),
+                            sigma_ty: Box::new(c),
+                        },
+                        15 => Term::If {
+                            cond: Box::new(a),
+                            then_br: Box::new(b),
+                            else_br: Box::new(c),
+                        },
+                        18 => Term::Eq {
+                            ty: Box::new(a),
+                            lhs: Box::new(b),
+                            rhs: Box::new(c),
+                        },
+                        37 => Term::Rec {
+                            mult: usage,
+                            arg_ty: Box::new(a),
+                            ret_ty: Box::new(b),
+                            body: Box::new(c),
+                        },
+                        39 => Term::Borrow {
+                            target: Box::new(a),
+                            obs: Box::new(b),
+                            cont: Box::new(c),
+                        },
+                        _ => unreachable!(),
+                    }
+                }
+                TermFrame::PrimOp {
+                    op,
+                    total,
+                    mut args,
+                } => {
+                    args.push(completed);
+                    if args.len() < total {
+                        frames.push(TermFrame::PrimOp { op, total, args });
+                        continue 'decode;
+                    }
+                    Term::PrimOp { op, args }
+                }
+                TermFrame::DataTy {
+                    name,
+                    total,
+                    mut args,
+                } => {
+                    args.push(completed);
+                    if args.len() < total {
+                        frames.push(TermFrame::DataTy { name, total, args });
+                        continue 'decode;
+                    }
+                    Term::DataTy { name, args }
+                }
+                TermFrame::Record {
+                    is_val,
+                    total,
+                    cur_name,
+                    mut fields,
+                } => {
+                    fields.push((cur_name, completed));
+                    if fields.len() < total {
+                        let next_name = r.read_str().map_err(ObjError::WireDecode)?;
+                        frames.push(TermFrame::Record {
+                            is_val,
+                            total,
+                            cur_name: next_name,
+                            fields,
+                        });
+                        continue 'decode;
+                    }
+                    if is_val {
+                        Term::RecordVal(fields)
+                    } else {
+                        Term::RecordTy(fields)
+                    }
+                }
+                TermFrame::Ctor {
+                    data_name,
+                    ctor_idx,
+                    tlen,
+                    mut flen,
+                    mut type_args,
+                    mut fields,
+                } => {
+                    if type_args.len() < tlen {
+                        type_args.push(completed);
+                        if type_args.len() < tlen {
+                            frames.push(TermFrame::Ctor {
+                                data_name,
+                                ctor_idx,
+                                tlen,
+                                flen,
+                                type_args,
+                                fields,
+                            });
+                            continue 'decode;
+                        }
+                        // Just finished reading `type_args`; now read `flen`.
+                        flen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                        if flen == 0 {
+                            Term::Ctor {
+                                data_name,
+                                ctor_idx,
+                                type_args,
+                                fields,
+                            }
+                        } else {
+                            fields.reserve(flen.min(64));
+                            frames.push(TermFrame::Ctor {
+                                data_name,
+                                ctor_idx,
+                                tlen,
+                                flen,
+                                type_args,
+                                fields,
+                            });
+                            continue 'decode;
+                        }
+                    } else {
+                        fields.push(completed);
+                        if fields.len() < flen {
+                            frames.push(TermFrame::Ctor {
+                                data_name,
+                                ctor_idx,
+                                tlen,
+                                flen,
+                                type_args,
+                                fields,
+                            });
+                            continue 'decode;
+                        }
+                        Term::Ctor {
+                            data_name,
+                            ctor_idx,
+                            type_args,
+                            fields,
+                        }
+                    }
+                }
+                TermFrame::Match {
+                    scrutinee,
+                    ret_ty,
+                    total_arms,
+                    cur_arm,
+                    mut arms,
+                } => match (scrutinee, ret_ty) {
+                    (None, _) => {
+                        frames.push(TermFrame::Match {
+                            scrutinee: Some(completed),
+                            ret_ty: None,
+                            total_arms,
+                            cur_arm,
+                            arms,
+                        });
+                        continue 'decode;
+                    }
+                    (Some(scrut), None) => {
+                        let total_arms = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                        if total_arms == 0 {
+                            Term::Match {
+                                scrutinee: Box::new(scrut),
+                                ret_ty: Box::new(completed),
+                                arms,
+                            }
+                        } else {
+                            arms.reserve(total_arms.min(64));
+                            let ctor_idx =
+                                decode_ctor_idx(r.read_u32().map_err(ObjError::WireDecode)?);
+                            let field_count = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                            frames.push(TermFrame::Match {
+                                scrutinee: Some(scrut),
+                                ret_ty: Some(completed),
+                                total_arms,
+                                cur_arm: Some((ctor_idx, field_count)),
+                                arms,
+                            });
+                            continue 'decode;
+                        }
+                    }
+                    (Some(scrut), Some(rty)) => {
+                        let (ctor_idx, field_count) = cur_arm.unwrap();
+                        arms.push(MatchArm {
+                            ctor_idx,
+                            field_count,
+                            body: completed,
+                        });
+                        if arms.len() < total_arms {
+                            let next_ctor =
+                                decode_ctor_idx(r.read_u32().map_err(ObjError::WireDecode)?);
+                            let next_fc = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                            frames.push(TermFrame::Match {
+                                scrutinee: Some(scrut),
+                                ret_ty: Some(rty),
+                                total_arms,
+                                cur_arm: Some((next_ctor, next_fc)),
+                                arms,
+                            });
+                            continue 'decode;
+                        }
+                        Term::Match {
+                            scrutinee: Box::new(scrut),
+                            ret_ty: Box::new(rty),
+                            arms,
+                        }
+                    }
+                },
+            };
+        }
+        return Ok(completed);
+    }
 }
 
 fn write_opt_term(w: &mut WireWriter, t: Option<&Term>) {
@@ -1027,6 +1397,19 @@ pub fn read_spec_delta(
     r: &mut WireReader<'_>,
     refs: &[ContentHash],
 ) -> Result<SpecDelta, ObjError> {
+    read_spec_delta_depth(r, refs, 0)
+}
+
+fn read_spec_delta_depth(
+    r: &mut WireReader<'_>,
+    refs: &[ContentHash],
+    depth: usize,
+) -> Result<SpecDelta, ObjError> {
+    if depth >= MAX_DELTA_DEPTH {
+        return Err(ObjError::WireDecode(HashError::MaxDepthExceeded(
+            MAX_DELTA_DEPTH,
+        )));
+    }
     let add_len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
     let mut add_parents = Vec::with_capacity(add_len.min(64));
     for _ in 0..add_len {
@@ -1057,7 +1440,7 @@ pub fn read_spec_delta(
     let cl_len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
     let mut clauses = Vec::with_capacity(cl_len.min(256));
     for _ in 0..cl_len {
-        clauses.push(read_slot_clause(r, refs)?);
+        clauses.push(read_slot_clause_depth(r, refs, depth + 1)?);
     }
     Ok(SpecDelta {
         add_parents,
@@ -1112,7 +1495,16 @@ fn write_slot_clause(w: &mut WireWriter, refs: &mut RefTable, clause: &SlotClaus
     }
 }
 
-fn read_slot_clause(r: &mut WireReader<'_>, refs: &[ContentHash]) -> Result<SlotClause, ObjError> {
+fn read_slot_clause_depth(
+    r: &mut WireReader<'_>,
+    refs: &[ContentHash],
+    depth: usize,
+) -> Result<SlotClause, ObjError> {
+    if depth >= MAX_DELTA_DEPTH {
+        return Err(ObjError::WireDecode(HashError::MaxDepthExceeded(
+            MAX_DELTA_DEPTH,
+        )));
+    }
     let path = read_slot_path(r)?;
     let kind = match r.read_u8().map_err(ObjError::WireDecode)? {
         0 => ClauseKind::Abstract {
@@ -1137,7 +1529,7 @@ fn read_slot_clause(r: &mut WireReader<'_>, refs: &[ContentHash]) -> Result<Slot
                 uses_prior,
             }
         }
-        4 => ClauseKind::Extend(read_spec_delta(r, refs)?),
+        4 => ClauseKind::Extend(read_spec_delta_depth(r, refs, depth + 1)?),
         5 => ClauseKind::Replace {
             contract: read_term(r)?,
             body: read_slot_body(r)?,
@@ -1186,7 +1578,7 @@ pub fn unpack_spec_envelope(env: &CasEnvelope) -> Result<SpecNode, ObjError> {
     let clen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
     let mut clauses = Vec::with_capacity(clen.min(512));
     for _ in 0..clen {
-        clauses.push(read_slot_clause(&mut r, &env.refs)?);
+        clauses.push(read_slot_clause_depth(&mut r, &env.refs, 0)?);
     }
     if !r.is_eof() {
         return Err(ObjError::WireDecode(HashError::TrailingBytes(

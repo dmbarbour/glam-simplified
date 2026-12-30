@@ -1474,6 +1474,23 @@ pub(crate) fn collect_term_globals(term: &Term, out: &mut BTreeSet<String>) {
                 collect_term_globals(a, out);
             }
         }
+        Term::Ctor {
+            data_name,
+            type_args,
+            fields,
+            ..
+        } => {
+            let base = data_name
+                .split_once("::")
+                .map_or(data_name.as_str(), |(d, _)| d);
+            out.insert(base.to_string());
+            for a in type_args {
+                collect_term_globals(a, out);
+            }
+            for f in fields {
+                collect_term_globals(f, out);
+            }
+        }
         _ => {
             let _ = term.try_visit_children(&mut |_, c| {
                 collect_term_globals(c, out);

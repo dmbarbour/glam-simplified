@@ -78,6 +78,12 @@ impl Env {
     pub fn get_inductive(&self, name: &str) -> Option<&InductiveDecl> {
         self.inductives.get(name)
     }
+    pub fn iter_decls(&self) -> impl Iterator<Item = (&str, &Decl)> {
+        self.decls.iter().map(|(k, v)| (k.as_str(), v))
+    }
+    pub fn iter_inductives(&self) -> impl Iterator<Item = (&str, &InductiveDecl)> {
+        self.inductives.iter().map(|(k, v)| (k.as_str(), v))
+    }
     pub fn register_inductive(
         &mut self,
         name: impl Into<String>,
