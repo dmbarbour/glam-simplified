@@ -53,11 +53,13 @@ fn main() {
                 .map(|_| ())
                 .map_err(|(n, r)| format!("{n}: {r}"))
         }),
-        LawMutant::new("infinite_loop_mutant", law_hash, "m4_loop", || {
-            loop {
-                std::thread::sleep(Duration::from_millis(5));
+        LawMutant::new_cancellable("infinite_loop_mutant", law_hash, "m4_loop", |cancel| {
+            while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
             }
-        }),
+            Ok(())
+        })
+        .with_allow_timeout(true),
     ];
     let mut mut_cache = MutationCache::new();
     let mut_report = run_law_mutations(mutants, &mut mut_cache, Duration::from_millis(30));

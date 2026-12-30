@@ -1178,18 +1178,31 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
         }
     }
 
-    // Substitute direct `Sym(k) == rhs` equalities from assumptions into `goal` (one pass).
+    // Substitute direct `Sym(k) == rhs` equalities from assumptions into `goal` (one pass),
+    // enforcing a hard AST node budget (`MAX_SUBST_NODES`) so chained equalities cannot cause
+    // `O(2^N)` OOM blowup before Tier 2 Bit-Blaster runs (`R2-S4-06`).
+    const MAX_SUBST_NODES: usize = 4096;
     let mut rewritten_goal = goal.clone();
+    let mut cur_nodes = pred_node_count(&rewritten_goal);
     for a in assumps {
-        match a {
-            Pred::Eq(SymExpr::Sym(k), rhs) if !mentions_sym(rhs, k) => {
-                rewritten_goal = rewritten_goal.subst_sym(k, rhs);
-            }
-            Pred::Eq(lhs, SymExpr::Sym(k)) if !mentions_sym(lhs, k) => {
-                rewritten_goal = rewritten_goal.subst_sym(k, lhs);
-            }
-            _ => {}
+        let (k, rhs) = match a {
+            Pred::Eq(SymExpr::Sym(k), rhs) if !mentions_sym(rhs, k) => (k, rhs),
+            Pred::Eq(lhs, SymExpr::Sym(k)) if !mentions_sym(lhs, k) => (k, lhs),
+            _ => continue,
+        };
+        let occ = count_sym_pred(&rewritten_goal, k);
+        if occ == 0 {
+            continue;
         }
+        let rhs_nodes = expr_node_count(rhs);
+        let projected = cur_nodes.saturating_add(occ.saturating_mul(rhs_nodes));
+        if projected > MAX_SUBST_NODES {
+            return Err(format!(
+                "symbolic substitution exceeded AST node budget ({projected} > {MAX_SUBST_NODES}); escalate to Tier 2"
+            ));
+        }
+        rewritten_goal = rewritten_goal.subst_sym(k, rhs);
+        cur_nodes = pred_node_count(&rewritten_goal);
     }
 
     match &rewritten_goal {
@@ -1424,6 +1437,102 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
                 simp.to_smt2()
             ))
         }
+    }
+}
+
+fn expr_node_count(e: &SymExpr) -> usize {
+    match e {
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => 1usize
+            .saturating_add(expr_node_count(a))
+            .saturating_add(expr_node_count(b)),
+        SymExpr::Select(m, a) => 1usize
+            .saturating_add(mem_node_count(m))
+            .saturating_add(expr_node_count(a)),
+        _ => 1,
+    }
+}
+
+fn mem_node_count(m: &SymMem) -> usize {
+    match m {
+        SymMem::Init(_) => 1,
+        SymMem::Store(inner, a, v) => 1usize
+            .saturating_add(mem_node_count(inner))
+            .saturating_add(expr_node_count(a))
+            .saturating_add(expr_node_count(v)),
+    }
+}
+
+fn pred_node_count(p: &Pred) -> usize {
+    match p {
+        Pred::True | Pred::False => 1,
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => 1usize
+            .saturating_add(expr_node_count(a))
+            .saturating_add(expr_node_count(b)),
+        Pred::Aligned(a, _) => 1usize.saturating_add(expr_node_count(a)),
+        Pred::Not(sub) => 1usize.saturating_add(pred_node_count(sub)),
+        Pred::Implies(a, b) => 1usize
+            .saturating_add(pred_node_count(a))
+            .saturating_add(pred_node_count(b)),
+        Pred::And(ps) | Pred::Or(ps) => ps
+            .iter()
+            .fold(1usize, |acc, sub| acc.saturating_add(pred_node_count(sub))),
+    }
+}
+
+fn count_sym_expr(e: &SymExpr, target: &str) -> usize {
+    match e {
+        SymExpr::Sym(s) => usize::from(s == target),
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => count_sym_expr(a, target).saturating_add(count_sym_expr(b, target)),
+        SymExpr::Select(m, a) => count_sym_mem(m, target).saturating_add(count_sym_expr(a, target)),
+        _ => 0,
+    }
+}
+
+fn count_sym_mem(m: &SymMem, target: &str) -> usize {
+    match m {
+        SymMem::Init(_) => 0,
+        SymMem::Store(inner, a, v) => count_sym_mem(inner, target)
+            .saturating_add(count_sym_expr(a, target))
+            .saturating_add(count_sym_expr(v, target)),
+    }
+}
+
+fn count_sym_pred(p: &Pred, target: &str) -> usize {
+    match p {
+        Pred::True | Pred::False => 0,
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => count_sym_expr(a, target).saturating_add(count_sym_expr(b, target)),
+        Pred::Aligned(a, _) => count_sym_expr(a, target),
+        Pred::Not(sub) => count_sym_pred(sub, target),
+        Pred::Implies(a, b) => count_sym_pred(a, target).saturating_add(count_sym_pred(b, target)),
+        Pred::And(ps) | Pred::Or(ps) => ps.iter().fold(0usize, |acc, sub| {
+            acc.saturating_add(count_sym_pred(sub, target))
+        }),
     }
 }
 

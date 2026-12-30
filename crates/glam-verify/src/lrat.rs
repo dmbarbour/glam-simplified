@@ -193,7 +193,7 @@ impl LratProof {
 }
 
 /// Hard upper bound on CNF/LRAT variable IDs to prevent OOM DoS from untrusted witnesses.
-const MAX_LRAT_VAR: usize = 2_000_000;
+pub const MAX_LRAT_VAR: usize = 2_000_000;
 
 fn validate_lrat_lit(lit: i32, ctx: &str) -> Result<(), String> {
     if lit == 0 || lit == i32::MIN {
@@ -317,9 +317,16 @@ impl ClauseDb {
     }
 
     #[inline]
+    fn dense_idx(&self, id: u64) -> Option<usize> {
+        usize::try_from(id)
+            .ok()
+            .filter(|&idx| idx < self.dense.len())
+    }
+
+    #[inline]
     fn contains(&self, id: u64) -> bool {
-        if (id as usize) < self.dense.len() {
-            self.dense[id as usize].is_some()
+        if let Some(idx) = self.dense_idx(id) {
+            self.dense[idx].is_some()
         } else {
             self.sparse.contains_key(&id)
         }
@@ -327,8 +334,8 @@ impl ClauseDb {
 
     #[inline]
     fn get(&self, id: u64) -> Option<&[i32]> {
-        if (id as usize) < self.dense.len() {
-            self.dense[id as usize].as_deref()
+        if let Some(idx) = self.dense_idx(id) {
+            self.dense[idx].as_deref()
         } else {
             self.sparse.get(&id).map(Vec::as_slice)
         }
@@ -337,11 +344,34 @@ impl ClauseDb {
     #[inline]
     fn insert(&mut self, id: u64, cl: Vec<i32>) {
         // Avoid sparse-ID memory amplification: only grow `dense` contiguously up to DENSE_LIMIT.
+        // Whenever `dense` grows past keys already stored in `sparse`, eagerly migrate them into
+        // `dense` so `dense` and `sparse` stay strictly disjoint (`R2-S4-05`).
         let max_dense_grow = (self.dense.len() as u64).saturating_add(4096).max(4096);
-        if id < DENSE_LIMIT && id <= max_dense_grow {
-            let idx = id as usize;
+        if id < DENSE_LIMIT
+            && id <= max_dense_grow
+            && let Ok(idx) = usize::try_from(id)
+        {
             if idx >= self.dense.len() {
+                let old_len = self.dense.len();
                 self.dense.resize(idx + 1, None);
+                if !self.sparse.is_empty() {
+                    let new_len = self.dense.len();
+                    let to_migrate: Vec<u64> = self
+                        .sparse
+                        .keys()
+                        .copied()
+                        .filter(|&k| {
+                            usize::try_from(k)
+                                .ok()
+                                .is_some_and(|ki| ki >= old_len && ki < new_len)
+                        })
+                        .collect();
+                    for k in to_migrate {
+                        if let Some(moved) = self.sparse.remove(&k) {
+                            self.dense[k as usize] = Some(moved);
+                        }
+                    }
+                }
             }
             self.dense[idx] = Some(cl);
         } else {
@@ -351,8 +381,8 @@ impl ClauseDb {
 
     #[inline]
     fn remove(&mut self, id: u64) {
-        if (id as usize) < self.dense.len() {
-            self.dense[id as usize] = None;
+        if let Some(idx) = self.dense_idx(id) {
+            self.dense[idx] = None;
         } else {
             self.sparse.remove(&id);
         }
@@ -468,6 +498,12 @@ pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckS
                         &hints[neg_start..],
                         pivot,
                         *id,
+                    )?;
+                    stats.rat_steps += 1;
+                } else if let Some(&pivot) = lits.first() {
+                    // Pure-literal / all-blocked RAT step with zero negative hints (`R2-S4-Low2`).
+                    verify_rat_groups(&db, &mut assign, lits, rup_hints, &[], pivot, *id).map_err(
+                        |e| format!("LRAT clause {id}: RUP failed and RAT fallback failed ({e})"),
                     )?;
                     stats.rat_steps += 1;
                 } else {

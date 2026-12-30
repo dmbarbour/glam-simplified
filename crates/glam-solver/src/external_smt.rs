@@ -175,7 +175,9 @@ impl ExternalSmtRunner {
             }
         };
 
-        let _ = stdin_thread.join();
+        let stdin_res = stdin_thread
+            .join()
+            .map_err(|_| "stdin writer thread panicked".to_string())?;
         let stdout_bytes = stdout_thread
             .join()
             .map_err(|_| "stdout reader thread panicked".to_string())?
@@ -194,6 +196,14 @@ impl ExternalSmtRunner {
         {
             return Err(format!(
                 "{} reported SMT2 error: {err_line}",
+                self.kind.binary_name()
+            ));
+        }
+        if let Err(e) = stdin_res
+            && (!exit_status.success() || e.kind() != std::io::ErrorKind::BrokenPipe)
+        {
+            return Err(format!(
+                "failed writing SMT2 query to {}: {e}",
                 self.kind.binary_name()
             ));
         }
@@ -222,36 +232,60 @@ impl ExternalSmtRunner {
 
     /// Solve a `VerificationCondition` via external SMT-LIB2, requesting a counterexample model only on `sat`.
     pub fn solve_vc(&self, vc: &VerificationCondition, timeout: Duration) -> VerifyOutcome {
+        let start = Instant::now();
         let query = vc.to_smt2_query();
         match self.query_raw(&query, timeout) {
-            Ok((status, _stdout)) if status == "unsat" => VerifyOutcome::Valid(ProofCertificate {
-                goal_hash: vc.goal_hash(),
-                backend: format!(
-                    "external:{} ({})",
-                    self.kind.binary_name(),
-                    self.version_tag
-                ),
-                witness_trace: format!(
-                    "external-smt-unsat:{}:{}",
-                    self.kind.binary_name(),
-                    vc.goal_hash()
-                ),
-            }),
+            Ok((status, stdout)) if status == "unsat" => {
+                // Reject unexpected trailing stdout lines on `unsat` (`R2-S4-Low4`).
+                let non_comment_lines: Vec<&str> = stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with(';'))
+                    .collect();
+                if non_comment_lines != ["unsat"] {
+                    return VerifyOutcome::Refuted {
+                        vc_name: vc.name.clone(),
+                        reason: format!(
+                            "{} returned unexpected extra output after unsat: {:?}",
+                            self.kind.binary_name(),
+                            non_comment_lines
+                        ),
+                    };
+                }
+                VerifyOutcome::Valid(ProofCertificate {
+                    goal_hash: vc.goal_hash(),
+                    backend: format!(
+                        "external:{} ({})",
+                        self.kind.binary_name(),
+                        self.version_tag
+                    ),
+                    witness_trace: format!(
+                        "external-smt-unsat:{}:{}",
+                        self.kind.binary_name(),
+                        vc.goal_hash()
+                    ),
+                })
+            }
             Ok((status, _stdout)) if status == "sat" => {
-                // Best-effort model query ONLY after `sat` so `unsat` exits cleanly with status 0.
-                let mut model_smt2 = String::from("(set-option :produce-models true)\n");
-                model_smt2.push_str(&query);
-                model_smt2.push_str("(get-model)\n");
-                let model_snippet = match self.query_raw(&model_smt2, timeout) {
-                    Ok((_, stdout)) => stdout
-                        .lines()
-                        .skip(1)
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .take(12)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    Err(_) => String::new(),
+                // Best-effort model query bounded by remaining timeout budget (`R2-S4-Low4`).
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let model_snippet = if remaining >= Duration::from_millis(25) {
+                    let mut model_smt2 = String::from("(set-option :produce-models true)\n");
+                    model_smt2.push_str(&query);
+                    model_smt2.push_str("(get-model)\n");
+                    match self.query_raw(&model_smt2, remaining) {
+                        Ok((_, stdout)) => stdout
+                            .lines()
+                            .skip(1)
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .take(12)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        Err(_) => String::new(),
+                    }
+                } else {
+                    String::new()
                 };
                 VerifyOutcome::Refuted {
                     vc_name: vc.name.clone(),

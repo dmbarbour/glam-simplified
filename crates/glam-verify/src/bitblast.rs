@@ -50,6 +50,9 @@ pub enum BitBlastError {
     ClauseLimitExceeded {
         limit: usize,
     },
+    VarLimitExceeded {
+        limit: usize,
+    },
     ArrayReadLimitExceeded {
         mem: String,
         count: usize,
@@ -64,6 +67,9 @@ impl std::fmt::Display for BitBlastError {
         match self {
             BitBlastError::ClauseLimitExceeded { limit } => {
                 write!(f, "bit-blast clause limit exceeded ({limit})")
+            }
+            BitBlastError::VarLimitExceeded { limit } => {
+                write!(f, "bit-blast variable limit exceeded ({limit})")
             }
             BitBlastError::ArrayReadLimitExceeded { mem, count, limit } => {
                 write!(
@@ -219,6 +225,10 @@ impl BitBlaster {
         if self.cnf.clauses.len() > self.limits.max_clauses {
             Err(BitBlastError::ClauseLimitExceeded {
                 limit: self.limits.max_clauses,
+            })
+        } else if (self.cnf.num_vars as usize) > crate::lrat::MAX_LRAT_VAR {
+            Err(BitBlastError::VarLimitExceeded {
+                limit: crate::lrat::MAX_LRAT_VAR,
             })
         } else {
             Ok(())
@@ -802,6 +812,7 @@ pub fn bitblast_vc(
     let goal_lit = bb.encode_pred(&vc.goal)?;
     bb.add_clause(vec![-goal_lit])?;
     bb.assert_ackermann_congruence()?;
+    bb.check_limit()?;
     Ok(BitBlastedVc {
         cnf: bb.cnf,
         sym_bits: bb.sym_bits,

@@ -7,7 +7,7 @@
 //! the winner with the minimum canonical tie-break key—producing bit-identical results
 //! regardless of thread count or scheduling order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::bitblast::{eval_expr_concrete, eval_pred_concrete};
@@ -163,6 +163,37 @@ impl SsaOp {
 
     pub fn is_commutative(self) -> bool {
         matches!(self, SsaOp::Add | SsaOp::And | SsaOp::Or | SsaOp::Xor)
+    }
+
+    pub fn eval_u64(self, a: u64, b: u64) -> u64 {
+        match self {
+            SsaOp::Add => a.wrapping_add(b),
+            SsaOp::Sub => a.wrapping_sub(b),
+            SsaOp::And => a & b,
+            SsaOp::Or => a | b,
+            SsaOp::Xor => a ^ b,
+            SsaOp::Shl => {
+                if b >= 64 {
+                    0
+                } else {
+                    a.wrapping_shl(b as u32)
+                }
+            }
+            SsaOp::LShr => {
+                if b >= 64 {
+                    0
+                } else {
+                    a.wrapping_shr(b as u32)
+                }
+            }
+            SsaOp::AShr => {
+                if b >= 64 {
+                    ((a as i64) >> 63) as u64
+                } else {
+                    ((a as i64) >> (b as u32)) as u64
+                }
+            }
+        }
     }
 }
 
@@ -376,26 +407,106 @@ fn enum_rec(
     for &op in ops {
         for (li, &lhs) in opnds.iter().enumerate() {
             for (ri, &rhs) in opnds.iter().enumerate() {
-                if matches!((lhs, rhs), (SsaOpnd::Imm(_), SsaOpnd::Imm(_))) {
-                    continue; // Constant folding eliminates imm-op-imm
+                // Only prune `(Imm, Imm)` constant folding when the folded constant is already
+                // directly present in `imms` (`R2-S4-08`: preserves constant synthesis like `sub(0, 1)`).
+                if let (SsaOpnd::Imm(a), SsaOpnd::Imm(b)) = (lhs, rhs)
+                    && imms.contains(&op.eval_u64(a, b))
+                {
+                    continue;
                 }
                 if op.is_commutative() && ri < li {
                     continue; // Commutative symmetry breaking
                 }
-                if matches!(op, SsaOp::Shl | SsaOp::LShr | SsaOp::AShr)
-                    && matches!(rhs, SsaOpnd::Imm(k) if k == 0 || k >= 64)
+                if let SsaOpnd::Imm(k) = rhs {
+                    match op {
+                        SsaOp::Shl | SsaOp::LShr => {
+                            if (k == 0 && target_len > 1) || (k >= 64 && imms.contains(&0)) {
+                                continue;
+                            }
+                        }
+                        SsaOp::AShr => {
+                            // `bvashr(x, k >= 64)` produces the sign-bit mask (`x >>s 63`),
+                            // so only prune `k >= 64` when `63` is already in `imms` (`R2-S4-08`).
+                            if (k == 0 && target_len > 1) || (k >= 64 && imms.contains(&63)) {
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // `x - x == 0` / `x ^ x == 0`: only prune if `0` is in `imms` (otherwise canonicalize to `li == 0`).
+                if matches!(op, SsaOp::Sub | SsaOp::Xor)
+                    && lhs == rhs
+                    && (imms.contains(&0) || li > 0)
                 {
                     continue;
                 }
-                if matches!(op, SsaOp::Sub | SsaOp::Xor) && lhs == rhs {
-                    continue; // x - x == 0, x ^ x == 0
-                }
-                if matches!(op, SsaOp::And | SsaOp::Or) && lhs == rhs {
-                    continue; // x & x == x, x | x == x
+                // `x & x == x` / `x | x == x`: keep at `target_len == 1` so identity is synthesizable (`R2-S4-08`).
+                if matches!(op, SsaOp::And | SsaOp::Or) && lhs == rhs && target_len > 1 {
+                    continue;
                 }
                 cur.push(SsaInst { op, lhs, rhs });
                 enum_rec(input_names, ops, imms, target_len, cur, out);
                 cur.pop();
+            }
+        }
+    }
+}
+
+fn collect_free_syms_expr(e: &SymExpr, out: &mut BTreeSet<String>) {
+    match e {
+        SymExpr::Sym(s) => {
+            out.insert(s.clone());
+        }
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => {
+            collect_free_syms_expr(a, out);
+            collect_free_syms_expr(b, out);
+        }
+        SymExpr::Select(m, a) => {
+            collect_free_syms_mem(m, out);
+            collect_free_syms_expr(a, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_free_syms_mem(m: &crate::vc::SymMem, out: &mut BTreeSet<String>) {
+    if let crate::vc::SymMem::Store(inner, a, v) = m {
+        collect_free_syms_mem(inner, out);
+        collect_free_syms_expr(a, out);
+        collect_free_syms_expr(v, out);
+    }
+}
+
+fn collect_free_syms_pred(p: &Pred, out: &mut BTreeSet<String>) {
+    match p {
+        Pred::True | Pred::False => {}
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => {
+            collect_free_syms_expr(a, out);
+            collect_free_syms_expr(b, out);
+        }
+        Pred::Aligned(a, _) => collect_free_syms_expr(a, out),
+        Pred::Not(sub) => collect_free_syms_pred(sub, out),
+        Pred::Implies(a, b) => {
+            collect_free_syms_pred(a, out);
+            collect_free_syms_pred(b, out);
+        }
+        Pred::And(ps) | Pred::Or(ps) => {
+            for sub in ps {
+                collect_free_syms_pred(sub, out);
             }
         }
     }
@@ -431,7 +542,9 @@ fn build_concrete_vectors(input_names: &[String], preconditions: &[Pred]) -> Vec
     let mut try_add = |vals: Vec<u64>| {
         let mut env = BTreeMap::new();
         for (name, &v) in input_names.iter().zip(&vals) {
-            env.insert(name.clone(), v);
+            // Always populate canonical `"sym:{name}"` keys so inputs like `"x"` and `"sym:x"`
+            // never alias in `eval_expr_concrete` (`R2-S4-08`).
+            env.insert(format!("sym:{name}"), v);
         }
         if preconditions
             .iter()
@@ -485,9 +598,13 @@ pub fn superopt_bv64<S: SolverBackend + Sync>(
     let solver_calls = AtomicUsize::new(0);
     let empty_mem = BTreeMap::new();
 
-    // Pick a fresh output symbol name guaranteed not to collide with any `spec.input_names`.
+    // Pick a fresh output symbol name guaranteed disjoint from BOTH `spec.input_names` AND all
+    // free `Sym` variables referenced inside `spec.spec_goal` (`R2-S4-08`).
+    let mut used_syms: BTreeSet<String> = spec.input_names.iter().cloned().collect();
+    let probe_goal = (spec.spec_goal)(SymExpr::Const(0));
+    collect_free_syms_pred(&probe_goal, &mut used_syms);
     let mut cand_out = "__cand_out__".to_string();
-    while spec.input_names.iter().any(|n| n == &cand_out) {
+    while used_syms.contains(&cand_out) {
         cand_out.push('_');
     }
     let concrete_goal = (spec.spec_goal)(SymExpr::Sym(cand_out.clone()));
@@ -498,9 +615,9 @@ pub fn superopt_bv64<S: SolverBackend + Sync>(
             let out_val = prog.eval_concrete(vec);
             let mut env = BTreeMap::new();
             for (name, &v) in spec.input_names.iter().zip(vec) {
-                env.insert(name.clone(), v);
+                env.insert(format!("sym:{name}"), v);
             }
-            env.insert(cand_out.clone(), out_val);
+            env.insert(format!("sym:{cand_out}"), out_val);
             if !eval_pred_concrete(&concrete_goal, &env, &empty_mem) {
                 return None;
             }
@@ -531,6 +648,6 @@ pub fn superopt_bv64<S: SolverBackend + Sync>(
 /// Evaluate `expr` cleanly on single-input environment (helper for specs & tests).
 pub fn eval_unary(expr: &SymExpr, var: &str, val: u64) -> u64 {
     let mut env = BTreeMap::new();
-    env.insert(var.to_string(), val);
+    env.insert(format!("sym:{var}"), val);
     eval_expr_concrete(expr, &env, &BTreeMap::new())
 }

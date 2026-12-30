@@ -19,8 +19,9 @@ pub use bitblast::{
     verify_vc_lrat_witness, verify_witness_locally,
 };
 pub use hoare::{
-    FnLogAddBug, SymState, TypedLabelDef, TypedLabelRef, VerifiedFrag, VerifiedFragBuilder,
-    build_fn_log_add, concat_verified, package_pcc_dir, split_typed_label,
+    FnLogAddBug, LabelContract, SymState, TypedLabelDef, TypedLabelRef, VerifiedFrag,
+    VerifiedFragBuilder, build_fn_log_add, concat_verified, package_pcc_dir, split_typed_label,
+    split_typed_label_with_contract,
 };
 pub use lrat::{CnfFormula, LratCheckStats, LratProof, LratStep, verify_lrat};
 pub use mutate::{LawMutant, MutantOutcome, MutationCache, MutationReport, run_law_mutations};
@@ -141,11 +142,13 @@ mod tests {
                     Err("conflict detected by JoinSemilattice law".into())
                 }
             }),
-            LawMutant::new("infinite_loop_mutant", law_hash, "m5_loop", || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(5));
+            LawMutant::new_cancellable("infinite_loop_mutant", law_hash, "m5_loop", |cancel| {
+                while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-            }),
+                Ok(())
+            })
+            .with_allow_timeout(true),
         ];
 
         let mut mut_cache = MutationCache::new();
@@ -1071,6 +1074,402 @@ mod tests {
             assert!(
                 t0.elapsed().as_millis() < 50,
                 "Track 6.1 LRAT/vc_sexpr fuzzer exceeded 50ms on case {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_r2_s4_hoare_joins_splice_lrat_sparse_vc_oom_and_search() {
+        use crate::hoare::reg;
+        use glam_eval::LabelId;
+        use std::collections::BTreeMap;
+
+        let solver = BuiltInSymbolicSolver;
+        let mut cache = VerifyCache::new();
+
+        // ------------------------------------------------------------------
+        // R2-S4-01a: Join-point unsoundness — taken branch clobbers S0=999 while
+        // fallthrough restores S0; define_label MUST havoc unspecified S0!
+        // ------------------------------------------------------------------
+        {
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            let (ref_done, def_done) = split_typed_label(LabelId::new(9, 1), None, vec![]);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_li(reg::S0, 999);
+            b.emit_relax_beqz(reg::A0, &ref_done);
+            b.emit_ld(reg::S0, reg::SP, 0);
+            b.define_label(def_done);
+            b.add_vc(
+                "post_s0",
+                Pred::eq(b.state().reg(reg::S0), SymExpr::InitReg(reg::S0)),
+            );
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R2-S4-01a: clobbered S0 on taken branch must NOT verify as InitReg(S0) after join"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-01b: Dead-path state leak across unconditional `j`!
+        // ------------------------------------------------------------------
+        {
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            let (ref_zero, def_zero) = split_typed_label(LabelId::new(9, 2), None, vec![]);
+            let (ref_done, def_done) = split_typed_label(LabelId::new(9, 3), None, vec![]);
+            b.emit_relax_beqz(reg::A0, &ref_zero);
+            b.emit_li(reg::A1, 42);
+            b.emit_relax_j(&ref_done);
+            // Unreachable dead-code instruction must also NOT mutate state!
+            b.emit_li(reg::S0, 777);
+            b.define_label(def_zero);
+            b.add_vc(
+                "bogus_a1",
+                Pred::eq(b.state().reg(reg::A1), SymExpr::Const(42)),
+            );
+            b.define_label(def_done);
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R2-S4-01b: A1=42 from fallthrough path must NOT leak across `j` into def_zero"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-02: `concat_verified` must verify preservation of A0 (and SP when None)!
+        // ------------------------------------------------------------------
+        {
+            let mut body_b = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            body_b.emit_add(reg::A0, reg::A0, reg::A1);
+            body_b.add_vc(
+                "sum",
+                Pred::eq(
+                    body_b.state().reg(reg::A0),
+                    SymExpr::bv_add(SymExpr::InitReg(reg::A0), SymExpr::InitReg(reg::A1)),
+                ),
+            );
+            let body_frag = body_b.finish();
+
+            let mut pro_b = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            pro_b.emit_li(reg::A0, 0); // BUG: prologue clobbers A0!
+            let pro_frag = pro_b.finish();
+
+            let spliced = concat_verified(pro_frag, body_frag, &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R2-S4-02: concat_verified must refute when prologue clobbers A0"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-03: `emit_opaque_call` must clobber ALL caller-saved regs (A1..A7, T1..T6)
+        // and mint distinct fresh Params on repeated calls to the same callee!
+        // ------------------------------------------------------------------
+        {
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b.emit_opaque_call("f", 16);
+            b.add_vc(
+                "a1_preserved",
+                Pred::eq(b.state().reg(11), SymExpr::InitReg(11)),
+            );
+            let f1 = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &f1.vcs).is_err(),
+                "R2-S4-03a: opaque call must clobber caller-saved A1 (x11)"
+            );
+
+            let mut b2 = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b2.emit_opaque_call("f", 16);
+            b2.emit_mv(reg::S0, reg::A0);
+            b2.emit_opaque_call("f", 16);
+            b2.add_vc(
+                "equal_rets",
+                Pred::eq(b2.state().reg(reg::A0), b2.state().reg(reg::S0)),
+            );
+            let f2 = b2.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &f2.vcs).is_err(),
+                "R2-S4-03b: two opaque calls to `f` must produce distinct symbolic return values"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-04: Unaligned overlapping 64-bit `sd`/`ld` (+0 and +4) must be rejected!
+        // ------------------------------------------------------------------
+        {
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b.emit_sd(reg::A0, reg::SP, 0);
+            b.emit_sd(reg::A1, reg::SP, 4); // misaligned 64-bit store overlapping [sp..sp+8)!
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "ok",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::A0)),
+            );
+            let f = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &f.vcs).is_err(),
+                "R2-S4-04a: hoare.rs sd at sp+4 must fail 8-byte alignment VC"
+            );
+
+            let overlap_sexpr = r#"
+                (hoare-prog "overlap"
+                  (align 16)
+                  (ops (sd a0 sp 0) (sd a1 sp 4) (ld t0 sp 0))
+                  (post (= cur.t0 init.a0)))
+            "#;
+            let vcs = parse_vc_spec(overlap_sexpr).expect("parse overlap");
+            assert!(
+                verify_vc_set(&solver, &mut cache, &vcs).is_err(),
+                "R2-S4-04b: vc_sexpr sd at sp+4 must fail 8-byte alignment VC"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-05 + Low #2: LRAT ClauseDb sparse->dense migration & pure-literal RAT!
+        // ------------------------------------------------------------------
+        {
+            let mut cnf = CnfFormula::new();
+            cnf.add_clause(vec![1, 2]);
+            cnf.add_clause(vec![-1, 2]);
+            cnf.add_clause(vec![1, -2]);
+            cnf.add_clause(vec![-1, -2]);
+
+            // 5000 goes to sparse (> 4101), then 4100 grows dense to 4101, then 5001 grows dense to 5002!
+            // Clause 5000 MUST remain visible AND rejecting duplicate ID 5000 MUST work!
+            let valid_sparse_grow = "\
+5000 2 0 1 2 0
+4100 -2 0 3 4 0
+5001 -2 0 3 4 0
+5002 0 5000 5001 0
+";
+            let p_ok = LratProof::parse_ascii(valid_sparse_grow).unwrap();
+            verify_lrat(&cnf, &p_ok).expect(
+                "R2-S4-05a: valid clause 5000 stored in sparse must survive dense growth past 5000",
+            );
+
+            let dup_after_grow = "\
+5000 2 0 1 2 0
+4100 -2 0 3 4 0
+5001 -2 0 3 4 0
+5000 -2 0 3 4 0
+5002 0 5000 5001 0
+";
+            let p_dup = LratProof::parse_ascii(dup_after_grow).unwrap();
+            assert!(
+                verify_lrat(&cnf, &p_dup).is_err(),
+                "R2-S4-05b: duplicate clause ID 5000 after dense growth must be rejected"
+            );
+
+            // Low #2: Pure-literal RAT addition `5 3 0 0` (empty hints, no clause contains -3)!
+            let pure_rat = "\
+5 3 0 0
+6 2 0 1 2 0
+7 -2 0 3 4 0
+8 0 6 7 0
+";
+            let p_rat = LratProof::parse_ascii(pure_rat).unwrap();
+            let stats = verify_lrat(&cnf, &p_rat)
+                .expect("R2-S4-Low2: pure-literal RAT step with empty hints must be accepted");
+            assert_eq!(stats.rat_steps, 1);
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-08: Search pruning completeness & Stage A `"sym:"` aliasing!
+        // ------------------------------------------------------------------
+        {
+            // Synthesize `f(x) = -x` (`sub(x, x); sub(t0, x)`) with `imms = []`!
+            let spec_neg = SuperoptSpec {
+                name: "neg_no_imms".into(),
+                input_names: vec!["x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::Sub],
+                imms: vec![],
+                max_len: 2,
+                spec_goal: Box::new(|res| {
+                    Pred::eq(
+                        res,
+                        SymExpr::bv_sub(SymExpr::Const(0), SymExpr::Sym("x".into())),
+                    )
+                }),
+            };
+            let out_neg = superopt_bv64(&spec_neg, &solver, 1);
+            assert!(
+                out_neg.is_some(),
+                "R2-S4-08a: enum_rec must not prune sub(x, x) when 0 is not in imms"
+            );
+
+            // Synthesize identity `f(x) = x` with `ops = [Or]`, `imms = []`!
+            let spec_id = SuperoptSpec {
+                name: "id_or".into(),
+                input_names: vec!["x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::Or],
+                imms: vec![],
+                max_len: 1,
+                spec_goal: Box::new(|res| Pred::eq(res, SymExpr::Sym("x".into()))),
+            };
+            assert!(
+                superopt_bv64(&spec_id, &solver, 1).is_some(),
+                "R2-S4-08b: enum_rec must allow or(x, x) at target_len == 1 for identity"
+            );
+
+            // Stage A CEGIS input name aliasing `["x", "sym:x"]`!
+            let spec_alias = SuperoptSpec {
+                name: "sym_alias".into(),
+                input_names: vec!["x".into(), "sym:x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::Or],
+                imms: vec![],
+                max_len: 1,
+                spec_goal: Box::new(|res| Pred::eq(res, SymExpr::Sym("x".into()))),
+            };
+            assert!(
+                superopt_bv64(&spec_alias, &solver, 1).is_some(),
+                "R2-S4-08c: Stage A CEGIS must not alias input `x` with input `sym:x`"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-06: 35 chained `a_i == a_{i+1} * a_{i+1}` equalities MUST NOT OOM!
+        // ------------------------------------------------------------------
+        {
+            let mut assumps = Vec::new();
+            for i in 0..35usize {
+                let lhs = SymExpr::Sym(format!("a{i:02}"));
+                let next = SymExpr::Sym(format!("a{:02}", i + 1));
+                assumps.push(Pred::eq(
+                    lhs,
+                    SymExpr::Mul(next.clone().into(), next.into()),
+                ));
+            }
+            let vc = VerificationCondition::new(
+                "oom_chain_35",
+                assumps,
+                Pred::eq(SymExpr::Sym("a00".into()), SymExpr::Const(0)),
+            );
+            let t0 = std::time::Instant::now();
+            assert!(
+                matches!(solver.solve(&vc), VerifyOutcome::Refuted { .. }),
+                "R2-S4-06: 35-chain substitution must hit AST budget and return Refuted (escalate to Tier 2)"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 200,
+                "R2-S4-06: 35-chain VC must bail out in <200ms without OOM (took {:?})",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-08 extra: `(Imm, Imm)` constant synthesis (`~x = xor(x, sub(0, 1))`) & `AShr >= 64`!
+        // ------------------------------------------------------------------
+        {
+            let spec_not = SuperoptSpec {
+                name: "bitnot_imm_synth".into(),
+                input_names: vec!["x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::Sub, SsaOp::Xor],
+                imms: vec![0, 1],
+                max_len: 2,
+                spec_goal: Box::new(|res| {
+                    Pred::eq(
+                        res,
+                        SymExpr::Xor(
+                            SymExpr::Sym("x".into()).into(),
+                            SymExpr::Const(u64::MAX).into(),
+                        ),
+                    )
+                }),
+            };
+            assert!(
+                superopt_bv64(&spec_not, &solver, 1).is_some(),
+                "R2-S4-08d: enum_rec must allow sub(0, 1) when u64::MAX is not in imms"
+            );
+
+            let spec_sign = SuperoptSpec {
+                name: "sign_mask_ashr64".into(),
+                input_names: vec!["x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::AShr],
+                imms: vec![64],
+                max_len: 1,
+                spec_goal: Box::new(|res| {
+                    Pred::eq(
+                        res,
+                        SymExpr::AShr(SymExpr::Sym("x".into()).into(), SymExpr::Const(64).into()),
+                    )
+                }),
+            };
+            assert!(
+                superopt_bv64(&spec_sign, &solver, 1).is_some(),
+                "R2-S4-08e: enum_rec must not prune AShr(_, 64) when 63 is not in imms"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-Low1: `init.zero` and `zero` in `(pre ...)` must parse as Const(0)!
+        // ------------------------------------------------------------------
+        {
+            let z1 = r#"(hoare-prog "z" (ops) (post (= cur.zero init.zero)))"#;
+            let z2 = r#"(hoare-prog "z2" (pre (= a0 zero)) (ops) (post (= cur.a0 0)))"#;
+            verify_vc_set(&solver, &mut cache, &parse_vc_spec(z1).unwrap())
+                .expect("R2-S4-Low1a: cur.zero == init.zero must verify as 0 == 0");
+            verify_vc_set(&solver, &mut cache, &parse_vc_spec(z2).unwrap())
+                .expect("R2-S4-Low1b: pre (= a0 zero) must prove cur.a0 == 0");
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-07: Unexpected timeout must NOT pass `all_caught()`!
+        // ------------------------------------------------------------------
+        {
+            let mut lh = GoalHash::hasher();
+            lh.write_str("r2_s4_07_law");
+            let law_hash = GoalHash::from_digest(lh.finish());
+            let mut mcache = MutationCache::new();
+            let slow_unannotated = LawMutant::new("slow_unannotated", law_hash, "slow", || {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(())
+            });
+            let rep = run_law_mutations(
+                vec![slow_unannotated],
+                &mut mcache,
+                Duration::from_millis(15),
+            );
+            assert_eq!(rep.timed_out, 1);
+            assert!(
+                !rep.all_caught(),
+                "R2-S4-07: unexpected timeout on unannotated mutant must NOT silently pass all_caught()"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S4-Low3: BitBlaster must bound num_vars <= MAX_LRAT_VAR cleanly!
+        // ------------------------------------------------------------------
+        {
+            let mut assumps = Vec::with_capacity(31_500);
+            for i in 0..31_500usize {
+                assumps.push(Pred::aligned(SymExpr::Sym(format!("v{i}")), 2));
+            }
+            // Reference one symbol in goal or connect via chain so all stay relevant?
+            // Actually `goal = Pred::And(assumps)` keeps all 31,500 symbols relevant with ~31,500 clauses!
+            let vc = VerificationCondition::new("many_vars", vec![], Pred::And(assumps));
+            assert!(
+                matches!(
+                    bitblast_vc(&vc, &BitBlastLimits::default()),
+                    Err(BitBlastError::VarLimitExceeded { limit }) if limit == crate::lrat::MAX_LRAT_VAR
+                ),
+                "R2-S4-Low3: >MAX_LRAT_VAR variables must return VarLimitExceeded instead of failing LRAT"
             );
         }
     }

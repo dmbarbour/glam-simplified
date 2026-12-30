@@ -232,6 +232,12 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
                 let rs_base = parse_reg(&parts[2])?;
                 let off = parse_i64_sexpr(&parts[3])?;
                 let addr = add_signed(st.get_reg(rs_base), off);
+                assert_idx += 1;
+                out.push(VerificationCondition::new(
+                    format!("{prog_name}::sd_{assert_idx}_align8"),
+                    assumptions.clone(),
+                    Pred::aligned(addr.clone(), 8),
+                ));
                 let val = st.get_reg(rs_val);
                 st.mem = SymMem::store(st.mem, addr, val);
             }
@@ -241,6 +247,12 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
                 let rs_base = parse_reg(&parts[2])?;
                 let off = parse_i64_sexpr(&parts[3])?;
                 let addr = add_signed(st.get_reg(rs_base), off);
+                assert_idx += 1;
+                out.push(VerificationCondition::new(
+                    format!("{prog_name}::ld_{assert_idx}_align8"),
+                    assumptions.clone(),
+                    Pred::aligned(addr.clone(), 8),
+                ));
                 let val = SymExpr::select(st.mem.clone(), addr).simplify();
                 st.set_reg(rd, val);
             }
@@ -338,28 +350,50 @@ fn parse_expr(s: &Sexpr, st: Option<&ProgState>) -> Result<SymExpr, String> {
                 return Ok(SymExpr::Const(v));
             }
             // Symbolic register names: `cur.<reg>` reads current `ProgState`, `init.<reg>` reads entry!
+            // RV64I `x0`/`zero` is hardwired to `Const(0)` everywhere (`R2-S4-Low1`).
             if let Some(rname) = a.strip_prefix("cur.") {
                 let r = parse_reg_name(rname)?;
-                return Ok(st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r)));
+                return Ok(if r == 0 {
+                    SymExpr::Const(0)
+                } else {
+                    st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r))
+                });
             }
             if let Some(rname) = a.strip_prefix("init.") {
                 let r = parse_reg_name(rname)?;
-                return Ok(SymExpr::InitReg(r));
+                return Ok(if r == 0 {
+                    SymExpr::Const(0)
+                } else {
+                    SymExpr::InitReg(r)
+                });
             }
             if let Ok(r) = parse_reg_name(a) {
-                return Ok(st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r)));
+                return Ok(if r == 0 {
+                    SymExpr::Const(0)
+                } else {
+                    st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r))
+                });
             }
             Ok(SymExpr::Param(a.clone()))
         }
         Sexpr::List(parts) => match atom_of(parts.first(), "sym expr")? {
             "init" | "reg" => {
                 expect_arity("reg", parts, 1)?;
-                Ok(SymExpr::InitReg(parse_reg(&parts[1])?))
+                let r = parse_reg(&parts[1])?;
+                Ok(if r == 0 {
+                    SymExpr::Const(0)
+                } else {
+                    SymExpr::InitReg(r)
+                })
             }
             "cur" => {
                 expect_arity("cur", parts, 1)?;
                 let r = parse_reg(&parts[1])?;
-                Ok(st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r)))
+                Ok(if r == 0 {
+                    SymExpr::Const(0)
+                } else {
+                    st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r))
+                })
             }
             "param" => {
                 expect_arity("param", parts, 1)?;
