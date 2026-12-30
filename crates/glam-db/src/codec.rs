@@ -201,13 +201,18 @@ fn write_sym_mem(w: &mut WireWriter, m: &SymMem) {
     }
 }
 
-fn read_sym_mem(r: &mut WireReader<'_>) -> Result<SymMem, DbError> {
+fn read_sym_mem_depth(r: &mut WireReader<'_>, depth: usize) -> Result<SymMem, DbError> {
+    const MAX_SYM_DEPTH: usize = 128;
+    if depth >= MAX_SYM_DEPTH {
+        return Err(glam_hash::HashError::MaxDepthExceeded(MAX_SYM_DEPTH).into());
+    }
+    let next = depth + 1;
     Ok(match r.read_u8()? {
         0 => SymMem::Init(r.read_str()?),
         1 => SymMem::Store(
-            Box::new(read_sym_mem(r)?),
-            Box::new(read_sym_expr(r)?),
-            Box::new(read_sym_expr(r)?),
+            Box::new(read_sym_mem_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
         ),
         b => return Err(glam_hash::HashError::InvalidWireTag("SymMem", b).into()),
     })
@@ -284,23 +289,58 @@ fn write_sym_expr(w: &mut WireWriter, e: &SymExpr) {
     }
 }
 
-fn read_sym_expr(r: &mut WireReader<'_>) -> Result<SymExpr, DbError> {
+fn read_sym_expr_depth(r: &mut WireReader<'_>, depth: usize) -> Result<SymExpr, DbError> {
+    const MAX_SYM_DEPTH: usize = 128;
+    if depth >= MAX_SYM_DEPTH {
+        return Err(glam_hash::HashError::MaxDepthExceeded(MAX_SYM_DEPTH).into());
+    }
+    let next = depth + 1;
     Ok(match r.read_u8()? {
         0 => SymExpr::Const(r.read_u64()?),
         1 => SymExpr::InitReg(r.read_u8()?),
         2 => SymExpr::Param(r.read_str()?),
         3 => SymExpr::PoolAddr(r.read_u64()?),
-        4 => SymExpr::Add(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        5 => SymExpr::Sub(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
+        4 => SymExpr::Add(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        5 => SymExpr::Sub(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
         6 => SymExpr::Sym(r.read_str()?),
-        7 => SymExpr::And(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        8 => SymExpr::Or(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        9 => SymExpr::Xor(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        10 => SymExpr::Shl(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        11 => SymExpr::LShr(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        12 => SymExpr::AShr(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        13 => SymExpr::Mul(Box::new(read_sym_expr(r)?), Box::new(read_sym_expr(r)?)),
-        14 => SymExpr::Select(Box::new(read_sym_mem(r)?), Box::new(read_sym_expr(r)?)),
+        7 => SymExpr::And(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        8 => SymExpr::Or(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        9 => SymExpr::Xor(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        10 => SymExpr::Shl(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        11 => SymExpr::LShr(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        12 => SymExpr::AShr(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        13 => SymExpr::Mul(
+            Box::new(read_sym_expr_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
+        14 => SymExpr::Select(
+            Box::new(read_sym_mem_depth(r, next)?),
+            Box::new(read_sym_expr_depth(r, next)?),
+        ),
         b => return Err(glam_hash::HashError::InvalidWireTag("SymExpr", b).into()),
     })
 }
@@ -372,37 +412,49 @@ fn write_pred(w: &mut WireWriter, p: &Pred) {
 }
 
 fn read_pred(r: &mut WireReader<'_>) -> Result<Pred, DbError> {
+    read_pred_depth(r, 0)
+}
+
+fn read_pred_depth(r: &mut WireReader<'_>, depth: usize) -> Result<Pred, DbError> {
+    const MAX_PRED_DEPTH: usize = 128;
+    if depth >= MAX_PRED_DEPTH {
+        return Err(glam_hash::HashError::MaxDepthExceeded(MAX_PRED_DEPTH).into());
+    }
+    let next = depth + 1;
     Ok(match r.read_u8()? {
         0 => Pred::True,
         1 => Pred::False,
-        2 => Pred::Eq(read_sym_expr(r)?, read_sym_expr(r)?),
-        3 => Pred::Ne(read_sym_expr(r)?, read_sym_expr(r)?),
+        2 => Pred::Eq(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
+        3 => Pred::Ne(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
         4 => {
             let align = r.read_u64()?;
-            Pred::Aligned(read_sym_expr(r)?, align)
+            Pred::Aligned(read_sym_expr_depth(r, next)?, align)
         }
         5 => {
             let len = r.read_u32()? as usize;
             let mut ps = Vec::with_capacity(len.min(128));
             for _ in 0..len {
-                ps.push(read_pred(r)?);
+                ps.push(read_pred_depth(r, next)?);
             }
             Pred::And(ps)
         }
-        6 => Pred::ULt(read_sym_expr(r)?, read_sym_expr(r)?),
-        7 => Pred::ULe(read_sym_expr(r)?, read_sym_expr(r)?),
-        8 => Pred::SLt(read_sym_expr(r)?, read_sym_expr(r)?),
-        9 => Pred::SLe(read_sym_expr(r)?, read_sym_expr(r)?),
-        10 => Pred::Not(Box::new(read_pred(r)?)),
+        6 => Pred::ULt(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
+        7 => Pred::ULe(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
+        8 => Pred::SLt(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
+        9 => Pred::SLe(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
+        10 => Pred::Not(Box::new(read_pred_depth(r, next)?)),
         11 => {
             let len = r.read_u32()? as usize;
             let mut ps = Vec::with_capacity(len.min(128));
             for _ in 0..len {
-                ps.push(read_pred(r)?);
+                ps.push(read_pred_depth(r, next)?);
             }
             Pred::Or(ps)
         }
-        12 => Pred::Implies(Box::new(read_pred(r)?), Box::new(read_pred(r)?)),
+        12 => Pred::Implies(
+            Box::new(read_pred_depth(r, next)?),
+            Box::new(read_pred_depth(r, next)?),
+        ),
         b => return Err(glam_hash::HashError::InvalidWireTag("Pred", b).into()),
     })
 }

@@ -1372,4 +1372,148 @@ mod tests {
             "AUD-033b: alias hiding higher-order/negative self-ref must be rejected, got {res_alias:?}"
         );
     }
+
+    #[test]
+    fn audit_o1_cache_base_env_alias_invalidation_ctor_sentinel_and_wire_depth() {
+        use glam_hash::{HashAlg, WireReader, WireWriter};
+
+        // AUD-034: Reusing CheckCache across different `base_env`s must NOT poison hits!
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let spec_ext = store.insert(SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("use_ext"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::Global("ext_val".into()), vec![]),
+            },
+        )));
+        let mut env_ok = Env::new();
+        env_ok.insert_opaque("ext_val", Term::u64_ty());
+        check_object(&mut store, &mut cache, &env_ok, spec_ext.clone())
+            .expect("checks with ext_val : U64");
+        let mut env_bad = Env::new();
+        env_bad.insert_opaque("ext_val", Term::BoolTy);
+        assert!(
+            check_object(&mut store, &mut cache, &env_bad, spec_ext).is_err(),
+            "AUD-034: CheckCache must NOT return stale hit when base_env changes ext_val to Bool"
+        );
+
+        // AUD-035a: Changing `:alias` used by nominal `:struct` must invalidate CheckCache & eval_cone_hash!
+        let mut cache_s = CheckCache::new();
+        let tx_s1 = parse_tx_sexpr(
+            "(:tx
+               (:alias Payload = :U64)
+               (:struct :opaque Boxed (val : ^Payload))
+               (:extend Boxed
+                 (:introduce mk : (:-> ($ :U64) ^Boxed)
+                   = (:lam ($x : :U64) (:ctor ^Boxed.Mk $x)))))",
+        )
+        .unwrap();
+        let s1 = store.insert(SpecNode {
+            parents: tx_s1.delta.add_parents,
+            clauses: tx_s1.delta.clauses,
+        });
+        let r_s1 = check_object(&mut store, &mut cache_s, &Env::new(), s1).expect("s1 checks");
+        let cone_s1 = eval_cone_hash(&r_s1.resolved, &SlotPath::new(["Boxed", "mk"]));
+
+        let tx_s2 = parse_tx_sexpr(
+            "(:tx
+               (:alias Payload = :Bool)
+               (:struct :opaque Boxed (val : ^Payload))
+               (:extend Boxed
+                 (:introduce mk : (:-> ($ :U64) ^Boxed)
+                   = (:lam ($x : :U64) (:ctor ^Boxed.Mk $x)))))",
+        )
+        .unwrap();
+        let s2 = store.insert(SpecNode {
+            parents: tx_s2.delta.add_parents,
+            clauses: tx_s2.delta.clauses,
+        });
+        let res_s2 = check_object(&mut store, &mut cache_s, &Env::new(), s2.clone());
+        assert!(
+            res_s2.is_err(),
+            "AUD-035a: changing Payload alias to Bool must invalidate Boxed.mk and fail check!"
+        );
+        let resolved_s2 = resolve_object(&mut store, s2).expect("s2 resolves");
+        let cone_s2 = eval_cone_hash(&resolved_s2, &SlotPath::new(["Boxed", "mk"]));
+        assert_ne!(
+            cone_s1, cone_s2,
+            "AUD-035a: eval_cone_hash(Boxed.mk) must change when Payload alias changes"
+        );
+
+        // AUD-035b: Ctor-only `:data` referencing `:alias` must invalidate CheckCache & eval_cone_hash!
+        let mut cache_d = CheckCache::new();
+        let tx_d1 = parse_tx_sexpr(
+            "(:tx
+               (:alias Elem = :U64)
+               (:data Wrap () (Mk ($ ^Elem)))
+               (:introduce probe : :U64
+                 = (:match (:ctor Wrap.Mk 7) Wrap :U64 (:arm Mk ($x) 1))))",
+        )
+        .unwrap();
+        let d1 = store.insert(SpecNode {
+            parents: tx_d1.delta.add_parents,
+            clauses: tx_d1.delta.clauses,
+        });
+        let r_d1 = check_object(&mut store, &mut cache_d, &Env::new(), d1).expect("d1 checks");
+        let cone_d1 = eval_cone_hash(&r_d1.resolved, &SlotPath::single("probe"));
+
+        let tx_d2 = parse_tx_sexpr(
+            "(:tx
+               (:alias Elem = :Bool)
+               (:data Wrap () (Mk ($ ^Elem)))
+               (:introduce probe : :U64
+                 = (:match (:ctor Wrap.Mk 7) Wrap :U64 (:arm Mk ($x) 1))))",
+        )
+        .unwrap();
+        let d2 = store.insert(SpecNode {
+            parents: tx_d2.delta.add_parents,
+            clauses: tx_d2.delta.clauses,
+        });
+        let res_d2 = check_object(&mut store, &mut cache_d, &Env::new(), d2.clone());
+        assert!(
+            res_d2.is_err(),
+            "AUD-035b: changing Elem alias to Bool must invalidate Ctor-only probe and fail check!"
+        );
+        let resolved_d2 = resolve_object(&mut store, d2).expect("d2 resolves");
+        let cone_d2 = eval_cone_hash(&resolved_d2, &SlotPath::single("probe"));
+        assert_ne!(
+            cone_d1, cone_d2,
+            "AUD-035b: eval_cone_hash(probe) must change when Elem alias changes"
+        );
+
+        // AUD-036: Unresolved `ctor_idx = usize::MAX` sentinel must survive CasEnvelope roundtrip!
+        let tx_ctor = parse_tx_sexpr(
+            "(:tx
+               (:data Flag () (On) (Off))
+               (:introduce cur : Flag = (:ctor Flag.On)))",
+        )
+        .unwrap();
+        let ctor_spec = SpecNode {
+            parents: tx_ctor.delta.add_parents,
+            clauses: tx_ctor.delta.clauses,
+        };
+        let env_packed = ctor_spec.to_envelope(HashAlg::Blake3_256);
+        let ctor_unpacked = SpecNode::from_envelope(&env_packed).expect("unpack ctor spec");
+        assert_eq!(
+            ctor_unpacked, ctor_spec,
+            "AUD-036: SpecNode with unresolved ctor_idx sentinel must roundtrip bit-identically"
+        );
+        let unpacked_h = store.insert(ctor_unpacked);
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), unpacked_h)
+            .expect("AUD-036: unpacked SpecNode with named :ctor must resolve & check cleanly");
+
+        // AUD-037a: Deeply nested wire Term must cleanly fail with MaxDepthExceeded (no stack overflow)!
+        let mut w = WireWriter::new();
+        for _ in 0..600 {
+            w.write_u8(29); // Term::LazyTy
+        }
+        w.write_u8(11); // Term::UnitTy
+        let bytes = w.into_bytes();
+        let mut r = WireReader::new(&bytes);
+        assert!(
+            envelope::read_term(&mut r).is_err(),
+            "AUD-037a: 600-deep nested Term wire payload must return Err instead of recursing unboundedly"
+        );
+    }
 }

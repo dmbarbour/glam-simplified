@@ -26,6 +26,7 @@ pub enum HashError {
     UnexpectedEof,
     InvalidUtf8,
     InvalidWireTag(&'static str, u8),
+    MaxDepthExceeded(usize),
     TrailingBytes(usize),
     MissingMigrationRef,
 }

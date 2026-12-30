@@ -457,36 +457,39 @@ impl GlamDb {
         self.backend.put_envelope(&env)
     }
 
-    /// Recursively store an entire `SpecStore` closure rooted at `root` (leaf-first).
+    /// Iteratively store an entire `SpecStore` closure rooted at `root` (leaf-first, zero stack overflow).
     pub fn put_spec_tree(&self, store: &SpecStore, root: SpecHash) -> Result<ContentHash, DbError> {
         let mut visited = HashSet::new();
-        self.put_spec_tree_rec(store, &root, &mut visited)
-    }
-
-    fn put_spec_tree_rec(
-        &self,
-        store: &SpecStore,
-        spec_h: &SpecHash,
-        visited: &mut HashSet<SpecHash>,
-    ) -> Result<ContentHash, DbError> {
-        if self.backend.has_envelope(spec_h.as_content_hash())? {
-            return Ok(spec_h.as_content_hash().clone());
-        }
-        if !visited.insert(spec_h.clone()) {
-            return Ok(spec_h.as_content_hash().clone());
-        }
-        let node = store
-            .get(spec_h)
-            .ok_or_else(|| DbError::UnknownSpecHash(spec_h.clone()))?;
-        let mut child_hashes = Vec::new();
-        collect_static_spec_refs(node, &mut child_hashes);
-        for ch in child_hashes {
-            if store.get(&ch).is_some() {
-                self.put_spec_tree_rec(store, &ch, visited)?;
+        let mut stack: Vec<(SpecHash, bool)> = vec![(root.clone(), false)];
+        while let Some((spec_h, expanded)) = stack.pop() {
+            if expanded {
+                if !self.backend.has_envelope(spec_h.as_content_hash())? {
+                    let node = store
+                        .get(&spec_h)
+                        .ok_or_else(|| DbError::UnknownSpecHash(spec_h.clone()))?;
+                    let env = node.to_envelope(spec_h.alg());
+                    self.backend.put_envelope(&env)?;
+                }
+                continue;
+            }
+            if self.backend.has_envelope(spec_h.as_content_hash())?
+                || !visited.insert(spec_h.clone())
+            {
+                continue;
+            }
+            let node = store
+                .get(&spec_h)
+                .ok_or_else(|| DbError::UnknownSpecHash(spec_h.clone()))?;
+            stack.push((spec_h, true));
+            let mut child_hashes = Vec::new();
+            collect_static_spec_refs(node, &mut child_hashes);
+            for ch in child_hashes.into_iter().rev() {
+                if store.get(&ch).is_some() && !visited.contains(&ch) {
+                    stack.push((ch, false));
+                }
             }
         }
-        let env = node.to_envelope(spec_h.alg());
-        self.backend.put_envelope(&env)
+        Ok(root.into_content_hash())
     }
 
     /// Hydrate a `glam_obj::SpecStore` from `durable.sqlite` starting at `root_cas`.
@@ -499,47 +502,40 @@ impl GlamDb {
         Ok((store, root_spec))
     }
 
-    /// Hydrate `root_cas` and all transitive `Spec` dependencies directly into an existing `SpecStore`.
+    /// Iteratively hydrate `root_cas` and all transitive `Spec` dependencies into `store`.
     pub fn hydrate_spec_into(
         &self,
         root_cas: &ContentHash,
         store: &mut SpecStore,
     ) -> Result<SpecHash, DbError> {
         let mut visited = HashSet::new();
-        self.hydrate_spec_rec(root_cas, store, &mut visited)
-    }
-
-    fn hydrate_spec_rec(
-        &self,
-        cas_h: &ContentHash,
-        store: &mut SpecStore,
-        visited: &mut HashSet<ContentHash>,
-    ) -> Result<SpecHash, DbError> {
-        let sh = SpecHash::from_content_hash(cas_h.clone());
-        if !visited.insert(cas_h.clone()) {
-            return Ok(sh);
-        }
-        let env = self
-            .backend
-            .get_envelope(cas_h)?
-            .ok_or_else(|| DbError::UnknownCasNode(cas_h.clone()))?;
-        if env.kind != NodeKind::Spec {
-            return Err(DbError::UnexpectedNodeKind {
-                expected: "spec",
-                found: env.kind.name(),
-            });
-        }
-        for r in &env.refs {
-            if !visited.contains(r)
-                && let Some(child_env) = self.backend.get_envelope(r)?
-                && child_env.kind == NodeKind::Spec
-            {
-                self.hydrate_spec_rec(r, store, visited)?;
+        let mut stack: Vec<ContentHash> = vec![root_cas.clone()];
+        while let Some(cas_h) = stack.pop() {
+            if !visited.insert(cas_h.clone()) {
+                continue;
             }
+            let env = self
+                .backend
+                .get_envelope(&cas_h)?
+                .ok_or_else(|| DbError::UnknownCasNode(cas_h.clone()))?;
+            if env.kind != NodeKind::Spec {
+                return Err(DbError::UnexpectedNodeKind {
+                    expected: "spec",
+                    found: env.kind.name(),
+                });
+            }
+            for r in &env.refs {
+                if !visited.contains(r)
+                    && let Some(child_env) = self.backend.get_envelope(r)?
+                    && child_env.kind == NodeKind::Spec
+                {
+                    stack.push(r.clone());
+                }
+            }
+            let spec = SpecNode::from_envelope(&env)?;
+            store.insert_with_hash(SpecHash::from_content_hash(cas_h), spec);
         }
-        let spec = SpecNode::from_envelope(&env)?;
-        store.insert_with_hash(sh.clone(), spec);
-        Ok(sh)
+        Ok(SpecHash::from_content_hash(root_cas.clone()))
     }
 
     pub fn put_commit(&self, commit: &CommitNode) -> Result<ContentHash, DbError> {
@@ -2120,33 +2116,32 @@ impl GlamDb {
         let mut visited = HashSet::new();
         let mut out = Vec::new();
         for root in roots {
-            self.collect_topo_rec(root, include_witnesses, &mut visited, &mut out)?;
+            let mut stack: Vec<(ContentHash, Option<CasEnvelope>)> = vec![(root.clone(), None)];
+            while let Some((hash, ready_env)) = stack.pop() {
+                if let Some(env) = ready_env {
+                    out.push(env);
+                    continue;
+                }
+                if !visited.insert(hash.clone()) {
+                    continue;
+                }
+                let env = self
+                    .backend
+                    .get_envelope(&hash)?
+                    .ok_or_else(|| DbError::UnknownCasNode(hash.clone()))?;
+                if env.kind == NodeKind::Witness && !include_witnesses {
+                    continue;
+                }
+                let children = env.refs.clone();
+                stack.push((hash, Some(env)));
+                for child in children.into_iter().rev() {
+                    if !visited.contains(&child) {
+                        stack.push((child, None));
+                    }
+                }
+            }
         }
         Ok(out)
-    }
-
-    fn collect_topo_rec(
-        &self,
-        hash: &ContentHash,
-        include_witnesses: bool,
-        visited: &mut HashSet<ContentHash>,
-        out: &mut Vec<CasEnvelope>,
-    ) -> Result<(), DbError> {
-        if !visited.insert(hash.clone()) {
-            return Ok(());
-        }
-        let env = self
-            .backend
-            .get_envelope(hash)?
-            .ok_or_else(|| DbError::UnknownCasNode(hash.clone()))?;
-        if env.kind == NodeKind::Witness && !include_witnesses {
-            return Ok(());
-        }
-        for child in &env.refs {
-            self.collect_topo_rec(child, include_witnesses, visited, out)?;
-        }
-        out.push(env);
-        Ok(())
     }
 
     /// Export a commit or spec closure (plus optional verified witnesses) into `glam-bundle-v1` bytes.
