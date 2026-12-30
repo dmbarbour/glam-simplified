@@ -40,6 +40,10 @@ pub struct InductiveDecl {
     pub is_recursive: bool,
     /// Substructural resource discipline (`UNRESTRICTED`, `LINEAR`, `UNIQUE`, or both).
     pub mode: ResourceMode,
+    /// Universe level `u` such that `DataTy(name, args) : Type(u)`.
+    pub level: u32,
+    /// For each parameter `i`, `true` iff every constructor uses param `i` strictly positively.
+    pub param_strictly_positive: Vec<bool>,
 }
 
 /// Global typing environment (declarations + registered inductive datatypes).
@@ -80,6 +84,10 @@ impl Env {
         self.register_inductive_with_mode(name, params, ctors, ResourceMode::UNRESTRICTED)
     }
 
+    pub fn copy_inductives_from(&mut self, other: &Env) {
+        self.inductives = other.inductives.clone();
+    }
+
     /// Register an inductive datatype with explicit `ResourceMode` (`UNRESTRICTED`/`LINEAR`/`UNIQUE`),
     /// enforcing second-class function/borrow prohibition, strict positivity, and substructural rules.
     pub fn register_inductive_with_mode(
@@ -89,45 +97,212 @@ impl Env {
         ctors: Vec<CtorDecl>,
         mode: ResourceMode,
     ) -> Result<(), KernelError> {
-        let name = name.into();
-        let mut is_recursive = false;
-        let mut effective_mode = mode;
-        for ctor in &ctors {
-            for (mult, fty) in &ctor.fields {
-                if *mult != Usage::Zero {
-                    check_first_order_raw(
-                        self,
-                        fty,
-                        &format!("inductive {}::{}", name, ctor.name),
-                    )?;
-                    ensure_binding_mult(self, *mult, fty)?;
-                    let fm = type_resource_mode(self, fty);
-                    if !mode.is_substructural() && fm.is_substructural() {
-                        return Err(KernelError::SubstructuralRequiresLinearUsage(
-                            fty.clone().into(),
-                        ));
+        self.register_inductive_group(vec![(name.into(), params, ctors, mode)])
+            .map_err(|(_, e)| e)
+    }
+
+    /// Atomically register a group of (possibly mutually recursive) inductive datatypes,
+    /// computing exact universe levels, `ResourceMode` propagation, parameter strict positivity,
+    /// and checking strict positivity across every mutual-recursion SCC.
+    pub fn register_inductive_group(
+        &mut self,
+        group: Vec<(String, Vec<(Usage, Term)>, Vec<CtorDecl>, ResourceMode)>,
+    ) -> Result<(), (String, KernelError)> {
+        if group.is_empty() {
+            return Ok(());
+        }
+        let mut prevs: Vec<(String, Option<InductiveDecl>)> = Vec::with_capacity(group.len());
+        for (name, params, _, mode) in &group {
+            let old = self.inductives.insert(
+                name.clone(),
+                InductiveDecl {
+                    name: name.clone(),
+                    params: params.clone(),
+                    ctors: Vec::new(),
+                    is_recursive: false,
+                    mode: *mode,
+                    level: 0,
+                    param_strictly_positive: vec![true; params.len()],
+                },
+            );
+            prevs.push((name.clone(), old));
+        }
+        let res = (|| -> Result<Vec<InductiveDecl>, (String, KernelError)> {
+            let mut ctxs: Vec<Vec<LocalEntry>> = Vec::with_capacity(group.len());
+            for (name, params, _, _) in &group {
+                let mut ctx = Vec::with_capacity(params.len());
+                for (pmult, pty) in params {
+                    ensure_sort(self, &mut ctx, pty).map_err(|e| (name.clone(), e))?;
+                    ctx.push(LocalEntry {
+                        mult: *pmult,
+                        ty: pty.clone(),
+                    });
+                }
+                ctxs.push(ctx);
+            }
+            // Validate all constructor field types & first-order rules.
+            for ((name, _, ctors, _), ctx) in group.iter().zip(ctxs.iter_mut()) {
+                for ctor in ctors {
+                    for (mult, fty) in &ctor.fields {
+                        ensure_sort(self, ctx, fty).map_err(|e| (name.clone(), e))?;
+                        if *mult != Usage::Zero {
+                            check_first_order_raw(
+                                self,
+                                fty,
+                                &format!("inductive {}::{}", name, ctor.name),
+                            )
+                            .map_err(|e| (name.clone(), e))?;
+                        }
                     }
-                    effective_mode = effective_mode.join(fm);
-                }
-                if !check_strictly_positive(&name, fty, true) {
-                    return Err(KernelError::NonPositiveInductive(name, ctor.name.clone()));
-                }
-                if mentions_data(&name, fty) {
-                    is_recursive = true;
                 }
             }
+            // Monotone fixpoint over mode, level, and param_strictly_positive.
+            let mut modes: Vec<ResourceMode> = group.iter().map(|g| g.3).collect();
+            let mut levels: Vec<u32> = vec![0; group.len()];
+            let mut psp: Vec<Vec<bool>> = group.iter().map(|g| vec![true; g.1.len()]).collect();
+            for _ in 0..=group.len() + 1 {
+                let mut changed = false;
+                for (idx, (name, params, ctors, decl_mode)) in group.iter().enumerate() {
+                    let mut eff_mode = modes[idx];
+                    let mut lvl = levels[idx];
+                    for ctor in ctors {
+                        for (mult, fty) in &ctor.fields {
+                            if let Term::Type(u) = ensure_sort(self, &mut ctxs[idx], fty)
+                                .map_err(|e| (name.clone(), e))?
+                            {
+                                lvl = lvl.max(u);
+                            }
+                            if *mult != Usage::Zero {
+                                ensure_binding_mult(self, *mult, fty)
+                                    .map_err(|e| (name.clone(), e))?;
+                                let fm = type_resource_mode(self, fty);
+                                if !decl_mode.is_substructural() && fm.is_substructural() {
+                                    return Err((
+                                        name.clone(),
+                                        KernelError::SubstructuralRequiresLinearUsage(
+                                            fty.clone().into(),
+                                        ),
+                                    ));
+                                }
+                                eff_mode = eff_mode.join(fm);
+                            }
+                        }
+                    }
+                    let new_psp: Vec<bool> = (0..params.len())
+                        .map(|i| {
+                            let t = PosTarget::Param(params.len() - 1 - i);
+                            ctors.iter().flat_map(|c| &c.fields).all(|(_, fty)| {
+                                strictly_positive(self, name, params.len(), &t, fty, true, 32)
+                            })
+                        })
+                        .collect();
+                    if eff_mode != modes[idx] || lvl != levels[idx] || new_psp != psp[idx] {
+                        modes[idx] = eff_mode;
+                        levels[idx] = lvl;
+                        psp[idx] = new_psp;
+                        changed = true;
+                    }
+                    if let Some(d) = self.inductives.get_mut(name) {
+                        d.mode = modes[idx];
+                        d.level = levels[idx];
+                        d.param_strictly_positive = psp[idx].clone();
+                        d.ctors = ctors.clone();
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            // Compute mutual reachability matrix among group members.
+            let g_len = group.len();
+            let mut reach = vec![vec![false; g_len]; g_len];
+            for (i, (_, _, ctors, _)) in group.iter().enumerate() {
+                for (j, (other_name, _, _, _)) in group.iter().enumerate() {
+                    let target = PosTarget::Data(other_name);
+                    if ctors
+                        .iter()
+                        .flat_map(|c| &c.fields)
+                        .any(|(_, fty)| mentions_target(self, &target, fty, 32))
+                    {
+                        reach[i][j] = true;
+                    }
+                }
+            }
+            for k in 0..g_len {
+                for i in 0..g_len {
+                    if reach[i][k] {
+                        for j in 0..g_len {
+                            if reach[k][j] {
+                                reach[i][j] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Enforce strict positivity for every target in the same SCC (including self).
+            for (i, (name, params, ctors, _)) in group.iter().enumerate() {
+                for (j, (tname, _, _, _)) in group.iter().enumerate() {
+                    if i == j || (reach[i][j] && reach[j][i]) {
+                        let target = PosTarget::Data(tname);
+                        for ctor in ctors {
+                            for (_, fty) in &ctor.fields {
+                                if !strictly_positive(
+                                    self,
+                                    name,
+                                    params.len(),
+                                    &target,
+                                    fty,
+                                    true,
+                                    32,
+                                ) {
+                                    return Err((
+                                        name.clone(),
+                                        KernelError::NonPositiveInductive(
+                                            name.clone(),
+                                            ctor.name.clone(),
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(group
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, params, ctors, _))| InductiveDecl {
+                    name,
+                    params,
+                    ctors,
+                    is_recursive: reach[i][i],
+                    mode: modes[i],
+                    level: levels[i],
+                    param_strictly_positive: psp[i].clone(),
+                })
+                .collect())
+        })();
+        match res {
+            Ok(decls) => {
+                for d in decls {
+                    self.inductives.insert(d.name.clone(), d);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                for (name, old) in prevs.into_iter().rev() {
+                    match old {
+                        Some(d) => {
+                            self.inductives.insert(name, d);
+                        }
+                        None => {
+                            self.inductives.remove(&name);
+                        }
+                    }
+                }
+                Err(e)
+            }
         }
-        self.inductives.insert(
-            name.clone(),
-            InductiveDecl {
-                name,
-                params,
-                ctors,
-                is_recursive,
-                mode: effective_mode,
-            },
-        );
-        Ok(())
     }
 }
 
@@ -538,27 +713,126 @@ fn pop_type(ty: &Term, k: usize) -> Result<Term, KernelError> {
     Ok(ty.shift(-dk, 0))
 }
 
-fn mentions_data(target: &str, term: &Term) -> bool {
-    term_any(
-        term,
-        0,
-        &mut |_, t| matches!(t, Term::DataTy { name, .. } if name == target),
-    )
+#[derive(Clone, Copy)]
+enum PosTarget<'a> {
+    Data(&'a str),
+    Param(usize),
 }
 
-fn check_strictly_positive(target: &str, term: &Term, pos: bool) -> bool {
-    match term {
-        Term::DataTy { name, args } => {
-            (pos || name != target) && args.iter().all(|a| check_strictly_positive(target, a, pos))
+impl<'a> PosTarget<'a> {
+    fn shift(self, d: usize) -> Self {
+        match self {
+            PosTarget::Data(n) => PosTarget::Data(n),
+            PosTarget::Param(p) => PosTarget::Param(p.saturating_add(d)),
         }
-        Term::Pi {
-            param_ty, body_ty, ..
-        } => !mentions_data(target, param_ty) && check_strictly_positive(target, body_ty, pos),
-        _ => term
-            .try_visit_children(&mut |_, c| {
-                check_strictly_positive(target, c, pos)
+    }
+}
+
+fn mentions_target(env: &Env, target: &PosTarget<'_>, term: &Term, depth: usize) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let w = whnf_or(env, term);
+    match (&w, target) {
+        (Term::DataTy { name, .. }, PosTarget::Data(t)) if name == t => true,
+        (Term::Var(i), PosTarget::Param(p)) if i == p => true,
+        _ => w
+            .try_visit_children(&mut |d, c| {
+                (!mentions_target(env, &target.shift(d), c, depth - 1))
                     .then_some(())
                     .ok_or(())
+            })
+            .is_err(),
+    }
+}
+
+fn strictly_positive(
+    env: &Env,
+    self_name: &str,
+    self_params: usize,
+    target: &PosTarget<'_>,
+    term: &Term,
+    pos: bool,
+    depth: usize,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let w = whnf_or(env, term);
+    match w {
+        Term::Var(i) => !matches!(target, PosTarget::Param(p) if *p == i) || pos,
+        Term::DataTy { name, args } if name == self_name => match target {
+            PosTarget::Data(_) => {
+                pos && args
+                    .iter()
+                    .all(|a| !mentions_target(env, target, a, depth - 1))
+            }
+            PosTarget::Param(_) => {
+                let uniform = args.len() == self_params
+                    && args
+                        .iter()
+                        .enumerate()
+                        .all(|(i, a)| matches!(a, Term::Var(v) if *v == self_params - 1 - i));
+                if uniform {
+                    pos
+                } else {
+                    args.iter()
+                        .all(|a| !mentions_target(env, target, a, depth - 1))
+                }
+            }
+        },
+        Term::DataTy { name, args } => env.get_inductive(&name).is_some_and(|decl| {
+            args.len() == decl.param_strictly_positive.len()
+                && args
+                    .iter()
+                    .zip(&decl.param_strictly_positive)
+                    .all(|(a, &sp)| {
+                        if sp {
+                            strictly_positive(
+                                env,
+                                self_name,
+                                self_params,
+                                target,
+                                a,
+                                pos,
+                                depth - 1,
+                            )
+                        } else {
+                            !mentions_target(env, target, a, depth - 1)
+                        }
+                    })
+        }),
+        Term::Pi {
+            param_ty, body_ty, ..
+        } => {
+            !mentions_target(env, target, &param_ty, depth - 1)
+                && strictly_positive(
+                    env,
+                    self_name,
+                    self_params,
+                    &target.shift(1),
+                    &body_ty,
+                    pos,
+                    depth - 1,
+                )
+        }
+        Term::App { fun, arg } => {
+            !mentions_target(env, target, &arg, depth - 1)
+                && strictly_positive(env, self_name, self_params, target, &fun, pos, depth - 1)
+        }
+        _ => w
+            .try_visit_children(&mut |d, c| {
+                strictly_positive(
+                    env,
+                    self_name,
+                    self_params,
+                    &target.shift(d),
+                    c,
+                    pos,
+                    depth - 1,
+                )
+                .then_some(())
+                .ok_or(())
             })
             .is_ok(),
     }
@@ -962,13 +1236,14 @@ fn infer(
         Term::DataTy { name, args } => {
             let decl = ind(env, name)?.clone();
             check_arity(format!("DataTy::{name}"), decl.params.len(), args.len())?;
-            for (arg, (_, pty)) in args.iter().zip(decl.params.iter()) {
+            for (i, (arg, (_, pty))) in args.iter().zip(decl.params.iter()).enumerate() {
                 check_borrow_escape(
                     contains_borrow_ty(env, arg),
                     &format!("DataTy::{name}"),
                     arg,
                 )?;
-                let _ = check_expr(env, ctx, arg, pty, Usage::Zero)?;
+                let exp_pty = subst_params(pty, &args[..i]);
+                let _ = check_expr(env, ctx, arg, &exp_pty, Usage::Zero)?;
             }
             for (fmult, fty) in decl
                 .ctors
@@ -987,7 +1262,7 @@ fn infer(
                     )));
                 }
             }
-            Ok((Term::Type(0), z()))
+            Ok((Term::Type(decl.level), z()))
         }
 
         Term::Ctor {

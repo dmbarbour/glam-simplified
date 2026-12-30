@@ -181,39 +181,6 @@ fn build_synth_env(
     type_aliases: &BTreeSet<SlotPath>,
 ) -> Env {
     let mut env = ambient_synth_env();
-    for (p, info) in lowered_data {
-        let _ = env.register_inductive_with_mode(
-            p.to_dotted(),
-            info.params.clone(),
-            info.ctors.clone(),
-            info.mode,
-        );
-    }
-    for (p, info) in lowered_structs {
-        if info.is_nominal() {
-            let cfields: Vec<(Usage, Term)> = info
-                .fields
-                .iter()
-                .map(|(_, fty)| {
-                    let u = if type_resource_mode(&env, fty).is_substructural() {
-                        Usage::One
-                    } else {
-                        Usage::Many
-                    };
-                    (u, fty.clone())
-                })
-                .collect();
-            let _ = env.register_inductive_with_mode(
-                p.to_dotted(),
-                Vec::new(),
-                vec![CtorDecl {
-                    name: "Mk".to_string(),
-                    fields: cfields,
-                }],
-                info.mode,
-            );
-        }
-    }
     for (p, ct) in lowered_abstracts {
         env.insert_opaque(p.to_dotted(), ct.clone());
     }
@@ -226,6 +193,53 @@ fn build_synth_env(
             env.insert_opaque(p.to_dotted(), pt.contract.clone());
         }
     }
+    let mut pre_env = env.clone();
+    let mut pre_group = Vec::new();
+    for (p, info) in lowered_data {
+        pre_group.push((p.to_dotted(), info.params.clone(), Vec::new(), info.mode));
+    }
+    for (p, info) in lowered_structs {
+        if info.is_nominal() {
+            pre_group.push((p.to_dotted(), Vec::new(), Vec::new(), info.mode));
+        }
+    }
+    let _ = pre_env.register_inductive_group(pre_group);
+
+    let mut group = Vec::new();
+    for (p, info) in lowered_data {
+        group.push((
+            p.to_dotted(),
+            info.params.clone(),
+            info.ctors.clone(),
+            info.mode,
+        ));
+    }
+    for (p, info) in lowered_structs {
+        if info.is_nominal() {
+            let cfields: Vec<(Usage, Term)> = info
+                .fields
+                .iter()
+                .map(|(_, fty)| {
+                    let u = if type_resource_mode(&pre_env, fty).is_substructural() {
+                        Usage::One
+                    } else {
+                        Usage::Many
+                    };
+                    (u, fty.clone())
+                })
+                .collect();
+            group.push((
+                p.to_dotted(),
+                Vec::new(),
+                vec![CtorDecl {
+                    name: "Mk".to_string(),
+                    fields: cfields,
+                }],
+                info.mode,
+            ));
+        }
+    }
+    let _ = env.register_inductive_group(group);
     env
 }
 
