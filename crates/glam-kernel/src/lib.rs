@@ -2171,4 +2171,687 @@ mod tests {
             "Track 4.7: distinct functions must never be equated"
         );
     }
+
+    #[test]
+    fn audit_r2_s1_kernel_positivity_substructural_borrow_and_defeq() {
+        let u64_ty = Term::u64_ty();
+        let false_prop = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(false));
+
+        // ------------------------------------------------------------------
+        // R2-S1-01: PosCheck::strictly_pos `uniform` must track binder depth!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive("Empty", vec![], vec![]).unwrap();
+            // Swap (0 A B K0 K1 : Type 0):
+            //   ctor0: (ω: A -> False)
+            //   ctor1: (ω: K0), (ω: Σ(0 X : Type 0). Swap B K0 K1 X)
+            // Inside Sigma.snd_ty (binder depth 1), A=Var(4), B=Var(3), K0=Var(2), K1=Var(1), X=Var(0),
+            // so [Var(3), Var(2), Var(1), Var(0)] rotates B into negative slot A!
+            env.register_inductive_with_mode(
+                "Swap",
+                vec![
+                    (Usage::Zero, Term::Type(0)),
+                    (Usage::Zero, Term::Type(0)),
+                    (Usage::Zero, Term::Type(0)),
+                    (Usage::Zero, Term::Type(0)),
+                ],
+                vec![
+                    CtorDecl {
+                        name: "C0".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::arrow(Usage::Many, Term::Var(3), false_prop.clone()),
+                        )],
+                    },
+                    CtorDecl {
+                        name: "C1".into(),
+                        fields: vec![
+                            (Usage::Many, Term::Var(1)),
+                            (
+                                Usage::One,
+                                Term::sigma(
+                                    Usage::Zero,
+                                    Term::Type(0),
+                                    Term::DataTy {
+                                        name: "Swap".into(),
+                                        args: vec![
+                                            Term::Var(3),
+                                            Term::Var(2),
+                                            Term::Var(1),
+                                            Term::Var(0),
+                                        ],
+                                    },
+                                ),
+                            ),
+                        ],
+                    },
+                ],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let bad = env.register_inductive_with_mode(
+                "Bad",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBad".into(),
+                    fields: vec![(
+                        Usage::One,
+                        Term::DataTy {
+                            name: "Swap".into(),
+                            args: vec![
+                                Term::UnitTy,
+                                Term::DataTy {
+                                    name: "Bad".into(),
+                                    args: vec![],
+                                },
+                                Term::UnitTy,
+                                Term::DataTy {
+                                    name: "Empty".into(),
+                                    args: vec![],
+                                },
+                            ],
+                        },
+                    )],
+                }],
+                ResourceMode::LINEAR,
+            );
+            assert!(
+                !env.get_inductive("Swap").unwrap().param_strictly_positive[1],
+                "R2-S1-01: rotated Swap parameter B under Sigma binder must have psp[1] == false"
+            );
+            assert!(
+                bad.is_err(),
+                "R2-S1-01: rotated Swap parameter under binder must NOT be strictly positive"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S1-02: register_inductive_group fixed-point cap & iter==0 break!
+        // ------------------------------------------------------------------
+        {
+            // (a) 2-type mutual group rotating 5 params takes > g_len + 1 iterations!
+            let mut env = Env::new();
+            env.register_inductive("Empty", vec![], vec![]).unwrap();
+            let ten_params = vec![(Usage::Zero, Term::Type(0)); 10];
+            let a_spec: crate::check::InductiveSpec = (
+                "A".into(),
+                ten_params.clone(),
+                vec![CtorDecl {
+                    name: "MkA".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::DataTy {
+                            name: "B".into(),
+                            args: vec![
+                                Term::Var(8),
+                                Term::Var(7),
+                                Term::Var(6),
+                                Term::Var(5),
+                                Term::UnitTy,
+                                Term::Var(3),
+                                Term::Var(2),
+                                Term::Var(1),
+                                Term::Var(0),
+                                Term::DataTy {
+                                    name: "Empty".into(),
+                                    args: vec![],
+                                },
+                            ],
+                        },
+                    )],
+                }],
+                ResourceMode::UNRESTRICTED,
+            );
+            let b_spec: crate::check::InductiveSpec = (
+                "B".into(),
+                ten_params,
+                vec![
+                    CtorDecl {
+                        name: "BBase".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::arrow(Usage::Many, Term::Var(9), false_prop.clone()),
+                        )],
+                    },
+                    CtorDecl {
+                        name: "BStep".into(),
+                        fields: vec![
+                            (Usage::Many, Term::Var(4)),
+                            (
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: "A".into(),
+                                    args: (0..10).rev().map(Term::Var).collect(),
+                                },
+                            ),
+                        ],
+                    },
+                ],
+                ResourceMode::UNRESTRICTED,
+            );
+            env.register_inductive_group(vec![a_spec, b_spec]).unwrap();
+            assert!(
+                !env.get_inductive("B").unwrap().param_strictly_positive[4],
+                "R2-S1-02a: B.psp[4] must converge to false across 5 rotations"
+            );
+
+            // (b) iter == 0 early break with forward reference to populated ctors!
+            let mut env2 = Env::new();
+            env2.register_inductive_with_mode(
+                "UniqTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            let fwd_bad = env2.register_inductive_group(vec![
+                (
+                    "WrapA".into(),
+                    vec![],
+                    vec![CtorDecl {
+                        name: "MkA".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "BoxB".into(),
+                                args: vec![Term::DataTy {
+                                    name: "UniqTok".into(),
+                                    args: vec![],
+                                }],
+                            },
+                        )],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+                (
+                    "BoxB".into(),
+                    vec![(Usage::Zero, Term::Type(0))],
+                    vec![CtorDecl {
+                        name: "MkB".into(),
+                        fields: vec![(Usage::Many, Term::Var(0))],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+            ]);
+            assert!(
+                fwd_bad.is_err(),
+                "R2-S1-02b: forward reference WrapA -> BoxB(UniqTok) must not bypass iter==0 check"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S1-03: Overwriting existing inductives in Env must be rejected!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "A",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkA".into(),
+                    fields: vec![(Usage::Many, Term::UnitTy)],
+                }],
+            )
+            .unwrap();
+            env.register_inductive(
+                "B",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkB".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "A".into(),
+                                args: vec![],
+                            },
+                            false_prop.clone(),
+                        ),
+                    )],
+                }],
+            )
+            .unwrap();
+            let overwrite = env.register_inductive(
+                "A",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkA".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::DataTy {
+                            name: "B".into(),
+                            args: vec![],
+                        },
+                    )],
+                }],
+            );
+            assert!(
+                overwrite.is_err(),
+                "R2-S1-03: overwriting already-registered inductive A must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S1-04 & R2-S1-05 & R2-S1-06: Substructural polymorphism,
+        // non-Zero Sigma, Cursor LetPair/Proj, Let/Pair/HK BorrowTy & closure
+        // smuggling, whnf fuel exhaustion, and nested DataTy validation!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "UniqTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            let uniq_ty = Term::DataTy {
+                name: "UniqTok".into(),
+                args: vec![],
+            };
+            let mk_uniq = Term::Ctor {
+                data_name: "UniqTok".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            };
+            env.insert_opaque("Cursor", Term::Type(0));
+            let cursor_ty = Term::Global("Cursor".into());
+            env.insert_opaque(
+                "mk_cursor",
+                Term::arrow(Usage::Many, Term::UnitTy, cursor_ty.clone()),
+            );
+            env.insert_opaque(
+                "concat_c",
+                Term::arrow(
+                    Usage::One,
+                    cursor_ty.clone(),
+                    Term::arrow(Usage::One, cursor_ty.clone(), cursor_ty.clone()),
+                ),
+            );
+            env.insert_opaque(
+                "drop_uniq",
+                Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
+            );
+            env.insert_opaque(
+                "read_uniq",
+                Term::arrow(
+                    Usage::Many,
+                    Term::borrow_ty(uniq_ty.clone()),
+                    u64_ty.clone(),
+                ),
+            );
+
+            // R2-S1-04 (1): Polymorphic Let duplicating UniqTok
+            let dup_poly = Term::lam(
+                Usage::Zero,
+                Term::Type(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::arrow(Usage::Many, Term::UnitTy, Term::Var(0)),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::Var(1),
+                        Term::app(Term::Var(0), Term::UnitVal),
+                        Term::RecordVal(vec![
+                            ("a".into(), Term::Var(0)),
+                            ("b".into(), Term::Var(0)),
+                        ]),
+                    ),
+                ),
+            );
+            let dup_uniq_exploit = Term::app(
+                Term::app(dup_poly, uniq_ty.clone()),
+                Term::lam(Usage::Many, Term::UnitTy, mk_uniq.clone()),
+            );
+            assert!(
+                infer_closed(&env, &dup_uniq_exploit).is_err(),
+                "R2-S1-04(1): polymorphic dup applied to UniqTok must be rejected"
+            );
+
+            // R2-S1-04 (2): Sigma(Many, Type 0, Var 0) duplicating UniqTok
+            let sig_many_dup = Term::let_pair(
+                Term::pair(
+                    Usage::Many,
+                    uniq_ty.clone(),
+                    mk_uniq.clone(),
+                    Term::sigma(Usage::Many, Term::Type(0), Term::Var(0)),
+                ),
+                Term::RecordVal(vec![("a".into(), Term::Var(0)), ("b".into(), Term::Var(0))]),
+            );
+            assert!(
+                infer_closed(&env, &sig_many_dup).is_err(),
+                "R2-S1-04(2): Sigma(Many, Type 0, Var 0) must not duplicate UniqTok"
+            );
+
+            // R2-S1-04 (3): Opaque Cursor duplicated via LetPair & dropped via Proj
+            let lp_cursor_dup = Term::let_pair(
+                Term::pair(
+                    Usage::Many,
+                    Term::UnitVal,
+                    Term::app(Term::Global("mk_cursor".into()), Term::UnitVal),
+                    Term::sigma(Usage::Many, Term::UnitTy, cursor_ty.clone()),
+                ),
+                Term::app(
+                    Term::app(Term::Global("concat_c".into()), Term::Var(0)),
+                    Term::Var(0),
+                ),
+            );
+            assert!(
+                infer_closed(&env, &lp_cursor_dup).is_err(),
+                "R2-S1-04(3a): LetPair must not alias opaque Cursor from closed producer"
+            );
+            let proj_cursor_drop = Term::proj(
+                Term::RecordVal(vec![
+                    ("a".into(), Term::UnitVal),
+                    (
+                        "b".into(),
+                        Term::app(Term::Global("mk_cursor".into()), Term::UnitVal),
+                    ),
+                ]),
+                "a",
+            );
+            assert!(
+                infer_closed(&env, &proj_cursor_drop).is_err(),
+                "R2-S1-04(3b): Proj must not drop opaque Cursor from closed producer"
+            );
+
+            // R2-S1-05 (1): Term::Let smuggling BorrowTy out of Borrow & closure into RecordVal
+            let let_closure = Term::app(
+                Term::let_in(
+                    Usage::Zero,
+                    Term::Type(0),
+                    Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
+                    Term::lam(
+                        Usage::Many,
+                        Term::Var(0),
+                        Term::RecordVal(vec![("f".into(), Term::Var(0))]),
+                    ),
+                ),
+                Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)),
+            );
+            assert!(
+                infer_closed(&env, &let_closure).is_err(),
+                "R2-S1-05(1a): Term::Let must not smuggle first-class closure into RecordVal"
+            );
+            let let_borrow_id = Term::let_in(
+                Usage::Zero,
+                Term::Type(0),
+                Term::borrow_ty(uniq_ty.clone()),
+                Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
+            );
+            assert!(
+                infer_closed(&env, &let_borrow_id).is_err(),
+                "R2-S1-05(1b): Term::Let must not bind BorrowTy as a Type 0 variable"
+            );
+
+            // R2-S1-05 (2): Non-Zero Pair smuggling closure
+            let pair_closure = Term::pair(
+                Usage::Many,
+                Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
+                Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)),
+                Term::sigma(Usage::Many, Term::Type(0), Term::Var(0)),
+            );
+            assert!(
+                infer_closed(&env, &pair_closure).is_err(),
+                "R2-S1-05(2): Pair(Many, U64->U64, ...) must not smuggle first-class closure"
+            );
+
+            // R2-S1-05 (3): Higher-kinded Bool -> Type 0 smuggling BorrowTy & closure
+            let hk_bor = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    Term::arrow(Usage::Many, Term::BoolTy, Term::Type(0)),
+                    Term::lam(
+                        Usage::Many,
+                        Term::app(Term::Var(0), Term::BoolVal(true)),
+                        Term::Var(0),
+                    ),
+                ),
+                Term::lam(Usage::Many, Term::BoolTy, Term::borrow_ty(uniq_ty.clone())),
+            );
+            assert!(
+                infer_closed(&env, &hk_bor).is_err(),
+                "R2-S1-05(3): Higher-kinded Bool -> Type 0 must not smuggle BorrowTy"
+            );
+
+            // R2-S1-06: Nested DataTy validation (Outer -> Maybe (U64 -> U64) & OuterLin -> Maybe UniqTok)
+            env.register_inductive(
+                "Maybe",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![
+                    CtorDecl {
+                        name: "None".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "Some".into(),
+                        fields: vec![(Usage::Many, Term::Var(0))],
+                    },
+                ],
+            )
+            .unwrap();
+            env.register_inductive(
+                "Outer",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![
+                    CtorDecl {
+                        name: "Empty".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "Wrap".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "Maybe".into(),
+                                args: vec![Term::Var(0)],
+                            },
+                        )],
+                    },
+                ],
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "OuterLin",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![
+                    CtorDecl {
+                        name: "Empty".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "Wrap".into(),
+                        fields: vec![(
+                            Usage::One,
+                            Term::DataTy {
+                                name: "Maybe".into(),
+                                args: vec![Term::Var(0)],
+                            },
+                        )],
+                    },
+                ],
+                ResourceMode::LINEAR.join(ResourceMode::UNIQUE),
+            )
+            .unwrap();
+            assert!(
+                infer_closed(
+                    &env,
+                    &Term::DataTy {
+                        name: "Outer".into(),
+                        args: vec![Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone())],
+                    }
+                )
+                .is_err(),
+                "R2-S1-06a: Outer (U64 -> U64) must be rejected"
+            );
+            assert!(
+                infer_closed(
+                    &env,
+                    &Term::DataTy {
+                        name: "OuterLin".into(),
+                        args: vec![uniq_ty.clone()],
+                    }
+                )
+                .is_err(),
+                "R2-S1-06b: OuterLin UniqTok wrapping unrestricted Maybe must be rejected"
+            );
+
+            // R2-S1-04(5) & R2-S1-05(4): whnf fuel exhaustion must fail closed, never allow
+            // Usage::Many on UniqTok or RecordTy containing U64 -> U64!
+            env.insert_transparent("BurnInf", Term::BoolTy, Term::Global("BurnInf".into()));
+            let fuel_cond = Term::Global("BurnInf".into());
+            let fuel_uniq_lam = Term::lam(
+                Usage::Many,
+                Term::If {
+                    cond: fuel_cond.clone().into(),
+                    then_br: uniq_ty.clone().into(),
+                    else_br: Term::UnitTy.into(),
+                },
+                Term::UnitVal,
+            );
+            assert!(
+                infer_closed(&env, &fuel_uniq_lam).is_err(),
+                "R2-S1-04(5): whnf fuel exhaustion in ensure_binding_mult must fail closed"
+            );
+            let fuel_rec_fn = Term::RecordTy(vec![(
+                "f".into(),
+                Term::If {
+                    cond: fuel_cond.into(),
+                    then_br: Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()).into(),
+                    else_br: Term::UnitTy.into(),
+                },
+            )]);
+            assert!(
+                infer_closed(&env, &fuel_rec_fn).is_err(),
+                "R2-S1-05(4): whnf fuel exhaustion in RecordTy first-order check must fail closed"
+            );
+
+            // R2-S1-Low2: Cyclic transparent Env definition must return Err(ReductionFuelExhausted), not stack overflow!
+            let mut cyc_env = Env::new();
+            cyc_env.insert_transparent(
+                "LoopLazy",
+                Term::Type(0),
+                Term::lazy_ty(Term::Global("LoopLazy".into())),
+            );
+            assert!(
+                infer_closed(
+                    &cyc_env,
+                    &Term::RecordTy(vec![("x".into(), Term::Global("LoopLazy".into()))])
+                )
+                .is_err(),
+                "R2-S1-Low2: cyclic LoopLazy must fail closed cleanly without stack overflow"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S1-07 + Duplicate MatchArm: def_eq for Match uses real field types
+        // and rejects bogus field_count; Match rejects duplicate ctor_idx!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "PBox",
+                vec![(Usage::Zero, Term::Prop)],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::Many, Term::Var(0))],
+                }],
+            )
+            .unwrap();
+            env.insert_opaque("P", Term::Prop);
+            env.insert_opaque("p1", Term::Global("P".into()));
+            env.insert_opaque(
+                "F",
+                Term::arrow(Usage::Many, Term::Global("P".into()), Term::Type(0)),
+            );
+            let pbox_p = Term::DataTy {
+                name: "PBox".into(),
+                args: vec![Term::Global("P".into())],
+            };
+            let m1 = Term::Match {
+                scrutinee: Term::Var(0).into(),
+                ret_ty: Term::Type(0).into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::app(Term::Global("F".into()), Term::Var(0)),
+                }],
+            };
+            let m2 = Term::Match {
+                scrutinee: Term::Var(0).into(),
+                ret_ty: Term::Type(0).into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::app(Term::Global("F".into()), Term::Global("p1".into())),
+                }],
+            };
+            assert!(
+                def_eq_with_locals(&env, &[(Usage::Many, pbox_p.clone())], &m1, &m2).unwrap(),
+                "R2-S1-07a: def_eq on Match must push real field type P for Prop irrelevance"
+            );
+            // Bogus huge field_count must return Ok(false) immediately, never OOM!
+            let bogus_m = Term::Match {
+                scrutinee: Term::UnitVal.into(),
+                ret_ty: Term::UnitTy.into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: usize::MAX,
+                    body: Term::UnitVal,
+                }],
+            };
+            assert!(
+                !def_eq_with_locals(
+                    &env,
+                    &[],
+                    &bogus_m,
+                    &Term::Match {
+                        scrutinee: Term::UnitVal.into(),
+                        ret_ty: Term::UnitTy.into(),
+                        arms: vec![MatchArm {
+                            ctor_idx: 0,
+                            field_count: usize::MAX,
+                            body: Term::BoolVal(true),
+                        }],
+                    }
+                )
+                .unwrap(),
+                "R2-S1-07b: def_eq on ill-typed Match with usize::MAX field_count must return false"
+            );
+            // Duplicate MatchArm ctor_idx must be rejected!
+            let dup_arm = Term::lam(
+                Usage::Many,
+                pbox_p,
+                Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: Term::UnitTy.into(),
+                    arms: vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 1,
+                            body: Term::UnitVal,
+                        },
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 1,
+                            body: Term::UnitVal,
+                        },
+                    ],
+                },
+            );
+            assert!(
+                infer_closed(&env, &dup_arm).is_err(),
+                "R2-S1-Low1: duplicate MatchArm ctor_idx must be rejected"
+            );
+        }
+    }
 }
