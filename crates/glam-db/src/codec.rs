@@ -616,5 +616,17 @@ pub fn format_term_brief(t: &Term) -> String {
             format!("{} == {}", format_term_brief(lhs), format_term_brief(rhs))
         }
         Term::Refl { val, .. } => format!("refl({})", format_term_brief(val)),
+        Term::BorrowTy(inner) => format!("&{}", format_term_brief(inner)),
+        Term::Borrow { target, obs, cont } => format!(
+            "borrow {} as & in {} ; {}",
+            format_term_brief(target),
+            format_term_brief(obs),
+            format_term_brief(cont)
+        ),
+        Term::TryAlt { primary, fallback } => format!(
+            "try-alt({}, {})",
+            format_term_brief(primary),
+            format_term_brief(fallback)
+        ),
     }
 }

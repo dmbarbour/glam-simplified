@@ -602,6 +602,9 @@ mod tests {
                 ret_ty: Box::new(Term::u64_ty()),
                 body: Box::new(Term::Var(0)),
             },
+            Term::borrow_ty(Term::u64_ty()),
+            Term::borrow(Term::Var(0), Term::Var(0), Term::Var(0)),
+            Term::try_alt(Term::Var(0), Term::Var(1)),
         ];
 
         for term in samples {

@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash};
-use glam_kernel::{Env, check};
+use glam_kernel::{CtorDecl, Env, Usage, check, type_resource_mode};
 
 use crate::ObjError;
 use crate::path::SlotPath;
@@ -90,8 +90,8 @@ fn check_resolved(
     checked_slots: &mut usize,
     cached_slots: &mut usize,
 ) -> Result<(), ObjError> {
-    // Register all user-declared `(data ...)` inductives on this object into a derived `Env`
-    // and compute a deterministic digest so changing any datatype invalidates term caches.
+    // Register all user-declared `(:data ...)` inductives and nominal `:opaque`/`:linear`/`:unique`
+    // `(:struct ...)` types into a derived `Env`, hashing their interfaces into `data_digest`.
     let mut env_with_data = base_env.clone();
     let mut data_digest_h = FactHash::hasher();
     let mut has_data = false;
@@ -99,6 +99,7 @@ fn check_resolved(
         if let ResolvedSlot::DataDecl {
             params,
             ctors,
+            mode,
             interface_hash,
             ..
         } = slot
@@ -108,12 +109,64 @@ fn check_resolved(
                 .write_path(&path.0)
                 .write_digest(interface_hash.digest());
             env_with_data
-                .register_inductive(path.to_dotted(), params.clone(), ctors.clone())
+                .register_inductive_with_mode(
+                    path.to_dotted(),
+                    params.clone(),
+                    ctors.clone(),
+                    *mode,
+                )
                 .map_err(|err| ObjError::KernelCheckFailed {
                     slot: path.clone(),
                     err,
                 })?;
         }
+    }
+    let nominal_structs: Vec<_> = obj
+        .slots
+        .iter()
+        .filter_map(|(path, slot)| match slot {
+            ResolvedSlot::StructDecl {
+                fields,
+                is_opaque,
+                mode,
+                interface_hash,
+                ..
+            } if *is_opaque || mode.is_substructural() => {
+                Some((path, fields, *mode, *interface_hash))
+            }
+            _ => None,
+        })
+        .collect();
+    for (path, fields, mode, interface_hash) in nominal_structs {
+        has_data = true;
+        data_digest_h
+            .write_path(&path.0)
+            .write_digest(interface_hash.digest());
+        let ctor_fields: Vec<(Usage, _)> = fields
+            .iter()
+            .map(|(_, fty)| {
+                let u = if type_resource_mode(&env_with_data, fty).is_substructural() {
+                    Usage::One
+                } else {
+                    Usage::Many
+                };
+                (u, fty.clone())
+            })
+            .collect();
+        env_with_data
+            .register_inductive_with_mode(
+                path.to_dotted(),
+                Vec::new(),
+                vec![CtorDecl {
+                    name: "Mk".to_string(),
+                    fields: ctor_fields,
+                }],
+                mode,
+            )
+            .map_err(|err| ObjError::KernelCheckFailed {
+                slot: path.clone(),
+                err,
+            })?;
     }
     let data_digest = has_data.then(|| data_digest_h.finish());
 

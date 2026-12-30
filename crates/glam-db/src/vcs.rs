@@ -2324,7 +2324,7 @@ fn collect_body_reads(prefix: &SlotPath, body: &SlotBody, out: &mut Vec<SlotPath
         | SlotBody::DataSchema { deps, .. }
         | SlotBody::CtorField { deps, .. }
         | SlotBody::StructField { deps, .. } => push_resolved_deps(prefix, deps, out),
-        SlotBody::StructSchema => {}
+        SlotBody::StructSchema { .. } => {}
     }
 }
 

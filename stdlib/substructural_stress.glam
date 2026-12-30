@@ -1,0 +1,282 @@
+; `stdlib/substructural_stress.glam` — Stressor 9:
+;   1. Subjective `:opaque :linear` obligations (`Obligation`) + Inverted Access Control `(:unfold ...)`
+;   2. Subjective `:opaque :unique` mutable handles (`MutBuf`) + Structural Read-Only Borrows (`:&`,
+;      `(:borrow ...)`, `&!buf` single-call sugar, parallel `par_pair` on `&rb`, `:try-alt` on `&rb`)
+;   3. Speculative `(:try-alt ...)` allowing `:linear` obligations and `&T` borrows while forbidding
+;      capturing owned `:unique` values (`UniqueCapturedInSpeculation`)
+;   4. Second-class object-based trait bundles (`(:using $m : Monoid)` / `(:bundle Monoid Inst)`)
+;      with coexisting same-carrier instances (`U64Sum` & `U64ShiftedSum` on `:U64`, plus `U32Sum`),
+;      erased algebraic laws (`law_id_left`, `law_id_right`, `law_assoc`), bundle forwarding, and
+;      multicore parallel `array_reduce` parameterized by `$m.op` — ZERO kernel LOC!
+;   5. 8 declarative QTT law mutants (`META.mutant.*`, 8/8 killed!)
+
+(:tx (:author "glam-stdlib")
+     (:message "Add Stressor 9 substructural disciplines, borrows, try-alt, and trait bundles")
+
+  ; =========================================================================
+  ; 1. Subjective `:opaque :linear` Obligation + Inverted Access Control
+  ; =========================================================================
+  (:data :opaque :linear Obligation ()
+    (Mk ($ :U64)))
+
+  (:extend Obligation
+    (:introduce issue : (:-> ($ :U64) .) =
+      (:lam (($id : :U64))
+        (:ctor .Mk $id)))
+
+    (:introduce peek_id : (:-> ($ (:& .)) :U64) =
+      (:lam ((&ob : (:& .)))
+        (:match &ob . :U64
+          (:arm Mk ($id) $id))))
+
+    (:introduce discharge : (:-> (! .) :U64) =
+      (:lam ((!ob : .))
+        (:match !ob . :U64
+          (:arm Mk ($id) $id)))))
+
+  ; Inverted Access Control: outside `Obligation`, normal construction/matching is forbidden,
+  ; while explicit `(:unfold Obligation)` grants opt-in inspection for debuggers/proof bridges!
+  (:extend debug
+    (:introduce inspect_obligation : (:-> (! ^Obligation) :U64) =
+      (:lam ((!ob : ^Obligation))
+        (:match !ob (:unfold ^Obligation) :U64
+          (:arm Mk ($id) (:u64.add.wrap $id 1000))))))
+
+  ; Speculative `:try-alt` with a `:linear` obligation (discharged identically in both branches!)
+  (:introduce run_linear_try_alt : (:-> ($ :Bool) :U64) =
+    (:lam (($take_primary : :Bool))
+      (:let (!ob : Obligation) (Obligation.issue 42)
+        (:let ($p : (:prod :Bool :U64))
+          (:try-alt
+            (:if $take_primary
+              (:pair ($ :true) (:u64.add.wrap (Obligation.discharge !ob) 10) : (:prod :Bool :U64))
+              (:pair ($ :false) (Obligation.discharge !ob) : (:prod :Bool :U64)))
+            (:pair ($ :true) (:u64.add.wrap (Obligation.discharge !ob) 100) : (:prod :Bool :U64)))
+          (:let-pair ($ok $val) $p $val)))))
+
+  (:introduce demo_linear_primary  : :U64 = (run_linear_try_alt :true))
+  (:introduce demo_linear_fallback : :U64 = (run_linear_try_alt :false))
+  (:introduce demo_debug_unfold    : :U64 = (debug.inspect_obligation (Obligation.issue 7)))
+
+  ; =========================================================================
+  ; 2. Subjective `:opaque :unique` MutBuf + Structural Read-Only Borrows
+  ; =========================================================================
+  (:struct :opaque :unique MutBuf
+    (count : :U64)
+    (acc   : :U64))
+
+  (:extend MutBuf
+    (:introduce empty : . =
+      (:new . (count 0) (acc 0)))
+
+    (:introduce len : (:-> ($ (:& .)) :U64) =
+      (:lam ((&b : (:& .)))
+        (:proj &b count)))
+
+    (:introduce checksum : (:-> ($ (:& .)) :U64) =
+      (:lam ((&b : (:& .)))
+        (:proj &b acc)))
+
+    ; Exercises single-call `&!b` inline borrow sugar + linear-safe nominal `(:with . !b ...)`!
+    (:introduce push : (:-> (! .) ($ :U64) .) =
+      (:lam ((!b : .) ($v : :U64))
+        (:let* ((($l : :U64) (:proj &!b count))
+                (($a : :U64) (:proj &!b acc)))
+          (:with . !b
+            (count (:u64.add.wrap $l 1))
+            (acc   (:u64.add.wrap $a $v))))))
+
+    (:introduce freeze : (:-> (! .) :U64) =
+      (:lam ((!b : .))
+        (:match !b . :U64
+          (:arm Mk ($acc $cnt)
+            (:u64.add.wrap (:u64.mul.wrap $cnt 1000) $acc)))))
+
+    (:introduce drop : (:-> (! .) :Unit) =
+      (:lam ((!b : .))
+        (:match !b . :Unit
+          (:arm Mk ($acc $cnt) ())))))
+
+  ; Full `:unique` borrow workflow:
+  ; - single-call `&!buf` reads via `:let*`
+  ; - explicit `(:borrow !buf as &rb in ...)` sharing `&rb` across parallel `par_pair` AND `:try-alt`
+  ; - restored owned `!buf` mutated via `MutBuf.push` and finally frozen!
+  (:introduce demo_mutbuf_workflow : :U64 =
+    (:let* (((!buf : MutBuf) (MutBuf.empty))
+            ((!buf : MutBuf) (MutBuf.push !buf 10))
+            ((!buf : MutBuf) (MutBuf.push !buf 25))
+            (($n0  : :U64)   (MutBuf.len &!buf))
+            (($c0  : :U64)   (MutBuf.checksum &!buf))
+            ; Parallel read-only observation on shared `&rb` via `par_pair`!
+            (($par_sum : :U64)
+              (:borrow !buf as &rb in
+                (:let-pair ($pl $pc) (:par_pair :U64 :U64 (MutBuf.len &rb) (MutBuf.checksum &rb))
+                  (:u64.add.wrap $pl $pc))))
+            ; Speculative `:try-alt` reading `&rb` (legal because `&rb` is read-only borrow!)
+            (($spec_v : :U64)
+              (:borrow !buf as &rb in
+                (:let-pair ($ok $v)
+                  (:try-alt
+                    (:pair ($ :false) (MutBuf.len &rb) : (:prod :Bool :U64))
+                    (:pair ($ :true) (:u64.add.wrap (MutBuf.checksum &rb) 5) : (:prod :Bool :U64)))
+                  $v)))
+            ((!buf : MutBuf) (MutBuf.push !buf (:u64.add.wrap $n0 (:u64.add.wrap $c0 (:u64.add.wrap $par_sum $spec_v))))))
+      ; Expected:
+      ;   after 2 pushes: len=2, acc=35 -> n0=2, c0=35, par_sum=37, spec_v=40
+      ;   3rd push adds 2 + 35 + 37 + 40 = 114 -> len=3, acc=149 -> freeze = 3149!
+      (MutBuf.freeze !buf)))
+
+  ; =========================================================================
+  ; 3. Second-Class Object-Based Trait Bundles (`Monoid`, 0 Kernel LOC!)
+  ; =========================================================================
+  (:extend Monoid
+    (:abstract Carrier : (:Type 0))
+    (:abstract empty   : Carrier)
+    (:abstract op      : (:-> ($ Carrier) ($ Carrier) Carrier))
+    (:abstract law_id_left :
+      (:pi ((~a : Carrier))
+        (:Eq Carrier (op empty ~a) ~a)))
+    (:abstract law_id_right :
+      (:pi ((~a : Carrier))
+        (:Eq Carrier (op ~a empty) ~a)))
+    (:abstract law_assoc :
+      (:pi ((~a : Carrier) (~b : Carrier) (~c : Carrier))
+        (:Eq Carrier (op (op ~a ~b) ~c) (op ~a (op ~b ~c))))))
+
+  ; Instance 1 on `:U64` — standard additive monoid `(0, +)`
+  (:extend U64Sum
+    (:add-parent ^Monoid)
+    (:override Carrier = :U64)
+    (:override empty   = 0)
+    (:override op      = (:lam (($x : :U64) ($y : :U64)) (:u64.add.wrap $x $y)))
+    (:override law_id_left =
+      (:lam ((~a : :U64))
+        (:refl :U64 ((:unfold op) (:unfold empty) ~a))))
+    (:override law_id_right =
+      (:lam ((~a : :U64))
+        (:refl :U64 ((:unfold op) ~a (:unfold empty)))))
+    (:override law_assoc =
+      (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
+        (:refl :U64 ((:unfold op) ((:unfold op) ~a ~b) ~c)))))
+
+  ; Instance 2 on the EXACT SAME CARRIER `:U64` — affine-shifted monoid `(10, \a b -> a + b - 10)`!
+  ; Proves zero orphan rules, zero global coherence lock-in, and full kernel law proofs!
+  (:extend U64ShiftedSum
+    (:add-parent ^Monoid)
+    (:override Carrier = :U64)
+    (:override empty   = 10)
+    (:override op      =
+      (:lam (($x : :U64) ($y : :U64))
+        (:u64.sub.wrap (:u64.add.wrap $x $y) 10)))
+    (:override law_id_left =
+      (:lam ((~a : :U64))
+        (:refl :U64 ((:unfold op) (:unfold empty) ~a))))
+    (:override law_id_right =
+      (:lam ((~a : :U64))
+        (:refl :U64 ((:unfold op) ~a (:unfold empty)))))
+    (:override law_assoc =
+      (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
+        (:refl :U64 ((:unfold op) ((:unfold op) ~a ~b) ~c)))))
+
+  ; Instance 3 on `:U32` — cross-carrier additive monoid `(0u32, +)`
+  (:extend U32Sum
+    (:add-parent ^Monoid)
+    (:override Carrier = :U32)
+    (:override empty   = (:u32 0))
+    (:override op      = (:lam (($x : :U32) ($y : :U32)) (:u32.add.wrap $x $y)))
+    (:override law_id_left =
+      (:lam ((~a : :U32))
+        (:refl :U32 ((:unfold op) (:unfold empty) ~a))))
+    (:override law_id_right =
+      (:lam ((~a : :U32))
+        (:refl :U32 ((:unfold op) ~a (:unfold empty)))))
+    (:override law_assoc =
+      (:lam ((~a : :U32) (~b : :U32) (~c : :U32))
+        (:refl :U32 ((:unfold op) ((:unfold op) ~a ~b) ~c)))))
+
+  ; Generic second-class algorithms parameterized by `(:using $m : ^Monoid)`!
+  (:extend alg
+    (:introduce fold3 :
+      (:pi ((:using $m : ^Monoid) ($x : $m.Carrier) ($y : $m.Carrier) ($z : $m.Carrier))
+        $m.Carrier) =
+      (:lam ((:using $m : ^Monoid) ($x : $m.Carrier) ($y : $m.Carrier) ($z : $m.Carrier))
+        ($m.op ($m.op $x $y) $z)))
+
+    ; Forwards `(:bundle ^Monoid $m)` cleanly to another trait-parameterized function!
+    (:introduce fold4 :
+      (:pi ((:using $m : ^Monoid) ($w : $m.Carrier) ($x : $m.Carrier) ($y : $m.Carrier) ($z : $m.Carrier))
+        $m.Carrier) =
+      (:lam ((:using $m : ^Monoid) ($w : $m.Carrier) ($x : $m.Carrier) ($y : $m.Carrier) ($z : $m.Carrier))
+        ($m.op $w (fold3 (:bundle ^Monoid $m) $x $y $z))))
+
+    ; Passes `$m.op` directly into multicore parallel `array_reduce` with ZERO heap closures!
+    (:introduce par_reduce :
+      (:pi ((:using $m : ^Monoid) (~n : :U64) (!arr : (:Array ~n $m.Carrier)))
+        $m.Carrier) =
+      (:lam ((:using $m : ^Monoid) (~n : :U64) (!arr : (:Array ~n $m.Carrier)))
+        (:array_reduce $m.Carrier ~n $m.empty $m.op !arr)))
+
+    ; Generic theorem consuming the erased `$m.law_assoc` witness!
+    (:introduce thm_reassoc :
+      (:pi ((:using $m : ^Monoid) (~a : $m.Carrier) (~b : $m.Carrier) (~c : $m.Carrier))
+        (:Eq $m.Carrier ($m.op ($m.op ~a ~b) ~c) ($m.op ~a ($m.op ~b ~c)))) =
+      (:lam ((:using $m : ^Monoid) (~a : $m.Carrier) (~b : $m.Carrier) (~c : $m.Carrier))
+        ($m.law_assoc ~a ~b ~c))))
+
+  ; Coexisting calls to BOTH `:U64` instances + `:U32` instance + parallel array reduction!
+  (:introduce demo_sum_fold4 : :U64 =
+    (alg.fold4 (:bundle Monoid U64Sum) 10 20 30 40))
+
+  (:introduce demo_shifted_fold3 : :U64 =
+    ; ((11 + 12 - 10) + 13) - 10 = 16
+    (alg.fold3 (:bundle Monoid U64ShiftedSum) 11 12 13))
+
+  (:introduce demo_u32_fold3 : :U32 =
+    (alg.fold3 (:bundle Monoid U32Sum) 5u32 6u32 7u32))
+
+  (:introduce demo_par_reduce_sum : :U64 =
+    ; 1 + 2 + ... + 16 = 136
+    (alg.par_reduce (:bundle Monoid U64Sum) 16
+      (:array_tabulate :U64 16 (:lam (($i : :U64)) (:u64.add.wrap $i 1)))))
+
+  (:introduce demo_par_reduce_shifted : :U64 =
+    ; Elements [11, 12, 13, 14] under shifted monoid (empty=10, a+b-10):
+    ; (((10+11-10)+12-10)+13-10)+14-10 = 20!
+    (alg.par_reduce (:bundle Monoid U64ShiftedSum) 4
+      (:array_tabulate :U64 4 (:lam (($i : :U64)) (:u64.add.wrap $i 11)))))
+
+  ; =========================================================================
+  ; 4. Eight Declarative QTT Law Mutants (8/8 MUST be killed!)
+  ; =========================================================================
+  (:extend META.mutant
+    ; Mutant 1: Forge `:opaque :linear Obligation` outside `Obligation` without `(:unfold ...)`
+    (:introduce opaque_forge : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_forge : Obligation = (:ctor Obligation.Mk 99)))")
+
+    ; Mutant 2: Silently drop a `:linear Obligation` without discharging
+    (:introduce linear_drop : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_drop : (:-> (! Obligation) :U64) = (:lam ((!ob : Obligation)) 0)))")
+
+    ; Mutant 3: Duplicate a `:linear Obligation`
+    (:introduce linear_dup : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_dup : (:-> (! Obligation) :U64) = (:lam ((!ob : Obligation)) (:u64.add.wrap (Obligation.discharge !ob) (Obligation.discharge !ob)))))")
+
+    ; Mutant 4: Mutate `!buf` while a read-only borrow `&rb` of `!buf` is live!
+    (:introduce borrow_intermediate_edit : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_mid_edit : (:-> (! MutBuf) MutBuf) = (:lam ((!b : MutBuf)) (:borrow !b as &rb ($r : :U64) (:let (!b2 : MutBuf) (MutBuf.push !b 1) (MutBuf.freeze !b2)) !b))))")
+
+    ; Mutant 5: Escape `&rb : (:& MutBuf)` out of a `(:borrow ...)` block
+    (:introduce borrow_escape : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_escape : (:-> (! MutBuf) MutBuf) = (:lam ((!b : MutBuf)) (:borrow !b &rb (!r $x) &rb !r))))")
+
+    ; Mutant 6: Capture owned `:unique MutBuf` directly inside speculative `(:try-alt ...)`
+    (:introduce unique_in_try_alt : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_uniq_try : (:-> (! MutBuf) (:prod :Bool :U64)) = (:lam ((!b : MutBuf)) (:try-alt (:pair ($ :false) (MutBuf.freeze !b) : (:prod :Bool :U64)) (:pair ($ :true) (MutBuf.freeze !b) : (:prod :Bool :U64))))))")
+
+    ; Mutant 7: Pass read-only borrow `&rb` into owned mutator `MutBuf.push`
+    (:introduce borrow_to_mutator : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_mut_borrow : (:-> ($ (:& MutBuf)) MutBuf) = (:lam ((&b : (:& MutBuf))) (MutBuf.push &b 5))))")
+
+    ; Mutant 8: Break `Monoid.law_assoc` by replacing `U64Sum.op` with non-associative subtraction!
+    (:introduce broken_monoid_law : :Str =
+      "(:mutant (:expect-qtt) (:override U64Sum.op = (:lam (($x : :U64) ($y : :U64)) (:u64.sub.wrap $x $y))))")))

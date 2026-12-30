@@ -14,13 +14,13 @@ pub mod usage;
 
 pub use check::{
     CtorDecl, Decl, Env, InductiveDecl, KernelError, check, def_eq_with_locals, infer_closed,
-    infer_with_locals, is_flat_type, whnf,
+    infer_with_locals, is_flat_type, type_resource_mode, whnf,
 };
 pub use prim::{
     ArithOp, IntKind, PrimOp, eval_add_carry, eval_arith_checked, eval_mul_wide, eval_sub_borrow,
 };
 pub use term::{MatchArm, Term};
-pub use usage::Usage;
+pub use usage::{ResourceMode, Usage};
 
 #[cfg(test)]
 mod tests {
@@ -313,11 +313,28 @@ mod tests {
         );
     }
 
+    fn range_ty(kind: IntKind, lo: u64, hi: u64) -> Term {
+        let in_lo = Term::prim(
+            PrimOp::IntLe(kind),
+            vec![Term::IntVal(kind, lo), Term::Var(0)],
+        );
+        let in_hi = Term::prim(
+            PrimOp::IntLe(kind),
+            vec![Term::Var(0), Term::IntVal(kind, hi)],
+        );
+        let cond = Term::prim(PrimOp::BoolAnd, vec![in_lo, in_hi]);
+        Term::sigma(
+            Usage::Many,
+            Term::IntTy(kind),
+            Term::eq(Term::BoolTy, cond, Term::BoolVal(true)),
+        )
+    }
+
     #[test]
     fn ranged_int_refinement_is_flat_and_discharges_const_bounds_in_o1() {
         let env = Env::new();
         // RV64I register index `Reg5 = U8[0..31]`
-        let reg5_ty = Term::range_ty(IntKind::U8, 0, 31);
+        let reg5_ty = range_ty(IntKind::U8, 0, 31);
         // `Reg5` is guaranteed fixed-stride unboxed (`IsFlat`) because its proof component is `Prop`!
         check(
             &env,
@@ -348,7 +365,7 @@ mod tests {
         let itype_rec = Term::RecordTy(vec![
             ("rd".into(), reg5_ty.clone()),
             ("rs1".into(), reg5_ty),
-            ("imm".into(), Term::i32_ty()),
+            ("imm".into(), Term::IntTy(IntKind::I32)),
         ]);
         check(
             &env,
@@ -383,7 +400,7 @@ mod tests {
         // `Lazy (U64 -> U64)` MUST be rejected (lazy thunks represent latent data, NOT functions!).
         assert!(matches!(
             check(&env, &Term::lazy_ty(fn_ty.clone()), &Term::Type(0)),
-            Err(KernelError::FirstClassFunctionForbidden { .. })
+            Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
         // `Array 4 (U64 -> U64)` MUST be rejected!
         assert!(matches!(
@@ -392,7 +409,7 @@ mod tests {
                 &Term::array_ty(Term::u64_val(4), fn_ty.clone()),
                 &Term::Type(0)
             ),
-            Err(KernelError::FirstClassFunctionForbidden { .. })
+            Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
         // `Record { f : U64 -> U64 }` MUST be rejected!
         assert!(matches!(
@@ -401,7 +418,7 @@ mod tests {
                 &Term::RecordTy(vec![("f".into(), fn_ty.clone())]),
                 &Term::Type(0)
             ),
-            Err(KernelError::FirstClassFunctionForbidden { .. })
+            Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
         // Inductive storing a runtime closure MUST be rejected!
         assert!(matches!(
@@ -413,7 +430,7 @@ mod tests {
                     fields: vec![(Usage::Many, fn_ty)],
                 }],
             ),
-            Err(KernelError::FirstClassFunctionForbidden { .. })
+            Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
         // Meanwhile `Lazy U64` and `Array 4 U64` PASS!
         check(&env, &Term::lazy_ty(Term::u64_ty()), &Term::Type(0)).expect("Lazy U64 ok");
@@ -520,7 +537,7 @@ mod tests {
     #[test]
     fn symbolic_abelian_group_normalization_in_def_eq() {
         let env = Env::new();
-        let i32_ty = Term::i32_ty();
+        let i32_ty = Term::IntTy(IntKind::I32);
         let add_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntAddWrap(IntKind::I32), vec![x, y]);
         let sub_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntSubWrap(IntKind::I32), vec![x, y]);
 
@@ -555,7 +572,10 @@ mod tests {
             (Usage::Zero, i32_ty.clone()),
             (Usage::Zero, i32_ty.clone()),
         ];
-        let lhs = add_i32(Term::i32_val(0), add_i32(Term::Var(2), Term::Var(1)));
+        let lhs = add_i32(
+            Term::IntVal(IntKind::I32, 0),
+            add_i32(Term::Var(2), Term::Var(1)),
+        );
         let rhs = add_i32(
             add_i32(Term::Var(1), Term::Var(2)),
             sub_i32(Term::Var(0), Term::Var(0)),
@@ -579,7 +599,7 @@ mod tests {
         // Soundness: unequal expressions MUST be rejected!
         let bad_rhs = sub_i32(Term::Var(2), Term::Var(1));
         assert!(!def_eq_with_locals(&env, &locals, &lhs, &bad_rhs).unwrap());
-        let off1 = add_i32(Term::Var(2), Term::i32_val(1));
+        let off1 = add_i32(Term::Var(2), Term::IntVal(IntKind::I32, 1));
         assert!(!def_eq_with_locals(&env, &locals, &Term::Var(2), &off1).unwrap());
         // Cross-width mismatch: `a - a` (I32) != `0u64` (U64)
         let zero_i32 = sub_i32(Term::Var(2), Term::Var(2));
@@ -741,5 +761,232 @@ mod tests {
         check(&lin_env, &erased_fn, &erased_ty).expect("0-multiplicity proof witness checks");
         lin_env.insert_opaque("sym_a", Term::u64_ty());
         let _ = lin_env;
+    }
+
+    #[test]
+    fn linear_vs_unique_disciplines_structural_borrows_and_speculative_try_alt() {
+        let mut env = Env::new();
+        // Register `:linear` Obligation (1 field U64) and `:unique` MutBuf (1 field U64)
+        env.register_inductive_with_mode(
+            "LinOb",
+            vec![],
+            vec![CtorDecl {
+                name: "MkOb".into(),
+                fields: vec![(Usage::Many, Term::u64_ty())],
+            }],
+            ResourceMode::LINEAR,
+        )
+        .expect("register LinOb");
+        env.register_inductive_with_mode(
+            "UniqBuf",
+            vec![],
+            vec![CtorDecl {
+                name: "MkBuf".into(),
+                fields: vec![(Usage::Many, Term::u64_ty())],
+            }],
+            ResourceMode::UNIQUE,
+        )
+        .expect("register UniqBuf");
+
+        let lin_ty = Term::DataTy {
+            name: "LinOb".into(),
+            args: vec![],
+        };
+        let uniq_ty = Term::DataTy {
+            name: "UniqBuf".into(),
+            args: vec![],
+        };
+        let borrow_uniq = Term::borrow_ty(uniq_ty.clone());
+
+        // 1. Binding a `:linear` or `:unique` type at `Usage::Many` MUST be rejected!
+        let bad_many_lam = Term::lam(Usage::Many, lin_ty.clone(), Term::u64_val(0));
+        assert!(matches!(
+            infer_closed(&env, &bad_many_lam),
+            Err(KernelError::SubstructuralRequiresLinearUsage(_))
+        ));
+        let bad_many_uniq = Term::lam(Usage::Many, uniq_ty.clone(), Term::u64_val(0));
+        assert!(matches!(
+            infer_closed(&env, &bad_many_uniq),
+            Err(KernelError::SubstructuralRequiresLinearUsage(_))
+        ));
+
+        // 2. Observer taking `(&b : BorrowTy(UniqBuf))` at `Usage::Many` matches `&b` read-only!
+        let read_buf = Term::lam(
+            Usage::Many,
+            borrow_uniq.clone(),
+            Term::Match {
+                scrutinee: Box::new(Term::Var(0)),
+                ret_ty: Box::new(Term::u64_ty()),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::Var(0),
+                }],
+            },
+        );
+        let read_ty = Term::arrow(Usage::Many, borrow_uniq.clone(), Term::u64_ty());
+        check(&env, &read_buf, &read_ty).expect("read-only borrow observer checks");
+        env.insert_transparent("read_buf", read_ty, read_buf);
+
+        // Mutator consuming owned `!b : UniqBuf`
+        let push_ty = Term::arrow(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::arrow(Usage::Many, Term::u64_ty(), uniq_ty.clone()),
+        );
+        env.insert_opaque("push_buf", push_ty);
+        env.insert_opaque(
+            "drop_buf",
+            Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
+        );
+        env.insert_opaque(
+            "discharge_ob",
+            Term::arrow(Usage::One, lin_ty.clone(), Term::u64_ty()),
+        );
+
+        // 3. Valid `Term::Borrow`: observe `&rb` twice, then consume restored owned `!b`!
+        let valid_borrow = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::borrow(
+                Term::Var(0),
+                Term::prim(
+                    PrimOp::IntAddWrap(IntKind::U64),
+                    vec![
+                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
+                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
+                    ],
+                ),
+                Term::app(
+                    Term::app(Term::Global("push_buf".into()), Term::Var(1)),
+                    Term::Var(0),
+                ),
+            ),
+        );
+        check(
+            &env,
+            &valid_borrow,
+            &Term::arrow(Usage::One, uniq_ty.clone(), uniq_ty.clone()),
+        )
+        .expect("borrow + double read + restore + push checks");
+
+        // 4. Intermediate edit inside `Borrow.obs` (touching outer `!b` while `&rb` is live!) MUST fail!
+        let bad_intermediate_edit = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::borrow(
+                Term::Var(0),
+                Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                Term::Var(1),
+            ),
+        );
+        assert!(matches!(
+            infer_closed(&env, &bad_intermediate_edit),
+            Err(KernelError::MultiplicityViolation { .. })
+        ));
+
+        // 5. Escaping `BorrowTy` from `Lam` return OR `Borrow.obs` MUST fail!
+        let bad_escape_lam = Term::lam(Usage::Many, borrow_uniq.clone(), Term::Var(0));
+        assert!(matches!(
+            infer_closed(&env, &bad_escape_lam),
+            Err(KernelError::SecondClassBorrowEscaped(_, _))
+        ));
+        let bad_escape_obs = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::borrow(Term::Var(0), Term::Var(0), Term::Var(1)),
+        );
+        assert!(matches!(
+            infer_closed(&env, &bad_escape_obs),
+            Err(KernelError::SecondClassBorrowEscaped(_, _))
+        ));
+
+        // 6. Speculative `TryAlt`:
+        // - Capturing owned `:unique` `!b` MUST fail with `UniqueCapturedInSpeculation`!
+        let prod_bool_u64 = Term::sigma(Usage::Many, Term::BoolTy, Term::u64_ty());
+        let mk_res = |ok: bool, v: Term| {
+            Term::pair(Usage::Many, Term::BoolVal(ok), v, prod_bool_u64.clone())
+        };
+        let bad_uniq_try = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::try_alt(
+                mk_res(
+                    false,
+                    Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("drop_buf".into()), Term::Var(0)),
+                        Term::u64_val(1),
+                    ),
+                ),
+                mk_res(
+                    true,
+                    Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("drop_buf".into()), Term::Var(0)),
+                        Term::u64_val(2),
+                    ),
+                ),
+            ),
+        );
+        assert!(matches!(
+            infer_closed(&env, &bad_uniq_try),
+            Err(KernelError::UniqueCapturedInSpeculation(_))
+        ));
+
+        // - Capturing borrowed `&rb : BorrowTy(UniqBuf)` inside `TryAlt` MUST PASS!
+        let ok_borrow_try = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::borrow(
+                Term::Var(0),
+                Term::try_alt(
+                    mk_res(
+                        false,
+                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
+                    ),
+                    mk_res(
+                        true,
+                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
+                    ),
+                ),
+                Term::let_in(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                    Term::Var(1),
+                ),
+            ),
+        );
+        check(
+            &env,
+            &ok_borrow_try,
+            &Term::arrow(Usage::One, uniq_ty, prod_bool_u64.clone()),
+        )
+        .expect("borrowed &UniqBuf passes TryAlt cleanly");
+
+        // - Capturing `:linear` `!ob` inside `TryAlt` (discharged identically in both branches) MUST PASS!
+        let ok_lin_try = Term::lam(
+            Usage::One,
+            lin_ty.clone(),
+            Term::try_alt(
+                mk_res(
+                    false,
+                    Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                ),
+                mk_res(
+                    true,
+                    Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                ),
+            ),
+        );
+        check(
+            &env,
+            &ok_lin_try,
+            &Term::arrow(Usage::One, lin_ty, prod_bool_u64),
+        )
+        .expect("linear obligation discharged in both TryAlt branches passes");
     }
 }

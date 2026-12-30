@@ -125,6 +125,16 @@ pub enum Term {
         ty: Box<Term>,
         val: Box<Term>,
     },
+    BorrowTy(Box<Term>),
+    Borrow {
+        target: Box<Term>,
+        obs: Box<Term>,
+        cont: Box<Term>,
+    },
+    TryAlt {
+        primary: Box<Term>,
+        fallback: Box<Term>,
+    },
 }
 
 impl Term {
@@ -146,125 +156,116 @@ impl Term {
     pub const fn u8_val(n: u8) -> Term {
         Term::IntVal(IntKind::U8, n as u64)
     }
-    pub const fn i32_ty() -> Term {
-        Term::IntTy(IntKind::I32)
-    }
-    pub const fn i32_val(n: i32) -> Term {
-        Term::IntVal(IntKind::I32, (n as u32) as u64)
-    }
-
-    pub fn pi(mult: Usage, param_ty: Term, body_ty: Term) -> Term {
+    pub fn pi(mult: Usage, p: Term, b: Term) -> Term {
         Term::Pi {
             mult,
-            param_ty: Box::new(param_ty),
-            body_ty: Box::new(body_ty),
+            param_ty: p.into(),
+            body_ty: b.into(),
         }
     }
-    pub fn arrow(mult: Usage, param_ty: Term, ret_ty: Term) -> Term {
-        Term::pi(mult, param_ty, ret_ty.shift(1, 0))
+    pub fn arrow(mult: Usage, p: Term, r: Term) -> Term {
+        Term::pi(mult, p, r.shift(1, 0))
     }
-    pub fn lam(mult: Usage, param_ty: Term, body: Term) -> Term {
+    pub fn lam(mult: Usage, p: Term, b: Term) -> Term {
         Term::Lam {
             mult,
-            param_ty: Box::new(param_ty),
-            body: Box::new(body),
+            param_ty: p.into(),
+            body: b.into(),
         }
     }
-    pub fn app(fun: Term, arg: Term) -> Term {
+    pub fn app(f: Term, a: Term) -> Term {
         Term::App {
-            fun: Box::new(fun),
-            arg: Box::new(arg),
+            fun: f.into(),
+            arg: a.into(),
         }
     }
     pub fn let_in(mult: Usage, ty: Term, val: Term, body: Term) -> Term {
         Term::Let {
             mult,
-            ty: Box::new(ty),
-            val: Box::new(val),
-            body: Box::new(body),
+            ty: ty.into(),
+            val: val.into(),
+            body: body.into(),
         }
     }
-    pub fn sigma(fst_mult: Usage, fst_ty: Term, snd_ty: Term) -> Term {
+    pub fn sigma(fst_mult: Usage, f: Term, s: Term) -> Term {
         Term::Sigma {
             fst_mult,
-            fst_ty: Box::new(fst_ty),
-            snd_ty: Box::new(snd_ty),
+            fst_ty: f.into(),
+            snd_ty: s.into(),
         }
     }
-    pub fn pair(fst_mult: Usage, fst: Term, snd: Term, sigma_ty: Term) -> Term {
+    pub fn pair(fst_mult: Usage, f: Term, s: Term, t: Term) -> Term {
         Term::Pair {
             fst_mult,
-            fst: Box::new(fst),
-            snd: Box::new(snd),
-            sigma_ty: Box::new(sigma_ty),
+            fst: f.into(),
+            snd: s.into(),
+            sigma_ty: t.into(),
         }
     }
-    pub fn let_pair(pair: Term, body: Term) -> Term {
+    pub fn let_pair(p: Term, b: Term) -> Term {
         Term::LetPair {
-            pair: Box::new(pair),
-            body: Box::new(body),
+            pair: p.into(),
+            body: b.into(),
         }
     }
     pub fn prim(op: PrimOp, args: Vec<Term>) -> Term {
         Term::PrimOp { op, args }
     }
-    pub fn proj(expr: Term, field: impl Into<String>) -> Term {
+    pub fn proj(e: Term, f: impl Into<String>) -> Term {
         Term::Proj {
-            expr: Box::new(expr),
-            field: field.into(),
+            expr: e.into(),
+            field: f.into(),
         }
     }
-    pub fn array_ty(len: Term, elem_ty: Term) -> Term {
+    pub fn array_ty(l: Term, e: Term) -> Term {
         Term::ArrayTy {
-            len: Box::new(len),
-            elem_ty: Box::new(elem_ty),
+            len: l.into(),
+            elem_ty: e.into(),
         }
     }
-    pub fn lazy_ty(inner: Term) -> Term {
-        Term::LazyTy(Box::new(inner))
+    pub fn lazy_ty(t: Term) -> Term {
+        Term::LazyTy(t.into())
     }
-    pub fn lazy_val(expr: Term) -> Term {
-        Term::LazyVal(Box::new(expr))
+    pub fn lazy_val(t: Term) -> Term {
+        Term::LazyVal(t.into())
     }
-    pub fn force(expr: Term) -> Term {
-        Term::Force(Box::new(expr))
+    pub fn force(t: Term) -> Term {
+        Term::Force(t.into())
     }
-    pub fn is_flat(ty: Term) -> Term {
-        Term::IsFlat(Box::new(ty))
+    pub fn is_flat(t: Term) -> Term {
+        Term::IsFlat(t.into())
     }
-    pub fn flat_proof(ty: Term) -> Term {
-        Term::FlatProof(Box::new(ty))
+    pub fn flat_proof(t: Term) -> Term {
+        Term::FlatProof(t.into())
     }
-    pub fn eq(ty: Term, lhs: Term, rhs: Term) -> Term {
+    pub fn eq(t: Term, l: Term, r: Term) -> Term {
         Term::Eq {
-            ty: Box::new(ty),
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
+            ty: t.into(),
+            lhs: l.into(),
+            rhs: r.into(),
         }
     }
-    pub fn refl(ty: Term, val: Term) -> Term {
+    pub fn refl(t: Term, v: Term) -> Term {
         Term::Refl {
-            ty: Box::new(ty),
-            val: Box::new(val),
+            ty: t.into(),
+            val: v.into(),
         }
     }
-
-    /// Zero-cost `0`-erased ranged integer type: `(x : k) ⊗ (0 _ : Eq Bool (lo <= x && x <= hi) true)`.
-    pub fn range_ty(kind: IntKind, lo: u64, hi: u64) -> Term {
-        let in_lo = Term::prim(
-            PrimOp::IntLe(kind),
-            vec![Term::IntVal(kind, lo), Term::Var(0)],
-        );
-        let in_hi = Term::prim(
-            PrimOp::IntLe(kind),
-            vec![Term::Var(0), Term::IntVal(kind, hi)],
-        );
-        let cond = Term::prim(PrimOp::BoolAnd, vec![in_lo, in_hi]);
-        Term::sigma(
-            Usage::Many,
-            Term::IntTy(kind),
-            Term::eq(Term::BoolTy, cond, Term::BoolVal(true)),
-        )
+    pub fn borrow_ty(t: Term) -> Term {
+        Term::BorrowTy(t.into())
+    }
+    pub fn borrow(t: Term, o: Term, c: Term) -> Term {
+        Term::Borrow {
+            target: t.into(),
+            obs: o.into(),
+            cont: c.into(),
+        }
+    }
+    pub fn try_alt(p: Term, f: Term) -> Term {
+        Term::TryAlt {
+            primary: p.into(),
+            fallback: f.into(),
+        }
     }
 
     /// Single authoritative binder-aware recursive transform over immediate children.
@@ -272,9 +273,6 @@ impl Term {
     /// Calls `f(binder_delta, child)` on every immediate subterm, guaranteeing exact
     /// de Bruijn depth tracking across all AST variants in one place.
     pub fn map_children(&self, f: &mut impl FnMut(usize, &Term) -> Term) -> Term {
-        fn bx(f: &mut impl FnMut(usize, &Term) -> Term, d: usize, t: &Term) -> Box<Term> {
-            Box::new(f(d, t))
-        }
         fn mv(f: &mut impl FnMut(usize, &Term) -> Term, ts: &[Term]) -> Vec<Term> {
             ts.iter().map(|a| f(0, a)).collect()
         }
@@ -287,89 +285,52 @@ impl Term {
         match self {
             Term::Pi {
                 mult,
-                param_ty,
-                body_ty,
-            } => Term::Pi {
-                mult: *mult,
-                param_ty: bx(f, 0, param_ty),
-                body_ty: bx(f, 1, body_ty),
-            },
+                param_ty: p,
+                body_ty: b,
+            } => Term::pi(*mult, f(0, p), f(1, b)),
             Term::Lam {
                 mult,
-                param_ty,
-                body,
-            } => Term::Lam {
-                mult: *mult,
-                param_ty: bx(f, 0, param_ty),
-                body: bx(f, 1, body),
-            },
-            Term::App { fun, arg } => Term::App {
-                fun: bx(f, 0, fun),
-                arg: bx(f, 0, arg),
-            },
+                param_ty: p,
+                body: b,
+            } => Term::lam(*mult, f(0, p), f(1, b)),
+            Term::App { fun, arg } => Term::app(f(0, fun), f(0, arg)),
             Term::Let {
                 mult,
                 ty,
                 val,
                 body,
-            } => Term::Let {
-                mult: *mult,
-                ty: bx(f, 0, ty),
-                val: bx(f, 0, val),
-                body: bx(f, 1, body),
-            },
+            } => Term::let_in(*mult, f(0, ty), f(0, val), f(1, body)),
             Term::Sigma {
-                fst_mult,
-                fst_ty,
-                snd_ty,
-            } => Term::Sigma {
-                fst_mult: *fst_mult,
-                fst_ty: bx(f, 0, fst_ty),
-                snd_ty: bx(f, 1, snd_ty),
-            },
+                fst_mult: m,
+                fst_ty: a,
+                snd_ty: b,
+            } => Term::sigma(*m, f(0, a), f(1, b)),
             Term::Pair {
-                fst_mult,
+                fst_mult: m,
                 fst,
                 snd,
-                sigma_ty,
-            } => Term::Pair {
-                fst_mult: *fst_mult,
-                fst: bx(f, 0, fst),
-                snd: bx(f, 0, snd),
-                sigma_ty: bx(f, 0, sigma_ty),
-            },
-            Term::LetPair { pair, body } => Term::LetPair {
-                pair: bx(f, 0, pair),
-                body: bx(f, 2, body),
-            },
+                sigma_ty: t,
+            } => Term::pair(*m, f(0, fst), f(0, snd), f(0, t)),
+            Term::LetPair { pair, body } => Term::let_pair(f(0, pair), f(2, body)),
             Term::If {
                 cond,
                 then_br,
                 else_br,
             } => Term::If {
-                cond: bx(f, 0, cond),
-                then_br: bx(f, 0, then_br),
-                else_br: bx(f, 0, else_br),
+                cond: f(0, cond).into(),
+                then_br: f(0, then_br).into(),
+                else_br: f(0, else_br).into(),
             },
-            Term::PrimOp { op, args } => Term::PrimOp {
-                op: *op,
-                args: mv(f, args),
-            },
-            Term::RecordTy(fields) => Term::RecordTy(mf(f, fields)),
-            Term::RecordVal(fields) => Term::RecordVal(mf(f, fields)),
-            Term::Proj { expr, field } => Term::Proj {
-                expr: bx(f, 0, expr),
-                field: field.clone(),
-            },
-            Term::ArrayTy { len, elem_ty } => Term::ArrayTy {
-                len: bx(f, 0, len),
-                elem_ty: bx(f, 0, elem_ty),
-            },
-            Term::LazyTy(t) => Term::LazyTy(bx(f, 0, t)),
-            Term::LazyVal(t) => Term::LazyVal(bx(f, 0, t)),
-            Term::Force(t) => Term::Force(bx(f, 0, t)),
-            Term::IsFlat(t) => Term::IsFlat(bx(f, 0, t)),
-            Term::FlatProof(t) => Term::FlatProof(bx(f, 0, t)),
+            Term::PrimOp { op, args } => Term::prim(*op, mv(f, args)),
+            Term::RecordTy(fs) => Term::RecordTy(mf(f, fs)),
+            Term::RecordVal(fs) => Term::RecordVal(mf(f, fs)),
+            Term::Proj { expr, field } => Term::proj(f(0, expr), field.clone()),
+            Term::ArrayTy { len, elem_ty } => Term::array_ty(f(0, len), f(0, elem_ty)),
+            Term::LazyTy(t) => Term::lazy_ty(f(0, t)),
+            Term::LazyVal(t) => Term::lazy_val(f(0, t)),
+            Term::Force(t) => Term::force(f(0, t)),
+            Term::IsFlat(t) => Term::is_flat(f(0, t)),
+            Term::FlatProof(t) => Term::flat_proof(f(0, t)),
             Term::DataTy { name, args } => Term::DataTy {
                 name: name.clone(),
                 args: mv(f, args),
@@ -390,14 +351,14 @@ impl Term {
                 ret_ty,
                 arms,
             } => Term::Match {
-                scrutinee: bx(f, 0, scrutinee),
-                ret_ty: bx(f, 0, ret_ty),
+                scrutinee: f(0, scrutinee).into(),
+                ret_ty: f(0, ret_ty).into(),
                 arms: arms
                     .iter()
-                    .map(|arm| MatchArm {
-                        ctor_idx: arm.ctor_idx,
-                        field_count: arm.field_count,
-                        body: f(arm.field_count, &arm.body),
+                    .map(|a| MatchArm {
+                        ctor_idx: a.ctor_idx,
+                        field_count: a.field_count,
+                        body: f(a.field_count, &a.body),
                     })
                     .collect(),
             },
@@ -408,19 +369,15 @@ impl Term {
                 body,
             } => Term::Rec {
                 mult: *mult,
-                arg_ty: bx(f, 0, arg_ty),
-                ret_ty: bx(f, 1, ret_ty),
-                body: bx(f, 2, body),
+                arg_ty: f(0, arg_ty).into(),
+                ret_ty: f(1, ret_ty).into(),
+                body: f(2, body).into(),
             },
-            Term::Eq { ty, lhs, rhs } => Term::Eq {
-                ty: bx(f, 0, ty),
-                lhs: bx(f, 0, lhs),
-                rhs: bx(f, 0, rhs),
-            },
-            Term::Refl { ty, val } => Term::Refl {
-                ty: bx(f, 0, ty),
-                val: bx(f, 0, val),
-            },
+            Term::Eq { ty, lhs, rhs } => Term::eq(f(0, ty), f(0, lhs), f(0, rhs)),
+            Term::Refl { ty, val } => Term::refl(f(0, ty), f(0, val)),
+            Term::BorrowTy(t) => Term::borrow_ty(f(0, t)),
+            Term::Borrow { target, obs, cont } => Term::borrow(f(0, target), f(1, obs), f(2, cont)),
+            Term::TryAlt { primary, fallback } => Term::try_alt(f(0, primary), f(0, fallback)),
             leaf => leaf.clone(),
         }
     }
@@ -429,31 +386,26 @@ impl Term {
         &self,
         f: &mut impl FnMut(usize, &Term) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut err: Option<E> = None;
+        let mut err = None;
         let _ = self.map_children(&mut |d, c| {
-            if err.is_none()
-                && let Err(e) = f(d, c)
-            {
-                err = Some(e);
+            if err.is_none() {
+                err = f(d, c).err();
             }
             Term::UnitVal
         });
-        match err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        err.map_or(Ok(()), Err)
     }
 
     /// Shift free de Bruijn indices `>= cutoff` by `delta`.
     pub fn shift(&self, delta: isize, cutoff: usize) -> Term {
         if let Term::Var(i) = self {
-            return if *i >= cutoff {
-                Term::Var((*i as isize + delta) as usize)
+            return Term::Var(if *i >= cutoff {
+                (*i as isize + delta) as usize
             } else {
-                Term::Var(*i)
-            };
+                *i
+            });
         }
-        self.map_children(&mut |binders, child| child.shift(delta, cutoff + binders))
+        self.map_children(&mut |d, c| c.shift(delta, cutoff + d))
     }
 
     /// Capture-avoiding substitution of `replacement` for de Bruijn index `target`.
@@ -465,11 +417,11 @@ impl Term {
                 Term::Var(*i)
             };
         }
-        self.map_children(&mut |binders, child| {
-            if binders == 0 {
-                child.subst(target, replacement)
+        self.map_children(&mut |d, c| {
+            if d == 0 {
+                c.subst(target, replacement)
             } else {
-                child.subst(target + binders, &replacement.shift(binders as isize, 0))
+                c.subst(target + d, &replacement.shift(d as isize, 0))
             }
         })
     }
@@ -512,47 +464,47 @@ impl Term {
             Term::Var(i) => _ = h.write_u8(2).write_usize(*i),
             Term::Global(s) => _ = h.write_u8(3).write_str(s),
             Term::Pi {
-                mult,
-                param_ty,
-                body_ty,
-            } => enc_u(h, 4, *mult, &[param_ty, body_ty]),
+                mult: m,
+                param_ty: p,
+                body_ty: b,
+            } => enc_u(h, 4, *m, &[p, b]),
             Term::Lam {
-                mult,
-                param_ty,
-                body,
-            } => enc_u(h, 5, *mult, &[param_ty, body]),
-            Term::App { fun, arg } => enc(h, 6, &[fun, arg]),
+                mult: m,
+                param_ty: p,
+                body: b,
+            } => enc_u(h, 5, *m, &[p, b]),
+            Term::App { fun: f, arg: a } => enc(h, 6, &[f, a]),
             Term::Let {
-                mult,
+                mult: m,
                 ty,
-                val,
-                body,
-            } => enc_u(h, 7, *mult, &[ty, val, body]),
+                val: v,
+                body: b,
+            } => enc_u(h, 7, *m, &[ty, v, b]),
             Term::Sigma {
-                fst_mult,
-                fst_ty,
-                snd_ty,
-            } => enc_u(h, 8, *fst_mult, &[fst_ty, snd_ty]),
+                fst_mult: m,
+                fst_ty: a,
+                snd_ty: b,
+            } => enc_u(h, 8, *m, &[a, b]),
             Term::Pair {
-                fst_mult,
-                fst,
-                snd,
-                sigma_ty,
-            } => enc_u(h, 9, *fst_mult, &[fst, snd, sigma_ty]),
-            Term::LetPair { pair, body } => enc(h, 10, &[pair, body]),
+                fst_mult: m,
+                fst: a,
+                snd: b,
+                sigma_ty: t,
+            } => enc_u(h, 9, *m, &[a, b, t]),
+            Term::LetPair { pair: p, body: b } => enc(h, 10, &[p, b]),
             Term::UnitTy => _ = h.write_u8(11),
             Term::UnitVal => _ = h.write_u8(12),
             Term::BoolTy => _ = h.write_u8(13),
             Term::BoolVal(b) => _ = h.write_u8(14).write_bool(*b),
             Term::If {
-                cond,
-                then_br,
-                else_br,
-            } => enc(h, 15, &[cond, then_br, else_br]),
+                cond: c,
+                then_br: t,
+                else_br: e,
+            } => enc(h, 15, &[c, t, e]),
             Term::IntTy(k) => _ = h.write_u8(16).write_u8(k.tag()),
             Term::IntVal(k, n) => _ = h.write_u8(17).write_u8(k.tag()).write_u64(k.normalize(*n)),
-            Term::Eq { ty, lhs, rhs } => enc(h, 18, &[ty, lhs, rhs]),
-            Term::Refl { ty, val } => enc(h, 19, &[ty, val]),
+            Term::Eq { ty, lhs: l, rhs: r } => enc(h, 18, &[ty, l, r]),
+            Term::Refl { ty, val: v } => enc(h, 19, &[ty, v]),
             Term::StrTy => _ = h.write_u8(20),
             Term::StrVal(s) => _ = h.write_u8(21).write_str(s),
             Term::BytesTy => _ = h.write_u8(22),
@@ -562,13 +514,13 @@ impl Term {
                 op.encode(h);
                 enc_slice(h, args);
             }
-            Term::RecordTy(fields) => enc_fields(h, 25, fields),
-            Term::RecordVal(fields) => enc_fields(h, 26, fields),
-            Term::Proj { expr, field } => {
-                enc(h, 27, &[expr]);
-                h.write_str(field);
+            Term::RecordTy(fs) => enc_fields(h, 25, fs),
+            Term::RecordVal(fs) => enc_fields(h, 26, fs),
+            Term::Proj { expr: e, field: f } => {
+                enc(h, 27, &[e]);
+                h.write_str(f);
             }
-            Term::ArrayTy { len, elem_ty } => enc(h, 28, &[len, elem_ty]),
+            Term::ArrayTy { len: l, elem_ty: e } => enc(h, 28, &[l, e]),
             Term::LazyTy(t) => enc(h, 29, &[t]),
             Term::LazyVal(t) => enc(h, 30, &[t]),
             Term::Force(t) => enc(h, 31, &[t]),
@@ -579,21 +531,21 @@ impl Term {
                 enc_slice(h, args);
             }
             Term::Ctor {
-                data_name,
-                ctor_idx,
-                type_args,
-                fields,
+                data_name: n,
+                ctor_idx: c,
+                type_args: ta,
+                fields: fs,
             } => {
-                h.write_u8(35).write_str(data_name).write_usize(*ctor_idx);
-                enc_slice(h, type_args);
-                enc_slice(h, fields);
+                h.write_u8(35).write_str(n).write_usize(*c);
+                enc_slice(h, ta);
+                enc_slice(h, fs);
             }
             Term::Match {
-                scrutinee,
-                ret_ty,
+                scrutinee: s,
+                ret_ty: r,
                 arms,
             } => {
-                enc(h, 36, &[scrutinee, ret_ty]);
+                enc(h, 36, &[s, r]);
                 h.write_usize(arms.len());
                 for arm in arms {
                     h.write_usize(arm.ctor_idx).write_usize(arm.field_count);
@@ -601,11 +553,21 @@ impl Term {
                 }
             }
             Term::Rec {
-                mult,
-                arg_ty,
-                ret_ty,
-                body,
-            } => enc_u(h, 37, *mult, &[arg_ty, ret_ty, body]),
+                mult: m,
+                arg_ty: a,
+                ret_ty: r,
+                body: b,
+            } => enc_u(h, 37, *m, &[a, r, b]),
+            Term::BorrowTy(t) => enc(h, 38, &[t]),
+            Term::Borrow {
+                target: t,
+                obs: o,
+                cont: c,
+            } => enc(h, 39, &[t, o, c]),
+            Term::TryAlt {
+                primary: p,
+                fallback: f,
+            } => enc(h, 40, &[p, f]),
         }
     }
 

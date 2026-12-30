@@ -90,6 +90,30 @@ fn bench_parser() -> f64 {
         s
     }
 
+    fn gen_hex_blob(n_bytes: usize) -> String {
+        let mut s = String::with_capacity(n_bytes * 2 + 64);
+        s.push_str("(:introduce blob : :Bytes = #x\"");
+        for i in 0..n_bytes {
+            s.push_str(&format!("{:02x}", i & 0xff));
+        }
+        s.push_str("\")");
+        s
+    }
+
+    fn gen_escaped_str(n_chars: usize) -> String {
+        let mut s = String::with_capacity(n_chars * 2 + 64);
+        s.push_str("(:introduce text : :Str = \"");
+        for i in 0..n_chars {
+            match i % 16 {
+                0 => s.push_str("\\n"),
+                1 => s.push_str("\\\""),
+                _ => s.push((b'a' + (i % 26) as u8) as char),
+            }
+        }
+        s.push_str("\")");
+        s
+    }
+
     let time_parse = |src: &str, reps: usize| -> f64 {
         let warm = parse_tx_sexpr(src).expect("warm parse ok");
         assert!(!warm.delta.clauses.is_empty());
@@ -111,9 +135,25 @@ fn bench_parser() -> f64 {
     let d8 = time_parse(&gen_deep_let(8_000), 5);
     let dr = (d4 / d2.max(1e-6)).max(d8 / d4.max(1e-6));
 
+    let h1 = time_parse(&gen_hex_blob(100_000), 5);
+    let h2 = time_parse(&gen_hex_blob(200_000), 5);
+    let h4 = time_parse(&gen_hex_blob(400_000), 5);
+    let hr = (h2 / h1.max(1e-6)).max(h4 / h2.max(1e-6));
+
+    let s1 = time_parse(&gen_escaped_str(100_000), 5);
+    let s2 = time_parse(&gen_escaped_str(200_000), 5);
+    let s4 = time_parse(&gen_escaped_str(400_000), 5);
+    let sr = (s2 / s1.max(1e-6)).max(s4 / s2.max(1e-6));
+
     println!("parser wide: 2k={w2:.2}ms 4k={w4:.2}ms 8k={w8:.2}ms (max_doubling={wr:.2}x)");
     println!("parser deep :let*: 2k={d2:.2}ms 4k={d4:.2}ms 8k={d8:.2}ms (max_doubling={dr:.2}x)");
-    wr.max(dr)
+    println!(
+        "lexer hex blob: 100KB={h1:.2}ms 200KB={h2:.2}ms 400KB={h4:.2}ms (max_doubling={hr:.2}x)"
+    );
+    println!(
+        "lexer escaped str: 100KB={s1:.2}ms 200KB={s2:.2}ms 400KB={s4:.2}ms (max_doubling={sr:.2}x)"
+    );
+    wr.max(dr).max(hr).max(sr)
 }
 
 fn main() {

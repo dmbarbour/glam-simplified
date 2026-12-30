@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use glam_hash::SpecHash;
-use glam_kernel::{ArithOp, CtorDecl, IntKind, PrimOp, Term, Usage};
+use glam_kernel::{ArithOp, CtorDecl, IntKind, PrimOp, ResourceMode, Term, Usage};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
 use crate::resolve::{ResolvedObject, ResolvedSlot, is_ambient_builtin_global};
@@ -318,13 +318,21 @@ pub fn parse_sexprs(src: &str) -> Result<Vec<Sexpr>, SexprError> {
 // ============================================================================
 
 /// Parse a local variable atom carrying its QTT multiplicity sigil:
-/// - `$name` -> `(Usage::Many, "$name")`
-/// - `!name` -> `(Usage::One, "!name")`
-/// - `~name` -> `(Usage::Zero, "~name")`
+/// - `$name` -> `(Usage::Many, "$name")` (unrestricted `ω`, no shadowing)
+/// - `!name` -> `(Usage::One, "!name")`  (linear `1`, shadowing allowed)
+/// - `~name` -> `(Usage::Zero, "~name")` (erased `0`, no shadowing)
+/// - `&name` -> `(Usage::Many, "&name")` (scoped read-only borrow `ω`, no shadowing)
 fn parse_local_sigil(atom: &str) -> Result<(Usage, String), SexprError> {
     if let Some(rest) = atom.strip_prefix('$') {
         if rest.is_empty() {
             return Err(SexprError::elab("empty `$` local binder name"));
+        }
+        Ok((Usage::Many, atom.to_string()))
+    } else if let Some(rest) = atom.strip_prefix('&') {
+        if rest.is_empty() || rest.starts_with('!') {
+            return Err(SexprError::elab(format!(
+                "invalid borrow binder name '{atom}' (expected `&name`)"
+            )));
         }
         Ok((Usage::Many, atom.to_string()))
     } else if let Some(rest) = atom.strip_prefix('!') {
@@ -339,13 +347,13 @@ fn parse_local_sigil(atom: &str) -> Result<(Usage, String), SexprError> {
         Ok((Usage::Zero, atom.to_string()))
     } else {
         Err(SexprError::elab(format!(
-            "local variable '{atom}' must start with a QTT sigil: `$` (ω), `!` (1), or `~` (0)"
+            "local variable '{atom}' must start with a QTT sigil: `$` (ω), `!` (1), `~` (0), or `&` (read-only borrow)"
         )))
     }
 }
 
 fn is_local_sigil_atom(atom: &str) -> bool {
-    atom.starts_with('$') || atom.starts_with('!') || atom.starts_with('~')
+    atom.starts_with('$') || atom.starts_with('!') || atom.starts_with('~') || atom.starts_with('&')
 }
 
 /// Parse a surface slot reference atom (`foo`, `a.b`, `.`, `_foo`, `^foo`, `^^_a.b`, `^.`).
@@ -431,10 +439,10 @@ fn map_ambient_builtin(kw: &str) -> Option<&'static str> {
 
 #[derive(Default)]
 struct ElabCtx {
-    /// Stack of `(usage, full_sigil_name)` local binders.
-    locals: Vec<(Usage, String)>,
-    /// `O(1)` lookup from full sigil name (e.g. `"$x"`, `"!c"`) to stack positions.
-    by_name: HashMap<String, Vec<usize>>,
+    /// Stack of `(usage, full_sigil_name, prev_stack_pos_for_same_name)` local binders.
+    locals: Vec<(Usage, String, Option<usize>)>,
+    /// `O(1)` lookup from full sigil name (e.g. `"$x"`, `"!c"`) to its innermost stack position.
+    by_name: HashMap<String, usize>,
     /// `O(1)` active count per bare stem (e.g. `"x"`) to reject cross-sigil shadowing.
     stem_counts: HashMap<String, usize>,
     /// `(is_prior, depth, path) -> is_impl` (upgradable from `false` Interface to `true` Impl).
@@ -444,15 +452,15 @@ struct ElabCtx {
 impl ElabCtx {
     fn push_local(&mut self, mult: Usage, name: String) -> Result<(), SexprError> {
         // Reject shadowing for non-linear (`ω` / `0`) local variables; allow shadowing ONLY for `!` (`1`)!
+        let stem = &name[1..];
         if mult != Usage::One {
-            if self.by_name.get(&name).is_some_and(|v| !v.is_empty()) {
+            if self.by_name.contains_key(&name) {
                 return Err(SexprError::elab(format!(
                     "local variable '{name}' shadows an existing binding; only linear `!` variables may shadow"
                 )));
             }
             // Also disallow shadowing an active binding with the same bare stem under a different sigil
             // (e.g. binding `$x` when `!x` is in scope) unless both are linear `!`.
-            let stem = &name[1..];
             if self.stem_counts.get(stem).copied().unwrap_or(0) > 0 {
                 return Err(SexprError::elab(format!(
                     "local variable '{name}' collides with outer local stem '{stem}'"
@@ -460,23 +468,37 @@ impl ElabCtx {
             }
         }
         let pos = self.locals.len();
-        let stem = name[1..].to_string();
-        self.by_name.entry(name.clone()).or_default().push(pos);
-        *self.stem_counts.entry(stem).or_insert(0) += 1;
-        self.locals.push((mult, name));
+        let prev = self.by_name.insert(name.clone(), pos);
+        if let Some(cnt) = self.stem_counts.get_mut(stem) {
+            *cnt += 1;
+        } else {
+            self.stem_counts.insert(stem.to_string(), 1);
+        }
+        self.locals.push((mult, name, prev));
         Ok(())
     }
 
     fn pop_local(&mut self) {
-        if let Some((_, name)) = self.locals.pop() {
-            if let Some(positions) = self.by_name.get_mut(&name) {
-                positions.pop();
+        if let Some((_, name, prev)) = self.locals.pop()
+            && !name.is_empty()
+        {
+            if let Some(prev_pos) = prev {
+                self.by_name.insert(name.clone(), prev_pos);
+            } else {
+                self.by_name.remove(&name);
             }
             let stem = &name[1..];
             if let Some(cnt) = self.stem_counts.get_mut(stem) {
                 *cnt -= 1;
+                if *cnt == 0 {
+                    self.stem_counts.remove(stem);
+                }
             }
         }
+    }
+
+    fn push_anon(&mut self, mult: Usage) {
+        self.locals.push((mult, String::new(), None));
     }
 
     fn record_dep(&mut self, is_prior: bool, depth: usize, path: SlotPath, is_impl: bool) {
@@ -501,7 +523,7 @@ impl ElabCtx {
     }
 
     fn lookup_local(&self, name: &str) -> Option<usize> {
-        let pos = *self.by_name.get(name)?.last()?;
+        let pos = *self.by_name.get(name)?;
         Some(self.locals.len() - 1 - pos)
     }
 
@@ -515,8 +537,28 @@ impl ElabCtx {
     }
 
     fn elab_atom(&mut self, a: &str) -> Result<Term, SexprError> {
-        // 1. Local variable sigil (`$x`, `!c`, `~p`)
+        // 1a. Dotted projection / trait-bundle member access on a local (`$m.op`, `$rec.len`)
+        if a.starts_with('$')
+            && let Some((base, field)) = a.split_once('.')
+        {
+            if field.is_empty() || field.contains('.') {
+                return Err(SexprError::elab(format!(
+                    "malformed local member access '{a}' (expected `$var.member`)"
+                )));
+            }
+            let Some(idx) = self.lookup_local(base) else {
+                return Err(SexprError::elab(format!("unbound local variable '{base}'")));
+            };
+            return Ok(Term::proj(Term::Var(idx), field.to_string()));
+        }
+
+        // 1b. Local variable sigil (`$x`, `!c`, `~p`, `&rb`)
         if is_local_sigil_atom(a) {
+            if a.starts_with("&!") {
+                return Err(SexprError::elab(format!(
+                    "inline borrow '{a}' is only allowed as a direct argument inside `(:let ...)` / `(:let* ...)` or use explicit `(:borrow ...)`"
+                )));
+            }
             let Some(idx) = self.lookup_local(a) else {
                 return Err(SexprError::elab(format!("unbound local variable '{a}'")));
             };
@@ -665,49 +707,57 @@ impl ElabCtx {
                 "let" => {
                     expect_len(":let", items, 4)?;
                     let (mult, name, ty) = self.parse_typed_binder(&items[1])?;
-                    let val = self.elab_term(&items[2])?;
-                    self.push_local(mult, name)?;
-                    let body = self.elab_term(&items[3])?;
-                    self.pop_local();
-                    return Ok(Term::let_in(mult, ty, val, body));
+                    return self.elab_let_binding(mult, name, ty, &items[2], &items[3]);
                 }
                 "let*" => {
                     expect_len(":let*", items, 3)?;
                     let Sexpr::List(bindings) = &items[1] else {
                         return Err(SexprError::elab("`:let*` expects a list of bindings"));
                     };
-                    let mut parsed = Vec::with_capacity(bindings.len());
-                    for b in bindings {
-                        let Sexpr::List(parts) = b else {
-                            return Err(SexprError::elab("`:let*` binding must be a list"));
-                        };
-                        // Accept `(($x : Ty) val)` OR `($x : Ty val)`!
-                        let (mult, name, ty, val) = if parts.len() == 2 {
-                            let (m, n, t) = self.parse_typed_binder(&parts[0])?;
-                            let v = self.elab_term(&parts[1])?;
-                            (m, n, t, v)
-                        } else if parts.len() == 4
-                            && matches!(&parts[1], Sexpr::Atom(s) if s == ":")
-                        {
-                            let raw_n = expect_atom(&parts[0], "binder name")?;
-                            let (m, n) = parse_local_sigil(raw_n)?;
-                            let t = self.elab_term(&parts[2])?;
-                            let v = self.elab_term(&parts[3])?;
-                            (m, n, t, v)
-                        } else {
-                            return Err(SexprError::elab(
-                                "`:let*` binding must be `(($x : Ty) val)` or `($x : Ty val)`",
-                            ));
-                        };
-                        self.push_local(mult, name)?;
-                        parsed.push((mult, ty, val));
+                    return self.elab_let_star(bindings, &items[2]);
+                }
+                "&" => {
+                    expect_len(":&", items, 2)?;
+                    return Ok(Term::borrow_ty(self.elab_term(&items[1])?));
+                }
+                "try-alt" => {
+                    expect_len(":try-alt", items, 3)?;
+                    return Ok(Term::try_alt(
+                        self.elab_term(&items[1])?,
+                        self.elab_term(&items[2])?,
+                    ));
+                }
+                "borrow" => {
+                    return self.elab_borrow_expr(&items[1..]);
+                }
+                "bundle" => {
+                    expect_len(":bundle", items, 3)?;
+                    let raw_trait = expect_atom(&items[1], ":bundle trait path")?;
+                    let (t_prior, t_depth, t_path) = parse_surface_slot_ref(raw_trait)?;
+                    if t_prior {
+                        return Err(SexprError::elab("`:bundle` trait cannot be a `prior` ref"));
                     }
-                    let mut body = self.elab_term(&items[2])?;
-                    for (mult, ty, val) in parsed.into_iter().rev() {
-                        self.pop_local();
-                        body = Term::let_in(mult, ty, val, body);
+                    let t_sym = t_path.final_symbol(t_depth);
+                    let raw_inst = expect_atom(&items[2], ":bundle instance")?;
+                    if raw_inst.starts_with('$') {
+                        let Some(idx) = self.lookup_local(raw_inst) else {
+                            return Err(SexprError::elab(format!(
+                                "unbound trait bundle variable '{raw_inst}'"
+                            )));
+                        };
+                        return Ok(Term::app(
+                            Term::Global(format!("@bundle-var:{t_sym}")),
+                            Term::Var(idx),
+                        ));
                     }
-                    return Ok(body);
+                    let (i_prior, i_depth, i_path) = parse_surface_slot_ref(raw_inst)?;
+                    if i_prior {
+                        return Err(SexprError::elab(
+                            "`:bundle` instance cannot be a `prior` ref",
+                        ));
+                    }
+                    let i_sym = i_path.final_symbol(i_depth);
+                    return Ok(Term::Global(format!("@bundle:{t_sym}|{i_sym}")));
                 }
                 "seq" => {
                     // Explicit linear-threading sugar: `(:seq (!c : Ty) (op1 $a) (op2 $b))`
@@ -844,20 +894,46 @@ impl ElabCtx {
                     }
                     return Ok(Term::RecordVal(fields));
                 }
+                "new" => {
+                    // Nominal/record struct construction:
+                    // `(:new StructPath (field1 expr1) (field2 expr2) ...)`
+                    // Supports `(:new (:unfold StructPath) ...)` for explicit opacity breaking.
+                    if items.len() < 2 {
+                        return Err(SexprError::elab(
+                            "`:new` syntax is `(:new StructPath (field expr)...)`",
+                        ));
+                    }
+                    let (depth, spath, is_unfold) =
+                        parse_type_target(&items[1], ":new struct schema")?;
+                    self.record_dep(false, depth, spath.clone(), is_unfold);
+                    let mut fields = Vec::with_capacity(items.len() - 2);
+                    for f in &items[2..] {
+                        let Sexpr::List(kv) = f else {
+                            return Err(SexprError::elab("`:new` field must be `(field expr)`"));
+                        };
+                        if kv.len() != 2 {
+                            return Err(SexprError::elab("`:new` field must be `(field expr)`"));
+                        }
+                        let fname = expect_atom(&kv[0], "struct field")?.to_string();
+                        let fval = self.elab_term(&kv[1])?;
+                        fields.push((fname, fval));
+                    }
+                    return Ok(Term::app(
+                        Term::Global(format!("@new:{}", spath.final_symbol(depth))),
+                        Term::RecordVal(fields),
+                    ));
+                }
                 "with" => {
-                    // Polymorphic functional record update:
+                    // Polymorphic functional record/nominal-struct update:
                     // `(:with StructSchemaPath scrutinee (field1 expr1) (field2 expr2) ...)`
                     if items.len() < 3 {
                         return Err(SexprError::elab(
                             "`:with` syntax is `(:with StructPath scrutinee (field expr)...)`",
                         ));
                     }
-                    let raw_schema = expect_atom(&items[1], ":with struct schema")?;
-                    let (is_prior, depth, spath) = parse_surface_slot_ref(raw_schema)?;
-                    if is_prior {
-                        return Err(SexprError::elab("`:with` schema cannot be a `prior` ref"));
-                    }
-                    self.record_dep(false, depth, spath.clone(), false);
+                    let (depth, spath, is_unfold) =
+                        parse_type_target(&items[1], ":with struct schema")?;
+                    self.record_dep(false, depth, spath.clone(), is_unfold);
                     let scrut = self.elab_term(&items[2])?;
                     let mut updates = Vec::with_capacity(items.len() - 3);
                     for u in &items[3..] {
@@ -947,21 +1023,43 @@ impl ElabCtx {
                 "ctor" => {
                     // Named open constructor application:
                     // `(:ctor DataPath.CtorName [(:type-args T1 ...)] field1 field2 ...)`
+                    // Also supports `(:ctor .CtorName ...)` inside `(:extend Data ...)` and
+                    // `(:ctor (:unfold DataPath.CtorName) ...)` for explicit opacity breaking!
                     if items.len() < 2 {
                         return Err(SexprError::elab(
                             "`:ctor` syntax is `(:ctor DataPath.CtorName [(:type-args ...)] fields...)`",
                         ));
                     }
-                    let raw_target = expect_atom(&items[1], ":ctor target")?;
-                    let (is_prior, depth, full_p) = parse_surface_slot_ref(raw_target)?;
-                    if is_prior || full_p.0.len() < 2 {
-                        return Err(SexprError::elab(format!(
-                            "`:ctor` target must be `<DataPath>.<CtorName>`, got '{raw_target}'"
-                        )));
-                    }
-                    let cname = full_p.leaf_name().unwrap().to_string();
-                    let dpath = full_p.parent().unwrap();
-                    self.record_dep(false, depth, dpath.clone(), false);
+                    let (raw_target, is_unfold) = match &items[1] {
+                        Sexpr::List(sub)
+                            if sub.len() == 2
+                                && matches!(&sub[0], Sexpr::Atom(a) if a == ":unfold") =>
+                        {
+                            (expect_atom(&sub[1], ":ctor :unfold target")?, true)
+                        }
+                        other => (expect_atom(other, ":ctor target")?, false),
+                    };
+                    let (depth, dpath, cname) = if let Some(after_dot) =
+                        raw_target.strip_prefix('.')
+                    {
+                        if after_dot.is_empty() || after_dot.contains('.') {
+                            return Err(SexprError::elab(format!(
+                                "`:ctor` self-target must be `.<CtorName>`, got '{raw_target}'"
+                            )));
+                        }
+                        (0usize, SlotPath(Vec::new()), after_dot.to_string())
+                    } else {
+                        let (is_prior, depth, full_p) = parse_surface_slot_ref(raw_target)?;
+                        if is_prior || full_p.0.len() < 2 {
+                            return Err(SexprError::elab(format!(
+                                "`:ctor` target must be `<DataPath>.<CtorName>` or `.<CtorName>`, got '{raw_target}'"
+                            )));
+                        }
+                        let cname = full_p.leaf_name().unwrap().to_string();
+                        let dpath = full_p.parent().unwrap();
+                        (depth, dpath, cname)
+                    };
+                    self.record_dep(false, depth, dpath.clone(), is_unfold);
 
                     let mut arg_start = 2;
                     let mut type_args = Vec::new();
@@ -987,20 +1085,16 @@ impl ElabCtx {
                 "match" => {
                     // Named open pattern match:
                     // `(:match scrut DataPath ret_ty (:arm CtorName ($v0 !v1 ...) body) ...)`
+                    // Supports `(:match scrut (:unfold DataPath) ...)` for explicit opacity breaking.
                     if items.len() < 4 {
                         return Err(SexprError::elab(
                             "`:match` syntax is `(:match scrut DataPath ret-ty (:arm Ctor (vars...) body)...)`",
                         ));
                     }
                     let scrut = self.elab_term(&items[1])?;
-                    let raw_data = expect_atom(&items[2], ":match data type")?;
-                    let (is_prior, depth, dpath) = parse_surface_slot_ref(raw_data)?;
-                    if is_prior {
-                        return Err(SexprError::elab(
-                            "`:match` data type cannot be a `prior` ref",
-                        ));
-                    }
-                    self.record_dep(false, depth, dpath.clone(), false);
+                    let (depth, dpath, is_unfold) =
+                        parse_type_target(&items[2], ":match data type")?;
+                    self.record_dep(false, depth, dpath.clone(), is_unfold);
                     let ret_ty = self.elab_term(&items[3])?;
 
                     let mut entries = vec![
@@ -1122,12 +1216,293 @@ impl ElabCtx {
         Ok(fun)
     }
 
+    fn elab_let_binding(
+        &mut self,
+        mult: Usage,
+        name: String,
+        ty: Term,
+        val_sexpr: &Sexpr,
+        body_sexpr: &Sexpr,
+    ) -> Result<Term, SexprError> {
+        // 1. Ergonomic borrow in `:let` RHS: `(:let ($r : Ty) (:borrow !x as &rx in obs) cont)`
+        if let Sexpr::List(vp) = val_sexpr
+            && matches!(vp.first(), Some(Sexpr::Atom(a)) if a == ":borrow")
+            && vp.len() == 6
+            && matches!(&vp[2], Sexpr::Atom(a) if a == "as" || a == ":as")
+            && matches!(&vp[4], Sexpr::Atom(a) if a == "in" || a == ":in")
+        {
+            let target_atom = expect_atom(&vp[1], ":borrow target")?;
+            let (tm, tname) = parse_local_sigil(target_atom)?;
+            let target_term = self.elab_term(&vp[1])?;
+            let (bm, bname) = parse_local_sigil(expect_atom(&vp[3], ":borrow alias")?)?;
+            self.push_local(bm, bname)?;
+            let obs = self.elab_term(&vp[5])?;
+            self.pop_local();
+            // In `Borrow.cont`: `Var(1)` = restored `!x`, `Var(0)` = raw obs result.
+            // Wrap with `Let` to typecheck `ty` and bind `name` at `Var(0)`!
+            self.push_local(tm, tname)?;
+            self.push_anon(Usage::Many);
+            self.push_local(mult, name)?;
+            let cont_body = self.elab_term(body_sexpr)?;
+            self.pop_local();
+            self.pop_local();
+            self.pop_local();
+            let wrapped_cont = Term::let_in(mult, ty.shift(2, 0), Term::Var(0), cont_body);
+            return Ok(Term::borrow(target_term, obs, wrapped_cont));
+        }
+
+        // 2. Single-call inline borrow sugar: `(:let ($r : Ty) (fn a1 &!x a2) cont)`
+        if let Some((borrows, rewritten_obs)) = extract_inline_borrows(val_sexpr, self.locals.len())
+        {
+            return self.elab_inline_borrow_chain(
+                &borrows,
+                &rewritten_obs,
+                mult,
+                name,
+                ty,
+                body_sexpr,
+            );
+        }
+
+        // 3. Standard `:let`
+        let val = self.elab_term(val_sexpr)?;
+        self.push_local(mult, name)?;
+        let body = self.elab_term(body_sexpr)?;
+        self.pop_local();
+        Ok(Term::let_in(mult, ty, val, body))
+    }
+
+    fn elab_inline_borrow_chain(
+        &mut self,
+        borrows: &[(String, String)],
+        rewritten_obs: &Sexpr,
+        res_mult: Usage,
+        res_name: String,
+        res_ty: Term,
+        body_sexpr: &Sexpr,
+    ) -> Result<Term, SexprError> {
+        if borrows.len() > 1 {
+            return Err(SexprError::elab(
+                "single-call `&!var` sugar supports borrowing one linear variable per call (it may appear multiple times); nest explicit `(:borrow ...)` to borrow multiple distinct variables",
+            ));
+        }
+        let (tname, bname) = &borrows[0];
+        let target_term = self.elab_atom(tname)?;
+        self.push_local(Usage::Many, bname.clone())?;
+        let obs = self.elab_term(rewritten_obs)?;
+        self.pop_local();
+        self.push_local(Usage::One, tname.clone())?;
+        self.push_anon(Usage::Many);
+        self.push_local(res_mult, res_name)?;
+        let cont_body = self.elab_term(body_sexpr)?;
+        self.pop_local();
+        self.pop_local();
+        self.pop_local();
+        let wrapped = Term::let_in(res_mult, res_ty.shift(2, 0), Term::Var(0), cont_body);
+        Ok(Term::borrow(target_term, obs, wrapped))
+    }
+
+    fn elab_let_star(
+        &mut self,
+        bindings: &[Sexpr],
+        body_sexpr: &Sexpr,
+    ) -> Result<Term, SexprError> {
+        enum LetStarStep {
+            Let {
+                mult: Usage,
+                ty: Term,
+                val: Term,
+            },
+            Borrow {
+                target: Term,
+                obs: Term,
+                mult: Usage,
+                ty: Term,
+            },
+        }
+        let mut steps = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            let Sexpr::List(parts) = b else {
+                return Err(SexprError::elab("`:let*` binding must be a list"));
+            };
+            let (mult, name, ty, val_sexpr) = if parts.len() == 2 {
+                let (m, n, t) = self.parse_typed_binder(&parts[0])?;
+                (m, n, t, &parts[1])
+            } else if parts.len() == 4 && matches!(&parts[1], Sexpr::Atom(s) if s == ":") {
+                let raw_n = expect_atom(&parts[0], "binder name")?;
+                let (m, n) = parse_local_sigil(raw_n)?;
+                let t = self.elab_term(&parts[2])?;
+                (m, n, t, &parts[3])
+            } else {
+                return Err(SexprError::elab(
+                    "`:let*` binding must be `(($x : Ty) val)` or `($x : Ty val)`",
+                ));
+            };
+
+            if let Sexpr::List(vp) = val_sexpr
+                && matches!(vp.first(), Some(Sexpr::Atom(a)) if a == ":borrow")
+                && vp.len() == 6
+                && matches!(&vp[2], Sexpr::Atom(a) if a == "as" || a == ":as")
+                && matches!(&vp[4], Sexpr::Atom(a) if a == "in" || a == ":in")
+            {
+                let (tm, tname) = parse_local_sigil(expect_atom(&vp[1], ":borrow target")?)?;
+                let target = self.elab_term(&vp[1])?;
+                let (bm, bname) = parse_local_sigil(expect_atom(&vp[3], ":borrow alias")?)?;
+                self.push_local(bm, bname)?;
+                let obs = self.elab_term(&vp[5])?;
+                self.pop_local();
+                self.push_local(tm, tname)?;
+                self.push_anon(Usage::Many);
+                self.push_local(mult, name)?;
+                steps.push(LetStarStep::Borrow {
+                    target,
+                    obs,
+                    mult,
+                    ty,
+                });
+            } else if let Some((borrows, rewritten_obs)) =
+                extract_inline_borrows(val_sexpr, self.locals.len())
+            {
+                if borrows.len() > 1 {
+                    return Err(SexprError::elab(
+                        "single-call `&!var` sugar supports borrowing one linear variable per call (it may appear multiple times); nest explicit `(:borrow ...)` to borrow multiple distinct variables",
+                    ));
+                }
+                let (tname, bname) = &borrows[0];
+                let target = self.elab_atom(tname)?;
+                self.push_local(Usage::Many, bname.clone())?;
+                let obs = self.elab_term(&rewritten_obs)?;
+                self.pop_local();
+                self.push_local(Usage::One, tname.clone())?;
+                self.push_anon(Usage::Many);
+                self.push_local(mult, name)?;
+                steps.push(LetStarStep::Borrow {
+                    target,
+                    obs,
+                    mult,
+                    ty,
+                });
+            } else {
+                let val = self.elab_term(val_sexpr)?;
+                self.push_local(mult, name)?;
+                steps.push(LetStarStep::Let { mult, ty, val });
+            }
+        }
+        let mut body = self.elab_term(body_sexpr)?;
+        for step in steps.into_iter().rev() {
+            match step {
+                LetStarStep::Let { mult, ty, val } => {
+                    self.pop_local();
+                    body = Term::let_in(mult, ty, val, body);
+                }
+                LetStarStep::Borrow {
+                    target,
+                    obs,
+                    mult,
+                    ty,
+                } => {
+                    self.pop_local();
+                    self.pop_local();
+                    self.pop_local();
+                    body = Term::borrow(
+                        target,
+                        obs,
+                        Term::let_in(mult, ty.shift(2, 0), Term::Var(0), body),
+                    );
+                }
+            }
+        }
+        Ok(body)
+    }
+
+    fn elab_borrow_expr(&mut self, args: &[Sexpr]) -> Result<Term, SexprError> {
+        // Canonical lossless printer form (5 args):
+        //   `(:borrow target &rx (!restored $res) obs cont)`
+        if args.len() == 5
+            && let Sexpr::List(pair) = &args[2]
+            && pair.len() == 2
+        {
+            let target = self.elab_term(&args[0])?;
+            let (bm, bname) = parse_local_sigil(expect_atom(&args[1], ":borrow alias")?)?;
+            let (tm, tname) = parse_local_sigil(expect_atom(&pair[0], ":borrow restored binder")?)?;
+            let (rm, rname) = parse_local_sigil(expect_atom(&pair[1], ":borrow result binder")?)?;
+            self.push_local(bm, bname)?;
+            let obs = self.elab_term(&args[3])?;
+            self.pop_local();
+            self.push_local(tm, tname)?;
+            self.push_local(rm, rname)?;
+            let cont = self.elab_term(&args[4])?;
+            self.pop_local();
+            self.pop_local();
+            return Ok(Term::borrow(target, obs, cont));
+        }
+
+        // Ergonomic form (6 args):
+        //   `(:borrow !x as &rx ($res : Ty) obs cont)` OR `(:borrow !x as &rx ($res) obs cont)`
+        if args.len() == 6 && matches!(&args[1], Sexpr::Atom(a) if a == "as" || a == ":as") {
+            let target_atom = expect_atom(&args[0], ":borrow target")?;
+            let (tm, tname) = parse_local_sigil(target_atom)?;
+            let target = self.elab_term(&args[0])?;
+            let (bm, bname) = parse_local_sigil(expect_atom(&args[2], ":borrow alias")?)?;
+            self.push_local(bm, bname)?;
+            let obs = self.elab_term(&args[4])?;
+            self.pop_local();
+            if let Sexpr::List(rb) = &args[3]
+                && rb.len() == 1
+            {
+                let (rm, rname) = parse_local_sigil(expect_atom(&rb[0], ":borrow result")?)?;
+                self.push_local(tm, tname)?;
+                self.push_local(rm, rname)?;
+                let cont = self.elab_term(&args[5])?;
+                self.pop_local();
+                self.pop_local();
+                return Ok(Term::borrow(target, obs, cont));
+            }
+            let (rm, rname, rty) = self.parse_typed_binder(&args[3])?;
+            self.push_local(tm, tname)?;
+            self.push_anon(Usage::Many);
+            self.push_local(rm, rname)?;
+            let cont_body = self.elab_term(&args[5])?;
+            self.pop_local();
+            self.pop_local();
+            self.pop_local();
+            let wrapped = Term::let_in(rm, rty.shift(2, 0), Term::Var(0), cont_body);
+            return Ok(Term::borrow(target, obs, wrapped));
+        }
+
+        Err(SexprError::elab(
+            "`:borrow` syntax: `(:borrow !x as &rx ($r : Ty) obs cont)` or `(:borrow target &rx (!t $r) obs cont)`",
+        ))
+    }
+
     fn parse_typed_binder(&mut self, s: &Sexpr) -> Result<(Usage, String, Term), SexprError> {
         let Sexpr::List(parts) = s else {
             return Err(SexprError::elab(
-                "binder must be `($x : Ty)`, `(!c : Ty)`, or `(~p : Ty)`",
+                "binder must be `($x : Ty)`, `(!c : Ty)`, `(~p : Ty)`, `(&r : Ty)`, or `(:using $m : Trait)`",
             ));
         };
+        if parts.len() == 4
+            && matches!(&parts[0], Sexpr::Atom(a) if a == ":using")
+            && matches!(&parts[2], Sexpr::Atom(a) if a == ":")
+        {
+            let raw = expect_atom(&parts[1], ":using bundle var")?;
+            let (mult, name) = parse_local_sigil(raw)?;
+            if !name.starts_with('$') {
+                return Err(SexprError::elab(
+                    "`:using` trait bundle variable must carry `$` sigil (e.g. `(:using $m : Monoid)`)",
+                ));
+            }
+            let raw_trait = expect_atom(&parts[3], ":using trait path")?;
+            let (is_prior, depth, tpath) = parse_surface_slot_ref(raw_trait)?;
+            if is_prior {
+                return Err(SexprError::elab("`:using` trait cannot be a `prior` ref"));
+            }
+            return Ok((
+                mult,
+                name,
+                Term::Global(format!("@using:{}", tpath.final_symbol(depth))),
+            ));
+        }
         if parts.len() == 3 && matches!(&parts[1], Sexpr::Atom(a) if a == ":") {
             let raw = expect_atom(&parts[0], "binder name")?;
             let (mult, name) = parse_local_sigil(raw)?;
@@ -1135,7 +1510,7 @@ impl ElabCtx {
             Ok((mult, name, ty))
         } else {
             Err(SexprError::elab(
-                "binder must be `($x : Ty)`, `(!c : Ty)`, or `(~p : Ty)`",
+                "binder must be `($x : Ty)`, `(!c : Ty)`, `(~p : Ty)`, `(&r : Ty)`, or `(:using $m : Trait)`",
             ))
         }
     }
@@ -1366,25 +1741,36 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr) -> Result<(), SexprErro
             Ok(())
         }
         ":data-header" => {
-            // Inside `(:extend DataName (:data-header (params...)))`
-            expect_len(":data-header", parts, 2)?;
-            let (params, deps) = parse_data_params(&parts[1])?;
+            // Inside `(:extend DataName (:data-header [:opaque] [:linear|:unique] (params...)))`
+            let (is_opaque, mode, consumed) = parse_schema_modifiers(&parts[1..])?;
+            let rem = &parts[1 + consumed..];
+            if rem.len() != 1 {
+                return Err(SexprError::elab(
+                    "`:data-header` syntax: `(:data-header [:opaque] [:linear|:unique] (params...))`",
+                ));
+            }
+            let (params, deps) = parse_data_params(&rem[0])?;
             delta.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
                 ClauseKind::Introduce {
                     contract: Term::Type(0),
-                    body: SlotBody::data_schema(params, deps),
+                    body: SlotBody::data_schema_with(params, is_opaque, mode, deps),
                 },
             ));
             Ok(())
         }
         ":struct-header" => {
-            expect_len(":struct-header", parts, 1)?;
+            let (is_opaque, mode, consumed) = parse_schema_modifiers(&parts[1..])?;
+            if 1 + consumed != parts.len() {
+                return Err(SexprError::elab(
+                    "`:struct-header` syntax: `(:struct-header [:opaque] [:linear|:unique])`",
+                ));
+            }
             delta.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
                 ClauseKind::Introduce {
                     contract: Term::Type(0),
-                    body: SlotBody::StructSchema,
+                    body: SlotBody::struct_schema_with(is_opaque, mode),
                 },
             ));
             Ok(())
@@ -1633,6 +2019,104 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
         }
     }
 
+    if verb == ":data" {
+        // Open variant data object sugar:
+        // `(:data [:opaque] [:linear|:unique] Name (params...) (Ctor0 ($ FieldTy0) ...) ...)`
+        let (is_opaque, mode, consumed) = parse_schema_modifiers(&parts[1..])?;
+        let after_mods = &parts[1 + consumed..];
+        let raw_path = expect_atom(
+            after_mods
+                .first()
+                .ok_or_else(|| SexprError::elab("`:data` expects a type name"))?,
+            "data type name",
+        )?;
+        let path = if raw_path == "." {
+            SlotPath(Vec::new())
+        } else {
+            SlotPath::from_dotted(raw_path)
+        };
+        let rest = &after_mods[1..];
+        let param_sexpr = rest
+            .first()
+            .ok_or_else(|| SexprError::elab("`:data` expects parameter list `(...)`"))?;
+        let (params, param_binders, pdeps) = parse_data_params_with_binders(param_sexpr)?;
+        let mut sub = SpecDelta::default();
+        sub.clauses.push(SlotClause::new(
+            SlotPath(Vec::new()),
+            ClauseKind::Introduce {
+                contract: Term::Type(0),
+                body: SlotBody::data_schema_with(params, is_opaque, mode, pdeps),
+            },
+        ));
+        for c_sexpr in &rest[1..] {
+            let Sexpr::List(cparts) = c_sexpr else {
+                return Err(SexprError::elab(
+                    "`:data` constructor must be `(CtorName FieldTy...)`",
+                ));
+            };
+            let cname = expect_atom(
+                cparts
+                    .first()
+                    .ok_or_else(|| SexprError::elab("empty constructor"))?,
+                "constructor name",
+            )?;
+            let (fields, fdeps) = parse_ctor_field_list_in_scope(&cparts[1..], &param_binders)?;
+            sub.clauses.push(SlotClause::new(
+                SlotPath::single(cname),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::ctor_field(fields, fdeps),
+                },
+            ));
+        }
+        return Ok(SlotClause::new(path, ClauseKind::Extend(sub)));
+    }
+
+    if verb == ":struct" {
+        // Open extensible record / nominal substructural struct schema sugar:
+        // `(:struct [:opaque] [:linear|:unique] Name (field1 : Ty1) (field2 : Ty2) ...)`
+        let (is_opaque, mode, consumed) = parse_schema_modifiers(&parts[1..])?;
+        let after_mods = &parts[1 + consumed..];
+        let raw_path = expect_atom(
+            after_mods
+                .first()
+                .ok_or_else(|| SexprError::elab("`:struct` expects a type name"))?,
+            "struct type name",
+        )?;
+        let path = if raw_path == "." {
+            SlotPath(Vec::new())
+        } else {
+            SlotPath::from_dotted(raw_path)
+        };
+        let mut sub = SpecDelta::default();
+        sub.clauses.push(SlotClause::new(
+            SlotPath(Vec::new()),
+            ClauseKind::Introduce {
+                contract: Term::Type(0),
+                body: SlotBody::struct_schema_with(is_opaque, mode),
+            },
+        ));
+        for f_sexpr in &after_mods[1..] {
+            let Sexpr::List(fparts) = f_sexpr else {
+                return Err(SexprError::elab("`:struct` field must be `(name : Ty)`"));
+            };
+            if fparts.len() != 3 || !matches!(&fparts[1], Sexpr::Atom(a) if a == ":") {
+                return Err(SexprError::elab("`:struct` field must be `(name : Ty)`"));
+            }
+            let fname = expect_atom(&fparts[0], "struct field name")?;
+            let mut ctx = ElabCtx::default();
+            let fty = ctx.elab_term(&fparts[2])?;
+            sub.clauses.push(SlotClause::new(
+                SlotPath::single(fname),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::struct_field(fty, ctx.into_read_deps()),
+                },
+            ));
+        }
+        return Ok(SlotClause::new(path, ClauseKind::Extend(sub)));
+    }
+
     let raw_path = expect_atom(&parts[1], "slot path")?;
     let path = if raw_path == "." {
         SlotPath(Vec::new())
@@ -1699,77 +2183,6 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
             let mut sub = SpecDelta::default();
             for item in rest {
                 apply_delta_item(&mut sub, item)?;
-            }
-            ClauseKind::Extend(sub)
-        }
-        ":data" => {
-            // Open variant data object sugar:
-            // `(:data Name (params...) (Ctor0 ($ FieldTy0) ...) (Ctor1 ...))`
-            // Elaborates cleanly into `(:extend Name (:data-header (params...)) (:introduce Ctor0 : (:ctor ...)) ...)`!
-            let param_sexpr = rest
-                .first()
-                .ok_or_else(|| SexprError::elab("`:data` expects parameter list `(...)`"))?;
-            let (params, param_binders, pdeps) = parse_data_params_with_binders(param_sexpr)?;
-            let mut sub = SpecDelta::default();
-            sub.clauses.push(SlotClause::new(
-                SlotPath(Vec::new()),
-                ClauseKind::Introduce {
-                    contract: Term::Type(0),
-                    body: SlotBody::data_schema(params, pdeps),
-                },
-            ));
-            for c_sexpr in &rest[1..] {
-                let Sexpr::List(cparts) = c_sexpr else {
-                    return Err(SexprError::elab(
-                        "`:data` constructor must be `(CtorName FieldTy...)`",
-                    ));
-                };
-                let cname = expect_atom(
-                    cparts
-                        .first()
-                        .ok_or_else(|| SexprError::elab("empty constructor"))?,
-                    "constructor name",
-                )?;
-                let (fields, fdeps) = parse_ctor_field_list_in_scope(&cparts[1..], &param_binders)?;
-                sub.clauses.push(SlotClause::new(
-                    SlotPath::single(cname),
-                    ClauseKind::Introduce {
-                        contract: Term::Type(0),
-                        body: SlotBody::ctor_field(fields, fdeps),
-                    },
-                ));
-            }
-            ClauseKind::Extend(sub)
-        }
-        ":struct" => {
-            // Open extensible record schema sugar:
-            // `(:struct Name (field1 : Ty1) (field2 : Ty2) ...)`
-            // Elaborates cleanly into `(:extend Name (:struct-header) (:introduce field1 : (:field Ty1)) ...)`!
-            let mut sub = SpecDelta::default();
-            sub.clauses.push(SlotClause::new(
-                SlotPath(Vec::new()),
-                ClauseKind::Introduce {
-                    contract: Term::Type(0),
-                    body: SlotBody::StructSchema,
-                },
-            ));
-            for f_sexpr in rest {
-                let Sexpr::List(fparts) = f_sexpr else {
-                    return Err(SexprError::elab("`:struct` field must be `(name : Ty)`"));
-                };
-                if fparts.len() != 3 || !matches!(&fparts[1], Sexpr::Atom(a) if a == ":") {
-                    return Err(SexprError::elab("`:struct` field must be `(name : Ty)`"));
-                }
-                let fname = expect_atom(&fparts[0], "struct field name")?;
-                let mut ctx = ElabCtx::default();
-                let fty = ctx.elab_term(&fparts[2])?;
-                sub.clauses.push(SlotClause::new(
-                    SlotPath::single(fname),
-                    ClauseKind::Introduce {
-                        contract: Term::Type(0),
-                        body: SlotBody::struct_field(fty, ctx.into_read_deps()),
-                    },
-                ));
             }
             ClauseKind::Extend(sub)
         }
@@ -2605,6 +3018,85 @@ fn fmt_term(
             );
             out.push(')');
         }
+        Term::BorrowTy(inner) => {
+            out.push_str("(:& ");
+            fmt_term(
+                inner,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push(')');
+        }
+        Term::Borrow { target, obs, cont } => {
+            let k = locals.len();
+            let b_name = format!("&b{k}");
+            let t_name = format!("!t{k}");
+            let r_name = format!("$v{k}");
+            out.push_str("(:borrow ");
+            fmt_term(
+                target,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push_str(&format!(" {b_name} ({t_name} {r_name}) "));
+            locals.push(b_name);
+            fmt_term(
+                obs,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            locals.pop();
+            out.push(' ');
+            locals.push(t_name);
+            locals.push(r_name);
+            fmt_term(
+                cont,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            locals.pop();
+            locals.pop();
+            out.push(')');
+        }
+        Term::TryAlt { primary, fallback } => {
+            out.push_str("(:try-alt ");
+            fmt_term(
+                primary,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push(' ');
+            fmt_term(
+                fallback,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push(')');
+        }
     }
 }
 
@@ -2679,10 +3171,17 @@ fn print_resolved_slot_with_data(
             }
             out
         }
-        ResolvedSlot::DataDecl { params, ctors, .. } => {
+        ResolvedSlot::DataDecl {
+            params,
+            ctors,
+            is_opaque,
+            mode,
+            ..
+        } => {
             let depth_carets = "^".repeat(path.0.len());
             let mut locals = Vec::new();
-            let mut out = format!("(:data {} (", path.to_dotted());
+            let mods = fmt_schema_modifiers(*is_opaque, *mode);
+            let mut out = format!("(:data{mods} {} (", path.to_dotted());
             for (i, (u, ty)) in params.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
@@ -2726,10 +3225,16 @@ fn print_resolved_slot_with_data(
             out.push(')');
             out
         }
-        ResolvedSlot::StructDecl { fields, .. } => {
+        ResolvedSlot::StructDecl {
+            fields,
+            is_opaque,
+            mode,
+            ..
+        } => {
             let depth_carets = "^".repeat(path.0.len());
             let mut locals = Vec::new();
-            let mut out = format!("(:struct {}", path.to_dotted());
+            let mods = fmt_schema_modifiers(*is_opaque, *mode);
+            let mut out = format!("(:struct{mods} {}", path.to_dotted());
             for (fname, fty) in fields {
                 out.push_str(&format!(" ({fname} : "));
                 fmt_term_shifted(
@@ -2813,6 +3318,21 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
         .iter()
         .filter_map(|(p, s)| match s {
             ResolvedSlot::DataDecl { ctors, .. } => Some((p.to_dotted(), ctors.clone())),
+            ResolvedSlot::StructDecl {
+                fields,
+                is_opaque,
+                mode,
+                ..
+            } if *is_opaque || mode.is_substructural() => Some((
+                p.to_dotted(),
+                vec![CtorDecl {
+                    name: "Mk".to_string(),
+                    fields: fields
+                        .iter()
+                        .map(|(_, ty)| (Usage::Many, ty.clone()))
+                        .collect(),
+                }],
+            )),
             _ => None,
         })
         .collect();
@@ -2826,6 +3346,112 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn parse_schema_modifiers(items: &[Sexpr]) -> Result<(bool, ResourceMode, usize), SexprError> {
+    let mut is_opaque = false;
+    let mut mode = ResourceMode::UNRESTRICTED;
+    let mut idx = 0;
+    while let Some(Sexpr::Atom(a)) = items.get(idx) {
+        match a.as_str() {
+            ":opaque" => is_opaque = true,
+            ":linear" => mode = mode.join(ResourceMode::LINEAR),
+            ":unique" => mode = mode.join(ResourceMode::UNIQUE),
+            _ => break,
+        }
+        idx += 1;
+    }
+    Ok((is_opaque, mode, idx))
+}
+
+fn fmt_schema_modifiers(is_opaque: bool, mode: ResourceMode) -> String {
+    let mut s = String::new();
+    if is_opaque {
+        s.push_str(" :opaque");
+    }
+    if mode.is_linear() {
+        s.push_str(" :linear");
+    }
+    if mode.is_unique() {
+        s.push_str(" :unique");
+    }
+    s
+}
+
+fn parse_type_target(s: &Sexpr, what: &str) -> Result<(usize, SlotPath, bool), SexprError> {
+    let (raw, is_unfold) = match s {
+        Sexpr::List(sub)
+            if sub.len() == 2 && matches!(&sub[0], Sexpr::Atom(a) if a == ":unfold") =>
+        {
+            (expect_atom(&sub[1], what)?, true)
+        }
+        other => (expect_atom(other, what)?, false),
+    };
+    let (is_prior, depth, path) = parse_surface_slot_ref(raw)?;
+    if is_prior {
+        return Err(SexprError::elab(format!("{what} cannot be a `prior` ref")));
+    }
+    Ok((depth, path, is_unfold))
+}
+
+/// Extract single-call inline borrow sugar (`&!var`) from a direct call/primop RHS inside `:let`/`:let*`.
+fn extract_inline_borrows(expr: &Sexpr, seed: usize) -> Option<(Vec<(String, String)>, Sexpr)> {
+    let Sexpr::List(items) = expr else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    if let Sexpr::Atom(h) = &items[0]
+        && matches!(
+            h.as_str(),
+            ":borrow"
+                | ":lam"
+                | ":pi"
+                | ":let"
+                | ":let*"
+                | ":let-pair"
+                | ":match"
+                | ":if"
+                | ":rec"
+                | ":try-alt"
+                | ":seq"
+                | ":sigma"
+        )
+    {
+        return None;
+    }
+    if !items
+        .iter()
+        .any(|it| matches!(it, Sexpr::Atom(a) if a.starts_with("&!") && a.len() > 2))
+    {
+        return None;
+    }
+    let mut borrows: Vec<(String, String)> = Vec::new();
+    let mut rewritten = Vec::with_capacity(items.len());
+    for item in items {
+        if let Sexpr::Atom(a) = item
+            && let Some(lin_name) = a.strip_prefix('&')
+            && lin_name.starts_with('!')
+            && lin_name.len() > 1
+        {
+            let b_alias = if let Some((_, existing)) = borrows.iter().find(|(t, _)| t == lin_name) {
+                existing.clone()
+            } else {
+                let alias = format!("&__b{}_{}", seed, borrows.len());
+                borrows.push((lin_name.to_string(), alias.clone()));
+                alias
+            };
+            rewritten.push(Sexpr::Atom(b_alias));
+        } else {
+            rewritten.push(item.clone());
+        }
+    }
+    if borrows.is_empty() {
+        None
+    } else {
+        Some((borrows, Sexpr::List(rewritten)))
+    }
+}
 
 fn expect_len(name: &str, items: &[Sexpr], n: usize) -> Result<(), SexprError> {
     if items.len() != n {
@@ -3390,6 +4016,62 @@ mod tests {
         assert!(
             wide_ratio < 3.2,
             "wide tx parsing appears superlinear: 2k={wt_s:.4}s 4k={wt_l:.4}s ratio={wide_ratio:.2}x"
+        );
+
+        // Verify linear tokenizer scaling on large hex byte blobs `#x"..."` and escaped strings `"..."`
+        let mk_hex_tx = |n_bytes: usize| {
+            let mut s = String::with_capacity(n_bytes * 2 + 64);
+            s.push_str("(:introduce blob : :Bytes = #x\"");
+            for i in 0..n_bytes {
+                s.push_str(&format!("{:02x}", (i & 0xff)));
+            }
+            s.push_str("\")");
+            s
+        };
+        let mk_str_tx = |n_chars: usize| {
+            let mut s = String::with_capacity(n_chars * 2 + 64);
+            s.push_str("(:introduce text : :Str = \"");
+            for i in 0..n_chars {
+                match i % 16 {
+                    0 => s.push_str("\\n"),
+                    1 => s.push_str("\\\""),
+                    2 => s.push_str("\\\\"),
+                    _ => s.push((b'a' + (i % 26) as u8) as char),
+                }
+            }
+            s.push_str("\")");
+            s
+        };
+        let h1 = mk_hex_tx(100_000);
+        let h2 = mk_hex_tx(200_000);
+        let th1 = Instant::now();
+        let ph1 = parse_tx_sexpr(&h1).expect("parse 100KB hex");
+        let dh1 = th1.elapsed().as_secs_f64();
+        let th2 = Instant::now();
+        let ph2 = parse_tx_sexpr(&h2).expect("parse 200KB hex");
+        let dh2 = th2.elapsed().as_secs_f64();
+        assert_eq!(ph1.delta.clauses.len(), 1);
+        assert_eq!(ph2.delta.clauses.len(), 1);
+        let hex_ratio = dh2 / dh1.max(1e-6);
+        assert!(
+            hex_ratio < 3.2,
+            "tokenizer hex blob scaling appears superlinear: 100KB={dh1:.4}s 200KB={dh2:.4}s ratio={hex_ratio:.2}x"
+        );
+
+        let s1 = mk_str_tx(100_000);
+        let s2 = mk_str_tx(200_000);
+        let ts1 = Instant::now();
+        let ps1 = parse_tx_sexpr(&s1).expect("parse 100KB str");
+        let ds1 = ts1.elapsed().as_secs_f64();
+        let ts2 = Instant::now();
+        let ps2 = parse_tx_sexpr(&s2).expect("parse 200KB str");
+        let ds2 = ts2.elapsed().as_secs_f64();
+        assert_eq!(ps1.delta.clauses.len(), 1);
+        assert_eq!(ps2.delta.clauses.len(), 1);
+        let str_ratio = ds2 / ds1.max(1e-6);
+        assert!(
+            str_ratio < 3.2,
+            "tokenizer string literal scaling appears superlinear: 100KB={ds1:.4}s 200KB={ds2:.4}s ratio={str_ratio:.2}x"
         );
     }
 }

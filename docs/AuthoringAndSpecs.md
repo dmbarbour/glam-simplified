@@ -10,11 +10,11 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 
 | Token Form | Namespace / Semantics | Shadowing Rule |
 |---|---|---|
-| `:name` | Builtin keyword, type, or type-first `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:with`, `:alias`, `:auto`, `:_`, `:U64`, `:u64.add.wrap`, `:u64.add.exact`, `:u64.add.opt`, `:u64.add.carry`, `:u64.sub.borrow`, `:u64.mul.wide`, `:u64.cast.u32`, `:bool.and`, `:str.concat`, `:bytes.push-le.u32`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:tx`) | Reserved (future builtins can never collide with user slots) |
-| `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)** | **Shadowing forbidden** |
+| `:name` | Builtin keyword, type, or type-first `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:new`, `:with`, `:borrow`, `:try-alt`, `:&`, `:using`, `:bundle`, `:alias`, `:auto`, `:_`, `:U64`, `:u64.add.wrap`, `:u64.add.exact`, `:u64.add.opt`, `:u64.add.carry`, `:u64.sub.borrow`, `:u64.mul.wide`, `:u64.cast.u32`, `:bool.and`, `:str.concat`, `:bytes.push-le.u32`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:opaque`, `:linear`, `:unique`, `:tx`) | Reserved (future builtins can never collide with user slots) |
+| `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)**; supports `$var.member` projection / trait-bundle member access | **Shadowing forbidden** |
 | `!name` | Local variable, **linear (`1` / `Usage::One`)** | **Shadowing allowed** — ergonomic linear cursor rebinding (`!c` → `!c`); QTT guarantees the outer `!c` must be consumed by the RHS (zero silent leaks) |
 | `~name` | Local variable, **erased (`0` / `Usage::Zero`)** (types / proofs) | **Shadowing forbidden** |
-| `&name` *(planned Phase 4.5)* | Second-class **structural read-only borrow** (`BorrowTy(T)`) over `:unique` or `:linear` values via `(:borrow !x as &rx in body)` or single-call sugar `(obs &!x)` (structurally forbids intermediate edits, never escapes lexical frame, zero `'a` lifetime annotations) | **Shadowing forbidden** |
+| `&name` | Second-class **structural read-only borrow** (`BorrowTy(T)`, `(:& T)`) over `:unique` or `:linear` values via `(:borrow !x as &rx in body)` or single-call sugar `(obs &!x)` inside `:let`/`:let*` (structurally forbids intermediate edits, never escapes lexical frame, zero `'a` lifetime annotations) | **Shadowing forbidden** |
 | `.` | Current prefix-object itself (`final`, `depth = 0`, `path = []`) — e.g. open self-type inside `:data` | Object slot |
 | `foo`, `a.b` | **`final`** slot at current prefix (`depth = 0`) | Object slot |
 | `_foo`, `_a.b` | **`prior`** layer of slot at current prefix (`depth = 0`) | Prior C3 / sequential override layer |
@@ -48,9 +48,15 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
                   (:ctor Cursor.MkCursor !buf $st2 $path $vcs))))))))))
 ```
 
-### Linear Threading Sugar (`:seq`)
-`(:seq (!c : Cursor) (op1 $a) (op2 $b))` desugars 1-to-1 into nested linear rebindings:
-`(:let (!c : Cursor) (op1 !c $a) (:let (!c : Cursor) (op2 !c $b) !c))`.
+### Linear Threading, Structural Borrows & Second-Class Trait Bundles
+- **Linear threading sugar (`:seq`)**: `(:seq (!c : Cursor) (op1 $a) (op2 $b))` desugars 1-to-1 into nested linear rebindings: `(:let (!c : Cursor) (op1 !c $a) (:let (!c : Cursor) (op2 !c $b) !c))`.
+- **Subjective `:opaque` + `:linear` / `:unique` schemas**: `(:data :opaque :linear Obligation () (Mk ($ :U64)))` and `(:struct :opaque :unique MutBuf (count : :U64) (acc : :U64))` restrict construction (`:ctor`/`:new`), matching (`:match`), projection (`:proj`), and linear-safe update (`:with`) to `(:extend T ...)` unless a client explicitly opts into `(:unfold T)` (`ReadDep::Impl`).
+- **Structural read-only borrows (`:&`, `:borrow`, `&!x`)**:
+  - Block form: `(:let ($r : Ty) (:borrow !buf as &rb in (obs &rb)) cont)` or `(:borrow !buf as &rb ($r : Ty) obs cont)`.
+  - Single-call sugar (in `:let` / `:let*`): `(:let ($n : :U64) (MutBuf.len &!buf) cont)`.
+  - Speculative `(:try-alt primary fallback)` returns `(:prod :Bool T)`, permits `:linear` obligations (discharged identically in both branches) and `&T` borrows, and statically rejects capturing owned `:unique` handles.
+- **Second-class object-based trait bundles (`:using`, `:bundle`)**:
+  - Declare `(:using $m : TraitPath)` in `:pi`/`:lam` telescopes (accessing members via `$m.Carrier`, `$m.op`, `$m.law_assoc`, forwarding via `(:bundle TraitPath $m)`), and pass any matching prefix-object instance via `(:bundle TraitPath InstPath)`. Flattened at elaboration time in `glam-obj` (`0` kernel LOC, zero runtime vtables, zero orphan rules).
 
 ---
 

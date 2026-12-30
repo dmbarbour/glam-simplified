@@ -37,7 +37,6 @@ impl IntKind {
     pub const fn tag(self) -> u8 {
         self as u8
     }
-
     pub const fn from_tag(tag: u8) -> Option<Self> {
         if (tag as usize) < 8 {
             Some(Self::ALL[tag as usize])
@@ -45,31 +44,24 @@ impl IntKind {
             None
         }
     }
-
     pub const fn name(self) -> &'static str {
         Self::NAMES[self.tag() as usize]
     }
-
     pub const fn bits(self) -> u32 {
         8 << (self.tag() & 3)
     }
-
     pub const fn byte_len(self) -> usize {
         (self.bits() / 8) as usize
     }
-
     pub const fn is_signed(self) -> bool {
         self.tag() >= 4
     }
-
     pub const fn unsigned_kind(self) -> Self {
         Self::ALL[(self.tag() & 3) as usize]
     }
-
     pub const fn mask(self) -> u64 {
         u64::MAX >> (64 - self.bits())
     }
-
     pub const fn min_i128(self) -> i128 {
         if self.is_signed() {
             -(1i128 << (self.bits() - 1))
@@ -77,7 +69,6 @@ impl IntKind {
             0
         }
     }
-
     pub const fn max_i128(self) -> i128 {
         if self.is_signed() {
             (1i128 << (self.bits() - 1)) - 1
@@ -85,19 +76,13 @@ impl IntKind {
             self.mask() as i128
         }
     }
-
     pub const fn normalize(self, raw: u64) -> u64 {
         raw & self.mask()
     }
 
     pub const fn as_i64(self, raw: u64) -> i64 {
-        let m = self.normalize(raw);
-        match self {
-            Self::I8 => (m as u8 as i8) as i64,
-            Self::I16 => (m as u16 as i16) as i64,
-            Self::I32 => (m as u32 as i32) as i64,
-            _ => m as i64,
-        }
+        let shift = 64 - self.bits();
+        ((self.normalize(raw) << shift) as i64) >> shift
     }
 }
 
@@ -173,45 +158,43 @@ pub fn eval_arith_checked(k: IntKind, op: ArithOp, a: u64, b: u64) -> Option<u64
 /// Wrapping addition with explicit carry/overflow flag: `(overflow, wrapped_sum)`.
 pub fn eval_add_carry(k: IntKind, a: u64, b: u64) -> (bool, u64) {
     let (na, nb) = (k.normalize(a), k.normalize(b));
-    let wrapped = k.normalize(na.wrapping_add(nb));
     (
         eval_arith_checked(k, ArithOp::Add, na, nb).is_none(),
-        wrapped,
+        k.normalize(na.wrapping_add(nb)),
     )
 }
 
 /// Wrapping subtraction with explicit borrow/overflow flag: `(borrow_or_overflow, wrapped_diff)`.
 pub fn eval_sub_borrow(k: IntKind, a: u64, b: u64) -> (bool, u64) {
     let (na, nb) = (k.normalize(a), k.normalize(b));
-    let wrapped = k.normalize(na.wrapping_sub(nb));
     (
         eval_arith_checked(k, ArithOp::Sub, na, nb).is_none(),
-        wrapped,
+        k.normalize(na.wrapping_sub(nb)),
     )
 }
 
 /// Full double-width multiply `(hi, lo)` where exact value = `hi * 2^w + lo` (`hi : k`, `lo : unsigned(k)`).
 pub fn eval_mul_wide(k: IntKind, a: u64, b: u64) -> (u64, u64) {
-    let (na, nb) = (k.normalize(a), k.normalize(b));
-    let uk = k.unsigned_kind();
+    let ((na, nb), uk) = ((k.normalize(a), k.normalize(b)), k.unsigned_kind());
     if k.is_signed() {
-        let prod = (k.as_i64(na) as i128) * (k.as_i64(nb) as i128);
+        let p = (k.as_i64(na) as i128) * (k.as_i64(nb) as i128);
         (
-            k.normalize((prod >> k.bits()) as i64 as u64),
-            uk.normalize(prod as u64),
+            k.normalize((p >> k.bits()) as i64 as u64),
+            uk.normalize(p as u64),
         )
     } else {
-        let prod = (na as u128) * (nb as u128);
-        (
-            k.normalize((prod >> k.bits()) as u64),
-            uk.normalize(prod as u64),
-        )
+        let p = (na as u128) * (nb as u128);
+        (k.normalize((p >> k.bits()) as u64), uk.normalize(p as u64))
     }
 }
 
-fn pair_bool_int(k: IntKind, flag: bool, val: u64) -> Term {
-    let ty = Term::sigma(Usage::Many, Term::BoolTy, Term::IntTy(k));
-    Term::pair(Usage::Many, Term::BoolVal(flag), Term::IntVal(k, val), ty)
+fn pair_bool_int(k: IntKind, (flag, val): (bool, u64)) -> Term {
+    Term::pair(
+        Usage::Many,
+        Term::BoolVal(flag),
+        Term::IntVal(k, val),
+        Term::sigma(Usage::Many, Term::BoolTy, Term::IntTy(k)),
+    )
 }
 
 /// Pure, total, deterministic primitive scalar/string/bytes operators (`O(1)` folding in `whnf`).
@@ -284,7 +267,7 @@ impl PrimOp {
     }
 
     pub fn eval_const(self, args: &[Term]) -> Option<Term> {
-        if let (Self::IntExact(ok, aop), [Term::IntVal(k1, a), Term::IntVal(k2, b), _pf]) =
+        if let (Self::IntExact(ok, aop), [Term::IntVal(k1, a), Term::IntVal(k2, b), _]) =
             (self, args)
             && *k1 == ok
             && *k2 == ok
@@ -295,73 +278,53 @@ impl PrimOp {
             && k1 == k2
         {
             let k = *k1;
-            let (na, nb) = (k.normalize(*a), k.normalize(*b));
-            let sh = (*b as u32) & (k.bits() - 1);
+            let (na, nb, sh) = (
+                k.normalize(*a),
+                k.normalize(*b),
+                (*b as u32) & (k.bits() - 1),
+            );
+            let int = |v: u64| Some(Term::IntVal(k, k.normalize(v)));
+            let ord = if k.is_signed() {
+                k.as_i64(na).cmp(&k.as_i64(nb))
+            } else {
+                na.cmp(&nb)
+            };
+            let shr = if k.is_signed() {
+                (k.as_i64(na) >> sh) as u64
+            } else {
+                na >> sh
+            };
+            let pb = |p| Some(pair_bool_int(k, p));
             return match self {
-                Self::IntAddWrap(ok) if ok == k => {
-                    Some(Term::IntVal(k, k.normalize(na.wrapping_add(nb))))
-                }
-                Self::IntSubWrap(ok) if ok == k => {
-                    Some(Term::IntVal(k, k.normalize(na.wrapping_sub(nb))))
-                }
-                Self::IntMulWrap(ok) if ok == k => {
-                    Some(Term::IntVal(k, k.normalize(na.wrapping_mul(nb))))
-                }
+                Self::IntAddWrap(ok) if ok == k => int(na.wrapping_add(nb)),
+                Self::IntSubWrap(ok) if ok == k => int(na.wrapping_sub(nb)),
+                Self::IntMulWrap(ok) if ok == k => int(na.wrapping_mul(nb)),
+                Self::IntAnd(ok) if ok == k => int(na & nb),
+                Self::IntOr(ok) if ok == k => int(na | nb),
+                Self::IntXor(ok) if ok == k => int(na ^ nb),
+                Self::IntShl(ok) if ok == k => int(na.wrapping_shl(sh)),
+                Self::IntShr(ok) if ok == k => int(shr),
                 Self::IntArithOk(ok, aop) if ok == k => {
                     Some(Term::BoolVal(eval_arith_checked(k, aop, na, nb).is_some()))
                 }
+                Self::IntAddCarry(ok) if ok == k => pb(eval_add_carry(k, na, nb)),
+                Self::IntSubBorrow(ok) if ok == k => pb(eval_sub_borrow(k, na, nb)),
                 Self::IntOpt(ok, aop) if ok == k => {
-                    let (flag, val) = match eval_arith_checked(k, aop, na, nb) {
-                        Some(r) => (true, r),
-                        None => (false, 0),
-                    };
-                    Some(pair_bool_int(k, flag, val))
-                }
-                Self::IntAddCarry(ok) if ok == k => {
-                    let (c, r) = eval_add_carry(k, na, nb);
-                    Some(pair_bool_int(k, c, r))
-                }
-                Self::IntSubBorrow(ok) if ok == k => {
-                    let (b_flag, r) = eval_sub_borrow(k, na, nb);
-                    Some(pair_bool_int(k, b_flag, r))
+                    pb(eval_arith_checked(k, aop, na, nb).map_or((false, 0), |r| (true, r)))
                 }
                 Self::IntMulWide(ok) if ok == k => {
-                    let (hi, lo) = eval_mul_wide(k, na, nb);
-                    let uk = k.unsigned_kind();
-                    let ty = Term::sigma(Usage::Many, Term::IntTy(k), Term::IntTy(uk));
+                    let ((hi, lo), uk) = (eval_mul_wide(k, na, nb), k.unsigned_kind());
                     Some(Term::pair(
                         Usage::Many,
                         Term::IntVal(k, hi),
                         Term::IntVal(uk, lo),
-                        ty,
+                        Term::sigma(Usage::Many, Term::IntTy(k), Term::IntTy(uk)),
                     ))
-                }
-                Self::IntAnd(ok) if ok == k => Some(Term::IntVal(k, na & nb)),
-                Self::IntOr(ok) if ok == k => Some(Term::IntVal(k, na | nb)),
-                Self::IntXor(ok) if ok == k => Some(Term::IntVal(k, na ^ nb)),
-                Self::IntShl(ok) if ok == k => {
-                    Some(Term::IntVal(k, k.normalize(na.wrapping_shl(sh))))
-                }
-                Self::IntShr(ok) if ok == k => {
-                    let r = if k.is_signed() {
-                        (k.as_i64(na) >> sh) as u64
-                    } else {
-                        na >> sh
-                    };
-                    Some(Term::IntVal(k, k.normalize(r)))
                 }
                 Self::IntEq(ok) if ok == k => Some(Term::BoolVal(na == nb)),
                 Self::IntNe(ok) if ok == k => Some(Term::BoolVal(na != nb)),
-                Self::IntLt(ok) if ok == k => Some(Term::BoolVal(if k.is_signed() {
-                    k.as_i64(na) < k.as_i64(nb)
-                } else {
-                    na < nb
-                })),
-                Self::IntLe(ok) if ok == k => Some(Term::BoolVal(if k.is_signed() {
-                    k.as_i64(na) <= k.as_i64(nb)
-                } else {
-                    na <= nb
-                })),
+                Self::IntLt(ok) if ok == k => Some(Term::BoolVal(ord.is_lt())),
+                Self::IntLe(ok) if ok == k => Some(Term::BoolVal(ord.is_le())),
                 _ => None,
             };
         }
@@ -387,57 +350,48 @@ impl PrimOp {
                 Some(Term::IntVal(IntKind::U64, b.len() as u64))
             }
             (Self::BytesConcat, [Term::BytesVal(a), Term::BytesVal(b)]) => {
-                let mut out = Vec::with_capacity(a.len() + b.len());
-                out.extend_from_slice(a);
-                out.extend_from_slice(b);
-                Some(Term::BytesVal(out))
+                Some(Term::BytesVal([a.as_slice(), b.as_slice()].concat()))
             }
             (Self::BytesPushLe(k), [Term::BytesVal(b), Term::IntVal(k1, v)]) if *k1 == k => {
-                let mut out = Vec::with_capacity(b.len() + k.byte_len());
-                out.extend_from_slice(b);
-                out.extend_from_slice(&k.normalize(*v).to_le_bytes()[..k.byte_len()]);
-                Some(Term::BytesVal(out))
+                let le = k.normalize(*v).to_le_bytes();
+                Some(Term::BytesVal([b.as_slice(), &le[..k.byte_len()]].concat()))
             }
             _ => None,
         }
     }
 
     pub fn encode(self, h: &mut glam_hash::CanonicalHasher) {
-        let (tag, a, b): (u8, Option<u8>, Option<u8>) = match self {
-            Self::IntAddWrap(k) => (0, Some(k.tag()), None),
-            Self::IntSubWrap(k) => (1, Some(k.tag()), None),
-            Self::IntMulWrap(k) => (2, Some(k.tag()), None),
-            Self::IntArithOk(k, op) => (3, Some(k.tag()), Some(op.tag())),
-            Self::IntExact(k, op) => (4, Some(k.tag()), Some(op.tag())),
-            Self::IntAnd(k) => (5, Some(k.tag()), None),
-            Self::IntOr(k) => (6, Some(k.tag()), None),
-            Self::IntXor(k) => (7, Some(k.tag()), None),
-            Self::IntShl(k) => (8, Some(k.tag()), None),
-            Self::IntShr(k) => (9, Some(k.tag()), None),
-            Self::IntEq(k) => (10, Some(k.tag()), None),
-            Self::IntNe(k) => (11, Some(k.tag()), None),
-            Self::IntLt(k) => (12, Some(k.tag()), None),
-            Self::IntLe(k) => (13, Some(k.tag()), None),
-            Self::IntCast { from, to } => (14, Some(from.tag()), Some(to.tag())),
-            Self::BoolNot => (15, None, None),
-            Self::BoolAnd => (16, None, None),
-            Self::BoolOr => (17, None, None),
-            Self::StrConcat => (18, None, None),
-            Self::StrFromU64 => (19, None, None),
-            Self::BytesLen => (20, None, None),
-            Self::BytesConcat => (21, None, None),
-            Self::BytesPushLe(k) => (22, Some(k.tag()), None),
-            Self::IntOpt(k, op) => (23, Some(k.tag()), Some(op.tag())),
-            Self::IntAddCarry(k) => (24, Some(k.tag()), None),
-            Self::IntSubBorrow(k) => (25, Some(k.tag()), None),
-            Self::IntMulWide(k) => (26, Some(k.tag()), None),
+        let bytes: &[u8] = match self {
+            Self::IntAddWrap(k) => &[0, k.tag()],
+            Self::IntSubWrap(k) => &[1, k.tag()],
+            Self::IntMulWrap(k) => &[2, k.tag()],
+            Self::IntArithOk(k, op) => &[3, k.tag(), op.tag()],
+            Self::IntExact(k, op) => &[4, k.tag(), op.tag()],
+            Self::IntAnd(k) => &[5, k.tag()],
+            Self::IntOr(k) => &[6, k.tag()],
+            Self::IntXor(k) => &[7, k.tag()],
+            Self::IntShl(k) => &[8, k.tag()],
+            Self::IntShr(k) => &[9, k.tag()],
+            Self::IntEq(k) => &[10, k.tag()],
+            Self::IntNe(k) => &[11, k.tag()],
+            Self::IntLt(k) => &[12, k.tag()],
+            Self::IntLe(k) => &[13, k.tag()],
+            Self::IntCast { from, to } => &[14, from.tag(), to.tag()],
+            Self::BoolNot => &[15],
+            Self::BoolAnd => &[16],
+            Self::BoolOr => &[17],
+            Self::StrConcat => &[18],
+            Self::StrFromU64 => &[19],
+            Self::BytesLen => &[20],
+            Self::BytesConcat => &[21],
+            Self::BytesPushLe(k) => &[22, k.tag()],
+            Self::IntOpt(k, op) => &[23, k.tag(), op.tag()],
+            Self::IntAddCarry(k) => &[24, k.tag()],
+            Self::IntSubBorrow(k) => &[25, k.tag()],
+            Self::IntMulWide(k) => &[26, k.tag()],
         };
-        h.write_u8(tag);
-        if let Some(x) = a {
-            h.write_u8(x);
-        }
-        if let Some(y) = b {
-            h.write_u8(y);
+        for &b in bytes {
+            h.write_u8(b);
         }
     }
 }
