@@ -14,7 +14,7 @@ pub mod usage;
 
 pub use check::{
     CtorDecl, Decl, Env, InductiveDecl, KernelError, check, def_eq_with_locals, infer_closed,
-    infer_with_locals, is_flat_type, type_resource_mode, whnf,
+    infer_with_locals, is_copyable_type, is_flat_type, type_resource_mode, whnf,
 };
 pub use prim::{
     ArithOp, IntKind, PrimOp, eval_add_carry, eval_arith_checked, eval_mul_wide, eval_sub_borrow,

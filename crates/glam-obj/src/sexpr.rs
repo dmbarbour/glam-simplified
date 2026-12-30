@@ -1130,12 +1130,8 @@ impl ElabCtx {
                     if items.len() < 2 {
                         return Err(SexprError::elab("`:Data` requires a type name"));
                     }
-                    let raw = expect_atom(&items[1], ":Data name")?;
-                    let (is_prior, depth, dpath) = parse_surface_slot_ref(raw)?;
-                    if is_prior {
-                        return Err(SexprError::elab("`:Data` name cannot be a `prior` ref"));
-                    }
-                    self.record_dep(false, depth, dpath.clone(), false);
+                    let (depth, dpath, is_unfold) = parse_type_target(&items[1], ":Data name")?;
+                    self.record_dep(false, depth, dpath.clone(), is_unfold);
                     let mut args = Vec::with_capacity(items.len() - 2);
                     for a in &items[2..] {
                         args.push(self.elab_term(a)?);
@@ -1790,7 +1786,7 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
                     _ => {}
                 }
             }
-            apply_delta_item(&mut doc.delta, item)?;
+            apply_delta_item(&mut doc.delta, item, 0)?;
         }
         return Ok(doc);
     }
@@ -1801,7 +1797,7 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
     {
         let mut delta = SpecDelta::default();
         for item in items {
-            apply_delta_item(&mut delta, item)?;
+            apply_delta_item(&mut delta, item, 0)?;
         }
         return Ok(TxDocument {
             into: None,
@@ -1814,7 +1810,7 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
 
     let mut delta = SpecDelta::default();
     for item in &sexprs {
-        apply_delta_item(&mut delta, item)?;
+        apply_delta_item(&mut delta, item, 0)?;
     }
     Ok(TxDocument {
         into: None,
@@ -1880,13 +1876,13 @@ pub fn parse_mutant_sexpr(src: &str) -> Result<MutantSpec, SexprError> {
                     _ => {}
                 }
             }
-            apply_delta_item(&mut delta, item)?;
+            apply_delta_item(&mut delta, item, 0)?;
         }
         return Ok(MutantSpec { expect, delta });
     }
     let mut delta = SpecDelta::default();
     for item in &sexprs {
-        apply_delta_item(&mut delta, item)?;
+        apply_delta_item(&mut delta, item, 0)?;
     }
     Ok(MutantSpec {
         expect: MutantExpect::AutoScoped,
@@ -1894,7 +1890,13 @@ pub fn parse_mutant_sexpr(src: &str) -> Result<MutantSpec, SexprError> {
     })
 }
 
-fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr) -> Result<(), SexprError> {
+fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr, depth: usize) -> Result<(), SexprError> {
+    if depth >= crate::envelope::MAX_DELTA_DEPTH {
+        return Err(SexprError::elab(format!(
+            "`:extend` nesting exceeds max depth {}",
+            crate::envelope::MAX_DELTA_DEPTH
+        )));
+    }
     let Sexpr::List(parts) = item else {
         return Err(SexprError::elab("delta item must be a list"));
     };
@@ -1963,7 +1965,7 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr) -> Result<(), SexprErro
             Ok(())
         }
         _ => {
-            delta.clauses.push(parse_slot_clause(parts)?);
+            delta.clauses.push(parse_slot_clause(parts, depth)?);
             Ok(())
         }
     }
@@ -2138,7 +2140,7 @@ fn parse_ctor_field_list(items: &[Sexpr]) -> Result<TypedFieldsWithDeps, SexprEr
     parse_ctor_field_list_in_scope(items, &[])
 }
 
-fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
+fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprError> {
     if parts.len() < 2 {
         return Err(SexprError::elab("slot clause too short"));
     }
@@ -2349,7 +2351,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
         ":extend" => {
             let mut sub = SpecDelta::default();
             for item in rest {
-                apply_delta_item(&mut sub, item)?;
+                apply_delta_item(&mut sub, item, depth + 1)?;
             }
             ClauseKind::Extend(sub)
         }
@@ -2464,7 +2466,7 @@ fn fmt_ambient_global(name: &str) -> String {
 
 fn fmt_term(
     term: &Term,
-    locals: &mut Vec<String>,
+    locals: &mut Vec<(String, Option<Term>)>,
     impl_deps: &BTreeSet<SlotPath>,
     prior_impl_deps: &BTreeSet<SlotPath>,
     known_slots: &BTreeSet<SlotPath>,
@@ -2508,7 +2510,7 @@ fn fmt_term(
         }
         Term::Var(idx) => {
             if let Some(pos) = locals.len().checked_sub(1 + *idx) {
-                out.push_str(&locals[pos]);
+                out.push_str(&locals[pos].0);
             } else {
                 out.push_str(&format!("#{idx}"));
             }
@@ -2550,7 +2552,7 @@ fn fmt_term(
                 out,
             );
             out.push_str(") ");
-            locals.push(name);
+            locals.push((name, Some((**param_ty).clone())));
             fmt_term(
                 body_ty,
                 locals,
@@ -2580,7 +2582,7 @@ fn fmt_term(
                 out,
             );
             out.push_str(") ");
-            locals.push(name);
+            locals.push((name, Some((**param_ty).clone())));
             fmt_term(
                 body,
                 locals,
@@ -2653,7 +2655,7 @@ fn fmt_term(
                 out,
             );
             out.push(' ');
-            locals.push(name);
+            locals.push((name, Some((**ty).clone())));
             fmt_term(
                 body,
                 locals,
@@ -2683,7 +2685,7 @@ fn fmt_term(
                 out,
             );
             out.push_str(") ");
-            locals.push(name);
+            locals.push((name, Some((**fst_ty).clone())));
             fmt_term(
                 snd_ty,
                 locals,
@@ -2748,8 +2750,8 @@ fn fmt_term(
                 out,
             );
             out.push(' ');
-            locals.push(a);
-            locals.push(b);
+            locals.push((a, None));
+            locals.push((b, None));
             fmt_term(
                 body,
                 locals,
@@ -2954,12 +2956,17 @@ fn fmt_term(
         }
         Term::DataTy { name, args } => {
             let sp = SlotPath::from_dotted(name);
-            if args.is_empty() && impl_deps.contains(&sp) {
+            let unfold = impl_deps.contains(&sp);
+            if args.is_empty() && unfold {
                 out.push_str(&format!("(:unfold {name})"));
             } else if args.is_empty() {
                 out.push_str(&format!("(:Data {name})"));
             } else {
-                out.push_str(&format!("(:Data {name}"));
+                if unfold {
+                    out.push_str(&format!("(:Data (:unfold {name})"));
+                } else {
+                    out.push_str(&format!("(:Data {name}"));
+                }
                 for a in args {
                     out.push(' ');
                     fmt_term(
@@ -2986,7 +2993,12 @@ fn fmt_term(
                 .and_then(|cs| cs.get(*ctor_idx))
                 .map(|c| c.name.as_str())
                 .unwrap_or("Ctor");
-            out.push_str(&format!("(:ctor {data_name}.{cname}"));
+            let sp = SlotPath::from_dotted(data_name);
+            if impl_deps.contains(&sp) {
+                out.push_str(&format!("(:ctor (:unfold {data_name}.{cname})"));
+            } else {
+                out.push_str(&format!("(:ctor {data_name}.{cname}"));
+            }
             if !type_args.is_empty() {
                 out.push_str(" (:type-args");
                 for ta in type_args {
@@ -3022,14 +3034,29 @@ fn fmt_term(
             ret_ty,
             arms,
         } => {
-            // Prefer exact scrutinee `Ctor.data_name` if present, then exact `(ctor_count, per-arm field_count)` match!
-            let scrut_data_hint = match &**scrutinee {
+            let scrut_data_hint: Option<String> = match &**scrutinee {
                 Term::Ctor { data_name, .. } if known_data.contains_key(data_name) => {
-                    Some(data_name.as_str())
+                    Some(data_name.clone())
                 }
+                Term::Var(idx) => locals
+                    .len()
+                    .checked_sub(1 + *idx)
+                    .and_then(|pos| locals[pos].1.as_ref())
+                    .map(|ty| match ty {
+                        Term::BorrowTy(inner) => inner.as_ref(),
+                        other => other,
+                    })
+                    .and_then(|ty| match ty {
+                        Term::DataTy { name, .. } | Term::Global(name)
+                            if known_data.contains_key(name) =>
+                        {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    }),
                 _ => None,
             };
-            let inferred_data = scrut_data_hint
+            let inferred_data: String = scrut_data_hint
                 .or_else(|| {
                     known_data
                         .iter()
@@ -3040,16 +3067,16 @@ fn fmt_term(
                                         .is_some_and(|c| c.fields.len() == a.field_count)
                                 })
                         })
-                        .map(|(n, _)| n.as_str())
+                        .map(|(n, _)| n.clone())
                 })
                 .or_else(|| {
                     known_data
                         .iter()
                         .find(|(_, cs)| cs.len() == arms.len())
-                        .map(|(n, _)| n.as_str())
+                        .map(|(n, _)| n.clone())
                 })
-                .unwrap_or("<Data>");
-            let ctors_opt = known_data.get(inferred_data);
+                .unwrap_or_else(|| "<Data>".to_string());
+            let ctors_opt = known_data.get(inferred_data.as_str());
             out.push_str("(:match ");
             fmt_term(
                 scrutinee,
@@ -3060,7 +3087,12 @@ fn fmt_term(
                 known_data,
                 out,
             );
-            out.push_str(&format!(" {inferred_data} "));
+            let inf_sp = SlotPath::from_dotted(&inferred_data);
+            if impl_deps.contains(&inf_sp) {
+                out.push_str(&format!(" (:unfold {inferred_data}) "));
+            } else {
+                out.push_str(&format!(" {inferred_data} "));
+            }
             fmt_term(
                 ret_ty,
                 locals,
@@ -3081,14 +3113,14 @@ fn fmt_term(
                     if i > 0 {
                         out.push(' ');
                     }
-                    let u = ctors_opt
+                    let field_info = ctors_opt
                         .and_then(|cs| cs.get(arm.ctor_idx))
-                        .and_then(|c| c.fields.get(i))
-                        .map(|(u, _)| *u)
-                        .unwrap_or(Usage::Many);
+                        .and_then(|c| c.fields.get(i));
+                    let u = field_info.map(|(u, _)| *u).unwrap_or(Usage::Many);
+                    let fty = field_info.map(|(_, ty)| ty.clone());
                     let vn = format!("{}x{}", sigil_for_usage(u), base_n + i);
                     out.push_str(&vn);
-                    locals.push(vn);
+                    locals.push((vn, fty));
                 }
                 out.push_str(") ");
                 fmt_term(
@@ -3126,7 +3158,7 @@ fn fmt_term(
                 out,
             );
             out.push_str(") -> ");
-            locals.push(arg_n.clone());
+            locals.push((arg_n.clone(), Some((**arg_ty).clone())));
             fmt_term(
                 ret_ty,
                 locals,
@@ -3138,8 +3170,8 @@ fn fmt_term(
             );
             locals.pop();
             out.push(' ');
-            locals.push(self_n);
-            locals.push(arg_n);
+            locals.push((self_n, None));
+            locals.push((arg_n, Some((**arg_ty).clone())));
             fmt_term(
                 body,
                 locals,
@@ -3238,7 +3270,15 @@ fn fmt_term(
                 out,
             );
             out.push_str(&format!(" {b_name} ({t_name} {r_name}) "));
-            locals.push(b_name);
+            let target_ty_hint = match &**target {
+                Term::Var(idx) => locals
+                    .len()
+                    .checked_sub(1 + *idx)
+                    .and_then(|pos| locals[pos].1.clone()),
+                _ => None,
+            };
+            let borrow_ty_hint = target_ty_hint.clone().map(Term::borrow_ty);
+            locals.push((b_name, borrow_ty_hint));
             fmt_term(
                 obs,
                 locals,
@@ -3250,8 +3290,8 @@ fn fmt_term(
             );
             locals.pop();
             out.push(' ');
-            locals.push(t_name);
-            locals.push(r_name);
+            locals.push((t_name, target_ty_hint));
+            locals.push((r_name, None));
             fmt_term(
                 cont,
                 locals,
@@ -3391,7 +3431,7 @@ fn print_resolved_slot_with_data(
                     &mut out,
                 );
                 out.push(')');
-                locals.push(pname);
+                locals.push((pname, Some(ty.clone())));
             }
             out.push(')');
             for c in ctors {
@@ -3470,6 +3510,30 @@ fn relativize_term_for_print(term: &Term, own_path: &SlotPath, depth_carets: &st
                 .map(|a| relativize_term_for_print(a, own_path, depth_carets))
                 .collect(),
         },
+        Term::Ctor {
+            data_name,
+            ctor_idx,
+            type_args,
+            fields,
+        } => {
+            let new_dn = if let Some((dp, cn)) = data_name.split_once("::") {
+                format!("{}::{cn}", rewrite_name(dp))
+            } else {
+                rewrite_name(data_name)
+            };
+            Term::Ctor {
+                data_name: new_dn,
+                ctor_idx: *ctor_idx,
+                type_args: type_args
+                    .iter()
+                    .map(|a| relativize_term_for_print(a, own_path, depth_carets))
+                    .collect(),
+                fields: fields
+                    .iter()
+                    .map(|f| relativize_term_for_print(f, own_path, depth_carets))
+                    .collect(),
+            }
+        }
         _ => term.map_children(&mut |_, c| relativize_term_for_print(c, own_path, depth_carets)),
     }
 }
@@ -3479,7 +3543,7 @@ fn relativize_term_for_print(term: &Term, own_path: &SlotPath, depth_carets: &st
 #[allow(clippy::too_many_arguments)]
 fn fmt_term_shifted(
     term: &Term,
-    locals: &mut Vec<String>,
+    locals: &mut Vec<(String, Option<Term>)>,
     impl_deps: &BTreeSet<SlotPath>,
     prior_impl_deps: &BTreeSet<SlotPath>,
     known_slots: &BTreeSet<SlotPath>,

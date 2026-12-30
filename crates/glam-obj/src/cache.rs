@@ -353,15 +353,13 @@ fn check_resolved(
                                 for ldep in &lower.deps {
                                     match ldep {
                                         ReadDep::Interface { path: dp, .. } => {
-                                            if let Some(
-                                                ResolvedSlot::Abstract { contract: ct, .. }
-                                                | ResolvedSlot::Term { contract: ct, .. },
-                                            ) = obj.slots.get(dp)
+                                            if !visited_impls.contains(dp)
+                                                && let Some(
+                                                    ResolvedSlot::Abstract { contract: ct, .. }
+                                                    | ResolvedSlot::Term { contract: ct, .. },
+                                                ) = obj.slots.get(dp)
                                             {
-                                                let name = dp.to_dotted();
-                                                if local_env.get(&name).is_none() {
-                                                    local_env.insert_opaque(name, ct.clone());
-                                                }
+                                                local_env.insert_opaque(dp.to_dotted(), ct.clone());
                                             }
                                         }
                                         ReadDep::Impl { path: dp, .. } => {
@@ -401,9 +399,8 @@ fn check_resolved(
                                 match target {
                                     ResolvedSlot::Abstract { contract: ct, .. }
                                     | ResolvedSlot::Term { contract: ct, .. } => {
-                                        let name = dp.to_dotted();
-                                        if local_env.get(&name).is_none() {
-                                            local_env.insert_opaque(name, ct.clone());
+                                        if !visited_impls.contains(dp) {
+                                            local_env.insert_opaque(dp.to_dotted(), ct.clone());
                                         }
                                     }
                                     ResolvedSlot::DataDecl { .. }
