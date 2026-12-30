@@ -272,13 +272,13 @@ impl Term {
     ///
     /// Calls `f(binder_delta, child)` on every immediate subterm, guaranteeing exact
     /// de Bruijn depth tracking across all AST variants in one place.
-    pub fn map_children(&self, f: &mut impl FnMut(usize, &Term) -> Term) -> Term {
-        fn mv(f: &mut impl FnMut(usize, &Term) -> Term, ts: &[Term]) -> Vec<Term> {
+    pub fn map_children<'a>(&'a self, f: &mut impl FnMut(usize, &'a Term) -> Term) -> Term {
+        fn mv<'a>(f: &mut impl FnMut(usize, &'a Term) -> Term, ts: &'a [Term]) -> Vec<Term> {
             ts.iter().map(|a| f(0, a)).collect()
         }
-        fn mf(
-            f: &mut impl FnMut(usize, &Term) -> Term,
-            fs: &[(String, Term)],
+        fn mf<'a>(
+            f: &mut impl FnMut(usize, &'a Term) -> Term,
+            fs: &'a [(String, Term)],
         ) -> Vec<(String, Term)> {
             fs.iter().map(|(k, v)| (k.clone(), f(0, v))).collect()
         }
@@ -382,18 +382,113 @@ impl Term {
         }
     }
 
-    pub fn try_visit_children<E>(
-        &self,
-        f: &mut impl FnMut(usize, &Term) -> Result<(), E>,
+    pub fn try_visit_children<'a, E>(
+        &'a self,
+        f: &mut impl FnMut(usize, &'a Term) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut err = None;
-        let _ = self.map_children(&mut |d, c| {
-            if err.is_none() {
-                err = f(d, c).err();
+        match self {
+            Term::Pi {
+                param_ty: a,
+                body_ty: b,
+                ..
             }
-            Term::UnitVal
-        });
-        err.map_or(Ok(()), Err)
+            | Term::Lam {
+                param_ty: a,
+                body: b,
+                ..
+            }
+            | Term::Sigma {
+                fst_ty: a,
+                snd_ty: b,
+                ..
+            } => {
+                f(0, a)?;
+                f(1, b)
+            }
+            Term::App { fun: a, arg: b }
+            | Term::ArrayTy { len: a, elem_ty: b }
+            | Term::Refl { ty: a, val: b }
+            | Term::TryAlt {
+                primary: a,
+                fallback: b,
+            } => {
+                f(0, a)?;
+                f(0, b)
+            }
+            Term::Let {
+                ty: a,
+                val: b,
+                body: c,
+                ..
+            } => {
+                f(0, a)?;
+                f(0, b)?;
+                f(1, c)
+            }
+            Term::Pair {
+                fst: a,
+                snd: b,
+                sigma_ty: c,
+                ..
+            }
+            | Term::If {
+                cond: a,
+                then_br: b,
+                else_br: c,
+            }
+            | Term::Eq {
+                ty: a,
+                lhs: b,
+                rhs: c,
+            } => {
+                f(0, a)?;
+                f(0, b)?;
+                f(0, c)
+            }
+            Term::LetPair { pair: a, body: b } => {
+                f(0, a)?;
+                f(2, b)
+            }
+            Term::Proj { expr: a, .. }
+            | Term::LazyTy(a)
+            | Term::LazyVal(a)
+            | Term::Force(a)
+            | Term::IsFlat(a)
+            | Term::FlatProof(a)
+            | Term::BorrowTy(a) => f(0, a),
+            Term::PrimOp { args, .. } | Term::DataTy { args, .. } => {
+                args.iter().try_for_each(|a| f(0, a))
+            }
+            Term::RecordTy(fs) | Term::RecordVal(fs) => fs.iter().try_for_each(|(_, v)| f(0, v)),
+            Term::Ctor {
+                type_args, fields, ..
+            } => type_args.iter().chain(fields).try_for_each(|a| f(0, a)),
+            Term::Match {
+                scrutinee,
+                ret_ty,
+                arms,
+            } => {
+                f(0, scrutinee)?;
+                f(0, ret_ty)?;
+                arms.iter().try_for_each(|a| f(a.field_count, &a.body))
+            }
+            Term::Rec {
+                arg_ty,
+                ret_ty,
+                body,
+                ..
+            } => {
+                f(0, arg_ty)?;
+                f(1, ret_ty)?;
+                f(2, body)
+            }
+            Term::Borrow { target, obs, cont } => {
+                f(0, target)?;
+                f(1, obs)?;
+                f(2, cont)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Shift free de Bruijn indices `>= cutoff` by `delta`.
@@ -413,24 +508,24 @@ impl Term {
     }
 
     /// Capture-avoiding substitution of `replacement` for de Bruijn index `target`.
+    /// Tracks binder depth as an integer so `replacement` is shifted only at actual hits
+    /// (`O(|self| + hits * |replacement|)` instead of `O(binders * |replacement|)`).
     pub fn subst(&self, target: usize, replacement: &Term) -> Term {
-        if let Term::Var(i) = self {
-            return if *i == target {
-                replacement.clone()
-            } else {
-                Term::Var(*i)
-            };
-        }
-        self.map_children(&mut |d, c| {
-            if d == 0 {
-                c.subst(target, replacement)
-            } else {
-                c.subst(
-                    target.saturating_add(d),
-                    &replacement.shift(isize::try_from(d).unwrap_or(isize::MAX), 0),
-                )
+        fn go(term: &Term, target: usize, depth: usize, replacement: &Term) -> Term {
+            if let Term::Var(i) = term {
+                return if *i == target.saturating_add(depth) {
+                    if depth == 0 {
+                        replacement.clone()
+                    } else {
+                        replacement.shift(isize::try_from(depth).unwrap_or(isize::MAX), 0)
+                    }
+                } else {
+                    Term::Var(*i)
+                };
             }
-        })
+            term.map_children(&mut |d, c| go(c, target, depth.saturating_add(d), replacement))
+        }
+        go(self, target, 0, replacement)
     }
 
     /// Standard beta-substitution: replace `Var(0)` with `arg` and shift free vars down by 1.

@@ -2854,4 +2854,596 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r3_s1_ctx_leak_poscheck_typelevel_sigma_fuel_and_params() {
+        let u64_ty = Term::u64_ty();
+        let false_ty = Term::pi(Usage::Zero, Term::Prop, Term::Var(0));
+
+        // ------------------------------------------------------------------
+        // R3-S1-01: `push_match_arm_fields` ctx leak + swallowed `infer` in `def_eq`
+        // MUST NOT prove `False = ∀ P : Prop, P`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "Evil",
+                vec![(Usage::Zero, Term::Prop), (Usage::Zero, Term::Type(0))],
+                vec![
+                    CtorDecl {
+                        name: "Mk0".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "MkEvil".into(),
+                        fields: vec![
+                            (Usage::Zero, Term::Var(1)),
+                            (Usage::Many, Term::UnitTy),
+                            (Usage::One, Term::Var(0)),
+                        ],
+                    },
+                ],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+
+            // Build `slow_true : BoolTy` hitting `DEFAULT_FUEL = 4096` via 13 nested `Let`s!
+            let b_fn = Term::arrow(Usage::Many, Term::BoolTy, Term::BoolTy);
+            let mut slow_body = Term::app(Term::Var(0), Term::BoolVal(true));
+            for _ in 0..12 {
+                let step = Term::lam(
+                    Usage::Many,
+                    Term::BoolTy,
+                    Term::app(Term::Var(1), Term::app(Term::Var(1), Term::Var(0))),
+                );
+                slow_body = Term::let_in(Usage::Many, b_fn.clone(), step, slow_body);
+            }
+            let f0 = Term::lam(
+                Usage::Many,
+                Term::BoolTy,
+                Term::prim(PrimOp::BoolAnd, vec![Term::Var(0), Term::BoolVal(true)]),
+            );
+            let slow_true = Term::let_in(Usage::Many, b_fn, f0, slow_body);
+            let slow_ty = |b: Term| Term::If {
+                cond: Term::If {
+                    cond: b.into(),
+                    then_br: slow_true.clone().into(),
+                    else_br: Term::BoolVal(true).into(),
+                }
+                .into(),
+                then_br: Term::UnitTy.into(),
+                else_br: Term::UnitTy.into(),
+            };
+            let m_term = |b: Term| Term::Borrow {
+                target: Term::Ctor {
+                    data_name: "Evil".into(),
+                    ctor_idx: 0,
+                    type_args: vec![false_ty.clone(), slow_ty(b)],
+                    fields: vec![],
+                }
+                .into(),
+                obs: Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: Term::UnitTy.into(),
+                    arms: vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 0,
+                            body: Term::UnitVal,
+                        },
+                        MatchArm {
+                            ctor_idx: 1,
+                            field_count: 3,
+                            body: Term::UnitVal,
+                        },
+                    ],
+                }
+                .into(),
+                cont: Term::UnitVal.into(),
+            };
+            let mk_eq = Term::lam(
+                Usage::Many,
+                Term::BoolTy,
+                Term::refl(Term::UnitTy, m_term(Term::Var(0))),
+            );
+            let p_trigger = Term::app(mk_eq, Term::BoolVal(true));
+            let evil_ty = Term::app(
+                Term::lam(
+                    Usage::Many,
+                    Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal),
+                    Term::UnitTy,
+                ),
+                p_trigger,
+            );
+            let exploit = Term::let_in(Usage::Many, evil_ty, Term::UnitVal, Term::Var(1));
+            assert!(
+                check(&env, &exploit, &false_ty).is_err(),
+                "R3-S1-01: push_match_arm_fields ctx leak MUST NOT prove False!"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S1-02: Non-positive inductive via stuck `LetPair` in `PosCheck::strictly_pos`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let sig_ty = Term::sigma(Usage::Zero, Term::Type(0), Term::UnitTy);
+            let bad_true = Term::DataTy {
+                name: "Bad".into(),
+                args: vec![Term::BoolVal(true)],
+            };
+            let fty = Term::let_pair(
+                Term::If {
+                    cond: Term::Var(0).into(),
+                    then_br: Term::pair(Usage::Zero, bad_true, Term::UnitVal, sig_ty.clone())
+                        .into(),
+                    else_br: Term::pair(Usage::Zero, Term::UnitTy, Term::UnitVal, sig_ty).into(),
+                },
+                Term::pi(Usage::Many, Term::Var(1), false_ty.clone()),
+            );
+            assert!(
+                env.register_inductive(
+                    "Bad",
+                    vec![(Usage::Zero, Term::BoolTy)],
+                    vec![CtorDecl {
+                        name: "Mk".into(),
+                        fields: vec![(Usage::Zero, fty)],
+                    }],
+                )
+                .is_err(),
+                "R3-S1-02a: stuck LetPair hiding negative self-occurrence MUST be rejected by strictly_pos"
+            );
+
+            // R3-S1-02b: stuck Match hiding negative param occurrence in `Wrap`!
+            env.register_inductive(
+                "BoxT",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBox".into(),
+                    fields: vec![(Usage::Zero, Term::Type(0))],
+                }],
+            )
+            .unwrap();
+            let box_ty = Term::DataTy {
+                name: "BoxT".into(),
+                args: vec![],
+            };
+            env.register_inductive(
+                "Wrap",
+                vec![(Usage::Zero, box_ty)],
+                vec![CtorDecl {
+                    name: "MkWrap".into(),
+                    fields: vec![(
+                        Usage::Zero,
+                        Term::Match {
+                            scrutinee: Term::Var(0).into(),
+                            ret_ty: Term::Prop.into(),
+                            arms: vec![MatchArm {
+                                ctor_idx: 0,
+                                field_count: 1,
+                                body: Term::pi(Usage::Many, Term::Var(0), false_ty.clone()),
+                            }],
+                        },
+                    )],
+                }],
+            )
+            .unwrap();
+            assert!(
+                !env.get_inductive("Wrap").unwrap().param_strictly_positive[0],
+                "R3-S1-02b: Wrap's parameter used contravariantly via stuck Match MUST NOT be marked strictly positive"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S1-03: `LetPair`/`Match` in `check_type_level_term` & type-level Pair/Ctor smuggling!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "Uniq",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkUniq".into(),
+                    fields: vec![(Usage::Many, u64_ty.clone())],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            let uniq_ty = Term::DataTy {
+                name: "Uniq".into(),
+                args: vec![],
+            };
+            let pair_sig = Term::sigma(Usage::Many, Term::UnitTy, Term::Type(0));
+            let p_uniq = Term::pair(Usage::Many, Term::UnitVal, uniq_ty.clone(), pair_sig);
+            let t_uniq = Term::let_pair(
+                Term::If {
+                    cond: Term::Var(0).into(),
+                    then_br: p_uniq.clone().into(),
+                    else_br: p_uniq.into(),
+                },
+                Term::Var(0),
+            );
+            let dup_from_prod = Term::lam(
+                Usage::Zero,
+                Term::Type(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::arrow(Usage::Many, Term::UnitTy, Term::Var(1)),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::Var(1),
+                        Term::app(Term::Var(0), Term::UnitVal),
+                        Term::pair(
+                            Usage::One,
+                            Term::Var(0),
+                            Term::Var(0),
+                            Term::sigma(Usage::One, Term::Var(2), Term::Var(3)),
+                        ),
+                    ),
+                ),
+            );
+            let smuggle_dup = Term::app(
+                Term::app(
+                    Term::lam(Usage::Many, Term::BoolTy, Term::app(dup_from_prod, t_uniq)),
+                    Term::BoolVal(true),
+                ),
+                Term::lam(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::Ctor {
+                        data_name: "Uniq".into(),
+                        ctor_idx: 0,
+                        type_args: vec![],
+                        fields: vec![Term::u64_val(42)],
+                    },
+                ),
+            );
+            assert!(
+                infer_closed(&env, &smuggle_dup).is_err(),
+                "R3-S1-03a: LetPair-wrapped type-level Pair MUST NOT duplicate :unique resource"
+            );
+
+            // R3-S1-03b: BorrowTy(Uniq) UAF via `Hold (Pair(Many, UnitVal, BorrowTy(Uniq), ...))`!
+            let pair_sig2 = Term::sigma(Usage::Many, Term::UnitTy, Term::Type(0));
+            env.register_inductive_with_mode(
+                "Hold",
+                vec![(Usage::Many, pair_sig2.clone())],
+                vec![CtorDecl {
+                    name: "MkHold".into(),
+                    fields: vec![(Usage::One, Term::let_pair(Term::Var(0), Term::Var(0)))],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let p_bor = Term::pair(
+                Usage::Many,
+                Term::UnitVal,
+                Term::borrow_ty(uniq_ty.clone()),
+                pair_sig2.clone(),
+            );
+            let t_bor = Term::let_pair(
+                Term::If {
+                    cond: Term::Var(0).into(),
+                    then_br: p_bor.clone().into(),
+                    else_br: p_bor.into(),
+                },
+                Term::Var(0),
+            );
+            let wrap_p = Term::lam(
+                Usage::Zero,
+                Term::Type(0),
+                Term::lam(
+                    Usage::One,
+                    Term::Var(0),
+                    Term::Ctor {
+                        data_name: "Hold".into(),
+                        ctor_idx: 0,
+                        type_args: vec![Term::pair(
+                            Usage::Many,
+                            Term::UnitVal,
+                            Term::Var(1),
+                            pair_sig2,
+                        )],
+                        fields: vec![Term::Var(0)],
+                    },
+                ),
+            );
+            let wrap_bor = Term::lam(Usage::Many, Term::BoolTy, Term::app(wrap_p, t_bor));
+            let drop_u = Term::lam(
+                Usage::One,
+                uniq_ty.clone(),
+                Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: Term::UnitTy.into(),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: 1,
+                        body: Term::UnitVal,
+                    }],
+                },
+            );
+            let read_bor_u = Term::lam(
+                Usage::Many,
+                Term::borrow_ty(uniq_ty.clone()),
+                Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: u64_ty.clone().into(),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: 1,
+                        body: Term::Var(0),
+                    }],
+                },
+            );
+            let uaf = Term::lam(
+                Usage::One,
+                uniq_ty,
+                Term::borrow(
+                    Term::Var(0),
+                    Term::app(Term::app(wrap_bor, Term::BoolVal(true)), Term::Var(0)),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(drop_u, Term::Var(1)),
+                        Term::Match {
+                            scrutinee: Term::Var(1).into(),
+                            ret_ty: u64_ty.clone().into(),
+                            arms: vec![MatchArm {
+                                ctor_idx: 0,
+                                field_count: 1,
+                                body: Term::app(read_bor_u, Term::Var(0)),
+                            }],
+                        },
+                    ),
+                ),
+            );
+            assert!(
+                infer_closed(&env, &uaf).is_err(),
+                "R3-S1-03b: BorrowTy(Uniq) MUST NOT escape through Hold(Pair(...)) for UAF"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S1-04: `Sigma` re-validation in `Pair`, `LetPair`, and `validate_nested_data_tys`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "Uniq",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkUniq".into(),
+                    fields: vec![(Usage::Many, u64_ty.clone())],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            env.register_inductive(
+                "BoxT",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBox".into(),
+                    fields: vec![(Usage::Zero, Term::Type(0))],
+                }],
+            )
+            .unwrap();
+            let uniq_ty = Term::DataTy {
+                name: "Uniq".into(),
+                args: vec![],
+            };
+            let sigma_ty = Term::Match {
+                scrutinee: Term::Ctor {
+                    data_name: "BoxT".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![uniq_ty.clone()],
+                }
+                .into(),
+                ret_ty: Term::Type(0).into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::sigma(Usage::Many, Term::Var(0), Term::UnitTy),
+                }],
+            };
+            let p = Term::pair(
+                Usage::Many,
+                Term::Ctor {
+                    data_name: "Uniq".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![Term::u64_val(42)],
+                },
+                Term::UnitVal,
+                sigma_ty,
+            );
+            let drop_uniq = Term::let_pair(p, Term::UnitVal);
+            assert!(
+                infer_closed(&env, &drop_uniq).is_err(),
+                "R3-S1-04a: Pair/LetPair must re-validate unfolded Sigma(Many, Uniq, UnitTy)"
+            );
+
+            // Via `PairBox (A : Type 0) : LINEAR = MkPairBox (One, Sigma(Many, A, UnitTy))`!
+            env.register_inductive_with_mode(
+                "PairBox",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkPairBox".into(),
+                    fields: vec![(
+                        Usage::One,
+                        Term::sigma(Usage::Many, Term::Var(0), Term::UnitTy),
+                    )],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let bad_pairbox_drop = Term::lam(
+                Usage::One,
+                Term::DataTy {
+                    name: "PairBox".into(),
+                    args: vec![uniq_ty],
+                },
+                Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: Term::UnitTy.into(),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: 1,
+                        body: Term::let_pair(Term::Var(0), Term::UnitVal),
+                    }],
+                },
+            );
+            assert!(
+                infer_closed(&env, &bad_pairbox_drop).is_err(),
+                "R3-S1-04b: validate_nested_data_tys must reject PairBox Uniq containing Sigma(Many, Uniq, Unit)"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S1-06: `register_inductive_group` must re-validate `params` after convergence!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let group = vec![
+                (
+                    "A".to_string(),
+                    vec![(
+                        Usage::Zero,
+                        Term::eq(
+                            Term::Type(0),
+                            Term::DataTy {
+                                name: "B".into(),
+                                args: vec![],
+                            },
+                            Term::UnitTy,
+                        ),
+                    )],
+                    vec![CtorDecl {
+                        name: "MkA".into(),
+                        fields: vec![],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+                (
+                    "B".to_string(),
+                    vec![],
+                    vec![CtorDecl {
+                        name: "MkB".into(),
+                        fields: vec![(Usage::Zero, Term::Type(0))],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+            ];
+            assert!(
+                env.register_inductive_group(group).is_err(),
+                "R3-S1-06: register_inductive_group must re-check A's params after B.level converges to 1"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S1-05: Shared mutable fuel bounds binary-branching `Rec` & 28-level `Let` OOM!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "Nat",
+                vec![],
+                vec![
+                    CtorDecl {
+                        name: "Z".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "S".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "Nat".into(),
+                                args: vec![],
+                            },
+                        )],
+                    },
+                ],
+            )
+            .unwrap();
+            let nat_ty = Term::DataTy {
+                name: "Nat".into(),
+                args: vec![],
+            };
+            let mut nat40 = Term::Ctor {
+                data_name: "Nat".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            };
+            for _ in 0..40 {
+                nat40 = Term::Ctor {
+                    data_name: "Nat".into(),
+                    ctor_idx: 1,
+                    type_args: vec![],
+                    fields: vec![nat40],
+                };
+            }
+            let blowup = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: nat_ty.into(),
+                ret_ty: Term::BoolTy.into(),
+                body: Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: Term::BoolTy.into(),
+                    arms: vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 0,
+                            body: Term::BoolVal(true),
+                        },
+                        MatchArm {
+                            ctor_idx: 1,
+                            field_count: 1,
+                            body: Term::prim(
+                                PrimOp::BoolAnd,
+                                vec![
+                                    Term::app(Term::Var(2), Term::Var(0)),
+                                    Term::app(Term::Var(2), Term::Var(0)),
+                                ],
+                            ),
+                        },
+                    ],
+                }
+                .into(),
+            };
+            let t0 = std::time::Instant::now();
+            assert!(
+                matches!(
+                    whnf(&env, &Term::app(blowup, nat40), 4096),
+                    Err(KernelError::ReductionFuelExhausted)
+                ),
+                "R3-S1-05a: binary-branching Rec on nat40 must exhaust shared fuel immediately"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 200,
+                "R3-S1-05a: shared fuel check took {:?}",
+                t0.elapsed()
+            );
+
+            // 28 nested Lets doubling AST via `body_ty.subst_top(val)` must return ReductionFuelExhausted, never OOM!
+            let mut oom_let = Term::refl(Term::Type(0), Term::Var(0));
+            for _ in 0..28 {
+                oom_let = Term::let_in(
+                    Usage::Zero,
+                    Term::Type(0),
+                    Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
+                    oom_let,
+                );
+            }
+            oom_let = Term::let_in(Usage::Zero, Term::Type(0), Term::UnitTy, oom_let);
+            assert!(
+                matches!(
+                    infer_closed(&env, &oom_let),
+                    Err(KernelError::ReductionFuelExhausted)
+                ),
+                "R3-S1-05b: 28-level AST-doubling Let must hit subst_top_bounded without OOM"
+            );
+        }
+    }
 }
