@@ -596,8 +596,9 @@ pub fn format_term_brief(t: &Term) -> String {
         }
         Term::StrTy => "Str".into(),
         Term::StrVal(s) => {
-            if s.len() > 64 {
-                format!("{:?}...", &s[..64])
+            if s.chars().count() > 64 {
+                let prefix: String = s.chars().take(64).collect();
+                format!("{prefix:?}...")
             } else {
                 format!("{s:?}")
             }

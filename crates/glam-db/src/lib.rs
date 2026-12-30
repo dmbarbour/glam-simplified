@@ -13,12 +13,12 @@ pub mod vcs;
 pub use backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s};
 pub use bundle::{
     BUNDLE_MAGIC, BUNDLE_VERSION, CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode,
-    decode_and_import_bundle, encode_bundle,
+    decode_and_import_bundle, encode_bundle, validate_ref_target,
 };
 pub use codec::{
     WitnessPayload, format_term_brief, pack_witness_envelope, unpack_witness_envelope,
 };
-pub use demo::seed_demo_projects;
+pub use demo::{seed_demo_projects, seed_demo_projects_with_force};
 pub use error::DbError;
 pub use types::{
     CacheStats, CategoryStats, CommitNode, DiscoveryRecord, FootprintSummary, ProjectCacheStats,
@@ -119,9 +119,11 @@ mod tests {
         let (_, files) = db2
             .extract_pure_artifacts(&c16, "main", &out_dir)
             .expect("extract");
-        assert_eq!(files.len(), 4);
+        assert_eq!(files.len(), 6);
         assert!(out_dir.join("bin/fn_log_add").exists());
         assert!(out_dir.join("bin/rv64_probe.bin").exists());
+        assert!(out_dir.join("proofs/obligations.cert").exists());
+        assert!(out_dir.join("proofs/obligations.smt2").exists());
         assert_eq!(
             std::fs::read(out_dir.join("bin/rv64_probe.bin"))
                 .unwrap()
@@ -1104,5 +1106,410 @@ mod tests {
         assert_eq!(topo.len(), 1501);
         assert_eq!(topo.last().unwrap().content_hash(), root_cas);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audit_d1_bundle_refs_occ_utf8_discovery_and_demo_guards() {
+        use glam_hash::{CasEnvelope, HashAlg, NodeKind};
+        use glam_kernel::{PrimOp, Term};
+        use glam_obj::{ClauseKind, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode};
+
+        // AUD-076a: format_term_brief MUST NOT panic on multi-byte UTF-8 straddling byte 64.
+        let utf8_str = format!("a{}", "é".repeat(40)); // byte 64 is inside 'é' (1 + 2*31 = 63, byte 64 = continuation)
+        let brief = format_term_brief(&Term::StrVal(utf8_str));
+        assert!(!brief.is_empty());
+
+        // AUD-074a/b/c: import_bundle ref_hints validation + --as binding on empty ref_hints.
+        let home_src = temp_home("audit_d1_src");
+        let db_src = GlamDb::open(&home_src).expect("open src");
+        db_src.init_defaults().expect("init src");
+        let main_c = db_src.get_ref("main", "head").unwrap().unwrap().commit_hash;
+
+        // Build bundle with malicious `("user", "head", main_c)` hint.
+        let envs = db_src
+            .collect_closure_topo(std::slice::from_ref(&main_c), false)
+            .unwrap();
+        let evil_user_bundle =
+            encode_bundle(&envs, &[("user".into(), "head".into(), main_c.clone())]);
+
+        let home_dst = temp_home("audit_d1_dst");
+        let db_dst = GlamDb::open(&home_dst).expect("open dst");
+        db_dst.init_defaults().expect("init dst");
+        let orig_user_head = db_dst.get_ref("user", "head").unwrap().unwrap().commit_hash;
+        assert!(
+            db_dst
+                .import_bundle(&evil_user_bundle, None, &ProofImportMode::VerifyEager)
+                .is_err(),
+            "AUD-074a: untrusted bundle MUST NOT overwrite protected user/head"
+        );
+        assert_eq!(
+            db_dst.get_ref("user", "head").unwrap().unwrap().commit_hash,
+            orig_user_head
+        );
+
+        // Dangling ref hint (non-existent commit hash) MUST fail.
+        let bogus_hash =
+            CasEnvelope::new(NodeKind::Commit, HashAlg::Blake3_256, vec![], vec![9, 9])
+                .content_hash();
+        let dangling_bundle = encode_bundle(&envs, &[("evil".into(), "head".into(), bogus_hash)]);
+        assert!(
+            db_dst
+                .import_bundle(&dangling_bundle, None, &ProofImportMode::VerifyEager)
+                .is_err(),
+            "AUD-074b: dangling ref hint in bundle MUST be rejected"
+        );
+
+        // Empty ref_hints + explicit `--as mirror/head` MUST bind `mirror/head`!
+        let hintless_bundle = encode_bundle(&envs, &[]);
+        db_dst
+            .import_bundle(
+                &hintless_bundle,
+                Some(("mirror", "head")),
+                &ProofImportMode::VerifyEager,
+            )
+            .expect("hintless --as import");
+        let mirror_ref = db_dst
+            .get_ref("mirror", "head")
+            .unwrap()
+            .expect("AUD-074c: --as on hintless commit bundle MUST create mirror/head");
+        assert_eq!(mirror_ref.commit_hash, main_c);
+        // AUD-081b: discovery_index updated on import!
+        assert!(
+            !db_dst
+                .search_discovery("META.doc.summary", Some("mirror"))
+                .unwrap()
+                .is_empty(),
+            "AUD-081b: import_bundle must populate discovery_index for bound refs"
+        );
+
+        // AUD-075a: Symmetric W(draft) ∩ R(target) OCC check + generalized Tier 2 Hoare re-verify!
+        let home_occ = temp_home("audit_d1_occ");
+        let db_occ = GlamDb::open(&home_occ).expect("open occ");
+        db_occ.init_defaults().expect("init occ");
+        db_occ
+            .commit_delta_on_ref(
+                "main",
+                "head",
+                SpecDelta {
+                    clauses: vec![
+                        SlotClause::new(
+                            SlotPath::single("x"),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(Term::u64_val(1), vec![]),
+                            },
+                        ),
+                        SlotClause::new(
+                            SlotPath::new(["sub", "a"]),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(Term::u64_val(10), vec![]),
+                            },
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                "base",
+                "init x and sub.a",
+            )
+            .expect("base commit");
+
+        // Open two concurrent drafts from base:
+        // - `target_proof` adds `META.proof.x_is_one` proving `(= x 1)` (reads x!)
+        // - `draft_mut_x` overrides `x = 2` (writes x, reads NOTHING!)
+        db_occ.open_draft("main", "target_proof", "head").unwrap();
+        db_occ.open_draft("main", "draft_mut_x", "head").unwrap();
+        let proof_expr = Term::prim(
+            PrimOp::StrConcat,
+            vec![
+                Term::StrVal("(vc x_is_one () (= ".into()),
+                Term::prim(
+                    PrimOp::StrConcat,
+                    vec![
+                        Term::prim(PrimOp::StrFromU64, vec![Term::Global("x".into())]),
+                        Term::StrVal(" 1))".into()),
+                    ],
+                ),
+            ],
+        );
+        db_occ
+            .commit_delta_on_ref(
+                "main",
+                "wip/target_proof",
+                SpecDelta {
+                    clauses: vec![SlotClause::new(
+                        SlotPath::new(["META", "proof", "x_is_one"]),
+                        ClauseKind::Introduce {
+                            contract: Term::StrTy,
+                            body: SlotBody::term(
+                                proof_expr,
+                                vec![ReadDep::impl_dep(SlotPath::single("x"))],
+                            ),
+                        },
+                    )],
+                    ..Default::default()
+                },
+                "agent-t",
+                "add proof x == 1",
+            )
+            .expect("proof commit");
+        db_occ
+            .commit_delta_on_ref(
+                "main",
+                "wip/draft_mut_x",
+                SpecDelta {
+                    clauses: vec![SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                            uses_prior: false,
+                        },
+                    )],
+                    ..Default::default()
+                },
+                "agent-d",
+                "set x = 2",
+            )
+            .expect("mut x commit");
+
+        // Target lands proof first (FastForward).
+        assert!(matches!(
+            db_occ
+                .land_draft("main", "wip/target_proof", "head", LandPolicy::AutoRebase)
+                .unwrap(),
+            LandOutcome::FastForward { .. }
+        ));
+        // AUD-081b: discovery_index updated on FastForward!
+        assert!(
+            !db_occ
+                .search_discovery("x_is_one", Some("main"))
+                .unwrap()
+                .is_empty(),
+            "AUD-081b: FastForward land_draft must refresh discovery_index"
+        );
+        // Draft mutating `x = 2` MUST NOT Tier-1 commute; MUST fail generalized Tier 2 Hoare re-verify!
+        let outcome = db_occ
+            .land_draft("main", "wip/draft_mut_x", "head", LandPolicy::AutoRebase)
+            .unwrap();
+        assert!(
+            matches!(outcome, LandOutcome::Tier2VerificationFailed { .. }),
+            "AUD-075a: W(draft) ∩ R(target) must trigger Tier 2 Hoare re-verification and reject broken proof, got {outcome:?}"
+        );
+
+        // AUD-075b: RemoveTree vs descendant write MUST be Tier3WriteConflict!
+        db_occ.open_draft("main", "rm_tree", "head").unwrap();
+        db_occ.open_draft("main", "edit_child", "head").unwrap();
+        db_occ
+            .commit_delta_on_ref(
+                "main",
+                "wip/rm_tree",
+                SpecDelta {
+                    clauses: vec![SlotClause::new(
+                        SlotPath::single("sub"),
+                        ClauseKind::RemoveTree,
+                    )],
+                    ..Default::default()
+                },
+                "rm",
+                "remove sub tree",
+            )
+            .unwrap();
+        db_occ
+            .commit_delta_on_ref(
+                "main",
+                "wip/edit_child",
+                SpecDelta {
+                    clauses: vec![SlotClause::new(
+                        SlotPath::new(["sub", "a"]),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(Term::u64_val(99), vec![]),
+                            uses_prior: false,
+                        },
+                    )],
+                    ..Default::default()
+                },
+                "edit",
+                "override sub.a",
+            )
+            .unwrap();
+        assert!(matches!(
+            db_occ
+                .land_draft("main", "wip/rm_tree", "head", LandPolicy::AutoRebase)
+                .unwrap(),
+            LandOutcome::FastForward { .. }
+        ));
+        let rm_conflict = db_occ
+            .land_draft("main", "wip/edit_child", "head", LandPolicy::AutoRebase)
+            .unwrap();
+        assert!(
+            matches!(rm_conflict, LandOutcome::Tier3WriteConflict { .. }),
+            "AUD-075b: RemoveTree vs descendant edit must report Tier3WriteConflict, got {rm_conflict:?}"
+        );
+
+        // AUD-081a: Non-Str META.mutant.* slot MUST error instead of silently skipping!
+        let bad_mut_c = db_occ
+            .commit_delta_on_ref(
+                "main",
+                "head",
+                SpecDelta {
+                    clauses: vec![SlotClause::new(
+                        SlotPath::new(["META", "mutant", "bad_type"]),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(7), vec![]),
+                        },
+                    )],
+                    ..Default::default()
+                },
+                "test",
+                "non-string mutant slot",
+            )
+            .unwrap();
+        assert!(
+            db_occ
+                .mutate_commit_laws(&bad_mut_c, "main", Duration::from_secs(1))
+                .is_err(),
+            "AUD-081a: non-Str META.mutant.* slot must fail explicitly rather than silently skipping"
+        );
+
+        // AUD-082a: seed_demo_projects MUST NOT clobber a non-empty user project on `main/head`!
+        assert!(
+            seed_demo_projects(&db_occ).is_err(),
+            "AUD-082a: seed_demo_projects must refuse to overwrite non-empty user main/head"
+        );
+
+        // AUD-081c: check_spec MUST NOT increment `typecheck_facts.hits` on unrelated projects' facts!
+        let home_hits = temp_home("audit_d1_hits");
+        let db_hits = GlamDb::open(&home_hits).expect("open hits");
+        db_hits.init_defaults().unwrap();
+        let proj_a_c = db_hits.create_project("proj_a", None).unwrap();
+        let proj_b_c = db_hits.create_project("proj_b", None).unwrap();
+        db_hits
+            .check_commit(&proj_a_c, "proj_a", Some("head"))
+            .unwrap();
+        db_hits
+            .check_commit(&proj_b_c, "proj_b", Some("head"))
+            .unwrap();
+        let hits_before = db_hits.cache_stats().unwrap().typecheck_facts.hits;
+        // Re-check ONLY proj_b (1 slot): total hits should increase by 1 (not by ALL facts in DB!).
+        db_hits
+            .check_commit(&proj_b_c, "proj_b", Some("head"))
+            .unwrap();
+        let hits_after = db_hits.cache_stats().unwrap().typecheck_facts.hits;
+        assert_eq!(
+            hits_after - hits_before,
+            1,
+            "AUD-081c: checking a 1-slot project must record 1 hit, not O(total_db_facts)={}",
+            hits_after - hits_before
+        );
+
+        // AUD-081d: Transitive 2-hop blast_radius in compute_local_mutant_law_hash:
+        // a -> b -> c; mutating `a` breaks `c` via `b`. Editing `c` must invalidate mutant cache!
+        let home_2hop = temp_home("audit_d1_2hop");
+        let db_2hop = GlamDb::open(&home_2hop).expect("open 2hop");
+        db_2hop.init_defaults().unwrap();
+        let c_base = db_2hop
+            .commit_delta_on_ref(
+                "main",
+                "head",
+                SpecDelta {
+                    clauses: vec![
+                        SlotClause::new(
+                            SlotPath::single("a"),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(Term::u64_val(1), vec![]),
+                            },
+                        ),
+                        SlotClause::new(
+                            SlotPath::single("b"),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(
+                                    Term::Global("a".into()),
+                                    vec![ReadDep::interface(SlotPath::single("a"))],
+                                ),
+                            },
+                        ),
+                        SlotClause::new(
+                            SlotPath::single("c"),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(
+                                    Term::Global("b".into()),
+                                    vec![ReadDep::interface(SlotPath::single("b"))],
+                                ),
+                            },
+                        ),
+                        SlotClause::new(
+                            SlotPath::new(["META", "mutant", "break_a"]),
+                            ClauseKind::Introduce {
+                                contract: Term::StrTy,
+                                body: SlotBody::term(
+                                    Term::StrVal(
+                                        "(:mutant (:expect-qtt) (:replace a : Bool = true))".into(),
+                                    ),
+                                    vec![],
+                                ),
+                            },
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                "test",
+                "init 2-hop chain",
+            )
+            .unwrap();
+        let r1 = db_2hop
+            .mutate_commit_laws(&c_base, "main", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(r1.killed, 1);
+        assert_eq!(r1.cached, 0);
+        // Edit 2-hop downstream `c` (same contract, still reads `b`, different impl):
+        // `c` is 2 hops from `a` so transitive blast_radius MUST invalidate `break_a`'s cache!
+        let c_edit = db_2hop
+            .commit_delta_on_ref(
+                "main",
+                "head",
+                SpecDelta {
+                    clauses: vec![SlotClause::new(
+                        SlotPath::single("c"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(
+                                Term::prim(
+                                    PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
+                                    vec![Term::Global("b".into()), Term::u64_val(1)],
+                                ),
+                                vec![ReadDep::interface(SlotPath::single("b"))],
+                            ),
+                            uses_prior: false,
+                        },
+                    )],
+                    ..Default::default()
+                },
+                "test",
+                "edit 2-hop c",
+            )
+            .unwrap();
+        let r2 = db_2hop
+            .mutate_commit_laws(&c_edit, "main", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(r2.killed, 1);
+        assert_eq!(
+            r2.cached, 0,
+            "AUD-081d: editing 2-hop transitive dependent `c` must invalidate mutant cache for `a`"
+        );
+        let _ = std::fs::remove_dir_all(&home_2hop);
+
+        // Unused import check helper
+        let _ = SpecNode::new();
+
+        let _ = std::fs::remove_dir_all(&home_src);
+        let _ = std::fs::remove_dir_all(&home_dst);
+        let _ = std::fs::remove_dir_all(&home_occ);
+        let _ = std::fs::remove_dir_all(&home_hits);
     }
 }
