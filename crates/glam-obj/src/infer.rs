@@ -33,18 +33,22 @@ pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
 /// and `:proj` projections on nominal `:opaque`/`:linear`/`:unique` `:struct`s before Phase 6 hashing.
 pub(crate) fn synthesize_object_implicits(
     lowered_terms: &mut BTreeMap<SlotPath, PendingTermSlot>,
-    lowered_abstracts: &BTreeMap<SlotPath, Term>,
+    lowered_abstracts: &mut BTreeMap<SlotPath, Term>,
     lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     type_aliases: &BTreeSet<SlotPath>,
 ) -> Result<(), ObjError> {
     let has_nominal_structs = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
-    // Fast-path: check if ANY layer in the object needs implicit synthesis or nominal struct proj lowering!
+    // Fast-path: check if ANY layer term, layer contract, or abstract contract needs synthesis (AUD-047b)!
     let any_needed = lowered_terms.values().any(|pt| {
-        pt.layers
-            .iter()
-            .any(|l| needs_synthesis(&l.term, lowered_data, has_nominal_structs))
-    });
+        needs_synthesis(&pt.contract, lowered_data, has_nominal_structs)
+            || pt.layers.iter().any(|l| {
+                needs_synthesis(&l.term, lowered_data, has_nominal_structs)
+                    || needs_synthesis(&l.contract, lowered_data, has_nominal_structs)
+            })
+    }) || lowered_abstracts
+        .values()
+        .any(|ct| needs_synthesis(ct, lowered_data, has_nominal_structs));
     if !any_needed {
         return Ok(());
     }
@@ -66,19 +70,45 @@ pub(crate) fn synthesize_object_implicits(
         .cloned()
         .collect();
 
+    // Synthesize implicits inside abstract contracts first (AUD-047b).
+    let abs_paths: Vec<SlotPath> = lowered_abstracts.keys().cloned().collect();
+    let empty_impls = BTreeSet::new();
+    for ap in abs_paths {
+        let raw_ct = lowered_abstracts[&ap].clone();
+        if !needs_synthesis(&raw_ct, lowered_data, has_nominal_structs) {
+            continue;
+        }
+        let mut locals = Vec::new();
+        let mut synth = SynthCtx {
+            env: &base_env,
+            data: lowered_data,
+            structs: lowered_structs,
+            impl_deps: &empty_impls,
+            slot: &ap,
+            next_meta: 0,
+        };
+        let resolved_ct = synth.synth_term(&mut locals, &raw_ct, None)?;
+        lowered_abstracts.insert(ap, resolved_ct);
+    }
+
     let paths: Vec<SlotPath> = lowered_terms.keys().cloned().collect();
     for path in paths {
         let layer_count = lowered_terms[&path].layers.len();
         for idx in 0..layer_count {
-            let needs = needs_synthesis(
+            let needs_ct = needs_synthesis(
+                &lowered_terms[&path].layers[idx].contract,
+                lowered_data,
+                has_nominal_structs,
+            );
+            let needs_tm = needs_synthesis(
                 &lowered_terms[&path].layers[idx].term,
                 lowered_data,
                 has_nominal_structs,
             );
-            if !needs {
+            if !needs_ct && !needs_tm {
                 continue;
             }
-            let (uses_prior, prev_contract, contract, raw_term, impl_deps) = {
+            let (uses_prior, prev_contract, raw_contract, raw_term, impl_deps) = {
                 let pt = &lowered_terms[&path];
                 let l = &pt.layers[idx];
                 let pc = (l.uses_prior && idx > 0).then(|| pt.layers[idx - 1].contract.clone());
@@ -106,12 +136,24 @@ pub(crate) fn synthesize_object_implicits(
                 slot: &path,
                 next_meta: 0,
             };
-            let resolved_term = synth.synth_term(&mut locals, &raw_term, Some(&contract))?;
+            let resolved_contract = if needs_ct {
+                synth.synth_term(&mut locals, &raw_contract, None)?
+            } else {
+                raw_contract
+            };
+            let resolved_term = if needs_tm {
+                synth.synth_term(&mut locals, &raw_term, Some(&resolved_contract))?
+            } else {
+                raw_term
+            };
 
             // Ensure any globals introduced by synthesized implicit arguments are recorded in `deps`.
             let mut extra_globals = BTreeSet::new();
+            collect_term_globals(&resolved_contract, &mut extra_globals);
             collect_term_globals(&resolved_term, &mut extra_globals);
-            let layer = &mut lowered_terms.get_mut(&path).unwrap().layers[idx];
+            let pt = lowered_terms.get_mut(&path).unwrap();
+            let layer = &mut pt.layers[idx];
+            layer.contract = resolved_contract.clone();
             layer.term = resolved_term;
             for g in extra_globals {
                 if is_ambient_builtin_global(&g) || g.starts_with('@') {
@@ -131,6 +173,9 @@ pub(crate) fn synthesize_object_implicits(
             }
             layer.deps.sort();
             layer.deps.dedup();
+            if idx + 1 == layer_count {
+                pt.contract = resolved_contract;
+            }
         }
     }
     Ok(())
@@ -849,6 +894,64 @@ impl<'a> SynthCtx<'a> {
                     body: Box::new(sb?),
                 })
             }
+            Term::Pi {
+                mult,
+                param_ty,
+                body_ty,
+            } => {
+                let sp = self.synth_term(locals, param_ty, None)?;
+                locals.push((*mult, sp.clone()));
+                let sb = self.synth_term(locals, body_ty, None);
+                locals.pop();
+                Ok(Term::pi(*mult, sp, sb?))
+            }
+            Term::Sigma {
+                fst_mult,
+                fst_ty,
+                snd_ty,
+            } => {
+                let sf = self.synth_term(locals, fst_ty, None)?;
+                locals.push((*fst_mult, sf.clone()));
+                let ss = self.synth_term(locals, snd_ty, None);
+                locals.pop();
+                Ok(Term::sigma(*fst_mult, sf, ss?))
+            }
+            Term::Eq { ty, lhs, rhs } => {
+                let st = self.synth_term(locals, ty, None)?;
+                let sl = self.synth_term(locals, lhs, Some(&st))?;
+                let sr = self.synth_term(locals, rhs, Some(&st))?;
+                Ok(Term::eq(st, sl, sr))
+            }
+            Term::Refl { ty, val } => {
+                let st = self.synth_term(locals, ty, None)?;
+                let sv = self.synth_term(locals, val, Some(&st))?;
+                Ok(Term::refl(st, sv))
+            }
+            Term::RecordTy(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    out.push((k.clone(), self.synth_term(locals, v, None)?));
+                }
+                Ok(Term::RecordTy(out))
+            }
+            Term::ArrayTy { len, elem_ty } => Ok(Term::array_ty(
+                self.synth_term(locals, len, Some(&Term::u64_ty()))?,
+                self.synth_term(locals, elem_ty, None)?,
+            )),
+            Term::LazyTy(inner) => Ok(Term::lazy_ty(self.synth_term(locals, inner, None)?)),
+            Term::BorrowTy(inner) => Ok(Term::borrow_ty(self.synth_term(locals, inner, None)?)),
+            Term::IsFlat(inner) => Ok(Term::is_flat(self.synth_term(locals, inner, None)?)),
+            Term::FlatProof(inner) => Ok(Term::flat_proof(self.synth_term(locals, inner, None)?)),
+            Term::DataTy { name, args } => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    out.push(self.synth_term(locals, a, None)?);
+                }
+                Ok(Term::DataTy {
+                    name: name.clone(),
+                    args: out,
+                })
+            }
             Term::App { .. } => self.synth_app_spine(locals, term, expected),
             _ => Ok(term.clone()),
         }
@@ -862,31 +965,45 @@ impl<'a> SynthCtx<'a> {
         arms: &[MatchArm],
     ) -> Result<Term, ObjError> {
         let s_scrut = self.synth_term(locals, scrutinee, None)?;
+        let s_ret_ty = self.synth_term(locals, ret_ty, None)?;
         let scrut_info = infer_with_locals(self.env, locals, &s_scrut)
             .ok()
             .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok())
             .and_then(|w| {
-                let inner = match w {
-                    Term::BorrowTy(b) => whnf(self.env, &b, WHNF_FUEL).ok()?,
-                    other => other,
+                let (is_borrowed, inner) = match w {
+                    Term::BorrowTy(b) => (true, whnf(self.env, &b, WHNF_FUEL).ok()?),
+                    other => (false, other),
                 };
                 match inner {
                     Term::DataTy { name, args } => {
                         let decl = self.env.get_inductive(&name)?.clone();
-                        Some((decl.ctors, args))
+                        Some((is_borrowed, decl.ctors, args))
                     }
                     _ => None,
                 }
             });
         let mut s_arms = Vec::with_capacity(arms.len());
         for arm in arms {
-            let exp_body = ret_ty.shift(arm.field_count as isize, 0);
-            let pushed = if let Some((ref ctors, ref type_args)) = scrut_info
+            let exp_body = s_ret_ty.shift(arm.field_count as isize, 0);
+            let pushed = if let Some((is_borrowed, ref ctors, ref type_args)) = scrut_info
                 && let Some(ctor) = ctors.get(arm.ctor_idx)
                 && ctor.fields.len() == arm.field_count
             {
-                for (fm, fty) in &ctor.fields {
-                    locals.push((*fm, subst_params(fty, type_args)));
+                // Each constructor field `fi` lives under `0..fi` earlier fields (shift by `fi`)
+                // and borrowed match binds substructural fields as `&FieldTy` at `Usage::Many` (AUD-046).
+                for (fi, (fm, fty)) in ctor.fields.iter().enumerate() {
+                    let inst = subst_params(fty, type_args);
+                    let shifted = inst.shift(fi as isize, 0);
+                    let (bind_u, bind_ty) = if is_borrowed {
+                        if type_resource_mode(self.env, &inst).is_substructural() {
+                            (Usage::Many, Term::borrow_ty(shifted))
+                        } else {
+                            (Usage::Many, shifted)
+                        }
+                    } else {
+                        (*fm, shifted)
+                    };
+                    locals.push((bind_u, bind_ty));
                 }
                 ctor.fields.len()
             } else {
@@ -908,7 +1025,7 @@ impl<'a> SynthCtx<'a> {
         }
         Ok(Term::Match {
             scrutinee: Box::new(s_scrut),
-            ret_ty: Box::new(ret_ty.clone()),
+            ret_ty: Box::new(s_ret_ty),
             arms: s_arms,
         })
     }
@@ -1272,11 +1389,14 @@ impl<'a> SynthCtx<'a> {
         depth: usize,
         sols: &mut BTreeMap<usize, Term>,
     ) -> Result<(), ObjError> {
+        let outer_locals = &locals[..locals.len().saturating_sub(depth)];
         let p_sub = subst_metas(pat, sols);
         if let Some(id) = parse_meta(&p_sub) {
             if let Some(unshifted) = unshift_free(tgt, depth) {
                 if let Some(prev) = sols.get(&id) {
-                    if !def_eq_with_locals(self.env, locals, prev, &unshifted).unwrap_or(false) {
+                    if !def_eq_with_locals(self.env, outer_locals, prev, &unshifted)
+                        .unwrap_or(false)
+                    {
                         return Err(self.err(format!(
                             "conflicting solutions for implicit ?{id}: {prev:?} vs {unshifted:?}"
                         )));
@@ -1290,10 +1410,18 @@ impl<'a> SynthCtx<'a> {
 
         let wp = whnf(self.env, &p_sub, WHNF_FUEL).unwrap_or(p_sub);
         if let Some(id) = parse_meta(&wp) {
-            if let Some(unshifted) = unshift_free(tgt, depth)
-                && !contains_meta(&unshifted)
-            {
-                sols.entry(id).or_insert(unshifted);
+            if let Some(unshifted) = unshift_free(tgt, depth) {
+                if let Some(prev) = sols.get(&id) {
+                    if !def_eq_with_locals(self.env, outer_locals, prev, &unshifted)
+                        .unwrap_or(false)
+                    {
+                        return Err(self.err(format!(
+                            "conflicting solutions for implicit ?{id}: {prev:?} vs {unshifted:?}"
+                        )));
+                    }
+                } else if !contains_meta(&unshifted) {
+                    sols.insert(id, unshifted);
+                }
             }
             return Ok(());
         }
@@ -1363,7 +1491,9 @@ impl<'a> SynthCtx<'a> {
                     }
                 }
             }
-            (Term::LazyTy(a), Term::LazyTy(b)) | (Term::IsFlat(a), Term::IsFlat(b)) => {
+            (Term::LazyTy(a), Term::LazyTy(b))
+            | (Term::IsFlat(a), Term::IsFlat(b))
+            | (Term::BorrowTy(a), Term::BorrowTy(b)) => {
                 self.unify(locals, a, b, depth, sols)?;
             }
             (
@@ -1455,12 +1585,30 @@ fn unshift_free(term: &Term, depth: usize) -> Option<Term> {
     }
 }
 
+/// Simultaneous parameter substitution (`args[0]` = outermost `Var(k - 1)`,
+/// `args[k - 1]` = innermost `Var(0)`) preventing De Bruijn capture across multi-param types (AUD-046).
 fn subst_params(ty: &Term, args: &[Term]) -> Term {
-    let mut cur = ty.clone();
-    for arg in args.iter().rev() {
-        cur = cur.subst_top(arg);
+    fn go(t: &Term, args: &[Term], cutoff: usize) -> Term {
+        let k = args.len();
+        match t {
+            Term::Var(i) => {
+                if *i < cutoff {
+                    Term::Var(*i)
+                } else if *i < cutoff + k {
+                    let arg_idx = k - 1 - (*i - cutoff);
+                    args[arg_idx].shift(cutoff as isize, 0)
+                } else {
+                    Term::Var(*i - k)
+                }
+            }
+            _ => t.map_children(&mut |b, c| go(c, args, cutoff + b)),
+        }
     }
-    cur
+    if args.is_empty() {
+        ty.clone()
+    } else {
+        go(ty, args, 0)
+    }
 }
 
 pub(crate) fn collect_term_globals(term: &Term, out: &mut BTreeSet<String>) {

@@ -1883,4 +1883,182 @@ mod tests {
                 .contains_key(&SlotPath::new(["Outer", "Inner", "b"]))
         );
     }
+
+    #[test]
+    fn audit_o3_infer_sexpr_literals_seq_printer_and_envelope_checks() {
+        use glam_hash::{CasEnvelope, ContentHash, HashAlg};
+
+        // AUD-048: Out-of-range & negative unsigned literals + (:Type > u32::MAX) + u64 overflow MUST fail!
+        for bad in [
+            "(:introduce x : :U8 = 256u8)",
+            "(:introduce x : :U8 = -1u8)",
+            "(:introduce x : :I8 = -129i8)",
+            "(:introduce x : :I8 = 128i8)",
+            "(:introduce x : :U8 = (:u8 256))",
+            "(:introduce x : :U8 = (:u8 -1))",
+            "(:introduce x : (:Type 4294967296) = :U64)",
+            "(:introduce x : :U64 = 999999999999999999999999999)",
+        ] {
+            assert!(
+                parse_tx_sexpr(bad).is_err(),
+                "AUD-048: invalid numeric/universe literal `{bad}` MUST be rejected!"
+            );
+        }
+
+        // AUD-049: `(:seq (!c : Ty) (:auto step ...))` must shift `var_ty` AND inject `!c` after callee!
+        let mut store = SpecStore::new();
+        let tx_seq = parse_tx_sexpr(
+            "(:tx
+               (:introduce id_arr : (:pi (~n : :U64) (:-> (! (:Array ~n :U64)) (:Array ~n :U64)))
+                 = (:lam ((~n : :U64) (!a : (:Array ~n :U64))) !a))
+               (:introduce pipe : (:pi (~n : :U64) (:-> (! (:Array ~n :U64)) (:Array ~n :U64)))
+                 = (:lam ((~n : :U64) (!c : (:Array ~n :U64)))
+                     (:seq (!c : (:Array ~n :U64))
+                       (:auto id_arr)
+                       (:auto id_arr)))))",
+        )
+        .unwrap();
+        let seq_h = store.insert(SpecNode {
+            parents: tx_seq.delta.add_parents,
+            clauses: tx_seq.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), seq_h)
+            .expect("AUD-049: :seq with dependent var_ty and :auto steps must typecheck cleanly");
+
+        // AUD-047 & AUD-053: `(:auto ...)` inside contract/Refl AND `unify` through `BorrowTy` (`:&`)!
+        let tx_infer = parse_tx_sexpr(
+            "(:tx
+               (:introduce id_t : (:pi (~A : (:Type 0)) (:-> ($ ~A) ~A))
+                 = (:lam ((~A : (:Type 0)) ($x : ~A)) $x))
+               (:introduce id_bor : (:pi (~A : (:Type 0)) (:-> ($ (:& ~A)) :U64))
+                 = (:lam ((~A : (:Type 0)) (&r : (:& ~A))) 1))
+               (:introduce use_bor : (:-> ($ (:& :U64)) :U64)
+                 = (:lam (&r : (:& :U64)) (:auto id_bor &r)))
+               (:introduce eq_pf : (:Eq :U64 (:auto (:unfold id_t) 5) 5)
+                 = (:refl :U64 (:auto (:unfold id_t) 5))))",
+        )
+        .unwrap();
+        let inf_h = store.insert(SpecNode {
+            parents: tx_infer.delta.add_parents,
+            clauses: tx_infer.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), inf_h)
+            .expect("AUD-047/053: :auto in contracts/Refl and BorrowTy unification must succeed");
+
+        // AUD-046: `synth_match` on borrowed substructural data with multiple fields + multi-param DataTy!
+        let tx_bm = parse_tx_sexpr(
+            "(:tx
+               (:data :linear Box2 ((~A : (:Type 0)) (~B : (:Type 0)))
+                 (Pair ($ ~A) ($ ~B)))
+               (:introduce id_t : (:pi (~T : (:Type 0)) (:-> ($ ~T) ~T))
+                 = (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+               (:introduce read_snd : (:-> ($ (:& (:Data Box2 :U64 :Bool))) :Bool)
+                 = (:lam (&b : (:& (:Data Box2 :U64 :Bool)))
+                     (:match &b Box2 :Bool
+                       (:arm Pair ($a $v) (:auto id_t $v))))))",
+        )
+        .unwrap();
+        let bm_h = store.insert(SpecNode {
+            parents: tx_bm.delta.add_parents,
+            clauses: tx_bm.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), bm_h)
+            .expect("AUD-046: multi-param + multi-field borrowed synth_match must succeed");
+
+        // AUD-050: Printer/parser lossless roundtrip on `:bytes_concat` and shifted `:data` fields!
+        let tx_rt = parse_tx_sexpr(
+            "(:tx
+               (:alias Tag = :U64)
+               (:data Wrap () (Mk ($ (:prod ^Tag :U64))))
+               (:introduce join_b : (:-> ($ :Bytes) ($ :Bytes) :Bytes)
+                 = (:lam (($a : :Bytes) ($b : :Bytes)) (:bytes_concat $a $b))))",
+        )
+        .unwrap();
+        let rt_h = store.insert(SpecNode {
+            parents: tx_rt.delta.add_parents,
+            clauses: tx_rt.delta.clauses,
+        });
+        let mut rt_env = Env::new();
+        rt_env.insert_opaque(
+            "bytes_concat",
+            Term::arrow(
+                Usage::Many,
+                Term::BytesTy,
+                Term::arrow(Usage::Many, Term::BytesTy, Term::BytesTy),
+            ),
+        );
+        let r_rt = check_object(&mut store, &mut CheckCache::new(), &rt_env, rt_h)
+            .expect("AUD-050: original object checks");
+        let printed = sexpr::print_resolved_object(&r_rt.resolved);
+        let reparsed = parse_tx_sexpr(&format!("(:tx {printed})"))
+            .expect("AUD-050: printed object with :bytes_concat and nested ^Tag must re-parse!");
+        let rt2_h = store.insert(SpecNode {
+            parents: reparsed.delta.add_parents,
+            clauses: reparsed.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &rt_env, rt2_h)
+            .expect("AUD-050: re-parsed printed object must typecheck cleanly");
+
+        // AUD-054: (:borrow $x ...) on non-linear $x; `(w T)` is App not Usage::Many; invalid decl slot names rejected!
+        let tx_bor_nl = parse_tx_sexpr(
+            "(:tx
+               (:introduce f : (:-> ($ :U64) :U64)
+                 = (:lam ($x : :U64)
+                     (:borrow $x as &rx ($r : :U64) 1 $r))))",
+        )
+        .expect("AUD-054a: :borrow on non-linear $x must not fail as shadowing");
+        let bnl_h = store.insert(SpecNode {
+            parents: tx_bor_nl.delta.add_parents,
+            clauses: tx_bor_nl.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), bnl_h)
+            .expect("AUD-054a: :borrow on non-linear $x must typecheck");
+
+        let tx_w = parse_tx_sexpr(
+            "(:tx
+               (:alias (w ($T : (:Type 0))) = $T)
+               (:introduce g : (:-> (w :U64) :U64) = (:lam ($x : :U64) $x)))",
+        )
+        .unwrap();
+        let w_h = store.insert(SpecNode {
+            parents: tx_w.delta.add_parents,
+            clauses: tx_w.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), w_h)
+            .expect("AUD-054b: (w :U64) must parse as App(w, U64), not Usage::Many");
+
+        for bad_slot in [
+            "(:introduce a. : :U64 = 1)",
+            "(:introduce a..b : :U64 = 1)",
+            "(:introduce _foo : :U64 = 1)",
+        ] {
+            assert!(
+                parse_tx_sexpr(bad_slot).is_err(),
+                "AUD-054c: invalid declared slot path `{bad_slot}` must be rejected"
+            );
+        }
+
+        // AUD-055a: `unpack_spec_envelope` must reject unused trailing `env.refs`!
+        let empty_spec = SpecNode::new();
+        let mut bad_env = empty_spec.to_envelope(HashAlg::Blake3_256);
+        bad_env
+            .refs
+            .push(ContentHash::new(HashAlg::Blake3_256, vec![0xAA; 32]).unwrap());
+        let bogus = CasEnvelope::new(bad_env.kind, bad_env.hash_alg, bad_env.refs, bad_env.body);
+        assert!(
+            SpecNode::from_envelope(&bogus).is_err(),
+            "AUD-055a: unpack_spec_envelope must reject unused refs in envelope"
+        );
+
+        // AUD-055b: Deep 400-nested S-expr must fail cleanly with SexprError (no stack overflow)!
+        let deep_sexpr = format!(
+            "(:introduce d : :U64 = {}1{})",
+            "(:force ".repeat(400),
+            ")".repeat(400)
+        );
+        assert!(
+            parse_tx_sexpr(&deep_sexpr).is_err(),
+            "AUD-055b: 400-deep S-expr must return Err cleanly without stack overflow"
+        );
+    }
 }

@@ -61,13 +61,30 @@ impl fmt::Display for SexprError {
 
 impl std::error::Error for SexprError {}
 
-/// Raw parsed S-expression node.
+/// Raw parsed S-expression node (with iterative `Drop` so 4000-deep trees never overflow the stack).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sexpr {
     Atom(String),
     Str(String),
     Bytes(Vec<u8>),
     List(Vec<Sexpr>),
+}
+
+impl Drop for Sexpr {
+    fn drop(&mut self) {
+        let Sexpr::List(children) = self else {
+            return;
+        };
+        if children.is_empty() {
+            return;
+        }
+        let mut stack: Vec<Sexpr> = std::mem::take(children);
+        while let Some(mut node) = stack.pop() {
+            if let Sexpr::List(ref mut sub) = node {
+                stack.append(sub);
+            }
+        }
+    }
 }
 
 /// Parsed `(:tx ...)` transaction document for `glam tx`.
@@ -399,11 +416,46 @@ fn parse_usage_marker(s: &Sexpr) -> Result<Usage, SexprError> {
     match a {
         "~" | "0" => Ok(Usage::Zero),
         "!" | "1" => Ok(Usage::One),
-        "$" | "w" | "ω" => Ok(Usage::Many),
+        "$" | "ω" => Ok(Usage::Many),
         other => Err(SexprError::elab(format!(
             "invalid multiplicity '{other}' (expected `~`, `!`, or `$`)"
         ))),
     }
+}
+
+fn validate_decl_slot_path(raw: &str, allow_dot: bool) -> Result<SlotPath, SexprError> {
+    if raw == "." {
+        return if allow_dot {
+            Ok(SlotPath(Vec::new()))
+        } else {
+            Err(SexprError::elab("slot declaration path cannot be '.'"))
+        };
+    }
+    if raw.is_empty()
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+        || raw.contains("..")
+        || raw.starts_with('_')
+        || raw.starts_with('^')
+        || raw.starts_with('@')
+        || raw.starts_with(':')
+        || is_local_sigil_atom(raw)
+    {
+        return Err(SexprError::elab(format!(
+            "invalid declared slot path '{raw}'"
+        )));
+    }
+    let sp = SlotPath::from_dotted(raw);
+    if sp
+        .0
+        .iter()
+        .any(|seg| seg.is_empty() || seg.starts_with('_'))
+    {
+        return Err(SexprError::elab(format!(
+            "invalid declared slot path '{raw}'"
+        )));
+    }
+    Ok(sp)
 }
 
 fn map_ambient_builtin(kw: &str) -> Option<&'static str> {
@@ -429,6 +481,7 @@ fn map_ambient_builtin(kw: &str) -> Option<&'static str> {
         "for-range-lin" | "for_range_lin" => Some("for_range_lin"),
         "iterate-until" | "iterate_until" => Some("iterate_until"),
         "par-pair" | "par_pair" => Some("par_pair"),
+        "bytes-concat" | "bytes_concat" => Some("bytes_concat"),
         "wrap-cycles" | "wrap_cycles" => Some("wrap_cycles"),
         "wrap-taint" | "wrap_taint" => Some("wrap_taint"),
         _ => None,
@@ -449,13 +502,30 @@ struct ElabCtx {
     stem_counts: HashMap<String, usize>,
     /// `(is_prior, depth, path) -> is_impl` (upgradable from `false` Interface to `true` Impl).
     deps: BTreeMap<(bool, usize, SlotPath), bool>,
+    /// Current recursion depth inside `elab_term` (guarded against deep stack overflow, AUD-055b).
+    elab_depth: usize,
 }
 
 impl ElabCtx {
     fn push_local(&mut self, mult: Usage, name: String) -> Result<(), SexprError> {
-        // Reject shadowing for non-linear (`ω` / `0`) local variables; allow shadowing ONLY for `!` (`1`)!
+        self.push_local_inner(mult, name, false)
+    }
+
+    /// Re-bind the restored borrow target inside `Borrow.cont` (allows `$x`/`&x` targets, AUD-054a).
+    fn push_borrow_restored(&mut self, mult: Usage, name: String) -> Result<(), SexprError> {
+        self.push_local_inner(mult, name, true)
+    }
+
+    fn push_local_inner(
+        &mut self,
+        mult: Usage,
+        name: String,
+        allow_rebind_same: bool,
+    ) -> Result<(), SexprError> {
+        // Reject shadowing for non-linear (`ω` / `0`) local variables; allow shadowing ONLY for `!` (`1`)
+        // or exact borrow-target restoration!
         let stem = &name[1..];
-        if mult != Usage::One {
+        if mult != Usage::One && !allow_rebind_same {
             if self.by_name.contains_key(&name) {
                 return Err(SexprError::elab(format!(
                     "local variable '{name}' shadows an existing binding; only linear `!` variables may shadow"
@@ -530,12 +600,37 @@ impl ElabCtx {
     }
 
     fn elab_term(&mut self, s: &Sexpr) -> Result<Term, SexprError> {
-        match s {
+        const MAX_ELAB_DEPTH: usize = 64;
+        if self.elab_depth == 0 {
+            // Iterative O(1)-stack pre-check so hostilely deep S-exprs never enter recursive elaboration.
+            let mut stack: Vec<(&Sexpr, usize)> = vec![(s, 0)];
+            while let Some((node, d)) = stack.pop() {
+                if d >= MAX_ELAB_DEPTH {
+                    return Err(SexprError::elab(format!(
+                        "term nesting exceeds max elaboration depth ({MAX_ELAB_DEPTH})"
+                    )));
+                }
+                if let Sexpr::List(items) = node {
+                    for child in items {
+                        stack.push((child, d + 1));
+                    }
+                }
+            }
+        }
+        if self.elab_depth >= MAX_ELAB_DEPTH {
+            return Err(SexprError::elab(format!(
+                "term nesting exceeds max elaboration depth ({MAX_ELAB_DEPTH})"
+            )));
+        }
+        self.elab_depth += 1;
+        let res = match s {
             Sexpr::Str(v) => Ok(Term::StrVal(v.clone())),
             Sexpr::Bytes(b) => Ok(Term::BytesVal(b.clone())),
             Sexpr::Atom(a) => self.elab_atom(a),
             Sexpr::List(items) => self.elab_list(items),
-        }
+        };
+        self.elab_depth -= 1;
+        res
     }
 
     fn elab_atom(&mut self, a: &str) -> Result<Term, SexprError> {
@@ -595,8 +690,8 @@ impl ElabCtx {
             }
         }
 
-        // 3. Numeric literal (`42`, `0x13u32`, `-16i32`, ...)
-        if let Some(int_term) = try_parse_int_atom(a) {
+        // 3. Numeric literal (`42`, `0x13u32`, `-16i32`, ...) — never fall through on overflow (AUD-048)!
+        if let Some(int_term) = try_parse_int_atom(a)? {
             return Ok(int_term);
         }
 
@@ -621,7 +716,10 @@ impl ElabCtx {
             match kw {
                 "Type" => {
                     expect_len(":Type", items, 2)?;
-                    let u = parse_u64_expr(&items[1])? as u32;
+                    let raw = parse_u64_expr(&items[1])?;
+                    let u = u32::try_from(raw).map_err(|_| {
+                        SexprError::elab(format!("universe level {raw} exceeds u32::MAX"))
+                    })?;
                     return Ok(Term::Type(u));
                 }
                 "auto" => {
@@ -765,7 +863,7 @@ impl ElabCtx {
                     return Ok(Term::Global(format!("@bundle:{t_sym}|{i_sym}")));
                 }
                 "seq" => {
-                    // Explicit linear-threading sugar: `(:seq (!c : Ty) (op1 $a) (op2 $b))`
+                    // Explicit linear-threading sugar: `(:seq (!c : Ty) (op1 $a) (:auto op2 $b))`
                     if items.len() < 3 {
                         return Err(SexprError::elab(
                             "`:seq` requires `(!var : Ty)` and at least one step",
@@ -786,6 +884,18 @@ impl ElabCtx {
                             {
                                 self.elab_term(&parts[1])?
                             }
+                            Sexpr::List(parts)
+                                if parts.len() >= 2
+                                    && matches!(&parts[0], Sexpr::Atom(s) if s == ":auto") =>
+                            {
+                                // Inject cursor AFTER `:auto callee` so `(:auto fn arg)` -> `(:auto fn !c arg)` (AUD-049)!
+                                let mut injected = Vec::with_capacity(parts.len() + 1);
+                                injected.push(parts[0].clone());
+                                injected.push(parts[1].clone());
+                                injected.push(Sexpr::Atom(var_name.clone()));
+                                injected.extend_from_slice(&parts[2..]);
+                                self.elab_term(&Sexpr::List(injected))?
+                            }
                             Sexpr::List(parts) if !parts.is_empty() => {
                                 let mut injected = Vec::with_capacity(parts.len() + 1);
                                 injected.push(parts[0].clone());
@@ -799,9 +909,11 @@ impl ElabCtx {
                         step_vals.push(expanded);
                     }
                     let mut body = Term::Var(0);
-                    for val in step_vals.into_iter().rev() {
+                    for (step_idx, val) in step_vals.into_iter().enumerate().rev() {
                         self.pop_local();
-                        body = Term::let_in(Usage::One, var_ty.clone(), val, body);
+                        // Step `step_idx` sits under `step_idx` prior `:seq` binders (AUD-049)!
+                        let shifted_ty = var_ty.shift(step_idx as isize, 0);
+                        body = Term::let_in(Usage::One, shifted_ty, val, body);
                     }
                     return Ok(body);
                 }
@@ -1243,9 +1355,9 @@ impl ElabCtx {
             self.push_local(bm, bname)?;
             let obs = self.elab_term(&vp[5])?;
             self.pop_local();
-            // In `Borrow.cont`: `Var(1)` = restored `!x`, `Var(0)` = raw obs result.
+            // In `Borrow.cont`: `Var(1)` = restored target, `Var(0)` = raw obs result.
             // Wrap with `Let` to typecheck `ty` and bind `name` at `Var(0)`!
-            self.push_local(tm, tname)?;
+            self.push_borrow_restored(tm, tname)?;
             self.push_anon(Usage::Many);
             self.push_local(mult, name)?;
             let cont_body = self.elab_term(body_sexpr)?;
@@ -1356,7 +1468,7 @@ impl ElabCtx {
                 self.push_local(bm, bname)?;
                 let obs = self.elab_term(&vp[5])?;
                 self.pop_local();
-                self.push_local(tm, tname)?;
+                self.push_borrow_restored(tm, tname)?;
                 self.push_anon(Usage::Many);
                 self.push_local(mult, name)?;
                 steps.push(LetStarStep::Borrow {
@@ -1434,7 +1546,7 @@ impl ElabCtx {
             self.push_local(bm, bname)?;
             let obs = self.elab_term(&args[3])?;
             self.pop_local();
-            self.push_local(tm, tname)?;
+            self.push_borrow_restored(tm, tname)?;
             self.push_local(rm, rname)?;
             let cont = self.elab_term(&args[4])?;
             self.pop_local();
@@ -1456,7 +1568,7 @@ impl ElabCtx {
                 && rb.len() == 1
             {
                 let (rm, rname) = parse_local_sigil(expect_atom(&rb[0], ":borrow result")?)?;
-                self.push_local(tm, tname)?;
+                self.push_borrow_restored(tm, tname)?;
                 self.push_local(rm, rname)?;
                 let cont = self.elab_term(&args[5])?;
                 self.pop_local();
@@ -1464,7 +1576,7 @@ impl ElabCtx {
                 return Ok(Term::borrow(target, obs, cont));
             }
             let (rm, rname, rty) = self.parse_typed_binder(&args[3])?;
-            self.push_local(tm, tname)?;
+            self.push_borrow_restored(tm, tname)?;
             self.push_anon(Usage::Many);
             self.push_local(rm, rname)?;
             let cont_body = self.elab_term(&args[5])?;
@@ -1529,7 +1641,7 @@ impl ElabCtx {
 
         // In `Borrow.cont`: `Var(1)` = restored `!target`, `Var(0)` = `(:prod :Bool Delta)`.
         // `LetPair(Var(0), commit_body)` binds `($ok, !win)` directly!
-        self.push_local(tm, tname)?;
+        self.push_borrow_restored(tm, tname)?;
         self.push_anon(Usage::Many);
         self.push_local(ok_m, ok_name)?;
         self.push_local(win_m, win_name)?;
@@ -2036,11 +2148,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
         let mut ctx = ElabCtx::default();
         match &parts[1] {
             Sexpr::Atom(raw_path) => {
-                let path = if raw_path == "." {
-                    SlotPath(Vec::new())
-                } else {
-                    SlotPath::from_dotted(raw_path)
-                };
+                let path = validate_decl_slot_path(raw_path, true)?;
                 let body_ty = ctx.elab_term(&parts[3])?;
                 return Ok(SlotClause::new(
                     path,
@@ -2052,11 +2160,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
             }
             Sexpr::List(sig) if sig.len() >= 2 => {
                 let raw_path = expect_atom(&sig[0], "alias name")?;
-                let path = if raw_path == "." {
-                    SlotPath(Vec::new())
-                } else {
-                    SlotPath::from_dotted(raw_path)
-                };
+                let path = validate_decl_slot_path(raw_path, true)?;
                 let mut binders = Vec::with_capacity(sig.len() - 1);
                 for b in &sig[1..] {
                     let (mult, name, pty) = ctx.parse_typed_binder(b)?;
@@ -2097,11 +2201,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
                 .ok_or_else(|| SexprError::elab("`:data` expects a type name"))?,
             "data type name",
         )?;
-        let path = if raw_path == "." {
-            SlotPath(Vec::new())
-        } else {
-            SlotPath::from_dotted(raw_path)
-        };
+        let path = validate_decl_slot_path(raw_path, true)?;
         let rest = &after_mods[1..];
         let param_sexpr = rest
             .first()
@@ -2150,11 +2250,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
                 .ok_or_else(|| SexprError::elab("`:struct` expects a type name"))?,
             "struct type name",
         )?;
-        let path = if raw_path == "." {
-            SlotPath(Vec::new())
-        } else {
-            SlotPath::from_dotted(raw_path)
-        };
+        let path = validate_decl_slot_path(raw_path, true)?;
         let mut sub = SpecDelta::default();
         sub.clauses.push(SlotClause::new(
             SlotPath(Vec::new()),
@@ -2185,11 +2281,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
     }
 
     let raw_path = expect_atom(&parts[1], "slot path")?;
-    let path = if raw_path == "." {
-        SlotPath(Vec::new())
-    } else {
-        SlotPath::from_dotted(raw_path)
-    };
+    let path = validate_decl_slot_path(raw_path, true)?;
     let rest = &parts[2..];
 
     let kind = match verb {
@@ -2853,7 +2945,10 @@ fn fmt_term(
             out.push(')');
         }
         Term::DataTy { name, args } => {
-            if args.is_empty() {
+            let sp = SlotPath::from_dotted(name);
+            if args.is_empty() && impl_deps.contains(&sp) {
+                out.push_str(&format!("(:unfold {name})"));
+            } else if args.is_empty() {
                 out.push_str(&format!("(:Data {name})"));
             } else {
                 out.push_str(&format!("(:Data {name}"));
@@ -2919,11 +3014,32 @@ fn fmt_term(
             ret_ty,
             arms,
         } => {
-            // Best-effort lookup of data type name when `known_data` has a matching arity/ctor count.
-            let inferred_data = known_data
-                .iter()
-                .find(|(_, cs)| cs.len() == arms.len())
-                .map(|(n, _)| n.as_str())
+            // Prefer exact scrutinee `Ctor.data_name` if present, then exact `(ctor_count, per-arm field_count)` match!
+            let scrut_data_hint = match &**scrutinee {
+                Term::Ctor { data_name, .. } if known_data.contains_key(data_name) => {
+                    Some(data_name.as_str())
+                }
+                _ => None,
+            };
+            let inferred_data = scrut_data_hint
+                .or_else(|| {
+                    known_data
+                        .iter()
+                        .find(|(_, cs)| {
+                            cs.len() == arms.len()
+                                && arms.iter().all(|a| {
+                                    cs.get(a.ctor_idx)
+                                        .is_some_and(|c| c.fields.len() == a.field_count)
+                                })
+                        })
+                        .map(|(n, _)| n.as_str())
+                })
+                .or_else(|| {
+                    known_data
+                        .iter()
+                        .find(|(_, cs)| cs.len() == arms.len())
+                        .map(|(n, _)| n.as_str())
+                })
                 .unwrap_or("<Data>");
             let ctors_opt = known_data.get(inferred_data);
             out.push_str("(:match ");
@@ -3323,6 +3439,33 @@ fn print_resolved_slot_with_data(
     }
 }
 
+/// Recursively rewrite `Term::DataTy` and non-ambient `Term::Global` references inside
+/// `:data`/`:struct` schemas so `own_path` prints as `.` and enclosing slots carry `depth_carets` (AUD-050).
+fn relativize_term_for_print(term: &Term, own_path: &SlotPath, depth_carets: &str) -> Term {
+    let own_dotted = own_path.to_dotted();
+    let rewrite_name = |name: &str| -> String {
+        if name == own_dotted {
+            ".".to_string()
+        } else if name.starts_with('^') || name.starts_with('@') || is_ambient_builtin_global(name)
+        {
+            name.to_string()
+        } else {
+            format!("{depth_carets}{name}")
+        }
+    };
+    match term {
+        Term::Global(name) => Term::Global(rewrite_name(name)),
+        Term::DataTy { name, args } => Term::DataTy {
+            name: rewrite_name(name),
+            args: args
+                .iter()
+                .map(|a| relativize_term_for_print(a, own_path, depth_carets))
+                .collect(),
+        },
+        _ => term.map_children(&mut |_, c| relativize_term_for_print(c, own_path, depth_carets)),
+    }
+}
+
 /// Format a type inside a `:data`/`:struct` block where references to `own_path` print as `.`
 /// and references to enclosing root slots print with `depth_carets` (`^`) for exact round-trip!
 #[allow(clippy::too_many_arguments)]
@@ -3337,44 +3480,16 @@ fn fmt_term_shifted(
     depth_carets: &str,
     out: &mut String,
 ) {
-    match term {
-        Term::DataTy { name, args } => {
-            let rel_name = if name == &own_path.to_dotted() {
-                ".".to_string()
-            } else {
-                format!("{depth_carets}{name}")
-            };
-            if args.is_empty() {
-                out.push_str(&rel_name);
-            } else {
-                out.push_str(&format!("(:Data {rel_name}"));
-                for a in args {
-                    out.push(' ');
-                    fmt_term_shifted(
-                        a,
-                        locals,
-                        impl_deps,
-                        prior_impl_deps,
-                        known_slots,
-                        known_data,
-                        own_path,
-                        depth_carets,
-                        out,
-                    );
-                }
-                out.push(')');
-            }
-        }
-        _ => fmt_term(
-            term,
-            locals,
-            impl_deps,
-            prior_impl_deps,
-            known_slots,
-            known_data,
-            out,
-        ),
-    }
+    let shifted = relativize_term_for_print(term, own_path, depth_carets);
+    fmt_term(
+        &shifted,
+        locals,
+        impl_deps,
+        prior_impl_deps,
+        known_slots,
+        known_data,
+        out,
+    );
 }
 
 /// Render an entire `ResolvedObject` into lossless canonical S-expression source (`glam view --src`).
@@ -3596,16 +3711,49 @@ fn parse_u64_expr(s: &Sexpr) -> Result<u64, SexprError> {
 
 fn parse_signed_or_unsigned(s: &Sexpr, k: IntKind) -> Result<u64, SexprError> {
     let a = expect_atom(s, "integer literal")?;
+    let bits = k.bits();
     if let Some(rest) = a.strip_prefix('-') {
+        if !k.is_signed() {
+            return Err(SexprError::elab(format!(
+                "negative literal '{a}' is out of range for unsigned {}",
+                k.name()
+            )));
+        }
         let mag = parse_u64_str(rest)?;
+        let max_neg_mag: u64 = 1u64 << (bits - 1);
+        if mag > max_neg_mag {
+            return Err(SexprError::elab(format!(
+                "signed literal '{a}' out of range for {}",
+                k.name()
+            )));
+        }
         let neg = (mag as i128).wrapping_neg() as u64;
         Ok(k.normalize(neg))
     } else {
-        Ok(k.normalize(parse_u64_str(a)?))
+        let val = parse_u64_str(a)?;
+        let max_pos: u64 = if k.is_signed() {
+            (1u64 << (bits - 1)) - 1
+        } else if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        if val > max_pos {
+            return Err(SexprError::elab(format!(
+                "integer literal '{a}' out of range for {} (max {max_pos})",
+                k.name()
+            )));
+        }
+        Ok(k.normalize(val))
     }
 }
 
-fn try_parse_int_atom(a: &str) -> Option<Term> {
+fn try_parse_int_atom(a: &str) -> Result<Option<Term>, SexprError> {
+    let looks_numeric = a.starts_with(|c: char| c.is_ascii_digit())
+        || (a.starts_with('-') && a.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    if !looks_numeric {
+        return Ok(None);
+    }
     for (suffix, kind) in [
         ("u64", IntKind::U64),
         ("u32", IntKind::U32),
@@ -3618,17 +3766,13 @@ fn try_parse_int_atom(a: &str) -> Option<Term> {
     ] {
         if let Some(stem) = a.strip_suffix(suffix)
             && !stem.is_empty()
-            && let Ok(v) = parse_signed_or_unsigned(&Sexpr::Atom(stem.to_string()), kind)
         {
-            return Some(Term::IntVal(kind, v));
+            let v = parse_signed_or_unsigned(&Sexpr::Atom(stem.to_string()), kind)?;
+            return Ok(Some(Term::IntVal(kind, v)));
         }
     }
-    if a.starts_with(|c: char| c.is_ascii_digit())
-        && let Ok(v) = parse_u64_str(a)
-    {
-        return Some(Term::u64_val(v));
-    }
-    None
+    let v = parse_u64_str(a)?;
+    Ok(Some(Term::u64_val(v)))
 }
 
 fn parse_arith_op(s: &str) -> Option<ArithOp> {
