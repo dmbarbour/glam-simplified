@@ -679,7 +679,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     // AND lower `(:proj expr field)` on nominal `:opaque`/`:linear`/`:unique` `:struct`s!
     crate::infer::synthesize_object_implicits(
         &mut lowered_terms,
-        &lowered_abstracts,
+        &mut lowered_abstracts,
         &lowered_data,
         &lowered_structs,
         &type_aliases,

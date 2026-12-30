@@ -65,7 +65,8 @@ impl WireWriter {
 
     #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) -> &mut Self {
-        self.write_u32(bytes.len() as u32);
+        let len = u32::try_from(bytes.len()).expect("wire byte slice exceeds u32::MAX");
+        self.write_u32(len);
         self.buf.extend_from_slice(bytes);
         self
     }

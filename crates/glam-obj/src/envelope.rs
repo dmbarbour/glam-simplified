@@ -84,7 +84,13 @@ pub fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, ObjError> {
     let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
     let mut segs = Vec::with_capacity(len.min(128));
     for _ in 0..len {
-        segs.push(r.read_str().map_err(ObjError::WireDecode)?);
+        let seg = r.read_str().map_err(ObjError::WireDecode)?;
+        if seg.is_empty() {
+            return Err(ObjError::EnvelopeDecode(
+                "SlotPath segment must be non-empty".into(),
+            ));
+        }
+        segs.push(seg);
     }
     Ok(SlotPath(segs))
 }
@@ -1585,5 +1591,50 @@ pub fn unpack_spec_envelope(env: &CasEnvelope) -> Result<SpecNode, ObjError> {
             r.remaining(),
         )));
     }
-    Ok(SpecNode { parents, clauses })
+    let spec = SpecNode { parents, clauses };
+    // Reject non-canonical envelopes with unused or duplicate `env.refs` entries (AUD-055a).
+    let mut expected_refs = RefTable::default();
+    collect_spec_refs_in_order(&spec, &mut expected_refs);
+    if expected_refs.into_refs() != env.refs {
+        return Err(ObjError::EnvelopeDecode(
+            "non-canonical Spec envelope: refs table does not match referenced SpecHashes".into(),
+        ));
+    }
+    Ok(spec)
+}
+
+fn collect_delta_refs_in_order(delta: &SpecDelta, refs: &mut RefTable) {
+    for p in &delta.add_parents {
+        if let ParentEdge::Static { spec, .. } = p {
+            refs.intern(spec.as_content_hash().clone());
+        }
+    }
+    for rp in &delta.remove_parents {
+        refs.intern(rp.as_content_hash().clone());
+    }
+    if let Some(ps) = &delta.replace_parents {
+        for p in ps {
+            if let ParentEdge::Static { spec, .. } = p {
+                refs.intern(spec.as_content_hash().clone());
+            }
+        }
+    }
+    for c in &delta.clauses {
+        if let ClauseKind::Extend(sub) = &c.kind {
+            collect_delta_refs_in_order(sub, refs);
+        }
+    }
+}
+
+fn collect_spec_refs_in_order(spec: &SpecNode, refs: &mut RefTable) {
+    for p in &spec.parents {
+        if let ParentEdge::Static { spec, .. } = p {
+            refs.intern(spec.as_content_hash().clone());
+        }
+    }
+    for c in &spec.clauses {
+        if let ClauseKind::Extend(sub) = &c.kind {
+            collect_delta_refs_in_order(sub, refs);
+        }
+    }
 }
