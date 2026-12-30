@@ -70,8 +70,7 @@ All auxiliary metadata attached to any object or slot lives under the reserved `
 - `<slot>.META.tactic.<name>`
 - `<slot>.META.mutant.<name>`: `(:mutant [(:expect-qtt) | (:expect-proof <slot>...) | (:expect-vc <slot> "<vc-name>")] <delta>...)`
 
-**Top-level non-metadata entrypoints (Phase 4.5 cleanup):**
-- Current code temporarily places the default extraction output at `META.out` (`:Dir`/`:Bytes`) and user profile settings under `META.user.*`.
-- Planned Phase 4.5 convention separates primary top-level targets from metadata:
-  - **`asm.result`** — default assembly output (`:Dir`/`:Bytes`) for `glam extract` (overridable via `--target <slot>`).
+**Top-level non-metadata entrypoints:**
+- Primary top-level targets live outside `META`:
+  - **`asm.result`** — default assembly output (`:Dir`/`:Bytes`) for `glam extract` (overridable via `--target <slot>` / `-t <slot>`).
   - **`conf.*`** — top-level namespace for user/host configuration objects (`conf.cli.<macro>`, `conf.view.*`, `conf.shell.*`, `conf.solver.*`, `conf.accel.*`), keeping extensions collision-free without mislabeling configuration as metadata.

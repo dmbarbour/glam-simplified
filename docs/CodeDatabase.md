@@ -48,9 +48,9 @@ Five immutable node kinds + derived memo cache:
     - **Now**: `glam extract -p <project> -o ./out` materializes a pure, reproducible Merkle `Dir` snapshot (binaries + verified proof sidecars).
     - **Later**: `glam fuse -p <project> ./mnt` mounts a live lazy FUSE filesystem over the project (including optional editable projections wired back into transactional draft edits).
 - **Two Explicit Evaluation Contexts (`<user>` + `<project>` composition) & Multi-Layer CLI Flavors**:
-  - **Pure Assembly Context (`<project>/<ref>`)**: Used by `check`, `verify`, `extract`, `export`, and hashing. Strictly pure—never reads the user profile, guaranteeing bit-for-bit reproducible artifacts.
-  - **Interactive/Tooling Context (`Compose(project, <user>/head)`)**: Used by `view`, `serve`, `shell`, and custom CLI macros (`glam :<macro>`). Selected via `-u`/`--user <NAME>` > `$GLAM_USER` > default `user`; `<user>/head` is an ordinary versioned object in `$GLAM_HOME` (currently using `META.user.{cli,view,shell}.*`; migrating in Phase 4.5 to a dedicated `conf.*` namespace alongside `asm.result` for default extraction), disabled cleanly via `--pure` / `--no-user`.
-  - **Uniform Composable Multi-Layer CLI Flavors (Phase 4.5)**: Both `-p <spec>` (assembly layers) and `-u <spec>` (configuration layers) accept the exact same uniform specifier grammar—no separate asymmetric `-e` flag needed:
+  - **Pure Assembly Context (`<project>/<ref>`)**: Used by `check`, `verify`, `extract` (default slot `asm.result`, overridable via `--target <slot>`), `export`, and hashing. Strictly pure—never reads the user profile, guaranteeing bit-for-bit reproducible artifacts.
+  - **Interactive/Tooling Context (`Compose(project, <user>/head)`)**: Used by `view`, `serve`, `shell`, and custom CLI macros (`glam :<macro>`). Selected via `-u`/`--user <SPEC>` > `$GLAM_USER` > default `user`; `<user>/head` is an ordinary versioned object in `$GLAM_HOME` using the dedicated `conf.*` namespace (`conf.cli.<macro>`, `conf.view.*`, `conf.shell.*`), disabled cleanly via `--pure` / `--no-user`.
+  - **Uniform Composable Multi-Layer CLI Flavors**: Both `-p <spec>` (assembly layers) and `-u <spec>` (configuration layers) accept the exact same uniform specifier grammar—no separate asymmetric `-e` flag needed:
     1. Local ref: `<project>` or `<project>/<ref>`
     2. Content hash: `@<64-hex>`, `@<alg>:<hex>`, or `@b3:<hex>`
     3. Remote ref URL: `http://...` / `https://...` (e.g., `https://.../v1/refs/<proj>/<ref>`)

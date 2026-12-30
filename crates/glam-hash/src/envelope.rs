@@ -40,7 +40,7 @@ impl HashAlg {
 
     pub fn from_name(name: &str) -> Result<Self, HashError> {
         match name {
-            "blake3-256" | "blake3" => Ok(Self::Blake3_256),
+            "blake3-256" | "blake3" | "b3" => Ok(Self::Blake3_256),
             _ => Err(HashError::UnknownHashAlgName(name.to_string())),
         }
     }

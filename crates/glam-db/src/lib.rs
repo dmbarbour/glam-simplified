@@ -114,7 +114,7 @@ mod tests {
         assert!(stats.proof_certs_verified.entries >= 8);
         assert_eq!(stats.proof_certs_unverified.entries, 0);
 
-        // Pure extraction writes pure-glam `META.out` (`bin/rv64_probe.bin`) + PCC `bin/fn_log_add` + `proofs/*`.
+        // Pure extraction writes pure-glam `asm.result` (`bin/rv64_probe.bin`) + PCC `bin/fn_log_add` + `proofs/*`.
         let out_dir = home.join("extracted");
         let (_, files) = db2
             .extract_pure_artifacts(&c16, "main", &out_dir)
@@ -638,7 +638,7 @@ mod tests {
               (:introduce code.META.tactic.hoare : :Str = "symbolic-bv64-x86")
               (:introduce code.META.mutant.bad_align : :Str = "(:override abi.stack_align = 12)")
               (:introduce code.META.mutant.wrong_type : :Str = "(:override abi.stack_align = :true)")
-              (:introduce META.out : :Dir =
+              (:introduce asm.result : :Dir =
                 (:dir_insert_blob :dir_empty "exit42.bin" code.bytes)))
             "#,
         )

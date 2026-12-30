@@ -115,7 +115,7 @@ impl HttpResponse {
 pub fn serve_forever(
     home: PathBuf,
     bind_addr: &str,
-    user_profile: String,
+    user_specs: Vec<String>,
     pure: bool,
 ) -> Result<(), String> {
     let listener =
@@ -124,8 +124,9 @@ pub fn serve_forever(
         .local_addr()
         .map_err(|e| format!("local_addr error: {e}"))?;
     eprintln!(
-        "glam serve listening on http://{local} (home={}, user={user_profile})",
-        home.display()
+        "glam serve listening on http://{local} (home={}, user={})",
+        home.display(),
+        user_specs.join(" + ")
     );
     eprintln!("  UI:   http://{local}/   http://{local}/cache");
     eprintln!("  API:  http://{local}/v1/projects   /v1/refs/<proj>/<ref>   /v1/cas/<alg>/<hex>");
@@ -135,7 +136,7 @@ pub fn serve_forever(
             continue;
         };
         let home_clone = home.clone();
-        let user_clone = user_profile.clone();
+        let user_clone = user_specs.clone();
         thread::spawn(move || {
             let _ = handle_connection(stream, &home_clone, &user_clone, pure);
         });
@@ -146,14 +147,14 @@ pub fn serve_forever(
 pub fn handle_connection(
     mut stream: TcpStream,
     home: &PathBuf,
-    user_profile: &str,
+    user_specs: &[String],
     pure: bool,
 ) -> std::io::Result<()> {
     let Some(req) = parse_request(&stream)? else {
         return Ok(());
     };
     let resp = match GlamDb::open(home) {
-        Ok(db) => handle_request(&db, &req, user_profile, pure),
+        Ok(db) => handle_request(&db, &req, user_specs, pure),
         Err(e) => HttpResponse::err(500, "Internal Server Error", &e.to_string()),
     };
     resp.write_to(&mut stream)
@@ -194,7 +195,7 @@ fn parse_request(stream: &TcpStream) -> std::io::Result<Option<HttpRequest>> {
 pub fn handle_request(
     db: &GlamDb,
     req: &HttpRequest,
-    user_profile: &str,
+    user_specs: &[String],
     pure: bool,
 ) -> HttpResponse {
     if req.method != "GET" && req.method != "HEAD" {
@@ -203,19 +204,19 @@ pub fn handle_request(
 
     let path = req.path.as_str();
     if path == "/" {
-        return render_index_html(db, user_profile, pure);
+        return render_index_html(db, user_specs, pure);
     }
     if path == "/cache" {
-        return render_cache_html(db, user_profile, pure);
+        return render_cache_html(db, user_specs, pure);
     }
     if let Some(rest) = path.strip_prefix("/p/") {
         if let Some((proj, ref_name)) = rest.split_once('/') {
-            return render_project_html(db, proj, ref_name, user_profile, pure);
+            return render_project_html(db, proj, ref_name, user_specs, pure);
         }
-        return render_project_html(db, rest, "head", user_profile, pure);
+        return render_project_html(db, rest, "head", user_specs, pure);
     }
     if path == "/v1/projects" {
-        return api_v1_projects(db, user_profile);
+        return api_v1_projects(db, user_specs);
     }
     if let Some(rest) = path.strip_prefix("/v1/refs/") {
         if let Some((proj, ref_name)) = rest.split_once('/') {
@@ -238,18 +239,13 @@ pub fn handle_request(
     HttpResponse::err(404, "Not Found", path)
 }
 
-fn user_theme_css(db: &GlamDb, user_profile: &str, pure: bool) -> &'static str {
-    let dark = if pure {
-        false
-    } else {
-        db.get_ref(user_profile, "head")
-            .ok()
-            .flatten()
-            .and_then(|r| db.resolve_commit(&r.commit_hash).ok())
-            .and_then(|obj| eval_str_slot(&obj, &SlotPath::new(["META", "user", "view", "theme"])))
-            .map(|s| s == "dark")
-            .unwrap_or(false)
-    };
+fn user_theme_css(db: &GlamDb, user_specs: &[String], pure: bool) -> &'static str {
+    let dark = crate::layers::resolve_user_config(db, user_specs, pure, false)
+        .ok()
+        .flatten()
+        .and_then(|(_, obj)| eval_str_slot(&obj, &SlotPath::new(["conf", "view", "theme"])))
+        .map(|s| s == "dark")
+        .unwrap_or(false);
     if dark {
         "body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#11161d;color:#e6edf3;max-width:980px;margin:24px auto;padding:0 16px;line-height:1.5}a{color:#58a6ff}table{border-collapse:collapse;width:100%;margin:12px 0}th,td{border:1px solid #30363d;padding:6px 10px;text-align:left}th{background:#161b22}code{background:#161b22;padding:2px 5px;border-radius:4px}iframe{width:100%;min-height:200px;border:1px solid #30363d;background:#fff;border-radius:6px}"
     } else {
@@ -257,12 +253,12 @@ fn user_theme_css(db: &GlamDb, user_profile: &str, pure: bool) -> &'static str {
     }
 }
 
-fn render_index_html(db: &GlamDb, user_profile: &str, pure: bool) -> HttpResponse {
+fn render_index_html(db: &GlamDb, user_specs: &[String], pure: bool) -> HttpResponse {
     let refs = match db.list_refs(None) {
         Ok(r) => r,
         Err(e) => return HttpResponse::err(500, "Internal Server Error", &e.to_string()),
     };
-    let css = user_theme_css(db, user_profile, pure);
+    let css = user_theme_css(db, user_specs, pure);
     let mut rows = String::new();
     for r in &refs {
         rows.push_str(&format!(
@@ -291,7 +287,7 @@ fn render_project_html(
     db: &GlamDb,
     project: &str,
     ref_name: &str,
-    user_profile: &str,
+    user_specs: &[String],
     pure: bool,
 ) -> HttpResponse {
     let Some(entry) = db.get_ref(project, ref_name).ok().flatten() else {
@@ -305,7 +301,7 @@ fn render_project_html(
         Ok(o) => o,
         Err(e) => return HttpResponse::err(500, "Internal Server Error", &e.to_string()),
     };
-    let css = user_theme_css(db, user_profile, pure);
+    let css = user_theme_css(db, user_specs, pure);
 
     let summary = get_str(&obj, &["META", "doc", "summary"]).unwrap_or_default();
     let tags = get_str(&obj, &["META", "doc", "tags"]).unwrap_or_default();
@@ -380,12 +376,12 @@ fn render_project_html(
     HttpResponse::ok_html(html)
 }
 
-fn render_cache_html(db: &GlamDb, user_profile: &str, pure: bool) -> HttpResponse {
+fn render_cache_html(db: &GlamDb, user_specs: &[String], pure: bool) -> HttpResponse {
     let stats = match db.cache_stats() {
         Ok(s) => s,
         Err(e) => return HttpResponse::err(500, "Internal Server Error", &e.to_string()),
     };
-    let css = user_theme_css(db, user_profile, pure);
+    let css = user_theme_css(db, user_specs, pure);
     let mut proj_rows = String::new();
     for p in &stats.by_project {
         proj_rows.push_str(&format!(
@@ -442,14 +438,14 @@ fn render_cache_html(db: &GlamDb, user_profile: &str, pure: bool) -> HttpRespons
     HttpResponse::ok_html(html)
 }
 
-fn api_v1_projects(db: &GlamDb, user_profile: &str) -> HttpResponse {
+fn api_v1_projects(db: &GlamDb, user_specs: &[String]) -> HttpResponse {
     let refs = match db.list_refs(None) {
         Ok(r) => r,
         Err(e) => return HttpResponse::err(500, "Internal Server Error", &e.to_string()),
     };
     let mut items = Vec::new();
     for r in refs {
-        if r.project == "user" || r.project == user_profile {
+        if r.project == "user" || user_specs.iter().any(|u| u == &r.project) {
             continue;
         }
         items.push(format!(
