@@ -23,17 +23,31 @@ use rustsat_cadical::{CaDiCaL, CaDiCaLClause, ClauseId, TraceProof};
 /// - `num_orig + 1, ...` -> strictly increasing derived clause IDs
 struct LratCollector {
     current_orig_canon_id: Arc<AtomicU64>,
+    num_orig: u64,
     next_derived_id: u64,
     id_map: HashMap<i64, u64>,
+    orig_by_lits: HashMap<Vec<i32>, u64>,
+    unmapped_hints: usize,
     steps: Vec<LratStep>,
 }
 
 impl LratCollector {
-    fn new(num_orig_clauses: usize, current_orig_canon_id: Arc<AtomicU64>) -> Self {
+    fn new(cnf: &CnfFormula, current_orig_canon_id: Arc<AtomicU64>) -> Self {
+        let num_orig = cnf.clauses.len() as u64;
+        let mut orig_by_lits = HashMap::with_capacity(cnf.clauses.len());
+        for (idx, cl) in cnf.clauses.iter().enumerate() {
+            let mut key = cl.clone();
+            key.sort_unstable();
+            key.dedup();
+            orig_by_lits.entry(key).or_insert((idx as u64) + 1);
+        }
         Self {
             current_orig_canon_id,
-            next_derived_id: (num_orig_clauses as u64) + 1,
-            id_map: HashMap::with_capacity(num_orig_clauses * 2),
+            num_orig,
+            next_derived_id: num_orig + 1,
+            id_map: HashMap::with_capacity(cnf.clauses.len() * 2),
+            orig_by_lits,
+            unmapped_hints: 0,
             steps: Vec::new(),
         }
     }
@@ -54,12 +68,22 @@ impl TraceProof for LratCollector {
         &mut self,
         id: ClauseId,
         _redundant: bool,
-        _clause: &CaDiCaLClause,
+        clause: &CaDiCaLClause,
         restored: bool,
     ) {
-        if !restored && id.0 > 0 {
+        if id.0 <= 0 {
+            return;
+        }
+        if !restored {
             let canon = self.current_orig_canon_id.load(Ordering::Relaxed);
             if canon > 0 {
+                self.id_map.insert(id.0, canon);
+            }
+        } else if !self.id_map.contains_key(&id.0) {
+            let mut key: Vec<i32> = clause.iter().map(Lit::to_ipasir).collect();
+            key.sort_unstable();
+            key.dedup();
+            if let Some(&canon) = self.orig_by_lits.get(&key) {
                 self.id_map.insert(id.0, canon);
             }
         }
@@ -78,10 +102,17 @@ impl TraceProof for LratCollector {
             self.id_map.insert(id.0, canon);
         }
         let lits: Vec<i32> = clause.iter().map(Lit::to_ipasir).collect();
-        let hints: Vec<i64> = antecedents
-            .iter()
-            .filter_map(|&c| self.map_hint(c))
-            .collect();
+        let mut has_unmapped_hint = false;
+        let mut hints = Vec::with_capacity(antecedents.len());
+        for &c in antecedents {
+            match self.map_hint(c) {
+                Some(h) => hints.push(h),
+                None => has_unmapped_hint = true,
+            }
+        }
+        if has_unmapped_hint {
+            self.unmapped_hints += 1;
+        }
         self.steps.push(LratStep::Add {
             id: canon,
             lits,
@@ -90,8 +121,10 @@ impl TraceProof for LratCollector {
     }
 
     fn delete_clause(&mut self, id: ClauseId, _redundant: bool, _clause: &CaDiCaLClause) {
+        // Keep original clauses live so any subsequent `restored == true` reference stays valid.
         if id.0 > 0
             && let Some(&canon) = self.id_map.get(&id.0)
+            && canon > self.num_orig
         {
             self.steps.push(LratStep::Delete { ids: vec![canon] });
         }
@@ -112,12 +145,12 @@ impl SatDiscoveryBackend for CaDiCaLSatBackend {
         let _ = solver.set_option("lrat", 1);
 
         let cur_orig = Arc::new(AtomicU64::new(0));
-        let collector = LratCollector::new(cnf.clauses.len(), Arc::clone(&cur_orig));
+        let collector = LratCollector::new(cnf, Arc::clone(&cur_orig));
         let handle = solver.connect_proof_tracer(collector, true);
 
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         solver.attach_terminator(move || {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 ControlSignal::Terminate
             } else {
                 ControlSignal::Continue
@@ -176,9 +209,20 @@ impl SatDiscoveryBackend for CaDiCaLSatBackend {
                 }
                 SatDiscoveryResult::Sat { model }
             }
-            SolverResult::Unsat => SatDiscoveryResult::Unsat {
-                lrat: trim_rup_lrat(cnf.clauses.len() as u64, collector.steps),
-            },
+            SolverResult::Unsat => {
+                if collector.unmapped_hints > 0 {
+                    SatDiscoveryResult::Unknown {
+                        reason: format!(
+                            "cadical proof tracer observed {} unmapped antecedent hint(s)",
+                            collector.unmapped_hints
+                        ),
+                    }
+                } else {
+                    SatDiscoveryResult::Unsat {
+                        lrat: trim_rup_lrat(cnf.clauses.len() as u64, collector.steps),
+                    }
+                }
+            }
             SolverResult::Interrupted => SatDiscoveryResult::Unknown {
                 reason: format!("timed out after {} ms", timeout.as_millis()),
             },
@@ -226,23 +270,27 @@ fn trim_rup_lrat(num_orig: u64, steps: Vec<LratStep>) -> LratProof {
     let mut remap: HashMap<u64, u64> = HashMap::with_capacity(needed.len());
     let mut next_id = num_orig + 1;
     let mut trimmed = Vec::with_capacity(needed.len());
-    for step in steps.into_iter().take(empty_pos + 1) {
+    for step in steps.iter().take(empty_pos + 1) {
         if let LratStep::Add { id, lits, hints } = step
-            && needed.contains(&id)
+            && needed.contains(id)
         {
             let new_id = next_id;
             next_id += 1;
-            remap.insert(id, new_id);
-            let new_hints: Vec<i64> = hints
-                .into_iter()
-                .map(|h| {
-                    let hu = h as u64;
-                    if hu <= num_orig { h } else { remap[&hu] as i64 }
-                })
-                .collect();
+            remap.insert(*id, new_id);
+            let mut new_hints = Vec::with_capacity(hints.len());
+            for &h in hints {
+                let hu = h as u64;
+                if hu <= num_orig {
+                    new_hints.push(h);
+                } else if let Some(&mapped) = remap.get(&hu) {
+                    new_hints.push(mapped as i64);
+                } else {
+                    return LratProof { steps };
+                }
+            }
             trimmed.push(LratStep::Add {
                 id: new_id,
-                lits,
+                lits: lits.clone(),
                 hints: new_hints,
             });
         }

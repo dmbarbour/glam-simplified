@@ -8,11 +8,31 @@
 //! 2. **Differential Test Oracle**: Cross-checks our zero-dep `QF_ABV` bit-blaster against
 //!    `z3` and `cvc5` across randomized and stress-test formulas.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use glam_verify::{ExternalSmtEscalation, ProofCertificate, VerificationCondition, VerifyOutcome};
+
+/// Hard cap on captured stdout/stderr bytes from an external SMT solver subprocess.
+const MAX_EXTERNAL_SMT_CAPTURE: usize = 16 * 1024 * 1024;
+
+/// Drain `reader` completely (preventing pipe-buffer deadlocks) while keeping at most `cap` bytes.
+fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Result<Vec<u8>, std::io::Error> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if out.len() < cap {
+            let take = (cap - out.len()).min(n);
+            out.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok(out)
+}
 
 /// Supported external SMT-LIB2 subprocess binaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,19 +94,23 @@ impl ExternalSmtRunner {
     }
 
     /// Run an arbitrary SMT-LIB2 query with a hard timeout and return `(status_line, full_stdout)`.
+    ///
+    /// Drains `stdin`, `stdout`, and `stderr` concurrently on dedicated threads so queries or
+    /// models exceeding the OS 64 KiB pipe buffer never deadlock, enforces checked wall-clock
+    /// timeouts, and rejects non-zero exit statuses or `(error ...)` solver responses.
     pub fn query_raw(&self, smt2: &str, timeout: Duration) -> Result<(String, String), String> {
-        let timeout_ms = timeout.as_millis().max(1);
+        let timeout_ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
         let mut cmd = Command::new(self.kind.binary_name());
         match self.kind {
             ExternalSmtKind::Z3 => {
-                cmd.arg("-in")
-                    .arg("-smt2")
-                    .arg(format!("-T:{}", (timeout_ms.div_ceil(1000)).max(1)));
+                let secs = (timeout_ms.div_ceil(1000)).clamp(1, 3600);
+                cmd.arg("-in").arg("-smt2").arg(format!("-T:{secs}"));
             }
             ExternalSmtKind::Cvc5 => {
+                let tlimit = timeout_ms.min(3_600_000);
                 cmd.arg("--lang")
                     .arg("smt2")
-                    .arg(format!("--tlimit={timeout_ms}"));
+                    .arg(format!("--tlimit={tlimit}"));
             }
         }
         let mut child = cmd
@@ -96,21 +120,42 @@ impl ExternalSmtRunner {
             .spawn()
             .map_err(|e| format!("failed to spawn {}: {e}", self.kind.binary_name()))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(smt2.as_bytes())
-                .map_err(|e| format!("failed writing SMT2 stdin: {e}"))?;
-        }
+        // Drain stdout & stderr concurrently while streaming stdin to prevent 64 KiB pipe deadlocks.
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("failed taking stdout for {}", self.kind.binary_name()))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| format!("failed taking stderr for {}", self.kind.binary_name()))?;
+        let stdin_pipe = child.stdin.take();
 
-        // Enforce strict wall-clock timeout in case solver ignores soft flags.
-        let deadline = Instant::now() + timeout + Duration::from_millis(250);
-        loop {
+        let stdout_thread =
+            std::thread::spawn(move || drain_bounded(stdout_pipe, MAX_EXTERNAL_SMT_CAPTURE));
+        let stderr_thread = std::thread::spawn(move || drain_bounded(stderr_pipe, 256 * 1024));
+        let input_bytes = smt2.as_bytes().to_vec();
+        let stdin_thread = std::thread::spawn(move || -> Result<(), std::io::Error> {
+            if let Some(mut stdin) = stdin_pipe {
+                stdin.write_all(&input_bytes)?;
+            }
+            Ok(())
+        });
+
+        // Enforce strict wall-clock timeout without panicking on `Duration::MAX`.
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .and_then(|d| d.checked_add(Duration::from_millis(250)));
+        let exit_status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(st)) => break st,
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = stdout_thread.join();
+                        let _ = stderr_thread.join();
+                        let _ = stdin_thread.join();
                         return Err(format!(
                             "{} timed out after {} ms",
                             self.kind.binary_name(),
@@ -119,15 +164,46 @@ impl ExternalSmtRunner {
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(e) => return Err(format!("wait failed: {e}")),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    let _ = stdin_thread.join();
+                    return Err(format!("wait failed: {e}"));
+                }
             }
-        }
+        };
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed collecting output: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let _ = stdin_thread.join();
+        let stdout_bytes = stdout_thread
+            .join()
+            .map_err(|_| "stdout reader thread panicked".to_string())?
+            .map_err(|e| format!("failed reading stdout: {e}"))?;
+        let stderr_bytes = stderr_thread
+            .join()
+            .map_err(|_| "stderr reader thread panicked".to_string())?
+            .map_err(|e| format!("failed reading stderr: {e}"))?;
+
+        let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+        if let Some(err_line) = stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("(error"))
+        {
+            return Err(format!(
+                "{} reported SMT2 error: {err_line}",
+                self.kind.binary_name()
+            ));
+        }
+        if !exit_status.success() {
+            return Err(format!(
+                "{} exited with status {exit_status} (stderr: {})",
+                self.kind.binary_name(),
+                stderr.trim()
+            ));
+        }
         let status = stdout
             .lines()
             .map(str::trim)
@@ -144,13 +220,10 @@ impl ExternalSmtRunner {
         Ok((status, stdout))
     }
 
-    /// Solve a `VerificationCondition` via external SMT-LIB2, requesting a counterexample model on `sat`.
+    /// Solve a `VerificationCondition` via external SMT-LIB2, requesting a counterexample model only on `sat`.
     pub fn solve_vc(&self, vc: &VerificationCondition, timeout: Duration) -> VerifyOutcome {
-        let mut smt2 = String::from("(set-option :produce-models true)\n");
-        smt2.push_str(&vc.to_smt2_query());
-        smt2.push_str("(get-model)\n");
-
-        match self.query_raw(&smt2, timeout) {
+        let query = vc.to_smt2_query();
+        match self.query_raw(&query, timeout) {
             Ok((status, _stdout)) if status == "unsat" => VerifyOutcome::Valid(ProofCertificate {
                 goal_hash: vc.goal_hash(),
                 backend: format!(
@@ -164,15 +237,22 @@ impl ExternalSmtRunner {
                     vc.goal_hash()
                 ),
             }),
-            Ok((status, stdout)) if status == "sat" => {
-                let model_snippet: String = stdout
-                    .lines()
-                    .skip(1)
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(12)
-                    .collect::<Vec<_>>()
-                    .join(" ");
+            Ok((status, _stdout)) if status == "sat" => {
+                // Best-effort model query ONLY after `sat` so `unsat` exits cleanly with status 0.
+                let mut model_smt2 = String::from("(set-option :produce-models true)\n");
+                model_smt2.push_str(&query);
+                model_smt2.push_str("(get-model)\n");
+                let model_snippet = match self.query_raw(&model_smt2, timeout) {
+                    Ok((_, stdout)) => stdout
+                        .lines()
+                        .skip(1)
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(12)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    Err(_) => String::new(),
+                };
                 VerifyOutcome::Refuted {
                     vc_name: vc.name.clone(),
                     reason: format!(

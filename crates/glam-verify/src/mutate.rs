@@ -21,6 +21,9 @@ pub enum MutantOutcome {
     /// Bounded: mutant exceeded `per_mutant_timeout` (e.g., mutated infinite loop)
     /// and was cleanly isolated without hanging the gate.
     TimedOut { limit_ms: u64 },
+    /// Bad: the mutant harness panicked instead of cleanly catching the mutation.
+    /// Never cached and never counted as a valid kill!
+    Panicked { message: String },
 }
 
 /// One registered mutation test case targeting a named law.
@@ -84,14 +87,22 @@ pub struct MutationReport {
     pub killed: usize,
     pub survived: usize,
     pub timed_out: usize,
+    pub panicked: usize,
     pub cached: usize,
     pub elapsed_ms: f64,
 }
 
 impl MutationReport {
-    /// Suite passes iff zero mutants survived (every mutation was either killed or bounded).
+    /// Suite passes iff zero mutants survived and zero harnesses panicked
+    /// (every mutation was either cleanly killed or bounded by timeout).
     pub fn all_caught(&self) -> bool {
-        self.survived == 0
+        self.survived == 0 && self.panicked == 0
+    }
+
+    /// Strict pass criterion: every mutant was explicitly killed (zero survived,
+    /// zero panicked, zero timed out).
+    pub fn all_killed_strict(&self) -> bool {
+        self.survived == 0 && self.panicked == 0 && self.timed_out == 0
     }
 }
 
@@ -136,9 +147,16 @@ pub fn run_law_mutations(
                 let outcome = match out {
                     Ok(Ok(())) => MutantOutcome::Survived,
                     Ok(Err(reason)) => MutantOutcome::Killed { reason },
-                    Err(_) => MutantOutcome::Killed {
-                        reason: "mutant triggered assertion/panic".into(),
-                    },
+                    Err(payload) => {
+                        let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "mutant harness panicked".to_string()
+                        };
+                        MutantOutcome::Panicked { message }
+                    }
                 };
                 let _ = tx.send(outcome);
             });
@@ -151,8 +169,11 @@ pub fn run_law_mutations(
             let remaining = per_mutant_timeout.saturating_sub(started.elapsed());
             let res = match rx.recv_timeout(remaining) {
                 Ok(outcome) => outcome,
-                Err(_) => MutantOutcome::TimedOut {
+                Err(mpsc::RecvTimeoutError::Timeout) => MutantOutcome::TimedOut {
                     limit_ms: per_mutant_timeout.as_millis() as u64,
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => MutantOutcome::Panicked {
+                    message: "mutant worker thread terminated unexpectedly".into(),
                 },
             };
             outcomes[idx] = Some((name, mhash, res, false));
@@ -163,19 +184,24 @@ pub fn run_law_mutations(
     let mut killed = 0;
     let mut survived = 0;
     let mut timed_out = 0;
+    let mut panicked = 0;
     let mut cached = 0;
 
     for slot in outcomes.into_iter().flatten() {
         let (name, mhash, outcome, was_cached) = slot;
         if was_cached {
             cached += 1;
-        } else if !matches!(outcome, MutantOutcome::TimedOut { .. }) {
+        } else if !matches!(
+            outcome,
+            MutantOutcome::TimedOut { .. } | MutantOutcome::Panicked { .. }
+        ) {
             cache.verdicts.insert(mhash, outcome.clone());
         }
         match &outcome {
             MutantOutcome::Killed { .. } => killed += 1,
             MutantOutcome::Survived => survived += 1,
             MutantOutcome::TimedOut { .. } => timed_out += 1,
+            MutantOutcome::Panicked { .. } => panicked += 1,
         }
         results.push((name, outcome));
     }
@@ -185,6 +211,7 @@ pub fn run_law_mutations(
         killed,
         survived,
         timed_out,
+        panicked,
         cached,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }

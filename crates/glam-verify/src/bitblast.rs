@@ -1136,7 +1136,7 @@ pub fn eval_pred_concrete(
             } else if align.is_power_of_two() {
                 eval_expr_concrete(e, env, mem_env) & (*align - 1) == 0
             } else {
-                eval_expr_concrete(e, env, mem_env) % *align == 0
+                eval_expr_concrete(e, env, mem_env).is_multiple_of(*align)
             }
         }
         Pred::Not(p) => !eval_pred_concrete(p, env, mem_env),
