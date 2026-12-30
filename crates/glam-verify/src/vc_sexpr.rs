@@ -1,8 +1,8 @@
-//! Declarative S-expression parser for object-level `*.META.proof.*` verification
-//! obligations (`VC` / `VCSet` / symbolic `hoare-prog`), keeping `glam-verify`
-//! zero-dependency while letting pure-`glam` objects declare arbitrary BV64 Hoare specs!
+//! Legacy `:Str`-based declarative S-expression parser for object-level `*.META.proof.*`
+//! verification obligations (`VC` / `VCSet` / symbolic `hoare-prog`), keeping `glam-verify`
+//! zero-dependency. (Primary path is typed `VCList` data decoded in `vc_value.rs`.)
 //!
-//! Supported forms (evaluated live from `<slot>.META.proof.<name> : Str`):
+//! Supported forms (evaluated live from `<slot>.META.proof.<name> : :Str`):
 //! - `(vc "name" (assume <pred> ...) (goal <pred>))`
 //! - `(vcs (vc ...) ...)`
 //! - `(hoare-prog "name" (align <u64>) (pre <pred> ...) (ops <op> ...) (post <pred> ...))`

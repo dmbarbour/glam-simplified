@@ -1,6 +1,8 @@
-//! `glam-verify` — Dual-level binary verification (symbolic BV64 Hoare VCs,
-//! parallel `VCSet`, hash-cached proof certificates, SMT-LIB2 export, sidecar PCC
-//! artifact packaging, and built-in timeout-guarded law mutation checking).
+//! `glam-verify` — Zero-dependency dual-level binary verification: symbolic `QF_ABV`
+//! Hoare VCs, name-based typed `VCList` decoding (`vc_value`), Ackermannizer + Tseitin
+//! bit-blaster + linear-time LRAT proof checker (`bitblast`/`lrat`), deterministic
+//! parallel `ArgMin` superoptimization (`search`), SMT-LIB2 export, sidecar PCC
+//! artifact packaging, and built-in timeout-guarded law mutation checking.
 
 pub mod bitblast;
 pub mod hoare;

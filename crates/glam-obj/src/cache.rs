@@ -3,9 +3,9 @@
 //!
 //! - Slots depending on a sibling via `ReadDep::Interface` hash only that sibling's
 //!   `InterfaceHash` (opaque body) and achieve `O(1)` cache reuse on body overrides.
-//! - Cooperative `uses_base: true` override layers check and cache **per layer**:
+//! - Cooperative `uses_prior: true` override layers check and cache **per layer**:
 //!   editing a top wrapper reuses all lower layers' cache entries, and overriding a
-//!   base layer's body while preserving its contract reuses opaque wrappers above it!
+//!   prior/lower layer's body while preserving its contract reuses opaque wrappers above it!
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -59,7 +59,7 @@ pub struct CheckReport {
     pub cached_slots: usize,
 }
 
-/// Resolve and incrementally QTT-check all concrete slot layers of `root` (recursing into nested objects).
+/// Resolve and incrementally QTT-check all concrete slot layers of `root`.
 pub fn check_object(
     store: &mut SpecStore,
     cache: &mut CheckCache,

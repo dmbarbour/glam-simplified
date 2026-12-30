@@ -5,7 +5,7 @@
 //! the 5 zero-dependency core crates.
 //!
 //! **Zero-trust guarantee:** Every `UNSAT` proof from CaDiCaL is independently
-//! verified by `glam_verify::verify_lrat` (~150-LOC pure Rust), and every `SAT`
+//! verified by `glam_verify::verify_lrat` (~485 non-test LOC zero-dep pure Rust), and every `SAT`
 //! assignment is verified against exact 64-bit concrete evaluation.
 
 pub mod cadical;

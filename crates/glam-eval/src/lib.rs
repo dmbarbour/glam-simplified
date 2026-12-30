@@ -1,7 +1,7 @@
-//! `glam-eval` — Proven algebraic concurrency (`Monoid`, `CommutativeMonoid`,
-//! `JoinSemilattice`), fast in-place `LinearBuilder` with disjoint `split`,
-//! lock-free parallel `WriteOncePool` & `ArgMin`, lazy Merkle `BlobRope`/`Dir`
-//! output trees, and a direct-style RV64I fragment + branch-relaxation library.
+//! `glam-eval` — Erased multicore QTT `ObjectEvaluator`, proven algebraic concurrency
+//! (`Monoid`, `CommutativeMonoid`, `JoinSemilattice`), fast in-place `LinearBuilder`
+//! with disjoint `split`, lock-free parallel `WriteOncePool` & `ArgMin`, lazy Merkle
+//! `BlobRope`/`Dir` output trees, and a direct-style RV64I fragment + branch-relaxation library.
 
 pub mod algebra;
 pub mod artifact;

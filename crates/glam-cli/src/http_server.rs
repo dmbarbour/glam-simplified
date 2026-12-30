@@ -1,6 +1,6 @@
 //! Zero-dependency stdlib HTTP server (`glam serve`) serving:
 //! - Human Browser UI: `/` (projects), `/p/<project>/<ref>` (sandboxed iframe CSP for
-//!   in-object `view.html` + slots/docs/MRO), `/cache` (cache spend dashboard).
+//!   in-object `META.view.html` + slots/docs/MRO), `/cache` (cache spend dashboard).
 //! - Versioned System API:
 //!   - `GET /v1/projects`
 //!   - `GET /v1/refs/<project>/<ref>` (`ETag` + `If-None-Match` -> `304 Not Modified`)

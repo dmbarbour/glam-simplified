@@ -26,12 +26,12 @@ Separating `refs` from `body` gives three structural wins:
 - **Compact deduplication**: Repeated references inside a node are stored once in `refs` and addressed by compact `RefIdx(u32)` indices.
 
 Five immutable node kinds + derived memo cache:
-1. **`SpecNode`**: Open object specification (`ParentEdge`s, 6-form slot clauses, `SpecDelta` parent edits, cross-mount bindings). **Documentation (`doc.*`) and renderable views (`view.*`) live directly as typed QTT slots on assembly objects**—inheritable, live-computed from `self`, exported automatically, and zero-cost for verification/binary caches because unrelated slots exclude `doc.*`/`view.*` from their read footprints.
+1. **`SpecNode`**: Unified prefix-object specification (`ParentEdge`s, 7-form slot clauses including non-monotonic `remove`/`remove-tree`, open `:data`/`:struct` schemas, `SpecDelta` parent edits, greedy `PathMap` / split `EdgeMap`). **Documentation (`*.META.doc.*`) and renderable views (`*.META.view.*`) live directly as typed QTT slots on assembly objects**—inheritable, live-computed from `final` object slots, exported automatically, and zero-cost for verification/binary caches because unrelated slots exclude `META.doc.*`/`META.view.*` from their read footprints.
 2. **`TermNode`**: Core QTT AST with explicit types, `0`/`1`/`ω` multiplicities, and alpha-normalized de Bruijn hashing.
 3. **`WitnessNode`**: Pinned kernel proof terms, SMT proof traces (LRAT/Alethe), or deterministic search choice traces—keyed by `(GoalHash, CheckerVersion)`, decoupled from binary hashes.
 4. **`ArtifactNode`**: Lazy Merkle `BlobRope` chunks and `DirNode` maps (large `> 64 KB` chunks stored as lock-free loose files under `$GLAM_HOME/blobs/<aa>/<hex>`).
 5. **`CommitNode`**: First-class immutable VCS commit combining a snapshot (`root_spec`), structural patch (`delta: Option<SpecDelta>`), exact read/write footprints (`read_set`, `write_set`), pinned `witnesses`, optional logical `change_id`, and provenance (`parents`, `author`, `message`).
-6. **`FactNode` (Derived Memo Cache)**: Recomputable, evictable cache entries—per-layer QTT typecheck verdicts, `GoalHash` proof certificates (with explicit `VerificationStatus`), law mutation verdicts, cached resolved object summaries, and a derived **Discovery Index** (indexing `doc.*` summaries/tags, slot paths, and contracts for fast search).
+6. **`FactNode` (Derived Memo Cache)**: Recomputable, evictable cache entries—per-layer QTT typecheck verdicts, `GoalHash` proof certificates (with explicit `VerificationStatus`), localized law mutation verdicts, cached resolved object summaries, and a derived **Discovery Index** (indexing `META.doc.*` summaries/tags, slot paths, and contracts for fast search).
 
 #### Two Retention Tiers
 - **Durable Tier (`$GLAM_HOME/durable.sqlite`, WAL)**: `CasEnvelope`s (`Spec`, `Term`, `Witness`, `Commit`), `refs`, `remotes`, and `remote_refs`—never auto-evicted.
@@ -47,9 +47,10 @@ Five immutable node kinds + derived memo cache:
   - When a directory representation is needed:
     - **Now**: `glam extract -p <project> -o ./out` materializes a pure, reproducible Merkle `Dir` snapshot (binaries + verified proof sidecars).
     - **Later**: `glam fuse -p <project> ./mnt` mounts a live lazy FUSE filesystem over the project (including optional editable projections wired back into transactional draft edits).
-- **Two Explicit Evaluation Contexts (`<user>` + `<project>` composition)**:
+- **Two Explicit Evaluation Contexts (`<user>` + `<project>` composition) & Multi-Layer CLI Flavors**:
   - **Pure Assembly Context (`<project>/<ref>`)**: Used by `check`, `verify`, `extract`, `export`, and hashing. Strictly pure—never reads the user profile, guaranteeing bit-for-bit reproducible artifacts.
-  - **Interactive/Tooling Context (`Compose(project, <user>/head)`)**: Used by `view`, `serve`, `shell`, and custom CLI macros (`glam :<macro>`). Selected via `-u`/`--user <NAME>` > `$GLAM_USER` > default `user`; `<user>/head` is an ordinary versioned object in `$GLAM_HOME` defining `user.cli.*`, `user.view.*`, and `user.shell.*` (disabled cleanly via `--pure` / `--no-user`).
+  - **Interactive/Tooling Context (`Compose(project, <user>/head)`)**: Used by `view`, `serve`, `shell`, and custom CLI macros (`glam :<macro>`). Selected via `-u`/`--user <NAME>` > `$GLAM_USER` > default `user`; `<user>/head` is an ordinary versioned object in `$GLAM_HOME` (currently using `META.user.{cli,view,shell}.*`; migrating in Phase 4.5 to a dedicated `conf.*` namespace alongside `asm.result` for default extraction), disabled cleanly via `--pure` / `--no-user`.
+  - **Composable Multi-Layer CLI Flavors (planned Phase 4.5)**: Repeated `-p` (assembly layers, rightmost overrides earlier layers via C3), inline `-e` S-expr deltas, and remote ref URLs (`https://.../v1/refs/...`)—as well as repeated `-u` configuration flavors—compose into an **anonymous ephemeral `SpecNode`** on the fly (e.g., `glam -p rv64-app -p mod-align32 -e '(:override app.exit_code = 7u32)' extract`). Ephemeral composites do not clutter named `refs` and are reclaimable by `glam gc`, while still populating and hitting `cache.sqlite` via their per-layer semantic hashes.
 
 #### Multi-Agent Transactional VCS (CAS DAG + Structural `SpecDelta` Commutation + Read-Set OCC)
 Rather than unchecked headless pointer swaps (which silently clobber concurrent edits) or fragile line-based text merges (which miss semantic interface breakage), `glam` combines:
@@ -65,9 +66,9 @@ Rather than unchecked headless pointer swaps (which silently clobber concurrent 
 
 ### Plane 3: AI & Human Interfaces (CLI, Interactive `glam shell` & `glam serve`)
 
-- **Structured CLI (`glam`)**: `init`, `project`, `draft`, `edit`, `land`, `check`, `verify`, `mutate`, `view`, `query` (`slots`/`mro`/`footprint`/`blast`/`search`), `diff` (semantic classification: doc/view vs. impl vs. interface), `extract`, `export`, `import`, `remote`, `pull`, `cache stats|clear|gc`, `:<macro>`, `shell`, and `serve`.
+- **Structured CLI (`glam`)**: `init`, `project`, `draft`, `edit`, `tx`, `land`, `check`, `eval`, `verify`, `mutate`, `view`, `query` (`slots`/`mro`/`footprint`/`blast`/`search`/`spec-hash`), `diff` (semantic classification: doc/view vs. impl vs. interface), `extract`, `export`, `import`, `remote`, `pull`, `cache stats|clear|gc`, `:<macro>`, `shell`, and `serve`.
 - **Concurrent `glam serve`**: Lightweight zero-dependency stdlib HTTP server reading live `$GLAM_HOME` via SQLite WAL:
-  - **Human Browser UI**: `/` (projects), `/p/<project>/<ref>` (rendered object browser with sandboxed iframe CSP for custom `view.html`), and `/cache` (cache spend dashboard).
+  - **Human Browser UI**: `/` (projects), `/p/<project>/<ref>` (rendered object browser with sandboxed iframe CSP for custom `META.view.html`), and `/cache` (cache spend dashboard).
   - **Versioned System API (`/v1/...`)**:
     - `GET /v1/projects` — discoverable exposed projects & refs.
     - `GET /v1/refs/<project>/<ref>` — resolves a mutable remote ref/tag with `ETag` + `If-None-Match` (`304 Not Modified`) for cheap staleness checks.
@@ -80,7 +81,7 @@ Rather than unchecked headless pointer swaps (which silently clobber concurrent 
 
 - **Implementation-specific storage behind `StorageBackend`**:
   - Primary local backend: **SQLite WAL** (`durable.sqlite` + `cache.sqlite`, `busy_timeout = 5000ms`) for true **multi-process concurrent readers + serialized ACID writers** with zero custom lockfiles, paired with lock-free atomic loose files under `blobs/` for `> 64 KB` binary chunks.
-  - Core crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`) stay zero-dependency; only `glam-db` depends on `rusqlite` (`bundled`).
+  - The 5 core crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`) stay zero-dependency; `glam-solver` isolates `rustsat`/`rustsat-cadical` and `glam-db` isolates `rusqlite` (`bundled`).
 - **Versioned interchange format (`glam-bundle-v1`)**:
   - Streaming, `HashAlg`-tagged, BLAKE3-verified archive carrying `CasEnvelope`s in topological leaf-first order plus optional proof certificates and ref hints.
   - **Verify proofs by default on import**: Eagerly re-verifies imported VCs/certificates (`VerificationStatus::VerifiedLocally`). Explicit opt-ins: `--lazy-proofs` (`UnverifiedCandidate`, checked before use) and `--trust-proofs` (`TrustedExternally`, ready for future PKI-signed CA bundles).

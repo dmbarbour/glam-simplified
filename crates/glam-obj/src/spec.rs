@@ -81,7 +81,7 @@ impl ReadDep {
 
     /// Map a root-relative (`depth == 0`) dependency through an `EdgeMap`:
     /// `final` deps map via `edge_map.refs()`; `prior` deps map via `edge_map.defs()`.
-    /// Dependencies with `depth > 0` escape the mounted spec and climb out of any mount prefix!
+    /// (Callers enforce strict lexical `depth <= raw_prefix.len()` prior to calling `map_edge`.)
     pub fn map_edge(&self, edge_map: &EdgeMap) -> Result<ReadDep, (bool, ForbiddenPath)> {
         let d = self.depth();
         if d > 0 {

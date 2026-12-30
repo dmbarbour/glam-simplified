@@ -43,4 +43,4 @@ This preserves a zero abstraction floor (any `Blob` is raw bit-exact data, and a
 To combine bit-for-bit reproducible binaries with non-deterministic proof discovery:
 1. **Deterministic Artifact + Sidecar Certificates**: Reproducible binaries (e.g., `/bin/foo`) are paired in the artifact tree with independently checkable certificates (e.g., `/proofs/foo.cert`) referencing `hash(/bin/foo)`. Proof erasure ensures proof discovery never perturbs artifact bits.
 2. **Pinned Witnesses & Replayable Traces**: Non-deterministically discovered proofs (or synthesized instruction sequences) can emit compact deterministic witnesses or tactic traces stored in the code DB, enabling fast deterministic replay and—when needed—bit-reproducible embedded proof-carrying code.
-3. **Overridable Strategies**: Proof tactics and heuristics live as overridable slots on `self`, allowing users to tighten determinism, proof size, or replay speed wherever needed.
+3. **Overridable Strategies**: Proof tactics and heuristics live as overridable `final` slots (e.g., `*.META.tactic.*`), allowing users to tighten determinism, proof size, or replay speed wherever needed.

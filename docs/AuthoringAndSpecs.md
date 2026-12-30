@@ -14,6 +14,7 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 | `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)** | **Shadowing forbidden** |
 | `!name` | Local variable, **linear (`1` / `Usage::One`)** | **Shadowing allowed** — ergonomic linear cursor rebinding (`!c` → `!c`); QTT guarantees the outer `!c` must be consumed by the RHS (zero silent leaks) |
 | `~name` | Local variable, **erased (`0` / `Usage::Zero`)** (types / proofs) | **Shadowing forbidden** |
+| `&name` *(planned Phase 4.5)* | Second-class **scoped read-only borrow** over `:unique` or `:linear` values (never escapes lexical frame; zero `'a` lifetime annotations) | **Shadowing forbidden** |
 | `.` | Current prefix-object itself (`final`, `depth = 0`, `path = []`) — e.g. open self-type inside `:data` | Object slot |
 | `foo`, `a.b` | **`final`** slot at current prefix (`depth = 0`) | Object slot |
 | `_foo`, `_a.b` | **`prior`** layer of slot at current prefix (`depth = 0`) | Prior C3 / sequential override layer |
@@ -39,11 +40,11 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 
     (:introduce alloc_frame : (:-> (! Cursor) Cursor) =
       (:lam (!c : Cursor)
-        (:match !c Cursor
+        (:match !c Cursor Cursor
           (:arm MkCursor (!buf $st $path $vcs)
             (:let ($new_sp : ^Expr) (^logic.sub (:proj $st sp) (^logic.const ^abi.stack_align))
               (:let ($st2 : State) (:with State $st (sp $new_sp))
-                (:let !buf (:bytes-push-u32 !buf (enc_addi 2u32 2u32 -16i32))
+                (:let (!buf : :Bytes) (:bytes-push-u32 !buf (enc_addi 2u32 2u32 -16i32))
                   (:ctor Cursor.MkCursor !buf $st2 $path $vcs))))))))))
 ```
 
@@ -61,11 +62,16 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 
 ---
 
-## 3. Reserved `META` Sandbox
+## 3. Reserved `META` Sandbox vs. Top-Level Entry Conventions
 
-All system-recognized metadata, docs, views, artifacts, verification proofs, tactics, and scoped law mutants live under the reserved `META` segment:
+All auxiliary metadata attached to any object or slot lives under the reserved `META` segment so future system extensions never collide with user namespaces:
 - `<slot>.META.doc.{summary,tags}`, `<slot>.META.view.html`
-- `<slot>.META.proof.<name>` (`(Data VCList)` / `Prop` / `Eq` / legacy `Str`)
+- `<slot>.META.proof.<name>` (`VCList` / `(:Data ...)` / `:Prop` / `:Eq` / legacy `:Str`)
 - `<slot>.META.tactic.<name>`
 - `<slot>.META.mutant.<name>`: `(:mutant [(:expect-qtt) | (:expect-proof <slot>...) | (:expect-vc <slot> "<vc-name>")] <delta>...)`
-- Object-root `META.out` (`Dir`/`Bytes`) and user-only `META.user.*`.
+
+**Top-level non-metadata entrypoints (Phase 4.5 cleanup):**
+- Current code temporarily places the default extraction output at `META.out` (`:Dir`/`:Bytes`) and user profile settings under `META.user.*`.
+- Planned Phase 4.5 convention separates primary top-level targets from metadata:
+  - **`asm.result`** — default assembly output (`:Dir`/`:Bytes`) for `glam extract` (overridable via `--target <slot>`).
+  - **`conf.*`** — top-level namespace for user/host configuration objects (`conf.cli.<macro>`, `conf.view.*`, `conf.shell.*`, `conf.solver.*`, `conf.accel.*`), keeping extensions collision-free without mislabeling configuration as metadata.
