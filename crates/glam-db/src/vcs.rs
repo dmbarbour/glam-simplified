@@ -824,7 +824,7 @@ impl GlamDb {
         root_spec_cas: &ContentHash,
         project: &str,
     ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
-        let obj = self.resolve_spec(root_spec_cas)?;
+        let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
         let stack_align = Self::resolved_stack_align(&obj);
 
         let (mut all_vcs, tactics, proof_slot_count) = collect_object_vcs(&obj)?;
@@ -851,8 +851,10 @@ impl GlamDb {
         }
 
         let mut verify_cache = VerifyCache::new();
+        let mut cached_by_goal = BTreeMap::new();
         for c in self.backend.load_verified_proof_certs()? {
             verify_cache.insert_cert(to_verify_cert(&c));
+            cached_by_goal.insert(c.goal_hash, c);
         }
 
         let solver = glam_solver::default_tiered_solver(Duration::from_secs(5));
@@ -883,20 +885,27 @@ impl GlamDb {
         let mut witness_hashes = Vec::new();
         for cert in &mut report.certificates {
             cert.witness_trace = append_tactic(&cert.witness_trace);
-            let is_external = cert.backend.starts_with("external:");
+            let prior_external = cached_by_goal
+                .get(&cert.goal_hash)
+                .filter(|c| c.status == VerificationStatus::TrustedExternally);
+            let (status, trust_source) = if let Some(prev) = prior_external {
+                (
+                    VerificationStatus::TrustedExternally,
+                    prev.trust_source.clone(),
+                )
+            } else if cert.backend.starts_with("external:") {
+                (
+                    VerificationStatus::TrustedExternally,
+                    Some(cert.backend.clone()),
+                )
+            } else {
+                (VerificationStatus::VerifiedLocally, None)
+            };
             self.backend.put_proof_cert(&StoredProofCert {
                 goal_hash: cert.goal_hash,
                 checker_ver: CHECKER_VERSION.into(),
-                status: if is_external {
-                    VerificationStatus::TrustedExternally
-                } else {
-                    VerificationStatus::VerifiedLocally
-                },
-                trust_source: if is_external {
-                    Some(cert.backend.clone())
-                } else {
-                    None
-                },
+                status,
+                trust_source,
                 backend: cert.backend.clone(),
                 witness_trace: cert.witness_trace.clone(),
                 project: project.to_string(),

@@ -664,9 +664,10 @@ impl StorageBackend for SqliteBackend {
         let mut stmt = self.cache.prepare(
             "SELECT goal_hash, checker_ver, status, trust_source, backend, witness_trace, project
              FROM proof_certs
-             WHERE status IN ('verified_locally', 'trusted_externally')",
+             WHERE status IN ('verified_locally', 'trusted_externally')
+               AND checker_ver = ?1",
         )?;
-        let rows = stmt.query_map([], map_proof_row)?;
+        let rows = stmt.query_map(params![crate::CHECKER_VERSION], map_proof_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(build_proof_cert(r?)?);
@@ -701,14 +702,13 @@ impl StorageBackend for SqliteBackend {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
              ON CONFLICT(goal_hash) DO UPDATE SET
                checker_ver=excluded.checker_ver,
-               status=CASE
-                 WHEN proof_certs.status = 'verified_locally' THEN 'verified_locally'
-                 ELSE excluded.status
-               END,
+               status=excluded.status,
                trust_source=excluded.trust_source,
                backend=excluded.backend,
                witness_trace=excluded.witness_trace,
-               byte_len=excluded.byte_len",
+               byte_len=excluded.byte_len
+             WHERE proof_certs.status != 'verified_locally'
+                OR excluded.status = 'verified_locally'",
             params![
                 cert.goal_hash.as_bytes().as_slice(),
                 &cert.checker_ver,

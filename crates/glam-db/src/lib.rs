@@ -870,4 +870,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&home2);
     }
+
+    #[test]
+    fn audit_v2_proof_trust_boundary_qtt_on_verify_and_atomic_import() {
+        use glam_hash::{CasEnvelope, HashAlg, NodeKind};
+        use glam_obj::{SpecNode, SpecStore};
+        use glam_verify::{Pred, SymExpr, VerificationCondition};
+
+        let home = temp_home("audit_v2_trust");
+        let db = GlamDb::open(&home).expect("open");
+        db.init_defaults().expect("init");
+
+        // AUD-020a: Forged `--trust-proofs` witness MUST NOT be laundered into `VerifiedLocally`
+        let bogus_vc = VerificationCondition::new(
+            "forged_goal",
+            vec![],
+            Pred::eq(SymExpr::Const(1), SymExpr::Const(2)),
+        );
+        let bogus_gh = bogus_vc.goal_hash();
+        let forged_wit = codec::pack_witness_envelope(
+            &codec::WitnessPayload {
+                claimed_goal: bogus_gh,
+                backend: "glam-sym-bv64-v1".into(),
+                witness_trace: "forged".into(),
+                vc: bogus_vc.clone(),
+            },
+            HashAlg::Blake3_256,
+        );
+        let bundle_forged = bundle::encode_bundle(&[forged_wit.clone()], &[]);
+        db.import_bundle(
+            &bundle_forged,
+            None,
+            &ProofImportMode::TrustExternal("untrusted-peer".into()),
+        )
+        .expect("trust-external import");
+        // Verify a spec containing the identical bogus VC
+        let tx = glam_obj::parse_tx_sexpr(
+            r#"(:tx (:introduce p.META.proof.bad : :Str = "(vc \"forged_goal\" (goal (= 1 2)))"))"#,
+        )
+        .unwrap();
+        let mut sstore = SpecStore::new();
+        let sh = sstore.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let spec_cas = db.put_spec_tree(&sstore, sh).unwrap();
+        let _ = db.verify_spec_hoare(&spec_cas, "testproj");
+        let stored = db
+            .backend()
+            .get_proof_cert(bogus_gh)
+            .unwrap()
+            .expect("cert present");
+        assert_eq!(
+            stored.status,
+            VerificationStatus::TrustedExternally,
+            "AUD-020a: TrustedExternally cert must NEVER be laundered to VerifiedLocally"
+        );
+        assert_eq!(stored.trust_source.as_deref(), Some("untrusted-peer"));
+
+        // AUD-020b: Untrusted import MUST NOT overwrite an existing VerifiedLocally witness_trace
+        let valid_vc = VerificationCondition::new(
+            "real_ok",
+            vec![],
+            Pred::eq(SymExpr::Const(7), SymExpr::Const(7)),
+        );
+        let valid_gh = valid_vc.goal_hash();
+        db.backend()
+            .put_proof_cert(&StoredProofCert {
+                goal_hash: valid_gh,
+                checker_ver: CHECKER_VERSION.into(),
+                status: VerificationStatus::VerifiedLocally,
+                trust_source: None,
+                backend: "glam-lrat-v1".into(),
+                witness_trace: "ORIGINAL_VALID_TRACE".into(),
+                project: "main".into(),
+            })
+            .unwrap();
+        let hostile_wit = codec::pack_witness_envelope(
+            &codec::WitnessPayload {
+                claimed_goal: valid_gh,
+                backend: "hostile-backend".into(),
+                witness_trace: "CORRUPTED_TRACE".into(),
+                vc: valid_vc,
+            },
+            HashAlg::Blake3_256,
+        );
+        let bundle_hostile = bundle::encode_bundle(&[hostile_wit], &[]);
+        db.import_bundle(&bundle_hostile, None, &ProofImportMode::Lazy)
+            .unwrap();
+        let after = db
+            .backend()
+            .get_proof_cert(valid_gh)
+            .unwrap()
+            .expect("cert");
+        assert_eq!(after.status, VerificationStatus::VerifiedLocally);
+        assert_eq!(
+            after.witness_trace, "ORIGINAL_VALID_TRACE",
+            "AUD-020b: untrusted import must NOT overwrite VerifiedLocally witness_trace"
+        );
+
+        // AUD-020c: Stale checker_ver must NOT be loaded by load_verified_proof_certs
+        let stale_vc = VerificationCondition::new(
+            "stale_ver",
+            vec![],
+            Pred::eq(SymExpr::Const(3), SymExpr::Const(4)),
+        );
+        let stale_gh = stale_vc.goal_hash();
+        db.backend()
+            .put_proof_cert(&StoredProofCert {
+                goal_hash: stale_gh,
+                checker_ver: "glam-verify-v0.0.1-OBSOLETE".into(),
+                status: VerificationStatus::VerifiedLocally,
+                trust_source: None,
+                backend: "glam-sym-bv64-v1".into(),
+                witness_trace: "old".into(),
+                project: "main".into(),
+            })
+            .unwrap();
+        let loaded = db.backend().load_verified_proof_certs().unwrap();
+        assert!(
+            !loaded.iter().any(|c| c.goal_hash == stale_gh),
+            "AUD-020c: outdated checker_ver cert must NOT be loaded as verified"
+        );
+
+        // AUD-071: verify_spec_hoare MUST run QTT check_object before discharging Eq/Prop proof slots
+        let bad_qtt_tx =
+            glam_obj::parse_tx_sexpr("(:tx (:introduce bad.META.proof.eq : (:Eq :U64 1 2) = 42))")
+                .unwrap();
+        let mut sstore2 = SpecStore::new();
+        let sh2 = sstore2.insert(SpecNode {
+            parents: bad_qtt_tx.delta.add_parents,
+            clauses: bad_qtt_tx.delta.clauses,
+        });
+        let bad_qtt_cas = db.put_spec_tree(&sstore2, sh2).unwrap();
+        assert!(
+            db.verify_spec_hoare(&bad_qtt_cas, "testproj").is_err(),
+            "AUD-071: verify_spec_hoare must reject ill-typed Eq META.proof.* slot"
+        );
+
+        // AUD-073a: VerifyEager bundle import with forged witness must be atomic (zero persisted envelopes)
+        let home_atomic = temp_home("audit_v2_atomic");
+        let db_atomic = GlamDb::open(&home_atomic).expect("open atomic");
+        let forged_hash = forged_wit.content_hash();
+        let dummy_env = CasEnvelope::new(
+            NodeKind::Artifact,
+            HashAlg::Blake3_256,
+            vec![],
+            b"companion".to_vec(),
+        );
+        let dummy_hash = dummy_env.content_hash();
+        let atomic_bundle = bundle::encode_bundle(&[dummy_env, forged_wit], &[]);
+        assert!(
+            db_atomic
+                .import_bundle(&atomic_bundle, None, &ProofImportMode::VerifyEager)
+                .is_err(),
+            "AUD-073a: VerifyEager import of forged witness must fail"
+        );
+        assert!(
+            !db_atomic.backend().has_envelope(&forged_hash).unwrap(),
+            "AUD-073a: rejected forged witness envelope must NOT remain persisted in durable.sqlite"
+        );
+        assert!(
+            !db_atomic.backend().has_envelope(&dummy_hash).unwrap(),
+            "AUD-073a: failed bundle import must NOT partially persist preceding envelopes"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&home_atomic);
+    }
 }

@@ -217,13 +217,20 @@ pub fn pull_cas_wavefront(
         }
     }
 
-    // Store leaf-first (reverse BFS order) and verify witnesses!
+    // Phase 1: Verify every fetched envelope hash & every Witness proof BEFORE persisting ANY bytes!
+    // Prevents a rejected forged witness from remaining in `durable.sqlite` and passing on retry (AUD-073).
+    let ordered: Vec<(ContentHash, CasEnvelope)> = fetched_order.into_iter().rev().collect();
+    let mut staged_certs = Vec::new();
     let mut proofs_verified = 0usize;
-    for (expected_h, env) in fetched_order.into_iter().rev() {
-        db.put_envelope_verified(Some(&expected_h), &env)
-            .map_err(|e| e.to_string())?;
+    for (expected_h, env) in &ordered {
+        let actual_h = env.content_hash();
+        if &actual_h != expected_h {
+            return Err(format!(
+                "pulled envelope hash mismatch: expected {expected_h}, got {actual_h}"
+            ));
+        }
         if env.kind == NodeKind::Witness {
-            let wit = unpack_witness_envelope(&env).map_err(|e| e.to_string())?;
+            let wit = unpack_witness_envelope(env).map_err(|e| e.to_string())?;
             let actual_goal = wit.vc.goal_hash();
             if actual_goal != wit.claimed_goal {
                 return Err(format!("forged witness goal mismatch for {}", wit.vc.name));
@@ -232,17 +239,15 @@ pub fn pull_cas_wavefront(
                 ProofImportMode::VerifyEager => {
                     match verify_witness_locally(&wit.vc, &wit.witness_trace) {
                         VerifyOutcome::Valid(cert) => {
-                            db.backend()
-                                .put_proof_cert(&StoredProofCert {
-                                    goal_hash: cert.goal_hash,
-                                    checker_ver: CHECKER_VERSION.into(),
-                                    status: VerificationStatus::VerifiedLocally,
-                                    trust_source: None,
-                                    backend: cert.backend,
-                                    witness_trace: cert.witness_trace,
-                                    project: project_hint.to_string(),
-                                })
-                                .map_err(|e| e.to_string())?;
+                            staged_certs.push(StoredProofCert {
+                                goal_hash: cert.goal_hash,
+                                checker_ver: CHECKER_VERSION.into(),
+                                status: VerificationStatus::VerifiedLocally,
+                                trust_source: None,
+                                backend: cert.backend,
+                                witness_trace: cert.witness_trace,
+                                project: project_hint.to_string(),
+                            });
                             proofs_verified += 1;
                         }
                         VerifyOutcome::Refuted { vc_name, reason } => {
@@ -251,33 +256,40 @@ pub fn pull_cas_wavefront(
                     }
                 }
                 ProofImportMode::Lazy => {
-                    db.backend()
-                        .put_proof_cert(&StoredProofCert {
-                            goal_hash: actual_goal,
-                            checker_ver: CHECKER_VERSION.into(),
-                            status: VerificationStatus::UnverifiedCandidate,
-                            trust_source: None,
-                            backend: wit.backend,
-                            witness_trace: wit.witness_trace,
-                            project: project_hint.to_string(),
-                        })
-                        .map_err(|e| e.to_string())?;
+                    staged_certs.push(StoredProofCert {
+                        goal_hash: actual_goal,
+                        checker_ver: CHECKER_VERSION.into(),
+                        status: VerificationStatus::UnverifiedCandidate,
+                        trust_source: None,
+                        backend: wit.backend,
+                        witness_trace: wit.witness_trace,
+                        project: project_hint.to_string(),
+                    });
                 }
                 ProofImportMode::TrustExternal(src) => {
-                    db.backend()
-                        .put_proof_cert(&StoredProofCert {
-                            goal_hash: actual_goal,
-                            checker_ver: CHECKER_VERSION.into(),
-                            status: VerificationStatus::TrustedExternally,
-                            trust_source: Some(src.clone()),
-                            backend: wit.backend,
-                            witness_trace: wit.witness_trace,
-                            project: project_hint.to_string(),
-                        })
-                        .map_err(|e| e.to_string())?;
+                    staged_certs.push(StoredProofCert {
+                        goal_hash: actual_goal,
+                        checker_ver: CHECKER_VERSION.into(),
+                        status: VerificationStatus::TrustedExternally,
+                        trust_source: Some(src.clone()),
+                        backend: wit.backend,
+                        witness_trace: wit.witness_trace,
+                        project: project_hint.to_string(),
+                    });
                 }
             }
         }
+    }
+
+    // Phase 2: All envelopes & proofs validated — persist leaf-first!
+    for (expected_h, env) in &ordered {
+        db.put_envelope_verified(Some(expected_h), env)
+            .map_err(|e| e.to_string())?;
+    }
+    for cert in &staged_certs {
+        db.backend()
+            .put_proof_cert(cert)
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(PullSummary {
