@@ -208,7 +208,7 @@ mod tests {
         // - `lengths = array_tabulate U64 4096 (\i -> 4)`
         // - `layout = array_scan U64 4096 0 (+) lengths` (Blelloch parallel prefix sum!)
         // - `code_bytes = array_u32_to_bytes_le 4096 insns`
-        // - `META.out = dir_insert_lazy_blob dir_empty "text.bin" (lazy code_bytes)` (lazy Merkle Dir!)
+        // - `asm.result = dir_insert_lazy_blob dir_empty "text.bin" (lazy code_bytes)` (lazy Merkle Dir!)
         let u64_ty = Term::u64_ty();
         let u32_ty = Term::u32_ty();
         let enc_body = Term::lam(
@@ -368,7 +368,7 @@ mod tests {
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["META", "out"]),
+                    SlotPath::new(["asm", "result"]),
                     ClauseKind::Introduce {
                         contract: Term::Global("Dir".into()),
                         body: SlotBody::term(
@@ -436,9 +436,12 @@ mod tests {
         };
         assert_eq!(pbuf.get(1000), Some(Value::Int(IntKind::U64, 4000)));
 
-        // Lazy `META.out` Dir: evaluating `META.out` does NOT force `code_bytes` yet!
+        // Lazy `asm.result` Dir: evaluating `asm.result` does NOT force `code_bytes` yet!
         let steps_before = eval_4t.steps_executed();
-        let Value::Dir(dir) = eval_4t.eval_slot(&SlotPath::new(["META", "out"])).unwrap() else {
+        let Value::Dir(dir) = eval_4t
+            .eval_slot(&SlotPath::new(["asm", "result"]))
+            .unwrap()
+        else {
             panic!("expected Dir");
         };
         assert!(

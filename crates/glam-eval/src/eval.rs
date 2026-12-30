@@ -19,7 +19,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 
 use glam_kernel::{Env, IntKind, PrimOp, Term, Usage};
-use glam_obj::{ResolvedObject, SlotPath};
+use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
 use crate::artifact::{Artifact, BlobRope, Dir, LazyArtifact};
 use crate::value::{ArrayBuf, LazyHandle, Value};
@@ -428,17 +428,51 @@ impl ObjectEvaluator {
         self.steps.load(Ordering::Relaxed)
     }
 
+    /// Resolve a global slot name (or synthetic `@layer.<k>.<slot>` prior layer ref)
+    /// into its executable `Term` without wrapping cooperative `prior` function layers
+    /// in first-class `Let`-bound lambdas.
+    fn resolve_global_eval_term(&self, name: &str) -> Result<Term, EvalError> {
+        let (sp, explicit_layer) = if let Some(rest) = name.strip_prefix("@layer.") {
+            let Some((idx_s, dotted)) = rest.split_once('.') else {
+                return Err(EvalError::UnknownSlot(name.to_string()));
+            };
+            let idx = idx_s
+                .parse::<usize>()
+                .map_err(|_| EvalError::UnknownSlot(name.to_string()))?;
+            (SlotPath::from_dotted(dotted), Some(idx))
+        } else {
+            (SlotPath::from_dotted(name), None)
+        };
+        let Some(slot) = self.object.slots.get(&sp) else {
+            return Err(EvalError::UnknownSlot(name.to_string()));
+        };
+        let ResolvedSlot::Term { layers, .. } = slot else {
+            return Err(EvalError::AbstractSlot(name.to_string()));
+        };
+        if layers.is_empty() {
+            return Err(EvalError::AbstractSlot(name.to_string()));
+        }
+        let layer_idx = match explicit_layer {
+            Some(i) if i < layers.len() => i,
+            Some(_) => return Err(EvalError::UnknownSlot(name.to_string())),
+            None => layers.len() - 1,
+        };
+        let raw = &layers[layer_idx].term;
+        if layer_idx == 0 {
+            Ok(raw.clone())
+        } else {
+            let prior_sym = sp.prior_symbol(0);
+            let prev_layer_sym = format!("@layer.{}.{}", layer_idx - 1, sp.to_dotted());
+            Ok(rewrite_global_name(raw, &prior_sym, &prev_layer_sym))
+        }
+    }
+
     /// Evaluate a concrete slot by `SlotPath`, memoizing its first-order `Value`.
     pub fn eval_slot(self: &Arc<Self>, path: &SlotPath) -> Result<Value, EvalError> {
         if let Some(cached) = self.memo.read().unwrap().get(path) {
             return Ok(cached.clone());
         }
-        let Some(slot) = self.object.slots.get(path) else {
-            return Err(EvalError::UnknownSlot(path.to_dotted()));
-        };
-        let Some(elab) = slot.elaborate_term(path) else {
-            return Err(EvalError::AbstractSlot(path.to_dotted()));
-        };
+        let elab = self.resolve_global_eval_term(&path.to_dotted())?;
         let val = self.eval_term(&elab, &[])?;
         self.memo.write().unwrap().insert(path.clone(), val.clone());
         Ok(val)
@@ -501,6 +535,10 @@ impl ObjectEvaluator {
             Term::Global(name) => {
                 if name == "dir_empty" {
                     return Ok(Value::Dir(Dir::new()));
+                }
+                if name.starts_with("@layer.") {
+                    let term = self.resolve_global_eval_term(name)?;
+                    return self.eval_term(&term, &[]);
                 }
                 let sp = SlotPath::from_dotted(name);
                 self.eval_slot(&sp)
@@ -664,13 +702,7 @@ impl ObjectEvaluator {
             if let Some(res) = self.try_eval_builtin(name, &spine, env, rec)? {
                 return Ok(res);
             }
-            let sp = SlotPath::from_dotted(name);
-            let Some(slot) = self.object.slots.get(&sp) else {
-                return Err(EvalError::UnknownSlot(name.clone()));
-            };
-            let Some(elab) = slot.elaborate_term(&sp) else {
-                return Err(EvalError::AbstractSlot(name.clone()));
-            };
+            let elab = self.resolve_global_eval_term(name)?;
             return self.apply_callable_spine(&elab, &[], &spine, env, rec);
         }
 
@@ -823,13 +855,7 @@ impl ObjectEvaluator {
         args: &[Value],
     ) -> Result<Value, EvalError> {
         if let Term::Global(name) = sc.term {
-            let sp = SlotPath::from_dotted(name);
-            let Some(slot) = self.object.slots.get(&sp) else {
-                return Err(EvalError::UnknownSlot(name.clone()));
-            };
-            let Some(elab) = slot.elaborate_term(&sp) else {
-                return Err(EvalError::AbstractSlot(name.clone()));
-            };
+            let elab = self.resolve_global_eval_term(name)?;
             return self.apply_callable_values(&elab, &[], args);
         }
         self.apply_callable_values(sc.term, &sc.env, args)
@@ -1408,5 +1434,12 @@ pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
         _ => Err(EvalError::TypeError(format!(
             "PrimOp {op:?} unexpected args"
         ))),
+    }
+}
+
+fn rewrite_global_name(term: &Term, old: &str, new: &str) -> Term {
+    match term {
+        Term::Global(name) if name == old => Term::Global(new.to_string()),
+        _ => term.map_children(&mut |_, child| rewrite_global_name(child, old, new)),
     }
 }

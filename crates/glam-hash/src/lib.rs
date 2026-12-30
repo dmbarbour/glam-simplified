@@ -356,9 +356,17 @@ mod tests {
         assert_eq!(decoded, parent);
         assert_eq!(decoded.content_hash(), parent.content_hash());
 
-        // URI parsing roundtrip
+        // URI parsing roundtrip (canonical `<alg>:<hex>`, `blake3:`, `b3:` shorthand, bare hex)
         let uri = leaf_h.to_uri_string();
         assert_eq!(ContentHash::parse(&uri).expect("parse uri"), leaf_h);
+        assert_eq!(
+            ContentHash::parse(&format!("blake3:{}", leaf_h.to_hex())).expect("parse blake3:"),
+            leaf_h
+        );
+        assert_eq!(
+            ContentHash::parse(&format!("b3:{}", leaf_h.to_hex())).expect("parse b3:"),
+            leaf_h
+        );
         assert_eq!(
             ContentHash::parse(&leaf_h.to_hex()).expect("parse bare hex"),
             leaf_h

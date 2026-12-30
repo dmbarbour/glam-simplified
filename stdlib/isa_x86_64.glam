@@ -291,6 +291,6 @@
       "<li><code>elf.total_size = " (:str-from-u64 elf.total_size) " B</code></li>"
       "</ul></section>"))
 
-  (:introduce META.out : :Dir =
+  (:introduce asm.result : :Dir =
     (:dir_insert_dir :dir_empty "bin"
       (:dir_insert_lazy_blob :dir_empty "hello_x86_64" (:lazy elf.binary)))))

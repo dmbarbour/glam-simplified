@@ -1,5 +1,5 @@
-//! CLI command dispatcher shared by one-shot `glam` invocations, `META.user.cli.*` macros,
-//! and the warm interactive `glam shell`.
+//! CLI command dispatcher shared by one-shot `glam` invocations, `conf.cli.*` macros,
+//! composable multi-layer `-p`/`-u` flavors, and the warm interactive `glam shell`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,13 +22,46 @@ use glam_obj::{
 use crate::http_client::{RemoteRefStatus, fetch_remote_ref, pull_cas_wavefront};
 use crate::http_server;
 use crate::json;
+use crate::layers::{
+    is_plain_project_name, resolve_cli_layers, resolve_single_specifier, resolve_user_config,
+};
 
 #[derive(Clone, Debug)]
 pub struct CliContext {
     pub home: PathBuf,
-    pub project: String,
-    pub user: String,
+    pub projects: Vec<String>,
+    pub users: Vec<String>,
     pub pure: bool,
+}
+
+impl CliContext {
+    fn primary_project(&self, cmd: &str) -> Result<&str, String> {
+        if self.projects.len() != 1 || !is_plain_project_name(&self.projects[0]) {
+            return Err(format!(
+                "command '{cmd}' requires a single plain named project (-p <name>), got {:?}",
+                self.projects
+            ));
+        }
+        Ok(&self.projects[0])
+    }
+
+    fn primary_user(&self, cmd: &str) -> Result<&str, String> {
+        if self.users.len() != 1 || !is_plain_project_name(&self.users[0]) {
+            return Err(format!(
+                "command '{cmd}' requires a single plain user profile (-u <name>), got {:?}",
+                self.users
+            ));
+        }
+        Ok(&self.users[0])
+    }
+
+    fn is_composite_project(&self) -> bool {
+        self.projects.len() != 1 || !is_plain_project_name(&self.projects[0])
+    }
+
+    fn display_projects(&self) -> String {
+        self.projects.join(" + ")
+    }
 }
 
 pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
@@ -77,11 +110,13 @@ fn open_db(ctx: &CliContext) -> Result<GlamDb, String> {
 
 fn cmd_init(ctx: &CliContext) -> Result<(), String> {
     let db = open_db(ctx)?;
-    db.init_defaults_for(&ctx.project, &ctx.user)
+    let proj = ctx.primary_project("init")?;
+    let user = ctx.primary_user("init")?;
+    db.init_defaults_for(proj, user)
         .map_err(|e| e.to_string())?;
     println!("Initialized glam store at {}", ctx.home.display());
-    println!("  default project: {}/head", ctx.project);
-    println!("  user profile:    {}/head", ctx.user);
+    println!("  default project: {proj}/head");
+    println!("  user profile:    {user}/head");
     Ok(())
 }
 
@@ -124,8 +159,14 @@ fn cmd_project(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 let src = args
                     .get(idx + 1)
                     .ok_or_else(|| "--from requires a ref".to_string())?;
+                let default_proj = ctx
+                    .projects
+                    .first()
+                    .filter(|p| is_plain_project_name(p))
+                    .map(String::as_str)
+                    .unwrap_or("main");
                 let (_, _, ch) = db
-                    .resolve_target(&ctx.project, Some(src))
+                    .resolve_target(default_proj, Some(src))
                     .map_err(|e| e.to_string())?;
                 Some(ch)
             } else {
@@ -163,6 +204,7 @@ fn cmd_project(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
+    let proj = ctx.primary_project("draft")?;
     match args.first().map(String::as_str) {
         Some("open") => {
             let name = args
@@ -175,7 +217,7 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 .map(String::as_str)
                 .unwrap_or("head");
             let entry = db
-                .open_draft(&ctx.project, name, from_ref)
+                .open_draft(proj, name, from_ref)
                 .map_err(|e| e.to_string())?;
             println!(
                 "Opened draft {}/{} at {} (change_id={})",
@@ -187,9 +229,7 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         None | Some("list") => {
-            let refs = db
-                .list_refs(Some(&ctx.project))
-                .map_err(|e| e.to_string())?;
+            let refs = db.list_refs(Some(proj)).map_err(|e| e.to_string())?;
             let mut found = 0;
             for r in refs.into_iter().filter(|r| r.kind == RefKind::Draft) {
                 found += 1;
@@ -205,7 +245,7 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 );
             }
             if found == 0 {
-                println!("(no active drafts in project '{}')", ctx.project);
+                println!("(no active drafts in project '{proj}')");
             }
             Ok(())
         }
@@ -213,13 +253,10 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             let name = args
                 .get(1)
                 .ok_or_else(|| "usage: glam draft drop <name>".to_string())?;
-            if db
-                .drop_draft(&ctx.project, name)
-                .map_err(|e| e.to_string())?
-            {
-                println!("Dropped draft {name} in project {}", ctx.project);
+            if db.drop_draft(proj, name).map_err(|e| e.to_string())? {
+                println!("Dropped draft {name} in project {proj}");
             } else {
-                println!("Draft {name} not found in project {}", ctx.project);
+                println!("Draft {name} not found in project {proj}");
             }
             Ok(())
         }
@@ -229,13 +266,14 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
+    let default_proj = ctx.primary_project("edit")?;
     let target = args
         .first()
         .ok_or_else(|| {
             "usage: glam edit <ref> --set-u64|--override-u64|--replace-u64|--set-str|--override-str <slot> <val> [-m <msg>]".to_string()
         })?;
     let (proj, ref_name, _) = db
-        .resolve_target(&ctx.project, Some(target))
+        .resolve_target(default_proj, Some(target))
         .map_err(|e| e.to_string())?;
 
     let mut clauses = Vec::new();
@@ -441,11 +479,12 @@ fn exec_tx(
     json_mode: bool,
 ) -> Result<(), String> {
     let doc = parse_tx_sexpr(raw_src).map_err(|e| format!("tx parse error: {e}"))?;
+    let default_proj = ctx.primary_project("tx")?;
     let target = into_override
         .or(doc.into)
         .unwrap_or_else(|| "head".to_string());
     let (proj, ref_name, _) = db
-        .resolve_target(&ctx.project, Some(&target))
+        .resolve_target(default_proj, Some(&target))
         .map_err(|e| e.to_string())?;
     let expect_base = match expect_base_override.or(doc.expect_base) {
         Some(raw) => Some(ContentHash::parse(&raw).map_err(|e| e.to_string())?),
@@ -488,6 +527,7 @@ fn exec_tx(
 
 fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
+    let proj = ctx.primary_project("land")?;
     let json_mode = args.iter().any(|a| a == "--json");
     let draft = args
         .first()
@@ -515,21 +555,20 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     };
 
     let outcome = db
-        .land_draft(&ctx.project, draft, target, policy)
+        .land_draft(proj, draft, target, policy)
         .map_err(|e| e.to_string())?;
     match outcome {
         LandOutcome::FastForward { new_commit } => {
             if json_mode {
                 println!(
                     "{{\"outcome\":\"fast_forward\",\"project\":{},\"target\":{},\"commit\":{}}}",
-                    json::escape(&ctx.project),
+                    json::escape(proj),
                     json::escape(target),
                     json::escape(&new_commit.to_uri_string())
                 );
             } else {
                 println!(
-                    "[fast-forward] {}/{target} -> {}",
-                    ctx.project,
+                    "[fast-forward] {proj}/{target} -> {}",
                     new_commit.short_hex()
                 );
             }
@@ -543,15 +582,14 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             if json_mode {
                 println!(
                     "{{\"outcome\":\"tier1_commuted\",\"project\":{},\"target\":{},\"commit\":{},\"rebased_onto\":{},\"reused_proofs\":{reused_proofs}}}",
-                    json::escape(&ctx.project),
+                    json::escape(proj),
                     json::escape(target),
                     json::escape(&new_commit.to_uri_string()),
                     json::escape(&rebased_onto.to_uri_string())
                 );
             } else {
                 println!(
-                    "[tier-1 commuted] {}/{target} -> {} (rebased onto {}, proofs_reused={reused_proofs})",
-                    ctx.project,
+                    "[tier-1 commuted] {proj}/{target} -> {} (rebased onto {}, proofs_reused={reused_proofs})",
                     new_commit.short_hex(),
                     rebased_onto.short_hex()
                 );
@@ -568,7 +606,7 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             if json_mode {
                 println!(
                     "{{\"outcome\":\"tier2_reverified\",\"project\":{},\"target\":{},\"commit\":{},\"rebased_onto\":{},\"changed_deps\":{},\"rechecked_slots\":{rechecked_slots}}}",
-                    json::escape(&ctx.project),
+                    json::escape(proj),
                     json::escape(target),
                     json::escape(&new_commit.to_uri_string()),
                     json::escape(&rebased_onto.to_uri_string()),
@@ -576,8 +614,7 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 );
             } else {
                 println!(
-                    "[tier-2 re-verified] {}/{target} -> {} (onto {}, changed_deps=[{}], rechecked={rechecked_slots})",
-                    ctx.project,
+                    "[tier-2 re-verified] {proj}/{target} -> {} (onto {}, changed_deps=[{}], rechecked={rechecked_slots})",
                     new_commit.short_hex(),
                     rebased_onto.short_hex(),
                     deps.join(", ")
@@ -665,23 +702,20 @@ fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .iter()
         .find(|a| !a.starts_with("--"))
         .map(String::as_str);
-    let (proj, ref_name, commit_h) = db
-        .resolve_target(&ctx.project, target)
-        .map_err(|e| e.to_string())?;
-    let rn = if ref_name.starts_with('@') {
-        None
-    } else {
-        Some(ref_name.as_str())
-    };
-    let rep = match db.check_commit(&commit_h, &proj, rn) {
+    let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
+    let proj = &resolved.project_label;
+    let ref_name = &resolved.ref_label;
+    let disp_h = resolved.display_hash();
+    let rn = resolved.named_ref.as_ref().map(|(_, r)| r.as_str());
+    let rep = match db.check_spec(&resolved.root_spec_cas, proj, rn) {
         Ok(r) => r,
         Err(e) => {
             if json_mode {
                 println!(
                     "{{\"status\":\"error\",\"project\":{},\"ref\":{},\"commit\":{},\"error\":{}}}",
-                    json::escape(&proj),
-                    json::escape(&ref_name),
-                    json::escape(&commit_h.to_uri_string()),
+                    json::escape(proj),
+                    json::escape(ref_name),
+                    json::escape(&disp_h.to_uri_string()),
                     json::escape(&e.to_string())
                 );
             }
@@ -697,9 +731,9 @@ fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             .collect();
         println!(
             "{{\"status\":\"ok\",\"project\":{},\"ref\":{},\"commit\":{},\"checked_slots\":{},\"cached_slots\":{},\"total_slots\":{},\"unfulfilled_abstracts\":{}}}",
-            json::escape(&proj),
-            json::escape(&ref_name),
-            json::escape(&commit_h.to_uri_string()),
+            json::escape(proj),
+            json::escape(ref_name),
+            json::escape(&disp_h.to_uri_string()),
             rep.checked_slots,
             rep.cached_slots,
             rep.resolved.slots.len(),
@@ -708,7 +742,7 @@ fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     } else {
         println!(
             "OK {proj}/{ref_name} ({}): checked={}, cached={}, slots={}, unfulfilled_abstracts={}",
-            commit_h.short_hex(),
+            disp_h.short_hex(),
             rep.checked_slots,
             rep.cached_slots,
             rep.resolved.slots.len(),
@@ -745,22 +779,22 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         [r, slot] => (Some(*r), *slot),
         _ => return Err("usage: glam eval [<ref>] <slot> [--threads N] [--json]".into()),
     };
-    let (proj, ref_name, commit_h) = db
-        .resolve_target(&ctx.project, target_ref)
-        .map_err(|e| e.to_string())?;
+    let resolved = resolve_cli_layers(&db, &ctx.projects, target_ref)?;
+    let proj = &resolved.project_label;
+    let ref_name = &resolved.ref_label;
     let mut cfg = EvalConfig::default();
     if let Some(t) = threads {
         cfg.threads = t.max(1);
     }
     let sp = SlotPath::from_dotted(slot_arg);
     let val = db
-        .eval_commit_slot(&commit_h, &sp, cfg)
+        .eval_spec_slot(&resolved.root_spec_cas, &sp, cfg)
         .map_err(|e| e.to_string())?;
     if json_mode {
         println!(
             "{{\"status\":\"ok\",\"project\":{},\"ref\":{},\"slot\":{},\"value\":{},\"value_hash\":{}}}",
-            json::escape(&proj),
-            json::escape(&ref_name),
+            json::escape(proj),
+            json::escape(ref_name),
             json::escape(&sp.to_dotted()),
             json::escape(&val.to_string()),
             json::escape(&val.content_hash().to_hex())
@@ -782,17 +816,17 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .iter()
         .find(|a| !a.starts_with("--"))
         .map(String::as_str);
-    let (proj, ref_name, commit_h) = db
-        .resolve_target(&ctx.project, target)
-        .map_err(|e| e.to_string())?;
-    let (rep, wits, align) = match db.verify_commit_hoare(&commit_h, &proj) {
+    let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
+    let proj = &resolved.project_label;
+    let ref_name = &resolved.ref_label;
+    let (rep, wits, align) = match db.verify_spec_hoare(&resolved.root_spec_cas, proj) {
         Ok(x) => x,
         Err(e) => {
             if json_mode {
                 println!(
                     "{{\"status\":\"error\",\"project\":{},\"ref\":{},\"error\":{}}}",
-                    json::escape(&proj),
-                    json::escape(&ref_name),
+                    json::escape(proj),
+                    json::escape(ref_name),
                     json::escape(&e.to_string())
                 );
             }
@@ -814,8 +848,8 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             .collect();
         println!(
             "{{\"status\":\"verified\",\"project\":{},\"ref\":{},\"stack_align\":{align},\"solved\":{},\"cached\":{},\"witnesses\":{},\"certificates\":[{}]}}",
-            json::escape(&proj),
-            json::escape(&ref_name),
+            json::escape(proj),
+            json::escape(ref_name),
             rep.solved_count,
             rep.cached_count,
             wits.len(),
@@ -846,11 +880,15 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .first()
         .filter(|s| !s.starts_with("--"))
         .map(String::as_str);
-    let (proj, ref_name, commit_h) = db
-        .resolve_target(&ctx.project, target)
-        .map_err(|e| e.to_string())?;
+    let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
+    let proj = &resolved.project_label;
+    let ref_name = &resolved.ref_label;
     let rep = db
-        .mutate_commit_laws(&commit_h, &proj, Duration::from_millis(timeout_ms))
+        .mutate_spec_laws(
+            &resolved.root_spec_cas,
+            proj,
+            Duration::from_millis(timeout_ms),
+        )
         .map_err(|e| e.to_string())?;
     if json_mode {
         let items: Vec<String> = rep
@@ -867,8 +905,8 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         println!(
             "{{\"status\":{},\"project\":{},\"ref\":{},\"killed\":{},\"timed_out\":{},\"survived\":{},\"cached\":{},\"elapsed_ms\":{:.2},\"results\":[{}]}}",
             json::escape(if rep.all_caught() { "ok" } else { "survived" }),
-            json::escape(&proj),
-            json::escape(&ref_name),
+            json::escape(proj),
+            json::escape(ref_name),
             rep.killed,
             rep.timed_out,
             rep.survived,
@@ -896,14 +934,30 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let html_mode = args.iter().any(|a| a == "--html");
     let src_mode = args.iter().any(|a| a == "--src");
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    let (proj, ref_name, commit_h) = db
-        .resolve_target(&ctx.project, pos.first().map(|s| s.as_str()))
+    let (target_ref, slot_arg) = if ctx.is_composite_project() {
+        (None, pos.first().map(|s| s.as_str()))
+    } else {
+        (
+            pos.first().map(|s| s.as_str()),
+            pos.get(1).map(|s| s.as_str()),
+        )
+    };
+    let resolved = resolve_cli_layers(&db, &ctx.projects, target_ref)?;
+    let proj = &resolved.project_label;
+    let ref_name = &resolved.ref_label;
+    let disp_h = resolved.display_hash();
+    let commit_msg = resolved
+        .commit_hash
+        .as_ref()
+        .and_then(|ch| db.get_commit(ch).ok())
+        .map(|c| c.message)
+        .unwrap_or_else(|| format!("anonymous composite ({})", ctx.display_projects()));
+    let obj = db
+        .resolve_spec(&resolved.root_spec_cas)
         .map_err(|e| e.to_string())?;
-    let commit = db.get_commit(&commit_h).map_err(|e| e.to_string())?;
-    let obj = db.resolve_commit(&commit_h).map_err(|e| e.to_string())?;
 
     if src_mode {
-        if let Some(slot_arg) = pos.get(1) {
+        if let Some(slot_arg) = slot_arg {
             let sp = SlotPath::new(slot_arg.split('.'));
             let Some(slot) = obj.slots.get(&sp) else {
                 return Err(format!("slot '{slot_arg}' not found in {proj}/{ref_name}"));
@@ -916,18 +970,11 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    // Interactive `<user>/head` composition for view styling (strictly skipped under `--pure`!).
-    let user_style = if !ctx.pure {
-        db.get_ref(&ctx.user, "head")
-            .ok()
-            .flatten()
-            .and_then(|r| db.resolve_commit(&r.commit_hash).ok())
-            .and_then(|u| get_str_slot(&u, &["META", "user", "view", "asm_regs"]))
-    } else {
-        None
-    };
+    // Interactive composed `-u` profile for view styling (strictly skipped under `--pure`!).
+    let user_style = resolve_user_config(&db, &ctx.users, ctx.pure, false)?
+        .and_then(|(lbl, u)| get_str_slot(&u, &["conf", "view", "asm_regs"]).map(|s| (lbl, s)));
 
-    if let Some(slot_arg) = pos.get(1) {
+    if let Some(slot_arg) = slot_arg {
         let sp = SlotPath::new(slot_arg.split('.'));
         let Some(slot) = obj.slots.get(&sp) else {
             return Err(format!("slot '{slot_arg}' not found in {proj}/{ref_name}"));
@@ -946,18 +993,18 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    println!("=== {proj}/{ref_name} ({}) ===", commit_h.short_hex());
-    println!("Message: {}", commit.message);
+    println!("=== {proj}/{ref_name} ({}) ===", disp_h.short_hex());
+    println!("Message: {commit_msg}");
     if let Some(s) = get_str_slot(&obj, &["META", "doc", "summary"]) {
         println!("Summary: {s}");
     }
     if let Some(t) = get_str_slot(&obj, &["META", "doc", "tags"]) {
         println!("Tags:    {t}");
     }
-    if let Some(style) = user_style {
-        println!("View:    {}/head active (asm_regs={style})", ctx.user);
+    if let Some((lbl, style)) = user_style {
+        println!("View:    {lbl} active (asm_regs={style})");
     } else {
-        println!("View:    pure mode ({}/head disabled)", ctx.user);
+        println!("View:    pure mode ({} disabled)", ctx.users.join(" + "));
     }
     println!(
         "MRO:     {} ancestors | Slots: {} | Unfulfilled abstracts: {}",
@@ -989,15 +1036,18 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .collect();
     match pos.first().copied() {
         Some("spec-hash") => {
-            let (proj, ref_name, ch) = db
-                .resolve_target(&ctx.project, pos.get(1).copied())
+            let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(1).copied())?;
+            let proj = &resolved.project_label;
+            let ref_name = &resolved.ref_label;
+            let ch = resolved.display_hash();
+            let obj = db
+                .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
-            let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
             if json_mode {
                 println!(
                     "{{\"project\":{},\"ref\":{},\"commit\":{},\"spec_hash\":{}}}",
-                    json::escape(&proj),
-                    json::escape(&ref_name),
+                    json::escape(proj),
+                    json::escape(ref_name),
                     json::escape(&ch.to_uri_string()),
                     json::escape(&obj.root_spec.to_string())
                 );
@@ -1007,10 +1057,13 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("slots") => {
-            let (proj, ref_name, ch) = db
-                .resolve_target(&ctx.project, pos.get(1).copied())
+            let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(1).copied())?;
+            let proj = &resolved.project_label;
+            let ref_name = &resolved.ref_label;
+            let ch = resolved.display_hash();
+            let obj = db
+                .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
-            let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
             if json_mode {
                 let items: Vec<String> = obj
                     .slots
@@ -1027,8 +1080,8 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     .collect();
                 println!(
                     "{{\"project\":{},\"ref\":{},\"commit\":{},\"slots\":[{}]}}",
-                    json::escape(&proj),
-                    json::escape(&ref_name),
+                    json::escape(proj),
+                    json::escape(ref_name),
                     json::escape(&ch.to_uri_string()),
                     items.join(",")
                 );
@@ -1041,10 +1094,12 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("mro") => {
-            let (proj, ref_name, ch) = db
-                .resolve_target(&ctx.project, pos.get(1).copied())
+            let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(1).copied())?;
+            let proj = &resolved.project_label;
+            let ref_name = &resolved.ref_label;
+            let obj = db
+                .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
-            let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
             if json_mode {
                 let items: Vec<String> = obj
                     .mro
@@ -1059,8 +1114,8 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     .collect();
                 println!(
                     "{{\"project\":{},\"ref\":{},\"mro\":[{}]}}",
-                    json::escape(&proj),
-                    json::escape(&ref_name),
+                    json::escape(proj),
+                    json::escape(ref_name),
                     items.join(",")
                 );
             } else {
@@ -1080,10 +1135,10 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 .get(1)
                 .copied()
                 .ok_or("usage: glam query footprint <slot> [<ref>] [--json]")?;
-            let (_, _, ch) = db
-                .resolve_target(&ctx.project, pos.get(2).copied())
+            let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(2).copied())?;
+            let obj = db
+                .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
-            let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
             let sp = SlotPath::new(slot_str.split('.'));
             let slot = obj
                 .slots
@@ -1117,10 +1172,10 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 .get(1)
                 .copied()
                 .ok_or("usage: glam query blast <slot> [<ref>] [--json]")?;
-            let (_, _, ch) = db
-                .resolve_target(&ctx.project, pos.get(2).copied())
+            let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(2).copied())?;
+            let obj = db
+                .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
-            let obj = db.resolve_commit(&ch).map_err(|e| e.to_string())?;
             let sp = SlotPath::new(slot_str.split('.'));
             let (iface_deps, impl_deps) = blast_radius(&obj, &sp);
             let if_s: Vec<String> = iface_deps.iter().map(SlotPath::to_dotted).collect();
@@ -1176,7 +1231,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: glam query slots|mro|footprint|blast|search ... [--json]".into()),
+        _ => {
+            Err("usage: glam query spec-hash|slots|mro|footprint|blast|search ... [--json]".into())
+        }
     }
 }
 
@@ -1196,13 +1253,23 @@ fn cmd_diff(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .get(1)
         .copied()
         .ok_or("usage: glam diff <ref-a> <ref-b> [--json]")?;
-    let (pa, ra, cha) = db
-        .resolve_target(&ctx.project, Some(a))
+    let default_proj = ctx
+        .projects
+        .first()
+        .filter(|p| is_plain_project_name(p))
+        .map(String::as_str)
+        .unwrap_or("main");
+    let ra_t = resolve_single_specifier(&db, default_proj, a)?;
+    let rb_t = resolve_single_specifier(&db, default_proj, b)?;
+    let diffs = db
+        .semantic_diff_specs(&ra_t.root_spec_cas, &rb_t.root_spec_cas)
         .map_err(|e| e.to_string())?;
-    let (pb, rb, chb) = db
-        .resolve_target(&ctx.project, Some(b))
-        .map_err(|e| e.to_string())?;
-    let diffs = db.semantic_diff(&cha, &chb).map_err(|e| e.to_string())?;
+    let pa = &ra_t.project_label;
+    let ra = &ra_t.ref_label;
+    let cha = ra_t.display_hash();
+    let pb = &rb_t.project_label;
+    let rb = &rb_t.ref_label;
+    let chb = rb_t.display_hash();
     if json_mode {
         let items: Vec<String> = diffs
             .iter()
@@ -1236,21 +1303,45 @@ fn cmd_diff(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_extract(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let out_idx = args
-        .iter()
-        .position(|a| a == "-o" || a == "--out")
-        .ok_or("usage: glam extract [<ref>] -o <out-dir>")?;
-    let out_dir = PathBuf::from(args.get(out_idx + 1).ok_or("missing output directory")?);
-    let target = args
-        .first()
-        .filter(|s| !s.starts_with('-'))
-        .map(String::as_str);
-    let (proj, ref_name, ch) = db
-        .resolve_target(&ctx.project, target)
-        .map_err(|e| e.to_string())?;
-    // Strictly pure extraction: never touches `user/head`!
+    let mut out_dir: Option<PathBuf> = None;
+    let mut target_slot: Option<SlotPath> = None;
+    let mut target_ref: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => {
+                let d = args.get(i + 1).ok_or("missing output directory")?;
+                out_dir = Some(PathBuf::from(d));
+                i += 2;
+            }
+            "-t" | "--target" => {
+                let s = args.get(i + 1).ok_or("--target requires a slot path")?;
+                target_slot = Some(SlotPath::from_dotted(s));
+                i += 2;
+            }
+            other if !other.starts_with('-') && target_ref.is_none() => {
+                target_ref = Some(other);
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected extract argument '{other}' (usage: glam extract [<ref>] [--target <slot>] -o <out-dir>)"
+                ));
+            }
+        }
+    }
+    let out_dir = out_dir.ok_or("usage: glam extract [<ref>] [--target <slot>] -o <out-dir>")?;
+    let resolved = resolve_cli_layers(&db, &ctx.projects, target_ref)?;
+    let proj = &resolved.project_label;
+    let ref_name = &resolved.ref_label;
+    // Strictly pure extraction: never touches `<user>/head`!
     let (bin_hash, files) = db
-        .extract_pure_artifacts(&ch, &proj, &out_dir)
+        .extract_spec_artifacts_target(
+            &resolved.root_spec_cas,
+            proj,
+            &out_dir,
+            target_slot.as_ref(),
+        )
         .map_err(|e| e.to_string())?;
     println!(
         "Extracted pure reproducible artifacts for {proj}/{ref_name} (binary_blake3={bin_hash}):"
@@ -1273,11 +1364,15 @@ fn cmd_export(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .first()
         .filter(|s| !s.starts_with('-'))
         .map(String::as_str);
-    let (proj, ref_name, ch) = db
-        .resolve_target(&ctx.project, target)
-        .map_err(|e| e.to_string())?;
+    let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
+    let root_h = resolved.display_hash();
     let (bytes, sum) = db
-        .export_bundle(&proj, &ref_name, &ch, with_proofs)
+        .export_bundle(
+            &resolved.project_label,
+            &resolved.ref_label,
+            root_h,
+            with_proofs,
+        )
         .map_err(|e| e.to_string())?;
     fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
     println!(
@@ -1607,23 +1702,18 @@ fn cmd_user_macro(ctx: &CliContext, macro_name: &str) -> Result<(), String> {
         ));
     }
     let db = open_db(ctx)?;
-    let user_ref = db
-        .get_ref(&ctx.user, "head")
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("{}/head profile not found (run `glam init`)", ctx.user))?;
-    let user_obj = db
-        .resolve_commit(&user_ref.commit_hash)
-        .map_err(|e| e.to_string())?;
-    let pipeline =
-        get_str_slot(&user_obj, &["META", "user", "cli", macro_name]).ok_or_else(|| {
+    let (user_label, user_obj) =
+        resolve_user_config(&db, &ctx.users, false, true)?.ok_or_else(|| {
             format!(
-                "macro 'META.user.cli.{macro_name}' not defined in {}/head",
-                ctx.user
+                "user profile '{}' not found (run `glam init`)",
+                ctx.users.join(" + ")
             )
         })?;
+    let pipeline = get_str_slot(&user_obj, &["conf", "cli", macro_name])
+        .ok_or_else(|| format!("macro 'conf.cli.{macro_name}' not defined in {user_label}"))?;
     println!(
-        "Running user macro ':{macro_name}' (from {}/head) -> [{pipeline}] on project '{}'",
-        ctx.user, ctx.project
+        "Running user macro ':{macro_name}' (from {user_label}) -> [{pipeline}] on project '{}'",
+        ctx.display_projects()
     );
     for step in pipeline.split(';') {
         let tokens: Vec<String> = step.split_whitespace().map(String::from).collect();
@@ -1636,7 +1726,11 @@ fn cmd_user_macro(ctx: &CliContext, macro_name: &str) -> Result<(), String> {
 
 fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let mut cur_proj = ctx.project.clone();
+    let mut cur_proj = ctx
+        .projects
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "main".into());
     let mut cur_ref = String::from("head");
     let mut cwd_prefix: Vec<String> = Vec::new();
     println!(
@@ -1710,8 +1804,8 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
             _ => {
                 let sub_ctx = CliContext {
                     home: ctx.home.clone(),
-                    project: cur_proj.clone(),
-                    user: ctx.user.clone(),
+                    projects: vec![cur_proj.clone()],
+                    users: ctx.users.clone(),
                     pure: ctx.pure,
                 };
                 if let Err(e) = dispatch(&sub_ctx, &tokens) {
@@ -1730,7 +1824,7 @@ fn cmd_serve(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
         .unwrap_or("127.0.0.1:7420");
-    http_server::serve_forever(ctx.home.clone(), bind, ctx.user.clone(), ctx.pure)
+    http_server::serve_forever(ctx.home.clone(), bind, ctx.users.clone(), ctx.pure)
 }
 
 fn parse_slot_arg(arg: Option<&String>) -> Result<SlotPath, String> {
@@ -1792,9 +1886,9 @@ fn print_help() {
          \n\
          Global options:\n\
            --home <PATH>         Override $GLAM_HOME (default: ~/.glam)\n\
-           -p, --project <NAME>  Select active project (default: $GLAM_PROJECT or 'main')\n\
-           -u, --user <NAME>     Select user profile object (default: $GLAM_USER or 'user')\n\
-           --pure, --no-user     Disable <user>/head interactive composition\n\
+           -p, --project <SPEC>  Assembly layer (repeatable; ref, @<alg>:<hex>, URL, .glam, (...) / glam:(...))\n\
+           -u, --user <SPEC>     Config layer (repeatable; same uniform specifier grammar; default: 'user')\n\
+           --pure, --no-user     Disable user config composition\n\
          \n\
          Commands:\n\
            init                                   Initialize $GLAM_HOME (main/head + user/head)\n\
@@ -1809,15 +1903,15 @@ fn print_help() {
            verify [<ref>] [--json]                Verify *.META.proof.* + Hoare VCs\n\
            mutate [<ref>] [--timeout-ms N] [--json]\n\
            view [<ref>] [<slot>] [--html|--src]   Inspect docs/views/slots or canonical S-expr\n\
-           query slots|mro|footprint|blast|search ... [--json]\n\
-           diff <ref-a> <ref-b> [--json]          Semantic diff (doc/view vs impl vs interface)\n\
-           extract [<ref>] -o <dir>               Pure reproducible PCC artifact extraction\n\
+           query spec-hash|slots|mro|footprint|blast|search ... [--json]\n\
+           diff <spec-a> <spec-b> [--json]        Semantic diff (doc/view vs impl vs interface)\n\
+           extract [<ref>] [--target <slot>] -o <dir>  Pure reproducible extraction (default: asm.result)\n\
            export [<ref>] -o <file> [--with-proofs]\n\
            import <file> [--as <p/r>] [--lazy-proofs|--trust-proofs]\n\
            remote add|list|status                 Manage remote mirrors & staleness checks\n\
            pull <remote|url> <proj/ref|hash>      BFS wavefront GET /v1/cas pull\n\
            cache stats|clear|gc [--keep-proofs]   Inspect and prune evictable cache spend\n\
-           :<macro>                               Execute META.user.cli.<macro> from user/head\n\
+           :<macro>                               Execute conf.cli.<macro> from composed -u profile\n\
            shell                                  Warm interactive REPL\n\
            serve [--bind 127.0.0.1:7420]          Concurrent WAL web browser + /v1/... API"
     );

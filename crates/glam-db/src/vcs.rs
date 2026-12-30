@@ -392,28 +392,28 @@ impl GlamDb {
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["META", "user", "view", "theme"]),
+                    SlotPath::new(["conf", "view", "theme"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("dark".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["META", "user", "view", "asm_regs"]),
+                    SlotPath::new(["conf", "view", "asm_regs"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("abi".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["META", "user", "cli", "smoke"]),
+                    SlotPath::new(["conf", "cli", "smoke"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("check;verify;mutate".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
-                    SlotPath::new(["META", "user", "cli", "inspect"]),
+                    SlotPath::new(["conf", "cli", "inspect"]),
                     ClauseKind::Introduce {
                         contract: Term::StrTy,
                         body: SlotBody::term(Term::StrVal("view;query slots".into()), vec![]),
@@ -499,9 +499,18 @@ impl GlamDb {
         root_cas: &ContentHash,
     ) -> Result<(SpecStore, SpecHash), DbError> {
         let mut store = SpecStore::new();
-        let mut memo = BTreeMap::new();
-        let root_spec = self.hydrate_spec_rec(root_cas, &mut store, &mut memo)?;
+        let root_spec = self.hydrate_spec_into(root_cas, &mut store)?;
         Ok((store, root_spec))
+    }
+
+    /// Hydrate `root_cas` and all transitive `Spec` dependencies directly into an existing `SpecStore`.
+    pub fn hydrate_spec_into(
+        &self,
+        root_cas: &ContentHash,
+        store: &mut SpecStore,
+    ) -> Result<SpecHash, DbError> {
+        let mut memo = BTreeMap::new();
+        self.hydrate_spec_rec(root_cas, store, &mut memo)
     }
 
     fn hydrate_spec_rec(
@@ -598,6 +607,33 @@ impl GlamDb {
 
     pub fn get_envelope(&self, hash: &ContentHash) -> Result<Option<CasEnvelope>, DbError> {
         self.backend.get_envelope(hash)
+    }
+
+    /// Resolve any CAS `ContentHash` (Commit envelope, Spec envelope, or semantic `SpecHash` digest)
+    /// into `(root_spec_cas, optional_commit_hash)`.
+    pub fn resolve_cas_to_spec(
+        &self,
+        hash: &ContentHash,
+    ) -> Result<(ContentHash, Option<ContentHash>), DbError> {
+        if let Some(env) = self.backend.get_envelope(hash)? {
+            return match env.kind {
+                NodeKind::Commit => {
+                    let commit = self.get_commit(hash)?;
+                    Ok((commit.root_spec, Some(hash.clone())))
+                }
+                NodeKind::Spec => Ok((hash.clone(), None)),
+                other => Err(DbError::UnexpectedNodeKind {
+                    expected: "commit or spec",
+                    found: other.name(),
+                }),
+            };
+        }
+        if let Some(d) = hash.as_digest()
+            && let Some(spec_cas) = self.backend.get_cas_for_spec(SpecHash::from_digest(d))?
+        {
+            return Ok((spec_cas, None));
+        }
+        Err(DbError::UnknownCasNode(hash.clone()))
     }
 
     // =========================================================================
@@ -730,22 +766,25 @@ impl GlamDb {
     // Check, Verify, Mutate, Extract, Query, Diff
     // =========================================================================
 
-    pub fn resolve_commit(&self, commit_hash: &ContentHash) -> Result<ResolvedObject, DbError> {
-        let commit = self.get_commit(commit_hash)?;
-        let (mut store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
+    pub fn resolve_spec(&self, root_spec_cas: &ContentHash) -> Result<ResolvedObject, DbError> {
+        let (mut store, root_sh) = self.hydrate_spec_store(root_spec_cas)?;
         Ok(resolve_object(&mut store, root_sh)?)
     }
 
-    /// Incrementally QTT-check `commit_hash` using persistent `typecheck_facts` in `cache.sqlite`
+    pub fn resolve_commit(&self, commit_hash: &ContentHash) -> Result<ResolvedObject, DbError> {
+        let (root_spec, _) = self.resolve_cas_to_spec(commit_hash)?;
+        self.resolve_spec(&root_spec)
+    }
+
+    /// Incrementally QTT-check `root_spec_cas` using persistent `typecheck_facts` in `cache.sqlite`
     /// and refresh `discovery_index` when `ref_name` is supplied.
-    pub fn check_commit(
+    pub fn check_spec(
         &self,
-        commit_hash: &ContentHash,
+        root_spec_cas: &ContentHash,
         project: &str,
         ref_name: Option<&str>,
     ) -> Result<CheckReport, DbError> {
-        let commit = self.get_commit(commit_hash)?;
-        let (mut store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
+        let (mut store, root_sh) = self.hydrate_spec_store(root_spec_cas)?;
         let mut cache = CheckCache::new();
         let existing_facts = self.backend.load_typecheck_facts()?;
         let existing_set: HashSet<FactHash> = existing_facts.iter().copied().collect();
@@ -773,9 +812,34 @@ impl GlamDb {
         Ok(report)
     }
 
+    /// Incrementally QTT-check `commit_hash` using persistent `typecheck_facts` in `cache.sqlite`
+    /// and refresh `discovery_index` when `ref_name` is supplied.
+    pub fn check_commit(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+        ref_name: Option<&str>,
+    ) -> Result<CheckReport, DbError> {
+        let (root_spec, _) = self.resolve_cas_to_spec(commit_hash)?;
+        self.check_spec(&root_spec, project, ref_name)
+    }
+
     /// Extract the resolved `abi.stack_align` value from an object (defaults to 16).
     pub fn resolved_stack_align(obj: &ResolvedObject) -> u64 {
         eval_u64_slot(obj, &SlotPath::new(["abi", "stack_align"])).unwrap_or(16)
+    }
+
+    /// Evaluate any slot on `root_spec_cas` using `glam-eval`'s staged `ObjectEvaluator`.
+    pub fn eval_spec_slot(
+        &self,
+        root_spec_cas: &ContentHash,
+        path: &SlotPath,
+        cfg: EvalConfig,
+    ) -> Result<Value, DbError> {
+        let obj = self.resolve_spec(root_spec_cas)?;
+        let ev = ObjectEvaluator::new(obj, cfg);
+        ev.eval_slot(path)
+            .map_err(|e| DbError::InvalidInput(format!("eval {}: {e}", path.to_dotted())))
     }
 
     /// Evaluate any slot on `commit_hash` using `glam-eval`'s staged `ObjectEvaluator`.
@@ -785,22 +849,19 @@ impl GlamDb {
         path: &SlotPath,
         cfg: EvalConfig,
     ) -> Result<Value, DbError> {
-        let obj = self.resolve_commit(commit_hash)?;
-        let ev = ObjectEvaluator::new(obj, cfg);
-        ev.eval_slot(path)
-            .map_err(|e| DbError::InvalidInput(format!("eval {}: {e}", path.to_dotted())))
+        let (root_spec, _) = self.resolve_cas_to_spec(commit_hash)?;
+        self.eval_spec_slot(&root_spec, path, cfg)
     }
 
     /// Verify all object-declared `*.META.proof.*` obligations (and Scenario A `fn_log_add`
-    /// Hoare VCs when present), backed by `cache.sqlite` (ONLY reusing `VerifiedLocally` /
-    /// `TrustedExternally` certs, never `UnverifiedCandidate`), and store `NodeKind::Witness`
-    /// envelopes in `durable.sqlite`.
-    pub fn verify_commit_hoare(
+    /// Hoare VCs when present) on `root_spec_cas`, backed by `cache.sqlite`, and store
+    /// `NodeKind::Witness` envelopes in `durable.sqlite`.
+    pub fn verify_spec_hoare(
         &self,
-        commit_hash: &ContentHash,
+        root_spec_cas: &ContentHash,
         project: &str,
     ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
-        let obj = self.resolve_commit(commit_hash)?;
+        let obj = self.resolve_spec(root_spec_cas)?;
         let stack_align = Self::resolved_stack_align(&obj);
 
         let (mut all_vcs, tactics, proof_slot_count) = collect_object_vcs(&obj)?;
@@ -896,6 +957,16 @@ impl GlamDb {
         Ok((report, witness_hashes, stack_align))
     }
 
+    /// Verify all object-declared `*.META.proof.*` obligations on `commit_hash` (or a `Spec` hash).
+    pub fn verify_commit_hoare(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+    ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
+        let (root_spec, _) = self.resolve_cas_to_spec(commit_hash)?;
+        self.verify_spec_hoare(&root_spec, project)
+    }
+
     /// Run built-in timeout-guarded law mutation testing backed by `cache.sqlite`.
     ///
     /// Scales to `O(local blast radius)` via four mechanisms:
@@ -907,14 +978,13 @@ impl GlamDb {
     /// 4. Computes a localized per-mutant `law_hash` from ONLY the mutant's QTT blast radius and
     ///    targeted proof `eval_cone` hashes (NEVER whole-object `root_sh`), so unrelated edits leave
     ///    unaffected mutants at 100% cache hits.
-    pub fn mutate_commit_laws(
+    pub fn mutate_spec_laws(
         &self,
-        commit_hash: &ContentHash,
+        root_spec_cas: &ContentHash,
         project: &str,
         per_mutant_timeout: Duration,
     ) -> Result<MutationReport, DbError> {
-        let commit = self.get_commit(commit_hash)?;
-        let (mut base_store, root_sh) = self.hydrate_spec_store(&commit.root_spec)?;
+        let (mut base_store, root_sh) = self.hydrate_spec_store(root_spec_cas)?;
 
         // 1. Seed base QTT `CheckCache` & `VerifyCache` so mutants only check/solve changed items!
         let mut base_chk = CheckCache::new();
@@ -1269,26 +1339,45 @@ impl GlamDb {
         Ok(report)
     }
 
-    /// Strictly **pure** reproducible extraction (never reads `<user>/head`!).
-    /// Evaluates pure-`glam` `META.out` (when present) and/or Scenario A PCC artifacts,
-    /// caching all emitted artifact blobs in `cache.sqlite` / `blobs/`.
-    pub fn extract_pure_artifacts(
+    /// Run built-in timeout-guarded law mutation testing on `commit_hash` (or a `Spec` hash).
+    pub fn mutate_commit_laws(
         &self,
         commit_hash: &ContentHash,
         project: &str,
+        per_mutant_timeout: Duration,
+    ) -> Result<MutationReport, DbError> {
+        let (root_spec, _) = self.resolve_cas_to_spec(commit_hash)?;
+        self.mutate_spec_laws(&root_spec, project, per_mutant_timeout)
+    }
+
+    /// Strictly **pure** reproducible extraction (never reads `<user>/head`!).
+    /// Evaluates pure-`glam` `target_slot` (default `asm.result`) and/or Scenario A PCC artifacts,
+    /// caching all emitted artifact blobs in `cache.sqlite` / `blobs/`.
+    pub fn extract_spec_artifacts_target(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
         out_dir: &Path,
+        target_slot: Option<&SlotPath>,
     ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
-        let obj = self.resolve_commit(commit_hash)?;
+        let obj = self.resolve_spec(root_spec_cas)?;
         let mut written = Vec::new();
         let mut primary_hash: Option<ArtifactHash> = None;
 
-        // 1. Evaluate pure-glam `META.out` (`Dir` or `Bytes`) when defined on the object!
-        let meta_out = SlotPath::new(["META", "out"]);
-        if obj.slots.contains_key(&meta_out) {
+        // 1. Evaluate pure-glam target slot (default `asm.result`, or explicit `--target <slot>`).
+        let default_out = SlotPath::new(["asm", "result"]);
+        let out_slot = target_slot.unwrap_or(&default_out);
+        if target_slot.is_some() && !obj.slots.contains_key(out_slot) {
+            return Err(DbError::InvalidInput(format!(
+                "extract target slot '{}' not defined on object",
+                out_slot.to_dotted()
+            )));
+        }
+        if obj.slots.contains_key(out_slot) {
             let ev = ObjectEvaluator::new(obj.clone(), EvalConfig::default());
-            let val = ev
-                .eval_slot(&meta_out)
-                .map_err(|e| DbError::InvalidInput(format!("eval META.out failed: {e}")))?;
+            let val = ev.eval_slot(out_slot).map_err(|e| {
+                DbError::InvalidInput(format!("eval {} failed: {e}", out_slot.to_dotted()))
+            })?;
             match val {
                 Value::Dir(dir) => {
                     primary_hash = Some(dir.content_hash());
@@ -1319,15 +1408,16 @@ impl GlamDb {
                 }
                 other => {
                     return Err(DbError::InvalidInput(format!(
-                        "META.out evaluated to non-artifact value: {other}"
+                        "{} evaluated to non-artifact value: {other}",
+                        out_slot.to_dotted()
                     )));
                 }
             }
         }
 
-        // 2. If Scenario A's `fn_log_add` is present, also extract verified PCC bundle.
-        if obj.slots.contains_key(&SlotPath::single("fn_log_add")) {
-            let (verify_report, _, stack_align) = self.verify_commit_hoare(commit_hash, project)?;
+        // 2. If Scenario A's `fn_log_add` is present (and using default target), also extract verified PCC bundle.
+        if target_slot.is_none() && obj.slots.contains_key(&SlotPath::single("fn_log_add")) {
+            let (verify_report, _, stack_align) = self.verify_spec_hoare(root_spec_cas, project)?;
             let (frag, pool) = build_fn_log_add(stack_align, FnLogAddBug::None);
             let (pcc_dir, bin_hash) = package_pcc_dir(&frag, &pool, &verify_report.certificates)
                 .map_err(|e| DbError::InvalidInput(format!("layout/relax failed: {e:?}")))?;
@@ -1361,7 +1451,7 @@ impl GlamDb {
         {
             let (vcs, _, count) = collect_object_vcs(&obj)?;
             if count > 0 {
-                let (rep, _, _) = self.verify_commit_hoare(commit_hash, project)?;
+                let (rep, _, _) = self.verify_spec_hoare(root_spec_cas, project)?;
                 let mut cert_txt = format!("artifact_blake3={art_hash}\n");
                 for c in &rep.certificates {
                     cert_txt.push_str(&format!(
@@ -1392,9 +1482,34 @@ impl GlamDb {
         }
 
         let hash = primary_hash.ok_or_else(|| {
-            DbError::InvalidInput("object defines neither META.out nor fn_log_add".into())
+            DbError::InvalidInput("object defines neither asm.result nor fn_log_add".into())
         })?;
         Ok((hash, written))
+    }
+
+    /// Strictly **pure** reproducible extraction of `commit_hash` (or `Spec` hash) targeting
+    /// `target_slot` (default `asm.result`).
+    pub fn extract_pure_artifacts_target(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+        out_dir: &Path,
+        target_slot: Option<&SlotPath>,
+    ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
+        let (root_spec, _) = self.resolve_cas_to_spec(commit_hash)?;
+        self.extract_spec_artifacts_target(&root_spec, project, out_dir, target_slot)
+    }
+
+    /// Strictly **pure** reproducible extraction (never reads `<user>/head`!).
+    /// Evaluates pure-`glam` `asm.result` (when present) and/or Scenario A PCC artifacts,
+    /// caching all emitted artifact blobs in `cache.sqlite` / `blobs/`.
+    pub fn extract_pure_artifacts(
+        &self,
+        commit_hash: &ContentHash,
+        project: &str,
+        out_dir: &Path,
+    ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
+        self.extract_pure_artifacts_target(commit_hash, project, out_dir, None)
     }
 
     // =========================================================================
@@ -1902,13 +2017,13 @@ impl GlamDb {
     // Semantic Diff, Closure Export/Import, Remotes, Cache Stats
     // =========================================================================
 
-    pub fn semantic_diff(
+    pub fn semantic_diff_specs(
         &self,
-        commit_a: &ContentHash,
-        commit_b: &ContentHash,
+        spec_a: &ContentHash,
+        spec_b: &ContentHash,
     ) -> Result<Vec<SemanticDiffEntry>, DbError> {
-        let obj_a = self.resolve_commit(commit_a)?;
-        let obj_b = self.resolve_commit(commit_b)?;
+        let obj_a = self.resolve_spec(spec_a)?;
+        let obj_b = self.resolve_spec(spec_b)?;
         let mut all_paths: BTreeSet<SlotPath> = BTreeSet::new();
         all_paths.extend(obj_a.slots.keys().cloned());
         all_paths.extend(obj_b.slots.keys().cloned());
@@ -1976,6 +2091,16 @@ impl GlamDb {
         Ok(diffs)
     }
 
+    pub fn semantic_diff(
+        &self,
+        commit_a: &ContentHash,
+        commit_b: &ContentHash,
+    ) -> Result<Vec<SemanticDiffEntry>, DbError> {
+        let (sa, _) = self.resolve_cas_to_spec(commit_a)?;
+        let (sb, _) = self.resolve_cas_to_spec(commit_b)?;
+        self.semantic_diff_specs(&sa, &sb)
+    }
+
     /// Zero-parse topological leaf-first traversal over `CasEnvelope::refs`.
     pub fn collect_closure_topo(
         &self,
@@ -2014,17 +2139,18 @@ impl GlamDb {
         Ok(())
     }
 
-    /// Export a commit closure (plus optional verified witnesses) into `glam-bundle-v1` bytes.
+    /// Export a commit or spec closure (plus optional verified witnesses) into `glam-bundle-v1` bytes.
     pub fn export_bundle(
         &self,
         project: &str,
         ref_name: &str,
-        commit_hash: &ContentHash,
+        root_hash: &ContentHash,
         with_proofs: bool,
     ) -> Result<(Vec<u8>, ExportSummary), DbError> {
-        let mut roots = vec![commit_hash.clone()];
+        let mut roots = vec![root_hash.clone()];
         if with_proofs {
-            let (_, witness_hashes, _) = self.verify_commit_hoare(commit_hash, project)?;
+            let (root_spec, _) = self.resolve_cas_to_spec(root_hash)?;
+            let (_, witness_hashes, _) = self.verify_spec_hoare(&root_spec, project)?;
             roots.extend(witness_hashes);
         }
         let envelopes = self.collect_closure_topo(&roots, with_proofs)?;
@@ -2032,17 +2158,18 @@ impl GlamDb {
             .iter()
             .filter(|e| e.kind == NodeKind::Witness)
             .count();
-        let hints = vec![(
-            project.to_string(),
-            ref_name.to_string(),
-            commit_hash.clone(),
-        )];
+        let hints =
+            if !ref_name.is_empty() && !ref_name.starts_with('@') && !ref_name.starts_with('<') {
+                vec![(project.to_string(), ref_name.to_string(), root_hash.clone())]
+            } else {
+                vec![]
+            };
         let bytes = encode_bundle(&envelopes, &hints);
         let summary = ExportSummary {
             envelopes: envelopes.len(),
             witnesses: witness_count,
             bytes: bytes.len(),
-            root_hash: commit_hash.clone(),
+            root_hash: root_hash.clone(),
         };
         Ok((bytes, summary))
     }

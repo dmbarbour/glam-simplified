@@ -5,6 +5,7 @@ mod commands;
 mod http_client;
 mod http_server;
 mod json;
+mod layers;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,14 +17,8 @@ use crate::commands::{CliContext, dispatch};
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut home_override: Option<PathBuf> = None;
-    let mut project = std::env::var("GLAM_PROJECT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "main".into());
-    let mut user = std::env::var("GLAM_USER")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "user".into());
+    let mut projects: Vec<String> = Vec::new();
+    let mut users: Vec<String> = Vec::new();
     let mut pure = false;
     let mut rest = Vec::new();
 
@@ -41,20 +36,20 @@ fn main() -> ExitCode {
             }
             "-p" | "--project" => {
                 if let Some(v) = raw.get(i + 1) {
-                    project = v.clone();
+                    projects.push(v.clone());
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --project requires a project name");
+                eprintln!("error: --project requires an object specifier");
                 return ExitCode::FAILURE;
             }
             "-u" | "--user" => {
                 if let Some(v) = raw.get(i + 1) {
-                    user = v.clone();
+                    users.push(v.clone());
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --user requires a profile name");
+                eprintln!("error: --user requires an object specifier");
                 return ExitCode::FAILURE;
             }
             "--pure" | "--no-user" => {
@@ -73,10 +68,27 @@ fn main() -> ExitCode {
         }
     }
 
+    if projects.is_empty() {
+        projects.push(
+            std::env::var("GLAM_PROJECT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "main".into()),
+        );
+    }
+    if users.is_empty() {
+        users.push(
+            std::env::var("GLAM_USER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "user".into()),
+        );
+    }
+
     let ctx = CliContext {
         home: resolve_home_dir(home_override.as_deref()),
-        project,
-        user,
+        projects,
+        users,
         pure,
     };
 
@@ -121,6 +133,7 @@ mod tests {
         let home = temp_dir("http_router");
         let db = GlamDb::open(&home).expect("open");
         let (c16, _) = seed_demo_projects(&db).expect("seed");
+        let default_user = vec!["user".to_string()];
 
         // 1. `/v1/refs/main/head` returns JSON + ETag, and conditional `If-None-Match` returns 304!
         let r1 = handle_request(
@@ -130,7 +143,7 @@ mod tests {
                 path: "/v1/refs/main/head".into(),
                 headers: BTreeMap::new(),
             },
-            "user",
+            &default_user,
             false,
         );
         assert_eq!(r1.status, 200);
@@ -149,7 +162,7 @@ mod tests {
                 path: "/v1/refs/main/head".into(),
                 headers: hdrs,
             },
-            "user",
+            &default_user,
             false,
         );
         assert_eq!(r_304.status, 304);
@@ -163,7 +176,7 @@ mod tests {
                 path: cas_path,
                 headers: BTreeMap::new(),
             },
-            "user",
+            &default_user,
             false,
         );
         assert_eq!(r_cas.status, 200);
@@ -184,7 +197,7 @@ mod tests {
                 path: "/p/main/head".into(),
                 headers: BTreeMap::new(),
             },
-            "user",
+            &default_user,
             false,
         );
         assert_eq!(r_html.status, 200);
@@ -205,7 +218,7 @@ mod tests {
                 path: "/p/main/align-32".into(),
                 headers: BTreeMap::new(),
             },
-            "user",
+            &default_user,
             false,
         );
         assert_eq!(r_html32.status, 200);
@@ -213,7 +226,11 @@ mod tests {
         assert!(html32.contains("abi.stack_align = 32"));
         assert!(html32.contains("stack_align=32"));
 
-        // 4. `/cache` renders cache spend metrics.
+        // 4. `/cache` renders cache spend metrics (and `-u` overlay switches dark -> light theme!).
+        let light_user = vec![
+            "user".to_string(),
+            "glam:(:override conf.view.theme = \"light\")".to_string(),
+        ];
         let r_cache = handle_request(
             &db,
             &HttpRequest {
@@ -221,14 +238,15 @@ mod tests {
                 path: "/cache".into(),
                 headers: BTreeMap::new(),
             },
-            "user",
+            &light_user,
             false,
         );
         assert_eq!(r_cache.status, 200);
+        let cache_html = String::from_utf8(r_cache.body).unwrap();
+        assert!(cache_html.contains("proof_certs (VerifiedLocally)"));
         assert!(
-            String::from_utf8(r_cache.body)
-                .unwrap()
-                .contains("proof_certs (VerifiedLocally)")
+            cache_html.contains("background:#fff"),
+            "composable -u theme override must apply to HTTP UI"
         );
 
         let _ = std::fs::remove_dir_all(&home);
@@ -240,8 +258,8 @@ mod tests {
         let dst_home = temp_dir("e2e_dst");
         let ctx_src = CliContext {
             home: src_home.clone(),
-            project: "main".into(),
-            user: "user".into(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
             pure: false,
         };
 
@@ -250,7 +268,7 @@ mod tests {
         dispatch(&ctx_src, &[":smoke".into()]).expect(":smoke user macro");
         // Verify custom `-u <profile>` initialization & macro execution!
         let alt_user_ctx = CliContext {
-            user: "alice".into(),
+            users: vec!["alice".into()],
             ..ctx_src.clone()
         };
         dispatch(&alt_user_ctx, &["init".into()]).expect("init custom user profile");
@@ -269,10 +287,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server_home = src_home.clone();
         let server = thread::spawn(move || {
+            let user_specs = vec!["user".to_string()];
             // Serve requests until test completes (accept 40 connections max or until shutdown).
             for stream in listener.incoming().flatten() {
                 let h = server_home.clone();
-                let _ = handle_connection(stream, &h, "user", false);
+                let _ = handle_connection(stream, &h, &user_specs, false);
             }
         });
 

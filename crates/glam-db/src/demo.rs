@@ -2,11 +2,11 @@
 //! - `main/head`: RV64I ABI (`abi.stack_align = 16`), diamond `ModCycles` + `ModCryptoTaint`
 //!   cooperative `prior` chaining (`exec_add`), late-bound `OpProto`/`Op_ADD`/`Op_CZERO_EQZ`,
 //!   `fn_report`, `fn_log_add`, live-computed `META.doc.*` & `META.view.html` templates,
-//!   and pure-`glam` evaluated `META.out` Merkle `Dir`.
+//!   and pure-`glam` evaluated `asm.result` Merkle `Dir`.
 //! - `main/align-32`: Downstream deep override (`abi.stack_align = 32`) demonstrating
 //!   incremental QTT & Hoare VC cache reuse AND inherited `META.doc.summary`/`META.view.html`
 //!   automatically adapting to `stack_align=32`.
-//! - `user/head`: User CLI macros (`META.user.cli.smoke`, `META.user.cli.inspect`) & viewer settings.
+//! - `user/head`: User CLI macros (`conf.cli.smoke`, `conf.cli.inspect`) & viewer settings.
 
 use glam_hash::ContentHash;
 use glam_kernel::{IntKind, PrimOp, Term, Usage};
@@ -94,7 +94,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
         ),
     );
 
-    // Pure-glam RV64I encoder emitting `abi.stack_align` `addi a0, a0, idx` instructions into `META.out`!
+    // Pure-glam RV64I encoder emitting `abi.stack_align` `addi a0, a0, idx` instructions into `asm.result`!
     let encode_addi = Term::lam(
         Usage::Many,
         u64_ty.clone(),
@@ -175,7 +175,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
     );
 
     // Base RV64I specification with live-computed `META.doc.*`, `META.view.html`,
-    // `META.out`, and declarative `META.proof.*` / `META.tactic.*` / `META.mutant.*`!
+    // `asm.result`, and declarative `META.proof.*` / `META.tactic.*` / `META.mutant.*`!
     let rv64_base = store.insert(
         SpecNode::new()
             .with_clause(SlotClause::new(
@@ -286,7 +286,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
                 },
             ))
             .with_clause(SlotClause::new(
-                SlotPath::new(["META", "out"]),
+                SlotPath::new(["asm", "result"]),
                 ClauseKind::Introduce {
                     contract: Term::Global("Dir".into()),
                     body: SlotBody::term(

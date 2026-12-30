@@ -275,7 +275,7 @@
   (:override elf.e_machine : :U16 = 243u16)
   (:override elf.payload   : :Bytes = (:proj app.built bytes))
 
-  (:introduce META.out : :Dir =
+  (:introduce asm.result : :Dir =
     (:dir_insert_dir :dir_empty "bin"
       (:dir_insert_blob :dir_empty "loops_rv64i" elf.binary)))
 

@@ -386,6 +386,6 @@
       (:str-from-u64 (:cast.i32.u64 (:add.i32 app.arg_a app.arg_b)))
       "</code></li></ul></section>"))
 
-  (:introduce META.out : :Dir =
+  (:introduce asm.result : :Dir =
     (:dir_insert_dir :dir_empty "bin"
       (:dir_insert_lazy_blob :dir_empty "hello_rv64i" (:lazy elf.binary)))))

@@ -11,12 +11,12 @@
 //! - `_foo`, `_a`  — `prior` layer of slot at current prefix (`depth = 0`)
 //! - `^foo`, `^^a` — `final` slot `1, 2, ...` prefix levels up (`depth = 1, 2, ...`)
 //! - `^_foo`       — `prior` layer `1, ...` prefix levels up
-//! - `@<64-hex>`   — content-addressed `SpecHash`
+//! - `@<64-hex>`, `@<alg>:<hex>`, `@b3:<hex>` — crypto-agile content-addressed `SpecHash`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use glam_hash::{Digest, SpecHash};
+use glam_hash::{ContentHash, SpecHash};
 use glam_kernel::{CtorDecl, IntKind, PrimOp, Term, Usage};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
@@ -1188,6 +1188,23 @@ pub fn parse_tx_sexpr(src: &str) -> Result<TxDocument, SexprError> {
         return Ok(doc);
     }
 
+    if sexprs.len() == 1
+        && let Sexpr::List(items) = &sexprs[0]
+        && matches!(items.first(), Some(Sexpr::List(_)))
+    {
+        let mut delta = SpecDelta::default();
+        for item in items {
+            apply_delta_item(&mut delta, item)?;
+        }
+        return Ok(TxDocument {
+            into: None,
+            expect_base: None,
+            author: None,
+            message: None,
+            delta,
+        });
+    }
+
     let mut delta = SpecDelta::default();
     for item in &sexprs {
         apply_delta_item(&mut delta, item)?;
@@ -1346,11 +1363,9 @@ fn parse_parent_edge(parts: &[Sexpr]) -> Result<ParentEdge, SexprError> {
     } else {
         return Err(SexprError::elab("parent edge takes at most one EdgeMap"));
     };
-    if let Some(hex) = target.strip_prefix('@') {
-        let d = Digest::from_hex(hex)
-            .map_err(|_| SexprError::elab(format!("invalid SpecHash hex '{hex}'")))?;
+    if target.starts_with('@') {
         Ok(ParentEdge::Static {
-            spec: SpecHash::from_digest(d),
+            spec: parse_spec_hash_str(target)?,
             edge_map,
         })
     } else {
@@ -2712,12 +2727,22 @@ fn atom_or_str(s: &Sexpr, what: &str) -> Result<String, SexprError> {
     }
 }
 
+fn parse_spec_hash_str(raw: &str) -> Result<SpecHash, SexprError> {
+    let stripped = raw.strip_prefix('@').unwrap_or(raw);
+    let ch = ContentHash::parse(stripped)
+        .map_err(|e| SexprError::elab(format!("invalid SpecHash '{raw}': {e}")))?;
+    let d = ch.as_digest().ok_or_else(|| {
+        SexprError::elab(format!(
+            "unsupported SpecHash algorithm '{}' in '{raw}'",
+            ch.alg.name()
+        ))
+    })?;
+    Ok(SpecHash::from_digest(d))
+}
+
 fn parse_spec_hash_atom(s: &Sexpr) -> Result<SpecHash, SexprError> {
     let a = expect_atom(s, "SpecHash")?;
-    let hex = a.strip_prefix('@').unwrap_or(a);
-    let d =
-        Digest::from_hex(hex).map_err(|_| SexprError::elab(format!("invalid SpecHash '{a}'")))?;
-    Ok(SpecHash::from_digest(d))
+    parse_spec_hash_str(a)
 }
 
 fn parse_int_kind_lower(s: &str) -> Option<IntKind> {
@@ -3063,5 +3088,24 @@ mod tests {
             ),
             "constructing removed variant ExtExpr.Mul MUST fail with UnknownCtor"
         );
+    }
+
+    #[test]
+    fn crypto_agile_spec_hash_surface_forms_and_grouped_clauses_parse() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected =
+            SpecHash::from_digest(glam_hash::Digest::from_hex(hex).expect("valid test digest"));
+        let src = format!(
+            "((:add-parent @{hex}) (:add-parent @blake3-256:{hex}) (:add-parent @blake3:{hex}) (:add-parent @b3:{hex}) (:remove-parent @b3:{hex}))"
+        );
+        let doc = parse_tx_sexpr(&src).expect("parse crypto-agile hashes");
+        assert_eq!(doc.delta.add_parents.len(), 4);
+        for edge in &doc.delta.add_parents {
+            assert_eq!(edge, &ParentEdge::static_parent(expected));
+        }
+        assert_eq!(doc.delta.remove_parents, vec![expected]);
+
+        // Reject unknown hash algorithm cleanly!
+        assert!(parse_tx_sexpr(&format!("(:add-parent @sha999:{hex})")).is_err());
     }
 }
