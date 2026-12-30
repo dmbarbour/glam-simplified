@@ -1327,4 +1327,49 @@ mod tests {
             ))]
         );
     }
+
+    #[test]
+    fn audit_033_alphabetical_substructural_and_alias_positivity_rejected() {
+        // AUD-033a: Unrestricted `A` wrapping later-alphabetical `:unique Z` must be rejected!
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let tx_sub = parse_tx_sexpr(
+            "(:tx
+               (:data :unique Z () (Tok))
+               (:data A () (Wrap (! ^Z))))",
+        )
+        .unwrap();
+        let spec_sub = store.insert(SpecNode {
+            parents: tx_sub.delta.add_parents,
+            clauses: tx_sub.delta.clauses,
+        });
+        let res_sub = check_object(&mut store, &mut cache, &Env::new(), spec_sub);
+        assert!(
+            matches!(
+                res_sub,
+                Err(ObjError::KernelCheckFailed {
+                    err: KernelError::SubstructuralRequiresLinearUsage(_),
+                    ..
+                })
+            ),
+            "AUD-033a: unrestricted A wrapping later-alphabetical :unique Z must fail, got {res_sub:?}"
+        );
+
+        // AUD-033b: `:alias BadFn = (:-> Bad Bad)` must unfold during inductive registration!
+        let tx_alias = parse_tx_sexpr(
+            "(:tx
+               (:alias BadFn = (:-> Bad Bad))
+               (:data Bad () (Roll ($ ^BadFn))))",
+        )
+        .unwrap();
+        let spec_alias = store.insert(SpecNode {
+            parents: tx_alias.delta.add_parents,
+            clauses: tx_alias.delta.clauses,
+        });
+        let res_alias = check_object(&mut store, &mut cache, &Env::new(), spec_alias);
+        assert!(
+            res_alias.is_err(),
+            "AUD-033b: alias hiding higher-order/negative self-ref must be rejected, got {res_alias:?}"
+        );
+    }
 }

@@ -93,38 +93,75 @@ fn check_resolved(
     // Register all user-declared `(:data ...)` inductives and nominal `:opaque`/`:linear`/`:unique`
     // `(:struct ...)` types into a derived `Env`, hashing their interfaces into `data_digest`.
     let mut env_with_data = base_env.clone();
+    let mut schema_env = base_env.clone();
     let mut data_digest_h = FactHash::hasher();
     let mut has_data = false;
+
+    // Populate `schema_env` with all transparent type aliases and opaque slot contracts
+    // BEFORE registering inductives so aliases unfold during positivity/first-order/mode checks
+    // (AUD-033), while keeping `env_with_data` strictly free of non-dep slot decls.
     for (path, slot) in &obj.slots {
-        if let ResolvedSlot::DataDecl {
-            params,
-            ctors,
-            mode,
-            interface_hash,
-            ..
-        } = slot
-        {
-            has_data = true;
-            data_digest_h
-                .write_path(&path.0)
-                .write_digest(interface_hash.digest());
-            env_with_data
-                .register_inductive_with_mode(
-                    path.to_dotted(),
-                    params.clone(),
-                    ctors.clone(),
-                    *mode,
-                )
-                .map_err(|err| ObjError::KernelCheckFailed {
-                    slot: path.clone(),
-                    err,
-                })?;
+        match slot {
+            ResolvedSlot::Abstract { contract, .. } => {
+                let name = path.to_dotted();
+                if schema_env.get(&name).is_none() {
+                    schema_env.insert_opaque(name, contract.clone());
+                }
+            }
+            ResolvedSlot::Term {
+                contract, layers, ..
+            } => {
+                let name = path.to_dotted();
+                if crate::infer::is_type_alias_contract(contract) {
+                    schema_env.insert_transparent(
+                        name,
+                        contract.clone(),
+                        elaborate_layers(path, layers),
+                    );
+                } else if schema_env.get(&name).is_none() {
+                    schema_env.insert_opaque(name, contract.clone());
+                }
+            }
+            _ => {}
         }
     }
-    let nominal_structs: Vec<_> = obj
-        .slots
-        .iter()
-        .filter_map(|(path, slot)| match slot {
+
+    // Collect all `DataDecl`s and nominal `StructDecl`s for one atomic group registration.
+    // Pre-populate declared modes so nominal struct field multiplicities see later-alphabetical
+    // substructural types (AUD-033).
+    let mut pre_mode_env = schema_env.clone();
+    let mut pre_group = Vec::new();
+    for (path, slot) in &obj.slots {
+        match slot {
+            ResolvedSlot::DataDecl { params, mode, .. } => {
+                pre_group.push((path.to_dotted(), params.clone(), Vec::new(), *mode));
+            }
+            ResolvedSlot::StructDecl {
+                is_opaque, mode, ..
+            } if *is_opaque || mode.is_substructural() => {
+                pre_group.push((path.to_dotted(), Vec::new(), Vec::new(), *mode));
+            }
+            _ => {}
+        }
+    }
+    let _ = pre_mode_env.register_inductive_group(pre_group);
+
+    let mut ind_group = Vec::new();
+    for (path, slot) in &obj.slots {
+        match slot {
+            ResolvedSlot::DataDecl {
+                params,
+                ctors,
+                mode,
+                interface_hash,
+                ..
+            } => {
+                has_data = true;
+                data_digest_h
+                    .write_path(&path.0)
+                    .write_digest(interface_hash.digest());
+                ind_group.push((path.to_dotted(), params.clone(), ctors.clone(), *mode));
+            }
             ResolvedSlot::StructDecl {
                 fields,
                 is_opaque,
@@ -132,42 +169,41 @@ fn check_resolved(
                 interface_hash,
                 ..
             } if *is_opaque || mode.is_substructural() => {
-                Some((path, fields, *mode, *interface_hash))
+                has_data = true;
+                data_digest_h
+                    .write_path(&path.0)
+                    .write_digest(interface_hash.digest());
+                let ctor_fields: Vec<(Usage, _)> = fields
+                    .iter()
+                    .map(|(_, fty)| {
+                        let u = if type_resource_mode(&pre_mode_env, fty).is_substructural() {
+                            Usage::One
+                        } else {
+                            Usage::Many
+                        };
+                        (u, fty.clone())
+                    })
+                    .collect();
+                ind_group.push((
+                    path.to_dotted(),
+                    Vec::new(),
+                    vec![CtorDecl {
+                        name: "Mk".to_string(),
+                        fields: ctor_fields,
+                    }],
+                    *mode,
+                ));
             }
-            _ => None,
-        })
-        .collect();
-    for (path, fields, mode, interface_hash) in nominal_structs {
-        has_data = true;
-        data_digest_h
-            .write_path(&path.0)
-            .write_digest(interface_hash.digest());
-        let ctor_fields: Vec<(Usage, _)> = fields
-            .iter()
-            .map(|(_, fty)| {
-                let u = if type_resource_mode(&env_with_data, fty).is_substructural() {
-                    Usage::One
-                } else {
-                    Usage::Many
-                };
-                (u, fty.clone())
-            })
-            .collect();
-        env_with_data
-            .register_inductive_with_mode(
-                path.to_dotted(),
-                Vec::new(),
-                vec![CtorDecl {
-                    name: "Mk".to_string(),
-                    fields: ctor_fields,
-                }],
-                mode,
-            )
-            .map_err(|err| ObjError::KernelCheckFailed {
-                slot: path.clone(),
-                err,
-            })?;
+            _ => {}
+        }
     }
+    schema_env
+        .register_inductive_group(ind_group)
+        .map_err(|(name, err)| ObjError::KernelCheckFailed {
+            slot: SlotPath::from_dotted(&name),
+            err,
+        })?;
+    env_with_data.copy_inductives_from(&schema_env);
     let data_digest = has_data.then(|| data_digest_h.finish());
 
     for (path, slot) in &obj.slots {

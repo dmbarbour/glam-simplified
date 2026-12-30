@@ -1153,4 +1153,254 @@ mod tests {
         };
         assert!(infer_closed(&env_box, &bad_match_rec).is_err());
     }
+
+    #[test]
+    fn audit_k2_inductive_positivity_universe_and_dependent_params() {
+        // AUD-003a: Non-positive inductive via polymorphic container `Cont A = MkCont (A -> Eq Bool true false)`
+        let mut env = Env::new();
+        let eq_false = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(false));
+        env.register_inductive(
+            "Cont",
+            vec![(Usage::Zero, Term::Type(0))],
+            vec![CtorDecl {
+                name: "MkCont".into(),
+                fields: vec![(
+                    Usage::Many,
+                    Term::arrow(Usage::Many, Term::Var(0), eq_false.clone()),
+                )],
+            }],
+        )
+        .unwrap();
+        let bad_res = env.register_inductive(
+            "Bad",
+            vec![],
+            vec![CtorDecl {
+                name: "MkBad".into(),
+                fields: vec![(
+                    Usage::Many,
+                    Term::DataTy {
+                        name: "Cont".into(),
+                        args: vec![Term::DataTy {
+                            name: "Bad".into(),
+                            args: vec![],
+                        }],
+                    },
+                )],
+            }],
+        );
+        assert!(
+            matches!(bad_res, Err(KernelError::NonPositiveInductive(_, _))),
+            "AUD-003a: Cont Bad must be rejected as non-positive, got {bad_res:?}"
+        );
+
+        // AUD-003b: Transparent alias hiding negative occurrence `Neg = \X -> X -> Eq Bool true false`
+        let mut env_alias = Env::new();
+        env_alias.insert_transparent(
+            "Neg",
+            Term::arrow(Usage::Zero, Term::Type(0), Term::Type(0)),
+            Term::lam(
+                Usage::Zero,
+                Term::Type(0),
+                Term::arrow(Usage::Many, Term::Var(0), eq_false),
+            ),
+        );
+        let bad_alias = env_alias.register_inductive(
+            "BadAlias",
+            vec![],
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields: vec![(
+                    Usage::Many,
+                    Term::app(
+                        Term::Global("Neg".into()),
+                        Term::DataTy {
+                            name: "BadAlias".into(),
+                            args: vec![],
+                        },
+                    ),
+                )],
+            }],
+        );
+        assert!(
+            matches!(bad_alias, Err(KernelError::NonPositiveInductive(_, _))),
+            "AUD-003b: transparent Neg alias must not bypass strict positivity, got {bad_alias:?}"
+        );
+
+        // AUD-003c: Universe inconsistency — BoxU holding Type(0) must live in Type(1), NOT Type(0)!
+        let mut env_u = Env::new();
+        env_u
+            .register_inductive(
+                "BoxU",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBoxU".into(),
+                    fields: vec![(Usage::Many, Term::Type(0))],
+                }],
+            )
+            .unwrap();
+        let boxu_sort = infer_closed(
+            &env_u,
+            &Term::DataTy {
+                name: "BoxU".into(),
+                args: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            boxu_sort,
+            Term::Type(1),
+            "AUD-003c: inductive containing Type(0) must have sort Type(1), not Type(0)"
+        );
+
+        // AUD-003d: Forward unregistered inductive reference must be rejected (no ResourceMode bypass)
+        let mut env_fwd = Env::new();
+        let fwd_res = env_fwd.register_inductive(
+            "WrapFwd",
+            vec![],
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields: vec![(
+                    Usage::Many,
+                    Term::DataTy {
+                        name: "NotYetDefined".into(),
+                        args: vec![],
+                    },
+                )],
+            }],
+        );
+        assert!(
+            fwd_res.is_err(),
+            "AUD-003d: unregistered forward inductive must be rejected, got {fwd_res:?}"
+        );
+
+        // Positive sanity: RoseTree via strictly positive List MUST STILL SUCCEED!
+        let mut env_rose = Env::new();
+        env_rose
+            .register_inductive(
+                "List",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![
+                    CtorDecl {
+                        name: "Nil".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "Cons".into(),
+                        fields: vec![
+                            (Usage::Many, Term::Var(0)),
+                            (
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: "List".into(),
+                                    args: vec![Term::Var(0)],
+                                },
+                            ),
+                        ],
+                    },
+                ],
+            )
+            .unwrap();
+        env_rose
+            .register_inductive(
+                "Rose",
+                vec![],
+                vec![CtorDecl {
+                    name: "Node".into(),
+                    fields: vec![
+                        (Usage::Many, Term::u64_ty()),
+                        (
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "List".into(),
+                                args: vec![Term::DataTy {
+                                    name: "Rose".into(),
+                                    args: vec![],
+                                }],
+                            },
+                        ),
+                    ],
+                }],
+            )
+            .expect("strictly positive RoseTree over List must pass");
+
+        // AUD-014: Dependent inductive parameter telescope `(0 A : Type 0) (0 x : A)`
+        let mut env_dep = Env::new();
+        env_dep
+            .register_inductive(
+                "Singleton",
+                vec![(Usage::Zero, Term::Type(0)), (Usage::Zero, Term::Var(0))],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
+        let dep_ok = infer_closed(
+            &env_dep,
+            &Term::DataTy {
+                name: "Singleton".into(),
+                args: vec![Term::u64_ty(), Term::u64_val(42)],
+            },
+        );
+        assert_eq!(
+            dep_ok,
+            Ok(Term::Type(0)),
+            "AUD-014: dependent DataTy params must substitute earlier args"
+        );
+        let dep_bad = infer_closed(
+            &env_dep,
+            &Term::DataTy {
+                name: "Singleton".into(),
+                args: vec![Term::u64_ty(), Term::BoolVal(true)],
+            },
+        );
+        assert!(
+            dep_bad.is_err(),
+            "AUD-014: mismatched second dependent param must fail"
+        );
+
+        // AUD-003e: Mutual negative recursion (`A = MkA (B -> False), B = MkB A`) rejected
+        let mut env_mut = Env::new();
+        let eq_false2 = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(false));
+        let mut_neg = env_mut.register_inductive_group(vec![
+            (
+                "A".into(),
+                vec![],
+                vec![CtorDecl {
+                    name: "MkA".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "B".into(),
+                                args: vec![],
+                            },
+                            eq_false2,
+                        ),
+                    )],
+                }],
+                ResourceMode::UNRESTRICTED,
+            ),
+            (
+                "B".into(),
+                vec![],
+                vec![CtorDecl {
+                    name: "MkB".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::DataTy {
+                            name: "A".into(),
+                            args: vec![],
+                        },
+                    )],
+                }],
+                ResourceMode::UNRESTRICTED,
+            ),
+        ]);
+        assert!(
+            matches!(mut_neg, Err((_, KernelError::NonPositiveInductive(_, _)))),
+            "AUD-003e: mutual negative recursion must be rejected, got {mut_neg:?}"
+        );
+    }
 }
