@@ -549,7 +549,7 @@ fn ambient_synth_env() -> Env {
         ),
     );
     // `for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
-    env.insert_opaque(
+    env.insert_opaque_linear_poly(
         "for_range_lin",
         Term::pi(
             Usage::Zero,
@@ -572,6 +572,7 @@ fn ambient_synth_env() -> Env {
                 ),
             ),
         ),
+        1,
     );
     // `iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
