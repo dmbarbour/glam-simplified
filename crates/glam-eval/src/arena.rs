@@ -10,9 +10,16 @@
 //!   evacuating only live `state` nodes and resetting the dead arena each step so peak
 //!   live symbolic nodes stay strictly bounded to `O(live_state)`.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::value::Value;
+
+thread_local! {
+    /// Per-thread bump-arena watermark so `rewind` / `ping_pong_swap` on one worker thread
+    /// NEVER clobbers live symbolic allocations on sibling threads (`1T == NT`, AUD-066).
+    static LOCAL_LIVE: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Snapshot of bump-arena allocation, `O(1)` rewind, and ping-pong reclamation metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,24 +56,35 @@ impl ArenaTracker {
         if n == 0 {
             return;
         }
+        LOCAL_LIVE.with(|c| c.set(c.get().saturating_add(n)));
         self.total_allocs.fetch_add(n, Ordering::Relaxed);
         let cur = self.current_live.fetch_add(n, Ordering::Relaxed) + n;
         self.peak_live.fetch_max(cur, Ordering::Relaxed);
     }
 
-    /// Save an `O(1)` bump-arena watermark before entering a speculative choice point or loop.
+    /// Save an `O(1)` thread-local bump-arena watermark before entering a choice point or loop.
     #[inline]
     pub fn mark(&self) -> usize {
-        self.current_live.load(Ordering::Relaxed)
+        LOCAL_LIVE.with(Cell::get)
     }
 
-    /// Rewind the bump arena back to `mark` in `O(1)` when a speculative branch fails.
+    /// Rewind this thread's bump arena back to `mark` in `O(1)` when a speculative branch fails.
     #[inline]
     pub fn rewind(&self, mark: usize) {
-        let cur = self.current_live.load(Ordering::Relaxed);
-        let reclaimed = cur.saturating_sub(mark);
-        if cur > mark {
-            self.current_live.store(mark, Ordering::Relaxed);
+        let reclaimed = LOCAL_LIVE.with(|c| {
+            let cur = c.get();
+            let rec = cur.saturating_sub(mark);
+            if cur > mark {
+                c.set(mark);
+            }
+            rec
+        });
+        if reclaimed > 0 {
+            let _ = self
+                .current_live
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(reclaimed))
+                });
         }
         self.rewinds.fetch_add(1, Ordering::Relaxed);
         self.reclaimed_rewind
@@ -78,10 +96,20 @@ impl ArenaTracker {
     #[inline]
     pub fn ping_pong_swap(&self, base_mark: usize, live_state_nodes: usize) {
         let target_live = base_mark.saturating_add(live_state_nodes);
-        let cur = self.current_live.load(Ordering::Relaxed);
-        let reclaimed = cur.saturating_sub(target_live);
-        if cur > target_live {
-            self.current_live.store(target_live, Ordering::Relaxed);
+        let reclaimed = LOCAL_LIVE.with(|c| {
+            let cur = c.get();
+            let rec = cur.saturating_sub(target_live);
+            if cur > target_live {
+                c.set(target_live);
+            }
+            rec
+        });
+        if reclaimed > 0 {
+            let _ = self
+                .current_live
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(reclaimed))
+                });
         }
         self.ping_pong_swaps.fetch_add(1, Ordering::Relaxed);
         self.reclaimed_ping_pong
@@ -122,7 +150,7 @@ pub fn symbolic_node_count(v: &Value) -> usize {
         }
         Value::Data { fields, .. } => 1 + fields.iter().map(symbolic_node_count).sum::<usize>(),
         Value::Lazy(lh) => 1 + lh.env_data.iter().map(symbolic_node_count).sum::<usize>(),
-        Value::Array(buf) => match buf {
+        Value::Array(buf) => match buf.as_ref() {
             crate::value::ArrayBuf::U8(_)
             | crate::value::ArrayBuf::U32(_)
             | crate::value::ArrayBuf::I32(_)
