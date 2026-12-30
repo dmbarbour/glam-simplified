@@ -349,4 +349,89 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn track5_three_way_bitblast_cadical_lrat_parity_on_bv64_edges() {
+        let solver = local_lrat_solver(Duration::from_secs(5));
+        let edges: [u64; 6] = [0, 1, 2, (1u64 << 63) - 1, 1u64 << 63, u64::MAX];
+        for &a in &edges {
+            for &b in &edges {
+                // Force real SAT bit-blasting (non-constant symbolic vars constrained via assumptions!)
+                let assumptions = vec![Pred::Eq(sym("a"), c(a)), Pred::Eq(sym("b"), c(b))];
+                let ops: Vec<(&str, SymExpr, u64)> = vec![
+                    ("add", add(sym("a"), sym("b")), a.wrapping_add(b)),
+                    ("sub", sub(sym("a"), sym("b")), a.wrapping_sub(b)),
+                    ("and", bvand(sym("a"), sym("b")), a & b),
+                    ("or", SymExpr::Or(sym("a").into(), sym("b").into()), a | b),
+                    ("xor", bvxor(sym("a"), sym("b")), a ^ b),
+                ];
+                for (name, expr, expected) in ops {
+                    let vc = VerificationCondition::new(
+                        format!("bb_{name}_{a}_{b}"),
+                        assumptions.clone(),
+                        Pred::Eq(expr, c(expected)),
+                    );
+                    let res = solver.solve_via_lrat(&vc);
+                    assert!(
+                        matches!(res, VerifyOutcome::Valid(_)),
+                        "bitblast+CaDiCaL+LRAT mismatch on {name}({a},{b}) == {expected}: {res:?}"
+                    );
+                }
+                // Unsigned & signed comparisons via real bit-blasting
+                let ult_vc = VerificationCondition::new(
+                    "bb_ult",
+                    assumptions.clone(),
+                    if a < b {
+                        Pred::ULt(sym("a"), sym("b"))
+                    } else {
+                        Pred::Not(Box::new(Pred::ULt(sym("a"), sym("b"))))
+                    },
+                );
+                assert!(matches!(
+                    solver.solve_via_lrat(&ult_vc),
+                    VerifyOutcome::Valid(_)
+                ));
+
+                let slt_vc = VerificationCondition::new(
+                    "bb_slt",
+                    assumptions.clone(),
+                    if (a as i64) < (b as i64) {
+                        Pred::SLt(sym("a"), sym("b"))
+                    } else {
+                        Pred::Not(Box::new(Pred::SLt(sym("a"), sym("b"))))
+                    },
+                );
+                assert!(matches!(
+                    solver.solve_via_lrat(&slt_vc),
+                    VerifyOutcome::Valid(_)
+                ));
+            }
+            for sh in [0u64, 1, 31, 63] {
+                let assumptions = vec![Pred::Eq(sym("a"), c(a)), Pred::Eq(sym("s"), c(sh))];
+                for (name, expr, expected) in [
+                    (
+                        "shl",
+                        SymExpr::Shl(sym("a").into(), sym("s").into()),
+                        a.wrapping_shl(sh as u32),
+                    ),
+                    ("lshr", lshr(sym("a"), sym("s")), a.wrapping_shr(sh as u32)),
+                    (
+                        "ashr",
+                        ashr(sym("a"), sym("s")),
+                        ((a as i64).wrapping_shr(sh as u32)) as u64,
+                    ),
+                ] {
+                    let vc = VerificationCondition::new(
+                        format!("bb_{name}"),
+                        assumptions.clone(),
+                        Pred::Eq(expr, c(expected)),
+                    );
+                    assert!(
+                        matches!(solver.solve_via_lrat(&vc), VerifyOutcome::Valid(_)),
+                        "bitblast+CaDiCaL+LRAT shift mismatch on {name}({a},{sh}) == {expected}"
+                    );
+                }
+            }
+        }
+    }
 }

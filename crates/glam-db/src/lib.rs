@@ -1512,4 +1512,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home_occ);
         let _ = std::fs::remove_dir_all(&home_hits);
     }
+
+    #[test]
+    fn track6_bundle_decoder_seeded_fuzzer() {
+        let home = temp_home("track6_bundle_fuzz");
+        let db = GlamDb::open(&home).expect("open");
+        let mut seed = 0xB00D_1E55_CAFE_0001u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // 1,000 adversarial mutated bundle streams (both bad checksum and valid checksum + hostile body!).
+        for i in 0..1000usize {
+            let len = (next() as usize) % 200;
+            let mut bytes = vec![0u8; len];
+            for b in &mut bytes {
+                *b = (next() & 0xff) as u8;
+            }
+            if i % 2 == 0 {
+                // Craft valid magic + version + valid trailing BLAKE3 checksum to exercise inner decoder!
+                let mut payload = Vec::with_capacity(16 + bytes.len());
+                payload.extend_from_slice(BUNDLE_MAGIC);
+                payload.extend_from_slice(&BUNDLE_VERSION.to_le_bytes());
+                payload.extend_from_slice(&0u16.to_le_bytes());
+                payload.extend_from_slice(&((next() % 16) as u32).to_le_bytes());
+                payload.extend_from_slice(&bytes);
+                let hash = glam_hash::blake3::hash(&payload);
+                payload.extend_from_slice(&hash);
+                bytes = payload;
+            }
+            let t0 = std::time::Instant::now();
+            let _ = db.import_bundle(&bytes, None, &ProofImportMode::VerifyEager);
+            assert!(
+                t0.elapsed().as_millis() < 50,
+                "Track 6.1 bundle fuzzer exceeded 50ms on case {i}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

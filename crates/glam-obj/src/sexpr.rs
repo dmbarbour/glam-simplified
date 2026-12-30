@@ -133,8 +133,9 @@ struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     fn new(src: &'a str) -> Self {
+        let stripped = src.strip_prefix('\u{feff}').unwrap_or(src);
         Self {
-            bytes: src.as_bytes(),
+            bytes: stripped.as_bytes(),
             pos: 0,
             line: 1,
             col: 1,
@@ -237,6 +238,13 @@ impl<'a> Lexer<'a> {
                             || c == b'"'
                         {
                             break;
+                        }
+                        if c < 0x20 || c == 0x7f {
+                            return Err(SexprError::new(
+                                format!("unexpected control byte 0x{c:02x} in atom"),
+                                self.line,
+                                self.col,
+                            ));
                         }
                         self.bump();
                     }

@@ -443,4 +443,92 @@ mod tests {
         assert_eq!(migrated.refs, vec![synthetic_new_leaf]);
         assert_ne!(migrated.content_hash(), parent.content_hash());
     }
+
+    #[test]
+    fn track5_blake3_chunk_boundaries_match_b3sum_oracle() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let Ok(probe) = Command::new("b3sum").arg("--version").output() else {
+            return;
+        };
+        assert!(probe.status.success(), "b3sum binary failed --version");
+
+        // Test all BLAKE3 block (64B), chunk (1024B), parent-merge (2048B), and 64 KiB boundaries.
+        let lengths = [
+            0usize, 1, 63, 64, 65, 1023, 1024, 1025, 2047, 2048, 2049, 4096, 65536, 65537,
+        ];
+        for len in lengths {
+            let mut data = vec![0u8; len];
+            let mut x = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+            for b in &mut data {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = (x & 0xff) as u8;
+            }
+            let ours = Digest::from_bytes(blake3::hash(&data)).to_hex();
+
+            let mut child = Command::new("b3sum")
+                .arg("--no-names")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn b3sum");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&data)
+                .expect("write stdin to b3sum");
+            let out = child.wait_with_output().expect("wait b3sum");
+            assert!(out.status.success(), "b3sum failed on len={len}");
+            let ref_hex = String::from_utf8(out.stdout).unwrap().trim().to_string();
+            assert_eq!(
+                ours, ref_hex,
+                "Track 5 BLAKE3 mismatch vs b3sum at len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn track6_cas_envelope_wire_fuzzer_zero_panics_or_hangs() {
+        use std::time::Instant;
+
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // 1,500 adversarial mutated/random byte streams into CasEnvelope::decode_wire.
+        for i in 0..1500usize {
+            let len = (next_u64() as usize) % 256;
+            let mut bytes = vec![0u8; len];
+            for b in &mut bytes {
+                *b = (next_u64() & 0xff) as u8;
+            }
+            // Bias 1/3 of inputs with valid magic/version header and adversarial lengths.
+            if i % 3 == 0 && bytes.len() >= 8 {
+                bytes[0..4].copy_from_slice(b"GLAM");
+                bytes[4] = 1;
+                bytes[5] = 1;
+                bytes[6] = (i % 5) as u8;
+            }
+            let t0 = Instant::now();
+            if let Ok(env) = CasEnvelope::decode_wire(&bytes) {
+                // Any successfully decoded envelope must roundtrip deterministically.
+                let reencoded = env.encode_wire();
+                let decoded2 = CasEnvelope::decode_wire(&reencoded).expect("redecode");
+                assert_eq!(env, decoded2);
+                assert_eq!(env.content_hash(), decoded2.content_hash());
+            }
+            assert!(
+                t0.elapsed().as_millis() < 50,
+                "CasEnvelope::decode_wire exceeded 50ms budget on fuzz case {i}"
+            );
+        }
+    }
 }

@@ -709,4 +709,369 @@ mod tests {
             "AUD-027b: parallel_argmin_search must select identical tie-break item on 1T vs 4T"
         );
     }
+
+    #[test]
+    fn track5_three_way_arith_parity_all_8_int_widths_and_lrat_forgery_fuzz() {
+        use glam_eval::{EvalConfig, ObjectEvaluator, Value, std_eval_env};
+        use glam_kernel::{ArithOp, IntKind, PrimOp, Term};
+        use glam_obj::{CheckCache, SpecNode, SpecStore, check_object};
+
+        // Empty object evaluator for pure primop evaluation
+        let mut store = SpecStore::new();
+        let sh = store.insert(SpecNode::new());
+        let k_env = std_eval_env();
+        let rep = check_object(&mut store, &mut CheckCache::new(), &k_env, sh).unwrap();
+        let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+
+        let all_kinds = [
+            IntKind::U8,
+            IntKind::U16,
+            IntKind::U32,
+            IntKind::U64,
+            IntKind::I8,
+            IntKind::I16,
+            IntKind::I32,
+            IntKind::I64,
+        ];
+
+        // 1. Track 5.1: Exhaustive boundary 3-way parity across ALL 8 integer widths!
+        //    (glam-kernel::eval_prim == glam-eval::ObjectEvaluator == glam-verify::SymExpr/bitblast)
+        for k in all_kinds {
+            let max_u = k.mask();
+            let half = 1u64 << (k.bits() - 1);
+            let mut edges = vec![0u64, 1, 2, max_u.wrapping_sub(1) & max_u, max_u];
+            if k.is_signed() {
+                edges.extend([
+                    half,                          // MIN
+                    (half + 1) & max_u,            // MIN + 1
+                    (half - 1) & max_u,            // MAX
+                    (half - 2) & max_u,            // MAX - 1
+                    max_u.wrapping_sub(1) & max_u, // -2
+                ]);
+            }
+            edges.sort_unstable();
+            edges.dedup();
+
+            // Binary scalar ops (wrap arith, bitwise, compare, carry/borrow/wide, ok/opt)
+            for &a in &edges {
+                for &b in &edges {
+                    for op in [
+                        PrimOp::IntAddWrap(k),
+                        PrimOp::IntSubWrap(k),
+                        PrimOp::IntMulWrap(k),
+                        PrimOp::IntAnd(k),
+                        PrimOp::IntOr(k),
+                        PrimOp::IntXor(k),
+                        PrimOp::IntEq(k),
+                        PrimOp::IntNe(k),
+                        PrimOp::IntLt(k),
+                        PrimOp::IntLe(k),
+                        PrimOp::IntAddCarry(k),
+                        PrimOp::IntSubBorrow(k),
+                        PrimOp::IntMulWide(k),
+                        PrimOp::IntArithOk(k, ArithOp::Add),
+                        PrimOp::IntArithOk(k, ArithOp::Sub),
+                        PrimOp::IntArithOk(k, ArithOp::Mul),
+                        PrimOp::IntArithOk(k, ArithOp::Div),
+                        PrimOp::IntArithOk(k, ArithOp::Rem),
+                        PrimOp::IntOpt(k, ArithOp::Add),
+                        PrimOp::IntOpt(k, ArithOp::Sub),
+                        PrimOp::IntOpt(k, ArithOp::Mul),
+                        PrimOp::IntOpt(k, ArithOp::Div),
+                        PrimOp::IntOpt(k, ArithOp::Rem),
+                    ] {
+                        let args = vec![Term::IntVal(k, a), Term::IntVal(k, b)];
+                        let term = Term::prim(op, args);
+                        let whnf_res = glam_kernel::whnf(&k_env, &term, 1_000)
+                            .unwrap_or_else(|e| panic!("whnf failed for {op:?}({a},{b}): {e}"));
+                        let eval_res = ev
+                            .eval_term(&term, &[])
+                            .unwrap_or_else(|e| panic!("eval failed for {op:?}({a},{b}): {e}"));
+                        match (&whnf_res, &eval_res) {
+                            (Term::IntVal(wk, wv), Value::Int(ek, evv)) => {
+                                assert_eq!(
+                                    (*wk, *wv),
+                                    (*ek, *evv),
+                                    "whnf!=eval for {op:?}({a},{b})"
+                                );
+                            }
+                            (Term::BoolVal(wb), Value::Bool(eb)) => {
+                                assert_eq!(*wb, *eb, "whnf!=eval for {op:?}({a},{b})");
+                            }
+                            (Term::Pair { fst, snd, .. }, Value::Pair(ef, es)) => {
+                                match (fst.as_ref(), ef.as_ref()) {
+                                    (Term::BoolVal(wb), Value::Bool(eb)) => {
+                                        assert_eq!(*wb, *eb, "pair.fst mismatch {op:?}({a},{b})");
+                                    }
+                                    (Term::IntVal(wk, wv), Value::Int(ek, evv)) => {
+                                        assert_eq!(
+                                            (*wk, *wv),
+                                            (*ek, *evv),
+                                            "pair.fst mismatch {op:?}({a},{b})"
+                                        );
+                                    }
+                                    other => panic!("unexpected pair.fst {other:?}"),
+                                }
+                                match (snd.as_ref(), es.as_ref()) {
+                                    (Term::IntVal(wk, wv), Value::Int(ek, evv)) => {
+                                        assert_eq!(
+                                            (*wk, *wv),
+                                            (*ek, *evv),
+                                            "pair.snd mismatch {op:?}({a},{b})"
+                                        );
+                                    }
+                                    other => panic!("unexpected pair.snd {other:?}"),
+                                }
+                            }
+                            other => panic!("shape mismatch whnf vs eval for {op:?}: {other:?}"),
+                        }
+
+                        // 3rd engine check (`glam-verify` bitblast/symbolic) for 64-bit ops!
+                        if k == IntKind::U64 {
+                            let se = match op {
+                                PrimOp::IntAddWrap(_) => Some(SymExpr::Add(
+                                    SymExpr::Const(a).into(),
+                                    SymExpr::Const(b).into(),
+                                )),
+                                PrimOp::IntSubWrap(_) => Some(SymExpr::Sub(
+                                    SymExpr::Const(a).into(),
+                                    SymExpr::Const(b).into(),
+                                )),
+                                PrimOp::IntMulWrap(_) => Some(SymExpr::Mul(
+                                    SymExpr::Const(a).into(),
+                                    SymExpr::Const(b).into(),
+                                )),
+                                PrimOp::IntAnd(_) => Some(SymExpr::And(
+                                    SymExpr::Const(a).into(),
+                                    SymExpr::Const(b).into(),
+                                )),
+                                PrimOp::IntOr(_) => Some(SymExpr::Or(
+                                    SymExpr::Const(a).into(),
+                                    SymExpr::Const(b).into(),
+                                )),
+                                PrimOp::IntXor(_) => Some(SymExpr::Xor(
+                                    SymExpr::Const(a).into(),
+                                    SymExpr::Const(b).into(),
+                                )),
+                                _ => None,
+                            };
+                            if let Some(expr) = se {
+                                let Term::IntVal(IntKind::U64, expected) = whnf_res else {
+                                    unreachable!();
+                                };
+                                let vc = VerificationCondition::new(
+                                    "parity_u64",
+                                    vec![],
+                                    Pred::Eq(expr, SymExpr::Const(expected)),
+                                );
+                                assert!(
+                                    matches!(
+                                        BuiltInSymbolicSolver.solve(&vc),
+                                        VerifyOutcome::Valid(_)
+                                    ),
+                                    "3-way mismatch bitblast/symbolic for {op:?}({a},{b}) != {expected}"
+                                );
+                            }
+                            let pr = match op {
+                                PrimOp::IntLt(_) => {
+                                    Some(Pred::ULt(SymExpr::Const(a), SymExpr::Const(b)))
+                                }
+                                PrimOp::IntLe(_) => {
+                                    Some(Pred::ULe(SymExpr::Const(a), SymExpr::Const(b)))
+                                }
+                                _ => None,
+                            };
+                            if let Some(pred) = pr {
+                                let Term::BoolVal(expected) = whnf_res else {
+                                    unreachable!();
+                                };
+                                let vc = VerificationCondition::new("parity_u64_cmp", vec![], pred);
+                                assert_eq!(
+                                    matches!(
+                                        BuiltInSymbolicSolver.solve(&vc),
+                                        VerifyOutcome::Valid(_)
+                                    ),
+                                    expected,
+                                    "3-way cmp mismatch for {op:?}({a},{b})"
+                                );
+                            }
+                        } else if k == IntKind::I64 {
+                            let pr = match op {
+                                PrimOp::IntLt(_) => {
+                                    Some(Pred::SLt(SymExpr::Const(a), SymExpr::Const(b)))
+                                }
+                                PrimOp::IntLe(_) => {
+                                    Some(Pred::SLe(SymExpr::Const(a), SymExpr::Const(b)))
+                                }
+                                _ => None,
+                            };
+                            if let Some(pred) = pr {
+                                let Term::BoolVal(expected) = whnf_res else {
+                                    unreachable!();
+                                };
+                                let vc = VerificationCondition::new("parity_i64_cmp", vec![], pred);
+                                assert_eq!(
+                                    matches!(
+                                        BuiltInSymbolicSolver.solve(&vc),
+                                        VerifyOutcome::Valid(_)
+                                    ),
+                                    expected,
+                                    "3-way signed cmp mismatch for {op:?}({a},{b})"
+                                );
+                            }
+                        }
+                    }
+
+                    // Shift boundary amounts: 0, 1, w-1, w, w+1, 64, u64::MAX
+                    for sh in [
+                        0u64,
+                        1,
+                        (k.bits() - 1) as u64,
+                        k.bits() as u64,
+                        (k.bits() + 1) as u64,
+                        64,
+                        u64::MAX,
+                    ] {
+                        for op in [PrimOp::IntShl(k), PrimOp::IntShr(k)] {
+                            let sh_norm = k.normalize(sh);
+                            let term =
+                                Term::prim(op, vec![Term::IntVal(k, a), Term::IntVal(k, sh_norm)]);
+                            let Term::IntVal(wk, wv) =
+                                glam_kernel::whnf(&k_env, &term, 1_000).unwrap()
+                            else {
+                                panic!("expected IntVal from shift");
+                            };
+                            let Value::Int(ek, evv) = ev.eval_term(&term, &[]).unwrap() else {
+                                panic!("expected Value::Int from shift");
+                            };
+                            assert_eq!(
+                                (wk, wv),
+                                (ek, evv),
+                                "shift whnf!=eval {op:?}({a},{sh_norm})"
+                            );
+                            // For in-range shifts (`sh_norm < 64`), SMT-LIB2 `bvshl`/`bvlshr`/`bvashr`
+                            // agree bit-for-bit with hardware-masked `glam` shifts!
+                            if sh_norm < 64
+                                && (k == IntKind::U64
+                                    || (k == IntKind::I64 && matches!(op, PrimOp::IntShr(_))))
+                            {
+                                let se = match op {
+                                    PrimOp::IntShl(_) => SymExpr::Shl(
+                                        SymExpr::Const(a).into(),
+                                        SymExpr::Const(sh_norm).into(),
+                                    ),
+                                    PrimOp::IntShr(IntKind::U64) => SymExpr::LShr(
+                                        SymExpr::Const(a).into(),
+                                        SymExpr::Const(sh_norm).into(),
+                                    ),
+                                    PrimOp::IntShr(IntKind::I64) => SymExpr::AShr(
+                                        SymExpr::Const(a).into(),
+                                        SymExpr::Const(sh_norm).into(),
+                                    ),
+                                    _ => unreachable!(),
+                                };
+                                let vc = VerificationCondition::new(
+                                    "parity_shift",
+                                    vec![],
+                                    Pred::Eq(se, SymExpr::Const(wv)),
+                                );
+                                assert!(
+                                    matches!(
+                                        BuiltInSymbolicSolver.solve(&vc),
+                                        VerifyOutcome::Valid(_)
+                                    ),
+                                    "3-way shift mismatch for {op:?}({a},{sh_norm}) -> {wv}"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Cross-width casts across all 8x8 = 64 pairs!
+                for dst in all_kinds {
+                    let op = PrimOp::IntCast { from: k, to: dst };
+                    let term = Term::prim(op, vec![Term::IntVal(k, a)]);
+                    let Term::IntVal(wk, wv) = glam_kernel::whnf(&k_env, &term, 1_000).unwrap()
+                    else {
+                        panic!("expected IntVal from cast");
+                    };
+                    let Value::Int(ek, evv) = ev.eval_term(&term, &[]).unwrap() else {
+                        panic!("expected Value::Int from cast");
+                    };
+                    assert_eq!((wk, wv), (ek, evv), "cast whnf!=eval {k:?}->{dst:?}({a})");
+                }
+            }
+        }
+
+        // 2. Track 5.2: Exhaustive adversarial LRAT forgery battery (all 10 attack classes!)
+        let mut cnf = CnfFormula::new();
+        cnf.add_clause(vec![1, 2]);
+        cnf.add_clause(vec![-1, 2]);
+        cnf.add_clause(vec![1, -2]);
+        cnf.add_clause(vec![-1, -2]);
+
+        let check_lrat_str = |formula: &CnfFormula, s: &str| {
+            LratProof::parse_ascii(s)
+                .map_err(|e| e.to_string())
+                .and_then(|p| verify_lrat(formula, &p).map_err(|e| format!("{e:?}")))
+        };
+        let valid_proof = "5 2 0 1 2 0\n6 0 5 3 4 0\n";
+        assert!(
+            check_lrat_str(&cnf, valid_proof).is_ok(),
+            "sanity valid LRAT"
+        );
+
+        for (label, forged) in [
+            ("missing_empty_clause", "5 2 0 1 2 0\n"),
+            ("premature_empty_clause", "5 0 1 0\n"),
+            ("invalid_hint_id", "5 2 0 1 999 0\n6 0 5 3 4 0\n"),
+            (
+                "deleted_clause_reused",
+                "5 d 1 0\n6 2 0 1 2 0\n7 0 6 3 4 0\n",
+            ),
+            ("duplicate_clause_id", "1 2 0 1 2 0\n6 0 1 3 4 0\n"),
+            ("out_of_range_var", "5 999999 0 1 2 0\n6 0 5 3 4 0\n"),
+            (
+                "tautological_complementary_dup",
+                "5 1 -1 0 1 0\n6 0 5 3 4 0\n",
+            ),
+            ("truncated_no_trailing_zero", "5 2 0 1 2\n6 0 5 3 4 0\n"),
+            ("rat_invalid_missing_resolvent", "5 2 0 -3 0\n6 0 5 3 4 0\n"),
+            ("zero_clause_id", "0 0 1 2 0\n"),
+        ] {
+            assert!(
+                check_lrat_str(&cnf, forged).is_err(),
+                "Track 5.2 LRAT forgery `{label}` MUST be rejected!"
+            );
+        }
+
+        // 3. Track 6.1: 1,000 seeded fuzz inputs to `verify_lrat` and `parse_vc_spec` (zero panics/OOMs/hangs)
+        let mut seed = 0xCAFE_BEEF_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let lrat_alpha = b"0123456789- d\nc \t99999999999999999999";
+        let vc_alpha = b"() \n\tvcgoalassume=+-*&|^<>!0123456789abcdefxyz\"selectstore";
+        for i in 0..1000usize {
+            let l1 = (next() as usize) % 128;
+            let mut s1 = String::with_capacity(l1);
+            for _ in 0..l1 {
+                s1.push(lrat_alpha[(next() as usize) % lrat_alpha.len()] as char);
+            }
+            let t0 = std::time::Instant::now();
+            let _ = check_lrat_str(&cnf, &s1);
+            let l2 = (next() as usize) % 128;
+            let mut s2 = String::with_capacity(l2);
+            for _ in 0..l2 {
+                s2.push(vc_alpha[(next() as usize) % vc_alpha.len()] as char);
+            }
+            let _ = parse_vc_spec(&s2);
+            assert!(
+                t0.elapsed().as_millis() < 50,
+                "Track 6.1 LRAT/vc_sexpr fuzzer exceeded 50ms on case {i}"
+            );
+        }
+    }
 }

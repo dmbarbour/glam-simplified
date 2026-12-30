@@ -1055,4 +1055,227 @@ mod tests {
             "AUD-063: LazyVal capturing second-class callable must fail closed"
         );
     }
+
+    #[test]
+    fn track6_grammar_differential_whnf_vs_eval_1t_4t_and_threshold_matrix() {
+        use glam_kernel::{IntKind, PrimOp, Term, Usage};
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object};
+
+        // 1. Track 1.3 Phase-Change Threshold Matrix (`T-1, T, T+1` at `par_threshold = 64`):
+        //    Verify bit-identical hashes across `1T`, `2T`, and `4T` at n = 63, 64, 65 for
+        //    `array_tabulate`, `array_map`, `array_reduce`, `array_scan`, and `dir_tabulate_lazy`!
+        let mut store = SpecStore::new();
+        let tx = glam_obj::parse_tx_sexpr(
+            "(:tx
+               (:introduce tab63 : (:Array 63 :U64)
+                 = (:array-tabulate :U64 63 (:lam ($i : :U64) (:u64.add.wrap (:u64.mul.wrap $i 3) 1))))
+               (:introduce tab64 : (:Array 64 :U64)
+                 = (:array-tabulate :U64 64 (:lam ($i : :U64) (:u64.add.wrap (:u64.mul.wrap $i 3) 1))))
+               (:introduce tab65 : (:Array 65 :U64)
+                 = (:array-tabulate :U64 65 (:lam ($i : :U64) (:u64.add.wrap (:u64.mul.wrap $i 3) 1))))
+               (:introduce map63 : (:Array 63 :U64)
+                 = (:array-map :U64 :U64 63 (:lam ($x : :U64) (:u64.xor $x 7)) tab63))
+               (:introduce map64 : (:Array 64 :U64)
+                 = (:array-map :U64 :U64 64 (:lam ($x : :U64) (:u64.xor $x 7)) tab64))
+               (:introduce map65 : (:Array 65 :U64)
+                 = (:array-map :U64 :U64 65 (:lam ($x : :U64) (:u64.xor $x 7)) tab65))
+               (:introduce red63 : :U64
+                 = (:array-reduce :U64 63 0 (:lam ($a : :U64) (:lam ($b : :U64) (:u64.add.wrap $a $b))) map63))
+               (:introduce red64 : :U64
+                 = (:array-reduce :U64 64 0 (:lam ($a : :U64) (:lam ($b : :U64) (:u64.add.wrap $a $b))) map64))
+               (:introduce red65 : :U64
+                 = (:array-reduce :U64 65 0 (:lam ($a : :U64) (:lam ($b : :U64) (:u64.add.wrap $a $b))) map65))
+               (:introduce scan63 : (:prod (:Array 63 :U64) :U64)
+                 = (:array-scan :U64 63 0 (:lam ($a : :U64) (:lam ($b : :U64) (:u64.add.wrap $a $b))) map63))
+               (:introduce scan64 : (:prod (:Array 64 :U64) :U64)
+                 = (:array-scan :U64 64 0 (:lam ($a : :U64) (:lam ($b : :U64) (:u64.add.wrap $a $b))) map64))
+               (:introduce scan65 : (:prod (:Array 65 :U64) :U64)
+                 = (:array-scan :U64 65 0 (:lam ($a : :U64) (:lam ($b : :U64) (:u64.add.wrap $a $b))) map65))
+               (:introduce dir63 : :Dir
+                 = (:dir-tabulate-lazy 63
+                     (:lam ($i : :U64)
+                       (:pair (:str.concat \"f_\" (:str.from-u64 $i))
+                              (:lazy (:bytes.push-le.u64 #x\"\" $i))
+                              : (:prod :Str (:Lazy :Bytes))))))
+               (:introduce dir64 : :Dir
+                 = (:dir-tabulate-lazy 64
+                     (:lam ($i : :U64)
+                       (:pair (:str.concat \"f_\" (:str.from-u64 $i))
+                              (:lazy (:bytes.push-le.u64 #x\"\" $i))
+                              : (:prod :Str (:Lazy :Bytes))))))
+               (:introduce dir65 : :Dir
+                 = (:dir-tabulate-lazy 65
+                     (:lam ($i : :U64)
+                       (:pair (:str.concat \"f_\" (:str.from-u64 $i))
+                              (:lazy (:bytes.push-le.u64 #x\"\" $i))
+                              : (:prod :Str (:Lazy :Bytes)))))))",
+        )
+        .expect("parse threshold matrix");
+        let sh = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+            .expect("threshold matrix checks");
+        let ev1 = ObjectEvaluator::new(
+            rep.resolved.clone(),
+            EvalConfig {
+                max_steps: 500_000,
+                threads: 1,
+                par_threshold: 64,
+            },
+        );
+        let ev2 = ObjectEvaluator::new(
+            rep.resolved.clone(),
+            EvalConfig {
+                max_steps: 500_000,
+                threads: 2,
+                par_threshold: 64,
+            },
+        );
+        let ev4 = ObjectEvaluator::new(
+            rep.resolved.clone(),
+            EvalConfig {
+                max_steps: 500_000,
+                threads: 4,
+                par_threshold: 64,
+            },
+        );
+        for name in [
+            "tab63", "tab64", "tab65", "map63", "map64", "map65", "red63", "red64", "red65",
+            "scan63", "scan64", "scan65", "dir63", "dir64", "dir65",
+        ] {
+            let sp = SlotPath::single(name);
+            let v1 = ev1.eval_slot(&sp).unwrap();
+            let v2 = ev2.eval_slot(&sp).unwrap();
+            let v4 = ev4.eval_slot(&sp).unwrap();
+            assert_eq!(
+                v1.content_hash(),
+                v2.content_hash(),
+                "1T != 2T mismatch at threshold slot {name}"
+            );
+            assert_eq!(
+                v1.content_hash(),
+                v4.content_hash(),
+                "1T != 4T mismatch at threshold slot {name}"
+            );
+        }
+
+        // 2. Track 6.2 Grammar-Aware Differential Fuzzing (`whnf == eval_1T == eval_4T` on 300 random terms)
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        fn gen_term(rng: &mut impl FnMut() -> u64, depth: usize) -> Term {
+            if depth == 0 {
+                return Term::u64_val(rng() % 500);
+            }
+            match rng() % 7 {
+                0 => Term::u64_val(rng() % 500),
+                1 => {
+                    let op = match rng() % 7 {
+                        0 => PrimOp::IntAddWrap(IntKind::U64),
+                        1 => PrimOp::IntSubWrap(IntKind::U64),
+                        2 => PrimOp::IntMulWrap(IntKind::U64),
+                        3 => PrimOp::IntAnd(IntKind::U64),
+                        4 => PrimOp::IntOr(IntKind::U64),
+                        5 => PrimOp::IntXor(IntKind::U64),
+                        _ => PrimOp::IntShr(IntKind::U64),
+                    };
+                    let a = gen_term(rng, depth - 1);
+                    let b = if matches!(op, PrimOp::IntShr(_)) {
+                        Term::u64_val(rng() % 70)
+                    } else {
+                        gen_term(rng, depth - 1)
+                    };
+                    Term::prim(op, vec![a, b])
+                }
+                2 => {
+                    let a = gen_term(rng, depth - 1);
+                    let b = gen_term(rng, depth - 1);
+                    let cond = Term::prim(
+                        if rng() % 2 == 0 {
+                            PrimOp::IntLt(IntKind::U64)
+                        } else {
+                            PrimOp::IntLe(IntKind::U64)
+                        },
+                        vec![a, b],
+                    );
+                    Term::If {
+                        cond: cond.into(),
+                        then_br: gen_term(rng, depth - 1).into(),
+                        else_br: gen_term(rng, depth - 1).into(),
+                    }
+                }
+                3 => {
+                    let v = gen_term(rng, depth - 1);
+                    let r = gen_term(rng, depth - 1);
+                    Term::let_in(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        v,
+                        Term::prim(
+                            PrimOp::IntAddWrap(IntKind::U64),
+                            vec![Term::Var(0), r.shift(1, 0)],
+                        ),
+                    )
+                }
+                4 => {
+                    let a = gen_term(rng, depth - 1);
+                    let b = gen_term(rng, depth - 1);
+                    Term::let_pair(
+                        Term::pair(
+                            Usage::Many,
+                            a,
+                            b,
+                            Term::sigma(Usage::Many, Term::u64_ty(), Term::u64_ty()),
+                        ),
+                        Term::prim(
+                            PrimOp::IntSubWrap(IntKind::U64),
+                            vec![Term::Var(1), Term::Var(0)],
+                        ),
+                    )
+                }
+                5 => {
+                    let a = gen_term(rng, depth - 1);
+                    Term::force(Term::lazy_val(a))
+                }
+                _ => {
+                    let a = gen_term(rng, depth - 1);
+                    Term::proj(
+                        Term::RecordVal(vec![("x".into(), a), ("y".into(), Term::u64_val(9))]),
+                        "x",
+                    )
+                }
+            }
+        }
+
+        let env = std_eval_env();
+        let u64_ty = Term::u64_ty();
+        for i in 0..300usize {
+            let term = gen_term(&mut next, 3);
+            glam_kernel::check(&env, &term, &u64_ty)
+                .unwrap_or_else(|e| panic!("gen term {i} check failed: {e}"));
+            let Term::IntVal(IntKind::U64, expected) = glam_kernel::whnf(&env, &term, 10_000)
+                .unwrap_or_else(|e| panic!("whnf {i} failed: {e}"))
+            else {
+                panic!("expected U64 literal from whnf on term {i}");
+            };
+            let v1 = ev1
+                .eval_term(&term, &[])
+                .unwrap_or_else(|e| panic!("eval 1T {i} failed: {e}"));
+            let v4 = ev4
+                .eval_term(&term, &[])
+                .unwrap_or_else(|e| panic!("eval 4T {i} failed: {e}"));
+            assert_eq!(
+                v1,
+                Value::Int(IntKind::U64, expected),
+                "Track 6.2 whnf != eval_1T on term {i}"
+            );
+            assert_eq!(v1, v4, "Track 6.2 eval_1T != eval_4T on term {i}");
+        }
+    }
 }
