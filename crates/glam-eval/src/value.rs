@@ -6,6 +6,7 @@
 //! or Merkle `Dir`/`BlobRope` artifacts).
 
 use std::fmt;
+use std::sync::Arc;
 
 use glam_hash::{CanonicalHasher, Digest, SpecHash};
 use glam_kernel::{IntKind, Term};
@@ -13,8 +14,8 @@ use glam_obj::SlotPath;
 
 use crate::artifact::{BlobRope, Dir};
 
-/// Compact unboxed-fast-path array backing buffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Compact unboxed-fast-path array backing buffer (representation-independent `PartialEq`/`content_hash`, AUD-067).
+#[derive(Clone, Debug)]
 pub enum ArrayBuf {
     U8(Vec<u8>),
     U32(Vec<u32>),
@@ -22,6 +23,21 @@ pub enum ArrayBuf {
     U64(Vec<u64>),
     Generic(Vec<Value>),
 }
+
+impl PartialEq for ArrayBuf {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ArrayBuf::U8(a), ArrayBuf::U8(b)) => a == b,
+            (ArrayBuf::U32(a), ArrayBuf::U32(b)) => a == b,
+            (ArrayBuf::I32(a), ArrayBuf::I32(b)) => a == b,
+            (ArrayBuf::U64(a), ArrayBuf::U64(b)) => a == b,
+            (ArrayBuf::Generic(a), ArrayBuf::Generic(b)) => a == b,
+            _ => self.len() == other.len() && (0..self.len()).all(|i| self.get(i) == other.get(i)),
+        }
+    }
+}
+
+impl Eq for ArrayBuf {}
 
 impl ArrayBuf {
     pub fn len(&self) -> usize {
@@ -178,7 +194,7 @@ pub enum Value {
         ctor_idx: usize,
         fields: Vec<Value>,
     },
-    Array(ArrayBuf),
+    Array(Arc<ArrayBuf>),
     Lazy(Box<LazyHandle>),
     Blob(BlobRope),
     Dir(Dir),
@@ -294,31 +310,36 @@ impl Value {
                 }
             }
             Value::Array(buf) => {
+                // Canonical representation-independent element hashing (U8([x]) == Generic([Int(U8, x)]), AUD-067)!
                 h.write_u8(9).write_usize(buf.len());
-                match buf {
+                match buf.as_ref() {
                     ArrayBuf::U8(v) => {
-                        h.write_u8(0).write_bytes(v);
+                        for &x in v {
+                            h.write_u8(3)
+                                .write_u8(IntKind::U8.tag())
+                                .write_u64(x as u64);
+                        }
                     }
                     ArrayBuf::U32(v) => {
-                        h.write_u8(1);
                         for &x in v {
-                            h.write_u32(x);
+                            h.write_u8(3)
+                                .write_u8(IntKind::U32.tag())
+                                .write_u64(x as u64);
                         }
                     }
                     ArrayBuf::I32(v) => {
-                        h.write_u8(4);
                         for &x in v {
-                            h.write_u32(x as u32);
+                            h.write_u8(3)
+                                .write_u8(IntKind::I32.tag())
+                                .write_u64(IntKind::I32.normalize(x as i64 as u64));
                         }
                     }
                     ArrayBuf::U64(v) => {
-                        h.write_u8(2);
                         for &x in v {
-                            h.write_u64(x);
+                            h.write_u8(3).write_u8(IntKind::U64.tag()).write_u64(x);
                         }
                     }
                     ArrayBuf::Generic(v) => {
-                        h.write_u8(3);
                         for x in v {
                             x.encode_hash(h);
                         }
@@ -329,6 +350,12 @@ impl Value {
                 h.write_u8(10);
                 if let Some(sh) = &lh.root_spec {
                     h.write_u8(1).write_spec_hash(sh);
+                } else {
+                    h.write_u8(0);
+                }
+                if let Some(sp) = &lh.slot {
+                    h.write_u8(1);
+                    sp.encode(h);
                 } else {
                     h.write_u8(0);
                 }

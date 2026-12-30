@@ -881,4 +881,178 @@ mod tests {
             "AUD-057: exhausted step budget in lazy Dir thunk MUST return Err, not silent empty blob!"
         );
     }
+
+    #[test]
+    fn audit_e2_erasure_rec_callables_arena_arraybuf_and_inplace() {
+        use glam_kernel::{ArithOp, IntKind, PrimOp, Term, Usage};
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        // AUD-067: Representation-independent ArrayBuf equality & content_hash, plus LazyHandle.slot hash!
+        let a_u8 = Value::Array(ArrayBuf::U8(vec![7, 8]).into());
+        let a_gen = Value::Array(
+            ArrayBuf::Generic(vec![Value::Int(IntKind::U8, 7), Value::Int(IntKind::U8, 8)]).into(),
+        );
+        assert_eq!(
+            a_u8, a_gen,
+            "AUD-067a: ArrayBuf::U8 and ArrayBuf::Generic with equal elements must be PartialEq"
+        );
+        assert_eq!(
+            a_u8.content_hash(),
+            a_gen.content_hash(),
+            "AUD-067b: ArrayBuf content_hash must be representation-independent"
+        );
+        let lh1 = Value::Lazy(Box::new(LazyHandle {
+            root_spec: None,
+            slot: Some(SlotPath::single("a")),
+            expr: Term::UnitVal,
+            env_data: vec![],
+        }));
+        let lh2 = Value::Lazy(Box::new(LazyHandle {
+            root_spec: None,
+            slot: Some(SlotPath::single("b")),
+            expr: Term::UnitVal,
+            env_data: vec![],
+        }));
+        assert_ne!(
+            lh1.content_hash(),
+            lh2.content_hash(),
+            "AUD-067c: LazyHandle.slot must participate in content_hash"
+        );
+
+        // AUD-070: eval_prim_value must accept 3-arg IntExact (ignoring erased 3rd proof arg)
+        assert_eq!(
+            eval_prim_value(
+                PrimOp::IntExact(IntKind::U64, ArithOp::Add),
+                &[
+                    Value::Int(IntKind::U64, 2),
+                    Value::Int(IntKind::U64, 3),
+                    Value::Erased,
+                ],
+            )
+            .unwrap(),
+            Value::Int(IntKind::U64, 5)
+        );
+
+        // AUD-061, AUD-062, AUD-064, AUD-065, AUD-068, AUD-069 via full QTT-checked pure glam object!
+        let tx = parse_tx_sexpr(
+            "(:tx
+               (:abstract erased_only : (:Eq :U64 1 1))
+               (:data Witnessed () (Mk ($ :U64) (~ (:Eq :U64 1 1))))
+               (:introduce ctor_erased : :U64
+                 = (:match (:ctor Witnessed.Mk 42 erased_only) Witnessed :U64
+                     (:arm Mk ($v ~pf) $v)))
+               (:introduce pair_erased : :U64
+                 = (:let-pair ($v ~pf)
+                     (:pair 99 erased_only : (:sigma ($x : :U64) (:Eq :U64 1 1)))
+                     $v))
+               (:data Nat () (Z) (S ($ .)))
+               (:introduce curried_rec : (:-> ($ Nat) ($ :U64) :U64)
+                 = (:rec ($go $n : Nat) -> (:-> ($ :U64) :U64)
+                     (:match $n Nat (:-> ($ :U64) :U64)
+                       (:arm Z () (:lam ($acc : :U64) $acc))
+                       (:arm S ($m) (:lam ($acc : :U64) ($go $m (:u64.add.wrap $acc 1)))))))
+               (:introduce test_curried_rec : :U64
+                 = (curried_rec (:ctor Nat.S (:ctor Nat.S (:ctor Nat.S (:ctor Nat.Z)))) 10))
+               (:introduce nested_rec_in_loop : :U64
+                 = ((:rec ($go $n : Nat) -> :U64
+                       (:match $n Nat :U64
+                         (:arm Z () 0)
+                         (:arm S ($m)
+                           (:for-range :U64 2 0
+                             (:lam (($i : :U64) ($acc : :U64))
+                               (:u64.add.wrap $acc (:u64.add.wrap 1 ($go $m))))))))
+                     (:ctor Nat.S (:ctor Nat.S (:ctor Nat.Z)))))
+               (:introduce inc : (:-> ($ :U64) :U64)
+                 = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
+               (:introduce inc_alias : (:-> ($ :U64) :U64) = inc)
+               (:introduce inc_over : (:-> ($ :U64) :U64) = (:lam ($x : :U64) (:u64.add.wrap $x 2)))
+               (:override inc_over = _inc_over)
+               (:introduce test_callables : :U64
+                 = (:let* ((($local_f : (:-> ($ :U64) :U64)) (:lam ($x : :U64) (:u64.add.wrap $x 5)))
+                           (($a : :U64) ($local_f 1))
+                           (($b : :U64) (inc_alias 10))
+                           (($c : :U64) (inc_over 20))
+                           (($d : :U64) ((:if :true inc inc_over) 30)))
+                     (:u64.add.wrap (:u64.add.wrap $a $b) (:u64.add.wrap $c $d))))
+               (:introduce huge_tab : (:Array 1000000000000 :U64)
+                 = (:array-tabulate :U64 1000000000000 (:lam ($i : :U64) $i)))
+               (:introduce inplace_loop : :U64
+                 = (:let (!init : (:Array 1024 :U64))
+                     (:array-tabulate :U64 1024 (:lam ($i : :U64) $i))
+                     (:let (!res : (:Array 1024 :U64))
+                       (:for-range-lin (:Array 1024 :U64) 1024 !init
+                         (:lam (($i : :U64) (!a : (:Array 1024 :U64)))
+                           (:array-set :U64 1024 !a $i (:u64.add.wrap $i 1))))
+                       (:array-get :U64 1024 !res 1023)))))",
+        )
+        .unwrap();
+        let mut store = SpecStore::new();
+        let sh = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+            .expect("AUD-E2 object typechecks cleanly");
+        let ev = ObjectEvaluator::new(
+            rep.resolved,
+            EvalConfig {
+                max_steps: 200_000,
+                threads: 4,
+                par_threshold: 8,
+            },
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("ctor_erased")).unwrap(),
+            Value::Int(IntKind::U64, 42),
+            "AUD-061a: Usage::Zero ctor field must not be evaluated"
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("pair_erased")).unwrap(),
+            Value::Int(IntKind::U64, 99),
+            "AUD-061b: Prop Pair.snd must not be evaluated"
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("test_curried_rec")).unwrap(),
+            Value::Int(IntKind::U64, 13),
+            "AUD-062a: curried Rec must evaluate cleanly"
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("nested_rec_in_loop"))
+                .unwrap(),
+            Value::Int(IntKind::U64, 6),
+            "AUD-062b: Rec self-ref inside for_range lambda must evaluate cleanly"
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("test_callables")).unwrap(),
+            Value::Int(IntKind::U64, 6 + 11 + 22 + 31),
+            "AUD-064: Let/alias/@prior/if second-class callables must dispatch cleanly"
+        );
+        assert!(
+            matches!(
+                ev.eval_slot(&SlotPath::single("huge_tab")),
+                Err(EvalError::StepBudgetExhausted(_))
+            ),
+            "AUD-065: huge array_tabulate must fail with StepBudgetExhausted instead of OOM"
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("inplace_loop")).unwrap(),
+            Value::Int(IntKind::U64, 1024),
+            "AUD-069: linear in-place array_set loop must succeed cleanly"
+        );
+
+        // AUD-063: LazyVal referencing captured second-class callable must return FirstClassFunctionEscaped!
+        let bad_lazy_term = Term::app(
+            Term::lam(
+                Usage::Many,
+                Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty()),
+                Term::lazy_val(Term::app(Term::Var(0), Term::u64_val(1))),
+            ),
+            Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)),
+        );
+        assert_eq!(
+            ev.eval_term(&bad_lazy_term, &[]).unwrap_err(),
+            EvalError::FirstClassFunctionEscaped,
+            "AUD-063: LazyVal capturing second-class callable must fail closed"
+        );
+    }
 }
