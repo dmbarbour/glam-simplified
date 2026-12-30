@@ -989,4 +989,168 @@ mod tests {
         )
         .expect("linear obligation discharged in both TryAlt branches passes");
     }
+
+    #[test]
+    fn audit_k1_debruijn_simultaneous_subst_and_shift_escape() {
+        let env = Env::new();
+        let u64_ty = Term::u64_ty();
+        let prod_u64 = Term::sigma(Usage::Many, u64_ty.clone(), u64_ty.clone());
+
+        // AUD-001a: LetPair double subst_top must NOT capture outer Var(0) (cannot prove 0 == 1)
+        let bad_letpair_ty = Term::pi(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::eq(
+                u64_ty.clone(),
+                Term::let_pair(
+                    Term::pair(
+                        Usage::Many,
+                        Term::u64_val(1),
+                        Term::Var(0),
+                        prod_u64.clone(),
+                    ),
+                    Term::Var(0),
+                ),
+                Term::u64_val(1),
+            ),
+        );
+        let bad_letpair = Term::lam(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::refl(u64_ty.clone(), Term::u64_val(1)),
+        );
+        assert!(
+            check(&env, &bad_letpair, &bad_letpair_ty).is_err(),
+            "AUD-001a: LetPair whnf must not capture free Var(0) to prove 0 == 1"
+        );
+
+        // AUD-001b: Borrow double subst_top must NOT capture outer Var(0)
+        let bad_borrow_ty = Term::pi(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::eq(
+                u64_ty.clone(),
+                Term::borrow(Term::u64_val(1), Term::Var(1), Term::Var(0)),
+                Term::u64_val(1),
+            ),
+        );
+        assert!(
+            check(&env, &bad_letpair, &bad_borrow_ty).is_err(),
+            "AUD-001b: Borrow whnf must not capture free Var(0)"
+        );
+
+        // AUD-001c: Rec double subst_top must NOT capture outer Var(0)
+        let mut env_box = Env::new();
+        env_box
+            .register_inductive(
+                "UBox",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::Many, u64_ty.clone())],
+                }],
+            )
+            .unwrap();
+        let ubox_ty = Term::DataTy {
+            name: "UBox".into(),
+            args: vec![],
+        };
+        let mk_ubox = |v: Term| Term::Ctor {
+            data_name: "UBox".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![v],
+        };
+        let rec_ret_u64 = Term::Rec {
+            mult: Usage::Many,
+            arg_ty: ubox_ty.clone().into(),
+            ret_ty: u64_ty.clone().into(),
+            body: Term::Match {
+                scrutinee: Term::Var(0).into(),
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::Var(0),
+                }],
+            }
+            .into(),
+        };
+        let reduced = whnf(&env_box, &Term::app(rec_ret_u64, mk_ubox(Term::Var(0))), 64).unwrap();
+        assert_eq!(
+            reduced,
+            Term::Var(0),
+            "AUD-001c: Rec whnf must preserve free Var(0) inside argument Ctor"
+        );
+
+        // AUD-002: Negative shift wrap in LetPair / Borrow.cont / Match must NOT prove 1 == 0
+        let dep_sig = Term::sigma(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::eq(u64_ty.clone(), Term::Var(0), Term::u64_val(0)),
+        );
+        let e1 = Term::let_pair(
+            Term::pair(
+                Usage::Many,
+                Term::u64_val(0),
+                Term::refl(u64_ty.clone(), Term::u64_val(0)),
+                dep_sig,
+            ),
+            Term::Var(0),
+        );
+        assert!(
+            infer_closed(&env, &e1).is_err(),
+            "AUD-002a: LetPair must reject return type mentioning bound fst/snd"
+        );
+        let prod_unit = Term::sigma(Usage::Many, Term::UnitTy, Term::UnitTy);
+        let e3 = Term::let_pair(
+            Term::pair(Usage::Many, Term::UnitVal, Term::UnitVal, prod_unit),
+            e1,
+        );
+        let bad_shift_proof = Term::borrow(
+            e3,
+            Term::UnitVal,
+            Term::let_in(Usage::Many, u64_ty.clone(), Term::u64_val(1), Term::Var(2)),
+        );
+        assert!(
+            check(
+                &env,
+                &bad_shift_proof,
+                &Term::eq(u64_ty.clone(), Term::u64_val(1), Term::u64_val(0)),
+            )
+            .is_err(),
+            "AUD-002b: negative shift wrap must NOT prove Eq U64 1 0"
+        );
+
+        // AUD-002c: Borrow.cont returning dependent type mentioning target/obs binder must fail
+        let bad_borrow_cont = Term::borrow(
+            Term::u64_val(0),
+            Term::UnitVal,
+            Term::refl(u64_ty.clone(), Term::Var(1)),
+        );
+        assert!(
+            infer_closed(&env, &bad_borrow_cont).is_err(),
+            "AUD-002c: Borrow.cont must reject type mentioning popped binders"
+        );
+
+        // AUD-013: Extreme AST indices must return Err, never panic or wrap
+        assert!(infer_closed(&env, &Term::Type(u32::MAX)).is_err());
+        assert!(infer_closed(&env, &Term::Var(usize::MAX)).is_err());
+        let bad_match_rec = Term::Rec {
+            mult: Usage::Many,
+            arg_ty: ubox_ty.clone().into(),
+            ret_ty: u64_ty.clone().into(),
+            body: Term::Match {
+                scrutinee: Term::Var(0).into(),
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: usize::MAX,
+                    body: Term::u64_val(0),
+                }],
+            }
+            .into(),
+        };
+        assert!(infer_closed(&env_box, &bad_match_rec).is_err());
+    }
 }

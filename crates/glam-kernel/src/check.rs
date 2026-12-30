@@ -523,6 +523,21 @@ fn ensure_first_order(
     }
 }
 
+fn pop_type(ty: &Term, k: usize) -> Result<Term, KernelError> {
+    if k == 0 {
+        return Ok(ty.clone());
+    }
+    if term_any(
+        ty,
+        0,
+        &mut |d, t| matches!(t, Term::Var(i) if i.checked_sub(d).is_some_and(|r| r < k)),
+    ) {
+        return Err(KernelError::UnboundVar(0));
+    }
+    let dk = isize::try_from(k).map_err(|_| KernelError::UnboundVar(0))?;
+    Ok(ty.shift(-dk, 0))
+}
+
 fn mentions_data(target: &str, term: &Term) -> bool {
     term_any(
         term,
@@ -610,22 +625,42 @@ fn check_structural_rec(
             let dec = matches!(&**scrutinee, Term::Var(v) if *v == arg_var || subterms.contains(v));
             for arm in arms {
                 let k = arm.field_count;
-                let mut subs: BTreeSet<usize> = subterms.iter().map(|s| s + k).collect();
+                let nr = rec_var
+                    .checked_add(k)
+                    .ok_or(KernelError::NonStructuralRecursion)?;
+                let na = arg_var
+                    .checked_add(k)
+                    .ok_or(KernelError::NonStructuralRecursion)?;
+                let mut subs = BTreeSet::new();
+                for &s in subterms {
+                    subs.insert(
+                        s.checked_add(k)
+                            .ok_or(KernelError::NonStructuralRecursion)?,
+                    );
+                }
                 if dec {
                     subs.extend(0..k);
                 }
-                check_structural_rec(&arm.body, rec_var + k, arg_var + k, &subs)?;
+                check_structural_rec(&arm.body, nr, na, &subs)?;
             }
             Ok(())
         }
         _ => term.try_visit_children(&mut |d, c| {
-            let shifted: BTreeSet<usize> = subterms.iter().map(|s| s + d).collect();
-            check_structural_rec(
-                c,
-                rec_var + d,
-                arg_var + d,
-                if d == 0 { subterms } else { &shifted },
-            )
+            let nr = rec_var
+                .checked_add(d)
+                .ok_or(KernelError::NonStructuralRecursion)?;
+            let na = arg_var
+                .checked_add(d)
+                .ok_or(KernelError::NonStructuralRecursion)?;
+            let shifted: BTreeSet<usize> = if d == 0 {
+                BTreeSet::new()
+            } else {
+                subterms
+                    .iter()
+                    .map(|&s| s.checked_add(d).ok_or(KernelError::NonStructuralRecursion))
+                    .collect::<Result<_, _>>()?
+            };
+            check_structural_rec(c, nr, na, if d == 0 { subterms } else { &shifted })
         }),
     }
 }
@@ -641,7 +676,13 @@ fn infer(
     let n = ctx.len();
     let z = || UsageVec::zeros(n);
     match term {
-        Term::Type(u) => Ok((Term::Type(u + 1), z())),
+        Term::Type(u) => Ok((
+            Term::Type(
+                u.checked_add(1)
+                    .ok_or(KernelError::ReductionFuelExhausted)?,
+            ),
+            z(),
+        )),
         Term::Prop | Term::UnitTy | Term::BoolTy | Term::IntTy(_) | Term::StrTy | Term::BytesTy => {
             Ok((Term::Type(0), z()))
         }
@@ -652,12 +693,12 @@ fn infer(
         Term::BytesVal(_) => Ok((Term::BytesTy, z())),
 
         Term::Var(idx) => {
-            let pos = n
-                .checked_sub(1 + *idx)
-                .ok_or(KernelError::UnboundVar(*idx))?;
+            let shift = idx.checked_add(1).ok_or(KernelError::UnboundVar(*idx))?;
+            let pos = n.checked_sub(shift).ok_or(KernelError::UnboundVar(*idx))?;
+            let sd = isize::try_from(shift).map_err(|_| KernelError::UnboundVar(*idx))?;
             let mut u = z();
             u.0[pos] = mode;
-            Ok((ctx[pos].ty.shift((*idx + 1) as isize, 0), u))
+            Ok((ctx[pos].ty.shift(sd, 0), u))
         }
 
         Term::Global(name) => {
@@ -799,7 +840,7 @@ fn infer(
             })?;
             check_mult(n + 1, snd_use, body_u.pop_last())?;
             check_mult(n, fst_use, body_u.pop_last())?;
-            Ok((body_ty.shift(-2, 0), pair_u.add(&body_u)))
+            Ok((pop_type(&body_ty, 2)?, pair_u.add(&body_u)))
         }
 
         Term::If {
@@ -1025,18 +1066,17 @@ fn infer(
                         ty: bind_ty,
                     });
                 }
-                let res = infer(env, ctx, &arm.body, mode);
+                let res = infer(env, ctx, &arm.body, mode).and_then(|(arm_ty, arm_u)| {
+                    let fk =
+                        isize::try_from(arm.field_count).map_err(|_| KernelError::UnboundVar(0))?;
+                    expect_eq(env, ctx, &arm_ty, &ret_ty.shift(fk, 0))?;
+                    Ok(arm_u)
+                });
                 ctx.truncate(n);
-                let (arm_ty, mut arm_u) = res?;
+                let mut arm_u = res?;
                 for &exp in field_uses.iter().rev() {
                     check_mult(n, exp, arm_u.pop_last())?;
                 }
-                expect_eq(
-                    env,
-                    ctx,
-                    &arm_ty.shift(-(arm.field_count as isize), 0),
-                    ret_ty,
-                )?;
                 joined_arms = Some(match joined_arms {
                     None => arm_u,
                     Some(prev) => join_branch_usages(ctx, &prev, &arm_u)?,
@@ -1132,7 +1172,7 @@ fn infer(
             })?;
             check_mult(n + 1, res_use, cont_u.pop_last())?;
             check_mult(n, target_use, cont_u.pop_last())?;
-            Ok((cont_ty.shift(-2, 0), target_u.add(&obs_u).add(&cont_u)))
+            Ok((pop_type(&cont_ty, 2)?, target_u.add(&obs_u).add(&cont_u)))
         }
 
         Term::TryAlt { primary, fallback } => {
@@ -1210,7 +1250,7 @@ pub fn whnf(env: &Env, term: &Term, fuel: usize) -> Result<Term, KernelError> {
             f @ Term::Rec { .. } => {
                 let a = whnf(env, arg, fuel - 1)?;
                 if let (true, Term::Rec { body, .. }) = (matches!(a, Term::Ctor { .. }), &f) {
-                    whnf(env, &body.subst_top(&a).subst_top(&f), fuel - 1)
+                    whnf(env, &subst_params(body, &[f.clone(), a]), fuel - 1)
                 } else {
                     Ok(Term::app(f, a))
                 }
@@ -1219,9 +1259,7 @@ pub fn whnf(env: &Env, term: &Term, fuel: usize) -> Result<Term, KernelError> {
         },
         Term::Let { val, body, .. } => whnf(env, &body.subst_top(val), fuel - 1),
         Term::LetPair { pair, body } => match whnf(env, pair, fuel - 1)? {
-            Term::Pair { fst, snd, .. } => {
-                whnf(env, &body.subst_top(&snd).subst_top(&fst), fuel - 1)
-            }
+            Term::Pair { fst, snd, .. } => whnf(env, &subst_params(body, &[*fst, *snd]), fuel - 1),
             p => Ok(Term::let_pair(p, (**body).clone())),
         },
         Term::If {
@@ -1285,7 +1323,7 @@ pub fn whnf(env: &Env, term: &Term, fuel: usize) -> Result<Term, KernelError> {
         }
         Term::Borrow { target, obs, cont } => {
             let r = obs.subst_top(target);
-            whnf(env, &cont.subst_top(&r).subst_top(target), fuel - 1)
+            whnf(env, &subst_params(cont, &[(**target).clone(), r]), fuel - 1)
         }
         Term::TryAlt { primary, fallback } => {
             let p = whnf(env, primary, fuel - 1)?;

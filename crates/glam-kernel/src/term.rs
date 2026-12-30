@@ -400,12 +400,16 @@ impl Term {
     pub fn shift(&self, delta: isize, cutoff: usize) -> Term {
         if let Term::Var(i) = self {
             return Term::Var(if *i >= cutoff {
-                (*i as isize + delta) as usize
+                if delta >= 0 {
+                    i.saturating_add(delta as usize)
+                } else {
+                    i.saturating_sub(delta.unsigned_abs())
+                }
             } else {
                 *i
             });
         }
-        self.map_children(&mut |d, c| c.shift(delta, cutoff + d))
+        self.map_children(&mut |d, c| c.shift(delta, cutoff.saturating_add(d)))
     }
 
     /// Capture-avoiding substitution of `replacement` for de Bruijn index `target`.
@@ -421,7 +425,10 @@ impl Term {
             if d == 0 {
                 c.subst(target, replacement)
             } else {
-                c.subst(target + d, &replacement.shift(d as isize, 0))
+                c.subst(
+                    target.saturating_add(d),
+                    &replacement.shift(isize::try_from(d).unwrap_or(isize::MAX), 0),
+                )
             }
         })
     }
