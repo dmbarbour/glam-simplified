@@ -483,17 +483,34 @@ fn is_flat_in_ctx(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term, depth: usize)
     }
 }
 
+fn is_prop_pi_body(env: &Env, ty: &Term) -> bool {
+    match whnf_or(env, ty) {
+        Term::Eq { .. } | Term::IsFlat(_) => true,
+        Term::Pi { body_ty, .. } => is_prop_pi_body(env, &body_ty),
+        _ => false,
+    }
+}
+
+fn check_unique_fields(fields: &[(String, Term)]) -> Result<(), KernelError> {
+    let mut seen = BTreeSet::new();
+    for (k, _) in fields {
+        if !seen.insert(k.as_str()) {
+            return Err(KernelError::UnknownField(format!("duplicate field {k}")));
+        }
+    }
+    Ok(())
+}
+
 fn type_has(env: &Env, ty: &Term, pi: bool, bor: bool) -> bool {
     match whnf_or(env, ty) {
         Term::BorrowTy(_) => bor,
         Term::Pi {
             param_ty, body_ty, ..
         } => {
-            (pi && !matches!(
-                whnf_or(env, &body_ty),
-                Term::Prop | Term::Eq { .. } | Term::IsFlat(_)
-            )) || (bor
-                && (type_has(env, &param_ty, false, true) || type_has(env, &body_ty, false, true)))
+            (pi && !is_prop_pi_body(env, &body_ty))
+                || (bor
+                    && (type_has(env, &param_ty, false, true)
+                        || type_has(env, &body_ty, false, true)))
         }
         Term::Sigma {
             fst_mult,
@@ -1063,6 +1080,9 @@ fn infer(
                 return Err(KernelError::ExpectedPi(Box::new(w)));
             };
             ensure_binding_mult(env, mult, &param_ty)?;
+            if matches!(whnf_or(env, &param_ty), Term::Type(_)) && !is_prop(env, ctx, arg) {
+                check_first_order_raw(env, arg, "TypeArg")?;
+            }
             let arg_u = check_expr(
                 env,
                 ctx,
@@ -1120,6 +1140,12 @@ fn infer(
             let (sig_mult, fst_ty, snd_ty) = expect_sigma(env, sigma_ty)?;
             if *fst_mult != sig_mult {
                 return Err(KernelError::PairMultiplicityMismatch(sig_mult, *fst_mult));
+            }
+            if *fst_mult == Usage::Zero
+                && matches!(whnf_or(env, &fst_ty), Term::Type(_))
+                && !is_prop(env, ctx, fst)
+            {
+                check_first_order_raw(env, fst, "Sigma.TypeArg")?;
             }
             let u1 = check_expr(
                 env,
@@ -1195,6 +1221,7 @@ fn infer(
         }
 
         Term::RecordTy(fields) => {
+            check_unique_fields(fields)?;
             let mut max_u = 0u32;
             for (fname, fty) in fields {
                 let s = ensure_sort(env, ctx, fty)?;
@@ -1209,6 +1236,7 @@ fn infer(
         }
 
         Term::RecordVal(fields) => {
+            check_unique_fields(fields)?;
             let (mut total_u, mut field_tys) = (z(), Vec::with_capacity(fields.len()));
             for (fname, fval) in fields {
                 let (fty, u) = infer(env, ctx, fval, mode)?;
@@ -1335,6 +1363,11 @@ fn infer(
             let lbl = format!("Ctor::{data_name}::{}", ctor.name);
             check_arity(&lbl, decl.params.len(), type_args.len())?;
             check_arity(&lbl, ctor.fields.len(), fields.len())?;
+            let res_ty = Term::DataTy {
+                name: data_name.clone(),
+                args: type_args.clone(),
+            };
+            let _ = ensure_sort(env, ctx, &res_ty)?;
             let total_u =
                 fields
                     .iter()
@@ -1349,13 +1382,7 @@ fn infer(
                             cbv_mode(env, mode, *fm, &exp),
                         )?))
                     })?;
-            Ok((
-                Term::DataTy {
-                    name: data_name.clone(),
-                    args: type_args.clone(),
-                },
-                total_u,
-            ))
+            Ok((res_ty, total_u))
         }
 
         Term::Match {
@@ -1806,6 +1833,9 @@ fn def_eq(
         )
     };
     match (&wa, &wb) {
+        (Term::IntVal(k1, v1), Term::IntVal(k2, v2)) => {
+            Ok(k1 == k2 && k1.normalize(*v1) == k2.normalize(*v2))
+        }
         (
             Term::Lam {
                 mult,
@@ -1821,15 +1851,111 @@ fn def_eq(
                 param_ty,
                 body,
             },
-        ) => with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
-            def_eq(
-                env,
+        ) => {
+            if let Ok((oty, _)) = infer(env, ctx, other, Usage::Zero)
+                && let Term::Pi {
+                    mult: om,
+                    param_ty: op,
+                    ..
+                } = whnf_or(env, &oty)
+                && om == *mult
+                && def_eq(env, ctx, param_ty, &op, fuel - 1)?
+            {
+                with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
+                    def_eq(
+                        env,
+                        ctx,
+                        body,
+                        &Term::app(other.shift(1, 0), Term::Var(0)),
+                        fuel - 1,
+                    )
+                })
+            } else {
+                Ok(false)
+            }
+        }
+        (Term::LetPair { pair: p1, body: b1 }, Term::LetPair { pair: p2, body: b2 }) => {
+            if !def_eq(env, ctx, p1, p2, fuel - 1)? {
+                return Ok(false);
+            }
+            let (fm, ft, st) = if let Ok((pt, _)) = infer(env, ctx, p1, Usage::Zero)
+                && let Ok(sig) = expect_sigma(env, &pt)
+            {
+                sig
+            } else {
+                (Usage::Many, Term::UnitTy.into(), Term::UnitTy.into())
+            };
+            with_local(ctx, fm, *ft, |ctx| {
+                with_local(ctx, Usage::Many, *st, |ctx| {
+                    def_eq(env, ctx, b1, b2, fuel - 1)
+                })
+            })
+        }
+        (
+            Term::Match {
+                scrutinee: s1,
+                ret_ty: r1,
+                arms: a1,
+            },
+            Term::Match {
+                scrutinee: s2,
+                ret_ty: r2,
+                arms: a2,
+            },
+        ) => {
+            if a1.len() != a2.len()
+                || !def_eq(env, ctx, s1, s2, fuel - 1)?
+                || !def_eq(env, ctx, r1, r2, fuel - 1)?
+            {
+                return Ok(false);
+            }
+            for (x, y) in a1.iter().zip(a2) {
+                if x.ctor_idx != y.ctor_idx || x.field_count != y.field_count {
+                    return Ok(false);
+                }
+                let n0 = ctx.len();
+                for _ in 0..x.field_count {
+                    ctx.push(LocalEntry {
+                        mult: Usage::Many,
+                        ty: Term::UnitTy,
+                    });
+                }
+                let eq = def_eq(env, ctx, &x.body, &y.body, fuel - 1);
+                ctx.truncate(n0);
+                if !eq? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (
+            Term::Rec {
+                mult: m1,
+                arg_ty: a1,
+                ret_ty: r1,
+                body: b1,
+            },
+            Term::Rec {
+                mult: m2,
+                arg_ty: a2,
+                ret_ty: r2,
+                body: b2,
+            },
+        ) => Ok(m1 == m2
+            && def_eq(env, ctx, a1, a2, fuel - 1)?
+            && with_local(ctx, *m1, (**a1).clone(), |ctx| {
+                def_eq(env, ctx, r1, r2, fuel - 1)
+            })?
+            && with_local(
                 ctx,
-                body,
-                &Term::app(other.shift(1, 0), Term::Var(0)),
-                fuel - 1,
-            )
-        }),
+                Usage::Many,
+                Term::pi(*m1, (**a1).clone(), (**r1).clone()),
+                |ctx| {
+                    with_local(ctx, *m1, a1.shift(1, 0), |ctx| {
+                        def_eq(env, ctx, b1, b2, fuel - 1)
+                    })
+                },
+            )?),
         (Term::RecordTy(f1), Term::RecordTy(f2)) | (Term::RecordVal(f1), Term::RecordVal(f2)) => {
             Ok(f1.len() == f2.len()
                 && f1.iter().zip(f2).all(|((k1, _), (k2, _))| k1 == k2)
@@ -1942,12 +2068,16 @@ fn abelian_eq(
     }
     let mut merged: Vec<(Term, u64)> = Vec::new();
     for (atom, coeff) in atoms {
-        match merged
-            .iter_mut()
-            .find(|(r, _)| def_eq(env, ctx, r, &atom, fuel - 1).unwrap_or(false))
-        {
-            Some((_, tot)) => *tot = k.normalize(tot.wrapping_add(coeff)),
-            None => merged.push((atom, k.normalize(coeff))),
+        let mut found = false;
+        for (r, tot) in &mut merged {
+            if def_eq(env, ctx, r, &atom, rem)? {
+                *tot = k.normalize(tot.wrapping_add(coeff));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            merged.push((atom, k.normalize(coeff)));
         }
     }
     Ok(merged.iter().all(|(_, c)| *c == 0))
