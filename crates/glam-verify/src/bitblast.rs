@@ -903,6 +903,32 @@ impl<S: SatDiscoveryBackend> TieredSolver<S> {
         self
     }
 
+    fn call_external(
+        ext: &dyn ExternalSmtEscalation,
+        vc: &VerificationCondition,
+        timeout: Duration,
+    ) -> VerifyOutcome {
+        let expected_gh = vc.goal_hash();
+        match ext.solve_smt(vc, timeout) {
+            VerifyOutcome::Valid(mut cert) => {
+                if cert.goal_hash != expected_gh {
+                    return VerifyOutcome::Refuted {
+                        vc_name: vc.name.clone(),
+                        reason: format!(
+                            "SECURITY: external SMT '{}' returned mismatched GoalHash",
+                            ext.name()
+                        ),
+                    };
+                }
+                if !cert.backend.starts_with("external:") {
+                    cert.backend = format!("external:{}", cert.backend);
+                }
+                VerifyOutcome::Valid(cert)
+            }
+            other => other,
+        }
+    }
+
     /// Solve a VC directly via Tier 2 (bit-blaster + SAT + LRAT), skipping Tier 1.
     /// Useful for differential testing and certifying proofs with portable LRAT witnesses.
     pub fn solve_via_lrat(&self, vc: &VerificationCondition) -> VerifyOutcome {
@@ -911,7 +937,7 @@ impl<S: SatDiscoveryBackend> TieredSolver<S> {
             Ok(bb) => bb,
             Err(e) => {
                 if let Some(ext) = &self.external_smt {
-                    return ext.solve_smt(vc, self.per_vc_timeout);
+                    return Self::call_external(ext.as_ref(), vc, self.per_vc_timeout);
                 }
                 return VerifyOutcome::Refuted {
                     vc_name: vc.name.clone(),
@@ -968,7 +994,7 @@ impl<S: SatDiscoveryBackend> TieredSolver<S> {
             },
             SatDiscoveryResult::Unknown { reason } => {
                 if let Some(ext) = &self.external_smt {
-                    return ext.solve_smt(vc, self.per_vc_timeout);
+                    return Self::call_external(ext.as_ref(), vc, self.per_vc_timeout);
                 }
                 VerifyOutcome::Refuted {
                     vc_name: vc.name.clone(),

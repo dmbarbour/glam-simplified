@@ -130,19 +130,19 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
     let _flags = r.read_u16()?;
     let record_count = r.read_u32()? as usize;
 
-    let mut envelopes_imported = 0usize;
+    let mut staged_envelopes = Vec::new();
+    let mut staged_certs = Vec::new();
     let mut proofs_verified_locally = 0usize;
     let mut proofs_marked_unverified = 0usize;
     let mut proofs_trusted_externally = 0usize;
     let mut ref_hints = Vec::new();
 
+    // Phase 1: Decode and verify every envelope & witness BEFORE persisting any bytes to DB!
     for _ in 0..record_count {
         match r.read_u8()? {
             0x01 => {
                 let wire = r.read_bytes()?;
                 let env = CasEnvelope::decode_wire(wire)?;
-                backend.put_envelope(&env)?;
-                envelopes_imported += 1;
 
                 // `NodeKind::Spec` nodes are imported 100% zero-parse (`SpecHash == CasEnvelope::content_hash()`).
                 if env.kind == NodeKind::Witness {
@@ -161,7 +161,7 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
                         ProofImportMode::VerifyEager => {
                             match verify_witness_locally(&wit.vc, &wit.witness_trace) {
                                 VerifyOutcome::Valid(cert) => {
-                                    backend.put_proof_cert(&StoredProofCert {
+                                    staged_certs.push(StoredProofCert {
                                         goal_hash: cert.goal_hash,
                                         checker_ver: CHECKER_VERSION.into(),
                                         status: VerificationStatus::VerifiedLocally,
@@ -169,7 +169,7 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
                                         backend: cert.backend,
                                         witness_trace: cert.witness_trace,
                                         project: project_hint.to_string(),
-                                    })?;
+                                    });
                                     proofs_verified_locally += 1;
                                 }
                                 VerifyOutcome::Refuted { vc_name, reason } => {
@@ -181,7 +181,7 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
                             }
                         }
                         ProofImportMode::Lazy => {
-                            backend.put_proof_cert(&StoredProofCert {
+                            staged_certs.push(StoredProofCert {
                                 goal_hash: actual_goal,
                                 checker_ver: CHECKER_VERSION.into(),
                                 status: VerificationStatus::UnverifiedCandidate,
@@ -189,11 +189,11 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
                                 backend: wit.backend,
                                 witness_trace: wit.witness_trace,
                                 project: project_hint.to_string(),
-                            })?;
+                            });
                             proofs_marked_unverified += 1;
                         }
                         ProofImportMode::TrustExternal(source) => {
-                            backend.put_proof_cert(&StoredProofCert {
+                            staged_certs.push(StoredProofCert {
                                 goal_hash: actual_goal,
                                 checker_ver: CHECKER_VERSION.into(),
                                 status: VerificationStatus::TrustedExternally,
@@ -201,11 +201,12 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
                                 backend: wit.backend,
                                 witness_trace: wit.witness_trace,
                                 project: project_hint.to_string(),
-                            })?;
+                            });
                             proofs_trusted_externally += 1;
                         }
                     }
                 }
+                staged_envelopes.push(env);
             }
             0x02 => {
                 let proj = r.read_str()?;
@@ -226,6 +227,15 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
             "trailing {} bytes in bundle",
             r.remaining()
         )));
+    }
+
+    // Phase 2: All records and proofs validated — persist envelopes and certs!
+    let envelopes_imported = staged_envelopes.len();
+    for env in &staged_envelopes {
+        backend.put_envelope(env)?;
+    }
+    for cert in &staged_certs {
+        backend.put_proof_cert(cert)?;
     }
 
     Ok(ImportSummary {
