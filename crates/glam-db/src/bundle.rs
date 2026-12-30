@@ -25,7 +25,7 @@ use glam_hash::{CasEnvelope, ContentHash, Digest, NodeKind, WireReader, WireWrit
 use glam_verify::{VerifyOutcome, verify_witness_locally};
 
 use crate::backend::StorageBackend;
-use crate::codec::unpack_witness_envelope;
+use crate::codec::{unpack_commit_envelope, unpack_witness_envelope};
 use crate::error::DbError;
 use crate::types::{StoredProofCert, VerificationStatus};
 
@@ -138,7 +138,7 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
     project_hint: &str,
     mode: &ProofImportMode,
 ) -> Result<ImportSummary, DbError> {
-    decode_and_import_bundle_with_policy(backend, bytes, project_hint, mode, false)
+    decode_and_import_bundle_full(backend, bytes, project_hint, None, &["user"], mode)
 }
 
 /// Decode, checksum-verify, and import a `glam-bundle-v1` byte stream into `backend`,
@@ -150,6 +150,25 @@ pub fn decode_and_import_bundle_with_policy<B: StorageBackend>(
     mode: &ProofImportMode,
     allow_user_ref_hints: bool,
 ) -> Result<ImportSummary, DbError> {
+    let protected: &[&str] = if allow_user_ref_hints { &[] } else { &["user"] };
+    decode_and_import_bundle_full(backend, bytes, project_hint, None, protected, mode)
+}
+
+/// Full atomic Phase-1/Phase-2 `glam-bundle-v1` decoder & importer (`R2-S5-06`):
+/// validates checksum, all envelope wire encodings, `unpack_commit_envelope` on all `Commit`
+/// envelopes, all proofs, `--as` target existence/commit-kind, and protected user profile names
+/// in Phase 1 BEFORE writing a single byte to SQLite in Phase 2!
+pub fn decode_and_import_bundle_full<B: StorageBackend>(
+    backend: &B,
+    bytes: &[u8],
+    project_hint: &str,
+    project_override: Option<(&str, &str)>,
+    protected_users: &[&str],
+    mode: &ProofImportMode,
+) -> Result<ImportSummary, DbError> {
+    if let Some((proj, ref_name)) = project_override {
+        validate_ref_target(proj, ref_name)?;
+    }
     if bytes.len() < 8 + 2 + 2 + 4 + 32 {
         return Err(DbError::InvalidBundle("bundle truncated".into()));
     }
@@ -187,7 +206,7 @@ pub fn decode_and_import_bundle_with_policy<B: StorageBackend>(
     let mut ref_hints = Vec::new();
     let mut last_commit: Option<ContentHash> = None;
 
-    // Phase 1: Decode and verify every envelope & witness BEFORE persisting any bytes to DB!
+    // Phase 1: Decode and verify every envelope, commit body, proof, & target ref BEFORE persisting!
     for _ in 0..record_count {
         match r.read_u8()? {
             0x01 => {
@@ -195,6 +214,8 @@ pub fn decode_and_import_bundle_with_policy<B: StorageBackend>(
                 let env = CasEnvelope::decode_wire(wire)?;
                 let env_hash = env.content_hash();
                 if env.kind == NodeKind::Commit {
+                    // Reject corrupt Commit bodies in Phase 1 before writing anything (`R2-S5-06`).
+                    unpack_commit_envelope(&env)?;
                     last_commit = Some(env_hash.clone());
                 }
                 staged_kinds.insert(env_hash, env.kind);
@@ -284,28 +305,56 @@ pub fn decode_and_import_bundle_with_policy<B: StorageBackend>(
         )));
     }
 
-    // Validate every `0x02` ref hint BEFORE persisting any envelope (AUD-074):
-    // names must be well-formed, protected `user` profile cannot be overwritten implicitly,
-    // and target hashes must resolve to an actual `Commit` envelope!
-    for (proj, ref_name, commit_hash) in &ref_hints {
-        validate_ref_target(proj, ref_name)?;
-        if !allow_user_ref_hints && proj == "user" {
+    let check_commit_hash = |commit_hash: &ContentHash, label: &str| -> Result<(), DbError> {
+        if let Some(&k) = staged_kinds.get(commit_hash) {
+            if k != NodeKind::Commit {
+                return Err(DbError::InvalidBundle(format!(
+                    "target hash {commit_hash} for '{label}' is {}, expected commit",
+                    k.name()
+                )));
+            }
+            return Ok(());
+        }
+        let Some(existing) = backend.get_envelope(commit_hash)? else {
             return Err(DbError::InvalidBundle(format!(
-                "refusing to apply untrusted bundle ref hint targeting protected 'user/{ref_name}' (pass --as explicitly to override)"
+                "ref target '{label}' references missing commit hash {commit_hash}"
+            )));
+        };
+        if existing.kind != NodeKind::Commit {
+            return Err(DbError::InvalidBundle(format!(
+                "target hash {commit_hash} for '{label}' is {}, expected commit",
+                existing.kind.name()
             )));
         }
-        let kind = match staged_kinds.get(commit_hash).copied() {
-            Some(k) => Some(k),
-            None => backend.get_envelope(commit_hash)?.map(|e| e.kind),
-        };
-        if kind != Some(NodeKind::Commit) {
-            return Err(DbError::InvalidBundle(format!(
-                "ref hint '{proj}/{ref_name}' targets missing or non-commit hash {commit_hash}"
-            )));
+        unpack_commit_envelope(&existing)?;
+        Ok(())
+    };
+
+    // Validate `--as` target OR every `0x02` ref hint in Phase 1 BEFORE persisting anything!
+    if let Some((proj, ref_name)) = project_override {
+        let commit_h = ref_hints
+            .first()
+            .map(|(_, _, h)| h.clone())
+            .or_else(|| last_commit.clone())
+            .ok_or_else(|| {
+                DbError::InvalidBundle(format!(
+                    "bundle contains no commit envelope to bind to '{proj}/{ref_name}'"
+                ))
+            })?;
+        check_commit_hash(&commit_h, &format!("{proj}/{ref_name}"))?;
+    } else {
+        for (proj, ref_name, commit_hash) in &ref_hints {
+            validate_ref_target(proj, ref_name)?;
+            if proj == "user" || protected_users.iter().any(|&u| u == proj) {
+                return Err(DbError::InvalidBundle(format!(
+                    "refusing to apply untrusted bundle ref hint targeting protected '{proj}/{ref_name}' (pass --as explicitly to override)"
+                )));
+            }
+            check_commit_hash(commit_hash, &format!("{proj}/{ref_name}"))?;
         }
     }
 
-    // Phase 2: All records, proofs, and ref hints validated — persist envelopes and certs!
+    // Phase 2: All records, commits, proofs, and ref targets validated — persist atomically!
     let envelopes_imported = staged_envelopes.len();
     for env in &staged_envelopes {
         backend.put_envelope(env)?;

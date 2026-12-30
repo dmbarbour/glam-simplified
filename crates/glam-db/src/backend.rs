@@ -881,22 +881,30 @@ impl StorageBackend for SqliteBackend {
         query: &str,
         project: Option<&str>,
     ) -> Result<Vec<DiscoveryRecord>, DbError> {
-        let pattern = format!("%{}%", query.to_lowercase());
+        // Escape SQLite LIKE wildcards (`\`, `%`, `_`) so literal identifiers match cleanly (`R2-S5-Low19`).
+        let mut escaped = String::with_capacity(query.len());
+        for ch in query.to_lowercase().chars() {
+            if matches!(ch, '\\' | '%' | '_') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        let pattern = format!("%{escaped}%");
         let mut stmt = if project.is_some() {
             self.cache.prepare(
                 "SELECT project, ref_name, slot_path, doc_summary, doc_tags, contract_repr, impl_hash
                  FROM discovery_index
                  WHERE project = ?2
-                   AND (LOWER(slot_path) LIKE ?1 OR LOWER(doc_summary) LIKE ?1
-                        OR LOWER(doc_tags) LIKE ?1 OR LOWER(contract_repr) LIKE ?1)
+                   AND (LOWER(slot_path) LIKE ?1 ESCAPE '\\' OR LOWER(doc_summary) LIKE ?1 ESCAPE '\\'
+                        OR LOWER(doc_tags) LIKE ?1 ESCAPE '\\' OR LOWER(contract_repr) LIKE ?1 ESCAPE '\\')
                  ORDER BY project, ref_name, slot_path",
             )?
         } else {
             self.cache.prepare(
                 "SELECT project, ref_name, slot_path, doc_summary, doc_tags, contract_repr, impl_hash
                  FROM discovery_index
-                 WHERE LOWER(slot_path) LIKE ?1 OR LOWER(doc_summary) LIKE ?1
-                    OR LOWER(doc_tags) LIKE ?1 OR LOWER(contract_repr) LIKE ?1
+                 WHERE LOWER(slot_path) LIKE ?1 ESCAPE '\\' OR LOWER(doc_summary) LIKE ?1 ESCAPE '\\'
+                    OR LOWER(doc_tags) LIKE ?1 ESCAPE '\\' OR LOWER(contract_repr) LIKE ?1 ESCAPE '\\'
                  ORDER BY project, ref_name, slot_path",
             )?
         };

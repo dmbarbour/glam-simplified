@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use glam_db::{GlamDb, eval_str_slot, format_term_brief};
+use glam_db::{DbError, GlamDb, eval_str_slot, format_term_brief};
 use glam_hash::{ContentHash, HashAlg};
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
@@ -196,11 +196,22 @@ enum ParseError {
 }
 
 fn read_bounded_line(
-    reader: &mut impl BufRead,
+    stream: &TcpStream,
+    reader: &mut BufReader<&TcpStream>,
     max_bytes: usize,
+    deadline: Instant,
 ) -> Result<Option<(String, usize)>, ParseError> {
     let mut buf = Vec::new();
     loop {
+        // Enforce a total request-parsing deadline to resist Slowloris (`R2-S5-08`).
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ParseError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP header deadline exceeded",
+            )));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let avail = reader.fill_buf().map_err(ParseError::Io)?;
         if avail.is_empty() {
             if buf.is_empty() {
@@ -266,34 +277,55 @@ pub fn handle_connection(
 }
 
 fn parse_request(stream: &TcpStream) -> Result<Option<HttpRequest>, ParseError> {
+    let deadline = Instant::now() + HTTP_IO_TIMEOUT;
     let mut reader = BufReader::new(stream);
     let Some((first_line, _)) =
-        read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES).map_err(|e| match e {
-            ParseError::HeadersTooLarge => ParseError::UriTooLong,
-            other => other,
+        read_bounded_line(stream, &mut reader, MAX_REQUEST_LINE_BYTES, deadline).map_err(|e| {
+            match e {
+                ParseError::HeadersTooLarge => ParseError::UriTooLong,
+                other => other,
+            }
         })?
     else {
         return Ok(None);
     };
+    if !first_line.ends_with('\n') {
+        return Err(ParseError::BadRequest("unterminated HTTP request line"));
+    }
     let parts: Vec<&str> = first_line.split_whitespace().collect();
-    if parts.len() < 2 {
+    // Require exact `METHOD TARGET HTTP/1.x` framing (`R2-S5-08`).
+    if parts.len() != 3 || !matches!(parts[2], "HTTP/1.1" | "HTTP/1.0") {
         return Err(ParseError::BadRequest("malformed HTTP request line"));
     }
     let method = parts[0].to_string();
     let raw_path = parts[1].split('?').next().unwrap_or("/").to_string();
     let mut headers = BTreeMap::new();
     let mut total_hdr_bytes = 0usize;
-    while let Some((line, n)) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
+    let mut header_lines = 0usize;
+    let mut saw_blank_line = false;
+    while let Some((line, n)) =
+        read_bounded_line(stream, &mut reader, MAX_HEADER_LINE_BYTES, deadline)?
+    {
         if line == "\r\n" || line == "\n" {
+            saw_blank_line = true;
             break;
         }
+        if !line.ends_with('\n') {
+            return Err(ParseError::BadRequest("unterminated HTTP header line"));
+        }
+        header_lines += 1;
         total_hdr_bytes = total_hdr_bytes.saturating_add(n);
-        if total_hdr_bytes > MAX_TOTAL_HEADER_BYTES || headers.len() >= MAX_HEADER_COUNT {
+        if total_hdr_bytes > MAX_TOTAL_HEADER_BYTES || header_lines > MAX_HEADER_COUNT {
             return Err(ParseError::HeadersTooLarge);
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        } else {
+            return Err(ParseError::BadRequest("malformed HTTP header line"));
         }
+    }
+    if !saw_blank_line {
+        return Err(ParseError::BadRequest("unterminated HTTP headers"));
     }
     Ok(Some(HttpRequest {
         method,
@@ -302,8 +334,35 @@ fn parse_request(stream: &TcpStream) -> Result<Option<HttpRequest>, ParseError> 
     }))
 }
 
+fn percent_decode_path(s: &str) -> Result<String, &'static str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let h1 = *bytes.get(i + 1).ok_or("truncated percent encoding")?;
+            let h2 = *bytes.get(i + 2).ok_or("truncated percent encoding")?;
+            let d1 = (h1 as char)
+                .to_digit(16)
+                .ok_or("invalid percent hex digit")?;
+            let d2 = (h2 as char)
+                .to_digit(16)
+                .ok_or("invalid percent hex digit")?;
+            out.push(((d1 << 4) | d2) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in percent-encoded path")
+}
+
 fn is_hidden_user_project(project: &str, user_specs: &[String]) -> bool {
-    project == "user" || user_specs.iter().any(|u| u == project)
+    project == "user"
+        || user_specs
+            .iter()
+            .any(|u| crate::layers::extract_user_project_prefix(u) == Some(project))
 }
 
 /// Pure, unit-testable HTTP request router.
@@ -336,17 +395,30 @@ fn route_get_request(
         return render_cache_html(db, user_specs, pure);
     }
     if let Some(rest) = path.strip_prefix("/p/") {
-        if let Some((proj, ref_name)) = rest.split_once('/') {
-            return render_project_html(db, proj, ref_name, user_specs, pure);
-        }
-        return render_project_html(db, rest, "head", user_specs, pure);
+        let (raw_proj, raw_ref) = match rest.split_once('/') {
+            Some((p, r)) => (p, r),
+            None => (rest, "head"),
+        };
+        let Ok(proj) = percent_decode_path(raw_proj) else {
+            return HttpResponse::err(400, "Bad Request", "malformed percent-encoded project");
+        };
+        let Ok(ref_name) = percent_decode_path(raw_ref) else {
+            return HttpResponse::err(400, "Bad Request", "malformed percent-encoded ref");
+        };
+        return render_project_html(db, &proj, &ref_name, user_specs, pure);
     }
     if path == "/v1/projects" {
         return api_v1_projects(db, user_specs);
     }
     if let Some(rest) = path.strip_prefix("/v1/refs/") {
-        if let Some((proj, ref_name)) = rest.split_once('/') {
-            return api_v1_ref(db, proj, ref_name, req, user_specs);
+        if let Some((raw_proj, raw_ref)) = rest.split_once('/') {
+            let Ok(proj) = percent_decode_path(raw_proj) else {
+                return HttpResponse::err(400, "Bad Request", "malformed percent-encoded project");
+            };
+            let Ok(ref_name) = percent_decode_path(raw_ref) else {
+                return HttpResponse::err(400, "Bad Request", "malformed percent-encoded ref");
+            };
+            return api_v1_ref(db, &proj, &ref_name, req, user_specs);
         }
         return HttpResponse::err(400, "Bad Request", "expected /v1/refs/<project>/<ref>");
     }
@@ -366,10 +438,10 @@ fn route_get_request(
 }
 
 fn user_theme_css(db: &GlamDb, user_specs: &[String], pure: bool) -> &'static str {
-    let dark = crate::layers::resolve_user_config(db, user_specs, pure, false)
+    let dark = crate::layers::resolve_user_config_readonly(db, user_specs, pure)
         .ok()
         .flatten()
-        .and_then(|(_, obj)| eval_str_slot(&obj, &SlotPath::new(["conf", "view", "theme"])))
+        .and_then(|obj| eval_str_slot(&obj, &SlotPath::new(["conf", "view", "theme"])))
         .map(|s| s == "dark")
         .unwrap_or(false);
     if dark {
@@ -514,6 +586,9 @@ fn render_cache_html(db: &GlamDb, user_specs: &[String], pure: bool) -> HttpResp
     let css = user_theme_css(db, user_specs, pure);
     let mut proj_rows = String::new();
     for p in &stats.by_project {
+        if is_hidden_user_project(&p.project, user_specs) {
+            continue;
+        }
         proj_rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{} B</td></tr>",
             html_escape(&p.project),
@@ -660,19 +735,13 @@ fn api_v1_bundle(db: &GlamDb, alg_s: &str, hex_s: &str) -> HttpResponse {
     let Ok(hash) = ContentHash::new(alg, bytes) else {
         return HttpResponse::err(400, "Bad Request", "invalid digest length");
     };
-    match db.collect_closure_topo(std::slice::from_ref(&hash), true) {
+    match db.collect_closure_topo_bounded(
+        std::slice::from_ref(&hash),
+        true,
+        MAX_BUNDLE_ENVELOPES,
+        MAX_BUNDLE_BYTES,
+    ) {
         Ok(envelopes) => {
-            let approx_bytes: usize = envelopes
-                .iter()
-                .map(|e| e.body.len().saturating_add(e.refs.len() * 36 + 64))
-                .sum();
-            if envelopes.len() > MAX_BUNDLE_ENVELOPES || approx_bytes > MAX_BUNDLE_BYTES {
-                return HttpResponse::err(
-                    413,
-                    "Payload Too Large",
-                    "closure exceeds HTTP bundle limit; use /v1/cas wavefront pull",
-                );
-            }
             let bundle = glam_db::encode_bundle(&envelopes, &[]);
             if bundle.len() > MAX_BUNDLE_BYTES {
                 return HttpResponse::err(
@@ -683,6 +752,11 @@ fn api_v1_bundle(db: &GlamDb, alg_s: &str, hex_s: &str) -> HttpResponse {
             }
             HttpResponse::ok_immutable_bytes(bundle, hash.to_uri_string())
         }
+        Err(DbError::LimitExceeded(_)) => HttpResponse::err(
+            413,
+            "Payload Too Large",
+            "closure exceeds HTTP bundle limit; use /v1/cas wavefront pull",
+        ),
         Err(e) => HttpResponse::err(404, "Not Found", &e.to_string()),
     }
 }

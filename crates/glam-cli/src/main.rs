@@ -109,6 +109,9 @@ fn main() -> ExitCode {
     match dispatch(&ctx, &rest) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            if json_flag && !commands::take_json_emitted() {
+                println!("{{\"status\":\"error\",\"error\":{}}}", json::escape(&e));
+            }
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
@@ -345,7 +348,7 @@ mod tests {
         )
         .expect("second pull");
         assert_eq!(pull2.fetched_envelopes, 0);
-        assert_eq!(pull2.already_local, 1);
+        assert_eq!(pull2.already_local, pull.fetched_envelopes);
 
         // Hydrate & check the pulled commit on the destination node cleanly!
         let check_rep = dst_db
@@ -777,6 +780,289 @@ mod tests {
                 "Track 6.1 HTTP router fuzzer exceeded 50ms on case {i}"
             );
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audit_r2_s5_wavefront_http_privacy_dos_shell_json_and_pull() {
+        use glam_db::StorageBackend;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let home = temp_dir("audit_r2_s5_cli");
+        let db = GlamDb::open(&home).unwrap();
+        let (c16, _) = seed_demo_projects(&db).unwrap();
+        db.verify_commit_hoare(&c16, "main").unwrap();
+
+        // Create custom user profile `alice/head` and special-char project `demo+1/head`!
+        db.create_project("alice", None).unwrap();
+        db.create_project("demo+1", None).unwrap();
+
+        // ------------------------------------------------------------------
+        // R2-S5-07: `-u alice/head` must hide `alice` everywhere (including `/cache`),
+        // AND percent-encoded `/p/demo%2B1/head` must return 200 OK!
+        // ------------------------------------------------------------------
+        {
+            let user_specs = vec!["alice/head".to_string()];
+            let idx_resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/".into(),
+                    headers: BTreeMap::new(),
+                },
+                &user_specs,
+                false,
+            );
+            let idx_body = String::from_utf8_lossy(&idx_resp.body);
+            assert!(
+                !idx_body.contains("alice/"),
+                "R2-S5-07a: `-u alice/head` must hide `alice` from `/`:\n{idx_body}"
+            );
+            let alice_resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/p/alice/head".into(),
+                    headers: BTreeMap::new(),
+                },
+                &user_specs,
+                false,
+            );
+            assert_eq!(
+                alice_resp.status, 404,
+                "R2-S5-07b: `-u alice/head` must return 404 on `/p/alice/head`"
+            );
+            let enc_resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/p/demo%2B1/head".into(),
+                    headers: BTreeMap::new(),
+                },
+                &user_specs,
+                false,
+            );
+            assert_eq!(
+                enc_resp.status, 200,
+                "R2-S5-07c: percent-encoded `/p/demo%2B1/head` must route to `demo+1/head` (200 OK)"
+            );
+            let cache_resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/cache".into(),
+                    headers: BTreeMap::new(),
+                },
+                &user_specs,
+                false,
+            );
+            let cache_body = String::from_utf8_lossy(&cache_resp.body);
+            assert!(
+                !cache_body.contains("<td>alice</td>"),
+                "R2-S5-07d: `/cache` must hide `-u alice/head` project"
+            );
+
+            // R2-S5-13: `extract_json_str` ignores nested keys and decodes UTF-16 surrogates!
+            assert_eq!(
+                crate::http_client::extract_json_str(
+                    r#"{"nested":{"commit":123},"commit":"blake3-256:abcd","emoji":"\uD83D\uDE00"}"#,
+                    "commit"
+                ),
+                Some("blake3-256:abcd".into()),
+                "R2-S5-13a: extract_json_str must ignore nested non-string keys"
+            );
+            assert_eq!(
+                crate::http_client::extract_json_str(r#"{"emoji":"\uD83D\uDE00"}"#, "emoji"),
+                Some("😀".into()),
+                "R2-S5-13b: parse_json_string_at must decode UTF-16 surrogate pairs"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-08: HTTP duplicate headers > 64 -> 431; missing HTTP version -> 400!
+        // ------------------------------------------------------------------
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv_home = home.clone();
+            let _srv = thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let h = srv_home.clone();
+                    let _ = handle_connection(stream, &h, &[String::from("user")], false);
+                }
+            });
+
+            let send_raw = |raw: &str| -> String {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(raw.as_bytes()).unwrap();
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+                out
+            };
+
+            let mut dup_req = String::from("GET / HTTP/1.1\r\n");
+            for _ in 0..70 {
+                dup_req.push_str("X-Dup: a\r\n");
+            }
+            dup_req.push_str("\r\n");
+            let r_dup = send_raw(&dup_req);
+            assert!(
+                r_dup.starts_with("HTTP/1.1 431"),
+                "R2-S5-08a: 70 duplicate headers must return 431, got: {r_dup}"
+            );
+
+            let r_nover = send_raw("GET /\r\n\r\n");
+            assert!(
+                r_nover.starts_with("HTTP/1.1 400"),
+                "R2-S5-08b: missing HTTP version must return 400, got: {r_nover}"
+            );
+
+            let r_unterm = send_raw("GET / HTTP/1.1\r\nHost: localhost\r\n");
+            assert!(
+                r_unterm.starts_with("HTTP/1.1 400"),
+                "R2-S5-08c: EOF before blank line must return 400, got: {r_unterm}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-05: `pull_cas_wavefront` must traverse children of local envelopes
+        // AND re-verify local unverified witnesses under `VerifyEager`!
+        // ------------------------------------------------------------------
+        {
+            let (bundle_no_proofs, _) = db.export_bundle("main", "head", &c16, false).unwrap();
+            let dst_home = temp_dir("audit_r2_s5_wave");
+            let dst_db = GlamDb::open(&dst_home).unwrap();
+            dst_db
+                .import_bundle(&bundle_no_proofs, None, &ProofImportMode::VerifyEager)
+                .unwrap();
+
+            // Attach a verified commit WITH witnesses on server side:
+            let (root_spec, _) = db.resolve_cas_to_spec(&c16).unwrap();
+            let (_, wits, _) = db.verify_spec_hoare(&root_spec, "main").unwrap();
+            assert!(!wits.is_empty());
+            let mut c_with_wits = db.get_commit(&c16).unwrap();
+            c_with_wits.witnesses = wits.clone();
+            let c_wit_h = db.put_commit(&c_with_wits).unwrap();
+            // Import `c_wit_h` WITHOUT its witness envelopes into `dst_db`!
+            let (b_no_wits, _) = db.export_bundle("main", "head", &c_wit_h, false).unwrap();
+            dst_db
+                .import_bundle(&b_no_wits, None, &ProofImportMode::VerifyEager)
+                .unwrap();
+            assert!(
+                !dst_db.backend().has_envelope(&wits[0]).unwrap(),
+                "sanity: witness absent locally before wavefront pull"
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv_home = home.clone();
+            let _srv = thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let h = srv_home.clone();
+                    let _ = handle_connection(stream, &h, &[String::from("user")], false);
+                }
+            });
+
+            let sum = pull_cas_wavefront(
+                &dst_db,
+                &format!("http://{addr}"),
+                &c_wit_h,
+                "main",
+                &ProofImportMode::VerifyEager,
+            )
+            .expect("R2-S5-05a: wavefront pull must succeed");
+            assert!(
+                sum.fetched_envelopes > 0 && dst_db.backend().has_envelope(&wits[0]).unwrap(),
+                "R2-S5-05a: wavefront pull must traverse env.refs of local commit and fetch missing witnesses: {sum:?}"
+            );
+
+            // R2-S5-05b: Pulling a forged witness via `--lazy-proofs`, then re-pulling in
+            // default `VerifyEager` mode MUST reject the forged local witness!
+            let forged_vc = glam_verify::VerificationCondition::new(
+                "forged_r2_s5",
+                vec![],
+                glam_verify::Pred::eq(
+                    glam_verify::SymExpr::Const(1),
+                    glam_verify::SymExpr::Const(2),
+                ),
+            );
+            let forged_wit_env = glam_db::pack_witness_envelope(
+                &glam_db::WitnessPayload {
+                    claimed_goal: forged_vc.goal_hash(),
+                    backend: "forged".into(),
+                    witness_trace: "bogus".into(),
+                    vc: forged_vc,
+                },
+                glam_hash::HashAlg::Blake3_256,
+            );
+            let forged_wit_h = db.backend().put_envelope(&forged_wit_env).unwrap();
+            let mut c_forged = db.get_commit(&c16).unwrap();
+            c_forged.witnesses = vec![forged_wit_h];
+            let c_forged_h = db.put_commit(&c_forged).unwrap();
+            pull_cas_wavefront(
+                &dst_db,
+                &format!("http://{addr}"),
+                &c_forged_h,
+                "main",
+                &ProofImportMode::Lazy,
+            )
+            .expect("lazy pull stores UnverifiedCandidate");
+            assert!(
+                pull_cas_wavefront(
+                    &dst_db,
+                    &format!("http://{addr}"),
+                    &c_forged_h,
+                    "main",
+                    &ProofImportMode::VerifyEager,
+                )
+                .is_err(),
+                "R2-S5-05b: VerifyEager re-pull over prior --lazy-proofs forged witness MUST fail!"
+            );
+
+            let _ = std::fs::remove_dir_all(&dst_home);
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-Low17: Conflicting flags & missing values must return Err!
+        // ------------------------------------------------------------------
+        {
+            let ctx = CliContext {
+                home: home.clone(),
+                projects: vec!["main".into()],
+                users: vec!["user".into()],
+                pure: false,
+                macro_stack: Vec::new(),
+            };
+            assert!(
+                dispatch(
+                    &ctx,
+                    &[
+                        "cache".into(),
+                        "clear".into(),
+                        "--only".into(),
+                        "proofs".into(),
+                        "--keep-proofs".into(),
+                    ]
+                )
+                .is_err(),
+                "R2-S5-Low17a: conflicting --only proofs --keep-proofs must error"
+            );
+            assert!(
+                dispatch(
+                    &ctx,
+                    &["draft".into(), "open".into(), "d1".into(), "--from".into()]
+                )
+                .is_err(),
+                "R2-S5-Low17b: missing --from value must error"
+            );
+            assert!(
+                dispatch(&ctx, &["init".into(), "bogus_extra".into()]).is_err(),
+                "R2-S5-Low17c: extra arg to `init` must error"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

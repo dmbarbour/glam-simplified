@@ -362,6 +362,103 @@ fn compose_layers(db: &GlamDb, layers: Vec<ParsedLayer>) -> Result<ResolvedCliTa
     })
 }
 
+/// Extract the DB project prefix from a `-u` user specifier (e.g. `"alice"` or `"alice/head"`
+/// -> `Some("alice")`; URLs, inline `glam:`/`(`, and `@alg:hex` hashes return `None`, `R2-S5-07`).
+pub fn extract_user_project_prefix(spec: &str) -> Option<&str> {
+    let s = spec.trim();
+    if s.is_empty()
+        || s.starts_with('(')
+        || s.starts_with("glam:")
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with('@')
+        || s.starts_with("blake3-256:")
+        || s.starts_with("sha256:")
+        || s.ends_with(".glam")
+        || s.starts_with("./")
+        || s.starts_with('/')
+    {
+        return None;
+    }
+    let prefix = s.split_once('/').map(|(p, _)| p).unwrap_or(s);
+    if is_plain_project_name(prefix) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// Read-only composition of `-u` user config layers purely in memory (ZERO writes to
+/// `durable.sqlite`, safe for `GET`/`HEAD` requests in `http_server`, `R2-S5-Low18`).
+pub fn resolve_user_config_readonly(
+    db: &GlamDb,
+    user_specs: &[String],
+    pure: bool,
+) -> Result<Option<ResolvedObject>, String> {
+    if pure || user_specs.is_empty() {
+        return Ok(None);
+    }
+    if user_specs.len() == 1
+        && is_plain_project_name(&user_specs[0])
+        && db
+            .get_ref(&user_specs[0], "head")
+            .map_err(|e| e.to_string())?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    let mut layers = Vec::with_capacity(user_specs.len());
+    for s in user_specs {
+        layers.push(parse_single_layer(db, s, None)?);
+    }
+    let mut store = SpecStore::new();
+    let mut pending_parents: Vec<SpecHash> = Vec::new();
+    for layer in layers {
+        match layer {
+            ParsedLayer::Spec { root_spec_cas, .. } => {
+                let sh = db
+                    .hydrate_spec_into(&root_spec_cas, &mut store)
+                    .map_err(|e| e.to_string())?;
+                pending_parents.push(sh);
+            }
+            ParsedLayer::Delta { delta, .. } => {
+                let mut node = SpecNode::new();
+                for p in pending_parents.drain(..).rev() {
+                    node.parents.push(ParentEdge::static_parent(p));
+                }
+                if let Some(rp) = delta.replace_parents {
+                    node.parents = rp;
+                } else {
+                    node.parents.extend(delta.add_parents);
+                    if !delta.remove_parents.is_empty() {
+                        node.parents.retain(|e| {
+                            !matches!(
+                                e,
+                                ParentEdge::Static { spec, .. }
+                                    if delta.remove_parents.contains(spec)
+                            )
+                        });
+                    }
+                }
+                node.clauses = delta.clauses;
+                let sh = store.insert(node);
+                pending_parents.push(sh);
+            }
+        }
+    }
+    let root_sh = if pending_parents.len() == 1 {
+        pending_parents.into_iter().next().unwrap()
+    } else {
+        let mut comp = SpecNode::new();
+        for p in pending_parents.into_iter().rev() {
+            comp.parents.push(ParentEdge::static_parent(p));
+        }
+        store.insert(comp)
+    };
+    let obj = glam_obj::resolve_object(&mut store, root_sh).map_err(|e| e.to_string())?;
+    Ok(Some(obj))
+}
+
 /// Resolve and compose `-u` user configuration layers (returning `Ok(None)` in `--pure` mode
 /// or when a single default `user` profile has not been initialized yet).
 pub fn resolve_user_config(
@@ -374,11 +471,14 @@ pub fn resolve_user_config(
         return Ok(None);
     }
     // Only allow a missing single plain default user profile (e.g. `user/head` before `glam init`)
-    // to return `Ok(None)`; propagate all syntax, IO, and multi-layer errors loudly (AUD-078)!
+    // to return `Ok(None)`; propagate all DB, syntax, IO, and multi-layer errors loudly (AUD-078, R2-S5-Low18)!
     if !require_present
         && user_specs.len() == 1
         && is_plain_project_name(&user_specs[0])
-        && db.get_ref(&user_specs[0], "head").ok().flatten().is_none()
+        && db
+            .get_ref(&user_specs[0], "head")
+            .map_err(|e| e.to_string())?
+            .is_none()
     {
         return Ok(None);
     }

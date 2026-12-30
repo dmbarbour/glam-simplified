@@ -144,13 +144,33 @@ fn http_get(
         validate_http_token("header value", v, false)?;
     }
 
-    let sock_addr = addr
+    let sock_addrs: Vec<std::net::SocketAddr> = addr
         .to_socket_addrs()
         .map_err(|e| format!("resolve {addr} failed: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no socket address resolved for {addr}"))?;
-    let mut stream = TcpStream::connect_timeout(&sock_addr, HTTP_CLIENT_TIMEOUT)
-        .map_err(|e| format!("connect {addr} failed: {e}"))?;
+        .collect();
+    if sock_addrs.is_empty() {
+        return Err(format!("no socket address resolved for {addr}"));
+    }
+    // Iterate ALL resolved addresses (e.g. IPv6 `[::1]` and IPv4 `127.0.0.1` for `localhost`, `R2-S5-13`).
+    let mut last_err: Option<std::io::Error> = None;
+    let mut connected: Option<TcpStream> = None;
+    for sock_addr in sock_addrs {
+        match TcpStream::connect_timeout(&sock_addr, HTTP_CLIENT_TIMEOUT) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = connected.ok_or_else(|| {
+        format!(
+            "connect {addr} failed: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no reachable address".into())
+        )
+    })?;
     stream
         .set_read_timeout(Some(HTTP_CLIENT_TIMEOUT))
         .map_err(|e| format!("set read timeout failed: {e}"))?;
@@ -286,10 +306,30 @@ pub fn pull_cas_wavefront(
     let mut already_local = 0usize;
     let mut waves = 0usize;
     let mut fetched_order: Vec<(ContentHash, CasEnvelope)> = Vec::new();
+    let mut local_witnesses: Vec<CasEnvelope> = Vec::new();
+
+    // Preload locally verified goals at `CHECKER_VERSION` so local `UnverifiedCandidate`
+    // witnesses from prior `--lazy-proofs` pulls get verified & upgraded under `VerifyEager` (`R2-S5-05`).
+    let locally_verified_goals: HashSet<glam_hash::GoalHash> =
+        if matches!(proof_mode, ProofImportMode::VerifyEager) {
+            db.backend()
+                .load_verified_proof_certs()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|c| {
+                    c.status == VerificationStatus::VerifiedLocally
+                        && c.checker_ver == CHECKER_VERSION
+                })
+                .map(|c| c.goal_hash)
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
     while !frontier.is_empty() {
         let mut missing = Vec::new();
-        for h in frontier.drain(..) {
+        let current_wave = std::mem::take(&mut frontier);
+        for h in current_wave {
             if !seen.insert(h.clone()) {
                 continue;
             }
@@ -298,14 +338,25 @@ pub fn pull_cas_wavefront(
                     "remote CAS closure exceeds {MAX_PULL_ENVELOPES} envelope safety cap"
                 ));
             }
-            if db.backend().has_envelope(&h).map_err(|e| e.to_string())? {
+            if let Some(local_env) = db.backend().get_envelope(&h).map_err(|e| e.to_string())? {
                 already_local += 1;
+                // ALWAYS traverse `local_env.refs` so missing children/witnesses are fetched (`R2-S5-05`)!
+                for child in &local_env.refs {
+                    if !seen.contains(child) {
+                        frontier.push(child.clone());
+                    }
+                }
+                if local_env.kind == NodeKind::Witness
+                    && matches!(proof_mode, ProofImportMode::VerifyEager)
+                {
+                    local_witnesses.push(local_env);
+                }
             } else {
                 missing.push(h);
             }
         }
         if missing.is_empty() {
-            break;
+            continue;
         }
         waves += 1;
 
@@ -406,6 +457,35 @@ pub fn pull_cas_wavefront(
         }
     }
 
+    // Also verify any already-local `Witness` envelopes not yet `VerifiedLocally` under `VerifyEager` (`R2-S5-05`).
+    for env in &local_witnesses {
+        let wit = unpack_witness_envelope(env).map_err(|e| e.to_string())?;
+        let actual_goal = wit.vc.goal_hash();
+        if actual_goal != wit.claimed_goal {
+            return Err(format!("local witness goal mismatch for {}", wit.vc.name));
+        }
+        if locally_verified_goals.contains(&actual_goal) {
+            continue;
+        }
+        match verify_witness_locally(&wit.vc, &wit.witness_trace) {
+            VerifyOutcome::Valid(cert) => {
+                staged_certs.push(StoredProofCert {
+                    goal_hash: cert.goal_hash,
+                    checker_ver: CHECKER_VERSION.into(),
+                    status: VerificationStatus::VerifiedLocally,
+                    trust_source: None,
+                    backend: cert.backend,
+                    witness_trace: cert.witness_trace,
+                    project: project_hint.to_string(),
+                });
+                proofs_verified += 1;
+            }
+            VerifyOutcome::Refuted { vc_name, reason } => {
+                return Err(format!("local witness {vc_name} refuted: {reason}"));
+            }
+        }
+    }
+
     // Phase 2: All envelopes & proofs validated — persist leaf-first!
     for (expected_h, env) in &ordered {
         db.put_envelope_verified(Some(expected_h), env)
@@ -469,8 +549,25 @@ fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
                     b'u' => {
                         let hex = std::str::from_utf8(bytes.get(i + 1..i + 5)?).ok()?;
                         let cp = u32::from_str_radix(hex, 16).ok()?;
-                        out.push(char::from_u32(cp)?);
                         i += 4;
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            // High UTF-16 surrogate: decode paired low surrogate `\uXXXX` (`R2-S5-13`).
+                            if bytes.get(i + 1) != Some(&b'\\') || bytes.get(i + 2) != Some(&b'u') {
+                                return None;
+                            }
+                            let lo_hex = std::str::from_utf8(bytes.get(i + 3..i + 7)?).ok()?;
+                            let lo = u32::from_str_radix(lo_hex, 16).ok()?;
+                            if !(0xDC00..=0xDFFF).contains(&lo) {
+                                return None;
+                            }
+                            let full = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            out.push(char::from_u32(full)?);
+                            i += 6;
+                        } else if (0xDC00..=0xDFFF).contains(&cp) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(cp)?);
+                        }
                     }
                     _ => return None,
                 }
@@ -487,31 +584,44 @@ fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
     None
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let bytes = json.as_bytes();
     let mut i = 0usize;
+    let mut depth = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let (tok, next) = parse_json_string_at(bytes, i)?;
-            let mut j = next;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
             }
-            if j < bytes.len() && bytes[j] == b':' {
-                j += 1;
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let (tok, next) = parse_json_string_at(bytes, i)?;
+                let mut j = next;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if tok == key {
-                    let (val, _) = parse_json_string_at(bytes, j)?;
-                    return Some(val);
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    // Only match top-level object keys (`depth == 1`) with string values (`R2-S5-13`).
+                    if depth == 1 && tok == key && j < bytes.len() && bytes[j] == b'"' {
+                        let (val, _) = parse_json_string_at(bytes, j)?;
+                        return Some(val);
+                    }
+                    i = j;
+                    continue;
                 }
-                i = j;
-                continue;
+                i = next;
             }
-            i = next;
-        } else {
-            i += 1;
+            _ => {
+                i += 1;
+            }
         }
     }
     None

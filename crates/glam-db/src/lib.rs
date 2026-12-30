@@ -16,7 +16,8 @@ pub use bundle::{
     decode_and_import_bundle, encode_bundle, validate_ref_target,
 };
 pub use codec::{
-    WitnessPayload, format_term_brief, pack_witness_envelope, unpack_witness_envelope,
+    WitnessPayload, format_term_brief, pack_witness_envelope, unpack_commit_envelope,
+    unpack_witness_envelope,
 };
 pub use demo::{seed_demo_projects, seed_demo_projects_with_force};
 pub use error::DbError;
@@ -1551,6 +1552,467 @@ mod tests {
                 "Track 6.1 bundle fuzzer exceeded 50ms on case {i}"
             );
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audit_r2_s5_proof_soundness_occ_write_skew_bundle_extract_and_search() {
+        use glam_hash::HashAlg;
+        use glam_obj::{SpecNode, parse_tx_sexpr};
+
+        let home = temp_home("audit_r2_s5");
+        let db = GlamDb::open(&home).expect("open");
+        db.init_defaults().expect("init");
+
+        // ------------------------------------------------------------------
+        // R2-S5-01a: Bare `Term::Prop` contract MUST NOT verify as VerifiedLocally!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("prop_fake", None).unwrap();
+            let doc =
+                parse_tx_sexpr("(:tx (:introduce p.META.proof.fake : :Prop = (:Eq :U64 1 2)))")
+                    .unwrap();
+            let ch = db
+                .commit_delta_on_ref("prop_fake", "head", doc.delta, "t", "prop fake")
+                .unwrap();
+            assert!(
+                db.verify_commit_hoare(&ch, "prop_fake").is_err(),
+                "R2-S5-01a: Term::Prop proof slot asserting 1 == 2 must NOT verify as VerifiedLocally"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-01b: Unfulfilled `:abstract` axiom in proof cone MUST be rejected!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("abs_fake", None).unwrap();
+            let doc = parse_tx_sexpr(
+                "(:tx
+                   (:abstract bogus_axiom : (:Eq :U64 1 2))
+                   (:introduce p.META.proof.eq : (:Eq :U64 1 2) = bogus_axiom))",
+            )
+            .unwrap();
+            let ch = db
+                .commit_delta_on_ref("abs_fake", "head", doc.delta, "t", "abs axiom")
+                .unwrap();
+            assert!(
+                db.verify_commit_hoare(&ch, "abs_fake").is_err(),
+                "R2-S5-01b: proof depending on unfulfilled :abstract axiom must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-02a & 02b: OCC Write-Skew on shared downstream Hoare & QTT observers!
+        // ------------------------------------------------------------------
+        {
+            // (a) Hoare write-skew: a=10, b=10, proof checks `(a + b) == 25`? Better:
+            // `proof` asserts `(= (+ a b) 20)`? No, `T` sets `a=15`, `D` sets `b=15`, proof asserts `(<= (+ a b) 25)`
+            // Using Str VC: `(= (if a+b <= 25) ...)` -> let's use exact `(vc bound () (and (!= (+ a b) 30)))`!
+            db.create_project("skew_hoare", None).unwrap();
+            let base_doc = parse_tx_sexpr(
+                r#"(:tx
+                     (:introduce a : :U64 = 10)
+                     (:introduce b : :U64 = 10)
+                     (:introduce META.proof.sum_ne_30 : :Str =
+                       (:str.concat "(vc \"sum_ne_30\" (goal (!= "
+                         (:str.concat (:str.from-u64 (:u64.add.wrap a b)) " 30)))"))))"#,
+            )
+            .unwrap();
+            let base_c = db
+                .commit_delta_on_ref("skew_hoare", "head", base_doc.delta, "t", "base")
+                .unwrap();
+            db.verify_commit_hoare(&base_c, "skew_hoare").unwrap();
+            db.open_draft("skew_hoare", "t", "head").unwrap();
+            db.open_draft("skew_hoare", "d", "head").unwrap();
+            let d_t = parse_tx_sexpr("(:tx (:override a = 15))").unwrap();
+            let d_d = parse_tx_sexpr("(:tx (:override b = 15))").unwrap();
+            let ct = db
+                .commit_delta_on_ref("skew_hoare", "wip/t", d_t.delta, "t", "a=15")
+                .unwrap();
+            let cd = db
+                .commit_delta_on_ref("skew_hoare", "wip/d", d_d.delta, "d", "b=15")
+                .unwrap();
+            db.verify_commit_hoare(&ct, "skew_hoare").unwrap();
+            db.verify_commit_hoare(&cd, "skew_hoare").unwrap();
+            assert!(matches!(
+                db.land_draft("skew_hoare", "wip/t", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let skew_res = db
+                .land_draft("skew_hoare", "wip/d", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(skew_res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R2-S5-02a: Hoare write-skew must escalate out of Tier 1 and fail Tier 2 verification, got {skew_res:?}"
+            );
+
+            // (b) QTT type write-skew: `a = 0, b = 0, eq_zero : (:Eq :U64 (:u64.mul.wrap (:unfold a) (:unfold b)) 0) = (:refl :U64 0)`
+            db.create_project("skew_qtt", None).unwrap();
+            let qbase = parse_tx_sexpr(
+                "(:tx
+                   (:introduce a : :U64 = 0)
+                   (:introduce b : :U64 = 0)
+                   (:introduce eq_zero : (:Eq :U64 (:u64.mul.wrap (:unfold a) (:unfold b)) 0) = (:refl :U64 0)))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref("skew_qtt", "head", qbase.delta, "t", "base")
+                .unwrap();
+            db.open_draft("skew_qtt", "t", "head").unwrap();
+            db.open_draft("skew_qtt", "d", "head").unwrap();
+            db.commit_delta_on_ref(
+                "skew_qtt",
+                "wip/t",
+                parse_tx_sexpr("(:tx (:override a = 1))").unwrap().delta,
+                "t",
+                "a=1",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "skew_qtt",
+                "wip/d",
+                parse_tx_sexpr("(:tx (:override b = 1))").unwrap().delta,
+                "d",
+                "b=1",
+            )
+            .unwrap();
+            assert!(matches!(
+                db.land_draft("skew_qtt", "wip/t", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let qres = db
+                .land_draft("skew_qtt", "wip/d", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(qres, LandOutcome::Tier2VerificationFailed { .. }),
+                "R2-S5-02b: QTT write-skew must escalate out of Tier 1 and fail QTT check, got {qres:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-04: Open `:data` CtorField extension vs concurrent `:match` consumer!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("open_data_occ", None).unwrap();
+            let base = parse_tx_sexpr("(:tx (:data Color () (Red) (Blue)))").unwrap();
+            db.commit_delta_on_ref("open_data_occ", "head", base.delta, "t", "base")
+                .unwrap();
+            db.open_draft("open_data_occ", "match_draft", "head")
+                .unwrap();
+            db.open_draft("open_data_occ", "ctor_draft", "head")
+                .unwrap();
+            let m_delta = parse_tx_sexpr(
+                "(:tx (:introduce to_u64 : (:-> ($ Color) :U64) =
+                   (:lam ($c : Color) (:match $c Color :U64 (:arm Red () 1) (:arm Blue () 2)))))",
+            )
+            .unwrap();
+            let c_delta =
+                parse_tx_sexpr("(:tx (:extend Color (:introduce Green : (:ctor))))").unwrap();
+            db.commit_delta_on_ref(
+                "open_data_occ",
+                "wip/match_draft",
+                m_delta.delta,
+                "t",
+                "match",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "open_data_occ",
+                "wip/ctor_draft",
+                c_delta.delta,
+                "d",
+                "add Green",
+            )
+            .unwrap();
+            assert!(matches!(
+                db.land_draft(
+                    "open_data_occ",
+                    "wip/match_draft",
+                    "head",
+                    LandPolicy::AutoRebase
+                )
+                .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res = db
+                .land_draft(
+                    "open_data_occ",
+                    "wip/ctor_draft",
+                    "head",
+                    LandPolicy::AutoRebase,
+                )
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R2-S5-04: extending Color with Green while target matches Color must fail Tier 2 non-exhaustive match, got {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-06: Spec-only bundle with `--as` must fail ATOMICALLY (0 persisted envelopes)!
+        // ------------------------------------------------------------------
+        {
+            let home_atom = temp_home("audit_r2_s5_atom");
+            let db_atom = GlamDb::open(&home_atom).unwrap();
+            let spec_node = SpecNode::new();
+            let env = crate::codec::pack_spec_envelope(&spec_node, HashAlg::Blake3_256);
+            let spec_h = env.content_hash();
+            let bundle = encode_bundle(&[env], &[]);
+            assert!(
+                db_atom
+                    .import_bundle(
+                        &bundle,
+                        Some(("foo", "head")),
+                        &ProofImportMode::VerifyEager
+                    )
+                    .is_err(),
+                "R2-S5-06a: spec-only bundle with --as must fail"
+            );
+            assert!(
+                !db_atom.backend().has_envelope(&spec_h).unwrap(),
+                "R2-S5-06b: failed --as import MUST NOT persist any envelopes to durable.sqlite"
+            );
+            let _ = std::fs::remove_dir_all(&home_atom);
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-12: `extract_spec_artifacts_entry` must NOT write binaries before proof fails,
+        // and must reject `--entry` on `Value::Bytes`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("ext_order", None).unwrap();
+            let bad_doc = parse_tx_sexpr(
+                r#"(:tx
+                     (:introduce asm.result : :Bytes = #x"deadbeef")
+                     (:introduce p.META.proof.bad : :Str = "(vc \"bad\" (goal (= 1 2)))"))"#,
+            )
+            .unwrap();
+            let ch = db
+                .commit_delta_on_ref("ext_order", "head", bad_doc.delta, "t", "bad proof")
+                .unwrap();
+            let (spec_h, _) = db.resolve_cas_to_spec(&ch).unwrap();
+            let out_dir = temp_home("audit_r2_s5_ext");
+            assert!(
+                db.extract_spec_artifacts_entry(&spec_h, "ext_order", &out_dir, None, None)
+                    .is_err(),
+                "R2-S5-12a: extraction with failing proof must error"
+            );
+            assert!(
+                !out_dir.join("out.bin").exists(),
+                "R2-S5-12a: failing proof must NOT leave unverified out.bin on disk!"
+            );
+
+            // --entry on Value::Bytes target must error!
+            db.create_project("ext_bytes", None).unwrap();
+            let ok_doc =
+                parse_tx_sexpr(r#"(:tx (:introduce asm.result : :Bytes = #x"cafe"))"#).unwrap();
+            let ch2 = db
+                .commit_delta_on_ref("ext_bytes", "head", ok_doc.delta, "t", "bytes")
+                .unwrap();
+            let (spec_h2, _) = db.resolve_cas_to_spec(&ch2).unwrap();
+            assert!(
+                db.extract_spec_artifacts_entry(
+                    &spec_h2,
+                    "ext_bytes",
+                    &out_dir,
+                    None,
+                    Some("bin/x")
+                )
+                .is_err(),
+                "R2-S5-12b: --entry on Value::Bytes target must return InvalidInput"
+            );
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-03 + Low #15/#16: `<parents>` mutation OCC escalation & destructive
+        // conflict, Spec-only export emits 0 ref hints, multi-commit draft self-read!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("parents_occ", None).unwrap();
+            let base = parse_tx_sexpr("(:tx (:default x : :U64 = 1))").unwrap();
+            db.commit_delta_on_ref("parents_occ", "head", base.delta, "t", "base")
+                .unwrap();
+            let p_doc = parse_tx_sexpr("(:tx (:introduce x : :U64 = 99))").unwrap();
+            let p_node = SpecNode {
+                parents: vec![],
+                clauses: p_doc.delta.clauses,
+            };
+            let p_cas = db.put_single_spec(&p_node).unwrap();
+            let p_sh = glam_hash::SpecHash::from_content_hash(p_cas.clone());
+
+            db.open_draft("parents_occ", "t_proof", "head").unwrap();
+            db.open_draft("parents_occ", "d_parent", "head").unwrap();
+            db.open_draft("parents_occ", "d_replace", "head").unwrap();
+            let proof_d = parse_tx_sexpr(
+                r#"(:tx (:introduce META.proof.x1 : :Str =
+                     (:str.concat "(vc \"x1\" (goal (= "
+                       (:str.concat (:str.from-u64 x) " 1)))"))))"#,
+            )
+            .unwrap();
+            db.commit_delta_on_ref("parents_occ", "wip/t_proof", proof_d.delta, "t", "proof")
+                .unwrap();
+            db.commit_delta_on_ref(
+                "parents_occ",
+                "wip/d_parent",
+                SpecDelta {
+                    add_parents: vec![glam_obj::ParentEdge::static_parent(p_sh.clone())],
+                    ..Default::default()
+                },
+                "d",
+                "add parent overriding x=99",
+            )
+            .unwrap();
+            let p_rep_doc = parse_tx_sexpr("(:tx (:introduce x : :U64 = 99))").unwrap();
+            let p_rep_cas = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![],
+                    clauses: p_rep_doc.delta.clauses,
+                })
+                .unwrap();
+            let p_rep_sh = glam_hash::SpecHash::from_content_hash(p_rep_cas);
+            db.commit_delta_on_ref(
+                "parents_occ",
+                "wip/d_replace",
+                SpecDelta {
+                    replace_parents: Some(vec![glam_obj::ParentEdge::static_parent(p_rep_sh)]),
+                    ..Default::default()
+                },
+                "d2",
+                "replace parents",
+            )
+            .unwrap();
+            assert!(matches!(
+                db.land_draft("parents_occ", "wip/t_proof", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res_p = db
+                .land_draft(
+                    "parents_occ",
+                    "wip/d_parent",
+                    "head",
+                    LandPolicy::AutoRebase,
+                )
+                .unwrap();
+            assert!(
+                matches!(res_p, LandOutcome::Tier2VerificationFailed { .. }),
+                "R2-S5-03a: add_parents overriding x must NOT Tier-1 commute, got {res_p:?}"
+            );
+            let res_rep = db
+                .land_draft(
+                    "parents_occ",
+                    "wip/d_replace",
+                    "head",
+                    LandPolicy::AutoRebase,
+                )
+                .unwrap();
+            assert!(
+                matches!(res_rep, LandOutcome::Tier3WriteConflict { .. }),
+                "R2-S5-03b: destructive replace_parents on diverged target_head must return Tier3WriteConflict, got {res_rep:?}"
+            );
+
+            // Low #15: exporting a Spec hash must emit ZERO 0x02 ref hints!
+            let (spec_bundle, _) = db
+                .export_bundle("main", "remote:@abc", &p_cas, false)
+                .unwrap();
+            let home_spec_imp = temp_home("audit_r2_s5_spec_exp");
+            let db_spec_imp = GlamDb::open(&home_spec_imp).unwrap();
+            let imp_sum = db_spec_imp
+                .import_bundle(&spec_bundle, None, &ProofImportMode::VerifyEager)
+                .expect(
+                    "R2-S5-Low15: exported Spec bundle must re-import cleanly with 0 ref hints",
+                );
+            assert!(imp_sum.ref_hints.is_empty());
+            let _ = std::fs::remove_dir_all(&home_spec_imp);
+
+            // Low #16.1: multi-commit draft introducing `a` then reading `a` still Tier-1 commutes!
+            db.create_project("self_read", None).unwrap();
+            db.commit_delta_on_ref(
+                "self_read",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce base_v : :U64 = 1))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "base",
+            )
+            .unwrap();
+            db.open_draft("self_read", "other", "head").unwrap();
+            db.open_draft("self_read", "multi", "head").unwrap();
+            db.commit_delta_on_ref(
+                "self_read",
+                "wip/other",
+                parse_tx_sexpr("(:tx (:introduce other_v : :U64 = 2))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "other",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "self_read",
+                "wip/multi",
+                parse_tx_sexpr("(:tx (:introduce a : :U64 = 10))")
+                    .unwrap()
+                    .delta,
+                "m",
+                "commit 1 introduce a",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "self_read",
+                "wip/multi",
+                parse_tx_sexpr("(:tx (:introduce b : :U64 = (:u64.add.wrap a 5)))")
+                    .unwrap()
+                    .delta,
+                "m",
+                "commit 2 read a",
+            )
+            .unwrap();
+            assert!(matches!(
+                db.land_draft("self_read", "wip/other", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let tier1 = db
+                .land_draft("self_read", "wip/multi", "head", LandPolicy::Tier1Only)
+                .unwrap();
+            assert!(
+                matches!(tier1, LandOutcome::Tier1Commuted { .. }),
+                "R2-S5-Low16: multi-commit draft self-read must succeed under Tier1Only, got {tier1:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S5-Low19: `search_discovery` must escape SQLite LIKE wildcards `_` and `%`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("like_test", None).unwrap();
+            let doc = parse_tx_sexpr(
+                "(:tx
+                   (:introduce fnXlogYadd : :U64 = 1)
+                   (:introduce fn_log_add : :U64 = 2))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref("like_test", "head", doc.delta, "t", "like")
+                .unwrap();
+            let hits = db
+                .search_discovery("fn_log_add", Some("like_test"))
+                .unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "R2-S5-Low19: LIKE wildcard `_` must be escaped so `fn_log_add` does not match `fnXlogYadd`: {hits:?}"
+            );
+            let pct_hits = db.search_discovery("%", Some("like_test")).unwrap();
+            assert!(
+                pct_hits.is_empty(),
+                "R2-S5-Low19: literal `%` query must not match everything: {pct_hits:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }
