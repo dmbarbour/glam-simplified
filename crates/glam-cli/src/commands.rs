@@ -1017,8 +1017,10 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 "ok"
             } else if rep.panicked > 0 {
                 "panicked"
-            } else {
+            } else if rep.survived > 0 {
                 "survived"
+            } else {
+                "timed_out"
             }),
             json::escape(proj),
             json::escape(ref_name),
@@ -1041,8 +1043,8 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     }
     if !rep.all_caught() {
         return Err(format!(
-            "{} mutant(s) survived, {} panicked!",
-            rep.survived, rep.panicked
+            "{} mutant(s) survived, {} panicked, {} unexpected timeout(s)!",
+            rep.survived, rep.panicked, rep.unexpected_timed_out
         ));
     }
     Ok(())

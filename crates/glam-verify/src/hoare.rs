@@ -94,38 +94,67 @@ impl SymState {
     }
 }
 
-/// Copyable (`ω`) jump reference to a typed label carrying its required precondition.
+/// Explicit join-state contract attached to a linear-split typed label (`R2-S4-01`).
+///
+/// Every incoming jump (`emit_relax_beqz`, `emit_relax_j`) and reachable fallthrough edge
+/// is verified against `expected_regs`, `expected_stack`, and `extra_pre`. At `define_label`,
+/// ALL unspecified registers and stack memory are havoced to fresh symbolic parameters so
+/// neither conflicting branches nor dead paths can ever leak into post-join states!
+#[derive(Clone, Debug, Default)]
+pub struct LabelContract {
+    /// Required exact symbolic values for specified registers on entry to this label.
+    pub expected_regs: BTreeMap<u8, SymExpr>,
+    /// Required stack-slot invariants `(addr, val)` checked on entry and re-established on join.
+    pub expected_stack: BTreeMap<SymExpr, SymExpr>,
+    /// Extra path predicates required on every incoming edge and assumed at `define_label`.
+    pub extra_pre: Vec<Pred>,
+}
+
+/// Copyable (`ω`) jump reference to a typed label carrying its explicit join contract.
 #[derive(Clone, Debug)]
 pub struct TypedLabelRef {
     pub id: LabelId,
-    pub expected_a0: Option<SymExpr>,
-    pub extra_pre: Vec<Pred>,
+    pub contract: LabelContract,
 }
 
 /// Move-only linear (`1`) label definition token — must be consumed by `define_label` once.
 #[derive(Debug)]
 pub struct TypedLabelDef {
     pub id: LabelId,
-    pub post_merge_assumptions: Vec<Pred>,
-    pub merged_a0: Option<SymExpr>,
+    pub contract: LabelContract,
 }
 
-/// Allocate a linear-split typed label `(ω ref, 1 def)` carrying its Hoare precondition.
+/// Allocate a linear-split typed label `(ω ref, 1 def)` with an explicit `LabelContract`.
+pub fn split_typed_label_with_contract(
+    id: LabelId,
+    contract: LabelContract,
+) -> (TypedLabelRef, TypedLabelDef) {
+    (
+        TypedLabelRef {
+            id,
+            contract: contract.clone(),
+        },
+        TypedLabelDef { id, contract },
+    )
+}
+
+/// Convenience helper allocating a typed label requiring optional `A0` and `extra_pre`.
+/// All other registers and stack memory are havoced at `define_label` (`R2-S4-01`).
 pub fn split_typed_label(
     id: LabelId,
     expected_a0: Option<SymExpr>,
     extra_pre: Vec<Pred>,
 ) -> (TypedLabelRef, TypedLabelDef) {
-    (
-        TypedLabelRef {
-            id,
-            expected_a0: expected_a0.clone(),
-            extra_pre: extra_pre.clone(),
-        },
-        TypedLabelDef {
-            id,
-            post_merge_assumptions: extra_pre,
-            merged_a0: expected_a0,
+    let mut expected_regs = BTreeMap::new();
+    if let Some(a0) = expected_a0 {
+        expected_regs.insert(reg::A0, a0);
+    }
+    split_typed_label_with_contract(
+        id,
+        LabelContract {
+            expected_regs,
+            expected_stack: BTreeMap::new(),
+            extra_pre,
         },
     )
 }
@@ -142,6 +171,14 @@ pub struct VerifiedFrag {
     pub vcs: VCSet,
 }
 
+/// RV64I ABI caller-saved registers clobbered by any opaque call (`R2-S4-03`).
+const RV64I_CALLER_SAVED: &[u8] = &[
+    1, // ra
+    5, 6, 7, // t0..=t2
+    10, 11, 12, 13, 14, 15, 16, 17, // a0..=a7
+    28, 29, 30, 31, // t3..=t6
+];
+
 /// Direct-style verified RV64I builder threading `FragmentBuf`, erased `SymState`, and `VCSet`.
 pub struct VerifiedFragBuilder {
     buf: FragmentBuf,
@@ -152,6 +189,10 @@ pub struct VerifiedFragBuilder {
     vcs: VCSet,
     /// `false` immediately after an unconditional jump until the next label is placed.
     reachable: bool,
+    /// Monotonic counter minting fresh `Param` names on every `emit_opaque_call` (`R2-S4-03`).
+    call_seq: u64,
+    /// Monotonic counter minting fresh havoc `Param`/stack names on every `define_label` (`R2-S4-01`).
+    label_seq: u64,
 }
 
 impl VerifiedFragBuilder {
@@ -165,6 +206,8 @@ impl VerifiedFragBuilder {
             state: entry_state,
             vcs: VCSet::new(),
             reachable: true,
+            call_seq: 0,
+            label_seq: 0,
         }
     }
 
@@ -196,6 +239,9 @@ impl VerifiedFragBuilder {
 
     pub fn emit_add(&mut self, rd: u8, rs1: u8, rs2: u8) {
         self.buf.emit_add(rd, rs1, rs2);
+        if !self.reachable {
+            return;
+        }
         let val = SymExpr::bv_add(self.state.reg(rs1), self.state.reg(rs2));
         self.state.set_reg(rd, val);
     }
@@ -206,12 +252,18 @@ impl VerifiedFragBuilder {
             "RV64I addi immediate {imm12} outside signed 12-bit range [-2048, 2047]"
         );
         self.buf.emit_addi(rd, rs1, imm12);
+        if !self.reachable {
+            return;
+        }
         let val = SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64));
         self.state.set_reg(rd, val);
     }
 
     pub fn emit_mv(&mut self, rd: u8, rs1: u8) {
         self.buf.emit_mv(rd, rs1);
+        if !self.reachable {
+            return;
+        }
         let val = self.state.reg(rs1);
         self.state.set_reg(rd, val);
     }
@@ -222,6 +274,9 @@ impl VerifiedFragBuilder {
             "RV64I li immediate {imm12} outside signed 12-bit range [-2048, 2047]"
         );
         self.buf.emit_li(rd, imm12);
+        if !self.reachable {
+            return;
+        }
         self.state.set_reg(rd, SymExpr::Const(imm12 as i64 as u64));
     }
 
@@ -231,7 +286,15 @@ impl VerifiedFragBuilder {
             "RV64I sd immediate {imm12} outside signed 12-bit range [-2048, 2047]"
         );
         self.buf.emit_sd(rs2, rs1, imm12);
+        if !self.reachable {
+            return;
+        }
         let addr = SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64));
+        // Word-indexed SymMem soundness requires 8-byte alignment for every 64-bit store (`R2-S4-04`).
+        self.add_vc(
+            format!("sd_align8_x{rs1}_{imm12}"),
+            Pred::aligned(addr.clone(), 8),
+        );
         let val = self.state.reg(rs2);
         self.state.store_stack(addr, val);
     }
@@ -242,40 +305,91 @@ impl VerifiedFragBuilder {
             "RV64I ld immediate {imm12} outside signed 12-bit range [-2048, 2047]"
         );
         self.buf.emit_ld(rd, rs1, imm12);
+        if !self.reachable {
+            return;
+        }
         let addr = SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64));
+        // Word-indexed SymMem soundness requires 8-byte alignment for every 64-bit load (`R2-S4-04`).
+        self.add_vc(
+            format!("ld_align8_x{rs1}_{imm12}"),
+            Pred::aligned(addr.clone(), 8),
+        );
         let val = self.state.load_stack(&addr);
         self.state.set_reg(rd, val);
     }
 
     pub fn emit_load_pool(&mut self, rd: u8, pool_key: u64) {
         self.buf.emit_load_pool(rd, pool_key);
+        if !self.reachable {
+            return;
+        }
         self.state.set_reg(rd, SymExpr::PoolAddr(pool_key));
     }
 
     /// Model an ABI-compliant opaque call (`fn_report`):
     /// - Spawns stack-alignment VC at call site (`sp % stack_align == 0`).
-    /// - Clobbers `ra` (written by `jal ra, 0`) and caller-saved regs (`a0`, `t0`) while preserving `s0`, `sp`.
+    /// - Clobbers ALL RV64I caller-saved registers (`x1`, `x5..=x7`, `x10..=x17`, `x28..=x31`)
+    ///   with unique per-call `Param` names via monotonic `call_seq`, while preserving callee-saved
+    ///   registers (`sp`, `s0..=s11`) (`R2-S4-03`).
     pub fn emit_opaque_call(&mut self, callee_name: &str, stack_align: u64) {
+        // Emit a 4-byte placeholder `jal ra, 0` (symbolic external call in this slice).
+        self.buf.emit_insn32(0x0000_00ef);
+        if !self.reachable {
+            return;
+        }
         self.add_vc(
             format!("call_{callee_name}_sp_aligned"),
             Pred::aligned(self.state.reg(reg::SP), stack_align),
         );
-        // Emit a 4-byte placeholder `jal ra, 0` (symbolic external call in this slice).
-        self.buf.emit_insn32(0x0000_00ef);
-        self.state
-            .set_reg(reg::RA, SymExpr::Param(format!("{callee_name}_clobber_ra")));
-        self.state
-            .set_reg(reg::A0, SymExpr::Param(format!("{callee_name}_ret")));
-        self.state
-            .set_reg(reg::T0, SymExpr::Param(format!("{callee_name}_clobber_t0")));
+        self.call_seq += 1;
+        let seq = self.call_seq;
+        for &r in RV64I_CALLER_SAVED {
+            let pname = if r == reg::A0 {
+                format!("{callee_name}#{seq}_ret")
+            } else {
+                format!("{callee_name}#{seq}_clobber_x{r}")
+            };
+            self.state.set_reg(r, SymExpr::Param(pname));
+        }
     }
 
     pub fn emit_ret(&mut self) {
         self.buf.emit_ret();
     }
 
+    /// Check all obligations of `contract` along an edge whose active assumptions are `edge_assumps`.
+    fn check_label_contract(
+        &mut self,
+        edge_kind: &str,
+        id: LabelId,
+        contract: &LabelContract,
+        edge_assumps: &[Pred],
+    ) {
+        for (i, pre) in contract.extra_pre.iter().enumerate() {
+            self.vcs.push(VerificationCondition::new(
+                format!("{edge_kind}_to_{id:?}_pre_{i}"),
+                edge_assumps.to_vec(),
+                pre.clone(),
+            ));
+        }
+        for (&r, exp) in &contract.expected_regs {
+            self.vcs.push(VerificationCondition::new(
+                format!("{edge_kind}_to_{id:?}_reg_x{r}"),
+                edge_assumps.to_vec(),
+                Pred::eq(self.state.reg(r), exp.clone()),
+            ));
+        }
+        for (i, (addr, exp_val)) in contract.expected_stack.iter().enumerate() {
+            self.vcs.push(VerificationCondition::new(
+                format!("{edge_kind}_to_{id:?}_stack_{i}"),
+                edge_assumps.to_vec(),
+                Pred::eq(self.state.load_stack(addr), exp_val.clone()),
+            ));
+        }
+    }
+
     /// Conditional branch `beqz rs1, target`:
-    /// - Spawns VC for taken branch `(assumptions ∧ reg(rs1) == 0) ==> target.pre`.
+    /// - Spawns VCs for taken branch `(assumptions ∧ reg(rs1) == 0) ==> target.contract`.
     /// - Narrows fall-through assumptions with `reg(rs1) != 0`.
     pub fn emit_relax_beqz(&mut self, rs1: u8, target: &TypedLabelRef) {
         if !self.reachable {
@@ -285,73 +399,53 @@ impl VerifiedFragBuilder {
         let cond_val = self.state.reg(rs1);
         let mut taken_assumps = self.state.assumptions.clone();
         taken_assumps.push(Pred::eq(cond_val.clone(), SymExpr::Const(0)));
-        for (i, pre) in target.extra_pre.iter().enumerate() {
-            self.vcs.push(VerificationCondition::new(
-                format!("beqz_to_{:?}_pre_{i}", target.id),
-                taken_assumps.clone(),
-                pre.clone(),
-            ));
-        }
-        if let Some(exp_a0) = &target.expected_a0 {
-            self.vcs.push(VerificationCondition::new(
-                format!("beqz_to_{:?}_a0", target.id),
-                taken_assumps,
-                Pred::eq(self.state.reg(reg::A0), exp_a0.clone()),
-            ));
-        }
+        self.check_label_contract("beqz", target.id, &target.contract, &taken_assumps);
         self.state
             .assumptions
             .push(Pred::ne(cond_val, SymExpr::Const(0)));
     }
 
-    /// Unconditional jump `j target`: checks `target`'s precondition and marks fall-through unreachable.
+    /// Unconditional jump `j target`: checks `target`'s contract and marks fall-through unreachable.
     pub fn emit_relax_j(&mut self, target: &TypedLabelRef) {
         self.buf.emit_relax_j(target.id);
         if self.reachable {
-            for (i, pre) in target.extra_pre.iter().enumerate() {
-                self.vcs.push(VerificationCondition::new(
-                    format!("j_to_{:?}_pre_{i}", target.id),
-                    self.state.assumptions.clone(),
-                    pre.clone(),
-                ));
-            }
-            if let Some(exp_a0) = &target.expected_a0 {
-                self.vcs.push(VerificationCondition::new(
-                    format!("j_to_{:?}_a0", target.id),
-                    self.state.assumptions.clone(),
-                    Pred::eq(self.state.reg(reg::A0), exp_a0.clone()),
-                ));
-            }
+            let assumps = self.state.assumptions.clone();
+            self.check_label_contract("j", target.id, &target.contract, &assumps);
         }
         self.reachable = false;
     }
 
-    /// Consume the linear `TypedLabelDef` token, placing the label and restoring label assumptions.
+    /// Consume the linear `TypedLabelDef` token, placing the label and resetting `SymState`
+    /// strictly from `def.contract` (havocing all unspecified registers and stack memory, `R2-S4-01`).
     pub fn define_label(&mut self, def: TypedLabelDef) {
         if self.reachable {
-            for (i, pre) in def.post_merge_assumptions.iter().enumerate() {
-                self.vcs.push(VerificationCondition::new(
-                    format!("fallthrough_to_{:?}_pre_{i}", def.id),
-                    self.state.assumptions.clone(),
-                    pre.clone(),
-                ));
-            }
-            if let Some(exp_a0) = &def.merged_a0 {
-                self.vcs.push(VerificationCondition::new(
-                    format!("fallthrough_to_{:?}_a0", def.id),
-                    self.state.assumptions.clone(),
-                    Pred::eq(self.state.reg(reg::A0), exp_a0.clone()),
-                ));
-            }
+            let assumps = self.state.assumptions.clone();
+            self.check_label_contract("fallthrough", def.id, &def.contract, &assumps);
         }
         self.buf.define_label(def.id);
         self.reachable = true;
-        // Reset path-specific branch assumptions to the label's declared join invariant.
-        self.state.assumptions = self.pre_assumptions.clone();
-        self.state.assumptions.extend(def.post_merge_assumptions);
-        if let Some(a0) = def.merged_a0 {
-            self.state.set_reg(reg::A0, a0);
+        self.label_seq += 1;
+        let lseq = self.label_seq;
+
+        // Reset registers strictly from `def.contract.expected_regs`; havoc all others (`x0` stays 0).
+        for r in 1..32u8 {
+            if let Some(expr) = def.contract.expected_regs.get(&r) {
+                self.state.regs[r as usize] = expr.clone().simplify();
+            } else {
+                self.state.regs[r as usize] = SymExpr::Param(format!("label#{lseq}_havoc_x{r}"));
+            }
         }
+        self.state.regs[0] = SymExpr::Const(0);
+
+        // Reset stack memory to a fresh symbolic base plus only the contract's proven slots.
+        self.state.stack_mem = SymMem::Init(format!("label#{lseq}_stack"));
+        for (addr, val) in &def.contract.expected_stack {
+            self.state.store_stack(addr.clone(), val.clone());
+        }
+
+        // Reset path-specific branch assumptions to the entry assumptions + label contract predicates.
+        self.state.assumptions = self.pre_assumptions.clone();
+        self.state.assumptions.extend(def.contract.extra_pre);
     }
 
     pub fn define_raw_label_and_publish(&mut self, id: LabelId, sym: &str) {
@@ -381,14 +475,31 @@ pub fn concat_verified(
 ) -> VerifiedFrag {
     let mut vcs = pro.vcs.combine(instantiate_vcset(&body.vcs, bindings));
 
-    // 1. Check `pro`'s exit SP satisfies `body`'s instantiated entry SP requirement.
-    if let Some(req_sp) = &body.pre_required_sp {
-        let inst_sp = req_sp.instantiate(bindings);
-        vcs.push(VerificationCondition::new(
-            "hoare_splice_sp",
-            pro.post_state.assumptions.clone(),
-            Pred::eq(pro.post_state.reg(reg::SP), inst_sp),
-        ));
+    // 1. Check `pro`'s exit registers satisfy `body`'s entry register expectations across ALL 31
+    //    writable registers (`x1..=x31`, defaulting to `InitReg(r)`, or `pre_required_sp` for SP, `R2-S4-02`).
+    for r in 1..32u8 {
+        let expected = if r == reg::SP {
+            match &body.pre_required_sp {
+                Some(req_sp) => req_sp.instantiate(bindings),
+                None => SymExpr::InitReg(reg::SP),
+            }
+        } else {
+            SymExpr::InitReg(r)
+        };
+        let actual = pro.post_state.reg(r);
+        if r == reg::SP && body.pre_required_sp.is_some() {
+            vcs.push(VerificationCondition::new(
+                "hoare_splice_sp",
+                pro.post_state.assumptions.clone(),
+                Pred::eq(actual, expected),
+            ));
+        } else if actual != expected {
+            vcs.push(VerificationCondition::new(
+                format!("hoare_splice_reg_x{r}"),
+                pro.post_state.assumptions.clone(),
+                Pred::eq(actual, expected),
+            ));
+        }
     }
 
     // 2. Check `pro`'s exit assumptions satisfy `body`'s instantiated entry assumptions.
@@ -476,13 +587,35 @@ pub fn build_fn_log_add(
     );
     body.require_entry_stack_slot(sp_after_pro.clone(), SymExpr::InitReg(reg::S0));
 
-    let (ref_zero, def_zero) = split_typed_label(
-        LabelId::new(1, 1),
-        None,
-        vec![Pred::eq(expected_sum.clone(), SymExpr::Const(0))],
+    let mut shared_stack = BTreeMap::new();
+    shared_stack.insert(
+        SymExpr::bv_add(sp_after_pro.clone(), SymExpr::Const(8)).simplify(),
+        SymExpr::InitReg(reg::RA),
     );
-    let (ref_done, def_done) =
-        split_typed_label(LabelId::new(1, 2), Some(expected_sum.clone()), vec![]);
+    shared_stack.insert(sp_after_pro.clone().simplify(), SymExpr::InitReg(reg::S0));
+
+    let mut zero_regs = BTreeMap::new();
+    zero_regs.insert(reg::SP, sp_after_pro.clone());
+    let (ref_zero, def_zero) = split_typed_label_with_contract(
+        LabelId::new(1, 1),
+        LabelContract {
+            expected_regs: zero_regs,
+            expected_stack: shared_stack.clone(),
+            extra_pre: vec![Pred::eq(expected_sum.clone(), SymExpr::Const(0))],
+        },
+    );
+
+    let mut done_regs = BTreeMap::new();
+    done_regs.insert(reg::SP, sp_after_pro.clone());
+    done_regs.insert(reg::A0, expected_sum.clone());
+    let (ref_done, def_done) = split_typed_label_with_contract(
+        LabelId::new(1, 2),
+        LabelContract {
+            expected_regs: done_regs,
+            expected_stack: shared_stack,
+            extra_pre: vec![],
+        },
+    );
 
     body.emit_add(reg::T0, reg::A0, reg::A1);
     body.emit_relax_beqz(reg::T0, &ref_zero);

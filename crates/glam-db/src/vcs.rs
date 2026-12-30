@@ -1304,20 +1304,23 @@ impl GlamDb {
                         .map(|_| ())
                         .map_err(|(n, r)| format!("{n}: {r}"))
                 }),
-                LawMutant::new(
+                LawMutant::new_cancellable(
                     "infinite_loop_guard",
                     legacy_law_hash,
                     "m4_loop",
-                    move || {
+                    move |cancel| {
                         let deadline = std::time::Instant::now()
                             + per_mutant_timeout
                             + Duration::from_millis(250);
-                        while std::time::Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(5));
+                        while std::time::Instant::now() < deadline
+                            && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         Ok(())
                     },
-                ),
+                )
+                .with_allow_timeout(true),
             ] {
                 mutant_law_hashes.push((lm.mutant_hash, legacy_law_hash));
                 mutants.push(lm);

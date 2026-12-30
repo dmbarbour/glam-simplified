@@ -5,7 +5,8 @@
 //! mutated loops from ever wedging a development gate).
 
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,14 +27,21 @@ pub enum MutantOutcome {
     Panicked { message: String },
 }
 
+/// Signature of a cancellable law mutation check closure.
+pub type MutantCheckFn = Box<dyn Fn(&AtomicBool) -> Result<(), String> + Send + 'static>;
+
 /// One registered mutation test case targeting a named law.
 pub struct LawMutant {
     pub name: String,
     pub law_hash: GoalHash,
     pub mutant_hash: FactHash,
-    /// Runs the mutated code against the law; returns `Ok(())` if the law STILL PASSED
-    /// (mutant survived!) or `Err(reason)` if the law REJECTED the mutant (mutant killed!).
-    pub check_fn: Box<dyn Fn() -> Result<(), String> + Send + 'static>,
+    /// Explicit opt-in for non-termination mutants where `TimedOut` is an acceptable catch
+    /// (`R2-S4-07`: prevents CPU-starved surviving mutants from falsely passing `all_caught()`).
+    pub allow_timeout: bool,
+    /// Runs the mutated code against the law; receives a cooperative cancellation flag set
+    /// upon timeout. Returns `Ok(())` if the law STILL PASSED (mutant survived!) or `Err(reason)`
+    /// if the law REJECTED the mutant (mutant killed!).
+    pub check_fn: MutantCheckFn,
 }
 
 impl LawMutant {
@@ -41,14 +49,34 @@ impl LawMutant {
     where
         F: Fn() -> Result<(), String> + Send + 'static,
     {
+        Self::new_cancellable(name, law_hash, mutant_id, move |_cancel| check_fn())
+    }
+
+    pub fn new_cancellable<F>(
+        name: impl Into<String>,
+        law_hash: GoalHash,
+        mutant_id: &str,
+        check_fn: F,
+    ) -> Self
+    where
+        F: Fn(&AtomicBool) -> Result<(), String> + Send + 'static,
+    {
         let mut h = FactHash::hasher();
         h.write_digest(law_hash.digest()).write_str(mutant_id);
         Self {
             name: name.into(),
             law_hash,
             mutant_hash: FactHash::from_digest(h.finish()),
+            allow_timeout: false,
             check_fn: Box::new(check_fn),
         }
+    }
+
+    /// Explicitly mark this mutant as an expected non-termination test (so `TimedOut` counts
+    /// as caught by `all_caught()`, while unannotated slow/starved mutants still fail).
+    pub fn with_allow_timeout(mut self, allow: bool) -> Self {
+        self.allow_timeout = allow;
+        self
     }
 }
 
@@ -87,16 +115,17 @@ pub struct MutationReport {
     pub killed: usize,
     pub survived: usize,
     pub timed_out: usize,
+    pub unexpected_timed_out: usize,
     pub panicked: usize,
     pub cached: usize,
     pub elapsed_ms: f64,
 }
 
 impl MutationReport {
-    /// Suite passes iff zero mutants survived and zero harnesses panicked
-    /// (every mutation was either cleanly killed or bounded by timeout).
+    /// Suite passes iff zero mutants survived, zero harnesses panicked, and zero unannotated
+    /// mutants timed out (`R2-S4-07`).
     pub fn all_caught(&self) -> bool {
-        self.survived == 0 && self.panicked == 0
+        self.survived == 0 && self.panicked == 0 && self.unexpected_timed_out == 0
     }
 
     /// Strict pass criterion: every mutant was explicitly killed (zero survived,
@@ -107,20 +136,35 @@ impl MutationReport {
 }
 
 /// Execute `mutants` in parallel (bounded by CPU parallelism) with a strict hard
-/// per-mutant timeout, deterministic output ordering, and content-addressed verdict caching.
+/// per-mutant timeout, cooperative cancellation & clean `JoinHandle` reclamation (`R2-S4-07`),
+/// deterministic output ordering, and content-addressed verdict caching.
 pub fn run_law_mutations(
     mutants: Vec<LawMutant>,
     cache: &mut MutationCache,
     per_mutant_timeout: Duration,
 ) -> MutationReport {
+    struct OutcomeSlot {
+        name: String,
+        mhash: FactHash,
+        allow_timeout: bool,
+        outcome: MutantOutcome,
+        was_cached: bool,
+    }
+
     let t0 = Instant::now();
     let total = mutants.len();
-    let mut outcomes: Vec<Option<(String, FactHash, MutantOutcome, bool)>> = vec![None; total];
+    let mut outcomes: Vec<Option<OutcomeSlot>> = (0..total).map(|_| None).collect();
     let mut to_run: Vec<(usize, LawMutant)> = Vec::new();
 
     for (idx, m) in mutants.into_iter().enumerate() {
         if let Some(prev) = cache.verdicts.get(&m.mutant_hash) {
-            outcomes[idx] = Some((m.name, m.mutant_hash, prev.clone(), true));
+            outcomes[idx] = Some(OutcomeSlot {
+                name: m.name,
+                mhash: m.mutant_hash,
+                allow_timeout: m.allow_timeout,
+                outcome: prev.clone(),
+                was_cached: true,
+            });
         } else {
             to_run.push((idx, m));
         }
@@ -140,10 +184,14 @@ pub fn run_law_mutations(
                 break;
             };
             let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_worker = Arc::clone(&cancel);
             let check_fn = m.check_fn;
             let started = Instant::now();
-            thread::spawn(move || {
-                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check_fn));
+            let handle = thread::spawn(move || {
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    check_fn(&cancel_worker)
+                }));
                 let outcome = match out {
                     Ok(Ok(())) => MutantOutcome::Survived,
                     Ok(Err(reason)) => MutantOutcome::Killed { reason },
@@ -160,23 +208,55 @@ pub fn run_law_mutations(
                 };
                 let _ = tx.send(outcome);
             });
-            batch.push((idx, m.name, m.mutant_hash, started, rx));
+            batch.push((
+                idx,
+                m.name,
+                m.mutant_hash,
+                m.allow_timeout,
+                started,
+                cancel,
+                rx,
+                handle,
+            ));
         }
         if batch.is_empty() {
             break;
         }
-        for (idx, name, mhash, started, rx) in batch {
+        for (idx, name, mhash, allow_timeout, started, cancel, rx, handle) in batch {
             let remaining = per_mutant_timeout.saturating_sub(started.elapsed());
             let res = match rx.recv_timeout(remaining) {
-                Ok(outcome) => outcome,
-                Err(mpsc::RecvTimeoutError::Timeout) => MutantOutcome::TimedOut {
-                    limit_ms: per_mutant_timeout.as_millis() as u64,
-                },
-                Err(mpsc::RecvTimeoutError::Disconnected) => MutantOutcome::Panicked {
-                    message: "mutant worker thread terminated unexpectedly".into(),
-                },
+                Ok(outcome) => {
+                    let _ = handle.join();
+                    outcome
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Signal cooperative cancellation and give worker a brief grace window to join.
+                    cancel.store(true, Ordering::Relaxed);
+                    let grace_deadline = Instant::now() + Duration::from_millis(20);
+                    while !handle.is_finished() && Instant::now() < grace_deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
+                    MutantOutcome::TimedOut {
+                        limit_ms: per_mutant_timeout.as_millis() as u64,
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = handle.join();
+                    MutantOutcome::Panicked {
+                        message: "mutant worker thread terminated unexpectedly".into(),
+                    }
+                }
             };
-            outcomes[idx] = Some((name, mhash, res, false));
+            outcomes[idx] = Some(OutcomeSlot {
+                name,
+                mhash,
+                allow_timeout,
+                outcome: res,
+                was_cached: false,
+            });
         }
     }
 
@@ -184,11 +264,18 @@ pub fn run_law_mutations(
     let mut killed = 0;
     let mut survived = 0;
     let mut timed_out = 0;
+    let mut unexpected_timed_out = 0;
     let mut panicked = 0;
     let mut cached = 0;
 
     for slot in outcomes.into_iter().flatten() {
-        let (name, mhash, outcome, was_cached) = slot;
+        let OutcomeSlot {
+            name,
+            mhash,
+            allow_timeout,
+            outcome,
+            was_cached,
+        } = slot;
         if was_cached {
             cached += 1;
         } else if !matches!(
@@ -200,7 +287,12 @@ pub fn run_law_mutations(
         match &outcome {
             MutantOutcome::Killed { .. } => killed += 1,
             MutantOutcome::Survived => survived += 1,
-            MutantOutcome::TimedOut { .. } => timed_out += 1,
+            MutantOutcome::TimedOut { .. } => {
+                timed_out += 1;
+                if !allow_timeout {
+                    unexpected_timed_out += 1;
+                }
+            }
             MutantOutcome::Panicked { .. } => panicked += 1,
         }
         results.push((name, outcome));
@@ -211,6 +303,7 @@ pub fn run_law_mutations(
         killed,
         survived,
         timed_out,
+        unexpected_timed_out,
         panicked,
         cached,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
