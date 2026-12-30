@@ -224,7 +224,10 @@ fn check_resolved(
                                 match target {
                                     ResolvedSlot::Abstract { contract: ct, .. }
                                     | ResolvedSlot::Term { contract: ct, .. } => {
-                                        local_env.insert_opaque(dp.to_dotted(), ct.clone());
+                                        let name = dp.to_dotted();
+                                        if local_env.get(&name).is_none() {
+                                            local_env.insert_opaque(name, ct.clone());
+                                        }
                                     }
                                     ResolvedSlot::DataDecl { .. }
                                     | ResolvedSlot::StructDecl { .. } => {}
@@ -294,7 +297,10 @@ fn insert_impl_dep_transitive(
                         | ResolvedSlot::Term { contract: sct, .. },
                     ) = obj.slots.get(sub_dp)
                 {
-                    local_env.insert_opaque(sub_dp.to_dotted(), sct.clone());
+                    let name = sub_dp.to_dotted();
+                    if local_env.get(&name).is_none() {
+                        local_env.insert_opaque(name, sct.clone());
+                    }
                 }
             }
             let body = elaborate_layers(dp, dep_layers);

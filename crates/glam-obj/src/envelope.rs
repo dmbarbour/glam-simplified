@@ -284,6 +284,15 @@ fn write_prim_op(w: &mut WireWriter, op: PrimOp) {
             w.write_u8(26);
             write_int_kind(w, k);
         }
+        PrimOp::BytesSlice => {
+            w.write_u8(27);
+        }
+        PrimOp::BytesGet => {
+            w.write_u8(28);
+        }
+        PrimOp::BytesEq => {
+            w.write_u8(29);
+        }
     }
 }
 
@@ -319,6 +328,9 @@ fn read_prim_op(r: &mut WireReader<'_>) -> Result<PrimOp, ObjError> {
         24 => PrimOp::IntAddCarry(read_int_kind(r)?),
         25 => PrimOp::IntSubBorrow(read_int_kind(r)?),
         26 => PrimOp::IntMulWide(read_int_kind(r)?),
+        27 => PrimOp::BytesSlice,
+        28 => PrimOp::BytesGet,
+        29 => PrimOp::BytesEq,
         b => return Err(ObjError::WireDecode(HashError::InvalidWireTag("PrimOp", b))),
     })
 }

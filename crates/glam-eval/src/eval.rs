@@ -24,6 +24,7 @@ use glam_kernel::{
 };
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
+use crate::arena::{ArenaStats, ArenaTracker, symbolic_node_count};
 use crate::artifact::{Artifact, BlobRope, Dir, LazyArtifact};
 use crate::value::{ArrayBuf, LazyHandle, Value};
 
@@ -286,6 +287,32 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
+    // `for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
+    env.insert_opaque(
+        "for_range_lin",
+        Term::pi(
+            Usage::Zero,
+            Term::Type(0),
+            Term::arrow(
+                Usage::Many,
+                u64_ty.clone(),
+                Term::arrow(
+                    Usage::One,
+                    Term::Var(0),
+                    Term::arrow(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::Many,
+                            u64_ty.clone(),
+                            Term::arrow(Usage::One, Term::Var(0), Term::Var(0)),
+                        ),
+                        Term::Var(0),
+                    ),
+                ),
+            ),
+        ),
+    );
+
     // `iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
         "iterate_until",
@@ -371,12 +398,29 @@ pub fn std_eval_env() -> Env {
             Term::Global("Dir".into()),
             Term::arrow(
                 Usage::Many,
-                str_ty,
+                str_ty.clone(),
                 Term::arrow(
                     Usage::Many,
-                    Term::lazy_ty(bytes_ty),
+                    Term::lazy_ty(bytes_ty.clone()),
                     Term::Global("Dir".into()),
                 ),
+            ),
+        ),
+    );
+    // `dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> Dir`
+    env.insert_opaque(
+        "dir_tabulate_lazy",
+        Term::arrow(
+            Usage::Many,
+            u64_ty,
+            Term::arrow(
+                Usage::Many,
+                Term::arrow(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::sigma(Usage::Many, str_ty, Term::lazy_ty(bytes_ty)),
+                ),
+                Term::Global("Dir".into()),
             ),
         ),
     );
@@ -414,6 +458,7 @@ pub struct ObjectEvaluator {
     config: EvalConfig,
     memo: RwLock<HashMap<SlotPath, Value>>,
     steps: AtomicUsize,
+    arena: ArenaTracker,
 }
 
 impl ObjectEvaluator {
@@ -423,6 +468,7 @@ impl ObjectEvaluator {
             config,
             memo: RwLock::new(HashMap::new()),
             steps: AtomicUsize::new(0),
+            arena: ArenaTracker::new(),
         })
     }
 
@@ -432,11 +478,16 @@ impl ObjectEvaluator {
             config,
             memo: RwLock::new(HashMap::new()),
             steps: AtomicUsize::new(0),
+            arena: ArenaTracker::new(),
         })
     }
 
     pub fn steps_executed(&self) -> usize {
         self.steps.load(Ordering::Relaxed)
+    }
+
+    pub fn arena_stats(&self) -> ArenaStats {
+        self.arena.snapshot()
     }
 
     /// Resolve a global slot name (or synthetic `@layer.<k>.<slot>` prior layer ref)
@@ -583,6 +634,7 @@ impl ObjectEvaluator {
                     self.eval_inner(fst, env, rec)?
                 };
                 let v2 = self.eval_inner(snd, env, rec)?;
+                self.arena.alloc_symbolic(1);
                 Ok(Value::Pair(Box::new(v1), Box::new(v2)))
             }
             Term::LetPair { pair, body } => {
@@ -633,6 +685,7 @@ impl ObjectEvaluator {
                 for (k, v) in fields {
                     out.push((k.clone(), self.eval_inner(v, env, rec)?));
                 }
+                self.arena.alloc_symbolic(1);
                 Ok(Value::Record(out))
             }
             Term::Proj { expr, field } => {
@@ -645,18 +698,21 @@ impl ObjectEvaluator {
                     .map(|(_, v)| v)
                     .ok_or_else(|| EvalError::TypeError(format!("unknown record field '{field}'")))
             }
-            Term::LazyVal(inner) => Ok(Value::Lazy(Box::new(LazyHandle {
-                root_spec: Some(self.object.root_spec.clone()),
-                slot: None,
-                expr: (**inner).clone(),
-                env_data: env
-                    .iter()
-                    .map(|s| match s {
-                        EnvSlot::Val(v) => v.clone(),
-                        EnvSlot::SecondClass { .. } => Value::Erased,
-                    })
-                    .collect(),
-            }))),
+            Term::LazyVal(inner) => {
+                self.arena.alloc_symbolic(1);
+                Ok(Value::Lazy(Box::new(LazyHandle {
+                    root_spec: Some(self.object.root_spec.clone()),
+                    slot: None,
+                    expr: (**inner).clone(),
+                    env_data: env
+                        .iter()
+                        .map(|s| match s {
+                            EnvSlot::Val(v) => v.clone(),
+                            EnvSlot::SecondClass { .. } => Value::Erased,
+                        })
+                        .collect(),
+                })))
+            }
             Term::Force(expr) => {
                 let Value::Lazy(handle) = self.eval_inner(expr, env, rec)? else {
                     return Err(EvalError::TypeError("Force expected Lazy".into()));
@@ -673,6 +729,7 @@ impl ObjectEvaluator {
                 for f in fields {
                     vals.push(self.eval_inner(f, env, rec)?);
                 }
+                self.arena.alloc_symbolic(1);
                 Ok(Value::Data {
                     data_name: data_name.clone(),
                     ctor_idx: *ctor_idx,
@@ -712,12 +769,15 @@ impl ObjectEvaluator {
                 self.eval_inner(cont, &cont_env, rec)
             }
             Term::TryAlt { primary, fallback } => {
+                let mark = self.arena.mark();
                 let p = self.eval_inner(primary, env, rec)?;
                 if let Value::Pair(ref ok, _) = p
                     && matches!(**ok, Value::Bool(true))
                 {
                     return Ok(p);
                 }
+                // `O(1)` bump-arena rewind reclaiming every failed-branch symbolic allocation!
+                self.arena.rewind(mark);
                 self.eval_inner(fallback, env, rec)
             }
             Term::App { .. } => self.eval_app_spine(term, env, rec),
@@ -1098,12 +1158,13 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(Value::Bytes(bytes)))
             }
-            // `for_range S n init step`
-            "for_range" if spine.len() == 4 => {
+            // `for_range` / `for_range_lin` S n init step (with ping-pong loop arena reclamation!)
+            "for_range" | "for_range_lin" if spine.len() == 4 => {
                 let n = self
                     .eval_inner(spine[1], env, rec)?
                     .as_u64()
                     .ok_or_else(|| EvalError::TypeError("for_range n must be U64".into()))?;
+                let base_mark = self.arena.mark();
                 let mut state = self.eval_inner(spine[2], env, rec)?;
                 let sc = SecondClassFn {
                     term: spine[3],
@@ -1111,15 +1172,18 @@ impl ObjectEvaluator {
                 };
                 for i in 0..n {
                     state = self.invoke_sc(&sc, &[Value::Int(IntKind::U64, i), state])?;
+                    self.arena
+                        .ping_pong_swap(base_mark, symbolic_node_count(&state));
                 }
                 Ok(Some(state))
             }
-            // `iterate_until S max_steps init step` (step returns `(done, next_state)`)
+            // `iterate_until S max_steps init step` (step returns `(done, next_state)` with ping-pong arena!)
             "iterate_until" if spine.len() == 4 => {
                 let max_iters = self
                     .eval_inner(spine[1], env, rec)?
                     .as_u64()
                     .ok_or_else(|| EvalError::TypeError("iterate_until max must be U64".into()))?;
+                let base_mark = self.arena.mark();
                 let mut state = self.eval_inner(spine[2], env, rec)?;
                 let sc = SecondClassFn {
                     term: spine[3],
@@ -1132,6 +1196,8 @@ impl ObjectEvaluator {
                         ));
                     };
                     state = *next;
+                    self.arena
+                        .ping_pong_swap(base_mark, symbolic_node_count(&state));
                     if matches!(*done, Value::Bool(true)) {
                         break;
                     }
@@ -1223,6 +1289,50 @@ impl ObjectEvaluator {
                         }
                     }),
                 );
+                Ok(Some(Value::Dir(dir)))
+            }
+            // `dir_tabulate_lazy n f` — builds an `O(N)` lazy Merkle `Dir` with ZERO forced thunks!
+            "dir_tabulate_lazy" if spine.len() == 2 => {
+                let n = self
+                    .eval_inner(spine[0], env, rec)?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::TypeError("dir_tabulate_lazy n must be U64".into()))?
+                    as usize;
+                let sc = SecondClassFn {
+                    term: spine[1],
+                    env: env.to_vec(),
+                };
+                let pairs = self.parallel_tabulate(n, &sc)?;
+                let mut dir = Dir::new();
+                for p in pairs {
+                    let Value::Pair(name_v, lazy_v) = p else {
+                        return Err(EvalError::TypeError(
+                            "dir_tabulate_lazy f must return (Str, Lazy Bytes)".into(),
+                        ));
+                    };
+                    let Value::Str(entry_name) = *name_v else {
+                        return Err(EvalError::TypeError(
+                            "dir_tabulate_lazy entry name must be Str".into(),
+                        ));
+                    };
+                    let Value::Lazy(handle) = *lazy_v else {
+                        return Err(EvalError::TypeError(
+                            "dir_tabulate_lazy entry value must be Lazy Bytes".into(),
+                        ));
+                    };
+                    let me = Arc::clone(self);
+                    dir.insert(
+                        entry_name,
+                        LazyArtifact::lazy(move || {
+                            match me.eval_term(&handle.expr, &handle.env_data) {
+                                Ok(Value::Bytes(bytes)) => {
+                                    Artifact::Blob(BlobRope::from_bytes(bytes))
+                                }
+                                _ => Artifact::Blob(BlobRope::from_bytes(Vec::new())),
+                            }
+                        }),
+                    );
+                }
                 Ok(Some(Value::Dir(dir)))
             }
             _ => Ok(None),
@@ -1576,6 +1686,26 @@ pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
             out.extend_from_slice(&k.normalize(*v).to_le_bytes()[..k.byte_len()]);
             Ok(Value::Bytes(out))
         }
+        (
+            PrimOp::BytesSlice,
+            [
+                Value::Bytes(b),
+                Value::Int(IntKind::U64, off),
+                Value::Int(IntKind::U64, len),
+            ],
+        ) => {
+            let s = (*off as usize).min(b.len());
+            let e = s.saturating_add(*len as usize).min(b.len());
+            Ok(Value::Bytes(b[s..e].to_vec()))
+        }
+        (PrimOp::BytesGet, [Value::Bytes(b), Value::Int(IntKind::U64, i)]) => {
+            let (ok, val) = b.get(*i as usize).map_or((false, 0), |&v| (true, v as u64));
+            Ok(Value::Pair(
+                Box::new(Value::Bool(ok)),
+                Box::new(Value::Int(IntKind::U8, val)),
+            ))
+        }
+        (PrimOp::BytesEq, [Value::Bytes(a), Value::Bytes(b)]) => Ok(Value::Bool(a == b)),
         _ => Err(EvalError::TypeError(format!(
             "PrimOp {op:?} unexpected args"
         ))),

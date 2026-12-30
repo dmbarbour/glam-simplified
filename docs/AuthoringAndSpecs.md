@@ -10,7 +10,7 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 
 | Token Form | Namespace / Semantics | Shadowing Rule |
 |---|---|---|
-| `:name` | Builtin keyword, type, or type-first `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:new`, `:with`, `:borrow`, `:try-alt`, `:&`, `:using`, `:bundle`, `:alias`, `:auto`, `:_`, `:U64`, `:u64.add.wrap`, `:u64.add.exact`, `:u64.add.opt`, `:u64.add.carry`, `:u64.sub.borrow`, `:u64.mul.wide`, `:u64.cast.u32`, `:bool.and`, `:str.concat`, `:bytes.push-le.u32`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:opaque`, `:linear`, `:unique`, `:tx`) | Reserved (future builtins can never collide with user slots) |
+| `:name` | Builtin keyword, type, or type-first `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:new`, `:with`, `:borrow`, `:try-alt`, `:speculate`, `:&`, `:using`, `:bundle`, `:alias`, `:auto`, `:_`, `:U64`, `:u64.add.wrap`, `:u64.add.exact`, `:u64.add.opt`, `:u64.add.carry`, `:u64.sub.borrow`, `:u64.mul.wide`, `:u64.cast.u32`, `:bool.and`, `:str.concat`, `:bytes.push-le.u32`, `:bytes.slice`, `:bytes.get`, `:bytes.eq`, `:dir-tabulate-lazy`, `:for-range-lin`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:opaque`, `:linear`, `:unique`, `:tx`) | Reserved (future builtins can never collide with user slots) |
 | `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)**; supports `$var.member` projection / trait-bundle member access | **Shadowing forbidden** |
 | `!name` | Local variable, **linear (`1` / `Usage::One`)** | **Shadowing allowed** — ergonomic linear cursor rebinding (`!c` → `!c`); QTT guarantees the outer `!c` must be consumed by the RHS (zero silent leaks) |
 | `~name` | Local variable, **erased (`0` / `Usage::Zero`)** (types / proofs) | **Shadowing forbidden** |
@@ -55,6 +55,7 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
   - Block form: `(:let ($r : Ty) (:borrow !buf as &rb in (obs &rb)) cont)` or `(:borrow !buf as &rb ($r : Ty) obs cont)`.
   - Single-call sugar (in `:let` / `:let*`): `(:let ($n : :U64) (MutBuf.len &!buf) cont)`.
   - Speculative `(:try-alt primary fallback)` returns `(:prod :Bool T)`, permits `:linear` obligations (discharged identically in both branches) and `&T` borrows, and statically rejects capturing owned `:unique` handles.
+  - Speculative delta sugar `(:speculate !target as &rt with (!d : DeltaTy) init_delta primary fallback ($ok !win) commit_body)` elaborates directly to `Borrow` + `TryAlt` + `LetPair` (`0` kernel LOC), lending `!target` read-only while giving each branch a fresh `:unique` delta backed by `O(1)` bump-arena rewind on failure.
 - **Second-class object-based trait bundles (`:using`, `:bundle`)**:
   - Declare `(:using $m : TraitPath)` in `:pi`/`:lam` telescopes (accessing members via `$m.Carrier`, `$m.op`, `$m.law_assoc`, forwarding via `(:bundle TraitPath $m)`), and pass any matching prefix-object instance via `(:bundle TraitPath InstPath)`. Flattened at elaboration time in `glam-obj` (`0` kernel LOC, zero runtime vtables, zero orphan rules).
 
@@ -78,5 +79,5 @@ All auxiliary metadata attached to any object or slot lives under the reserved `
 
 **Top-level non-metadata entrypoints:**
 - Primary top-level targets live outside `META`:
-  - **`asm.result`** — default assembly output (`:Dir`/`:Bytes`) for `glam extract` (overridable via `--target <slot>` / `-t <slot>`).
+  - **`asm.result`** — default assembly output (`:Dir`/`:Bytes`) for `glam extract` (overridable via `--target <slot>` / `-t <slot>`, with surgical lazy single-file extraction via `--entry <rel/path>` / `-e <rel/path>`).
   - **`conf.*`** — top-level namespace for user/host configuration objects (`conf.cli.<macro>`, `conf.view.*`, `conf.shell.*`, `conf.solver.*`, `conf.accel.*`), keeping extensions collision-free without mislabeling configuration as metadata.

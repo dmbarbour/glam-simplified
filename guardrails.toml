@@ -171,3 +171,73 @@ cone = [
   "crates/glam-cli/tests/substructural_stress.rs",
   "stdlib/substructural_stress.glam",
 ]
+
+[[stress_tests]]
+name = "stress_test_7_refines_aos_soa_and_packed_views"
+package = "glam-cli"
+target = "refines_view_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-solver/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/refines_view_stress.rs",
+  "stdlib/logic.glam",
+  "stdlib/refines_view_stress.glam",
+]
+
+[[stress_tests]]
+name = "stress_test_8_balanced_blob_rope_and_ologn_slicing"
+package = "glam-cli"
+target = "blob_rope_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/blob_rope_stress.rs",
+  "stdlib/blob_rope_stress.glam",
+]
+
+[[stress_tests]]
+name = "stress_test_9_defunctionalized_codata_and_10k_lazy_dir"
+package = "glam-cli"
+target = "codata_lazy_dir_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/codata_lazy_dir_stress.rs",
+  "stdlib/codata_lazy_dir_stress.glam",
+]
+
+[[stress_tests]]
+name = "stress_test_10_speculate_st_crdts_relaxation_and_arenas"
+package = "glam-cli"
+target = "speculate_crdt_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-solver/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/speculate_crdt_stress.rs",
+  "stdlib/logic.glam",
+  "stdlib/speculate_crdt_stress.glam",
+]
