@@ -515,7 +515,7 @@ fn contains_borrow_ty(env: &Env, ty: &Term) -> bool {
 }
 
 fn borrow_field_ty(env: &Env, is_borrowed: bool, ty: Term) -> Term {
-    if is_borrowed && type_resource_mode(env, &ty).is_substructural() {
+    if is_borrowed && !type_props(env, &ty, 16).1 {
         Term::borrow_ty(ty)
     } else {
         ty
@@ -546,11 +546,23 @@ fn check_expr(
     Ok(u)
 }
 
-/// Unified `(ResourceMode, is_concrete_copyable)` structural analysis of `ty`.
-/// `copyable == false` for polymorphic `Var` and opaque `Global` (e.g. `Cursor`).
-fn type_props(env: &Env, ty: &Term, depth: usize) -> (ResourceMode, bool) {
+fn type_props(env: &Env, ty: &Term, depth: usize) -> (ResourceMode, bool, bool) {
+    type_props_rec(env, ty, depth, &mut Vec::new())
+}
+
+/// Unified `(ResourceMode, is_concrete_copyable, maybe_unique)` structural analysis of `ty`.
+/// Fails closed at `depth == 0` (`LINEAR | UNIQUE`, non-copyable, `maybe_unique = true`),
+/// breaks exact cycles `(name, args)` for mutual inductives (e.g. `Expr <-> Mem`), and
+/// marks unknown `Var` / opaque `Global` / `Pi` non-copyable & `maybe_unique = true`.
+fn type_props_rec(
+    env: &Env,
+    ty: &Term,
+    depth: usize,
+    visiting: &mut Vec<(String, Vec<Term>)>,
+) -> (ResourceMode, bool, bool) {
+    let fail_closed = (ResourceMode::LINEAR.join(ResourceMode::UNIQUE), false, true);
     if depth == 0 {
-        return (ResourceMode::UNRESTRICTED, false);
+        return fail_closed;
     }
     match whnf_or(env, ty) {
         Term::UnitTy
@@ -561,45 +573,64 @@ fn type_props(env: &Env, ty: &Term, depth: usize) -> (ResourceMode, bool) {
         | Term::BorrowTy(_)
         | Term::Prop
         | Term::Eq { .. }
-        | Term::IsFlat(_) => (ResourceMode::UNRESTRICTED, true),
-        Term::RecordTy(fs) => {
-            fs.iter()
-                .fold((ResourceMode::UNRESTRICTED, true), |(m, c), (_, f)| {
-                    let (fm, fc) = type_props(env, f, depth - 1);
-                    (m.join(fm), c && fc)
-                })
-        }
+        | Term::IsFlat(_) => (ResourceMode::UNRESTRICTED, true, false),
+        Term::RecordTy(fs) => fs.iter().fold(
+            (ResourceMode::UNRESTRICTED, true, false),
+            |(m, c, u), (_, f)| {
+                let (fm, fc, fu) = type_props_rec(env, f, depth - 1, visiting);
+                (m.join(fm), c && fc, u || fu)
+            },
+        ),
         Term::Sigma {
             fst_mult,
             fst_ty,
             snd_ty,
         } => {
-            let (fm, fc) = if fst_mult == Usage::Zero {
-                (ResourceMode::UNRESTRICTED, true)
+            if fst_mult == Usage::Zero
+                && matches!(whnf_or(env, &fst_ty), Term::Type(_))
+                && mentions_var(0, &snd_ty)
+            {
+                return fail_closed;
+            }
+            let (fm, fc, fu) = if fst_mult == Usage::Zero {
+                (ResourceMode::UNRESTRICTED, true, false)
             } else {
-                type_props(env, &fst_ty, depth - 1)
+                type_props_rec(env, &fst_ty, depth - 1, visiting)
             };
-            let (sm, sc) = type_props(env, &snd_ty, depth - 1);
-            (fm.join(sm), fc && sc)
+            let (sm, sc, su) = type_props_rec(env, &snd_ty, depth - 1, visiting);
+            (fm.join(sm), fc && sc, fu || su)
         }
         Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
-            type_props(env, &elem_ty, depth - 1)
+            type_props_rec(env, &elem_ty, depth - 1, visiting)
         }
         Term::DataTy { name, args } => {
-            env.get_inductive(&name)
-                .map_or((ResourceMode::UNRESTRICTED, false), |d| {
-                    let copyable = !d.mode.is_substructural()
-                        && d.ctors.iter().flat_map(|c| &c.fields).all(|(m, f)| {
-                            *m == Usage::Zero || {
-                                let inst = subst_params(f, &args);
-                                matches!(&inst, Term::DataTy { name: n, .. } if n == &name)
-                                    || type_props(env, &inst, depth - 1).1
-                            }
-                        });
-                    (d.mode, copyable)
-                })
+            if visiting.iter().any(|(n, a)| n == &name && a == &args) {
+                return (ResourceMode::UNRESTRICTED, true, false);
+            }
+            let Some(d) = env.get_inductive(&name) else {
+                return fail_closed;
+            };
+            visiting.push((name.clone(), args.clone()));
+            let (mut eff_m, mut copyable, mut maybe_u) =
+                (d.mode, !d.mode.is_substructural(), d.mode.is_unique());
+            for (m, f) in d.ctors.iter().flat_map(|c| &c.fields) {
+                if *m == Usage::Zero {
+                    continue;
+                }
+                let inst = subst_params(f, &args);
+                let (fm, fc, fu) = type_props_rec(env, &inst, depth - 1, visiting);
+                eff_m = eff_m.join(fm);
+                copyable = copyable && fc;
+                maybe_u = maybe_u || fu;
+            }
+            visiting.pop();
+            (
+                eff_m,
+                !eff_m.is_substructural() && copyable,
+                eff_m.is_unique() || maybe_u,
+            )
         }
-        _ => (ResourceMode::UNRESTRICTED, false),
+        _ => (ResourceMode::UNRESTRICTED, false, true),
     }
 }
 
@@ -1066,17 +1097,17 @@ fn infer(
         } => {
             let s1 = ensure_sort(env, ctx, fst_ty)?;
             ensure_binding_mult(env, *fst_mult, fst_ty)?;
-            if *fst_mult != Usage::Zero {
-                ensure_first_order(env, ctx, fst_ty, "Sigma.fst")?;
+            if *fst_mult != Usage::Zero && s1 != Term::Prop {
+                check_first_order_raw(env, fst_ty, "Sigma.fst")?;
             }
-            let (s2, fo) = with_local(ctx, *fst_mult, (**fst_ty).clone(), |ctx| {
-                (
-                    ensure_sort(env, ctx, snd_ty),
-                    ensure_first_order(env, ctx, snd_ty, "Sigma.snd"),
-                )
-            });
-            fo?;
-            Ok((dep_sort(&s1, &s2?, false), z()))
+            let s2 = with_local(ctx, *fst_mult, (**fst_ty).clone(), |ctx| {
+                let s2 = ensure_sort(env, ctx, snd_ty)?;
+                if s2 != Term::Prop {
+                    check_first_order_raw(env, snd_ty, "Sigma.snd")?;
+                }
+                Ok(s2)
+            })?;
+            Ok((dep_sort(&s1, &s2, false), z()))
         }
 
         Term::Pair {
@@ -1098,7 +1129,7 @@ fn infer(
                 cbv_mode(env, mode, *fst_mult, &fst_ty),
             )?;
             let exp_snd = snd_ty.subst_top(fst);
-            let sm = sigma_snd_usage(env, ctx, Usage::One, *fst_mult, &exp_snd);
+            let sm = sigma_snd_usage(env, ctx, Usage::One, *fst_mult, &exp_snd, true);
             let u2 = check_expr(env, ctx, snd, &exp_snd, cbv_mode(env, mode, sm, &exp_snd))?;
             Ok(((**sigma_ty).clone(), u1.add(&u2)))
         }
@@ -1107,8 +1138,12 @@ fn infer(
             let (pair_ty, pair_u) = infer(env, ctx, pair, mode)?;
             let (fst_mult, fst_ty, snd_ty) = expect_sigma(env, &pair_ty)?;
             let fst_use = mode * fst_mult;
+            let pair_uses_lin = ctx
+                .iter()
+                .enumerate()
+                .any(|(i, e)| e.mult == Usage::One && pair_u.0[i] != Usage::Zero);
             let (body_ty, mut body_u, snd_use) = with_local(ctx, fst_use, *fst_ty, |ctx| {
-                let su = sigma_snd_usage(env, ctx, mode, fst_mult, &snd_ty);
+                let su = sigma_snd_usage(env, ctx, mode, fst_mult, &snd_ty, pair_uses_lin);
                 with_local(ctx, su, *snd_ty, |ctx| infer(env, ctx, body, mode))
                     .map(|(bt, bu)| (bt, bu, su))
             })?;
@@ -1162,8 +1197,11 @@ fn infer(
         Term::RecordTy(fields) => {
             let mut max_u = 0u32;
             for (fname, fty) in fields {
-                ensure_first_order(env, ctx, fty, &format!("RecordTy.{fname}"))?;
-                if let Term::Type(u) = ensure_sort(env, ctx, fty)? {
+                let s = ensure_sort(env, ctx, fty)?;
+                if s != Term::Prop {
+                    check_first_order_raw(env, fty, &format!("RecordTy.{fname}"))?;
+                }
+                if let Term::Type(u) = s {
                     max_u = max_u.max(u);
                 }
             }
@@ -1187,21 +1225,41 @@ fn infer(
             let Term::RecordTy(fields) = inner else {
                 return Err(KernelError::ExpectedRecord(Box::new(inner)));
             };
-            let (_, fty) = fields
-                .into_iter()
-                .find(|(k, _)| k == field)
-                .ok_or_else(|| KernelError::UnknownField(field.clone()))?;
+            let mut found = None;
+            let uses_lin = ctx
+                .iter()
+                .enumerate()
+                .any(|(i, e)| e.mult == Usage::One && u.0[i] != Usage::Zero);
+            for (k, fty) in fields {
+                if k == *field && found.is_none() {
+                    found = Some(fty);
+                } else if !is_borrowed
+                    && mode != Usage::Zero
+                    && !is_prop(env, ctx, &fty)
+                    && (type_resource_mode(env, &fty).is_substructural()
+                        || (uses_lin && !type_props(env, &fty, 16).1))
+                {
+                    return Err(KernelError::SubstructuralRequiresLinearUsage(fty.into()));
+                }
+            }
+            let fty = found.ok_or_else(|| KernelError::UnknownField(field.clone()))?;
             Ok((borrow_field_ty(env, is_borrowed, fty), u))
         }
 
         Term::ArrayTy { len, elem_ty } => {
             let _ = check_expr(env, ctx, len, &Term::u64_ty(), Usage::Zero)?;
-            ensure_first_order(env, ctx, elem_ty, "ArrayTy.elem")?;
-            Ok((ensure_sort(env, ctx, elem_ty)?, z()))
+            let s = ensure_sort(env, ctx, elem_ty)?;
+            if s != Term::Prop {
+                check_first_order_raw(env, elem_ty, "ArrayTy.elem")?;
+            }
+            Ok((s, z()))
         }
         Term::LazyTy(inner) => {
-            ensure_first_order(env, ctx, inner, "LazyTy")?;
-            Ok((ensure_sort(env, ctx, inner)?, z()))
+            let s = ensure_sort(env, ctx, inner)?;
+            if s != Term::Prop {
+                check_first_order_raw(env, inner, "LazyTy")?;
+            }
+            Ok((s, z()))
         }
         Term::LazyVal(expr) => {
             let (ty, u) = infer(env, ctx, expr, mode)?;
@@ -1209,6 +1267,7 @@ fn infer(
             for (i, e) in ctx.iter().enumerate() {
                 if u.0[i] != Usage::Zero {
                     check_borrow_escape(contains_borrow_ty(env, &e.ty), "LazyVal", &e.ty)?;
+                    check_first_order_raw(env, &e.ty, "LazyVal.capture")?;
                     check_mult(i, e.mult, Usage::Many)?;
                 }
             }
@@ -1390,6 +1449,11 @@ fn infer(
                     Ok(body_u)
                 })
             })?;
+            for (i, e) in ctx.iter().enumerate() {
+                if body_u.0[i] != Usage::Zero {
+                    check_mult(i, e.mult, Usage::Many)?;
+                }
+            }
             Ok((fn_ty, body_u))
         }
 
@@ -1427,6 +1491,7 @@ fn infer(
                 &obs_ty,
             )?;
             let obs_ty_outer = obs_ty.shift(-1, 0);
+            ensure_first_order(env, ctx, &obs_ty_outer, "Borrow.obs")?;
             let use_of = |t: &Term| {
                 if type_props(env, t, 16).1 {
                     mode * Usage::Many
@@ -1459,10 +1524,11 @@ fn infer(
             expect_eq(env, ctx, &fst_ty, &Term::BoolTy)?;
             let u2 = check_expr(env, ctx, fallback, &t1, mode)?;
             for (i, entry) in ctx.iter().enumerate() {
-                if (u1.0[i] != Usage::Zero || u2.0[i] != Usage::Zero)
-                    && type_resource_mode(env, &entry.ty).is_unique()
-                {
-                    return Err(KernelError::UniqueCapturedInSpeculation(i));
+                if u1.0[i] != Usage::Zero || u2.0[i] != Usage::Zero {
+                    let (rm, _, maybe_u) = type_props(env, &entry.ty, 16);
+                    if rm.is_unique() || (entry.mult == Usage::One && maybe_u) {
+                        return Err(KernelError::UniqueCapturedInSpeculation(i));
+                    }
                 }
             }
             Ok((t1, join_branch_usages(ctx, &u1, &u2)?))
@@ -1476,10 +1542,14 @@ fn sigma_snd_usage(
     mode: Usage,
     fst_mult: Usage,
     snd_ty: &Term,
+    uses_linear_source: bool,
 ) -> Usage {
     if is_prop(env, ctx, snd_ty) {
         Usage::Zero
-    } else if fst_mult == Usage::Many && !type_resource_mode(env, snd_ty).is_substructural() {
+    } else if fst_mult == Usage::Many
+        && (type_props(env, snd_ty, 16).1
+            || (!uses_linear_source && !type_resource_mode(env, snd_ty).is_substructural()))
+    {
         mode * Usage::Many
     } else {
         mode
