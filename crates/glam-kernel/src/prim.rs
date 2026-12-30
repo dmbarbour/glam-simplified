@@ -366,14 +366,19 @@ impl PrimOp {
                     Term::IntVal(IntKind::U64, len),
                 ],
             ) => {
-                let s = (*off as usize).min(b.len());
-                let e = s.saturating_add(*len as usize).min(b.len());
+                let s = usize::try_from(*off).unwrap_or(usize::MAX).min(b.len());
+                let e = s
+                    .saturating_add(usize::try_from(*len).unwrap_or(usize::MAX))
+                    .min(b.len());
                 Some(Term::BytesVal(b[s..e].to_vec()))
             }
             (Self::BytesGet, [Term::BytesVal(b), Term::IntVal(IntKind::U64, i)]) => {
                 Some(pair_bool_int(
                     IntKind::U8,
-                    b.get(*i as usize).map_or((false, 0), |&v| (true, v as u64)),
+                    usize::try_from(*i)
+                        .ok()
+                        .and_then(|idx| b.get(idx))
+                        .map_or((false, 0), |&v| (true, v as u64)),
                 ))
             }
             (Self::BytesEq, [Term::BytesVal(a), Term::BytesVal(b)]) => Some(Term::BoolVal(a == b)),

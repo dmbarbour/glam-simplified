@@ -1813,4 +1813,179 @@ mod tests {
             "AUD-012: non-uniform Weird U64 wrapping Cursor must NOT be copyable"
         );
     }
+
+    #[test]
+    fn audit_k4_ctor_type_args_polymorphic_smuggling_record_eta_and_defeq() {
+        let mut env = Env::new();
+        let u64_ty = Term::u64_ty();
+        let fn_ty = Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone());
+        let id_u64 = Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0));
+
+        env.register_inductive(
+            "OneBox",
+            vec![(Usage::Zero, Term::Type(0))],
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields: vec![(Usage::Many, Term::Var(0))],
+            }],
+        )
+        .unwrap();
+        env.register_inductive_with_mode(
+            "UniqTok",
+            vec![],
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields: vec![],
+            }],
+            ResourceMode::UNIQUE,
+        )
+        .unwrap();
+        let uniq_ty = Term::DataTy {
+            name: "UniqTok".into(),
+            args: vec![],
+        };
+
+        // AUD-010a: Polymorphic closure smuggling via App(_, U64 -> U64) into RecordVal
+        let mk_rec = Term::lam(
+            Usage::Zero,
+            Term::Type(0),
+            Term::lam(
+                Usage::Many,
+                Term::Var(0),
+                Term::RecordVal(vec![("f".into(), Term::Var(0))]),
+            ),
+        );
+        let smuggle_fn = Term::app(Term::app(mk_rec, fn_ty.clone()), id_u64.clone());
+        assert!(
+            infer_closed(&env, &smuggle_fn).is_err(),
+            "AUD-010a: Type(0) param must reject runtime function type U64 -> U64"
+        );
+
+        // AUD-010b: Unvalidated Ctor.type_args must reject BoolVal(true) and U64 -> U64
+        let bad_ctor_bool = Term::Ctor {
+            data_name: "OneBox".into(),
+            ctor_idx: 0,
+            type_args: vec![Term::BoolVal(true)],
+            fields: vec![Term::BoolVal(true)],
+        };
+        assert!(
+            infer_closed(&env, &bad_ctor_bool).is_err(),
+            "AUD-010b: Ctor.type_args must validate against decl.params"
+        );
+        let bad_ctor_fn = Term::Ctor {
+            data_name: "OneBox".into(),
+            ctor_idx: 0,
+            type_args: vec![fn_ty.clone()],
+            fields: vec![id_u64.clone()],
+        };
+        assert!(
+            infer_closed(&env, &bad_ctor_fn).is_err(),
+            "AUD-010b: Ctor.type_args must reject higher-order U64 -> U64"
+        );
+
+        // AUD-010c: `U64 -> Prop` has sort Type(0), NOT Prop; must be rejected in RecordTy
+        let pred_fn_ty = Term::arrow(Usage::Many, u64_ty.clone(), Term::Prop);
+        let bad_pred_rec = Term::RecordTy(vec![("p".into(), pred_fn_ty)]);
+        assert!(
+            infer_closed(&env, &bad_pred_rec).is_err(),
+            "AUD-010c: U64 -> Prop is a Type(0) function, not a Prop, and forbidden in RecordTy"
+        );
+
+        // AUD-010d: Existential `Σ(0 A : Type 0). A` must reject packing U64 -> U64 or BorrowTy
+        let exist_ty = Term::sigma(Usage::Zero, Term::Type(0), Term::Var(0));
+        let bad_exist_fn = Term::pair(Usage::Zero, fn_ty.clone(), id_u64, exist_ty.clone());
+        assert!(
+            infer_closed(&env, &bad_exist_fn).is_err(),
+            "AUD-010d: Existential Sigma must reject packing runtime function U64 -> U64"
+        );
+        let bad_exist_many = Term::lam(Usage::Many, exist_ty, Term::UnitVal);
+        assert!(
+            infer_closed(&env, &bad_exist_many).is_err(),
+            "AUD-010d: Existential Sigma(0 A:Type 0). A must fail-closed against Usage::Many"
+        );
+        let _ = uniq_ty;
+
+        // AUD-011: Duplicate record field names must be rejected (breaks record-eta!)
+        let dup_rec_ty = Term::RecordTy(vec![
+            ("a".into(), u64_ty.clone()),
+            ("a".into(), u64_ty.clone()),
+        ]);
+        assert!(
+            infer_closed(&env, &dup_rec_ty).is_err(),
+            "AUD-011: duplicate field names in RecordTy must be rejected"
+        );
+        let dup_rec_val = Term::RecordVal(vec![
+            ("a".into(), Term::u64_val(0)),
+            ("a".into(), Term::u64_val(1)),
+        ]);
+        assert!(
+            infer_closed(&env, &dup_rec_val).is_err(),
+            "AUD-011: duplicate field names in RecordVal must be rejected"
+        );
+
+        // AUD-015a: Unnormalized IntVal(U8, 256) == IntVal(U8, 0) in def_eq
+        assert!(
+            def_eq_with_locals(
+                &env,
+                &[],
+                &Term::IntVal(IntKind::U8, 256),
+                &Term::IntVal(IntKind::U8, 0),
+            )
+            .unwrap(),
+            "AUD-015a: IntVal(U8, 256) must equal IntVal(U8, 0) in def_eq"
+        );
+
+        // AUD-015b: Checked lambda-eta must NOT equate linear Pi with Many Lam or 42 with Lam
+        let lin_fn_ty = Term::arrow(Usage::One, u64_ty.clone(), u64_ty.clone());
+        assert!(
+            !def_eq_with_locals(
+                &env,
+                &[(Usage::Many, lin_fn_ty)],
+                &Term::Var(0),
+                &Term::lam(
+                    Usage::Many,
+                    u64_ty.clone(),
+                    Term::app(Term::Var(1), Term::Var(0))
+                ),
+            )
+            .unwrap(),
+            "AUD-015b: lambda-eta must not equate (1:U64)->U64 with (ω:U64)->U64"
+        );
+        assert!(
+            !def_eq_with_locals(
+                &env,
+                &[],
+                &Term::u64_val(42),
+                &Term::lam(
+                    Usage::Many,
+                    u64_ty.clone(),
+                    Term::app(Term::u64_val(42), Term::Var(0))
+                ),
+            )
+            .unwrap(),
+            "AUD-015b: lambda-eta must not equate non-function 42 with a lambda"
+        );
+
+        // AUD-015c: Stuck Match and LetPair congruence in def_eq
+        env.insert_transparent("seven", u64_ty.clone(), Term::u64_val(7));
+        let stuck_lp1 = Term::let_pair(
+            Term::Var(0),
+            Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::Var(0), Term::Global("seven".into())],
+            ),
+        );
+        let stuck_lp2 = Term::let_pair(
+            Term::Var(0),
+            Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::Var(0), Term::u64_val(7)],
+            ),
+        );
+        let pair_ty = Term::sigma(Usage::Many, u64_ty.clone(), u64_ty.clone());
+        assert!(
+            def_eq_with_locals(&env, &[(Usage::Many, pair_ty)], &stuck_lp1, &stuck_lp2).unwrap(),
+            "AUD-015c: LetPair congruence must equate definitionally equal bodies"
+        );
+    }
 }
