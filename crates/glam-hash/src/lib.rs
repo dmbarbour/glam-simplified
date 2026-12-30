@@ -145,11 +145,58 @@ macro_rules! define_hash_type {
     };
 }
 
-define_hash_type!(
-    /// Content hash of an immutable open object `SpecNode`.
-    SpecHash,
-    b"glam:spec:v1"
-);
+/// Crypto-agile content hash of an immutable open object `SpecNode`.
+///
+/// Unified directly with `CasEnvelope` (`NodeKind::Spec`)'s `ContentHash` so every
+/// `SpecHash` carries its own `HashAlg` tag and digest with zero hard-coded algorithm
+/// assumptions and zero `spec_map` translation layer.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpecHash(ContentHash);
+
+impl SpecHash {
+    pub fn from_content_hash(hash: ContentHash) -> Self {
+        Self(hash)
+    }
+
+    pub fn into_content_hash(self) -> ContentHash {
+        self.0
+    }
+
+    pub fn as_content_hash(&self) -> &ContentHash {
+        &self.0
+    }
+
+    pub fn alg(&self) -> HashAlg {
+        self.0.alg
+    }
+
+    /// Parse canonical `<alg>:<hex>` (e.g. `blake3-256:<64-hex>`).
+    pub fn parse(s: &str) -> Result<Self, HashError> {
+        Ok(Self(ContentHash::parse(s)?))
+    }
+
+    /// Canonical algorithm-tagged URI string (`<alg>:<hex>`).
+    pub fn to_uri_string(&self) -> String {
+        self.0.to_uri_string()
+    }
+
+    pub fn short_hex(&self) -> String {
+        self.0.short_hex()
+    }
+}
+
+impl fmt::Debug for SpecHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SpecHash({}:{})", self.0.alg.name(), self.0.short_hex())
+    }
+}
+
+impl fmt::Display for SpecHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 define_hash_type!(
     /// Content hash of an alpha-normalized core QTT `TermNode`.
     TermHash,
@@ -260,6 +307,18 @@ impl CanonicalHasher {
         self
     }
 
+    /// Writes an algorithm-tagged `ContentHash` (`alg_id || len-prefixed digest bytes`).
+    #[inline]
+    pub fn write_content_hash(&mut self, h: &ContentHash) -> &mut Self {
+        self.write_u8(h.alg.id()).write_bytes(&h.bytes)
+    }
+
+    /// Writes a crypto-agile `SpecHash`.
+    #[inline]
+    pub fn write_spec_hash(&mut self, h: &SpecHash) -> &mut Self {
+        self.write_content_hash(h.as_content_hash())
+    }
+
     /// Writes a length-prefixed slice of path segments.
     pub fn write_path(&mut self, segments: &[String]) -> &mut Self {
         self.write_usize(segments.len());
@@ -332,10 +391,10 @@ mod tests {
 
     #[test]
     fn length_prefixing_prevents_concatenation_ambiguity() {
-        let mut h1 = SpecHash::hasher();
+        let mut h1 = TermHash::hasher();
         h1.write_str("ab").write_str("c");
 
-        let mut h2 = SpecHash::hasher();
+        let mut h2 = TermHash::hasher();
         h2.write_str("a").write_str("bc");
 
         assert_ne!(h1.finish(), h2.finish());

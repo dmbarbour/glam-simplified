@@ -1,8 +1,9 @@
 //! Implementation-specific storage abstraction (`StorageBackend`) and the primary
 //! two-file SQLite WAL + lock-free loose-blob backend (`SqliteBackend`).
 //!
-//! - `$GLAM_HOME/durable.sqlite` (WAL): immutable `CasEnvelope`s, `spec_map`, unified
-//!   `refs` (`Head`/`Tag`/`Draft`/`RemoteTracking`), `remotes`, and `remote_refs`.
+//! - `$GLAM_HOME/durable.sqlite` (WAL): immutable `CasEnvelope`s (with unified
+//!   `SpecHash == CasEnvelope::content_hash()`), unified `refs`
+//!   (`Head`/`Tag`/`Draft`/`RemoteTracking`), `remotes`, and `remote_refs`.
 //! - `$GLAM_HOME/cache.sqlite` (WAL) + `$GLAM_HOME/blobs/<aa>/<hex>`: evictable derived
 //!   caches (`typecheck_facts`, `proof_certs`, `law_mutations`, `resolved_cache`,
 //!   `discovery_index`, and `artifact_index`).
@@ -15,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use glam_hash::{
     ArtifactHash, CasEnvelope, ContentHash, Digest, FactHash, GoalHash, HashAlg, ImplHash,
-    NodeKind, SpecHash, WireReader, WireWriter,
+    NodeKind, WireReader, WireWriter,
 };
 use glam_verify::{MutantOutcome, ProofCertificate};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -51,9 +52,6 @@ pub trait StorageBackend {
     fn put_envelope(&self, env: &CasEnvelope) -> Result<ContentHash, DbError>;
     fn get_envelope(&self, hash: &ContentHash) -> Result<Option<CasEnvelope>, DbError>;
     fn has_envelope(&self, hash: &ContentHash) -> Result<bool, DbError>;
-    fn put_spec_mapping(&self, spec_hash: SpecHash, cas_hash: &ContentHash) -> Result<(), DbError>;
-    fn get_cas_for_spec(&self, spec_hash: SpecHash) -> Result<Option<ContentHash>, DbError>;
-    fn get_spec_for_cas(&self, cas_hash: &ContentHash) -> Result<Option<SpecHash>, DbError>;
 
     fn get_ref(&self, project: &str, ref_name: &str) -> Result<Option<RefEntry>, DbError>;
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<RefEntry>, DbError>;
@@ -175,11 +173,6 @@ fn init_durable_schema(conn: &Connection) -> Result<(), DbError> {
             byte_len   INTEGER NOT NULL,
             created_at INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS spec_map (
-            spec_hash  BLOB PRIMARY KEY,
-            cas_hash   BLOB NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_spec_map_cas ON spec_map(cas_hash);
         CREATE TABLE IF NOT EXISTS refs (
             project     TEXT NOT NULL,
             ref_name    TEXT NOT NULL,
@@ -355,44 +348,6 @@ impl StorageBackend for SqliteBackend {
             )
             .optional()?;
         Ok(found.is_some())
-    }
-
-    fn put_spec_mapping(&self, spec_hash: SpecHash, cas_hash: &ContentHash) -> Result<(), DbError> {
-        self.durable.execute(
-            "INSERT OR IGNORE INTO spec_map(spec_hash, cas_hash) VALUES (?1, ?2)",
-            params![spec_hash.as_bytes().as_slice(), cas_hash.to_storage_key()],
-        )?;
-        Ok(())
-    }
-
-    fn get_cas_for_spec(&self, spec_hash: SpecHash) -> Result<Option<ContentHash>, DbError> {
-        let row: Option<Vec<u8>> = self
-            .durable
-            .query_row(
-                "SELECT cas_hash FROM spec_map WHERE spec_hash = ?1",
-                params![spec_hash.as_bytes().as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match row {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(ContentHash::from_storage_key(&bytes)?)),
-        }
-    }
-
-    fn get_spec_for_cas(&self, cas_hash: &ContentHash) -> Result<Option<SpecHash>, DbError> {
-        let row: Option<Vec<u8>> = self
-            .durable
-            .query_row(
-                "SELECT spec_hash FROM spec_map WHERE cas_hash = ?1",
-                params![cas_hash.to_storage_key()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match row {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(SpecHash::from_digest(bytes_to_digest(&bytes)?))),
-        }
     }
 
     fn get_ref(&self, project: &str, ref_name: &str) -> Result<Option<RefEntry>, DbError> {

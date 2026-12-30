@@ -39,7 +39,7 @@ fn bench_size(n: usize) -> (f64, f64, usize, usize) {
     let base_h = build_workspace(&mut store, n);
 
     let t0 = Instant::now();
-    let r_cold = check_object(&mut store, &mut cache, &env, base_h).expect("cold ok");
+    let r_cold = check_object(&mut store, &mut cache, &env, base_h.clone()).expect("cold ok");
     let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(r_cold.checked_slots, n + 1);
 

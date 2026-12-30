@@ -3,7 +3,7 @@
 //! Both `-p <spec>` (assembly layers) and `-u <spec>` (configuration layers) accept the exact
 //! same specifier grammar:
 //! 1. Local DB ref: `<project>` or `<project>/<ref>`
-//! 2. Content hash: `@<alg>:<hex>` (e.g. `@blake3-256:<64-hex>`; Commit, Spec, or `SpecHash`)
+//! 2. Content hash: `@<alg>:<hex>` (e.g. `@blake3-256:<64-hex>`; Commit or Spec envelope)
 //! 3. Remote URL: `http(s)://<host>/v1/refs/<proj>/<ref>` or `.../v1/cas/<alg>/<hex>`
 //! 4. Local `.glam` file: `./path.glam`, `/abs/path.glam`, or `file:///...`
 //! 5. Inline S-expression: `(...)` or `glam:(...)`
@@ -336,7 +336,7 @@ fn compose_layers(db: &GlamDb, layers: Vec<ParsedLayer>) -> Result<ResolvedCliTa
     }
 
     let root_sh = if pending_parents.len() == 1 {
-        pending_parents[0]
+        pending_parents.into_iter().next().unwrap()
     } else {
         let mut comp = SpecNode::new();
         // Rightmost `-p`/`-u` layer takes highest C3 precedence (listed first in `parents`).

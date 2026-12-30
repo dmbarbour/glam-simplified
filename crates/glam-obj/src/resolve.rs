@@ -228,7 +228,7 @@ struct ResolvedStructInfo {
 /// Resolve an object (`root`) from `store`, returning its C3 MRO, unified resolved slots
 /// (including lowered open `:data`/`:struct` schemas), two-part hashes, and unfulfilled abstracts.
 pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedObject, ObjError> {
-    let mro = linearize(store, root)?;
+    let mro = linearize(store, root.clone())?;
 
     // Phase 0: Build exact `MappedSpec`-keyed ancestor map (fixes distinct-EdgeMap diamond bug!).
     let mut ancestors: HashMap<MappedSpec, HashSet<MappedSpec>> = HashMap::new();
@@ -246,7 +246,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     for ms in mro.iter().rev() {
         let node = store
             .get(&ms.spec)
-            .ok_or(ObjError::UnknownSpec(ms.spec))?
+            .ok_or_else(|| ObjError::UnknownSpec(ms.spec.clone()))?
             .clone();
         flatten_clauses(
             &node.clauses,
@@ -573,7 +573,7 @@ fn collect_mapped_ancestors(store: &SpecStore, ms: &MappedSpec, out: &mut HashSe
         for edge in &node.parents {
             if let ParentEdge::Static { spec, edge_map } = edge {
                 let parent_ms = MappedSpec {
-                    spec: *spec,
+                    spec: spec.clone(),
                     edge_map: ms.edge_map.compose(edge_map),
                 };
                 if out.insert(parent_ms.clone()) {
@@ -872,7 +872,7 @@ fn map_parent_edge(
 ) -> Result<ParentEdge, ObjError> {
     match edge {
         ParentEdge::Static { spec, edge_map } => Ok(ParentEdge::Static {
-            spec: *spec,
+            spec: spec.clone(),
             edge_map: edge_map.clone(),
         }),
         ParentEdge::LateBound {
@@ -1316,7 +1316,7 @@ fn resolve_sub_prefix_inheritance(
                     edge_map,
                     ..
                 } => {
-                    let Some(&target_sh) = prefix_spec_hashes.get(&target_slot) else {
+                    let Some(target_sh) = prefix_spec_hashes.get(&target_slot).cloned() else {
                         return Err(ObjError::UnresolvedLateBoundParent(target_slot));
                     };
                     // Also check target actually existed (either had clauses or parents).
@@ -1364,7 +1364,7 @@ fn resolve_sub_prefix_inheritance(
             clauses: local_clauses,
         };
         let p_sh = store.insert(local_spec);
-        prefix_spec_hashes.insert(prefix.clone(), p_sh);
+        prefix_spec_hashes.insert(prefix.clone(), p_sh.clone());
 
         if !resolved_edges.is_empty() {
             let p_mro = linearize(store, p_sh)?;
@@ -1385,7 +1385,7 @@ fn resolve_sub_prefix_inheritance(
                 // Distinguish this sub-object's inherited `MappedSpec` by mounting its `edge_map`
                 // under `prefix` for ancestry tracking!
                 let mounted_source = MappedSpec {
-                    spec: sm.spec,
+                    spec: sm.spec.clone(),
                     edge_map: EdgeMap::mount(prefix.0.clone()).compose(&sm.edge_map),
                 };
                 inherited_sources.insert(mounted_source.clone());
@@ -1395,7 +1395,7 @@ fn resolve_sub_prefix_inheritance(
                 if let Some(raw_ancs) = sub_anc_local.get(sm) {
                     for ra in raw_ancs {
                         anc_set.insert(MappedSpec {
-                            spec: ra.spec,
+                            spec: ra.spec.clone(),
                             edge_map: EdgeMap::mount(prefix.0.clone()).compose(&ra.edge_map),
                         });
                     }
@@ -1407,7 +1407,7 @@ fn resolve_sub_prefix_inheritance(
 
                 let snode = store
                     .get(&sm.spec)
-                    .ok_or(ObjError::UnknownSpec(sm.spec))?
+                    .ok_or_else(|| ObjError::UnknownSpec(sm.spec.clone()))?
                     .clone();
 
                 for cl in &snode.clauses {
@@ -1994,7 +1994,7 @@ fn resolve_single_slot_clauses(
                     );
                     apply_body(
                         body,
-                        cl.source.spec,
+                        cl.source.spec.clone(),
                         contract.clone().unwrap_or(Term::Type(0)),
                         false,
                         &mut active_layers,
@@ -2011,8 +2011,8 @@ fn resolve_single_slot_clauses(
                 if !currently_removed && !strong_introducers.is_empty() {
                     return Err(ObjError::AmbiguousIntroduction {
                         path: path.clone(),
-                        first: strong_introducers[0].spec,
-                        second: cl.source.spec,
+                        first: strong_introducers[0].spec.clone(),
+                        second: cl.source.spec.clone(),
                     });
                 }
                 if currently_removed {
@@ -2020,7 +2020,7 @@ fn resolve_single_slot_clauses(
                     active_branches
                         .retain(|(prev, _)| !is_ancestor_or_same(prev, &cl.source, ancestors));
                     if let Some((prev, _)) = active_branches.first() {
-                        pending_conflict = Some((prev.spec, cl.source.spec));
+                        pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
                     } else {
                         pending_conflict = None;
                     }
@@ -2041,7 +2041,7 @@ fn resolve_single_slot_clauses(
                 );
                 apply_body(
                     body,
-                    cl.source.spec,
+                    cl.source.spec.clone(),
                     c.clone(),
                     false,
                     &mut active_layers,
@@ -2071,7 +2071,7 @@ fn resolve_single_slot_clauses(
                         .iter()
                         .find(|(_, act)| *act == BranchAction::Removed)
                     {
-                        pending_conflict = Some((prev.spec, cl.source.spec));
+                        pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
                         active_branches.push((cl.source.clone(), BranchAction::Modified));
                         continue;
                     }
@@ -2097,7 +2097,7 @@ fn resolve_single_slot_clauses(
                     .iter()
                     .find(|(_, act)| !*uses_prior || *act == BranchAction::Removed)
                 {
-                    pending_conflict = Some((prev.spec, cl.source.spec));
+                    pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
                 }
                 active_branches.push((cl.source.clone(), BranchAction::Modified));
                 is_default_only = false;
@@ -2120,7 +2120,7 @@ fn resolve_single_slot_clauses(
                 }
                 apply_body(
                     body,
-                    cl.source.spec,
+                    cl.source.spec.clone(),
                     layer_ct,
                     *uses_prior,
                     &mut active_layers,
@@ -2153,7 +2153,7 @@ fn resolve_single_slot_clauses(
                 );
                 apply_body(
                     body,
-                    cl.source.spec,
+                    cl.source.spec.clone(),
                     c.clone(),
                     false,
                     &mut active_layers,
@@ -2182,7 +2182,7 @@ fn resolve_single_slot_clauses(
                     .iter()
                     .find(|(_, act)| *act == BranchAction::Modified)
                 {
-                    pending_conflict = Some((prev.spec, cl.source.spec));
+                    pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
                 } else {
                     // Either clean descendant `Remove` (resolving any ancestor conflict, like `Replace`!)
                     // OR idempotent diamond `Remove` vs `Remove`!
@@ -2667,7 +2667,7 @@ fn compute_layer_and_impl_hashes(
 
             let layer_impl = ImplHash::from_digest(h.finish());
             built_layers.push(SlotLayer {
-                source_spec: layer.source_spec,
+                source_spec: layer.source_spec.clone(),
                 contract: layer.contract.clone(),
                 term: layer.term.clone(),
                 deps: sorted_deps,

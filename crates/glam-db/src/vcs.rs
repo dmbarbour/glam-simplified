@@ -31,8 +31,8 @@ use crate::bundle::{
     encode_bundle,
 };
 use crate::codec::{
-    WitnessPayload, format_term_brief, pack_commit_envelope, pack_spec_envelope,
-    pack_witness_envelope, unpack_commit_envelope, unpack_spec_envelope,
+    WitnessPayload, format_term_brief, pack_commit_envelope, pack_witness_envelope,
+    unpack_commit_envelope,
 };
 use crate::error::DbError;
 use crate::types::{
@@ -450,47 +450,43 @@ impl GlamDb {
     // =========================================================================
 
     /// Store one `SpecNode` whose static parents are already stored in `durable.sqlite`.
+    /// Because `SpecHash == CasEnvelope::content_hash()`, the returned `ContentHash` is
+    /// identical to `spec.spec_hash().as_content_hash()`.
     pub fn put_single_spec(&self, spec: &SpecNode) -> Result<ContentHash, DbError> {
-        let env = pack_spec_envelope(spec, HashAlg::Blake3_256, |sh| {
-            self.backend.get_cas_for_spec(sh).ok().flatten()
-        });
-        let cas_h = self.backend.put_envelope(&env)?;
-        self.backend.put_spec_mapping(spec.spec_hash(), &cas_h)?;
-        Ok(cas_h)
+        let env = spec.to_envelope(HashAlg::Blake3_256);
+        self.backend.put_envelope(&env)
     }
 
     /// Recursively store an entire `SpecStore` closure rooted at `root` (leaf-first).
     pub fn put_spec_tree(&self, store: &SpecStore, root: SpecHash) -> Result<ContentHash, DbError> {
         let mut visited = HashSet::new();
-        self.put_spec_tree_rec(store, root, &mut visited)
+        self.put_spec_tree_rec(store, &root, &mut visited)
     }
 
     fn put_spec_tree_rec(
         &self,
         store: &SpecStore,
-        spec_h: SpecHash,
+        spec_h: &SpecHash,
         visited: &mut HashSet<SpecHash>,
     ) -> Result<ContentHash, DbError> {
-        if let Some(existing) = self.backend.get_cas_for_spec(spec_h)?
-            && self.backend.has_envelope(&existing)?
-        {
-            return Ok(existing);
+        if self.backend.has_envelope(spec_h.as_content_hash())? {
+            return Ok(spec_h.as_content_hash().clone());
         }
-        if !visited.insert(spec_h) {
-            return self
-                .backend
-                .get_cas_for_spec(spec_h)?
-                .ok_or(DbError::UnknownSpecHash(spec_h));
+        if !visited.insert(spec_h.clone()) {
+            return Ok(spec_h.as_content_hash().clone());
         }
-        let node = store.get(&spec_h).ok_or(DbError::UnknownSpecHash(spec_h))?;
+        let node = store
+            .get(spec_h)
+            .ok_or_else(|| DbError::UnknownSpecHash(spec_h.clone()))?;
         let mut child_hashes = Vec::new();
         collect_static_spec_refs(node, &mut child_hashes);
         for ch in child_hashes {
             if store.get(&ch).is_some() {
-                self.put_spec_tree_rec(store, ch, visited)?;
+                self.put_spec_tree_rec(store, &ch, visited)?;
             }
         }
-        self.put_single_spec(node)
+        let env = node.to_envelope(spec_h.alg());
+        self.backend.put_envelope(&env)
     }
 
     /// Hydrate a `glam_obj::SpecStore` from `durable.sqlite` starting at `root_cas`.
@@ -509,17 +505,18 @@ impl GlamDb {
         root_cas: &ContentHash,
         store: &mut SpecStore,
     ) -> Result<SpecHash, DbError> {
-        let mut memo = BTreeMap::new();
-        self.hydrate_spec_rec(root_cas, store, &mut memo)
+        let mut visited = HashSet::new();
+        self.hydrate_spec_rec(root_cas, store, &mut visited)
     }
 
     fn hydrate_spec_rec(
         &self,
         cas_h: &ContentHash,
         store: &mut SpecStore,
-        memo: &mut BTreeMap<ContentHash, SpecHash>,
+        visited: &mut HashSet<ContentHash>,
     ) -> Result<SpecHash, DbError> {
-        if let Some(&sh) = memo.get(cas_h) {
+        let sh = SpecHash::from_content_hash(cas_h.clone());
+        if !visited.insert(cas_h.clone()) {
             return Ok(sh);
         }
         let env = self
@@ -532,34 +529,21 @@ impl GlamDb {
                 found: env.kind.name(),
             });
         }
-        // Recursively hydrate all referenced `Spec` envelopes first (leaf-first!).
         for r in &env.refs {
-            if !memo.contains_key(r)
+            if !visited.contains(r)
                 && let Some(child_env) = self.backend.get_envelope(r)?
                 && child_env.kind == NodeKind::Spec
             {
-                self.hydrate_spec_rec(r, store, memo)?;
+                self.hydrate_spec_rec(r, store, visited)?;
             }
         }
-        let spec = unpack_spec_envelope(&env, |r| {
-            if let Some(&sh) = memo.get(r) {
-                Ok(sh)
-            } else {
-                self.backend
-                    .get_spec_for_cas(r)?
-                    .ok_or_else(|| DbError::UnknownCasNode(r.clone()))
-            }
-        })?;
-        let sh = store.insert(spec);
-        self.backend.put_spec_mapping(sh, cas_h)?;
-        memo.insert(cas_h.clone(), sh);
+        let spec = SpecNode::from_envelope(&env)?;
+        store.insert_with_hash(sh.clone(), spec);
         Ok(sh)
     }
 
     pub fn put_commit(&self, commit: &CommitNode) -> Result<ContentHash, DbError> {
-        let env = pack_commit_envelope(commit, HashAlg::Blake3_256, |sh| {
-            self.backend.get_cas_for_spec(sh).ok().flatten()
-        });
+        let env = pack_commit_envelope(commit, HashAlg::Blake3_256);
         self.backend.put_envelope(&env)
     }
 
@@ -568,14 +552,7 @@ impl GlamDb {
             .backend
             .get_envelope(commit_hash)?
             .ok_or_else(|| DbError::UnknownCasNode(commit_hash.clone()))?;
-        unpack_commit_envelope(&env, |r| {
-            if let Some(sh) = self.backend.get_spec_for_cas(r)? {
-                Ok(sh)
-            } else {
-                let (_, sh) = self.hydrate_spec_store(r)?;
-                Ok(sh)
-            }
-        })
+        unpack_commit_envelope(&env)
     }
 
     pub fn put_envelope_verified(
@@ -592,48 +569,34 @@ impl GlamDb {
                 actual,
             });
         }
-        let stored = self.backend.put_envelope(env)?;
-        if env.kind == NodeKind::Spec
-            && let Ok(spec) = unpack_spec_envelope(env, |r| {
-                self.backend
-                    .get_spec_for_cas(r)?
-                    .ok_or_else(|| DbError::UnknownCasNode(r.clone()))
-            })
-        {
-            let _ = self.backend.put_spec_mapping(spec.spec_hash(), &stored);
-        }
-        Ok(stored)
+        self.backend.put_envelope(env)
     }
 
     pub fn get_envelope(&self, hash: &ContentHash) -> Result<Option<CasEnvelope>, DbError> {
         self.backend.get_envelope(hash)
     }
 
-    /// Resolve any CAS `ContentHash` (Commit envelope, Spec envelope, or semantic `SpecHash` digest)
+    /// Resolve any CAS `ContentHash` (Commit envelope or Spec envelope)
     /// into `(root_spec_cas, optional_commit_hash)`.
     pub fn resolve_cas_to_spec(
         &self,
         hash: &ContentHash,
     ) -> Result<(ContentHash, Option<ContentHash>), DbError> {
-        if let Some(env) = self.backend.get_envelope(hash)? {
-            return match env.kind {
-                NodeKind::Commit => {
-                    let commit = self.get_commit(hash)?;
-                    Ok((commit.root_spec, Some(hash.clone())))
-                }
-                NodeKind::Spec => Ok((hash.clone(), None)),
-                other => Err(DbError::UnexpectedNodeKind {
-                    expected: "commit or spec",
-                    found: other.name(),
-                }),
-            };
+        let env = self
+            .backend
+            .get_envelope(hash)?
+            .ok_or_else(|| DbError::UnknownCasNode(hash.clone()))?;
+        match env.kind {
+            NodeKind::Commit => {
+                let commit = self.get_commit(hash)?;
+                Ok((commit.root_spec, Some(hash.clone())))
+            }
+            NodeKind::Spec => Ok((hash.clone(), None)),
+            other => Err(DbError::UnexpectedNodeKind {
+                expected: "commit or spec",
+                found: other.name(),
+            }),
         }
-        if let Some(d) = hash.as_digest()
-            && let Some(spec_cas) = self.backend.get_cas_for_spec(SpecHash::from_digest(d))?
-        {
-            return Ok((spec_cas, None));
-        }
-        Err(DbError::UnknownCasNode(hash.clone()))
     }
 
     // =========================================================================
@@ -995,7 +958,7 @@ impl GlamDb {
             &mut base_store,
             &mut base_chk,
             &default_kernel_env(),
-            root_sh,
+            root_sh.clone(),
         )?;
         for f in base_chk.iter_facts() {
             let _ = self.backend.put_typecheck_fact(*f, project);
@@ -1133,9 +1096,12 @@ impl GlamDb {
             let cone_hashes = Arc::clone(&base_cone_hashes);
             let all_proofs = Arc::clone(&proof_paths_arc);
 
+            let root_sh_clone = root_sh.clone();
+
             let lm = LawMutant::new(mname, local_law_hash, &mutant_id, move || {
                 let mut st = store_clone.clone();
-                let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(root_sh));
+                let mut child =
+                    SpecNode::new().with_parent(ParentEdge::static_parent(root_sh_clone.clone()));
                 child.parents.extend(delta.add_parents.iter().cloned());
                 child.clauses.extend(delta.clauses.iter().cloned());
                 let mroot = st.insert(child);
@@ -1923,7 +1889,7 @@ impl GlamDb {
         } else {
             let mut modified = store
                 .get(&base_sh)
-                .ok_or(DbError::UnknownSpecHash(base_sh))?
+                .ok_or_else(|| DbError::UnknownSpecHash(base_sh.clone()))?
                 .clone();
             if let Some(repl) = &delta.replace_parents {
                 modified.parents = repl.clone();
@@ -2271,7 +2237,7 @@ impl GlamDb {
 fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
     for p in &spec.parents {
         if let ParentEdge::Static { spec: sh, .. } = p {
-            out.push(*sh);
+            out.push(sh.clone());
         }
     }
     collect_clause_static_spec_refs(&spec.clauses, out);
@@ -2282,13 +2248,13 @@ fn collect_clause_static_spec_refs(clauses: &[SlotClause], out: &mut Vec<SpecHas
         if let ClauseKind::Extend(delta) = &c.kind {
             for p in &delta.add_parents {
                 if let ParentEdge::Static { spec: sh, .. } = p {
-                    out.push(*sh);
+                    out.push(sh.clone());
                 }
             }
             if let Some(ps) = &delta.replace_parents {
                 for p in ps {
                     if let ParentEdge::Static { spec: sh, .. } = p {
-                        out.push(*sh);
+                        out.push(sh.clone());
                     }
                 }
             }
@@ -2389,7 +2355,7 @@ fn merge_deltas(deltas: &[SpecDelta]) -> SpecDelta {
         merged.add_parents.extend(d.add_parents.iter().cloned());
         merged
             .remove_parents
-            .extend(d.remove_parents.iter().copied());
+            .extend(d.remove_parents.iter().cloned());
         if let Some(rp) = &d.replace_parents {
             merged.replace_parents = Some(rp.clone());
         }
