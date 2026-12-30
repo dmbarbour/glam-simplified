@@ -1403,4 +1403,414 @@ mod tests {
             "AUD-003e: mutual negative recursion must be rejected, got {mut_neg:?}"
         );
     }
+
+    #[test]
+    fn audit_k3_substructural_borrow_rec_proj_sigma_tryalt_soundness() {
+        let mut env = assembly_env();
+        let u64_ty = Term::u64_ty();
+        let cursor_ty = Term::Global("Cursor".into());
+        let prod_bool_u64 = Term::sigma(Usage::Many, Term::BoolTy, u64_ty.clone());
+
+        env.register_inductive_with_mode(
+            "LinOb",
+            vec![],
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields: vec![],
+            }],
+            ResourceMode::LINEAR,
+        )
+        .unwrap();
+        env.register_inductive_with_mode(
+            "UniqBuf",
+            vec![],
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields: vec![(Usage::Many, u64_ty.clone())],
+            }],
+            ResourceMode::UNIQUE,
+        )
+        .unwrap();
+        env.register_inductive_with_mode(
+            "LinBox",
+            vec![(Usage::Zero, Term::Type(0))],
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields: vec![(Usage::One, Term::Var(0))],
+            }],
+            ResourceMode::LINEAR,
+        )
+        .unwrap();
+        env.register_inductive(
+            "UList",
+            vec![],
+            vec![
+                CtorDecl {
+                    name: "Nil".into(),
+                    fields: vec![],
+                },
+                CtorDecl {
+                    name: "Cons".into(),
+                    fields: vec![
+                        (Usage::Many, u64_ty.clone()),
+                        (
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "UList".into(),
+                                args: vec![],
+                            },
+                        ),
+                    ],
+                },
+            ],
+        )
+        .unwrap();
+        let lin_ty = Term::DataTy {
+            name: "LinOb".into(),
+            args: vec![],
+        };
+        let uniq_ty = Term::DataTy {
+            name: "UniqBuf".into(),
+            args: vec![],
+        };
+        let ulist_ty = Term::DataTy {
+            name: "UList".into(),
+            args: vec![],
+        };
+        env.insert_opaque(
+            "read_buf",
+            Term::arrow(
+                Usage::Many,
+                Term::borrow_ty(uniq_ty.clone()),
+                u64_ty.clone(),
+            ),
+        );
+        env.insert_opaque(
+            "drop_buf",
+            Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
+        );
+
+        // AUD-004: Proj on owned record must NOT silently drop unprojected linear field
+        let bad_proj_drop = Term::lam(
+            Usage::One,
+            lin_ty.clone(),
+            Term::proj(
+                Term::RecordVal(vec![
+                    ("keep".into(), Term::UnitVal),
+                    ("drop".into(), Term::Var(0)),
+                ]),
+                "keep",
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_proj_drop).is_err(),
+            "AUD-004: owned Proj must reject dropping unprojected linear field"
+        );
+
+        // AUD-005: Rec must NOT duplicate captured outer linear Cursor across recursive calls
+        let bad_rec_capture = Term::lam(
+            Usage::One,
+            cursor_ty.clone(),
+            Term::app(
+                Term::Rec {
+                    mult: Usage::Many,
+                    arg_ty: ulist_ty.clone().into(),
+                    ret_ty: cursor_ty.clone().into(),
+                    body: Term::Match {
+                        scrutinee: Term::Var(0).into(),
+                        ret_ty: cursor_ty.clone().into(),
+                        arms: vec![
+                            MatchArm {
+                                ctor_idx: 0,
+                                field_count: 0,
+                                body: Term::Var(2),
+                            },
+                            MatchArm {
+                                ctor_idx: 1,
+                                field_count: 2,
+                                body: Term::app(
+                                    Term::app(
+                                        Term::Global("concat".into()),
+                                        Term::app(Term::Var(3), Term::Var(0)),
+                                    ),
+                                    Term::Var(4),
+                                ),
+                            },
+                        ],
+                    }
+                    .into(),
+                },
+                Term::Ctor {
+                    data_name: "UList".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![],
+                },
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_rec_capture).is_err(),
+            "AUD-005: Rec must reject capturing outer linear Cursor"
+        );
+
+        // AUD-006: Polymorphic sigma_snd_usage must NOT duplicate snd of Σ(ω: U64). A
+        let dup_snd = Term::lam(
+            Usage::Zero,
+            Term::Type(0),
+            Term::lam(
+                Usage::One,
+                Term::sigma(Usage::Many, u64_ty.clone(), Term::Var(0)),
+                Term::let_pair(
+                    Term::Var(0),
+                    Term::pair(
+                        Usage::One,
+                        Term::Var(0),
+                        Term::Var(0),
+                        Term::sigma(Usage::One, Term::Var(3), Term::Var(3)),
+                    ),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &dup_snd).is_err(),
+            "AUD-006: polymorphic LetPair must not duplicate non-copyable Var(0) snd"
+        );
+
+        // AUD-007a: Borrow.obs returning a closure capturing &UniqBuf must be rejected
+        let bad_obs_closure = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::borrow(
+                Term::Var(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                ),
+                Term::let_in(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                    Term::app(Term::Var(1), Term::UnitVal),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_obs_closure).is_err(),
+            "AUD-007a: Borrow.obs must forbid returning closure capturing &T"
+        );
+
+        // AUD-007b: LazyVal inside Borrow.obs capturing closure over &UniqBuf must be rejected
+        let bad_obs_lazy = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::borrow(
+                Term::Var(0),
+                Term::let_in(
+                    Usage::Many,
+                    Term::arrow(Usage::Many, Term::UnitTy, u64_ty.clone()),
+                    Term::lam(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                    ),
+                    Term::lazy_val(Term::app(Term::Var(0), Term::UnitVal)),
+                ),
+                Term::let_in(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                    Term::force(Term::Var(1)),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_obs_lazy).is_err(),
+            "AUD-007b: LazyVal must forbid capturing local closure over &T"
+        );
+
+        // AUD-008a: Polymorphic Proj on BorrowTy({x: A}) must return BorrowTy(A), not owned A
+        let steal_poly = Term::lam(
+            Usage::Zero,
+            Term::Type(0),
+            Term::lam(
+                Usage::Many,
+                Term::borrow_ty(Term::RecordTy(vec![("x".into(), Term::Var(0))])),
+                Term::proj(Term::Var(0), "x"),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &steal_poly).is_err(),
+            "AUD-008a: Proj on &{{x: A}} must yield &A (rejected as escaping borrow return)"
+        );
+
+        // AUD-008b: Monomorphic Proj on &{c: Cursor} must yield &Cursor, not owned Cursor
+        let steal_cursor = Term::lam(
+            Usage::One,
+            cursor_ty.clone(),
+            Term::borrow(
+                Term::RecordVal(vec![("c".into(), Term::Var(0))]),
+                Term::proj(Term::Var(0), "c"),
+                Term::app(
+                    Term::app(Term::Global("concat".into()), Term::proj(Term::Var(1), "c")),
+                    Term::Var(0),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &steal_cursor).is_err(),
+            "AUD-008b: Proj on &{{c: Cursor}} must not clone owned opaque Cursor"
+        );
+
+        // AUD-009a: Linear closure capturing UniqBuf inside TryAlt must be rejected
+        let mk_res = |ok: bool, v: Term| {
+            Term::pair(Usage::Many, Term::BoolVal(ok), v, prod_bool_u64.clone())
+        };
+        let bad_try_clos = Term::lam(
+            Usage::One,
+            uniq_ty.clone(),
+            Term::let_in(
+                Usage::One,
+                Term::arrow(Usage::Many, Term::UnitTy, prod_bool_u64.clone()),
+                Term::lam(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                        mk_res(false, Term::u64_val(1)),
+                    ),
+                ),
+                Term::try_alt(
+                    Term::app(Term::Var(0), Term::UnitVal),
+                    Term::app(Term::Var(0), Term::UnitVal),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_try_clos).is_err(),
+            "AUD-009a: linear closure capturing UniqBuf in TryAlt must be rejected"
+        );
+
+        // AUD-009b: Polymorphic Var(0) captured owned in TryAlt must be rejected
+        let bad_try_poly = Term::lam(
+            Usage::Zero,
+            Term::Type(0),
+            Term::lam(
+                Usage::One,
+                Term::Var(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::arrow(Usage::One, Term::Var(1), prod_bool_u64.clone()),
+                    Term::try_alt(
+                        Term::app(Term::Var(0), Term::Var(1)),
+                        Term::app(Term::Var(0), Term::Var(1)),
+                    ),
+                ),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_try_poly).is_err(),
+            "AUD-009b: polymorphic 1 x:A captured in TryAlt must be rejected"
+        );
+
+        // AUD-009c: LinBox UniqBuf must inherit UNIQUE and be rejected in TryAlt
+        let linbox_uniq = Term::DataTy {
+            name: "LinBox".into(),
+            args: vec![uniq_ty.clone()],
+        };
+        let drop_box = Term::lam(
+            Usage::One,
+            linbox_uniq.clone(),
+            Term::Match {
+                scrutinee: Term::Var(0).into(),
+                ret_ty: prod_bool_u64.clone().into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("drop_buf".into()), Term::Var(0)),
+                        mk_res(true, Term::u64_val(0)),
+                    ),
+                }],
+            },
+        );
+        let bad_try_linbox = Term::lam(
+            Usage::One,
+            linbox_uniq.clone(),
+            Term::try_alt(
+                Term::app(drop_box.clone(), Term::Var(0)),
+                Term::app(drop_box, Term::Var(0)),
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_try_linbox).is_err(),
+            "AUD-009c: LinBox UniqBuf must propagate UNIQUE into TryAlt"
+        );
+
+        // AUD-009d: 17-deep nested RecordTy wrapping UniqBuf must fail-closed (not UNRESTRICTED)
+        let mut deep_ty = uniq_ty.clone();
+        for _ in 0..17 {
+            deep_ty = Term::RecordTy(vec![("w".into(), deep_ty)]);
+        }
+        let bad_deep_many = Term::lam(Usage::Many, deep_ty, Term::UnitVal);
+        assert!(
+            infer_closed(&env, &bad_deep_many).is_err(),
+            "AUD-009d: 17-deep RecordTy wrapping UniqBuf must not be bindable at Usage::Many"
+        );
+
+        // AUD-012: Non-uniform recursive `Weird (0 A:Type 0) = Base (1:A) | Wrap (1:Weird Cursor)`
+        env.register_inductive(
+            "Weird",
+            vec![(Usage::Zero, Term::Type(0))],
+            vec![
+                CtorDecl {
+                    name: "Base".into(),
+                    fields: vec![(Usage::One, Term::Var(0))],
+                },
+                CtorDecl {
+                    name: "Wrap".into(),
+                    fields: vec![(
+                        Usage::One,
+                        Term::DataTy {
+                            name: "Weird".into(),
+                            args: vec![cursor_ty.clone()],
+                        },
+                    )],
+                },
+            ],
+        )
+        .unwrap();
+        let weird_u64 = Term::DataTy {
+            name: "Weird".into(),
+            args: vec![u64_ty.clone()],
+        };
+        let bad_nonuniform = Term::lam(
+            Usage::One,
+            cursor_ty.clone(),
+            Term::let_in(
+                Usage::Many,
+                weird_u64,
+                Term::Ctor {
+                    data_name: "Weird".into(),
+                    ctor_idx: 1,
+                    type_args: vec![u64_ty.clone()],
+                    fields: vec![Term::Ctor {
+                        data_name: "Weird".into(),
+                        ctor_idx: 0,
+                        type_args: vec![cursor_ty],
+                        fields: vec![Term::Var(0)],
+                    }],
+                },
+                Term::UnitVal,
+            ),
+        );
+        assert!(
+            infer_closed(&env, &bad_nonuniform).is_err(),
+            "AUD-012: non-uniform Weird U64 wrapping Cursor must NOT be copyable"
+        );
+    }
 }
