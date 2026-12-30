@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
-use glam_hash::{CanonicalHasher, SpecHash};
+use glam_hash::{CanonicalHasher, CasEnvelope, HashAlg, SpecHash};
 use glam_kernel::{Term, Usage};
 
+use crate::ObjError;
 use crate::path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 
 /// Explicit per-slot read dependency distinguishing opaque contract reads
@@ -225,7 +226,7 @@ impl ParentEdge {
     pub fn encode(&self, h: &mut CanonicalHasher) {
         match self {
             ParentEdge::Static { spec, edge_map } => {
-                h.write_u8(0).write_digest(spec.digest());
+                h.write_u8(0).write_spec_hash(spec);
                 edge_map.encode(h);
             }
             ParentEdge::LateBound {
@@ -352,7 +353,7 @@ impl SpecDelta {
         }
         h.write_usize(self.remove_parents.len());
         for r in &self.remove_parents {
-            h.write_digest(r.digest());
+            h.write_spec_hash(r);
         }
         match &self.replace_parents {
             None => {
@@ -512,10 +513,24 @@ impl SpecNode {
         }
     }
 
+    /// Encode this `SpecNode` into its canonical crypto-agile `CasEnvelope` (`NodeKind::Spec`).
+    pub fn to_envelope(&self, alg: HashAlg) -> CasEnvelope {
+        crate::envelope::pack_spec_envelope(self, alg)
+    }
+
+    /// Decode a `SpecNode` from a `NodeKind::Spec` `CasEnvelope`.
+    pub fn from_envelope(env: &CasEnvelope) -> Result<Self, ObjError> {
+        crate::envelope::unpack_spec_envelope(env)
+    }
+
+    /// Compute the crypto-agile `SpecHash` under `alg` (identical to `to_envelope(alg).content_hash()`).
+    pub fn spec_hash_with_alg(&self, alg: HashAlg) -> SpecHash {
+        SpecHash::from_content_hash(self.to_envelope(alg).content_hash())
+    }
+
+    /// Compute the default BLAKE3-256 `SpecHash` (identical to `to_envelope(Blake3_256).content_hash()`).
     pub fn spec_hash(&self) -> SpecHash {
-        let mut h = SpecHash::hasher();
-        self.encode(&mut h);
-        SpecHash::from_digest(h.finish())
+        self.spec_hash_with_alg(HashAlg::Blake3_256)
     }
 }
 
@@ -532,8 +547,18 @@ impl SpecStore {
 
     pub fn insert(&mut self, spec: SpecNode) -> SpecHash {
         let hash = spec.spec_hash();
-        self.nodes.entry(hash).or_insert(spec);
+        self.nodes.entry(hash.clone()).or_insert(spec);
         hash
+    }
+
+    pub fn insert_with_alg(&mut self, spec: SpecNode, alg: HashAlg) -> SpecHash {
+        let hash = spec.spec_hash_with_alg(alg);
+        self.nodes.entry(hash.clone()).or_insert(spec);
+        hash
+    }
+
+    pub fn insert_with_hash(&mut self, hash: SpecHash, spec: SpecNode) {
+        self.nodes.entry(hash).or_insert(spec);
     }
 
     pub fn get(&self, hash: &SpecHash) -> Option<&SpecNode> {

@@ -618,7 +618,7 @@ impl ObjectEvaluator {
                     .ok_or_else(|| EvalError::TypeError(format!("unknown record field '{field}'")))
             }
             Term::LazyVal(inner) => Ok(Value::Lazy(Box::new(LazyHandle {
-                root_spec: Some(self.object.root_spec),
+                root_spec: Some(self.object.root_spec.clone()),
                 slot: None,
                 expr: (**inner).clone(),
                 env_data: env.to_vec(),

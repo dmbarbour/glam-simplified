@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use glam_hash::{ContentHash, SpecHash};
+use glam_hash::SpecHash;
 use glam_kernel::{CtorDecl, IntKind, PrimOp, Term, Usage};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
@@ -2806,15 +2806,8 @@ fn atom_or_str(s: &Sexpr, what: &str) -> Result<String, SexprError> {
 
 fn parse_spec_hash_str(raw: &str) -> Result<SpecHash, SexprError> {
     let stripped = raw.strip_prefix('@').unwrap_or(raw);
-    let ch = ContentHash::parse(stripped)
-        .map_err(|e| SexprError::elab(format!("invalid SpecHash '{raw}': {e}")))?;
-    let d = ch.as_digest().ok_or_else(|| {
-        SexprError::elab(format!(
-            "unsupported SpecHash algorithm '{}' in '{raw}'",
-            ch.alg.name()
-        ))
-    })?;
-    Ok(SpecHash::from_digest(d))
+    SpecHash::parse(stripped)
+        .map_err(|e| SexprError::elab(format!("invalid SpecHash '{raw}': {e}")))
 }
 
 fn parse_spec_hash_atom(s: &Sexpr) -> Result<SpecHash, SexprError> {
@@ -3030,7 +3023,7 @@ mod tests {
         spec.clauses = doc.delta.clauses;
         let root = store.insert(spec);
         let mut cache = CheckCache::new();
-        let rep = check_object(&mut store, &mut cache, &Env::new(), root)
+        let rep = check_object(&mut store, &mut cache, &Env::new(), root.clone())
             .expect("S-expr elaborated object QTT-checks cleanly!");
         assert_eq!(rep.checked_slots, 5);
 
@@ -3119,7 +3112,7 @@ mod tests {
         spec.clauses = doc.delta.clauses;
         let root = store.insert(spec);
         let mut cache = CheckCache::new();
-        let rep = check_object(&mut store, &mut cache, &Env::new(), root)
+        let rep = check_object(&mut store, &mut cache, &Env::new(), root.clone())
             .expect("open data & struct inheritance + remove + with QTT-checks cleanly!");
 
         // Verify `Expr` still has `{Add, Const, Mul}` while `ExtExpr` has `{Add, Const, Div}`!
@@ -3155,7 +3148,7 @@ mod tests {
             "(:introduce bad : ExtExpr = (:ctor ExtExpr.Mul (:ctor ExtExpr.Const 1) (:ctor ExtExpr.Const 2)))",
         )
         .expect("parse bad");
-        let mut bad_spec = SpecNode::new().with_parent(ParentEdge::static_parent(root));
+        let mut bad_spec = SpecNode::new().with_parent(ParentEdge::static_parent(root.clone()));
         bad_spec.clauses = bad_tx.clauses;
         let bad_root = store.insert(bad_spec);
         assert!(
@@ -3170,13 +3163,12 @@ mod tests {
     #[test]
     fn crypto_agile_spec_hash_surface_forms_and_grouped_clauses_parse() {
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let expected =
-            SpecHash::from_digest(glam_hash::Digest::from_hex(hex).expect("valid test digest"));
+        let expected = SpecHash::parse(&format!("blake3-256:{hex}")).expect("valid SpecHash");
         let src = format!("((:add-parent @blake3-256:{hex}) (:remove-parent @blake3-256:{hex}))");
         let doc = parse_tx_sexpr(&src).expect("parse canonical algorithm-tagged hash");
         assert_eq!(
             doc.delta.add_parents,
-            vec![ParentEdge::static_parent(expected)]
+            vec![ParentEdge::static_parent(expected.clone())]
         );
         assert_eq!(doc.delta.remove_parents, vec![expected]);
 

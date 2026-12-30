@@ -217,7 +217,7 @@ pub fn pull_cas_wavefront(
         }
     }
 
-    // Store leaf-first (reverse BFS order) so `spec_map` populates cleanly, and verify witnesses!
+    // Store leaf-first (reverse BFS order) and verify witnesses!
     let mut proofs_verified = 0usize;
     for (expected_h, env) in fetched_order.into_iter().rev() {
         db.put_envelope_verified(Some(&expected_h), &env)

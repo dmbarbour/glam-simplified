@@ -6,6 +6,7 @@
 
 pub mod c3;
 pub mod cache;
+pub mod envelope;
 pub mod infer;
 pub mod path;
 pub mod resolve;
@@ -14,11 +15,12 @@ pub mod spec;
 
 use std::fmt;
 
-use glam_hash::SpecHash;
+use glam_hash::{HashError, SpecHash};
 use glam_kernel::{KernelError, Term};
 
 pub use c3::{MappedSpec, linearize};
 pub use cache::{CheckCache, CheckReport, blast_radius, check_object, eval_cone, eval_cone_hash};
+pub use envelope::{pack_spec_envelope, unpack_spec_envelope};
 pub use path::{EdgeMap, ForbiddenPath, GlobalSlotRef, PathMap, SlotPath, parse_slot_symbol};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
 pub use sexpr::{
@@ -86,6 +88,8 @@ pub enum ObjError {
         slot: SlotPath,
         reason: String,
     },
+    WireDecode(HashError),
+    EnvelopeDecode(String),
     KernelCheckFailed {
         slot: SlotPath,
         err: KernelError,
@@ -133,7 +137,7 @@ mod tests {
         }
         let base_h = store.insert(base);
 
-        let r1 = check_object(&mut store, &mut cache, &env, base_h).expect("base checks");
+        let r1 = check_object(&mut store, &mut cache, &env, base_h.clone()).expect("base checks");
         assert_eq!(r1.checked_slots, 1001);
         assert_eq!(r1.cached_slots, 0);
 
@@ -180,7 +184,7 @@ mod tests {
         // Layer 1 (ModCycles): `exec_add = \x -> wrap_cycles (@prior.exec_add x)`
         let mod_cycles = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(rv64_base))
+                .with_parent(ParentEdge::static_parent(rv64_base.clone()))
                 .with_clause(SlotClause::new(
                     step.clone(),
                     ClauseKind::Override {
@@ -204,7 +208,7 @@ mod tests {
         // Layer 2 (ModCryptoTaint): `exec_add = \x -> wrap_taint (@prior.exec_add x)`
         let mod_taint = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(rv64_base))
+                .with_parent(ParentEdge::static_parent(rv64_base.clone()))
                 .with_clause(SlotClause::new(
                     step.clone(),
                     ClauseKind::Override {
@@ -228,10 +232,10 @@ mod tests {
         let diamond = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(mod_taint))
-                .with_parent(ParentEdge::static_parent(mod_cycles)),
+                .with_parent(ParentEdge::static_parent(mod_cycles.clone())),
         );
 
-        let report = check_object(&mut store, &mut cache, &env, diamond)
+        let report = check_object(&mut store, &mut cache, &env, diamond.clone())
             .expect("cooperative prior diamond checks cleanly");
         assert_eq!(report.checked_slots, 3);
         assert_eq!(report.cached_slots, 0);
@@ -366,7 +370,7 @@ mod tests {
         // `ModCycles` extends `OpProto` with `cycle_cost` AND overrides `Op.ADD.cycle_cost` using a FLAT dotted path!
         let mod_cycles = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(rv64_base))
+                .with_parent(ParentEdge::static_parent(rv64_base.clone()))
                 .with_clause(SlotClause::new(
                     SlotPath::new(["OpProto", "cycle_cost"]),
                     ClauseKind::Abstract {
@@ -471,8 +475,8 @@ mod tests {
         )));
         let ab = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(a))
-                .with_parent(ParentEdge::static_parent(b)),
+                .with_parent(ParentEdge::static_parent(a.clone()))
+                .with_parent(ParentEdge::static_parent(b.clone())),
         );
         assert!(matches!(
             resolve_object(&mut store, ab),
@@ -481,7 +485,7 @@ mod tests {
 
         let ab_remapped = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(a))
+                .with_parent(ParentEdge::static_parent(a.clone()))
                 .with_parent(ParentEdge::remap(b, [(x.clone(), SlotPath::single("b_x"))])),
         );
         let res = resolve_object(&mut store, ab_remapped).expect("remap resolves collision");
@@ -491,7 +495,7 @@ mod tests {
         // 2. Competing non-`prior` diamond overrides -> DiamondConflict; `replace` OR `remove` resolves!
         let ov1 = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(a))
+                .with_parent(ParentEdge::static_parent(a.clone()))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Override {
@@ -503,7 +507,7 @@ mod tests {
         );
         let ov2 = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(a))
+                .with_parent(ParentEdge::static_parent(a.clone()))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Override {
@@ -515,8 +519,8 @@ mod tests {
         );
         let diamond_conflict = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(ov1))
-                .with_parent(ParentEdge::static_parent(ov2)),
+                .with_parent(ParentEdge::static_parent(ov1.clone()))
+                .with_parent(ParentEdge::static_parent(ov2.clone())),
         );
         assert!(matches!(
             resolve_object(&mut store, diamond_conflict),
@@ -525,8 +529,8 @@ mod tests {
 
         let diamond_resolved_replace = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(ov1))
-                .with_parent(ParentEdge::static_parent(ov2))
+                .with_parent(ParentEdge::static_parent(ov1.clone()))
+                .with_parent(ParentEdge::static_parent(ov2.clone()))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Replace {
@@ -546,7 +550,7 @@ mod tests {
         // Descendant `Remove` acts like `Replace` against its own conflicting ancestors!
         let diamond_resolved_remove = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(ov1))
+                .with_parent(ParentEdge::static_parent(ov1.clone()))
                 .with_parent(ParentEdge::static_parent(ov2))
                 .with_clause(SlotClause::new(x.clone(), ClauseKind::Remove)),
         );
@@ -560,12 +564,12 @@ mod tests {
         // 3. Symmetric diamond conflict: `Left(override x)` vs `Right(remove x)` conflicts in BOTH orders!
         let rem1 = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(a))
+                .with_parent(ParentEdge::static_parent(a.clone()))
                 .with_clause(SlotClause::new(x.clone(), ClauseKind::Remove)),
         );
         let rem2 = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(a))
+                .with_parent(ParentEdge::static_parent(a.clone()))
                 .with_clause(SlotClause::new(x.clone(), ClauseKind::Remove))
                 .with_clause(SlotClause::new(
                     SlotPath::single("rem2_marker"),
@@ -577,12 +581,12 @@ mod tests {
         );
         let ov_then_rem = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(ov1))
-                .with_parent(ParentEdge::static_parent(rem1)),
+                .with_parent(ParentEdge::static_parent(ov1.clone()))
+                .with_parent(ParentEdge::static_parent(rem1.clone())),
         );
         let rem_then_ov = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(rem1))
+                .with_parent(ParentEdge::static_parent(rem1.clone()))
                 .with_parent(ParentEdge::static_parent(ov1)),
         );
         assert!(matches!(
@@ -597,7 +601,7 @@ mod tests {
         // 4. Idempotent diamond `Remove` vs `Remove` merges cleanly!
         let rem_both = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(rem1))
+                .with_parent(ParentEdge::static_parent(rem1.clone()))
                 .with_parent(ParentEdge::static_parent(rem2)),
         );
         assert!(
@@ -672,7 +676,7 @@ mod tests {
         )));
         let br_def = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(abs_base))
+                .with_parent(ParentEdge::static_parent(abs_base.clone()))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Default {
@@ -683,7 +687,7 @@ mod tests {
         );
         let br_ov = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(abs_base))
+                .with_parent(ParentEdge::static_parent(abs_base.clone()))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Override {
@@ -695,8 +699,8 @@ mod tests {
         );
         let order1 = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(br_def))
-                .with_parent(ParentEdge::static_parent(br_ov)),
+                .with_parent(ParentEdge::static_parent(br_def.clone()))
+                .with_parent(ParentEdge::static_parent(br_ov.clone())),
         );
         let order2 = store.insert(
             SpecNode::new()
@@ -733,7 +737,7 @@ mod tests {
         // 9. `override` changing contract -> OverrideContractMismatch; `replace` succeeds & flags `contract_replaced`.
         let bad_contract_ov = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(a))
+                .with_parent(ParentEdge::static_parent(a.clone()))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Override {
@@ -804,7 +808,7 @@ mod tests {
         )
         .expect("parse branch A");
         let branch_a = store.insert(SpecNode {
-            parents: vec![ParentEdge::static_parent(base_h)],
+            parents: vec![ParentEdge::static_parent(base_h.clone())],
             clauses: branch_a_doc.clauses,
         });
 
@@ -846,7 +850,7 @@ mod tests {
             clauses: join_doc.clauses,
         });
 
-        let rep = check_object(&mut store, &mut cache, &env, join_h)
+        let rep = check_object(&mut store, &mut cache, &env, join_h.clone())
             .expect("diamond open data/struct + multi-parent data inheritance checks cleanly!");
         let ResolvedSlot::DataDecl { ctors, .. } =
             &rep.resolved.slots[&SlotPath::single("JoinExpr")]
@@ -920,7 +924,7 @@ mod tests {
         let sys_v1 = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::mount(std_v1, ["std"]))
-                .with_parent(ParentEdge::mapped(app, app_edge.clone())),
+                .with_parent(ParentEdge::mapped(app.clone(), app_edge.clone())),
         );
         let r1 = check_object(&mut store, &mut cache, &env, sys_v1).expect("sys_v1 checks");
         assert!(r1.resolved.unfulfilled_abstracts.is_empty());
@@ -1146,7 +1150,7 @@ mod tests {
 
         let ok_sys = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(host_abi))
+                .with_parent(ParentEdge::static_parent(host_abi.clone()))
                 .with_parent(ParentEdge::split_mapped(
                     good_plugin,
                     ro_defs.clone(),
@@ -1158,7 +1162,7 @@ mod tests {
 
         let bad_write_sys = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(host_abi))
+                .with_parent(ParentEdge::static_parent(host_abi.clone()))
                 .with_parent(ParentEdge::split_mapped(
                     bad_writer_plugin,
                     ro_defs.clone(),
@@ -1216,7 +1220,7 @@ mod tests {
 
         // Direct resolution fails with `ExcessParentDepth`.
         assert!(matches!(
-            resolve_object(&mut store, peeking),
+            resolve_object(&mut store, peeking.clone()),
             Err(ObjError::ExcessParentDepth { depth: 1, .. })
         ));
         assert!(matches!(
@@ -1227,7 +1231,7 @@ mod tests {
         // Even when mounted under `sub` on `host`, `peeking` CANNOT climb out of `sub` to read `host.secret`!
         let mounted = store.insert(
             SpecNode::new()
-                .with_parent(ParentEdge::static_parent(host))
+                .with_parent(ParentEdge::static_parent(host.clone()))
                 .with_parent(ParentEdge::mount(peeking, ["sub"])),
         );
         assert!(matches!(
@@ -1261,5 +1265,58 @@ mod tests {
             resolve_object(&mut store, bad_ext_parent),
             Err(ObjError::ExcessParentDepth { depth: 2, .. })
         ));
+    }
+
+    #[test]
+    fn unified_spechash_matches_cas_envelope_and_supports_zero_parse_rehash() {
+        use glam_hash::{ContentHash, HashAlg};
+
+        let parent = SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("x"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(7), vec![]),
+            },
+        ));
+        let parent_env = parent.to_envelope(HashAlg::Blake3_256);
+        let parent_h = parent.spec_hash();
+        assert_eq!(parent_h.as_content_hash(), &parent_env.content_hash());
+        assert_eq!(SpecNode::from_envelope(&parent_env).unwrap(), parent);
+
+        let child = SpecNode::new()
+            .with_parent(ParentEdge::static_parent(parent_h.clone()))
+            .with_clause(SlotClause::new(
+                SlotPath::single("y"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(
+                        Term::Global("x".into()),
+                        vec![ReadDep::interface(SlotPath::single("x"))],
+                    ),
+                },
+            ));
+        let child_env = child.to_envelope(HashAlg::Blake3_256);
+        let child_h = child.spec_hash();
+        assert_eq!(child_h.as_content_hash(), &child_env.content_hash());
+        assert_eq!(child_env.refs, vec![parent_h.as_content_hash().clone()]);
+        assert_eq!(SpecNode::from_envelope(&child_env).unwrap(), child);
+
+        // Zero-parse `CasEnvelope::rehash`: rewrite `envelope.refs` without touching `body`!
+        let synthetic_migrated_parent =
+            ContentHash::new(HashAlg::Blake3_256, vec![0xA5; 32]).unwrap();
+        let migrated_env = child_env
+            .rehash(HashAlg::Blake3_256, |old| {
+                assert_eq!(old, parent_h.as_content_hash());
+                Some(synthetic_migrated_parent.clone())
+            })
+            .expect("zero-parse rehash");
+        assert_eq!(migrated_env.body, child_env.body);
+        let unpacked_migrated = SpecNode::from_envelope(&migrated_env).unwrap();
+        assert_eq!(
+            unpacked_migrated.parents,
+            vec![ParentEdge::static_parent(SpecHash::from_content_hash(
+                synthetic_migrated_parent
+            ))]
+        );
     }
 }

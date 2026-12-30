@@ -56,14 +56,14 @@ fn linearize_node(
 
     let spec_node = store
         .get(&node.spec)
-        .ok_or(ObjError::UnknownSpec(node.spec))?;
+        .ok_or_else(|| ObjError::UnknownSpec(node.spec.clone()))?;
 
     let mut direct_parents = Vec::with_capacity(spec_node.parents.len());
     for edge in &spec_node.parents {
         match edge {
             ParentEdge::Static { spec, edge_map } => {
                 direct_parents.push(MappedSpec {
-                    spec: *spec,
+                    spec: spec.clone(),
                     edge_map: node.edge_map.compose(edge_map),
                 });
             }
@@ -93,7 +93,7 @@ fn linearize_node(
         }
         seqs.push(VecDeque::from(direct_parents));
 
-        let merged = c3_merge(seqs, node.spec)?;
+        let merged = c3_merge(seqs, node.spec.clone())?;
         let mut full = Vec::with_capacity(1 + merged.len());
         full.push(node.clone());
         full.extend(merged);
@@ -127,7 +127,7 @@ fn c3_merge(
             .filter_map(|q| q.front())
             .find(|head| tail_counts.get(*head).copied().unwrap_or(0) == 0)
             .cloned()
-            .ok_or(ObjError::InconsistentMro(subject))?;
+            .ok_or_else(|| ObjError::InconsistentMro(subject.clone()))?;
 
         out.push(chosen.clone());
 

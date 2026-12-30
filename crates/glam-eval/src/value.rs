@@ -298,8 +298,8 @@ impl Value {
             }
             Value::Lazy(lh) => {
                 h.write_u8(10);
-                if let Some(sh) = lh.root_spec {
-                    h.write_u8(1).write_digest(sh.digest());
+                if let Some(sh) = &lh.root_spec {
+                    h.write_u8(1).write_spec_hash(sh);
                 } else {
                     h.write_u8(0);
                 }

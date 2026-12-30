@@ -789,4 +789,82 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn unified_spechash_equals_cas_envelope_hash_with_zero_parse_storage() {
+        let home = temp_home("unified_spechash");
+        let db = GlamDb::open(&home).expect("open");
+
+        let parent = glam_obj::SpecNode::new().with_clause(SlotClause::new(
+            SlotPath::single("base_val"),
+            ClauseKind::Introduce {
+                contract: Term::u64_ty(),
+                body: SlotBody::term(Term::u64_val(10), vec![]),
+            },
+        ));
+        let parent_cas = db.put_single_spec(&parent).expect("put parent");
+        assert_eq!(parent.spec_hash().as_content_hash(), &parent_cas);
+
+        let child = glam_obj::SpecNode::new()
+            .with_parent(glam_obj::ParentEdge::static_parent(parent.spec_hash()))
+            .with_clause(SlotClause::new(
+                SlotPath::single("derived"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(
+                        Term::Global("base_val".into()),
+                        vec![ReadDep::interface(SlotPath::single("base_val"))],
+                    ),
+                },
+            ));
+        let child_cas = db.put_single_spec(&child).expect("put child");
+        assert_eq!(child.spec_hash().as_content_hash(), &child_cas);
+
+        // `SpecHash` directly addresses the `CasEnvelope` in `durable.sqlite` with no `spec_map`!
+        let env = db
+            .get_envelope(child.spec_hash().as_content_hash())
+            .expect("get env")
+            .expect("present");
+        assert_eq!(env.kind, NodeKind::Spec);
+        assert_eq!(env.refs, vec![parent_cas.clone()]);
+        assert_eq!(
+            db.resolve_cas_to_spec(child.spec_hash().as_content_hash())
+                .expect("resolve"),
+            (child_cas.clone(), None)
+        );
+
+        // Zero-parse bundle roundtrip into a fresh DB preserves identical SpecHash == ContentHash!
+        let commit = db
+            .put_commit(&CommitNode {
+                parents: vec![],
+                root_spec: child_cas.clone(),
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: None,
+                author: "test".into(),
+                message: "unified spechash test".into(),
+                timestamp_s: now_unix_s(),
+            })
+            .expect("commit");
+        let (bundle, _) = db
+            .export_bundle("main", "head", &commit, false)
+            .expect("export");
+
+        let home2 = temp_home("unified_spechash_dest");
+        let db2 = GlamDb::open(&home2).expect("open dest");
+        db2.import_bundle(&bundle, None, &ProofImportMode::VerifyEager)
+            .expect("zero-parse import");
+        let (mut store2, root_sh2) = db2.hydrate_spec_store(&child_cas).expect("hydrate");
+        assert_eq!(root_sh2, child.spec_hash());
+        let resolved2 = glam_obj::resolve_object(&mut store2, root_sh2).expect("resolve");
+        assert_eq!(
+            eval_u64_slot(&resolved2, &SlotPath::single("derived")),
+            Some(10)
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&home2);
+    }
 }

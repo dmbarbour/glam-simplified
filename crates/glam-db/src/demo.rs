@@ -338,7 +338,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
     // Diamond branch 1: `ModCycles` (cooperative `prior` wrapper + `OpProto.cycle_cost`)
     let mod_cycles = store.insert(
         SpecNode::new()
-            .with_parent(ParentEdge::static_parent(rv64_base))
+            .with_parent(ParentEdge::static_parent(rv64_base.clone()))
             .with_clause(SlotClause::new(
                 exec_add_path.clone(),
                 ClauseKind::Override {
@@ -450,7 +450,7 @@ pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbE
             .with_parent(ParentEdge::static_parent(mod_taint))
             .with_parent(ParentEdge::static_parent(mod_cycles)),
     );
-    let sys_16_cas = db.put_spec_tree(&store, sys_16)?;
+    let sys_16_cas = db.put_spec_tree(&store, sys_16.clone())?;
     let commit_16 = db.put_commit(&CommitNode {
         parents: vec![],
         root_spec: sys_16_cas,

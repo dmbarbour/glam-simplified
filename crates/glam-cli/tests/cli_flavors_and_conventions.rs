@@ -511,6 +511,29 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
         "remote URL + inline override must evaluate to 32: {remote_eval}"
     );
 
+    // Single-hash `SpecHash == CasEnvelope::content_hash()` end-to-end verification:
+    // `glam query spec-hash mod_add10/head` emits `<alg>:<hex>`, which directly addresses
+    // `/v1/cas/<alg>/<hex>` on `glam serve` with zero `spec_map` translation!
+    let (alg_part, hex_part) = mod_add10_sh
+        .split_once(':')
+        .expect("canonical <alg>:<hex> spec-hash");
+    let remote_spec_url = format!("http://{bind_addr}/v1/cas/{alg_part}/{hex_part}");
+    let remote_spec_eval = run_glam(
+        &dst_home,
+        &[
+            "-p",
+            &remote_spec_url,
+            "-p",
+            "(:introduce ans : :U64 = (f 7))",
+            "eval",
+            "ans",
+        ],
+    );
+    assert!(
+        remote_spec_eval.contains("= 17 "),
+        "fetching SpecHash directly via /v1/cas/<alg>/<hex> must evaluate (f 7) = 17: {remote_spec_eval}"
+    );
+
     // Cleanup temp dirs
     drop(_guard);
     let _ = fs::remove_dir_all(&home);

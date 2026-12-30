@@ -141,20 +141,11 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
             0x01 => {
                 let wire = r.read_bytes()?;
                 let env = CasEnvelope::decode_wire(wire)?;
-                let hash = backend.put_envelope(&env)?;
+                backend.put_envelope(&env)?;
                 envelopes_imported += 1;
 
-                if env.kind == NodeKind::Spec {
-                    // Maintain `spec_map` cleanly by unpacking via already-imported children
-                    // (bundle is leaf-first topological!).
-                    if let Ok(spec) = crate::codec::unpack_spec_envelope(&env, |cas_h| {
-                        backend
-                            .get_spec_for_cas(cas_h)?
-                            .ok_or_else(|| DbError::UnknownCasNode(cas_h.clone()))
-                    }) {
-                        backend.put_spec_mapping(spec.spec_hash(), &hash)?;
-                    }
-                } else if env.kind == NodeKind::Witness {
+                // `NodeKind::Spec` nodes are imported 100% zero-parse (`SpecHash == CasEnvelope::content_hash()`).
+                if env.kind == NodeKind::Witness {
                     let wit = unpack_witness_envelope(&env)?;
                     let actual_goal = wit.vc.goal_hash();
                     if actual_goal != wit.claimed_goal {
