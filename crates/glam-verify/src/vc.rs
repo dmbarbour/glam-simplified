@@ -342,10 +342,20 @@ impl SymExpr {
         let mut neg: Vec<SymExpr> = Vec::new();
         for (atom, c) in coeffs {
             let expr = atom.into_expr();
-            if c > 0 {
+            if c > 4 {
+                pos.push(SymExpr::Mul(
+                    Box::new(SymExpr::Const(c as u64)),
+                    Box::new(expr),
+                ));
+            } else if c > 0 {
                 for _ in 0..c {
                     pos.push(expr.clone());
                 }
+            } else if c < -4 {
+                neg.push(SymExpr::Mul(
+                    Box::new(SymExpr::Const((-c) as u64)),
+                    Box::new(expr),
+                ));
             } else {
                 for _ in 0..(-c) {
                     neg.push(expr.clone());
@@ -500,15 +510,15 @@ fn simplify_select(mem: &SymMem, addr: &SymExpr) -> SymExpr {
 }
 
 fn smt_ident(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("_{b:02x}_"));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -771,12 +781,23 @@ impl Pred {
             Pred::Eq(a, b) => format!("(= {} {})", a.to_smt2(), b.to_smt2()),
             Pred::Ne(a, b) => format!("(not (= {} {}))", a.to_smt2(), b.to_smt2()),
             Pred::Aligned(e, align) => {
-                let mask = align.saturating_sub(1);
-                format!("(= (bvand {} (_ bv{mask} 64)) (_ bv0 64))", e.to_smt2())
+                if *align == 0 {
+                    "false".into()
+                } else if *align == 1 {
+                    "true".into()
+                } else if align.is_power_of_two() {
+                    let mask = align - 1;
+                    format!("(= (bvand {} (_ bv{mask} 64)) (_ bv0 64))", e.to_smt2())
+                } else {
+                    format!("(= (bvurem {} (_ bv{align} 64)) (_ bv0 64))", e.to_smt2())
+                }
             }
             Pred::And(ps) => {
                 if ps.is_empty() {
                     return "true".into();
+                }
+                if ps.len() == 1 {
+                    return ps[0].to_smt2();
                 }
                 let parts: Vec<String> = ps.iter().map(Pred::to_smt2).collect();
                 format!("(and {})", parts.join(" "))
@@ -789,6 +810,9 @@ impl Pred {
             Pred::Or(ps) => {
                 if ps.is_empty() {
                     return "false".into();
+                }
+                if ps.len() == 1 {
+                    return ps[0].to_smt2();
                 }
                 let parts: Vec<String> = ps.iter().map(Pred::to_smt2).collect();
                 format!("(or {})", parts.join(" "))
@@ -1092,10 +1116,7 @@ impl SolverBackend for BuiltInSymbolicSolver {
     }
 
     fn solve(&self, vc: &VerificationCondition) -> VerifyOutcome {
-        let mut flat_assumps = Vec::new();
-        for a in &vc.assumptions {
-            flatten_and(a, &mut flat_assumps);
-        }
+        let flat_assumps = vc.relevant_assumptions();
         let mut trace = Vec::new();
         match discharge_goal(&flat_assumps, &vc.goal, &mut trace) {
             Ok(()) => VerifyOutcome::Valid(ProofCertificate {
@@ -1360,12 +1381,12 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
             ))
         }
         Pred::Aligned(expr, align) => {
-            if *align <= 1 {
+            if *align == 0 {
+                return Err("alignment 0 is unsatisfiable".into());
+            }
+            if *align == 1 {
                 trace.push("align_1".into());
                 return Ok(());
-            }
-            if !align.is_power_of_two() {
-                return Err(format!("non-power-of-two alignment {align}"));
             }
             let simp = expr.simplify();
             if let SymExpr::Const(c) = simp {
@@ -1374,6 +1395,9 @@ fn discharge_goal(assumps: &[Pred], goal: &Pred, trace: &mut Vec<String>) -> Res
                     return Ok(());
                 }
                 return Err(format!("constant {c} is not aligned to {align}"));
+            }
+            if !align.is_power_of_two() {
+                return Err(format!("non-power-of-two alignment {align}"));
             }
             for a in assumps {
                 if let Pred::Aligned(base, base_align) = a
