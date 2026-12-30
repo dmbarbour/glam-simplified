@@ -2061,4 +2061,265 @@ mod tests {
             "AUD-055b: 400-deep S-expr must return Err cleanly without stack overflow"
         );
     }
+
+    #[test]
+    fn track3_lexer_unicode_literals_roundtrip_and_cache_poisoning_torture() {
+        // 1. Lexer/Unicode/Literals torture matrix
+        // 10,000-deep raw parens must parse & drop iteratively without stack overflow!
+        let deep_raw = format!("{}1{}", "(".repeat(10_000), ")".repeat(10_000));
+        assert!(parse_sexprs(&deep_raw).is_ok());
+
+        for bad in [
+            "(:introduce a : :Str = \"unterminated)",
+            "(:introduce a : :Bytes = #x\"abc\")", // odd hex length
+            "(:introduce a : :Bytes = #x\"zz\")",  // invalid hex char
+            "(:introduce a : :U8 = 256u8)",        // u8 overflow
+            "(:introduce a : :U8 = -1u8)",         // negative unsigned
+            "(:introduce a : :I8 = -129i8)",       // i8 underflow
+            "(:introduce a : :I8 = 128i8)",        // i8 overflow
+            "(:introduce a : :I64 = 9223372036854775808i64)", // i64::MAX + 1
+            "(:introduce a : :U64 = 18446744073709551616)", // u64::MAX + 1
+            "(:add-parent @0000000000000000000000000000000000000000000000000000000000000000)", // bare @<hex>
+            "(:add-parent @b3:0000000000000000000000000000000000000000000000000000000000000000)", // old @b3:
+            "(:add-parent @sha999:0000)", // unknown alg
+            "(:introduce a : :U64 = \0)", // NUL byte
+        ] {
+            assert!(
+                parse_tx_sexpr(bad).is_err(),
+                "Track 3.1: hostile literal/token MUST fail cleanly: {bad:?}"
+            );
+        }
+
+        // Valid Unicode comments, CRLF, boundary integer literals (`i8::MIN..u64::MAX`)
+        let valid_literals = "; UTF-8 comment λ ∀ π 日本語\r\n\
+            (:tx\r\n\
+              (:introduce i8_min : :I8 = -128i8)\r\n\
+              (:introduce i8_max : :I8 = 127i8)\r\n\
+              (:introduce u8_max : :U8 = 255u8)\r\n\
+              (:introduce i64_min : :I64 = -9223372036854775808i64)\r\n\
+              (:introduce i64_max : :I64 = 9223372036854775807i64)\r\n\
+              (:introduce u64_max : :U64 = 18446744073709551615u64)\r\n\
+              (:introduce utf8_s : :Str = \"αβγ🦀\\n\\t\\\"ok\\\"\")\r\n\
+              (:introduce empty_b : :Bytes = #x\"\"))";
+        let doc = parse_tx_sexpr(valid_literals).expect("valid boundary literals + UTF-8/CRLF");
+        let mut store = SpecStore::new();
+        let sh = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh)
+            .expect("boundary literals typecheck");
+
+        // 2. Lossless `parse(print(obj))` idempotence on rich multi-construct object
+        let printed = print_resolved_object(&rep.resolved);
+        let reparsed = parse_tx_sexpr(&printed).expect("reparse printed object");
+        let sh2 = store.insert(SpecNode {
+            parents: reparsed.delta.add_parents,
+            clauses: reparsed.delta.clauses,
+        });
+        let rep2 = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh2)
+            .expect("reparsed object typechecks");
+        for (p, s1) in &rep.resolved.slots {
+            let s2 = rep2.resolved.slots.get(p).expect("slot preserved");
+            assert_eq!(s1.interface_hash(), s2.interface_hash());
+            assert_eq!(s1.impl_hash(), s2.impl_hash());
+        }
+
+        // 3. Cache-poisoning torture (Track 3.3):
+        //    - Transparent `:unfold` invalidates Impl dep while keeping pure Interface dep cached
+        //    - `META.doc.*` edit keeps all proof/code CheckCache facts & eval_cone_hash 100% cached
+        //    - `:remove` + re-`:introduce` with new type invalidates dependent cleanly
+        let mut cache = CheckCache::new();
+        let base_tx = parse_tx_sexpr(
+            "(:tx
+               (:introduce cfg : :U64 = 16)
+               (:introduce iface_caller : :U64 = (:u64.add.wrap cfg 1))
+               (:introduce impl_caller : (:Eq :U64 (:unfold cfg) 16) = (:refl :U64 16))
+               (:introduce META.doc.summary : :Str = \"v1\"))",
+        )
+        .unwrap();
+        let base_h = store.insert(SpecNode {
+            parents: base_tx.delta.add_parents,
+            clauses: base_tx.delta.clauses,
+        });
+        let r0 = check_object(&mut store, &mut cache, &Env::new(), base_h.clone()).unwrap();
+        assert_eq!(r0.checked_slots, 4);
+        let base_cone = eval_cone_hash(&r0.resolved, &SlotPath::single("iface_caller"));
+
+        // Edit ONLY `META.doc.summary` -> 3 non-doc slots MUST hit cache, eval_cone_hash identical!
+        let doc_tx = parse_tx_sexpr("(:override META.doc.summary = \"v2 updated docs\")").unwrap();
+        let doc_h = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(base_h.clone())],
+            clauses: doc_tx.delta.clauses,
+        });
+        let r_doc = check_object(&mut store, &mut cache, &Env::new(), doc_h).unwrap();
+        assert_eq!(r_doc.checked_slots, 1, "only doc slot rechecks");
+        assert_eq!(
+            r_doc.cached_slots, 3,
+            "all 3 code/proof slots remain cached"
+        );
+        assert_eq!(
+            eval_cone_hash(&r_doc.resolved, &SlotPath::single("iface_caller")),
+            base_cone
+        );
+
+        // Edit `cfg` body 16 -> 32: `iface_caller` stays cached, `impl_caller` MUST fail typecheck!
+        let cfg_tx = parse_tx_sexpr("(:override cfg = 32)").unwrap();
+        let cfg_h = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(base_h.clone())],
+            clauses: cfg_tx.delta.clauses,
+        });
+        assert!(
+            check_object(&mut store, &mut cache, &Env::new(), cfg_h).is_err(),
+            "Track 3.3: overriding `:unfold`-ed cfg must invalidate impl_caller proof"
+        );
+
+        // Remove `cfg` and re-introduce as `:Bool` -> `iface_caller` MUST fail (zero stale reuse)!
+        let rem_tx =
+            parse_tx_sexpr("(:tx (:remove cfg) (:introduce cfg : :Bool = :true))").unwrap();
+        let rem_h = store.insert(SpecNode {
+            parents: vec![ParentEdge::static_parent(base_h)],
+            clauses: rem_tx.delta.clauses,
+        });
+        assert!(
+            check_object(&mut store, &mut cache, &Env::new(), rem_h).is_err(),
+            "Track 3.3: :remove + re-:introduce with Bool must reject stale U64 caller"
+        );
+    }
+
+    #[test]
+    fn track6_seeded_sexpr_envelope_and_grammar_differential_fuzzer() {
+        use std::time::Instant;
+
+        let mut seed = 0x5EED_F00D_CAFE_BABEu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // 1. 1,000 adversarial random strings into parse_sexprs + parse_tx_sexpr (zero panics/hangs).
+        let alphabet = b"():$!~&^_@\"#\\;0123456789abcdefxyz :tx:let:if:lam:u64\n\t ";
+        for i in 0..1000usize {
+            let len = (next() as usize) % 160;
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                let idx = (next() as usize) % alphabet.len();
+                s.push(alphabet[idx] as char);
+            }
+            let t0 = Instant::now();
+            let _ = parse_sexprs(&s);
+            let _ = parse_tx_sexpr(&s);
+            assert!(
+                t0.elapsed().as_millis() < 50,
+                "Track 6 sexpr fuzzer exceeded 50ms on case {i}"
+            );
+        }
+
+        // 2. 400 grammar-aware random well-typed terms:
+        //    assert `check(t, U64)`, subject reduction `check(whnf(t), U64)`, and `parse(print(t)) == t`!
+        use glam_kernel::{IntKind, PrimOp};
+        fn gen_u64_term(rng: &mut impl FnMut() -> u64, depth: usize) -> Term {
+            if depth == 0 {
+                return Term::u64_val(rng() % 1000);
+            }
+            match rng() % 6 {
+                0 => Term::u64_val(rng() % 1000),
+                1 => {
+                    let op = match rng() % 6 {
+                        0 => PrimOp::IntAddWrap(IntKind::U64),
+                        1 => PrimOp::IntSubWrap(IntKind::U64),
+                        2 => PrimOp::IntMulWrap(IntKind::U64),
+                        3 => PrimOp::IntAnd(IntKind::U64),
+                        4 => PrimOp::IntOr(IntKind::U64),
+                        _ => PrimOp::IntXor(IntKind::U64),
+                    };
+                    let a = gen_u64_term(rng, depth - 1);
+                    let b = gen_u64_term(rng, depth - 1);
+                    Term::prim(op, vec![a, b])
+                }
+                2 => {
+                    let a = gen_u64_term(rng, depth - 1);
+                    let b = gen_u64_term(rng, depth - 1);
+                    let cond = Term::prim(
+                        if rng() % 2 == 0 {
+                            PrimOp::IntLt(IntKind::U64)
+                        } else {
+                            PrimOp::IntEq(IntKind::U64)
+                        },
+                        vec![a, b],
+                    );
+                    let t_br = gen_u64_term(rng, depth - 1);
+                    let e_br = gen_u64_term(rng, depth - 1);
+                    Term::If {
+                        cond: cond.into(),
+                        then_br: t_br.into(),
+                        else_br: e_br.into(),
+                    }
+                }
+                3 => {
+                    let val = gen_u64_term(rng, depth - 1);
+                    let rhs = gen_u64_term(rng, depth - 1);
+                    Term::let_in(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        val,
+                        Term::prim(
+                            PrimOp::IntAddWrap(IntKind::U64),
+                            vec![Term::Var(0), rhs.shift(1, 0)],
+                        ),
+                    )
+                }
+                4 => {
+                    let a = gen_u64_term(rng, depth - 1);
+                    let b = gen_u64_term(rng, depth - 1);
+                    Term::let_pair(
+                        Term::pair(
+                            Usage::Many,
+                            a,
+                            b,
+                            Term::sigma(Usage::Many, Term::u64_ty(), Term::u64_ty()),
+                        ),
+                        Term::prim(
+                            PrimOp::IntXor(IntKind::U64),
+                            vec![Term::Var(1), Term::Var(0)],
+                        ),
+                    )
+                }
+                _ => {
+                    let a = gen_u64_term(rng, depth - 1);
+                    Term::proj(
+                        Term::RecordVal(vec![("v".into(), a), ("k".into(), Term::u64_val(7))]),
+                        "v",
+                    )
+                }
+            }
+        }
+
+        let env = Env::new();
+        let u64_ty = Term::u64_ty();
+        let empty_slots = std::collections::BTreeSet::new();
+        for i in 0..400usize {
+            let term = gen_u64_term(&mut next, 3);
+            glam_kernel::check(&env, &term, &u64_ty)
+                .unwrap_or_else(|e| panic!("gen term {i} failed check: {e}"));
+            let reduced = glam_kernel::whnf(&env, &term, 10_000)
+                .unwrap_or_else(|e| panic!("whnf failed on term {i}: {e}"));
+            glam_kernel::check(&env, &reduced, &u64_ty)
+                .unwrap_or_else(|e| panic!("subject reduction failed on term {i}: {e}"));
+            assert!(
+                matches!(reduced, Term::IntVal(IntKind::U64, _)),
+                "closed U64 term {i} must reduce to U64 literal, got {reduced:?}"
+            );
+            // Lossless print -> parse -> identical Term & SpecHash!
+            let src = print_term(&term, &empty_slots, &empty_slots, &empty_slots);
+            let (reparsed, _) = parse_term_sexpr(&src)
+                .unwrap_or_else(|e| panic!("reparse failed on case {i}: {e}\nsrc={src}"));
+            assert_eq!(
+                reparsed, term,
+                "Track 6 roundtrip mismatch on case {i}\nsrc={src}"
+            );
+        }
+    }
 }

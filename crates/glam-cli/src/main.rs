@@ -723,4 +723,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home_imp);
         let _ = std::fs::remove_dir_all(&pull_dst_home);
     }
+
+    #[test]
+    fn track6_http_router_and_parser_seeded_fuzzer() {
+        let home = temp_dir("track6_http_fuzz");
+        let db = GlamDb::open(&home).expect("open");
+        db.init_defaults().expect("init");
+        let default_user = vec!["user".to_string()];
+
+        let mut seed = 0x4779_F00D_1234_9999u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let methods = ["GET", "HEAD", "POST", "DELETE", "OPTIONS", "", "TRACE"];
+        let prefixes = [
+            "/",
+            "/p/",
+            "/v1/refs/",
+            "/v1/cas/",
+            "/v1/bundle/",
+            "/v1/projects",
+            "/cache",
+            "/../../etc/passwd",
+        ];
+        let alpha = b"abcdefghijklmnopqrstuvwxyz0123456789/.-_%\"'<>&\r\n ";
+
+        for i in 0..500usize {
+            let method = methods[(next() as usize) % methods.len()].to_string();
+            let pfx = prefixes[(next() as usize) % prefixes.len()];
+            let suffix_len = (next() as usize) % 64;
+            let mut path = String::from(pfx);
+            for _ in 0..suffix_len {
+                path.push(alpha[(next() as usize) % alpha.len()] as char);
+            }
+            let t0 = std::time::Instant::now();
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method,
+                    path,
+                    headers: BTreeMap::new(),
+                },
+                &default_user,
+                false,
+            );
+            let mut buf = Vec::new();
+            let _ = resp.write_to(&mut buf);
+            assert!(
+                t0.elapsed().as_millis() < 50,
+                "Track 6.1 HTTP router fuzzer exceeded 50ms on case {i}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

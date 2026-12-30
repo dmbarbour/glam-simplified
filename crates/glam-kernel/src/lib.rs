@@ -1988,4 +1988,187 @@ mod tests {
             "AUD-015c: LetPair congruence must equate definitionally equal bodies"
         );
     }
+
+    #[test]
+    fn track4_adversarial_zero_erasure_fuel_abelian_record_eta_and_3param_match() {
+        let mut env = Env::new();
+        let u64_ty = Term::u64_ty();
+        let u8_ty = Term::IntTy(IntKind::U8);
+
+        // 1. 0-erasure leak attacks: `~x : Bool` / `~r : {a: U64}` / `~n : U64` cannot drive runtime
+        //    `:if`, `:proj`, `:let`, `:lazy`, or `:match` scrutinee!
+        let leak_if = Term::lam(
+            Usage::Zero,
+            Term::BoolTy,
+            Term::If {
+                cond: Term::Var(0).into(),
+                then_br: Term::u64_val(1).into(),
+                else_br: Term::u64_val(2).into(),
+            },
+        );
+        assert!(
+            check(
+                &env,
+                &leak_if,
+                &Term::arrow(Usage::Zero, Term::BoolTy, u64_ty.clone())
+            )
+            .is_err(),
+            "Track 4.1: erased Bool cannot drive runtime If"
+        );
+
+        let rec_ty = Term::RecordTy(vec![("a".into(), u64_ty.clone())]);
+        let leak_proj = Term::lam(Usage::Zero, rec_ty.clone(), Term::proj(Term::Var(0), "a"));
+        assert!(
+            check(
+                &env,
+                &leak_proj,
+                &Term::arrow(Usage::Zero, rec_ty.clone(), u64_ty.clone())
+            )
+            .is_err(),
+            "Track 4.1: erased record cannot be projected into runtime U64"
+        );
+
+        let leak_lazy = Term::lam(Usage::Zero, u64_ty.clone(), Term::lazy_val(Term::Var(0)));
+        assert!(
+            check(
+                &env,
+                &leak_lazy,
+                &Term::arrow(Usage::Zero, u64_ty.clone(), Term::lazy_ty(u64_ty.clone()))
+            )
+            .is_err(),
+            "Track 4.1: erased var cannot escape into runtime LazyVal"
+        );
+
+        // 2. Mixed-width / unsigned-cast Abelian & exact-proof refusal attacks!
+        let add_exact_bad_proof = Term::prim(
+            PrimOp::IntExact(IntKind::U64, ArithOp::Add),
+            vec![
+                Term::u64_val(u64::MAX),
+                Term::u64_val(1),
+                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            ],
+        );
+        assert!(
+            check(&env, &add_exact_bad_proof, &u64_ty).is_err(),
+            "Track 4.7: IntExact on overflowing MAX + 1 with Refl(true) must be rejected"
+        );
+
+        let u8_vs_u64_eq = Term::eq(
+            u64_ty.clone(),
+            Term::IntVal(IntKind::U8, 5),
+            Term::u64_val(5),
+        );
+        assert!(
+            check(
+                &env,
+                &Term::refl(u64_ty.clone(), Term::u64_val(5)),
+                &u8_vs_u64_eq
+            )
+            .is_err(),
+            "Track 4.7: U8(5) must not be definitionally equal to U64(5)"
+        );
+
+        // 3. Record-eta on empty records and mismatched field order!
+        let empty_rec_ty = Term::RecordTy(vec![]);
+        assert!(
+            check(&env, &Term::RecordVal(vec![]), &empty_rec_ty).is_ok(),
+            "empty record checks cleanly"
+        );
+        let r_ab = Term::RecordTy(vec![
+            ("a".into(), u64_ty.clone()),
+            ("b".into(), u8_ty.clone()),
+        ]);
+        let r_ba_val = Term::RecordVal(vec![
+            ("b".into(), Term::IntVal(IntKind::U8, 1)),
+            ("a".into(), Term::u64_val(2)),
+        ]);
+        assert!(
+            check(&env, &r_ba_val, &r_ab).is_err(),
+            "Track 4.7: record field order mismatch must be rejected"
+        );
+
+        // 4. 3-parameter polymorphic inductive `Triple(A, B, C)` Match De Bruijn binder shifting!
+        env.register_inductive(
+            "Triple",
+            vec![
+                (Usage::Zero, Term::Type(0)),
+                (Usage::Zero, Term::Type(0)),
+                (Usage::Zero, Term::Type(0)),
+            ],
+            vec![CtorDecl {
+                name: "MkTriple".into(),
+                fields: vec![
+                    (Usage::Many, Term::Var(2)), // A
+                    (Usage::Many, Term::Var(1)), // B
+                    (Usage::Many, Term::Var(0)), // C
+                ],
+            }],
+        )
+        .expect("register Triple");
+
+        let triple_ty = Term::DataTy {
+            name: "Triple".into(),
+            args: vec![u64_ty.clone(), Term::BoolTy, u8_ty.clone()],
+        };
+        let mk_triple = Term::Ctor {
+            data_name: "Triple".into(),
+            type_args: vec![u64_ty.clone(), Term::BoolTy, u8_ty.clone()],
+            ctor_idx: 0,
+            fields: vec![
+                Term::u64_val(10),
+                Term::BoolVal(true),
+                Term::IntVal(IntKind::U8, 3),
+            ],
+        };
+        // Match extracting 3rd field (Var(0) : U8) and checking against U8, AND rejecting wrong index Var(2) as U8!
+        let good_match = Term::Match {
+            scrutinee: mk_triple.clone().into(),
+            ret_ty: u8_ty.clone().into(),
+            arms: vec![MatchArm {
+                ctor_idx: 0,
+                field_count: 3,
+                body: Term::Var(0),
+            }],
+        };
+        assert!(
+            check(&env, &good_match, &u8_ty).is_ok(),
+            "Track 4.7: 3-param Match extracting 3rd field (Var(0) : U8) must check"
+        );
+        let bad_match = Term::Match {
+            scrutinee: mk_triple.into(),
+            ret_ty: u8_ty.clone().into(),
+            arms: vec![MatchArm {
+                ctor_idx: 0,
+                field_count: 3,
+                body: Term::Var(2), // U64, not U8!
+            }],
+        };
+        assert!(
+            check(&env, &bad_match, &u8_ty).is_err(),
+            "Track 4.7: 3-param Match returning 1st field (U64) as U8 must be rejected"
+        );
+        assert!(check(&env, &triple_ty, &Term::Type(0)).is_ok());
+
+        // 5. def_eq fails closed (`false`), never equates distinct functions!
+        let f_distinct = Term::lam(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::Var(0), Term::u64_val(1)],
+            ),
+        );
+        let g_distinct = Term::lam(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::Var(0), Term::u64_val(2)],
+            ),
+        );
+        assert!(
+            !def_eq_with_locals(&env, &[], &f_distinct, &g_distinct).unwrap(),
+            "Track 4.7: distinct functions must never be equated"
+        );
+    }
 }

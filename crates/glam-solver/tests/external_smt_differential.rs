@@ -147,6 +147,85 @@ fn stress_test_external_smt_differential_z3_and_cvc5() {
             ),
             true,
         ),
+        // Valid: Read-over-write same symbolic address (`select(store(m, a, v), b) == v` when `a == b`)
+        (
+            VerificationCondition::new(
+                "diff_row_same_addr",
+                vec![Pred::Eq(sym("a"), sym("b"))],
+                Pred::Eq(
+                    SymExpr::Select(
+                        Box::new(SymMem::Store(
+                            Box::new(SymMem::Init("m".into())),
+                            Box::new(sym("a")),
+                            Box::new(sym("v")),
+                        )),
+                        Box::new(sym("b")),
+                    ),
+                    sym("v"),
+                ),
+            ),
+            true,
+        ),
+        // Invalid (SAT counterexample): Read-over-write WITHOUT `a != b` assumption may alias!
+        (
+            VerificationCondition::new(
+                "diff_row_aliasing_sat_bug",
+                vec![],
+                Pred::Eq(
+                    SymExpr::Select(
+                        Box::new(SymMem::Store(
+                            Box::new(SymMem::Init("m".into())),
+                            Box::new(sym("a")),
+                            Box::new(sym("v")),
+                        )),
+                        Box::new(sym("b")),
+                    ),
+                    SymExpr::Select(Box::new(SymMem::Init("m".into())), Box::new(sym("b"))),
+                ),
+            ),
+            false,
+        ),
+        // Valid: Nested double store with non-aliasing (`a != c`, `b == c` -> reads second store `v2`)
+        (
+            VerificationCondition::new(
+                "diff_row_nested_store",
+                vec![Pred::Ne(sym("a"), sym("c")), Pred::Eq(sym("b"), sym("c"))],
+                Pred::Eq(
+                    SymExpr::Select(
+                        Box::new(SymMem::Store(
+                            Box::new(SymMem::Store(
+                                Box::new(SymMem::Init("m".into())),
+                                Box::new(sym("b")),
+                                Box::new(sym("v2")),
+                            )),
+                            Box::new(sym("a")),
+                            Box::new(sym("v1")),
+                        )),
+                        Box::new(sym("c")),
+                    ),
+                    sym("v2"),
+                ),
+            ),
+            true,
+        ),
+        // Valid: Signed arithmetic right-shift sign preservation (`x <s 0 ==> (x >>s s) <s 0`)
+        (
+            VerificationCondition::new(
+                "diff_signed_ashr_neg",
+                vec![Pred::SLt(sym("x"), c(0))],
+                Pred::SLt(ashr(sym("x"), sym("s")), c(0)),
+            ),
+            true,
+        ),
+        // Invalid (SAT counterexample): Signed vs unsigned comparison trap (`x <s 0` does NOT imply `x <u 10`!)
+        (
+            VerificationCondition::new(
+                "diff_signed_vs_unsigned_trap",
+                vec![Pred::SLt(sym("x"), c(0))],
+                Pred::ULt(sym("x"), c(10)),
+            ),
+            false,
+        ),
     ];
 
     for (vc, expect_valid) in &cases {
@@ -157,6 +236,10 @@ fn stress_test_external_smt_differential_z3_and_cvc5() {
             "local LRAT disagreed with expectation on {}: {local_res:?}",
             vc.name
         );
+        if let VerifyOutcome::Valid(cert) = &local_res {
+            glam_verify::verify_vc_lrat_witness(vc, &cert.witness_trace)
+                .unwrap_or_else(|e| panic!("offline LRAT check failed on {}: {e}", vc.name));
+        }
         for ext in &solvers {
             let ext_res = ext.solve_vc(vc, Duration::from_secs(5));
             let ext_ok = matches!(ext_res, VerifyOutcome::Valid(_));
