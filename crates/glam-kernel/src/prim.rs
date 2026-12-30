@@ -1,9 +1,11 @@
-//! Fixed-width integer kinds (`U8`..`U64`, `I8`..`I64`) and pure primitive
-//! operations (`PrimOp`) that constant-fold in `O(1)` inside `glam-kernel::whnf`.
+//! Fixed-width integer kinds (`U8`..`U64`, `I8`..`I64`) and total primitive
+//! operations (`PrimOp`) with explicit overflow disciplines (`wrap`, `exact`,
+//! `ok`, `opt`, `carry`, `borrow`, `wide`) that fold in `O(1)` inside `whnf`.
 
 use core::fmt;
 
 use crate::term::Term;
+use crate::usage::Usage;
 
 /// Fixed-width unboxed machine integer types (GPU & JIT native).
 #[repr(u8)]
@@ -20,44 +22,36 @@ pub enum IntKind {
 }
 
 impl IntKind {
+    const ALL: [Self; 8] = [
+        Self::U8,
+        Self::U16,
+        Self::U32,
+        Self::U64,
+        Self::I8,
+        Self::I16,
+        Self::I32,
+        Self::I64,
+    ];
+    const NAMES: [&'static str; 8] = ["U8", "U16", "U32", "U64", "I8", "I16", "I32", "I64"];
+
     pub const fn tag(self) -> u8 {
         self as u8
     }
 
     pub const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::U8),
-            1 => Some(Self::U16),
-            2 => Some(Self::U32),
-            3 => Some(Self::U64),
-            4 => Some(Self::I8),
-            5 => Some(Self::I16),
-            6 => Some(Self::I32),
-            7 => Some(Self::I64),
-            _ => None,
+        if (tag as usize) < 8 {
+            Some(Self::ALL[tag as usize])
+        } else {
+            None
         }
     }
 
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::U8 => "U8",
-            Self::U16 => "U16",
-            Self::U32 => "U32",
-            Self::U64 => "U64",
-            Self::I8 => "I8",
-            Self::I16 => "I16",
-            Self::I32 => "I32",
-            Self::I64 => "I64",
-        }
+        Self::NAMES[self.tag() as usize]
     }
 
     pub const fn bits(self) -> u32 {
-        match self {
-            Self::U8 | Self::I8 => 8,
-            Self::U16 | Self::I16 => 16,
-            Self::U32 | Self::I32 => 32,
-            Self::U64 | Self::I64 => 64,
-        }
+        8 << (self.tag() & 3)
     }
 
     pub const fn byte_len(self) -> usize {
@@ -65,15 +59,30 @@ impl IntKind {
     }
 
     pub const fn is_signed(self) -> bool {
-        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
+        self.tag() >= 4
+    }
+
+    pub const fn unsigned_kind(self) -> Self {
+        Self::ALL[(self.tag() & 3) as usize]
     }
 
     pub const fn mask(self) -> u64 {
-        match self.bits() {
-            8 => 0xff,
-            16 => 0xffff,
-            32 => 0xffff_ffff,
-            _ => u64::MAX,
+        u64::MAX >> (64 - self.bits())
+    }
+
+    pub const fn min_i128(self) -> i128 {
+        if self.is_signed() {
+            -(1i128 << (self.bits() - 1))
+        } else {
+            0
+        }
+    }
+
+    pub const fn max_i128(self) -> i128 {
+        if self.is_signed() {
+            (1i128 << (self.bits() - 1)) - 1
+        } else {
+            self.mask() as i128
         }
     }
 
@@ -98,14 +107,125 @@ impl fmt::Display for IntKind {
     }
 }
 
-/// Pure, deterministic primitive scalar/string/bytes operators (`O(1)` constant-folding in `whnf`).
+/// Potentially overflowing or partial integer arithmetic operator.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArithOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Rem = 4,
+}
+
+impl ArithOp {
+    const ALL: [Self; 5] = [Self::Add, Self::Sub, Self::Mul, Self::Div, Self::Rem];
+    const NAMES: [&'static str; 5] = ["add", "sub", "mul", "div", "rem"];
+
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        if (tag as usize) < 5 {
+            Some(Self::ALL[tag as usize])
+        } else {
+            None
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        Self::NAMES[self.tag() as usize]
+    }
+}
+
+/// Exact 128-bit checked arithmetic for all 8 fixed-width `IntKind`s.
+/// Returns `None` on overflow, underflow, division/remainder by zero, or signed `MIN / -1` / `MIN % -1`.
+pub fn eval_arith_checked(k: IntKind, op: ArithOp, a: u64, b: u64) -> Option<u64> {
+    let (na, nb) = (k.normalize(a), k.normalize(b));
+    if k.is_signed() {
+        let (sa, sb) = (k.as_i64(na) as i128, k.as_i64(nb) as i128);
+        let res = match op {
+            ArithOp::Add => sa + sb,
+            ArithOp::Sub => sa - sb,
+            ArithOp::Mul => sa * sb,
+            ArithOp::Div | ArithOp::Rem => {
+                if sb == 0 || (sa == k.min_i128() && sb == -1) {
+                    return None;
+                }
+                if op == ArithOp::Div { sa / sb } else { sa % sb }
+            }
+        };
+        (res >= k.min_i128() && res <= k.max_i128()).then(|| k.normalize(res as i64 as u64))
+    } else {
+        let (ua, ub) = (na as u128, nb as u128);
+        let res = match op {
+            ArithOp::Add => ua + ub,
+            ArithOp::Sub => ua.checked_sub(ub)?,
+            ArithOp::Mul => ua * ub,
+            ArithOp::Div => ua.checked_div(ub)?,
+            ArithOp::Rem => ua.checked_rem(ub)?,
+        };
+        (res <= k.mask() as u128).then_some(res as u64)
+    }
+}
+
+/// Wrapping addition with explicit carry/overflow flag: `(overflow, wrapped_sum)`.
+pub fn eval_add_carry(k: IntKind, a: u64, b: u64) -> (bool, u64) {
+    let (na, nb) = (k.normalize(a), k.normalize(b));
+    let wrapped = k.normalize(na.wrapping_add(nb));
+    (
+        eval_arith_checked(k, ArithOp::Add, na, nb).is_none(),
+        wrapped,
+    )
+}
+
+/// Wrapping subtraction with explicit borrow/overflow flag: `(borrow_or_overflow, wrapped_diff)`.
+pub fn eval_sub_borrow(k: IntKind, a: u64, b: u64) -> (bool, u64) {
+    let (na, nb) = (k.normalize(a), k.normalize(b));
+    let wrapped = k.normalize(na.wrapping_sub(nb));
+    (
+        eval_arith_checked(k, ArithOp::Sub, na, nb).is_none(),
+        wrapped,
+    )
+}
+
+/// Full double-width multiply `(hi, lo)` where exact value = `hi * 2^w + lo` (`hi : k`, `lo : unsigned(k)`).
+pub fn eval_mul_wide(k: IntKind, a: u64, b: u64) -> (u64, u64) {
+    let (na, nb) = (k.normalize(a), k.normalize(b));
+    let uk = k.unsigned_kind();
+    if k.is_signed() {
+        let prod = (k.as_i64(na) as i128) * (k.as_i64(nb) as i128);
+        (
+            k.normalize((prod >> k.bits()) as i64 as u64),
+            uk.normalize(prod as u64),
+        )
+    } else {
+        let prod = (na as u128) * (nb as u128);
+        (
+            k.normalize((prod >> k.bits()) as u64),
+            uk.normalize(prod as u64),
+        )
+    }
+}
+
+fn pair_bool_int(k: IntKind, flag: bool, val: u64) -> Term {
+    let ty = Term::sigma(Usage::Many, Term::BoolTy, Term::IntTy(k));
+    Term::pair(Usage::Many, Term::BoolVal(flag), Term::IntVal(k, val), ty)
+}
+
+/// Pure, total, deterministic primitive scalar/string/bytes operators (`O(1)` folding in `whnf`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PrimOp {
-    IntAdd(IntKind),
-    IntSub(IntKind),
-    IntMul(IntKind),
-    IntDiv(IntKind),
-    IntRem(IntKind),
+    IntAddWrap(IntKind),
+    IntSubWrap(IntKind),
+    IntMulWrap(IntKind),
+    IntArithOk(IntKind, ArithOp),
+    IntExact(IntKind, ArithOp),
+    IntOpt(IntKind, ArithOp),
+    IntAddCarry(IntKind),
+    IntSubBorrow(IntKind),
+    IntMulWide(IntKind),
     IntAnd(IntKind),
     IntOr(IntKind),
     IntXor(IntKind),
@@ -130,19 +250,28 @@ impl PrimOp {
     pub fn signature(self) -> (Vec<Term>, Term) {
         use Term::{BoolTy, BytesTy, IntTy, StrTy};
         match self {
-            Self::IntAdd(k)
-            | Self::IntSub(k)
-            | Self::IntMul(k)
-            | Self::IntDiv(k)
-            | Self::IntRem(k)
+            Self::IntAddWrap(k)
+            | Self::IntSubWrap(k)
+            | Self::IntMulWrap(k)
             | Self::IntAnd(k)
             | Self::IntOr(k)
             | Self::IntXor(k)
             | Self::IntShl(k)
             | Self::IntShr(k) => (vec![IntTy(k), IntTy(k)], IntTy(k)),
-            Self::IntEq(k) | Self::IntNe(k) | Self::IntLt(k) | Self::IntLe(k) => {
-                (vec![IntTy(k), IntTy(k)], BoolTy)
-            }
+            Self::IntExact(k, _) => (vec![IntTy(k), IntTy(k), Term::Prop], IntTy(k)),
+            Self::IntArithOk(k, _)
+            | Self::IntEq(k)
+            | Self::IntNe(k)
+            | Self::IntLt(k)
+            | Self::IntLe(k) => (vec![IntTy(k), IntTy(k)], BoolTy),
+            Self::IntOpt(k, _) | Self::IntAddCarry(k) | Self::IntSubBorrow(k) => (
+                vec![IntTy(k), IntTy(k)],
+                Term::sigma(Usage::Many, BoolTy, IntTy(k)),
+            ),
+            Self::IntMulWide(k) => (
+                vec![IntTy(k), IntTy(k)],
+                Term::sigma(Usage::Many, IntTy(k), IntTy(k.unsigned_kind())),
+            ),
             Self::IntCast { from, to } => (vec![IntTy(from)], IntTy(to)),
             Self::BoolNot => (vec![BoolTy], BoolTy),
             Self::BoolAnd | Self::BoolOr => (vec![BoolTy, BoolTy], BoolTy),
@@ -155,6 +284,13 @@ impl PrimOp {
     }
 
     pub fn eval_const(self, args: &[Term]) -> Option<Term> {
+        if let (Self::IntExact(ok, aop), [Term::IntVal(k1, a), Term::IntVal(k2, b), _pf]) =
+            (self, args)
+            && *k1 == ok
+            && *k2 == ok
+        {
+            return eval_arith_checked(ok, aop, *a, *b).map(|r| Term::IntVal(ok, r));
+        }
         if let [Term::IntVal(k1, a), Term::IntVal(k2, b)] = args
             && k1 == k2
         {
@@ -162,30 +298,43 @@ impl PrimOp {
             let (na, nb) = (k.normalize(*a), k.normalize(*b));
             let sh = (*b as u32) & (k.bits() - 1);
             return match self {
-                Self::IntAdd(ok) if ok == k => {
+                Self::IntAddWrap(ok) if ok == k => {
                     Some(Term::IntVal(k, k.normalize(na.wrapping_add(nb))))
                 }
-                Self::IntSub(ok) if ok == k => {
+                Self::IntSubWrap(ok) if ok == k => {
                     Some(Term::IntVal(k, k.normalize(na.wrapping_sub(nb))))
                 }
-                Self::IntMul(ok) if ok == k => {
+                Self::IntMulWrap(ok) if ok == k => {
                     Some(Term::IntVal(k, k.normalize(na.wrapping_mul(nb))))
                 }
-                Self::IntDiv(ok) if ok == k && nb != 0 => {
-                    let r = if k.is_signed() {
-                        k.as_i64(na).wrapping_div(k.as_i64(nb)) as u64
-                    } else {
-                        na / nb
-                    };
-                    Some(Term::IntVal(k, k.normalize(r)))
+                Self::IntArithOk(ok, aop) if ok == k => {
+                    Some(Term::BoolVal(eval_arith_checked(k, aop, na, nb).is_some()))
                 }
-                Self::IntRem(ok) if ok == k && nb != 0 => {
-                    let r = if k.is_signed() {
-                        k.as_i64(na).wrapping_rem(k.as_i64(nb)) as u64
-                    } else {
-                        na % nb
+                Self::IntOpt(ok, aop) if ok == k => {
+                    let (flag, val) = match eval_arith_checked(k, aop, na, nb) {
+                        Some(r) => (true, r),
+                        None => (false, 0),
                     };
-                    Some(Term::IntVal(k, k.normalize(r)))
+                    Some(pair_bool_int(k, flag, val))
+                }
+                Self::IntAddCarry(ok) if ok == k => {
+                    let (c, r) = eval_add_carry(k, na, nb);
+                    Some(pair_bool_int(k, c, r))
+                }
+                Self::IntSubBorrow(ok) if ok == k => {
+                    let (b_flag, r) = eval_sub_borrow(k, na, nb);
+                    Some(pair_bool_int(k, b_flag, r))
+                }
+                Self::IntMulWide(ok) if ok == k => {
+                    let (hi, lo) = eval_mul_wide(k, na, nb);
+                    let uk = k.unsigned_kind();
+                    let ty = Term::sigma(Usage::Many, Term::IntTy(k), Term::IntTy(uk));
+                    Some(Term::pair(
+                        Usage::Many,
+                        Term::IntVal(k, hi),
+                        Term::IntVal(uk, lo),
+                        ty,
+                    ))
                 }
                 Self::IntAnd(ok) if ok == k => Some(Term::IntVal(k, na & nb)),
                 Self::IntOr(ok) if ok == k => Some(Term::IntVal(k, na | nb)),
@@ -255,11 +404,11 @@ impl PrimOp {
 
     pub fn encode(self, h: &mut glam_hash::CanonicalHasher) {
         let (tag, a, b): (u8, Option<u8>, Option<u8>) = match self {
-            Self::IntAdd(k) => (0, Some(k.tag()), None),
-            Self::IntSub(k) => (1, Some(k.tag()), None),
-            Self::IntMul(k) => (2, Some(k.tag()), None),
-            Self::IntDiv(k) => (3, Some(k.tag()), None),
-            Self::IntRem(k) => (4, Some(k.tag()), None),
+            Self::IntAddWrap(k) => (0, Some(k.tag()), None),
+            Self::IntSubWrap(k) => (1, Some(k.tag()), None),
+            Self::IntMulWrap(k) => (2, Some(k.tag()), None),
+            Self::IntArithOk(k, op) => (3, Some(k.tag()), Some(op.tag())),
+            Self::IntExact(k, op) => (4, Some(k.tag()), Some(op.tag())),
             Self::IntAnd(k) => (5, Some(k.tag()), None),
             Self::IntOr(k) => (6, Some(k.tag()), None),
             Self::IntXor(k) => (7, Some(k.tag()), None),
@@ -278,6 +427,10 @@ impl PrimOp {
             Self::BytesLen => (20, None, None),
             Self::BytesConcat => (21, None, None),
             Self::BytesPushLe(k) => (22, Some(k.tag()), None),
+            Self::IntOpt(k, op) => (23, Some(k.tag()), Some(op.tag())),
+            Self::IntAddCarry(k) => (24, Some(k.tag()), None),
+            Self::IntSubBorrow(k) => (25, Some(k.tag()), None),
+            Self::IntMulWide(k) => (26, Some(k.tag()), None),
         };
         h.write_u8(tag);
         if let Some(x) = a {

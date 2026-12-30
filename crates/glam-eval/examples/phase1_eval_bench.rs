@@ -52,7 +52,7 @@ fn main() {
             Usage::Many,
             u64_ty.clone(),
             Term::prim(
-                PrimOp::IntAdd(IntKind::U64),
+                PrimOp::IntAddWrap(IntKind::U64),
                 vec![Term::Var(1), Term::Var(0)],
             ),
         ),

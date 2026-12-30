@@ -141,7 +141,7 @@ fn stress_test_5_ranged_integers_and_fin() {
             "-p",
             "ranged",
             "-p",
-            "(:introduce test_fin_comm : :U64 = (:let ($f : (Fin (:add.u64 2 3))) (:auto fin.mk 3) (:auto fin.val (fin.cast_comm 2 3 $f))))",
+            "(:introduce test_fin_comm : :U64 = (:let ($f : (Fin (:u64.add.wrap 2 3))) (:auto fin.mk 3) (:auto fin.val (fin.cast_comm 2 3 $f))))",
             "eval",
             "test_fin_comm",
         ],

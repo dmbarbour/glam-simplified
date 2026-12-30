@@ -13,53 +13,53 @@
     (:default base_vaddr : :U64 = 0x400000)
     (:default entry_off  : :U64 = 120)
     (:introduce entry_vaddr : :U64 =
-      (:add.u64 base_vaddr entry_off))
+      (:u64.add.wrap base_vaddr entry_off))
     (:introduce total_size : :U64 =
-      (:add.u64 entry_off (:bytes-len payload)))
+      (:u64.add.wrap entry_off (:bytes.len payload)))
 
     ; 64-byte ELF64 header (ET_EXEC=2, EV_CURRENT=1, 1 PT_LOAD phdr at offset 64)
     (:introduce header_bytes : :Bytes =
       (:let (!h : :Bytes) #x"7f454c46020101000000000000000000"
         (:seq (!h : :Bytes)
-          (:bytes-push-u16 2u16)          ; e_type = ET_EXEC
-          (:bytes-push-u16 e_machine)     ; e_machine = EM_X86_64 (62) | EM_RISCV (243)
-          (:bytes-push-u32 1u32)          ; e_version = EV_CURRENT
-          (:bytes-push-u64 entry_vaddr)   ; e_entry
-          (:bytes-push-u64 64)            ; e_phoff = 64
-          (:bytes-push-u64 0)             ; e_shoff = 0
-          (:bytes-push-u32 0u32)          ; e_flags = 0
-          (:bytes-push-u16 64u16)         ; e_ehsize = 64
-          (:bytes-push-u16 56u16)         ; e_phentsize = 56
-          (:bytes-push-u16 1u16)          ; e_phnum = 1
-          (:bytes-push-u16 0u16)          ; e_shentsize = 0
-          (:bytes-push-u16 0u16)          ; e_shnum = 0
-          (:bytes-push-u16 0u16))))       ; e_shstrndx = 0
+          (:bytes.push-le.u16 2u16)          ; e_type = ET_EXEC
+          (:bytes.push-le.u16 e_machine)     ; e_machine = EM_X86_64 (62) | EM_RISCV (243)
+          (:bytes.push-le.u32 1u32)          ; e_version = EV_CURRENT
+          (:bytes.push-le.u64 entry_vaddr)   ; e_entry
+          (:bytes.push-le.u64 64)            ; e_phoff = 64
+          (:bytes.push-le.u64 0)             ; e_shoff = 0
+          (:bytes.push-le.u32 0u32)          ; e_flags = 0
+          (:bytes.push-le.u16 64u16)         ; e_ehsize = 64
+          (:bytes.push-le.u16 56u16)         ; e_phentsize = 56
+          (:bytes.push-le.u16 1u16)          ; e_phnum = 1
+          (:bytes.push-le.u16 0u16)          ; e_shentsize = 0
+          (:bytes.push-le.u16 0u16)          ; e_shnum = 0
+          (:bytes.push-le.u16 0u16))))       ; e_shstrndx = 0
 
     ; 56-byte PT_LOAD program header (W^X: PF_R | PF_X = 5, p_align = 4096)
     (:introduce phdr_bytes : :Bytes =
       (:let (!p : :Bytes) #x""
         (:seq (!p : :Bytes)
-          (:bytes-push-u32 1u32)          ; p_type = PT_LOAD
-          (:bytes-push-u32 5u32)          ; p_flags = PF_R | PF_X (strict W^X)
-          (:bytes-push-u64 0)             ; p_offset = 0
-          (:bytes-push-u64 base_vaddr)    ; p_vaddr
-          (:bytes-push-u64 base_vaddr)    ; p_paddr
-          (:bytes-push-u64 total_size)    ; p_filesz
-          (:bytes-push-u64 total_size)    ; p_memsz
-          (:bytes-push-u64 4096))))       ; p_align = 4096
+          (:bytes.push-le.u32 1u32)          ; p_type = PT_LOAD
+          (:bytes.push-le.u32 5u32)          ; p_flags = PF_R | PF_X (strict W^X)
+          (:bytes.push-le.u64 0)             ; p_offset = 0
+          (:bytes.push-le.u64 base_vaddr)    ; p_vaddr
+          (:bytes.push-le.u64 base_vaddr)    ; p_paddr
+          (:bytes.push-le.u64 total_size)    ; p_filesz
+          (:bytes.push-le.u64 total_size)    ; p_memsz
+          (:bytes.push-le.u64 4096))))       ; p_align = 4096
 
     ; Complete static ELF64 binary
     (:introduce binary : :Bytes =
-      (:bytes-concat header_bytes phdr_bytes payload))
+      (:bytes.concat header_bytes phdr_bytes payload))
 
     (:introduce META.doc.summary : :Str =
-      (:str-concat
+      (:str.concat
         "Pure-glam Linux ELF64 executable (e_machine="
-        (:str-from-u64 (:cast.u16.u64 e_machine))
+        (:str.from-u64 (:u16.cast.u64 e_machine))
         ", entry="
-        (:str-from-u64 entry_vaddr)
+        (:str.from-u64 entry_vaddr)
         ", size="
-        (:str-from-u64 total_size)
+        (:str.from-u64 total_size)
         " B)"))
 
     ; 100% QTT-typed `VCList` layout obligations (zero string concatenation!)
@@ -75,12 +75,12 @@
           (^logic.vcons
             (^logic.vc "elf_header_exact_64" ^logic.pnil
               (^logic.eq
-                (^logic.const (:bytes-len header_bytes))
+                (^logic.const (:bytes.len header_bytes))
                 (^logic.const 64)))
             (^logic.vcons
               (^logic.vc "elf_phdr_exact_56" ^logic.pnil
                 (^logic.eq
-                  (^logic.const (:bytes-len phdr_bytes))
+                  (^logic.const (:bytes.len phdr_bytes))
                   (^logic.const 56)))
               ^logic.vnil)))))
 

@@ -14,7 +14,7 @@ use glam_hash::{
     CasEnvelope, ContentHash, HashAlg, HashError, NodeKind, RefIdx, SpecHash, WireReader,
     WireWriter,
 };
-use glam_kernel::{IntKind, MatchArm, PrimOp, Term, Usage};
+use glam_kernel::{ArithOp, IntKind, MatchArm, PrimOp, Term, Usage};
 
 use crate::ObjError;
 use crate::path::{EdgeMap, PathMap, SlotPath};
@@ -170,27 +170,36 @@ fn read_int_kind(r: &mut WireReader<'_>) -> Result<IntKind, ObjError> {
     )))
 }
 
+fn read_arith_op(r: &mut WireReader<'_>) -> Result<ArithOp, ObjError> {
+    let b = r.read_u8().map_err(ObjError::WireDecode)?;
+    ArithOp::from_tag(b).ok_or(ObjError::WireDecode(HashError::InvalidWireTag(
+        "ArithOp", b,
+    )))
+}
+
 fn write_prim_op(w: &mut WireWriter, op: PrimOp) {
     match op {
-        PrimOp::IntAdd(k) => {
+        PrimOp::IntAddWrap(k) => {
             w.write_u8(0);
             write_int_kind(w, k);
         }
-        PrimOp::IntSub(k) => {
+        PrimOp::IntSubWrap(k) => {
             w.write_u8(1);
             write_int_kind(w, k);
         }
-        PrimOp::IntMul(k) => {
+        PrimOp::IntMulWrap(k) => {
             w.write_u8(2);
             write_int_kind(w, k);
         }
-        PrimOp::IntDiv(k) => {
+        PrimOp::IntArithOk(k, aop) => {
             w.write_u8(3);
             write_int_kind(w, k);
+            w.write_u8(aop.tag());
         }
-        PrimOp::IntRem(k) => {
+        PrimOp::IntExact(k, aop) => {
             w.write_u8(4);
             write_int_kind(w, k);
+            w.write_u8(aop.tag());
         }
         PrimOp::IntAnd(k) => {
             w.write_u8(5);
@@ -258,16 +267,33 @@ fn write_prim_op(w: &mut WireWriter, op: PrimOp) {
             w.write_u8(22);
             write_int_kind(w, k);
         }
+        PrimOp::IntOpt(k, aop) => {
+            w.write_u8(23);
+            write_int_kind(w, k);
+            w.write_u8(aop.tag());
+        }
+        PrimOp::IntAddCarry(k) => {
+            w.write_u8(24);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntSubBorrow(k) => {
+            w.write_u8(25);
+            write_int_kind(w, k);
+        }
+        PrimOp::IntMulWide(k) => {
+            w.write_u8(26);
+            write_int_kind(w, k);
+        }
     }
 }
 
 fn read_prim_op(r: &mut WireReader<'_>) -> Result<PrimOp, ObjError> {
     Ok(match r.read_u8().map_err(ObjError::WireDecode)? {
-        0 => PrimOp::IntAdd(read_int_kind(r)?),
-        1 => PrimOp::IntSub(read_int_kind(r)?),
-        2 => PrimOp::IntMul(read_int_kind(r)?),
-        3 => PrimOp::IntDiv(read_int_kind(r)?),
-        4 => PrimOp::IntRem(read_int_kind(r)?),
+        0 => PrimOp::IntAddWrap(read_int_kind(r)?),
+        1 => PrimOp::IntSubWrap(read_int_kind(r)?),
+        2 => PrimOp::IntMulWrap(read_int_kind(r)?),
+        3 => PrimOp::IntArithOk(read_int_kind(r)?, read_arith_op(r)?),
+        4 => PrimOp::IntExact(read_int_kind(r)?, read_arith_op(r)?),
         5 => PrimOp::IntAnd(read_int_kind(r)?),
         6 => PrimOp::IntOr(read_int_kind(r)?),
         7 => PrimOp::IntXor(read_int_kind(r)?),
@@ -289,6 +315,10 @@ fn read_prim_op(r: &mut WireReader<'_>) -> Result<PrimOp, ObjError> {
         20 => PrimOp::BytesLen,
         21 => PrimOp::BytesConcat,
         22 => PrimOp::BytesPushLe(read_int_kind(r)?),
+        23 => PrimOp::IntOpt(read_int_kind(r)?, read_arith_op(r)?),
+        24 => PrimOp::IntAddCarry(read_int_kind(r)?),
+        25 => PrimOp::IntSubBorrow(read_int_kind(r)?),
+        26 => PrimOp::IntMulWide(read_int_kind(r)?),
         b => return Err(ObjError::WireDecode(HashError::InvalidWireTag("PrimOp", b))),
     })
 }

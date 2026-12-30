@@ -313,7 +313,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "-e",
             &format!(
                 "(:add-parent @{base_sh}) \
-                 (:override f = (:lam ($x : :U64) (:add.u64 (_f $x) 10)))"
+                 (:override f = (:lam ($x : :U64) (:u64.add.wrap (_f $x) 10)))"
             ),
         ],
     );
@@ -331,7 +331,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "-e",
             &format!(
                 "(:add-parent @{base_sh}) \
-                 (:override f = (:lam ($x : :U64) (:mul.u64 (_f $x) 2)))"
+                 (:override f = (:lam ($x : :U64) (:u64.mul.wrap (_f $x) 2)))"
             ),
         ],
     );

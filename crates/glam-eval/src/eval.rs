@@ -18,7 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
-use glam_kernel::{Env, IntKind, PrimOp, Term, Usage};
+use glam_kernel::{
+    Env, IntKind, PrimOp, Term, Usage, eval_add_carry, eval_arith_checked, eval_mul_wide,
+    eval_sub_borrow,
+};
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
 use crate::artifact::{Artifact, BlobRope, Dir, LazyArtifact};
@@ -592,6 +595,18 @@ impl ObjectEvaluator {
                 } else {
                     self.eval_inner(else_br, env, rec)
                 }
+            }
+            Term::PrimOp {
+                op: PrimOp::IntExact(k, aop),
+                args,
+            } => {
+                if args.len() != 3 {
+                    return Err(EvalError::TypeError("IntExact expected 3 args".into()));
+                }
+                // True runtime `0`-erasure: NEVER evaluate `args[2]` (`~pf` witness)!
+                let v0 = self.eval_inner(&args[0], env, rec)?;
+                let v1 = self.eval_inner(&args[1], env, rec)?;
+                eval_prim_value(PrimOp::IntExact(*k, *aop), &[v0, v1])
             }
             Term::PrimOp { op, args } => {
                 let mut vals = Vec::with_capacity(args.len());
@@ -1350,30 +1365,55 @@ pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
         let (na, nb) = (k.normalize(*a), k.normalize(*b));
         let sh = (*b as u32) & (k.bits() - 1);
         return match op {
-            PrimOp::IntAdd(ok) if ok == k => Ok(Value::Int(k, k.normalize(na.wrapping_add(nb)))),
-            PrimOp::IntSub(ok) if ok == k => Ok(Value::Int(k, k.normalize(na.wrapping_sub(nb)))),
-            PrimOp::IntMul(ok) if ok == k => Ok(Value::Int(k, k.normalize(na.wrapping_mul(nb)))),
-            PrimOp::IntDiv(ok) if ok == k => {
-                if nb == 0 {
-                    return Err(EvalError::PrimOpError("division by zero".into()));
-                }
-                let r = if k.is_signed() {
-                    k.as_i64(na).wrapping_div(k.as_i64(nb)) as u64
-                } else {
-                    na / nb
-                };
-                Ok(Value::Int(k, k.normalize(r)))
+            PrimOp::IntAddWrap(ok) if ok == k => {
+                Ok(Value::Int(k, k.normalize(na.wrapping_add(nb))))
             }
-            PrimOp::IntRem(ok) if ok == k => {
-                if nb == 0 {
-                    return Err(EvalError::PrimOpError("remainder by zero".into()));
-                }
-                let r = if k.is_signed() {
-                    k.as_i64(na).wrapping_rem(k.as_i64(nb)) as u64
-                } else {
-                    na % nb
+            PrimOp::IntSubWrap(ok) if ok == k => {
+                Ok(Value::Int(k, k.normalize(na.wrapping_sub(nb))))
+            }
+            PrimOp::IntMulWrap(ok) if ok == k => {
+                Ok(Value::Int(k, k.normalize(na.wrapping_mul(nb))))
+            }
+            PrimOp::IntArithOk(ok, aop) if ok == k => {
+                Ok(Value::Bool(eval_arith_checked(k, aop, na, nb).is_some()))
+            }
+            PrimOp::IntExact(ok, aop) if ok == k => match eval_arith_checked(k, aop, na, nb) {
+                Some(r) => Ok(Value::Int(k, r)),
+                None => Err(EvalError::PrimOpError(format!(
+                    "exact arithmetic precondition violated for {k}.{}",
+                    aop.name()
+                ))),
+            },
+            PrimOp::IntOpt(ok, aop) if ok == k => {
+                let (flag, val) = match eval_arith_checked(k, aop, na, nb) {
+                    Some(r) => (true, r),
+                    None => (false, 0),
                 };
-                Ok(Value::Int(k, k.normalize(r)))
+                Ok(Value::Pair(
+                    Box::new(Value::Bool(flag)),
+                    Box::new(Value::Int(k, val)),
+                ))
+            }
+            PrimOp::IntAddCarry(ok) if ok == k => {
+                let (c, r) = eval_add_carry(k, na, nb);
+                Ok(Value::Pair(
+                    Box::new(Value::Bool(c)),
+                    Box::new(Value::Int(k, r)),
+                ))
+            }
+            PrimOp::IntSubBorrow(ok) if ok == k => {
+                let (b_flag, r) = eval_sub_borrow(k, na, nb);
+                Ok(Value::Pair(
+                    Box::new(Value::Bool(b_flag)),
+                    Box::new(Value::Int(k, r)),
+                ))
+            }
+            PrimOp::IntMulWide(ok) if ok == k => {
+                let (hi, lo) = eval_mul_wide(k, na, nb);
+                Ok(Value::Pair(
+                    Box::new(Value::Int(k, hi)),
+                    Box::new(Value::Int(k.unsigned_kind(), lo)),
+                ))
             }
             PrimOp::IntAnd(ok) if ok == k => Ok(Value::Int(k, na & nb)),
             PrimOp::IntOr(ok) if ok == k => Ok(Value::Int(k, na | nb)),

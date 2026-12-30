@@ -631,9 +631,9 @@ mod tests {
               (:introduce abi.stack_align : :U64 = 16)
               (:introduce code.bytes : :Bytes = #x"b83c000000bf2a0000000f05")
               (:introduce code.META.proof.hoare : :Str =
-                (:str-concat
+                (:str.concat
                   "(hoare-prog \"x86_exit42\" (align "
-                  (:str-from-u64 abi.stack_align)
+                  (:str.from-u64 abi.stack_align)
                   ") (ops (addi rsp rsp -16) (sd rbp rsp 0) (assert-aligned rsp 16) (mov64 rax 60) (mov64 rdi 42) (ld rbp rsp 0) (addi rsp rsp 16)) (post (= cur.rsp init.rsp) (= cur.rbp init.rbp) (= cur.rax 60) (= cur.rdi 42)))"))
               (:introduce code.META.tactic.hoare : :Str = "symbolic-bv64-x86")
               (:introduce code.META.mutant.bad_align : :Str = "(:override abi.stack_align = 12)")
@@ -698,10 +698,10 @@ mod tests {
             (:tx (:into scoped/head) (:author "test") (:message "init scoped mutant suite")
               (:introduce x : :U64 = 16)
               (:introduce p_x.META.proof.ok : :Str =
-                (:str-concat "(vc \"x_eq_16\" (goal (= " (:str-from-u64 x) " 16)))"))
+                (:str.concat "(vc \"x_eq_16\" (goal (= " (:str.from-u64 x) " 16)))"))
               (:introduce other.v : :U64 = 100)
               (:introduce other.META.proof.ok : :Str =
-                (:str-concat "(vc \"other_eq_100\" (goal (= " (:str-from-u64 other.v) " 100)))"))
+                (:str.concat "(vc \"other_eq_100\" (goal (= " (:str.from-u64 other.v) " 100)))"))
               (:introduce p_x.META.mutant.exact_vc : :Str =
                 "(:mutant (:expect-vc p_x.META.proof.ok \"x_eq_16\") (:override x = 99))")
               (:introduce p_x.META.mutant.exact_qtt : :Str =
@@ -728,7 +728,7 @@ mod tests {
             r#"
             (:tx (:override other.v = 200)
                 (:override other.META.proof.ok =
-                  (:str-concat "(vc \"other_eq_200\" (goal (= " (:str-from-u64 other.v) " 200)))")))
+                  (:str.concat "(vc \"other_eq_200\" (goal (= " (:str.from-u64 other.v) " 200)))")))
             "#,
         )
         .expect("parse unrelated tx");

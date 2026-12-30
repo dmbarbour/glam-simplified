@@ -5,7 +5,7 @@ use std::time::Instant;
 use glam_kernel::{Env, Term, Usage};
 use glam_obj::{
     CheckCache, ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode,
-    SpecStore, check_object,
+    SpecStore, check_object, parse_tx_sexpr,
 };
 
 fn build_workspace(store: &mut SpecStore, n_callers: usize) -> glam_hash::SpecHash {
@@ -67,6 +67,55 @@ fn bench_size(n: usize) -> (f64, f64, usize, usize) {
     (cold_ms, inc_ms, r_inc.checked_slots, r_inc.cached_slots)
 }
 
+fn bench_parser() -> f64 {
+    fn gen_wide(n: usize) -> String {
+        let mut s = String::with_capacity(n * 52 + 32);
+        s.push_str("(:tx");
+        for i in 0..n {
+            s.push_str(&format!(
+                " (:introduce s_{i:05} : :U64 = (:u64.add.wrap {i} 1))"
+            ));
+        }
+        s.push(')');
+        s
+    }
+
+    fn gen_deep_let(n: usize) -> String {
+        let mut s = String::with_capacity(n * 42 + 64);
+        s.push_str("(:introduce deep : :U64 = (:let* (($x0 : :U64 0)");
+        for i in 1..n {
+            s.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
+        }
+        s.push_str(&format!(") $x{}))", n - 1));
+        s
+    }
+
+    let time_parse = |src: &str, reps: usize| -> f64 {
+        let warm = parse_tx_sexpr(src).expect("warm parse ok");
+        assert!(!warm.delta.clauses.is_empty());
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            let doc = parse_tx_sexpr(src).expect("parse ok");
+            assert!(!doc.delta.clauses.is_empty());
+        }
+        t0.elapsed().as_secs_f64() * 1000.0 / reps as f64
+    };
+
+    let w2 = time_parse(&gen_wide(2_000), 5);
+    let w4 = time_parse(&gen_wide(4_000), 5);
+    let w8 = time_parse(&gen_wide(8_000), 5);
+    let wr = (w4 / w2.max(1e-6)).max(w8 / w4.max(1e-6));
+
+    let d2 = time_parse(&gen_deep_let(2_000), 5);
+    let d4 = time_parse(&gen_deep_let(4_000), 5);
+    let d8 = time_parse(&gen_deep_let(8_000), 5);
+    let dr = (d4 / d2.max(1e-6)).max(d8 / d4.max(1e-6));
+
+    println!("parser wide: 2k={w2:.2}ms 4k={w4:.2}ms 8k={w8:.2}ms (max_doubling={wr:.2}x)");
+    println!("parser deep :let*: 2k={d2:.2}ms 4k={d4:.2}ms 8k={d8:.2}ms (max_doubling={dr:.2}x)");
+    wr.max(dr)
+}
+
 fn main() {
     let (cold_1k, inc_1k, chk_1k, hit_1k) = bench_size(1_000);
     let (cold_2k, inc_2k, _, _) = bench_size(2_000);
@@ -75,6 +124,7 @@ fn main() {
     let ratio_1_2 = cold_2k / cold_1k.max(1e-6);
     let ratio_2_4 = cold_4k / cold_2k.max(1e-6);
     let max_ratio = ratio_1_2.max(ratio_2_4);
+    let parser_ratio = bench_parser();
 
     println!("n=1000: cold={cold_1k:.3}ms inc={inc_1k:.3}ms (checked={chk_1k}, cached={hit_1k})");
     println!("n=2000: cold={cold_2k:.3}ms inc={inc_2k:.3}ms (doubling={ratio_1_2:.2}x)");
@@ -82,4 +132,5 @@ fn main() {
     println!("METRIC incremental_1k_ms={inc_1k:.4}");
     println!("METRIC cold_1k_ms={cold_1k:.4}");
     println!("METRIC doubling_ratio={max_ratio:.4}");
+    println!("METRIC parser_doubling_ratio={parser_ratio:.4}");
 }

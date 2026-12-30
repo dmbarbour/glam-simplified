@@ -16,7 +16,9 @@ pub use check::{
     CtorDecl, Decl, Env, InductiveDecl, KernelError, check, def_eq_with_locals, infer_closed,
     infer_with_locals, is_flat_type, whnf,
 };
-pub use prim::{IntKind, PrimOp};
+pub use prim::{
+    ArithOp, IntKind, PrimOp, eval_add_carry, eval_arith_checked, eval_mul_wide, eval_sub_borrow,
+};
 pub use term::{MatchArm, Term};
 pub use usage::Usage;
 
@@ -473,7 +475,7 @@ mod tests {
                         ctor_idx: 1,
                         field_count: 2,
                         body: Term::prim(
-                            PrimOp::IntAdd(IntKind::U64),
+                            PrimOp::IntAddWrap(IntKind::U64),
                             vec![Term::Var(1), Term::app(Term::Var(3), Term::Var(0))],
                         ),
                     },
@@ -519,8 +521,8 @@ mod tests {
     fn symbolic_abelian_group_normalization_in_def_eq() {
         let env = Env::new();
         let i32_ty = Term::i32_ty();
-        let add_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntAdd(IntKind::I32), vec![x, y]);
-        let sub_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntSub(IntKind::I32), vec![x, y]);
+        let add_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntAddWrap(IntKind::I32), vec![x, y]);
+        let sub_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntSubWrap(IntKind::I32), vec![x, y]);
 
         // `∀ (~a ~b : I32). Eq I32 ((a + b) - b) a` via `refl`!
         let cancel_ty = Term::pi(
@@ -563,10 +565,10 @@ mod tests {
         // Modular U8 wraparound: `255u8 + 1u8 + x == x`
         let u8_locals = vec![(Usage::Zero, Term::u8_ty())];
         let wrap_lhs = Term::prim(
-            PrimOp::IntAdd(IntKind::U8),
+            PrimOp::IntAddWrap(IntKind::U8),
             vec![
                 Term::prim(
-                    PrimOp::IntAdd(IntKind::U8),
+                    PrimOp::IntAddWrap(IntKind::U8),
                     vec![Term::u8_val(255), Term::u8_val(1)],
                 ),
                 Term::Var(0),
@@ -582,5 +584,162 @@ mod tests {
         // Cross-width mismatch: `a - a` (I32) != `0u64` (U64)
         let zero_i32 = sub_i32(Term::Var(2), Term::Var(2));
         assert!(!def_eq_with_locals(&env, &locals, &zero_i32, &Term::u64_val(0)).unwrap());
+    }
+
+    #[test]
+    fn total_arithmetic_overflow_tiers_and_erased_exact_proofs() {
+        let env = Env::new();
+        let refl_true = Term::refl(Term::BoolTy, Term::BoolVal(true));
+
+        // 1. Proof-guarded exact arithmetic: accepts valid proof, folds in O(1), rejects overflow & div-by-0!
+        let ok_add = Term::prim(
+            PrimOp::IntExact(IntKind::U64, ArithOp::Add),
+            vec![Term::u64_val(10), Term::u64_val(20), refl_true.clone()],
+        );
+        check(&env, &ok_add, &Term::u64_ty()).expect("10 + 20 exact checks");
+        assert_eq!(whnf(&env, &ok_add, 64).unwrap(), Term::u64_val(30));
+
+        let ovf_add = Term::prim(
+            PrimOp::IntExact(IntKind::U64, ArithOp::Add),
+            vec![Term::u64_val(u64::MAX), Term::u64_val(1), refl_true.clone()],
+        );
+        assert!(matches!(
+            check(&env, &ovf_add, &Term::u64_ty()),
+            Err(KernelError::TypeMismatch { .. })
+        ));
+
+        let div_zero = Term::prim(
+            PrimOp::IntExact(IntKind::U64, ArithOp::Div),
+            vec![Term::u64_val(10), Term::u64_val(0), refl_true.clone()],
+        );
+        assert!(matches!(
+            check(&env, &div_zero, &Term::u64_ty()),
+            Err(KernelError::TypeMismatch { .. })
+        ));
+
+        // Signed MIN / -1 and MIN % -1 are BOTH rejected by `IntExact` and flagged `false` by `IntOpt`!
+        let i8_min = Term::IntVal(IntKind::I8, (-128i8 as u8) as u64);
+        let i8_neg1 = Term::IntVal(IntKind::I8, (-1i8 as u8) as u64);
+        for aop in [ArithOp::Div, ArithOp::Rem] {
+            let bad = Term::prim(
+                PrimOp::IntExact(IntKind::I8, aop),
+                vec![i8_min.clone(), i8_neg1.clone(), refl_true.clone()],
+            );
+            assert!(check(&env, &bad, &Term::IntTy(IntKind::I8)).is_err());
+
+            let opt = Term::prim(
+                PrimOp::IntOpt(IntKind::I8, aop),
+                vec![i8_min.clone(), i8_neg1.clone()],
+            );
+            let opt_ty = Term::sigma(Usage::Many, Term::BoolTy, Term::IntTy(IntKind::I8));
+            check(&env, &opt, &opt_ty).expect("opt div/rem is total");
+            assert_eq!(
+                whnf(&env, &opt, 64).unwrap(),
+                Term::pair(
+                    Usage::Many,
+                    Term::BoolVal(false),
+                    Term::IntVal(IntKind::I8, 0),
+                    opt_ty
+                )
+            );
+        }
+
+        // 2. Carry / Borrow / Wide multiply (`IsFlat`, total, signed + unsigned exactness!)
+        let carry_ty = Term::sigma(Usage::Many, Term::BoolTy, Term::u64_ty());
+        assert!(is_flat_type(&env, &carry_ty));
+        let carry_ovf = Term::prim(
+            PrimOp::IntAddCarry(IntKind::U64),
+            vec![Term::u64_val(u64::MAX), Term::u64_val(5)],
+        );
+        check(&env, &carry_ovf, &carry_ty).expect("add.carry checks");
+        assert_eq!(
+            whnf(&env, &carry_ovf, 64).unwrap(),
+            Term::pair(
+                Usage::Many,
+                Term::BoolVal(true),
+                Term::u64_val(4),
+                carry_ty.clone()
+            )
+        );
+
+        let borrow_und = Term::prim(
+            PrimOp::IntSubBorrow(IntKind::U64),
+            vec![Term::u64_val(3), Term::u64_val(5)],
+        );
+        assert_eq!(
+            whnf(&env, &borrow_und, 64).unwrap(),
+            Term::pair(
+                Usage::Many,
+                Term::BoolVal(true),
+                Term::u64_val(u64::MAX - 1),
+                carry_ty
+            )
+        );
+
+        // `u64::MAX * u64::MAX = (u64::MAX - 1) * 2^64 + 1`
+        let wide_u64_ty = Term::sigma(Usage::Many, Term::u64_ty(), Term::u64_ty());
+        assert!(is_flat_type(&env, &wide_u64_ty));
+        let wide_u64 = Term::prim(
+            PrimOp::IntMulWide(IntKind::U64),
+            vec![Term::u64_val(u64::MAX), Term::u64_val(u64::MAX)],
+        );
+        check(&env, &wide_u64, &wide_u64_ty).expect("u64.mul.wide checks");
+        assert_eq!(
+            whnf(&env, &wide_u64, 64).unwrap(),
+            Term::pair(
+                Usage::Many,
+                Term::u64_val(u64::MAX - 1),
+                Term::u64_val(1),
+                wide_u64_ty
+            )
+        );
+
+        // Signed `(-1i8) * 1i8 = (-1i8) * 256 + 255u8 = -1`
+        let wide_i8_ty = Term::sigma(Usage::Many, Term::IntTy(IntKind::I8), Term::u8_ty());
+        let wide_i8 = Term::prim(
+            PrimOp::IntMulWide(IntKind::I8),
+            vec![i8_neg1, Term::IntVal(IntKind::I8, 1)],
+        );
+        check(&env, &wide_i8, &wide_i8_ty).expect("i8.mul.wide checks");
+        assert_eq!(
+            whnf(&env, &wide_i8, 64).unwrap(),
+            Term::pair(
+                Usage::Many,
+                Term::IntVal(IntKind::I8, 0xff),
+                Term::u8_val(255),
+                wide_i8_ty
+            )
+        );
+
+        // 3. Proof arg of `IntExact` is truly `Usage::Zero` (erased!) — does NOT consume linear vars!
+        let mut lin_env = assembly_env();
+        let sym_ok = Term::eq(
+            Term::BoolTy,
+            Term::prim(
+                PrimOp::IntArithOk(IntKind::U64, ArithOp::Add),
+                vec![Term::Var(0), Term::u64_val(1)],
+            ),
+            Term::BoolVal(true),
+        );
+        let erased_fn = Term::lam(
+            Usage::Many,
+            Term::u64_ty(),
+            Term::lam(
+                Usage::Zero,
+                sym_ok.clone(),
+                Term::prim(
+                    PrimOp::IntExact(IntKind::U64, ArithOp::Add),
+                    vec![Term::Var(1), Term::u64_val(1), Term::Var(0)],
+                ),
+            ),
+        );
+        let erased_ty = Term::pi(
+            Usage::Many,
+            Term::u64_ty(),
+            Term::pi(Usage::Zero, sym_ok, Term::u64_ty()),
+        );
+        check(&lin_env, &erased_fn, &erased_ty).expect("0-multiplicity proof witness checks");
+        lin_env.insert_opaque("sym_a", Term::u64_ty());
+        let _ = lin_env;
     }
 }

@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam_kernel::{
-    CtorDecl, Env, MatchArm, Term, Usage, def_eq_with_locals, infer_with_locals, is_flat_type, whnf,
+    CtorDecl, Env, MatchArm, PrimOp, Term, Usage, def_eq_with_locals, infer_with_locals,
+    is_flat_type, whnf,
 };
 
 use crate::ObjError;
@@ -566,6 +567,19 @@ impl<'a> SynthCtx<'a> {
                 else_br: Box::new(self.synth_term(locals, else_br, expected)?),
             }),
             Term::PrimOp { op, args } => {
+                if let PrimOp::IntExact(k, aop) = op
+                    && args.len() == 3
+                {
+                    let a0 = self.synth_term(locals, &args[0], Some(&Term::IntTy(*k)))?;
+                    let a1 = self.synth_term(locals, &args[1], Some(&Term::IntTy(*k)))?;
+                    let ok_ty = Term::eq(
+                        Term::BoolTy,
+                        Term::prim(PrimOp::IntArithOk(*k, *aop), vec![a0.clone(), a1.clone()]),
+                        Term::BoolVal(true),
+                    );
+                    let a2 = self.synth_term(locals, &args[2], Some(&ok_ty))?;
+                    return Ok(Term::prim(*op, vec![a0, a1, a2]));
+                }
                 let (arg_tys, _) = op.signature();
                 let mut out = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
