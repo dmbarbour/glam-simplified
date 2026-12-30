@@ -4,15 +4,16 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use glam_db::{
     GlamDb, LandOutcome, LandPolicy, ProofImportMode, RefEntry, RefKind, RemoteRefEntry,
     eval_str_slot, format_term_brief, now_unix_s, seed_demo_projects_with_force,
+    validate_ref_target,
 };
 use glam_eval::EvalConfig;
-use glam_hash::ContentHash;
+use glam_hash::{ContentHash, NodeKind};
 use glam_kernel::Term;
 use glam_obj::{
     ClauseKind, ResolvedObject, ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta,
@@ -122,7 +123,13 @@ fn cmd_init(ctx: &CliContext) -> Result<(), String> {
 }
 
 fn cmd_seed_demo(ctx: &CliContext, args: &[String]) -> Result<(), String> {
-    let force = args.iter().any(|a| a == "--force");
+    let mut force = false;
+    for a in args {
+        match a.as_str() {
+            "--force" => force = true,
+            other => return Err(format!("unknown seed-demo argument '{other}'")),
+        }
+    }
     let db = open_db(ctx)?;
     let (c16, c32) = seed_demo_projects_with_force(&db, force).map_err(|e| e.to_string())?;
     println!("Seeded demo projects in {}", ctx.home.display());
@@ -388,17 +395,21 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_tx(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let json_mode = args.iter().any(|a| a == "--json");
+    let mut json_mode = false;
     let mut into_override: Option<String> = None;
     let mut expect_base_override: Option<String> = None;
     let mut msg_override: Option<String> = None;
     let mut author_override: Option<String> = None;
+    let mut expr_arg: Option<String> = None;
     let mut source_arg: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--json" => i += 1,
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
             "--into" => {
                 into_override = Some(args.get(i + 1).ok_or("--into requires a ref")?.clone());
                 i += 2;
@@ -420,20 +431,18 @@ fn cmd_tx(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "-e" | "--expr" => {
-                let expr = args
-                    .get(i + 1)
-                    .ok_or("-e requires an S-expression")?
-                    .clone();
-                return exec_tx(
-                    ctx,
-                    &db,
-                    &expr,
-                    into_override,
-                    expect_base_override,
-                    msg_override,
-                    author_override,
-                    json_mode,
+                if expr_arg.is_some() {
+                    return Err("duplicate -e/--expr flag".into());
+                }
+                expr_arg = Some(
+                    args.get(i + 1)
+                        .ok_or("-e requires an S-expression")?
+                        .clone(),
                 );
+                i += 2;
+            }
+            other if other.starts_with('-') && other != "-" => {
+                return Err(format!("unknown tx flag '{other}'"));
             }
             other => {
                 if source_arg.is_none() {
@@ -446,18 +455,26 @@ fn cmd_tx(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         }
     }
 
-    let raw_src = match source_arg.as_deref() {
-        None | Some("-") => {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| e.to_string())?;
-            buf
+    if expr_arg.is_some() && source_arg.is_some() {
+        return Err("cannot pass both -e/--expr and a positional source file to tx".into());
+    }
+
+    let raw_src = if let Some(expr) = expr_arg {
+        expr
+    } else {
+        match source_arg.as_deref() {
+            None | Some("-") => {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                buf
+            }
+            Some(path) => fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?,
         }
-        Some(path) => fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?,
     };
 
-    exec_tx(
+    let res = exec_tx(
         ctx,
         &db,
         &raw_src,
@@ -466,7 +483,13 @@ fn cmd_tx(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         msg_override,
         author_override,
         json_mode,
-    )
+    );
+    if let Err(ref e) = res
+        && json_mode
+    {
+        println!("{{\"status\":\"error\",\"error\":{}}}", json::escape(e));
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -530,31 +553,51 @@ fn exec_tx(
 fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let proj = ctx.primary_project("land")?;
-    let json_mode = args.iter().any(|a| a == "--json");
-    let draft = args
-        .first()
-        .filter(|a| !a.starts_with("--"))
-        .ok_or_else(|| {
-            "usage: glam land <draft> [--into <target-ref>] [--policy auto-rebase|tier1|strict-cas] [--json]"
-                .to_string()
-        })?;
-    let target = args
-        .iter()
-        .position(|a| a == "--into")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-        .unwrap_or("head");
-    let policy = match args
-        .iter()
-        .position(|a| a == "--policy")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-    {
-        None | Some("auto-rebase") => LandPolicy::AutoRebase,
-        Some("tier1") => LandPolicy::Tier1Only,
-        Some("strict-cas") => LandPolicy::StrictCas,
-        Some(other) => return Err(format!("unknown policy '{other}'")),
-    };
+    let mut json_mode = false;
+    let mut target = "head";
+    let mut policy = LandPolicy::AutoRebase;
+    let mut draft: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--into" => {
+                target = args
+                    .get(i + 1)
+                    .ok_or("--into requires a target ref")?
+                    .as_str();
+                i += 2;
+            }
+            "--policy" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or("--policy requires auto-rebase|tier1|strict-cas")?
+                    .as_str();
+                policy = match p {
+                    "auto-rebase" => LandPolicy::AutoRebase,
+                    "tier1" => LandPolicy::Tier1Only,
+                    "strict-cas" => LandPolicy::StrictCas,
+                    other => return Err(format!("unknown policy '{other}'")),
+                };
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown land flag '{other}'"));
+            }
+            other if draft.is_none() => {
+                draft = Some(other);
+                i += 1;
+            }
+            other => return Err(format!("unexpected land argument '{other}'")),
+        }
+    }
+    let draft = draft.ok_or_else(|| {
+        "usage: glam land <draft> [--into <target-ref>] [--policy auto-rebase|tier1|strict-cas] [--json]"
+            .to_string()
+    })?;
 
     let outcome = db
         .land_draft(proj, draft, target, policy)
@@ -699,11 +742,18 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let json_mode = args.iter().any(|a| a == "--json");
-    let target = args
-        .iter()
-        .find(|a| !a.starts_with("--"))
-        .map(String::as_str);
+    let mut json_mode = false;
+    let mut target: Option<&str> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown check flag '{other}'"));
+            }
+            other if target.is_none() => target = Some(other),
+            other => return Err(format!("unexpected check argument '{other}'")),
+        }
+    }
     let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
     let proj = &resolved.project_label;
     let ref_name = &resolved.ref_label;
@@ -756,25 +806,34 @@ fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let json_mode = args.iter().any(|a| a == "--json");
-    let threads = args
-        .iter()
-        .position(|a| a == "--threads")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse::<usize>().ok());
+    let mut json_mode = false;
+    let mut threads: Option<usize> = None;
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--threads" {
-            i += 2;
-            continue;
+        match args[i].as_str() {
+            "--threads" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--threads requires a positive integer")?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --threads value '{raw}'"))?;
+                threads = Some(parsed);
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown eval flag '{other}'"));
+            }
+            other => {
+                pos.push(other);
+                i += 1;
+            }
         }
-        if args[i] == "--json" {
-            i += 1;
-            continue;
-        }
-        pos.push(args[i].as_str());
-        i += 1;
     }
     let (target_ref, slot_arg) = match pos.as_slice() {
         [slot] => (None, *slot),
@@ -789,9 +848,21 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         cfg.threads = t.max(1);
     }
     let sp = SlotPath::from_dotted(slot_arg);
-    let val = db
-        .eval_spec_slot(&resolved.root_spec_cas, &sp, cfg)
-        .map_err(|e| e.to_string())?;
+    let val = match db.eval_spec_slot(&resolved.root_spec_cas, &sp, cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            if json_mode {
+                println!(
+                    "{{\"status\":\"error\",\"project\":{},\"ref\":{},\"slot\":{},\"error\":{}}}",
+                    json::escape(proj),
+                    json::escape(ref_name),
+                    json::escape(&sp.to_dotted()),
+                    json::escape(&e.to_string())
+                );
+            }
+            return Err(e.to_string());
+        }
+    };
     if json_mode {
         println!(
             "{{\"status\":\"ok\",\"project\":{},\"ref\":{},\"slot\":{},\"value\":{},\"value_hash\":{}}}",
@@ -813,11 +884,18 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let json_mode = args.iter().any(|a| a == "--json");
-    let target = args
-        .iter()
-        .find(|a| !a.starts_with("--"))
-        .map(String::as_str);
+    let mut json_mode = false;
+    let mut target: Option<&str> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown verify flag '{other}'"));
+            }
+            other if target.is_none() => target = Some(other),
+            other => return Err(format!("unexpected verify argument '{other}'")),
+        }
+    }
     let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
     let proj = &resolved.project_label;
     let ref_name = &resolved.ref_label;
@@ -871,27 +949,56 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let json_mode = args.iter().any(|a| a == "--json");
-    let timeout_ms: u64 = args
-        .iter()
-        .position(|a| a == "--timeout-ms")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(50);
-    let target = args
-        .first()
-        .filter(|s| !s.starts_with("--"))
-        .map(String::as_str);
+    let mut json_mode = false;
+    let mut timeout_ms: u64 = 50;
+    let mut target: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--timeout-ms requires a millisecond integer")?;
+                timeout_ms = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --timeout-ms value '{raw}'"))?;
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown mutate flag '{other}'"));
+            }
+            other if target.is_none() => {
+                target = Some(other);
+                i += 1;
+            }
+            other => return Err(format!("unexpected mutate argument '{other}'")),
+        }
+    }
     let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
     let proj = &resolved.project_label;
     let ref_name = &resolved.ref_label;
-    let rep = db
-        .mutate_spec_laws(
-            &resolved.root_spec_cas,
-            proj,
-            Duration::from_millis(timeout_ms),
-        )
-        .map_err(|e| e.to_string())?;
+    let rep = match db.mutate_spec_laws(
+        &resolved.root_spec_cas,
+        proj,
+        Duration::from_millis(timeout_ms),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            if json_mode {
+                println!(
+                    "{{\"status\":\"error\",\"project\":{},\"ref\":{},\"error\":{}}}",
+                    json::escape(proj),
+                    json::escape(ref_name),
+                    json::escape(&e.to_string())
+                );
+            }
+            return Err(e.to_string());
+        }
+    };
     if json_mode {
         let items: Vec<String> = rep
             .results
@@ -943,9 +1050,19 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let html_mode = args.iter().any(|a| a == "--html");
-    let src_mode = args.iter().any(|a| a == "--src");
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let mut html_mode = false;
+    let mut src_mode = false;
+    let mut pos: Vec<&String> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--html" => html_mode = true,
+            "--src" => src_mode = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown view flag '{other}'"));
+            }
+            _ => pos.push(a),
+        }
+    }
     let (target_ref, slot_arg) = if ctx.is_composite_project() {
         (None, pos.first().map(|s| s.as_str()))
     } else {
@@ -1040,12 +1157,17 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let json_mode = args.iter().any(|a| a == "--json");
-    let pos: Vec<&str> = args
-        .iter()
-        .filter(|a| a.as_str() != "--json")
-        .map(String::as_str)
-        .collect();
+    let mut json_mode = false;
+    let mut pos: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown query flag '{other}'"));
+            }
+            other => pos.push(other),
+        }
+    }
     match pos.first().copied() {
         Some("spec-hash") => {
             let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(1).copied())?;
@@ -1252,12 +1374,17 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_diff(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let json_mode = args.iter().any(|a| a == "--json");
-    let pos: Vec<&str> = args
-        .iter()
-        .filter(|a| a.as_str() != "--json")
-        .map(String::as_str)
-        .collect();
+    let mut json_mode = false;
+    let mut pos: Vec<&str> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--json" => json_mode = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown diff flag '{other}'"));
+            }
+            other => pos.push(other),
+        }
+    }
     let a = pos
         .first()
         .copied()
@@ -1375,16 +1502,32 @@ fn cmd_extract(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_export(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let with_proofs = args.iter().any(|a| a == "--with-proofs");
-    let out_idx = args
-        .iter()
-        .position(|a| a == "-o" || a == "--out")
-        .ok_or("usage: glam export [<ref>] -o <file.glam> [--with-proofs]")?;
-    let out_path = Path::new(args.get(out_idx + 1).ok_or("missing output file")?);
-    let target = args
-        .first()
-        .filter(|s| !s.starts_with('-'))
-        .map(String::as_str);
+    let mut with_proofs = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut target: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--with-proofs" => {
+                with_proofs = true;
+                i += 1;
+            }
+            "-o" | "--out" => {
+                let p = args.get(i + 1).ok_or("missing output file")?;
+                out_path = Some(PathBuf::from(p));
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown export flag '{other}'"));
+            }
+            other if target.is_none() => {
+                target = Some(other);
+                i += 1;
+            }
+            other => return Err(format!("unexpected export argument '{other}'")),
+        }
+    }
+    let out_path = out_path.ok_or("usage: glam export [<ref>] -o <file.glam> [--with-proofs]")?;
     let resolved = resolve_cli_layers(&db, &ctx.projects, target)?;
     let root_h = resolved.display_hash();
     let (bytes, sum) = db
@@ -1395,7 +1538,7 @@ fn cmd_export(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             with_proofs,
         )
         .map_err(|e| e.to_string())?;
-    fs::write(out_path, &bytes).map_err(|e| e.to_string())?;
+    fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
     println!(
         "Exported glam-bundle-v1 -> {} ({} bytes, {} envelopes, {} witnesses, root={})",
         out_path.display(),
@@ -1409,11 +1552,42 @@ fn cmd_export(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_import(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let path = args.first().ok_or(
+    let mut path: Option<&str> = None;
+    let mut lazy = false;
+    let mut trust = false;
+    let mut as_raw: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lazy-proofs" => {
+                lazy = true;
+                i += 1;
+            }
+            "--trust-proofs" => {
+                trust = true;
+                i += 1;
+            }
+            "--as" => {
+                as_raw = Some(
+                    args.get(i + 1)
+                        .ok_or("--as requires <project/ref>")?
+                        .as_str(),
+                );
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown import flag '{other}'"));
+            }
+            other if path.is_none() => {
+                path = Some(other);
+                i += 1;
+            }
+            other => return Err(format!("unexpected import argument '{other}'")),
+        }
+    }
+    let path = path.ok_or(
         "usage: glam import <file.glam> [--as <project/ref>] [--lazy-proofs | --trust-proofs]",
     )?;
-    let lazy = args.iter().any(|a| a == "--lazy-proofs");
-    let trust = args.iter().any(|a| a == "--trust-proofs");
     let mode = if trust {
         ProofImportMode::TrustExternal("cli:--trust-proofs".into())
     } else if lazy {
@@ -1421,14 +1595,10 @@ fn cmd_import(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     } else {
         ProofImportMode::VerifyEager
     };
-    let as_override = args
-        .iter()
-        .position(|a| a == "--as")
-        .and_then(|i| args.get(i + 1))
-        .map(|s| match s.split_once('/') {
-            Some((p, r)) => (p, r),
-            None => (s.as_str(), "head"),
-        });
+    let as_override = as_raw.map(|s| match s.split_once('/') {
+        Some((p, r)) => (p, r),
+        None => (s, "head"),
+    });
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let sum = db
         .import_bundle(&bytes, as_override, &mode)
@@ -1511,15 +1681,55 @@ fn cmd_remote(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
 fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
-    let remote_or_url = args
+    let mut trust_proofs = false;
+    let mut lazy_proofs = false;
+    let mut as_target: Option<(String, String)> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trust-proofs" => {
+                trust_proofs = true;
+                i += 1;
+            }
+            "--lazy-proofs" => {
+                lazy_proofs = true;
+                i += 1;
+            }
+            "--as" => {
+                let s = args
+                    .get(i + 1)
+                    .ok_or("--as requires <project/ref>")?
+                    .as_str();
+                let pair = match s.split_once('/') {
+                    Some((p, r)) => (p.to_string(), r.to_string()),
+                    None => (s.to_string(), "head".to_string()),
+                };
+                validate_ref_target(&pair.0, &pair.1).map_err(|e| e.to_string())?;
+                as_target = Some(pair);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown pull flag '{other}'"));
+            }
+            other => {
+                pos.push(other);
+                i += 1;
+            }
+        }
+    }
+    let remote_or_url = *pos
         .first()
         .ok_or("usage: glam pull <remote|url> <project/ref|hash> [--as <project/ref>]")?;
-    let target = args
+    let target = *pos
         .get(1)
         .ok_or("usage: glam pull <remote|url> <project/ref|hash> [--as <project/ref>]")?;
+    if pos.len() > 2 {
+        return Err(format!("unexpected pull argument '{}'", pos[2]));
+    }
 
     let (remote_name, base_url) = if remote_or_url.starts_with("http://") {
-        (remote_or_url.clone(), remote_or_url.clone())
+        (remote_or_url.to_string(), remote_or_url.to_string())
     } else {
         let r = db
             .get_remote(remote_or_url)
@@ -1528,9 +1738,9 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         (r.name, r.url)
     };
 
-    let mode = if args.iter().any(|a| a == "--trust-proofs") {
+    let mode = if trust_proofs {
         ProofImportMode::TrustExternal(format!("remote:{remote_name}"))
-    } else if args.iter().any(|a| a == "--lazy-proofs") {
+    } else if lazy_proofs {
         ProofImportMode::Lazy
     } else {
         ProofImportMode::VerifyEager
@@ -1560,15 +1770,6 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         let h = ContentHash::parse(target).map_err(|e| e.to_string())?;
         (h, None)
     };
-
-    let as_target = args
-        .iter()
-        .position(|a| a == "--as")
-        .and_then(|i| args.get(i + 1))
-        .map(|s| match s.split_once('/') {
-            Some((p, r)) => (p.to_string(), r.to_string()),
-            None => (s.clone(), "head".to_string()),
-        });
 
     let proj_hint = as_target
         .as_ref()
@@ -1602,6 +1803,35 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         println!(
             "Pulled {local_proj}/{local_ref} -> {} (fetched={}, already_local={}, waves={}, proofs_verified={})",
+            sum.root_hash.short_hex(),
+            sum.fetched_envelopes,
+            sum.already_local,
+            sum.waves,
+            sum.proofs_verified
+        );
+    } else if let Some((local_proj, local_ref)) = as_target {
+        let env = db
+            .get_envelope(&root_hash)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("pulled hash {root_hash} missing from store"))?;
+        if env.kind != NodeKind::Commit {
+            return Err(format!(
+                "cannot bind --as '{local_proj}/{local_ref}' to non-commit {} envelope {root_hash}",
+                env.kind.name()
+            ));
+        }
+        db.upsert_ref(&RefEntry {
+            project: local_proj.clone(),
+            ref_name: local_ref.clone(),
+            kind: RefKind::RemoteTracking,
+            commit_hash: root_hash.clone(),
+            base_commit: None,
+            change_id: None,
+            updated_at: now_unix_s(),
+        })
+        .map_err(|e| e.to_string())?;
+        println!(
+            "Pulled CAS closure -> {local_proj}/{local_ref} ({}, fetched={}, already_local={}, waves={}, proofs_verified={})",
             sum.root_hash.short_hex(),
             sum.fetched_envelopes,
             sum.already_local,
@@ -1700,12 +1930,34 @@ fn cmd_cache(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("clear") | Some("gc") => {
-            let keep_proofs = args.iter().any(|a| a == "--keep-proofs");
-            let only = args
-                .iter()
-                .position(|a| a == "--only")
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str);
+            let mut keep_proofs = false;
+            let mut only: Option<&str> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--keep-proofs" => {
+                        keep_proofs = true;
+                        i += 1;
+                    }
+                    "--only" => {
+                        let cat = args
+                            .get(i + 1)
+                            .filter(|v| !v.starts_with('-'))
+                            .ok_or(
+                                "--only requires a category: facts|proofs|mutations|index|blobs",
+                            )?
+                            .as_str();
+                        if !matches!(cat, "facts" | "proofs" | "mutations" | "index" | "blobs") {
+                            return Err(format!(
+                                "unknown cache category '{cat}' (expected: facts, proofs, mutations, index, blobs)"
+                            ));
+                        }
+                        only = Some(cat);
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown cache clear argument '{other}'")),
+                }
+            }
             let n = db
                 .clear_cache(only, keep_proofs)
                 .map_err(|e| e.to_string())?;
@@ -1997,12 +2249,20 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
 }
 
 fn cmd_serve(ctx: &CliContext, args: &[String]) -> Result<(), String> {
-    let bind = args
-        .iter()
-        .position(|a| a == "--bind")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-        .unwrap_or("127.0.0.1:7420");
+    let mut bind = "127.0.0.1:7420";
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" => {
+                bind = args
+                    .get(i + 1)
+                    .ok_or("--bind requires an address (e.g. 127.0.0.1:7420)")?
+                    .as_str();
+                i += 2;
+            }
+            other => return Err(format!("unknown serve argument '{other}'")),
+        }
+    }
     http_server::serve_forever(ctx.home.clone(), bind, ctx.users.clone(), ctx.pure)
 }
 

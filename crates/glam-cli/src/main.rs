@@ -22,6 +22,7 @@ fn main() -> ExitCode {
     let mut pure = false;
     let mut rest = Vec::new();
 
+    let json_flag = raw.iter().any(|a| a == "--json");
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
@@ -31,7 +32,11 @@ fn main() -> ExitCode {
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --home requires a directory path");
+                let msg = "--home requires a directory path";
+                if json_flag {
+                    println!("{{\"status\":\"error\",\"error\":{}}}", json::escape(msg));
+                }
+                eprintln!("error: {msg}");
                 return ExitCode::FAILURE;
             }
             "-p" | "--project" => {
@@ -40,7 +45,11 @@ fn main() -> ExitCode {
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --project requires an object specifier");
+                let msg = "--project requires an object specifier";
+                if json_flag {
+                    println!("{{\"status\":\"error\",\"error\":{}}}", json::escape(msg));
+                }
+                eprintln!("error: {msg}");
                 return ExitCode::FAILURE;
             }
             "-u" | "--user" => {
@@ -49,7 +58,11 @@ fn main() -> ExitCode {
                     i += 2;
                     continue;
                 }
-                eprintln!("error: --user requires an object specifier");
+                let msg = "--user requires an object specifier";
+                if json_flag {
+                    println!("{{\"status\":\"error\",\"error\":{}}}", json::escape(msg));
+                }
+                eprintln!("error: {msg}");
                 return ExitCode::FAILURE;
             }
             "--pure" | "--no-user" => {
@@ -381,5 +394,333 @@ mod tests {
         assert!(crate::commands::split_shell_words("tx -m \"unterminated").is_err());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audit_d2_http_hardening_and_cli_flag_honesty() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let home = temp_dir("audit_d2_main");
+        let db = GlamDb::open(&home).expect("open");
+        let (c16, c32) = seed_demo_projects(&db).expect("seed");
+        let default_user = vec!["user".to_string()];
+
+        // AUD-079a: `user` profile MUST be hidden consistently across ALL 4 HTTP endpoints!
+        let r_idx = handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/".into(),
+                headers: BTreeMap::new(),
+            },
+            &default_user,
+            false,
+        );
+        let idx_html = String::from_utf8(r_idx.body).unwrap();
+        assert!(
+            !idx_html.contains("/p/user/"),
+            "AUD-079a: `/` index must not expose hidden user profile"
+        );
+        let r_p_user = handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/p/user/head".into(),
+                headers: BTreeMap::new(),
+            },
+            &default_user,
+            false,
+        );
+        assert_eq!(
+            r_p_user.status, 404,
+            "AUD-079a: `/p/user/head` must return 404"
+        );
+        let r_api_user = handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/v1/refs/user/head".into(),
+                headers: BTreeMap::new(),
+            },
+            &default_user,
+            false,
+        );
+        assert_eq!(
+            r_api_user.status, 404,
+            "AUD-079a: `/v1/refs/user/head` must return 404"
+        );
+
+        // AUD-079b: HEAD response MUST emit Content-Length > 0 and ZERO body bytes (RFC 9110)!
+        let r_head = handle_request(
+            &db,
+            &HttpRequest {
+                method: "HEAD".into(),
+                path: "/v1/refs/main/head".into(),
+                headers: BTreeMap::new(),
+            },
+            &default_user,
+            false,
+        );
+        assert_eq!(r_head.status, 200);
+        let mut wire_buf = Vec::new();
+        r_head.write_to(&mut wire_buf).unwrap();
+        let wire_str = String::from_utf8(wire_buf).unwrap();
+        let (hdrs_part, body_part) = wire_str.split_once("\r\n\r\n").unwrap();
+        assert!(hdrs_part.contains("Content-Length: "));
+        assert!(
+            body_part.is_empty(),
+            "AUD-079b: HEAD response must not send body bytes, got {} bytes",
+            body_part.len()
+        );
+
+        // AUD-072: Oversized request line (> 8 KiB) sent over TCP MUST fail cleanly with 414/431!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_home = home.clone();
+        let srv = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = handle_connection(stream, &srv_home, &[String::from("user")], false);
+            }
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let huge_path = format!("/{}", "a".repeat(16 * 1024));
+        let _ = write!(client, "GET {huge_path} HTTP/1.1\r\nHost: x\r\n\r\n");
+        let _ = client.flush();
+        let mut resp_bytes = Vec::new();
+        let _ = client.read_to_end(&mut resp_bytes);
+        let _ = srv.join();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 414") || resp_str.starts_with("HTTP/1.1 431"),
+            "AUD-072: oversized request line must return 414/431, got: {resp_str}"
+        );
+
+        // AUD-080a: CRLF injection in fetch_remote_ref MUST be rejected immediately, and IPv6 URLs parse cleanly!
+        assert_eq!(
+            crate::http_client::parse_http_url("http://[::1]:7420/v1").unwrap(),
+            ("[::1]:7420".to_string(), "/v1".to_string())
+        );
+        assert_eq!(
+            crate::http_client::parse_http_url("http://[::1]").unwrap(),
+            ("[::1]:80".to_string(), String::new())
+        );
+        assert!(
+            fetch_remote_ref("http://127.0.0.1:9", "main", "head\r\nX-Evil: 1", None).is_err(),
+            "AUD-080a: CRLF in path must be rejected"
+        );
+
+        // AUD-080b: Chunked Transfer-Encoding + whitespace-padded JSON MUST decode cleanly!
+        let mock_chunked = TcpListener::bind("127.0.0.1:0").unwrap();
+        let chunk_addr = mock_chunked.local_addr().unwrap();
+        let c16_uri = c16.to_uri_string();
+        let c16_spec_uri = db.get_commit(&c16).unwrap().root_spec.to_uri_string();
+        let mock_srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = mock_chunked.accept() {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 256];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let json_body = format!(
+                    "{{ \"commit\" : \"{c16_uri}\" , \"root_spec\" : \"{c16_spec_uri}\" }}"
+                );
+                let half = json_body.len() / 2;
+                let part1 = &json_body[..half];
+                let part2 = &json_body[half..];
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    part1.len(),
+                    part1,
+                    part2.len(),
+                    part2
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        let chunk_res = fetch_remote_ref(&format!("http://{chunk_addr}"), "main", "head", None)
+            .expect("AUD-080b: chunked + whitespace JSON must succeed");
+        let _ = mock_srv.join();
+        assert!(matches!(
+            chunk_res,
+            RemoteRefStatus::Updated { commit_hash, .. } if commit_hash == c16
+        ));
+
+        // AUD-080c: Truncated Content-Length body MUST be rejected!
+        let mock_trunc = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trunc_addr = mock_trunc.local_addr().unwrap();
+        let trunc_srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = mock_trunc.accept() {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 256];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"commit\":\"short\"}",
+                );
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        assert!(
+            fetch_remote_ref(&format!("http://{trunc_addr}"), "main", "head", None).is_err(),
+            "AUD-080c: truncated Content-Length response must error"
+        );
+        let _ = trunc_srv.join();
+
+        // AUD-077: `glam tx -e <sexpr> --into wip/d2_tx -m "d2 msg"` MUST honor trailing flags!
+        let ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+        dispatch(&ctx, &["draft".into(), "open".into(), "d2_tx".into()]).unwrap();
+        let head_before = db.get_ref("main", "head").unwrap().unwrap().commit_hash;
+        dispatch(
+            &ctx,
+            &[
+                "tx".into(),
+                "-e".into(),
+                "(:tx (:introduce d2_flag_ok : :U64 = 77))".into(),
+                "--into".into(),
+                "wip/d2_tx".into(),
+                "-m".into(),
+                "d2 trailing flag msg".into(),
+            ],
+        )
+        .expect("AUD-077: tx -e with trailing --into and -m");
+        assert_eq!(
+            db.get_ref("main", "head").unwrap().unwrap().commit_hash,
+            head_before,
+            "AUD-077: tx -e --into wip/d2_tx must NOT modify main/head"
+        );
+        let draft_h = db
+            .get_ref("main", "wip/d2_tx")
+            .unwrap()
+            .unwrap()
+            .commit_hash;
+        assert_eq!(
+            db.get_commit(&draft_h).unwrap().message,
+            "d2 trailing flag msg"
+        );
+
+        // AUD-078a: `cache clear --only` (missing arg) MUST error and NOT wipe caches!
+        let stats_before = db.cache_stats().unwrap();
+        assert!(stats_before.typecheck_facts.entries > 0);
+        assert!(
+            dispatch(&ctx, &["cache".into(), "clear".into(), "--only".into()]).is_err(),
+            "AUD-078a: `cache clear --only` with missing category must error"
+        );
+        assert!(
+            dispatch(
+                &ctx,
+                &[
+                    "cache".into(),
+                    "clear".into(),
+                    "--only".into(),
+                    "bogus".into()
+                ]
+            )
+            .is_err(),
+            "AUD-078a: `cache clear --only bogus` must reject unknown category"
+        );
+        assert_eq!(
+            db.cache_stats().unwrap().typecheck_facts.entries,
+            stats_before.typecheck_facts.entries,
+            "AUD-078a: failed `cache clear --only` must NOT wipe existing caches"
+        );
+
+        // AUD-078c: flag-before-ref in `export` MUST export `align-32` (not `head`), and unknown flags MUST fail!
+        let exp_path = home.join("align32.glam");
+        dispatch(
+            &ctx,
+            &[
+                "export".into(),
+                "-o".into(),
+                exp_path.to_string_lossy().into_owned(),
+                "align-32".into(),
+            ],
+        )
+        .expect("export -o <file> align-32");
+        let exp_bytes = std::fs::read(&exp_path).unwrap();
+        let home_imp = temp_dir("audit_d2_imp");
+        let db_imp = GlamDb::open(&home_imp).unwrap();
+        let imp_sum = db_imp
+            .import_bundle(
+                &exp_bytes,
+                Some(("imp32", "head")),
+                &ProofImportMode::VerifyEager,
+            )
+            .unwrap();
+        assert_eq!(
+            imp_sum.last_commit.as_ref(),
+            Some(&c32),
+            "AUD-078c: `export -o file align-32` must export align-32, not main/head"
+        );
+        assert!(
+            dispatch(&ctx, &["check".into(), "--bogus-flag".into()]).is_err(),
+            "AUD-078c: unknown flags must be rejected"
+        );
+
+        // AUD-078d: malformed `-u` inline S-expr MUST NOT be silently swallowed by `glam view`!
+        let bad_u_ctx = CliContext {
+            users: vec!["glam:((unterminated".into()],
+            ..ctx.clone()
+        };
+        assert!(
+            dispatch(&bad_u_ctx, &["view".into()]).is_err(),
+            "AUD-078d: syntax error in -u specifier must surface cleanly"
+        );
+
+        // AUD-078b: `pull <url> <hash> --as pulled_hash/head` MUST bind local ref!
+        let pull_srv_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pull_addr = pull_srv_l.local_addr().unwrap();
+        let pull_srv_home = home.clone();
+        let _pull_srv = thread::spawn(move || {
+            for stream in pull_srv_l.incoming().flatten() {
+                let h = pull_srv_home.clone();
+                let _ = handle_connection(stream, &h, &[String::from("user")], false);
+            }
+        });
+        let pull_dst_home = temp_dir("audit_d2_pull_hash");
+        let pull_ctx = CliContext {
+            home: pull_dst_home.clone(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+        dispatch(
+            &pull_ctx,
+            &[
+                "pull".into(),
+                format!("http://{pull_addr}"),
+                c16.to_uri_string(),
+                "--as".into(),
+                "pulled_hash/head".into(),
+            ],
+        )
+        .expect("AUD-078b: pull by hash with --as");
+        let pull_db = GlamDb::open(&pull_dst_home).unwrap();
+        let bound = pull_db
+            .get_ref("pulled_hash", "head")
+            .unwrap()
+            .expect("AUD-078b: `pull <url> <hash> --as pulled_hash/head` MUST create local ref");
+        assert_eq!(bound.commit_hash, c16);
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&home_imp);
+        let _ = std::fs::remove_dir_all(&pull_dst_home);
     }
 }
