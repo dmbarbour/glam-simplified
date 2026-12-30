@@ -24,7 +24,7 @@ One QTT type system governs two cleanly distinguished runtime layouts:
 1. **Unboxed / GPU-Native Tier (`IsFlat` erased witness):**
    - Fixed-width scalars (`Bool`, `U8`..`U64`, `I8`..`I64`; future NaN-free `F32`/`F64`).
    - Flat records/structs and non-recursive tagged unions (`enum`) over `Flat` fields (fixed stride, zero pointers).
-   - Contiguous length-indexed arrays (`Array n T` where `IsFlat T`) and `Bytes` slices.
+   - Contiguous length-indexed arrays (`Array n T` where `IsFlat T`) and `Bytes` slices. Currently backed by per-scalar `ArrayBuf` fast paths; planned unification into a safe `#![forbid(unsafe_code)]` packed little-endian `FlatSlab` byte-codec covering all `IsFlat` scalars, flat structs, flat enums, and nested fixed arrays is detailed in [`docs/plans/FlatSlabArrayBuf-2026-12-30.md`](plans/FlatSlabArrayBuf-2026-12-30.md).
    - GPU/JIT kernels simply require `(~pf : (:IsFlat ~T))` on boundary types and forbid heap allocation inside kernel bodies.
 2. **Symbolic / Recursive Tier (Conventional `data` ADTs):**
    - User-defined inductive datatypes (`Option`, `Either`, `List`, `SymExpr`, `Pred`, `Dir`, ASTs) with strict positivity and pattern matching.
@@ -42,9 +42,9 @@ One QTT type system governs two cleanly distinguished runtime layouts:
 Rather than relying solely on coarse full-container `decode (encode x) == x` codecs, accelerated representations are modeled as **extensible open objects** (generalizing into composable view-based data access) carrying:
 - An **erased (`0`) abstraction function** `~abs : Rep -> Spec` (plus optional erased invariant `~inv : Rep -> :Prop`).
 - **Representation-level observations and updates**, each backed by a `0`-erased commuting proof:
-  - **SoA (`{ op: Array n U8, rd: Array n Reg5, imm: Array n SInt12 }` refining `Array n Insn`):** item-level `get_item`/`set_item` (`get_item rep i == (abs rep)[i]`) *and* coalesced column-level `get_col`/`map_col` ops with zero full-array conversion.
-  - **Bit-packed machine words (`U32` refining `ITypeRec`):** field getters/setters proved against `abs`.
-  - **Non-bijective structures (`BlobRope`, finger-tree ropes, hash maps, bitsets):** `abs (op r1 r2) == spec_op (abs r1) (abs r2)` even when multiple internal trees represent the same logical value.
+  - **SoA (`{ op: Array n U8, rd: Array n Reg5, imm: Array n SInt12 }` refining `Array n Insn`):** item-level `get_item`/`set_item` (`get_item rep i == (abs rep)[i]`) *and* coalesced column-level `get_col`/`map_col` ops with zero full-array conversion (validated across AoS, SoA, and bit-packed views in [`stdlib/refines_view_stress.glam`](../stdlib/refines_view_stress.glam)).
+  - **Bit-packed machine words (`U32` refining `ITypeRec`):** field getters/setters proved against `abs` (validated in [`stdlib/rv64_codecs.glam`](../stdlib/rv64_codecs.glam) and [`stdlib/refines_view_stress.glam`](../stdlib/refines_view_stress.glam)).
+  - **Non-bijective structures (`BlobRope`, finger-tree ropes, hash maps, bitsets):** `abs (op r1 r2) == spec_op (abs r1) (abs r2)` even when multiple internal trees represent the same logical value (validated with verified `O(log N)` lazy slicing in [`stdlib/blob_rope_stress.glam`](../stdlib/blob_rope_stress.glam)).
 - Bijective `Codec A B` (`encode`/`decode`/roundtrip) is simply the special case where `abs = decode`.
 - Downstream users can `extend` any representation object with new fused GPU/SIMD column operations simply by supplying their `0`-erased correspondence proof.
 
@@ -77,5 +77,14 @@ These components are intentionally kept small in Phase 1 and designed as additiv
 - **Additive future extensions:** Full `O(1)`-stack evaluator TCO + accumulator-passing structural `:rec`, well-founded `<` recursion, mutual SCC recursion, `segmented_scan`, `radix_sort`, `BitArray`.
 
 ### Codata & Lazy Data Thunks
-- **Productive codata via defunctionalized coalgebras:** `CoIter F = ∃ (S : Type). (S × (S -> F S))`. Guarantees observation progress without adding a syntactic guardedness checker to `glam-kernel`, and unboxes cleanly when `IsFlat S`.
-- **First-order `Lazy A` handles:** Represented internally as memoized CAS demand descriptors `(SpecHash, SlotPath, ArgsData)` forcing to `A` on demand (powering lazy Merkle `Dir` trees, `BlobRope` chunks, and surgical whole-system extraction). Internal scheduling/streaming remains encapsulated and freely evolvable.
+- **Productive codata via defunctionalized coalgebras:** `CoIter F = ∃ (S : Type). (S × (S -> F S))`. Guarantees observation progress without adding a syntactic guardedness checker to `glam-kernel`, and unboxes cleanly when `IsFlat S` (validated in [`stdlib/codata_lazy_dir_stress.glam`](../stdlib/codata_lazy_dir_stress.glam)).
+- **First-order `Lazy A` handles:** Represented internally as memoized CAS demand descriptors `(SpecHash, SlotPath, ArgsData)` forcing to `A` on demand (powering 10k-entry lazy Merkle `Dir` trees in [`stdlib/codata_lazy_dir_stress.glam`](../stdlib/codata_lazy_dir_stress.glam), `BlobRope` chunks, and surgical `glam extract --entry` extraction). Internal scheduling/streaming remains encapsulated and freely evolvable.
+
+---
+
+## 3. Rationale & Revisit Triggers
+
+Decisions in this document are revisable engineering commitments, not immutable laws:
+- **Second-class runtime functions (no escaping closures):** Revisit only if a major pure-`glam` library cannot be expressed cleanly via defunctionalized coalgebras + open-object methods + second-class trait bundles without severe boilerplate.
+- **No GC / fine-grained RC (unique slabs + scoped/ping-pong bump arenas, validated in [`stdlib/speculate_crdt_stress.glam`](../stdlib/speculate_crdt_stress.glam)):** Revisit if real 100k+-slot whole-system workloads exhibit excessive arena evacuation copying or cross-scope DAG sharing where hash-consing or region inference outperforms bump-arena copying.
+- **NaN-free floating point:** Revisit if a concrete target domain requires preserving IEEE-754 quiet/signaling NaN payloads as first-class numeric values rather than out-of-band validity bitmasks or `U32`/`U64` bit patterns.

@@ -15,7 +15,7 @@ Every crate stays narrow, independently testable, and free of cyclic dependencie
 | Layer | Crate | Responsibility | Notes |
 |---|---|---|---|
 | **0** | `glam-hash` | BLAKE3-256 content addressing, crypto-agile `CasEnvelope` (`HashAlg` + `RefIdx(u32)`), typed hashes & canonical wire encoding | Zero third-party deps |
-| **1** | `glam-kernel` | Tiny QTT (`0`/`1`/`ω`) core AST, multiplicity checker, dependent type checker, strict `Prop` irrelevance, second-class function & `IsFlat` enforcement | Target `<= 2,500` LOC (currently `2,308`), zero IO, zero third-party deps; clean 1-to-1 mirror target for future Lean 4 verification |
+| **1** | `glam-kernel` | Tiny QTT (`0`/`1`/`ω`) core AST, multiplicity checker, dependent type checker, strict `Prop` irrelevance, second-class function & `IsFlat` enforcement | Target `<= 2,500` LOC (currently `2,496`), zero IO, zero third-party deps; clean 1-to-1 mirror target for future Lean 4 verification |
 | **2** | `glam-obj` | Unified open prefix-objects (`SpecNode`), greedy `PathMap` / split `EdgeMap`, `LateBound` inheritance with strict relative `depth` (`^`), C3 MRO, **7-form conflict lattice** (incl. `remove`/`remove-tree`), cooperative `prior`, open `:data`/`:struct` schemas + `:with`, context-free QTT-sigil S-expr parser/printer, `InterfaceHash`/`ImplHash` incremental cache | Pure library; zero IO, zero third-party deps |
 | **3** | `glam-eval` | Erased multicore `ObjectEvaluator` (`0`-erasure, parallel Blelloch `array_scan`/`reduce`/`tabulate`/`map`, linear in-place `array_set`), `LinearBuilder<Monoid>` with disjoint `split`, `WriteOncePool`/`ArgMin` CRDTs, lazy Merkle `BlobRope`/`Dir`, RV64I/RVC relaxation | Zero third-party deps; zero custom GC |
 | **4** | `glam-verify` | `QF_ABV` Hoare VC collector (`VCSet`), name-based typed `VCList` decoder (`vc_value.rs`), zero-dep Ackermannizer + Tseitin bit-blaster, linear-time LRAT checker (`lrat.rs`), deterministic parallel `ArgMin` superopt (`search.rs`), timeout-guarded law mutation checker | Zero third-party deps; `#![forbid(unsafe_code)]` |
@@ -31,7 +31,8 @@ Guardrails are concrete, measured budgets configured in [`guardrails.toml`](../g
 
 ### A. Development Gates & Compilation Latency
 - **Single-crate inner loop (`cargo test -p <crate>` after a 1-line edit)**: target **`<= 3 s`** (hard cap **`<= 8 s`**).
-- **Full workspace fast gate (`fmt + clippy + unit tests`)**: target **`<= 15 s`** warm (hard cap **`<= 30 s`**).
+- **Full workspace fast gate (`./scripts/check.sh`: `fmt + clippy + parallel non-stress tests`)**: target **`<= 15 s`** warm (hard cap **`<= 30 s`**). [`scripts/run_tests.py`](../scripts/run_tests.py) compiles all non-stress test targets in one `cargo test --no-run` pass and executes the resulting test binaries in parallel.
+- **Cone-of-effect stress gating**: Heavy proof/type/external-solver suites declared under `[[stress_tests]]` in [`guardrails.toml`](../guardrails.toml) are compiled and run concurrently only when files in their declared source cone have changed since their last recorded pass in `results/metrics.sqlite` (pass `--all-stress` to force all; bare `cargo test` always runs everything).
 - **No monolithic test target**: Keep tests partitioned per crate; never accumulate thousands of tests in one root compilation unit.
 - **No silent hangs**: Every unit test and every law-mutation run executes under a strict hard timeout (default `<= 5 s` per test, `<= 1 s` per mutant).
 
