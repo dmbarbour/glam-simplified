@@ -124,3 +124,21 @@ cone = [
   "stdlib/logic.glam",
   "stdlib/units_stress.glam",
 ]
+
+[[stress_tests]]
+name = "stress_test_5_ranged_integers_and_fin"
+package = "glam-cli"
+target = "ranged_int_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/ranged_int_stress.rs",
+  "stdlib/logic.glam",
+  "stdlib/ranged_int_stress.glam",
+]

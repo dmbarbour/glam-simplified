@@ -10,7 +10,7 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 
 | Token Form | Namespace / Semantics | Shadowing Rule |
 |---|---|---|
-| `:name` | Builtin keyword, type, or `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:with`, `:U64`, `:add.u64`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:tx`) | Reserved (future builtins can never collide with user slots) |
+| `:name` | Builtin keyword, type, or `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:with`, `:alias`, `:auto`, `:_`, `:U64`, `:add.u64`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:tx`) | Reserved (future builtins can never collide with user slots) |
 | `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)** | **Shadowing forbidden** |
 | `!name` | Local variable, **linear (`1` / `Usage::One`)** | **Shadowing allowed** — ergonomic linear cursor rebinding (`!c` → `!c`); QTT guarantees the outer `!c` must be consumed by the RHS (zero silent leaks) |
 | `~name` | Local variable, **erased (`0` / `Usage::Zero`)** (types / proofs) | **Shadowing forbidden** |

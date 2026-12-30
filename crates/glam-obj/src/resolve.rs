@@ -212,9 +212,9 @@ type TypedFieldsWithDeps = (Vec<(Usage, Term)>, Vec<ReadDep>);
 
 /// Fully resolved open `:data` schema metadata used during Phase 5 lowering.
 #[derive(Clone, Debug)]
-struct ResolvedDataInfo {
-    params: Vec<(Usage, Term)>,
-    ctors: Vec<CtorDecl>,
+pub(crate) struct ResolvedDataInfo {
+    pub(crate) params: Vec<(Usage, Term)>,
+    pub(crate) ctors: Vec<CtorDecl>,
     ctor_index: BTreeMap<String, usize>,
 }
 
@@ -376,9 +376,27 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         lowered_abstracts.insert(p, lower_term(&ct, &lowered_data, &lowered_structs)?);
     }
 
+    // Identify all concrete type-alias slots (`:Type u` or `Pi(..., :Type u)`) so references
+    // automatically upgrade `ReadDep::Interface` -> `ReadDep::Impl` and unfold transparently!
+    let type_aliases: BTreeSet<SlotPath> = resolved_terms
+        .iter()
+        .filter(|(_, pt)| crate::infer::is_type_alias_contract(&pt.contract))
+        .map(|(p, _)| p.clone())
+        .collect();
+
+    // Precompute lowered contracts of all abstract and term slots so callers referencing
+    // a slot whose contract mentions a type alias automatically pull in `ReadDep::Impl(alias)`.
+    let mut lowered_contracts: BTreeMap<SlotPath, Term> = lowered_abstracts.clone();
+    for (p, pt) in &resolved_terms {
+        lowered_contracts.insert(
+            p.clone(),
+            lower_term(&pt.contract, &lowered_data, &lowered_structs)?,
+        );
+    }
+
     let mut lowered_terms: BTreeMap<SlotPath, PendingTermSlot> = BTreeMap::new();
     for (p, mut pt) in resolved_terms {
-        pt.contract = lower_term(&pt.contract, &lowered_data, &lowered_structs)?;
+        pt.contract = lowered_contracts[&p].clone();
         for layer in &mut pt.layers {
             layer.contract = lower_term(&layer.contract, &lowered_data, &lowered_structs)?;
             layer.term = lower_term(&layer.term, &lowered_data, &lowered_structs)?;
@@ -395,8 +413,56 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     && !lowered_structs.contains_key(dp)
                 {
                     norm_deps.push(d.with_depth_and_path(0, parent));
+                } else if let ReadDep::Interface {
+                    depth,
+                    path: ref ip,
+                } = *d
+                    && type_aliases.contains(ip)
+                {
+                    norm_deps.push(ReadDep::Impl {
+                        depth,
+                        path: ip.clone(),
+                    });
                 } else {
                     norm_deps.push(d.clone());
+                }
+            }
+            // Also pull in any type aliases exposed by lowering `:struct` / `:data` schemas
+            // into `layer.contract` / `layer.term`, OR mentioned in any referenced slot's contract!
+            let mut mentioned = BTreeSet::new();
+            crate::infer::collect_term_globals(&layer.contract, &mut mentioned);
+            crate::infer::collect_term_globals(&layer.term, &mut mentioned);
+            for d in &norm_deps {
+                if let Some(dep_ct) = lowered_contracts.get(d.path()) {
+                    crate::infer::collect_term_globals(dep_ct, &mut mentioned);
+                }
+            }
+            for g in mentioned {
+                let gsp = SlotPath::from_dotted(&g);
+                if type_aliases.contains(&gsp) {
+                    norm_deps.push(ReadDep::Impl {
+                        depth: 0,
+                        path: gsp,
+                    });
+                } else if let Some(dinfo) = lowered_data.get(&gsp) {
+                    let mut dglobals = BTreeSet::new();
+                    for (_, pty) in &dinfo.params {
+                        crate::infer::collect_term_globals(pty, &mut dglobals);
+                    }
+                    for c in &dinfo.ctors {
+                        for (_, fty) in &c.fields {
+                            crate::infer::collect_term_globals(fty, &mut dglobals);
+                        }
+                    }
+                    for dg in dglobals {
+                        let dgsp = SlotPath::from_dotted(&dg);
+                        if type_aliases.contains(&dgsp) {
+                            norm_deps.push(ReadDep::Impl {
+                                depth: 0,
+                                path: dgsp,
+                            });
+                        }
+                    }
                 }
             }
             norm_deps.sort();
@@ -405,6 +471,14 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         }
         lowered_terms.insert(p, pt);
     }
+
+    // Phase 5.5: Synthesize erased implicit arguments (`:_`, `(:auto ...)`, omitted `:ctor` type-args).
+    crate::infer::synthesize_object_implicits(
+        &mut lowered_terms,
+        &lowered_abstracts,
+        &lowered_data,
+        &type_aliases,
+    )?;
 
     // Phase 6: Compute two-part hashes (`InterfaceHash`, `ImplHash`) & assemble `ResolvedObject`.
     let mut iface_hashes: BTreeMap<SlotPath, InterfaceHash> = BTreeMap::new();
@@ -1814,17 +1888,17 @@ fn remount_local_deps(
 // Phase 3: 7-Form Conflict Lattice Resolution (Symmetric `Remove` + Re-Introduce!)
 // ============================================================================
 
-struct PendingLayer {
+pub(crate) struct PendingLayer {
     source_spec: SpecHash,
-    contract: Term,
-    term: Term,
-    deps: Vec<ReadDep>,
-    uses_prior: bool,
+    pub(crate) contract: Term,
+    pub(crate) term: Term,
+    pub(crate) deps: Vec<ReadDep>,
+    pub(crate) uses_prior: bool,
 }
 
-struct PendingTermSlot {
-    contract: Term,
-    layers: Vec<PendingLayer>,
+pub(crate) struct PendingTermSlot {
+    pub(crate) contract: Term,
+    pub(crate) layers: Vec<PendingLayer>,
     contract_replaced: bool,
 }
 

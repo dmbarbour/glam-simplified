@@ -2,15 +2,30 @@
 ; Inherits `std/logic` (`stdlib/logic.glam`).
 ;
 ; Encodes a 4-dimensional abelian exponent vector `(Bytes, Words, Cycles, Insns)` strictly
-; as QTT `0`-erased (`~`) `I32` parameters on open `:data Qty`. All dimension checking happens
-; statically in `glam-kernel` via `O(1)` `whnf` exponent folding and erases completely at runtime!
+; as QTT `0`-erased (`~`) `I32` parameters on open `:data Qty`. Demonstrates:
+; - Transparent `:alias` dimensional types (`Bytes`, `Words`, `Cycles`, `Insns`, `Scalar`, ...),
+; - Erased implicit-argument synthesis via `(:auto ...)` and `:_` (zero manual exponent passing),
+; - Sound symbolic Abelian-group normalization in `glam-kernel::def_eq` (`~b - ~b == 0i32`,
+;   `0i32 + ~b == ~b`, `~b1 + ~b2 == ~b2 + ~b1`, `(~b1 + ~b2) - ~b2 == ~b1`),
+; - Complete QTT `0`-erasure at runtime (`Qty#0(1 fields)`).
 (:tx (:author "glam-stdlib")
-     (:message "Author QTT 0-erased Units-of-Measure multi-function arithmetic stressor")
+     (:message "Author QTT 0-erased Units-of-Measure stressor with :alias, :auto, and abelian exponents")
 
   ; Open parameterized quantity: 4 erased (`~`) signed dimension exponents + 1 unboxed `U64` payload!
   ; Exponents: (~b : Bytes) (~w : Words) (~c : Cycles) (~k : Insns)
   (:data Qty ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
     (MkQty ($ :U64)))
+
+  ; Transparent dimensional type aliases (unfold automatically in `whnf`!)
+  (:alias Scalar        = (:Data Qty 0i32 0i32 0i32 0i32))
+  (:alias Bytes         = (:Data Qty 1i32 0i32 0i32 0i32))
+  (:alias Words         = (:Data Qty 0i32 1i32 0i32 0i32))
+  (:alias Cycles        = (:Data Qty 0i32 0i32 1i32 0i32))
+  (:alias Insns         = (:Data Qty 0i32 0i32 0i32 1i32))
+  (:alias BytesPerWord  = (:Data Qty 1i32 -1i32 0i32 0i32))
+  (:alias BytesPerInsn  = (:Data Qty 1i32 0i32 0i32 -1i32))
+  (:alias BytesPerCycle = (:Data Qty 1i32 0i32 -1i32 0i32))
+  (:alias CyclesPerInsn = (:Data Qty 0i32 0i32 1i32 -1i32))
 
   ; Polymorphic dimensional algebra inside prefix-object `uom`
   (:extend uom
@@ -18,7 +33,7 @@
       (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
         (:-> ($ :U64) (:Data ^Qty ~b ~w ~c ~k))) =
       (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32) ($v : :U64))
-        (:ctor ^Qty.MkQty (:type-args ~b ~w ~c ~k) $v)))
+        (:ctor ^Qty.MkQty $v)))
 
     (:introduce raw :
       (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
@@ -37,7 +52,7 @@
           (:arm MkQty ($vx)
             (:match $y ^Qty (:Data ^Qty ~b ~w ~c ~k)
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty (:type-args ~b ~w ~c ~k) (:add.u64 $vx $vy))))))))
+                (:ctor ^Qty.MkQty (:add.u64 $vx $vy))))))))
 
     (:introduce sub :
       (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
@@ -48,7 +63,7 @@
           (:arm MkQty ($vx)
             (:match $y ^Qty (:Data ^Qty ~b ~w ~c ~k)
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty (:type-args ~b ~w ~c ~k) (:sub.u64 $vx $vy))))))))
+                (:ctor ^Qty.MkQty (:sub.u64 $vx $vy))))))))
 
     ; Dimension-combining multiplication: adds all 4 erased exponents!
     (:introduce mul :
@@ -64,9 +79,7 @@
           (:arm MkQty ($vx)
             (:match $y ^Qty (:Data ^Qty (:add.i32 ~b1 ~b2) (:add.i32 ~w1 ~w2) (:add.i32 ~c1 ~c2) (:add.i32 ~k1 ~k2))
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty
-                  (:type-args (:add.i32 ~b1 ~b2) (:add.i32 ~w1 ~w2) (:add.i32 ~c1 ~c2) (:add.i32 ~k1 ~k2))
-                  (:mul.u64 $vx $vy))))))))
+                (:ctor ^Qty.MkQty (:mul.u64 $vx $vy))))))))
 
     ; Dimension-combining division: subtracts all 4 erased exponents!
     (:introduce div :
@@ -82,129 +95,132 @@
           (:arm MkQty ($vx)
             (:match $y ^Qty (:Data ^Qty (:sub.i32 ~b1 ~b2) (:sub.i32 ~w1 ~w2) (:sub.i32 ~c1 ~c2) (:sub.i32 ~k1 ~k2))
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty
-                  (:type-args (:sub.i32 ~b1 ~b2) (:sub.i32 ~w1 ~w2) (:sub.i32 ~c1 ~c2) (:sub.i32 ~k1 ~k2))
-                  (:div.u64 $vx $vy))))))))
+                (:ctor ^Qty.MkQty (:div.u64 $vx $vy))))))))
 
-    ; Polymorphic dimension-preserving helpers (`double` composes `add`; `scale` scales by dimensionless Scalar)
+    ; Polymorphic dimension-preserving & symbolic Abelian-group helpers!
     (:introduce double :
       (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
         (:-> ($ (:Data ^Qty ~b ~w ~c ~k)) (:Data ^Qty ~b ~w ~c ~k))) =
       (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32) ($x : (:Data ^Qty ~b ~w ~c ~k)))
-        (add ~b ~w ~c ~k $x $x)))
+        (:auto add $x $x)))
 
+    ; Symbolic identity `0i32 + ~b == ~b` proven directly by `glam-kernel` Abelian `def_eq`!
     (:introduce scale :
       (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
-        (:-> ($ (:Data ^Qty 0i32 0i32 0i32 0i32)) ($ (:Data ^Qty ~b ~w ~c ~k)) (:Data ^Qty ~b ~w ~c ~k))) =
+        (:-> ($ ^Scalar) ($ (:Data ^Qty ~b ~w ~c ~k)) (:Data ^Qty ~b ~w ~c ~k))) =
       (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32)
-             ($s : (:Data ^Qty 0i32 0i32 0i32 0i32)) ($x : (:Data ^Qty ~b ~w ~c ~k)))
-        (:match $s ^Qty (:Data ^Qty ~b ~w ~c ~k)
-          (:arm MkQty ($vs)
-            (:match $x ^Qty (:Data ^Qty ~b ~w ~c ~k)
-              (:arm MkQty ($vx)
-                (:ctor ^Qty.MkQty (:type-args ~b ~w ~c ~k) (:mul.u64 $vs $vx)))))))))
+             ($s : ^Scalar) ($x : (:Data ^Qty ~b ~w ~c ~k)))
+        (:auto mul $s $x)))
+
+    ; Symbolic cancellation `~b - ~b == 0i32` -> dimensionless `^Scalar`!
+    (:introduce sym_ratio :
+      (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
+        (:-> ($ (:Data ^Qty ~b ~w ~c ~k)) ($ (:Data ^Qty ~b ~w ~c ~k)) ^Scalar)) =
+      (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32)
+             ($x : (:Data ^Qty ~b ~w ~c ~k)) ($y : (:Data ^Qty ~b ~w ~c ~k)))
+        (:auto div $x $y)))
+
+    ; Symbolic commutativity `~b1 + ~b2 == ~b2 + ~b1`!
+    (:introduce sym_mul_comm :
+      (:pi ((~b1 : :I32) (~w1 : :I32) (~c1 : :I32) (~k1 : :I32)
+            (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32))
+        (:-> ($ (:Data ^Qty ~b1 ~w1 ~c1 ~k1))
+             ($ (:Data ^Qty ~b2 ~w2 ~c2 ~k2))
+             (:Data ^Qty (:add.i32 ~b2 ~b1) (:add.i32 ~w2 ~w1) (:add.i32 ~c2 ~c1) (:add.i32 ~k2 ~k1)))) =
+      (:lam ((~b1 : :I32) (~w1 : :I32) (~c1 : :I32) (~k1 : :I32)
+             (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32)
+             ($x : (:Data ^Qty ~b1 ~w1 ~c1 ~k1)) ($y : (:Data ^Qty ~b2 ~w2 ~c2 ~k2)))
+        (:auto mul $x $y)))
+
+    ; Symbolic roundtrip `(~b1 + ~b2) - ~b2 == ~b1`!
+    (:introduce sym_mul_div_cancel :
+      (:pi ((~b1 : :I32) (~w1 : :I32) (~c1 : :I32) (~k1 : :I32)
+            (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32))
+        (:-> ($ (:Data ^Qty ~b1 ~w1 ~c1 ~k1))
+             ($ (:Data ^Qty ~b2 ~w2 ~c2 ~k2))
+             (:Data ^Qty ~b1 ~w1 ~c1 ~k1))) =
+      (:lam ((~b1 : :I32) (~w1 : :I32) (~c1 : :I32) (~k1 : :I32)
+             (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32)
+             ($x : (:Data ^Qty ~b1 ~w1 ~c1 ~k1)) ($y : (:Data ^Qty ~b2 ~w2 ~c2 ~k2)))
+        (:auto div (:auto mul $x $y) $y))))
 
   ; Configurable target hardware parameters (1-slot downstream overrides, e.g. RV64I -> RV32I!)
   (:extend hw
-    (:introduce bytes_per_word : (:Data ^Qty 1i32 -1i32 0i32 0i32) =
-      (^uom.mk 1i32 -1i32 0i32 0i32 8))
-    (:introduce bytes_per_insn : (:Data ^Qty 1i32 0i32 0i32 -1i32) =
-      (^uom.mk 1i32 0i32 0i32 -1i32 4))
-    (:introduce bus_bw : (:Data ^Qty 1i32 0i32 -1i32 0i32) =
-      (^uom.mk 1i32 0i32 -1i32 0i32 16))
-    (:introduce cpi : (:Data ^Qty 0i32 0i32 1i32 -1i32) =
-      (^uom.mk 0i32 0i32 1i32 -1i32 2))
-    (:introduce prologue_cost : (:Data ^Qty 0i32 0i32 1i32 0i32) =
-      (^uom.mk 0i32 0i32 1i32 0i32 6)))
+    (:introduce bytes_per_word : ^BytesPerWord  = (:auto ^uom.mk 8))
+    (:introduce bytes_per_insn : ^BytesPerInsn  = (:auto ^uom.mk 4))
+    (:introduce bus_bw         : ^BytesPerCycle = (:auto ^uom.mk 16))
+    (:introduce cpi            : ^CyclesPerInsn = (:auto ^uom.mk 2))
+    (:introduce prologue_cost  : ^Cycles        = (:auto ^uom.mk 6)))
 
-  ; Multi-function dimensional computation pipeline
+  ; Multi-function dimensional computation pipeline (zero explicit exponent boilerplate!)
   (:extend calc
-    ; Words * (Bytes/Word) => Bytes  [(0,1,0,0) + (1,-1,0,0) = (1,0,0,0)]
-    (:introduce words_to_bytes : (:-> ($ (:Data ^Qty 0i32 1i32 0i32 0i32)) (:Data ^Qty 1i32 0i32 0i32 0i32)) =
-      (:lam ($w : (:Data ^Qty 0i32 1i32 0i32 0i32))
-        (^uom.mul 0i32 1i32 0i32 0i32 1i32 -1i32 0i32 0i32 $w ^hw.bytes_per_word)))
+    ; Words * (Bytes/Word) => Bytes
+    (:introduce words_to_bytes : (:-> ($ ^Words) ^Bytes) =
+      (:lam ($w : ^Words)
+        (:auto ^uom.mul $w ^hw.bytes_per_word)))
 
     ; Spilled register words (converted to Bytes) + local stack buffer Bytes => Bytes
-    (:introduce frame_bytes :
-      (:-> ($ (:Data ^Qty 0i32 1i32 0i32 0i32)) ($ (:Data ^Qty 1i32 0i32 0i32 0i32)) (:Data ^Qty 1i32 0i32 0i32 0i32)) =
-      (:lam (($spills : (:Data ^Qty 0i32 1i32 0i32 0i32)) ($local_buf : (:Data ^Qty 1i32 0i32 0i32 0i32)))
-        (^uom.add 1i32 0i32 0i32 0i32 (words_to_bytes $spills) $local_buf)))
+    (:introduce frame_bytes : (:-> ($ ^Words) ($ ^Bytes) ^Bytes) =
+      (:lam (($spills : ^Words) ($local_buf : ^Bytes))
+        (:auto ^uom.add (words_to_bytes $spills) $local_buf)))
 
-    ; Insns * (Bytes/Insn) => Bytes  [(0,0,0,1) + (1,0,0,-1) = (1,0,0,0)]
-    (:introduce code_bytes : (:-> ($ (:Data ^Qty 0i32 0i32 0i32 1i32)) (:Data ^Qty 1i32 0i32 0i32 0i32)) =
-      (:lam ($n : (:Data ^Qty 0i32 0i32 0i32 1i32))
-        (^uom.mul 0i32 0i32 0i32 1i32 1i32 0i32 0i32 -1i32 $n ^hw.bytes_per_insn)))
+    ; Insns * (Bytes/Insn) => Bytes
+    (:introduce code_bytes : (:-> ($ ^Insns) ^Bytes) =
+      (:lam ($n : ^Insns)
+        (:auto ^uom.mul $n ^hw.bytes_per_insn)))
 
     ; Total memory footprint: frame_bytes + code_bytes => Bytes
-    (:introduce total_footprint :
-      (:-> ($ (:Data ^Qty 0i32 1i32 0i32 0i32))
-           ($ (:Data ^Qty 1i32 0i32 0i32 0i32))
-           ($ (:Data ^Qty 0i32 0i32 0i32 1i32))
-           (:Data ^Qty 1i32 0i32 0i32 0i32)) =
-      (:lam (($spills : (:Data ^Qty 0i32 1i32 0i32 0i32))
-             ($local_buf : (:Data ^Qty 1i32 0i32 0i32 0i32))
-             ($insns : (:Data ^Qty 0i32 0i32 0i32 1i32)))
-        (^uom.add 1i32 0i32 0i32 0i32 (frame_bytes $spills $local_buf) (code_bytes $insns))))
+    (:introduce total_footprint : (:-> ($ ^Words) ($ ^Bytes) ($ ^Insns) ^Bytes) =
+      (:lam (($spills : ^Words) ($local_buf : ^Bytes) ($insns : ^Insns))
+        (:auto ^uom.add (frame_bytes $spills $local_buf) (code_bytes $insns))))
 
-    ; Bytes / (Bytes/Cycle) => Cycles  [(1,0,0,0) - (1,0,-1,0) = (0,0,1,0)]
-    (:introduce fetch_cycles : (:-> ($ (:Data ^Qty 1i32 0i32 0i32 0i32)) (:Data ^Qty 0i32 0i32 1i32 0i32)) =
-      (:lam ($payload : (:Data ^Qty 1i32 0i32 0i32 0i32))
-        (^uom.div 1i32 0i32 0i32 0i32 1i32 0i32 -1i32 0i32 $payload ^hw.bus_bw)))
+    ; Bytes / (Bytes/Cycle) => Cycles
+    (:introduce fetch_cycles : (:-> ($ ^Bytes) ^Cycles) =
+      (:lam ($payload : ^Bytes)
+        (:auto ^uom.div $payload ^hw.bus_bw)))
 
-    ; Insns * (Cycles/Insn) => Cycles  [(0,0,0,1) + (0,0,1,-1) = (0,0,1,0)]
-    (:introduce exec_cycles : (:-> ($ (:Data ^Qty 0i32 0i32 0i32 1i32)) (:Data ^Qty 0i32 0i32 1i32 0i32)) =
-      (:lam ($n : (:Data ^Qty 0i32 0i32 0i32 1i32))
-        (^uom.mul 0i32 0i32 0i32 1i32 0i32 0i32 1i32 -1i32 $n ^hw.cpi)))
+    ; Insns * (Cycles/Insn) => Cycles
+    (:introduce exec_cycles : (:-> ($ ^Insns) ^Cycles) =
+      (:lam ($n : ^Insns)
+        (:auto ^uom.mul $n ^hw.cpi)))
 
     ; End-to-end cycle budget: fetch_cycles(total_footprint) + exec_cycles(insns) + double(prologue_cost)
-    (:introduce total_cycles :
-      (:-> ($ (:Data ^Qty 0i32 1i32 0i32 0i32))
-           ($ (:Data ^Qty 1i32 0i32 0i32 0i32))
-           ($ (:Data ^Qty 0i32 0i32 0i32 1i32))
-           (:Data ^Qty 0i32 0i32 1i32 0i32)) =
-      (:lam (($spills : (:Data ^Qty 0i32 1i32 0i32 0i32))
-             ($local_buf : (:Data ^Qty 1i32 0i32 0i32 0i32))
-             ($insns : (:Data ^Qty 0i32 0i32 0i32 1i32)))
-        (:let* (($foot   : (:Data ^Qty 1i32 0i32 0i32 0i32) (total_footprint $spills $local_buf $insns))
-                ($t_mem  : (:Data ^Qty 0i32 0i32 1i32 0i32) (fetch_cycles $foot))
-                ($t_cpu  : (:Data ^Qty 0i32 0i32 1i32 0i32) (exec_cycles $insns))
-                ($t_pro  : (:Data ^Qty 0i32 0i32 1i32 0i32) (^uom.double 0i32 0i32 1i32 0i32 ^hw.prologue_cost)))
-          (^uom.add 0i32 0i32 1i32 0i32 (^uom.add 0i32 0i32 1i32 0i32 $t_mem $t_cpu) $t_pro))))
+    (:introduce total_cycles : (:-> ($ ^Words) ($ ^Bytes) ($ ^Insns) ^Cycles) =
+      (:lam (($spills : ^Words) ($local_buf : ^Bytes) ($insns : ^Insns))
+        (:let* (($foot   : ^Bytes  (total_footprint $spills $local_buf $insns))
+                ($t_mem  : ^Cycles (fetch_cycles $foot))
+                ($t_cpu  : ^Cycles (exec_cycles $insns))
+                ($t_pro  : ^Cycles (:auto ^uom.double ^hw.prologue_cost)))
+          (:auto ^uom.add (:auto ^uom.add $t_mem $t_cpu) $t_pro))))
 
-    ; Effective bandwidth: Bytes / Cycles => Bytes/Cycle [(1,0,0,0) - (0,0,1,0) = (1,0,-1,0)]
-    (:introduce effective_bw :
-      (:-> ($ (:Data ^Qty 1i32 0i32 0i32 0i32)) ($ (:Data ^Qty 0i32 0i32 1i32 0i32)) (:Data ^Qty 1i32 0i32 -1i32 0i32)) =
-      (:lam (($bytes : (:Data ^Qty 1i32 0i32 0i32 0i32)) ($cyc : (:Data ^Qty 0i32 0i32 1i32 0i32)))
-        (^uom.div 1i32 0i32 0i32 0i32 0i32 0i32 1i32 0i32 $bytes $cyc)))
+    ; Effective bandwidth: Bytes / Cycles => Bytes/Cycle
+    (:introduce effective_bw : (:-> ($ ^Bytes) ($ ^Cycles) ^BytesPerCycle) =
+      (:lam (($bytes : ^Bytes) ($cyc : ^Cycles))
+        (:auto ^uom.div $bytes $cyc)))
 
-    ; Dimensionless percentage: (code_bytes * 100) / total_bytes => Scalar [(1,0,0,0) - (1,0,0,0) = (0,0,0,0)]
-    (:introduce code_share_pct :
-      (:-> ($ (:Data ^Qty 1i32 0i32 0i32 0i32)) ($ (:Data ^Qty 1i32 0i32 0i32 0i32)) (:Data ^Qty 0i32 0i32 0i32 0i32)) =
-      (:lam (($code : (:Data ^Qty 1i32 0i32 0i32 0i32)) ($total : (:Data ^Qty 1i32 0i32 0i32 0i32)))
-        (:let ($scaled : (:Data ^Qty 1i32 0i32 0i32 0i32))
-          (^uom.scale 1i32 0i32 0i32 0i32 (^uom.mk 0i32 0i32 0i32 0i32 100) $code)
-          (^uom.div 1i32 0i32 0i32 0i32 1i32 0i32 0i32 0i32 $scaled $total))))
+    ; Dimensionless percentage via symbolic `sym_ratio` & `scale`: (code_bytes * 100) / total_bytes => Scalar
+    (:introduce code_share_pct : (:-> ($ ^Bytes) ($ ^Bytes) ^Scalar) =
+      (:lam (($code : ^Bytes) ($total : ^Bytes))
+        (:let ($scaled : ^Bytes)
+          (:auto ^uom.scale (:auto ^uom.mk 100) $code)
+          (:auto ^uom.sym_ratio $scaled $total))))
 
     ; Concrete workload: 8 spilled words (64 B on RV64I) + 64 B local buf + 32 insns (128 B)
     ; => footprint = 256 B; fetch = 256 / 16 = 16 cyc; exec = 32 * 2 = 64 cyc; pro*2 = 12 cyc => 92 cyc!
     ; => code_share_pct = (128 * 100) / 256 = 50 (Scalar); effective_bw = 256 / 92 = 2 B/cyc!
-    (:introduce sample_spills : (:Data ^Qty 0i32 1i32 0i32 0i32) = (^uom.mk 0i32 1i32 0i32 0i32 8))
-    (:introduce sample_buf    : (:Data ^Qty 1i32 0i32 0i32 0i32) = (^uom.mk 1i32 0i32 0i32 0i32 64))
-    (:introduce sample_insns  : (:Data ^Qty 0i32 0i32 0i32 1i32) = (^uom.mk 0i32 0i32 0i32 1i32 32))
+    (:introduce sample_spills : ^Words = (:auto ^uom.mk 8))
+    (:introduce sample_buf    : ^Bytes = (:auto ^uom.mk 64))
+    (:introduce sample_insns  : ^Insns = (:auto ^uom.mk 32))
 
-    (:introduce sample_footprint_q : (:Data ^Qty 1i32 0i32 0i32 0i32) =
-      (total_footprint sample_spills sample_buf sample_insns))
-    (:introduce sample_cycles_q : (:Data ^Qty 0i32 0i32 1i32 0i32) =
-      (total_cycles sample_spills sample_buf sample_insns))
-    (:introduce sample_bw_q : (:Data ^Qty 1i32 0i32 -1i32 0i32) =
-      (effective_bw sample_footprint_q sample_cycles_q))
-    (:introduce sample_code_pct_q : (:Data ^Qty 0i32 0i32 0i32 0i32) =
-      (code_share_pct (code_bytes sample_insns) sample_footprint_q))
+    (:introduce sample_footprint_q : ^Bytes         = (total_footprint sample_spills sample_buf sample_insns))
+    (:introduce sample_cycles_q    : ^Cycles        = (total_cycles sample_spills sample_buf sample_insns))
+    (:introduce sample_bw_q        : ^BytesPerCycle = (effective_bw sample_footprint_q sample_cycles_q))
+    (:introduce sample_code_pct_q  : ^Scalar        = (code_share_pct (code_bytes sample_insns) sample_footprint_q))
 
-    (:introduce sample_footprint_bytes : :U64 = (^uom.raw 1i32 0i32 0i32 0i32 sample_footprint_q))
-    (:introduce sample_cycles          : :U64 = (^uom.raw 0i32 0i32 1i32 0i32 sample_cycles_q))
-    (:introduce sample_bw              : :U64 = (^uom.raw 1i32 0i32 -1i32 0i32 sample_bw_q))
-    (:introduce sample_code_pct        : :U64 = (^uom.raw 0i32 0i32 0i32 0i32 sample_code_pct_q))
+    (:introduce sample_footprint_bytes : :U64 = (:auto ^uom.raw sample_footprint_q))
+    (:introduce sample_cycles          : :U64 = (^uom.raw :_ :_ :_ :_ sample_cycles_q))
+    (:introduce sample_bw              : :U64 = (:auto ^uom.raw sample_bw_q))
+    (:introduce sample_code_pct        : :U64 = (:auto ^uom.raw sample_code_pct_q))
 
     ; Typed VC proof checking budget bounds & RV64I footprint alignment
     (:introduce META.proof.budget : ^VCList =
@@ -216,21 +232,24 @@
             (^logic.ule (^logic.const sample_cycles) (^logic.const 128)))
           ^logic.vnil)))
 
-    ; 5 Scoped QTT Dimensional-Safety Mutants — every dimensional bug MUST be killed by QTT!
+    ; 6 Scoped QTT Dimensional-Safety & Symbolic-Abelian Mutants — every bug MUST be killed by QTT!
     (:introduce META.mutant.add_bytes_and_cycles : :Str =
-      "(:mutant (:expect-qtt) (:introduce bad_add_bc : (:Data Qty 1i32 0i32 0i32 0i32) = (uom.add 1i32 0i32 0i32 0i32 calc.sample_buf calc.sample_cycles_q)))")
+      "(:mutant (:expect-qtt) (:introduce bad_add_bc : Bytes = (:auto uom.add calc.sample_buf calc.sample_cycles_q)))")
 
     (:introduce META.mutant.skip_word_conversion : :Str =
-      "(:mutant (:expect-qtt) (:override calc.frame_bytes = (:lam (($spills : (:Data Qty 0i32 1i32 0i32 0i32)) ($local_buf : (:Data Qty 1i32 0i32 0i32 0i32))) (uom.add 1i32 0i32 0i32 0i32 $spills $local_buf))))")
+      "(:mutant (:expect-qtt) (:override calc.frame_bytes = (:lam (($spills : Words) ($local_buf : Bytes)) (:auto uom.add $spills $local_buf))))")
 
     (:introduce META.mutant.wrong_unit_conversion : :Str =
-      "(:mutant (:expect-qtt) (:override calc.words_to_bytes = (:lam ($w : (:Data Qty 0i32 1i32 0i32 0i32)) (uom.mul 0i32 1i32 0i32 0i32 1i32 0i32 0i32 -1i32 $w hw.bytes_per_insn))))")
+      "(:mutant (:expect-qtt) (:override calc.words_to_bytes = (:lam ($w : Words) (:auto uom.mul $w hw.bytes_per_insn))))")
 
     (:introduce META.mutant.inverted_bandwidth_div : :Str =
-      "(:mutant (:expect-qtt) (:override calc.fetch_cycles = (:lam ($payload : (:Data Qty 1i32 0i32 0i32 0i32)) (uom.div 1i32 0i32 -1i32 0i32 1i32 0i32 0i32 0i32 hw.bus_bw $payload))))")
+      "(:mutant (:expect-qtt) (:override calc.fetch_cycles = (:lam ($payload : Bytes) (:auto uom.div hw.bus_bw $payload))))")
 
     (:introduce META.mutant.leak_erased_exponent : :Str =
-      "(:mutant (:expect-qtt) (:introduce bad_leak_dim : (:pi (~b : :I32) :I32) = (:lam (~b : :I32) ~b)))"))
+      "(:mutant (:expect-qtt) (:introduce bad_leak_dim : (:pi (~b : :I32) :I32) = (:lam (~b : :I32) ~b)))")
+
+    (:introduce META.mutant.bad_symbolic_exponent : :Str =
+      "(:mutant (:expect-qtt) (:introduce bad_sym_ratio : (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32)) (:-> ($ (:Data Qty ~b ~w ~c ~k)) ($ (:Data Qty ~b ~w ~c ~k)) Bytes)) = (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32) ($x : (:Data Qty ~b ~w ~c ~k)) ($y : (:Data Qty ~b ~w ~c ~k))) (:auto uom.div $x $y))))"))
 
   (:override META.doc.summary =
     (:str-concat
