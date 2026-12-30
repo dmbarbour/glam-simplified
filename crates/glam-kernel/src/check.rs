@@ -29,6 +29,9 @@ pub struct CtorDecl {
     pub fields: Vec<(Usage, Term)>,
 }
 
+/// Specification tuple for registering one inductive datatype inside a mutual group.
+pub type InductiveSpec = (String, Vec<(Usage, Term)>, Vec<CtorDecl>, ResourceMode);
+
 /// User-defined inductive datatype registered in `Env`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InductiveDecl {
@@ -106,29 +109,28 @@ impl Env {
     /// and checking strict positivity across every mutual-recursion SCC.
     pub fn register_inductive_group(
         &mut self,
-        group: Vec<(String, Vec<(Usage, Term)>, Vec<CtorDecl>, ResourceMode)>,
+        group: Vec<InductiveSpec>,
     ) -> Result<(), (String, KernelError)> {
         if group.is_empty() {
             return Ok(());
         }
-        let mut prevs: Vec<(String, Option<InductiveDecl>)> = Vec::with_capacity(group.len());
-        for (name, params, _, mode) in &group {
-            let old = self.inductives.insert(
-                name.clone(),
-                InductiveDecl {
-                    name: name.clone(),
-                    params: params.clone(),
+        let prevs: Vec<_> = group
+            .iter()
+            .map(|(n, ps, _, m)| {
+                let d = InductiveDecl {
+                    name: n.clone(),
+                    params: ps.clone(),
                     ctors: Vec::new(),
                     is_recursive: false,
-                    mode: *mode,
+                    mode: *m,
                     level: 0,
-                    param_strictly_positive: vec![true; params.len()],
-                },
-            );
-            prevs.push((name.clone(), old));
-        }
-        let res = (|| -> Result<Vec<InductiveDecl>, (String, KernelError)> {
-            let mut ctxs: Vec<Vec<LocalEntry>> = Vec::with_capacity(group.len());
+                    param_strictly_positive: vec![true; ps.len()],
+                };
+                (n.clone(), self.inductives.insert(n.clone(), d))
+            })
+            .collect();
+        let res = (|| -> Result<(), (String, KernelError)> {
+            let mut ctxs = Vec::with_capacity(group.len());
             for (name, params, _, _) in &group {
                 let mut ctx = Vec::with_capacity(params.len());
                 for (pmult, pty) in params {
@@ -140,39 +142,34 @@ impl Env {
                 }
                 ctxs.push(ctx);
             }
-            // Validate all constructor field types & first-order rules.
-            for ((name, _, ctors, _), ctx) in group.iter().zip(ctxs.iter_mut()) {
-                for ctor in ctors {
-                    for (mult, fty) in &ctor.fields {
-                        ensure_sort(self, ctx, fty).map_err(|e| (name.clone(), e))?;
-                        if *mult != Usage::Zero {
-                            check_first_order_raw(
-                                self,
-                                fty,
-                                &format!("inductive {}::{}", name, ctor.name),
-                            )
-                            .map_err(|e| (name.clone(), e))?;
-                        }
-                    }
-                }
-            }
-            // Monotone fixpoint over mode, level, and param_strictly_positive.
-            let mut modes: Vec<ResourceMode> = group.iter().map(|g| g.3).collect();
-            let mut levels: Vec<u32> = vec![0; group.len()];
-            let mut psp: Vec<Vec<bool>> = group.iter().map(|g| vec![true; g.1.len()]).collect();
-            for _ in 0..=group.len() + 1 {
+            let (g_len, mut modes) = (group.len(), group.iter().map(|g| g.3).collect::<Vec<_>>());
+            let (mut levels, mut psp) = (
+                vec![0u32; g_len],
+                group
+                    .iter()
+                    .map(|g| vec![true; g.1.len()])
+                    .collect::<Vec<_>>(),
+            );
+            for iter in 0..=g_len + 1 {
                 let mut changed = false;
                 for (idx, (name, params, ctors, decl_mode)) in group.iter().enumerate() {
-                    let mut eff_mode = modes[idx];
-                    let mut lvl = levels[idx];
+                    let (mut eff_mode, mut lvl) = (modes[idx], levels[idx]);
                     for ctor in ctors {
                         for (mult, fty) in &ctor.fields {
-                            if let Term::Type(u) = ensure_sort(self, &mut ctxs[idx], fty)
-                                .map_err(|e| (name.clone(), e))?
-                            {
+                            let s = ensure_sort(self, &mut ctxs[idx], fty)
+                                .map_err(|e| (name.clone(), e))?;
+                            if let Term::Type(u) = s {
                                 lvl = lvl.max(u);
                             }
                             if *mult != Usage::Zero {
+                                if iter == 0 {
+                                    check_first_order_raw(
+                                        self,
+                                        fty,
+                                        &format!("inductive {}::{}", name, ctor.name),
+                                    )
+                                    .map_err(|e| (name.clone(), e))?;
+                                }
                                 ensure_binding_mult(self, *mult, fty)
                                     .map_err(|e| (name.clone(), e))?;
                                 let fm = type_resource_mode(self, fty);
@@ -188,121 +185,88 @@ impl Env {
                             }
                         }
                     }
+                    let pc = PosCheck::new(self, name, params.len());
                     let new_psp: Vec<bool> = (0..params.len())
                         .map(|i| {
                             let t = PosTarget::Param(params.len() - 1 - i);
-                            ctors.iter().flat_map(|c| &c.fields).all(|(_, fty)| {
-                                strictly_positive(self, name, params.len(), &t, fty, true, 32)
-                            })
+                            ctors
+                                .iter()
+                                .flat_map(|c| &c.fields)
+                                .all(|(_, fty)| pc.strictly_pos(t, fty, 32))
                         })
                         .collect();
                     if eff_mode != modes[idx] || lvl != levels[idx] || new_psp != psp[idx] {
-                        modes[idx] = eff_mode;
-                        levels[idx] = lvl;
-                        psp[idx] = new_psp;
-                        changed = true;
+                        (modes[idx], levels[idx], psp[idx], changed) =
+                            (eff_mode, lvl, new_psp, true);
                     }
                     if let Some(d) = self.inductives.get_mut(name) {
-                        d.mode = modes[idx];
-                        d.level = levels[idx];
-                        d.param_strictly_positive = psp[idx].clone();
-                        d.ctors = ctors.clone();
+                        (d.mode, d.level, d.param_strictly_positive, d.ctors) =
+                            (modes[idx], levels[idx], psp[idx].clone(), ctors.clone());
                     }
                 }
                 if !changed {
                     break;
                 }
             }
-            // Compute mutual reachability matrix among group members.
-            let g_len = group.len();
             let mut reach = vec![vec![false; g_len]; g_len];
             for (i, (_, _, ctors, _)) in group.iter().enumerate() {
-                for (j, (other_name, _, _, _)) in group.iter().enumerate() {
-                    let target = PosTarget::Data(other_name);
-                    if ctors
+                for (j, (other, _, _, _)) in group.iter().enumerate() {
+                    reach[i][j] = ctors
                         .iter()
                         .flat_map(|c| &c.fields)
-                        .any(|(_, fty)| mentions_target(self, &target, fty, 32))
-                    {
-                        reach[i][j] = true;
-                    }
+                        .any(|(_, f)| mentions_target(self, PosTarget::Data(other), f, 32));
                 }
             }
             for k in 0..g_len {
                 for i in 0..g_len {
                     if reach[i][k] {
                         for j in 0..g_len {
-                            if reach[k][j] {
-                                reach[i][j] = true;
-                            }
+                            reach[i][j] |= reach[k][j];
                         }
                     }
                 }
             }
-            // Enforce strict positivity for every target in the same SCC (including self).
             for (i, (name, params, ctors, _)) in group.iter().enumerate() {
+                let pc = PosCheck::new(self, name, params.len());
                 for (j, (tname, _, _, _)) in group.iter().enumerate() {
                     if i == j || (reach[i][j] && reach[j][i]) {
-                        let target = PosTarget::Data(tname);
                         for ctor in ctors {
-                            for (_, fty) in &ctor.fields {
-                                if !strictly_positive(
-                                    self,
-                                    name,
-                                    params.len(),
-                                    &target,
-                                    fty,
-                                    true,
-                                    32,
-                                ) {
-                                    return Err((
+                            if ctor
+                                .fields
+                                .iter()
+                                .any(|(_, f)| !pc.strictly_pos(PosTarget::Data(tname), f, 32))
+                            {
+                                return Err((
+                                    name.clone(),
+                                    KernelError::NonPositiveInductive(
                                         name.clone(),
-                                        KernelError::NonPositiveInductive(
-                                            name.clone(),
-                                            ctor.name.clone(),
-                                        ),
-                                    ));
-                                }
+                                        ctor.name.clone(),
+                                    ),
+                                ));
                             }
                         }
                     }
                 }
-            }
-            Ok(group
-                .into_iter()
-                .enumerate()
-                .map(|(i, (name, params, ctors, _))| InductiveDecl {
-                    name,
-                    params,
-                    ctors,
-                    is_recursive: reach[i][i],
-                    mode: modes[i],
-                    level: levels[i],
-                    param_strictly_positive: psp[i].clone(),
-                })
-                .collect())
-        })();
-        match res {
-            Ok(decls) => {
-                for d in decls {
-                    self.inductives.insert(d.name.clone(), d);
+                if let Some(d) = self.inductives.get_mut(name) {
+                    d.is_recursive = reach[i][i];
                 }
-                Ok(())
             }
-            Err(e) => {
-                for (name, old) in prevs.into_iter().rev() {
-                    match old {
-                        Some(d) => {
-                            self.inductives.insert(name, d);
-                        }
-                        None => {
-                            self.inductives.remove(&name);
-                        }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            for (name, old) in prevs.into_iter().rev() {
+                match old {
+                    Some(d) => {
+                        self.inductives.insert(name, d);
+                    }
+                    None => {
+                        self.inductives.remove(&name);
                     }
                 }
-                Err(e)
             }
+            return Err(e);
         }
+        Ok(())
     }
 }
 
@@ -776,17 +740,17 @@ impl<'a> PosTarget<'a> {
     }
 }
 
-fn mentions_target(env: &Env, target: &PosTarget<'_>, term: &Term, depth: usize) -> bool {
+fn mentions_target(env: &Env, target: PosTarget<'_>, term: &Term, depth: usize) -> bool {
     if depth == 0 {
         return true;
     }
     let w = whnf_or(env, term);
     match (&w, target) {
         (Term::DataTy { name, .. }, PosTarget::Data(t)) if name == t => true,
-        (Term::Var(i), PosTarget::Param(p)) if i == p => true,
+        (Term::Var(i), PosTarget::Param(p)) if *i == p => true,
         _ => w
             .try_visit_children(&mut |d, c| {
-                (!mentions_target(env, &target.shift(d), c, depth - 1))
+                (!mentions_target(env, target.shift(d), c, depth - 1))
                     .then_some(())
                     .ok_or(())
             })
@@ -794,95 +758,70 @@ fn mentions_target(env: &Env, target: &PosTarget<'_>, term: &Term, depth: usize)
     }
 }
 
-fn strictly_positive(
-    env: &Env,
-    self_name: &str,
+struct PosCheck<'a> {
+    env: &'a Env,
+    self_name: &'a str,
     self_params: usize,
-    target: &PosTarget<'_>,
-    term: &Term,
-    pos: bool,
-    depth: usize,
-) -> bool {
-    if depth == 0 {
-        return false;
+}
+
+impl<'a> PosCheck<'a> {
+    fn new(env: &'a Env, self_name: &'a str, self_params: usize) -> Self {
+        Self {
+            env,
+            self_name,
+            self_params,
+        }
     }
-    let w = whnf_or(env, term);
-    match w {
-        Term::Var(i) => !matches!(target, PosTarget::Param(p) if *p == i) || pos,
-        Term::DataTy { name, args } if name == self_name => match target {
-            PosTarget::Data(_) => {
-                pos && args
-                    .iter()
-                    .all(|a| !mentions_target(env, target, a, depth - 1))
-            }
-            PosTarget::Param(_) => {
-                let uniform = args.len() == self_params
+
+    fn strictly_pos(&self, target: PosTarget<'_>, term: &Term, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let w = whnf_or(self.env, term);
+        match w {
+            Term::DataTy { name, args } if name == self.self_name => {
+                let uniform = matches!(target, PosTarget::Param(_))
+                    && args.len() == self.self_params
                     && args
                         .iter()
                         .enumerate()
-                        .all(|(i, a)| matches!(a, Term::Var(v) if *v == self_params - 1 - i));
-                if uniform {
-                    pos
-                } else {
-                    args.iter()
-                        .all(|a| !mentions_target(env, target, a, depth - 1))
-                }
+                        .all(|(i, a)| matches!(a, Term::Var(v) if *v == self.self_params - 1 - i));
+                uniform
+                    || args
+                        .iter()
+                        .all(|a| !mentions_target(self.env, target, a, depth - 1))
             }
-        },
-        Term::DataTy { name, args } => env.get_inductive(&name).is_some_and(|decl| {
-            args.len() == decl.param_strictly_positive.len()
-                && args
-                    .iter()
-                    .zip(&decl.param_strictly_positive)
-                    .all(|(a, &sp)| {
-                        if sp {
-                            strictly_positive(
-                                env,
-                                self_name,
-                                self_params,
-                                target,
-                                a,
-                                pos,
-                                depth - 1,
-                            )
-                        } else {
-                            !mentions_target(env, target, a, depth - 1)
-                        }
-                    })
-        }),
-        Term::Pi {
-            param_ty, body_ty, ..
-        } => {
-            !mentions_target(env, target, &param_ty, depth - 1)
-                && strictly_positive(
-                    env,
-                    self_name,
-                    self_params,
-                    &target.shift(1),
-                    &body_ty,
-                    pos,
-                    depth - 1,
-                )
+            Term::DataTy { name, args } => self.env.get_inductive(&name).is_some_and(|decl| {
+                args.len() == decl.param_strictly_positive.len()
+                    && args
+                        .iter()
+                        .zip(&decl.param_strictly_positive)
+                        .all(|(a, &sp)| {
+                            if sp {
+                                self.strictly_pos(target, a, depth - 1)
+                            } else {
+                                !mentions_target(self.env, target, a, depth - 1)
+                            }
+                        })
+            }),
+            Term::Pi {
+                param_ty, body_ty, ..
+            } => {
+                !mentions_target(self.env, target, &param_ty, depth - 1)
+                    && self.strictly_pos(target.shift(1), &body_ty, depth - 1)
+            }
+            Term::App { fun, arg } => {
+                !mentions_target(self.env, target, &arg, depth - 1)
+                    && self.strictly_pos(target, &fun, depth - 1)
+            }
+            _ => w
+                .try_visit_children(&mut |d, c| {
+                    self.strictly_pos(target.shift(d), c, depth - 1)
+                        .then_some(())
+                        .ok_or(())
+                })
+                .is_ok(),
         }
-        Term::App { fun, arg } => {
-            !mentions_target(env, target, &arg, depth - 1)
-                && strictly_positive(env, self_name, self_params, target, &fun, pos, depth - 1)
-        }
-        _ => w
-            .try_visit_children(&mut |d, c| {
-                strictly_positive(
-                    env,
-                    self_name,
-                    self_params,
-                    &target.shift(d),
-                    c,
-                    pos,
-                    depth - 1,
-                )
-                .then_some(())
-                .ok_or(())
-            })
-            .is_ok(),
     }
 }
 
@@ -919,6 +858,25 @@ fn dep_sort(s1: &Term, s2: &Term, impredicative_right: bool) -> Term {
     }
 }
 
+fn shift_rec_state(
+    rec_var: usize,
+    arg_var: usize,
+    subterms: &BTreeSet<usize>,
+    k: usize,
+) -> Result<(usize, usize, BTreeSet<usize>), KernelError> {
+    let nr = rec_var
+        .checked_add(k)
+        .ok_or(KernelError::NonStructuralRecursion)?;
+    let na = arg_var
+        .checked_add(k)
+        .ok_or(KernelError::NonStructuralRecursion)?;
+    let subs = subterms
+        .iter()
+        .map(|&s| s.checked_add(k).ok_or(KernelError::NonStructuralRecursion))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok((nr, na, subs))
+}
+
 /// Verify structural termination of `Rec`: every occurrence of `rec_var` in `body`
 /// must be applied directly to a variable in `subterms` (bound by `Match` on `arg_var`
 /// or transitively on a subterm of `arg_var`).
@@ -946,43 +904,22 @@ fn check_structural_rec(
             check_structural_rec(ret_ty, rec_var, arg_var, subterms)?;
             let dec = matches!(&**scrutinee, Term::Var(v) if *v == arg_var || subterms.contains(v));
             for arm in arms {
-                let k = arm.field_count;
-                let nr = rec_var
-                    .checked_add(k)
-                    .ok_or(KernelError::NonStructuralRecursion)?;
-                let na = arg_var
-                    .checked_add(k)
-                    .ok_or(KernelError::NonStructuralRecursion)?;
-                let mut subs = BTreeSet::new();
-                for &s in subterms {
-                    subs.insert(
-                        s.checked_add(k)
-                            .ok_or(KernelError::NonStructuralRecursion)?,
-                    );
-                }
+                let (nr, na, mut subs) =
+                    shift_rec_state(rec_var, arg_var, subterms, arm.field_count)?;
                 if dec {
-                    subs.extend(0..k);
+                    subs.extend(0..arm.field_count);
                 }
                 check_structural_rec(&arm.body, nr, na, &subs)?;
             }
             Ok(())
         }
         _ => term.try_visit_children(&mut |d, c| {
-            let nr = rec_var
-                .checked_add(d)
-                .ok_or(KernelError::NonStructuralRecursion)?;
-            let na = arg_var
-                .checked_add(d)
-                .ok_or(KernelError::NonStructuralRecursion)?;
-            let shifted: BTreeSet<usize> = if d == 0 {
-                BTreeSet::new()
+            if d == 0 {
+                check_structural_rec(c, rec_var, arg_var, subterms)
             } else {
-                subterms
-                    .iter()
-                    .map(|&s| s.checked_add(d).ok_or(KernelError::NonStructuralRecursion))
-                    .collect::<Result<_, _>>()?
-            };
-            check_structural_rec(c, nr, na, if d == 0 { subterms } else { &shifted })
+                let (nr, na, subs) = shift_rec_state(rec_var, arg_var, subterms, d)?;
+                check_structural_rec(c, nr, na, &subs)
+            }
         }),
     }
 }

@@ -15,7 +15,7 @@ Every crate stays narrow, independently testable, and free of cyclic dependencie
 | Layer | Crate | Responsibility | Notes |
 |---|---|---|---|
 | **0** | `glam-hash` | BLAKE3-256 content addressing, crypto-agile `CasEnvelope` (`HashAlg` + `RefIdx(u32)`), typed hashes & canonical wire encoding | Zero third-party deps |
-| **1** | `glam-kernel` | Tiny QTT (`0`/`1`/`ω`) core AST, multiplicity checker, dependent type checker, strict `Prop` irrelevance, second-class function & `IsFlat` enforcement | Target `<= 2,500` LOC (currently `2,496`), zero IO, zero third-party deps; clean 1-to-1 mirror target for future Lean 4 verification |
+| **1** | `glam-kernel` | Tiny QTT (`0`/`1`/`ω`) core AST, multiplicity checker, dependent type checker, strict `Prop` irrelevance, second-class function & `IsFlat` enforcement | Target `<= 3,000` LOC (currently `2,937`, raised from `2,500` after Pre-Phase-5 soundness hardening), zero IO, zero third-party deps; clean 1-to-1 mirror target for future Lean 4 verification |
 | **2** | `glam-obj` | Unified open prefix-objects (`SpecNode`), greedy `PathMap` / split `EdgeMap`, `LateBound` inheritance with strict relative `depth` (`^`), C3 MRO, **7-form conflict lattice** (incl. `remove`/`remove-tree`), cooperative `prior`, open `:data`/`:struct` schemas + `:with`, context-free QTT-sigil S-expr parser/printer, `InterfaceHash`/`ImplHash` incremental cache | Pure library; zero IO, zero third-party deps |
 | **3** | `glam-eval` | Erased multicore `ObjectEvaluator` (`0`-erasure, parallel Blelloch `array_scan`/`reduce`/`tabulate`/`map`, linear in-place `array_set`), `LinearBuilder<Monoid>` with disjoint `split`, `WriteOncePool`/`ArgMin` CRDTs, lazy Merkle `BlobRope`/`Dir`, RV64I/RVC relaxation | Zero third-party deps; zero custom GC |
 | **4** | `glam-verify` | `QF_ABV` Hoare VC collector (`VCSet`), name-based typed `VCList` decoder (`vc_value.rs`), zero-dep Ackermannizer + Tseitin bit-blaster, linear-time LRAT checker (`lrat.rs`), deterministic parallel `ArgMin` superopt (`search.rs`), timeout-guarded law mutation checker | Zero third-party deps; `#![forbid(unsafe_code)]` |
@@ -52,7 +52,7 @@ Guardrails are concrete, measured budgets configured in [`guardrails.toml`](../g
 - **Parallel determinism invariant**: Every parallel pass asserts bit-identical BLAKE3 output hashes between `1` worker thread and `N` worker threads (`1-core == N-core`).
 
 ### E. Tiny Trusted Computing Base (TCB)
-- **`glam-kernel` size budget**: target **`<= 2,500` LOC**, zero unsafe code, zero IO, zero heavy dependencies—keeping manual auditability high and post-bootstrap Lean 4 verification straightforward.
+- **`glam-kernel` size budget**: target **`<= 3,000` LOC** (kept tight to preserve manual auditability and post-bootstrap Lean 4 verification), zero unsafe code, zero IO, zero heavy dependencies.
 
 ---
 
