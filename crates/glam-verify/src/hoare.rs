@@ -11,7 +11,7 @@ use glam_eval::{
     layout_and_relax,
 };
 
-use crate::vc::{Pred, ProofCertificate, SymExpr, VCSet, VerificationCondition};
+use crate::vc::{Pred, ProofCertificate, SymExpr, SymMem, VCSet, VerificationCondition};
 
 /// Standard RV64I register numbers used in Scenario A.
 pub mod reg {
@@ -28,8 +28,8 @@ pub mod reg {
 #[derive(Clone, Debug)]
 pub struct SymState {
     pub regs: [SymExpr; 32],
-    /// Symbolic memory slots keyed by canonical address expression (e.g., `sp_in - 16`).
-    pub stack: BTreeMap<SymExpr, SymExpr>,
+    /// McCarthy functional symbolic stack memory (`Store`/`Select`) for sound aliasing.
+    pub stack_mem: SymMem,
     /// Active path assumptions (entry preconditions, branch conditions, alignment facts).
     pub assumptions: Vec<Pred>,
     /// Callee-saved registers touched inside this fragment.
@@ -48,7 +48,7 @@ impl SymState {
         });
         Self {
             regs,
-            stack: BTreeMap::new(),
+            stack_mem: SymMem::Init("stack".into()),
             assumptions: pre_assumptions,
             used_callee_saved: BTreeSet::new(),
         }
@@ -69,23 +69,17 @@ impl SymState {
     }
 
     pub fn store_stack(&mut self, addr: SymExpr, val: SymExpr) {
-        self.stack.insert(addr.simplify(), val.simplify());
+        self.stack_mem = SymMem::store(self.stack_mem.clone(), addr.simplify(), val.simplify());
     }
 
     pub fn load_stack(&self, addr: &SymExpr) -> SymExpr {
-        self.stack
-            .get(&addr.simplify())
-            .cloned()
-            .unwrap_or_else(|| SymExpr::Param(format!("uninit_mem_{}", addr.to_smt2())))
+        SymExpr::select(self.stack_mem.clone(), addr.simplify()).simplify()
     }
 
     /// Instantiate symbolic parameters (e.g. `frame_sz := 16`) across the entire symbolic state.
     pub fn instantiate(&self, bindings: &BTreeMap<String, SymExpr>) -> SymState {
         let regs = core::array::from_fn(|r| self.regs[r].instantiate(bindings));
-        let mut stack = BTreeMap::new();
-        for (k, v) in &self.stack {
-            stack.insert(k.instantiate(bindings), v.instantiate(bindings));
-        }
+        let stack_mem = self.stack_mem.instantiate(bindings);
         let assumptions = self
             .assumptions
             .iter()
@@ -93,7 +87,7 @@ impl SymState {
             .collect();
         SymState {
             regs,
-            stack,
+            stack_mem,
             assumptions,
             used_callee_saved: self.used_callee_saved.clone(),
         }
@@ -207,6 +201,10 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_addi(&mut self, rd: u8, rs1: u8, imm12: i32) {
+        assert!(
+            (-2048..=2047).contains(&imm12),
+            "RV64I addi immediate {imm12} outside signed 12-bit range [-2048, 2047]"
+        );
         self.buf.emit_addi(rd, rs1, imm12);
         let val = SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64));
         self.state.set_reg(rd, val);
@@ -219,11 +217,19 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_li(&mut self, rd: u8, imm12: i32) {
+        assert!(
+            (-2048..=2047).contains(&imm12),
+            "RV64I li immediate {imm12} outside signed 12-bit range [-2048, 2047]"
+        );
         self.buf.emit_li(rd, imm12);
         self.state.set_reg(rd, SymExpr::Const(imm12 as i64 as u64));
     }
 
     pub fn emit_sd(&mut self, rs2: u8, rs1: u8, imm12: i32) {
+        assert!(
+            (-2048..=2047).contains(&imm12),
+            "RV64I sd immediate {imm12} outside signed 12-bit range [-2048, 2047]"
+        );
         self.buf.emit_sd(rs2, rs1, imm12);
         let addr = SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64));
         let val = self.state.reg(rs2);
@@ -231,6 +237,10 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_ld(&mut self, rd: u8, rs1: u8, imm12: i32) {
+        assert!(
+            (-2048..=2047).contains(&imm12),
+            "RV64I ld immediate {imm12} outside signed 12-bit range [-2048, 2047]"
+        );
         self.buf.emit_ld(rd, rs1, imm12);
         let addr = SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64));
         let val = self.state.load_stack(&addr);
@@ -244,7 +254,7 @@ impl VerifiedFragBuilder {
 
     /// Model an ABI-compliant opaque call (`fn_report`):
     /// - Spawns stack-alignment VC at call site (`sp % stack_align == 0`).
-    /// - Marks `ra` used and clobbers caller-saved regs (`a0`, `t0`) while preserving `s0`, `sp`.
+    /// - Clobbers `ra` (written by `jal ra, 0`) and caller-saved regs (`a0`, `t0`) while preserving `s0`, `sp`.
     pub fn emit_opaque_call(&mut self, callee_name: &str, stack_align: u64) {
         self.add_vc(
             format!("call_{callee_name}_sp_aligned"),
@@ -252,7 +262,8 @@ impl VerifiedFragBuilder {
         );
         // Emit a 4-byte placeholder `jal ra, 0` (symbolic external call in this slice).
         self.buf.emit_insn32(0x0000_00ef);
-        self.state.used_callee_saved.insert(reg::RA);
+        self.state
+            .set_reg(reg::RA, SymExpr::Param(format!("{callee_name}_clobber_ra")));
         self.state
             .set_reg(reg::A0, SymExpr::Param(format!("{callee_name}_ret")));
         self.state
@@ -267,6 +278,9 @@ impl VerifiedFragBuilder {
     /// - Spawns VC for taken branch `(assumptions ∧ reg(rs1) == 0) ==> target.pre`.
     /// - Narrows fall-through assumptions with `reg(rs1) != 0`.
     pub fn emit_relax_beqz(&mut self, rs1: u8, target: &TypedLabelRef) {
+        if !self.reachable {
+            return;
+        }
         self.buf.emit_relax_beqz(rs1, target.id);
         let cond_val = self.state.reg(rs1);
         let mut taken_assumps = self.state.assumptions.clone();
@@ -492,8 +506,16 @@ pub fn build_fn_log_add(
         body.emit_ld(reg::S0, reg::SP, 0);
     }
     body.emit_ld(reg::RA, reg::SP, 8);
-    // Restore SP by `+frame_sz` (emitted with concrete aligned size below; track symbolically via Param!).
-    let concrete_frame_sz = align_up(stack_align, 16);
+    // Restore SP by `+frame_sz` (matching the concrete prologue frame size below!).
+    let concrete_frame_sz = if bug == FnLogAddBug::MisalignedFrame {
+        12
+    } else {
+        align_up(stack_align, 16)
+    };
+    assert!(
+        concrete_frame_sz <= 2047,
+        "stack_align {stack_align} exceeds 12-bit RV64I frame immediate"
+    );
     body.buf
         .emit_addi(reg::SP, reg::SP, concrete_frame_sz as i32);
     body.state.set_reg(
@@ -562,15 +584,22 @@ pub fn package_pcc_dir(
         certs.len()
     );
     for c in certs {
+        let escaped_trace = c
+            .witness_trace
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        let escaped_backend = c.backend.replace(['\n', '\r'], " ");
         cert_text.push_str(&format!(
             "goal={} backend={} trace={}\n",
-            c.goal_hash, c.backend, c.witness_trace
+            c.goal_hash, escaped_backend, escaped_trace
         ));
     }
 
     let mut smt_text = String::new();
     for (_, vc) in frag.vcs.iter() {
-        smt_text.push_str(&format!("; VC: {}\n{}\n", vc.name, vc.to_smt2_query()));
+        let safe_name = vc.name.replace(['\n', '\r'], " ");
+        smt_text.push_str(&format!("; VC: {safe_name}\n{}\n", vc.to_smt2_query()));
     }
 
     let mut bin_dir = Dir::new();

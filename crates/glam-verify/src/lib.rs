@@ -482,4 +482,129 @@ mod tests {
         assert_eq!(Pred::And(vec![Pred::True]).to_smt2(), "true");
         assert_eq!(Pred::Or(vec![Pred::False]).to_smt2(), "false");
     }
+
+    #[test]
+    fn audit_v3_vc_sexpr_hoare_and_vc_value_soundness() {
+        use crate::hoare::reg;
+        // AUD-021a: hoare-prog memory aliasing soundness (a0 == a1 overwritten with 99 must fail a0 == 42!)
+        let alias_prog = r#"
+            (hoare-prog "alias_bug"
+              (pre (= init.a0 init.a1))
+              (ops (mov64 t0 42) (mov64 t1 99) (sd t0 a0 0) (sd t1 a1 0) (ld a0 a0 0))
+              (post (= cur.a0 42)))
+        "#;
+        let alias_vcs = parse_vc_spec(alias_prog).expect("parse alias_prog");
+        let mut cache = VerifyCache::new();
+        assert!(
+            verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &alias_vcs).is_err(),
+            "AUD-021a: aliasing store through a1 == a0 must refute cur.a0 == 42"
+        );
+
+        // AUD-021b: x86-64 `(align 16)` must NOT assert Aligned(init.rdx, 16)!
+        let rdx_prog = r#"
+            (hoare-prog "x86_rdx_bug"
+              (align 16)
+              (pre (= init.rdx 1))
+              (ops)
+              (post false))
+        "#;
+        let rdx_vcs = parse_vc_spec(rdx_prog).expect("parse rdx_prog");
+        assert!(
+            verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &rdx_vcs).is_err(),
+            "AUD-021b: x86-64 align 16 must NOT assume init.rdx % 16 == 0 (proving false)"
+        );
+
+        // AUD-021c: RV64 zero/x0 must be immutable 0 (never writable, never alias rax)
+        let zero_prog = r#"
+            (hoare-prog "rv64_zero_immutable"
+              (ops (mov64 zero 99))
+              (post (= cur.zero 0)))
+        "#;
+        let zero_vcs = parse_vc_spec(zero_prog).expect("parse zero_prog");
+        verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &zero_vcs)
+            .expect("AUD-021c: RV64 zero/x0 must remain constant 0 after mov64 zero 99");
+
+        // AUD-025: Duplicate `(goal ...)` in `(vc ...)` must be rejected (never drop earlier goal!)
+        let dup_goal = r#"(vc "dropped_obligation" (goal (= 1 2)) (goal true))"#;
+        assert!(
+            parse_vc_spec(dup_goal).is_err(),
+            "AUD-025: duplicate (goal ...) clause must return Err"
+        );
+
+        // AUD-022: hoare.rs emit_opaque_call must clobber RA!
+        let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+            SymExpr::InitReg(reg::SP),
+            16,
+        )]));
+        b.emit_opaque_call("fn_report", 16);
+        assert_ne!(
+            b.state().reg(reg::RA),
+            SymExpr::InitReg(reg::RA),
+            "AUD-022: emit_opaque_call (jal ra, 0) must clobber RA in SymState"
+        );
+
+        // AUD-028: vc_set_from_value_with_obj must FAIL CLOSED on missing DataDecl (no silent canonical fallback)
+        let mut empty_store = glam_obj::SpecStore::new();
+        let empty_sh = empty_store.insert(glam_obj::SpecNode::new());
+        let empty_obj = glam_obj::resolve_object(&mut empty_store, empty_sh).unwrap();
+        let dummy_vc_val = glam_eval::Value::Data {
+            data_name: "alias.VC".into(),
+            ctor_idx: 0,
+            fields: vec![
+                glam_eval::Value::Str("x".into()),
+                glam_eval::Value::Data {
+                    data_name: "alias.PredList".into(),
+                    ctor_idx: 0,
+                    fields: vec![],
+                },
+                glam_eval::Value::Data {
+                    data_name: "alias.Pred".into(),
+                    ctor_idx: 0,
+                    fields: vec![],
+                },
+            ],
+        };
+        assert!(
+            vc_set_from_value_with_obj(&empty_obj, &dummy_vc_val).is_err(),
+            "AUD-028: vc_set_from_value_with_obj must fail closed when DataDecl is missing in ResolvedObject"
+        );
+
+        // AUD-032: package_pcc_dir must escape multi-line LRAT trace and strip newlines from vc.name
+        let (mut frag, pool) = build_fn_log_add(16, FnLogAddBug::None);
+        frag.vcs.push(VerificationCondition::new(
+            "evil\n(assert false)",
+            vec![],
+            Pred::True,
+        ));
+        let certs = vec![ProofCertificate {
+            goal_hash: *frag.vcs.iter().next().unwrap().0,
+            backend: "glam-lrat-v1".into(),
+            witness_trace: "lrat-v1:\n1 0 1 0\n".into(),
+        }];
+        let (dir, _) = package_pcc_dir(&frag, &pool, &certs).unwrap();
+        let smt_bytes = match dir.open_path(&["proofs", "fn_log_add.smt2"]).unwrap() {
+            glam_eval::Artifact::Blob(b) => String::from_utf8(b.to_bytes()).unwrap(),
+            _ => panic!("expected blob"),
+        };
+        assert!(
+            !smt_bytes.contains("\n(assert false)"),
+            "AUD-032: vc.name newlines must be sanitized in .smt2 comments"
+        );
+        let cert_bytes = match dir.open_path(&["proofs", "fn_log_add.cert"]).unwrap() {
+            glam_eval::Artifact::Blob(b) => String::from_utf8(b.to_bytes()).unwrap(),
+            _ => panic!("expected blob"),
+        };
+        assert_eq!(
+            cert_bytes
+                .lines()
+                .filter(|l| l.starts_with("goal="))
+                .count(),
+            1,
+            "AUD-032: multi-line LRAT trace must stay framed on one cert line:\n{cert_bytes}"
+        );
+        assert!(
+            !cert_bytes.lines().any(|l| l == "1 0 1 0"),
+            "AUD-032: raw LRAT newline must be escaped in .cert:\n{cert_bytes}"
+        );
+    }
 }
