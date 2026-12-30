@@ -50,7 +50,13 @@ Five immutable node kinds + derived memo cache:
 - **Two Explicit Evaluation Contexts (`<user>` + `<project>` composition) & Multi-Layer CLI Flavors**:
   - **Pure Assembly Context (`<project>/<ref>`)**: Used by `check`, `verify`, `extract`, `export`, and hashing. Strictly pure—never reads the user profile, guaranteeing bit-for-bit reproducible artifacts.
   - **Interactive/Tooling Context (`Compose(project, <user>/head)`)**: Used by `view`, `serve`, `shell`, and custom CLI macros (`glam :<macro>`). Selected via `-u`/`--user <NAME>` > `$GLAM_USER` > default `user`; `<user>/head` is an ordinary versioned object in `$GLAM_HOME` (currently using `META.user.{cli,view,shell}.*`; migrating in Phase 4.5 to a dedicated `conf.*` namespace alongside `asm.result` for default extraction), disabled cleanly via `--pure` / `--no-user`.
-  - **Composable Multi-Layer CLI Flavors (planned Phase 4.5)**: Repeated `-p` (assembly layers, rightmost overrides earlier layers via C3), inline `-e` S-expr deltas, and remote ref URLs (`https://.../v1/refs/...`)—as well as repeated `-u` configuration flavors—compose into an **anonymous ephemeral `SpecNode`** on the fly (e.g., `glam -p rv64-app -p mod-align32 -e '(:override app.exit_code = 7u32)' extract`). Ephemeral composites do not clutter named `refs` and are reclaimable by `glam gc`, while still populating and hitting `cache.sqlite` via their per-layer semantic hashes.
+  - **Uniform Composable Multi-Layer CLI Flavors (Phase 4.5)**: Both `-p <spec>` (assembly layers) and `-u <spec>` (configuration layers) accept the exact same uniform specifier grammar—no separate asymmetric `-e` flag needed:
+    1. Local ref: `<project>` or `<project>/<ref>`
+    2. Content hash: `@<64-hex>`, `@<alg>:<hex>`, or `@b3:<hex>`
+    3. Remote ref URL: `http://...` / `https://...` (e.g., `https://.../v1/refs/<proj>/<ref>`)
+    4. Local `.glam` file: `./path.glam` or `file:///...`
+    5. Inline S-expression: recognized either by leading `(` or explicit `glam:(...)` URI prefix (e.g., `glam -p rv64-app -p mod-align32 -p '(:override app.exit_code = 7u32)' extract`, or `glam -u user -u 'glam:(:override conf.cli.v = "view --src")' :v`)
+    Repeated `-p` or `-u` layers compose left-to-right (rightmost layer wins via C3 / sequential parent layering) into an **anonymous ephemeral `SpecNode`** on the fly. Ephemeral composites do not clutter named `refs` and are reclaimable by `glam gc`, while still populating and hitting `cache.sqlite` via their per-layer semantic hashes.
 
 #### Multi-Agent Transactional VCS (CAS DAG + Structural `SpecDelta` Commutation + Read-Set OCC)
 Rather than unchecked headless pointer swaps (which silently clobber concurrent edits) or fragile line-based text merges (which miss semantic interface breakage), `glam` combines:

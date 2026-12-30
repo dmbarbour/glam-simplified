@@ -14,13 +14,13 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 | `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)** | **Shadowing forbidden** |
 | `!name` | Local variable, **linear (`1` / `Usage::One`)** | **Shadowing allowed** — ergonomic linear cursor rebinding (`!c` → `!c`); QTT guarantees the outer `!c` must be consumed by the RHS (zero silent leaks) |
 | `~name` | Local variable, **erased (`0` / `Usage::Zero`)** (types / proofs) | **Shadowing forbidden** |
-| `&name` *(planned Phase 4.5)* | Second-class **scoped read-only borrow** over `:unique` or `:linear` values (never escapes lexical frame; zero `'a` lifetime annotations) | **Shadowing forbidden** |
+| `&name` *(planned Phase 4.5)* | Second-class **structural read-only borrow** (`BorrowTy(T)`) over `:unique` or `:linear` values via `(:borrow !x as &rx in body)` or single-call sugar `(obs &!x)` (structurally forbids intermediate edits, never escapes lexical frame, zero `'a` lifetime annotations) | **Shadowing forbidden** |
 | `.` | Current prefix-object itself (`final`, `depth = 0`, `path = []`) — e.g. open self-type inside `:data` | Object slot |
 | `foo`, `a.b` | **`final`** slot at current prefix (`depth = 0`) | Object slot |
 | `_foo`, `_a.b` | **`prior`** layer of slot at current prefix (`depth = 0`) | Prior C3 / sequential override layer |
 | `^foo`, `^^foo` | **`final`** slot `1, 2, ...` enclosing prefix levels up (`depth = 1, 2, ...`) | Relative lexical depth (1 segment = 1 `^`) |
 | `^_foo`, `^^_foo` | **`prior`** layer `1, 2, ...` enclosing prefix levels up | Relative lexical depth |
-| `@<64-hex>` | Content-addressed `SpecHash` reference | Global content address |
+| `@<64-hex>`, `@<alg>:<hex>`, `@b3:<hex>` | Crypto-agile content-addressed `SpecHash` reference (`@b3:...` shorthand for `@blake3-256:...`) | Global content address |
 | `#x"..."`, `"..."` | Hex `Bytes` literal, UTF-8 `Str` literal | Literals |
 | `42`, `7u32`, `-8i32` | Typed numeric literals (`U64` default, or `u8`/`u16`/`u32`/`u64`/`i8`/`i16`/`i32`/`i64` suffix) | Literals |
 
