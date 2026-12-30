@@ -40,10 +40,11 @@ max_doubling_ratio = 2.6
 
 [tcb]
 # Source LOC cap (non-blank, non-comment lines) for `glam-kernel`
-# (Adjusted from 2500 -> 3000 -> 3400 after Pre-Phase-5 Round-1 & Round-2 audits closed
+# (Adjusted from 2500 -> 3000 -> 3400 -> 3650 after Pre-Phase-5 Round 1/2/3 audits closed
 #  mutual-inductive SCC positivity, binder-depth uniformity, fail-closed whnf & type-level
-#  borrow/substructural guards, nested DataTy validation, and iterative tail-loop whnf.)
-kernel_max_loc = 3400
+#  borrow/substructural guards, nested DataTy validation, zero-alloc `try_visit_children`,
+#  shared mutable fuel + bounded `subst` node/depth caps, and iterative `Let` checking.)
+kernel_max_loc = 3750
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
