@@ -14,7 +14,7 @@ use glam_hash::{
     CasEnvelope, ContentHash, HashAlg, HashError, NodeKind, RefIdx, SpecHash, WireReader,
     WireWriter,
 };
-use glam_kernel::{ArithOp, IntKind, MatchArm, PrimOp, Term, Usage};
+use glam_kernel::{ArithOp, IntKind, MatchArm, PrimOp, ResourceMode, Term, Usage};
 
 use crate::ObjError;
 use crate::path::{EdgeMap, PathMap, SlotPath};
@@ -559,6 +559,21 @@ pub fn write_term(w: &mut WireWriter, t: &Term) {
             write_term(w, ret_ty);
             write_term(w, body);
         }
+        Term::BorrowTy(inner) => {
+            w.write_u8(38);
+            write_term(w, inner);
+        }
+        Term::Borrow { target, obs, cont } => {
+            w.write_u8(39);
+            write_term(w, target);
+            write_term(w, obs);
+            write_term(w, cont);
+        }
+        Term::TryAlt { primary, fallback } => {
+            w.write_u8(40);
+            write_term(w, primary);
+            write_term(w, fallback);
+        }
     }
 }
 
@@ -728,6 +743,16 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             ret_ty: Box::new(read_term(r)?),
             body: Box::new(read_term(r)?),
         },
+        38 => Term::BorrowTy(Box::new(read_term(r)?)),
+        39 => Term::Borrow {
+            target: Box::new(read_term(r)?),
+            obs: Box::new(read_term(r)?),
+            cont: Box::new(read_term(r)?),
+        },
+        40 => Term::TryAlt {
+            primary: Box::new(read_term(r)?),
+            fallback: Box::new(read_term(r)?),
+        },
         other => {
             return Err(ObjError::WireDecode(HashError::InvalidWireTag(
                 "Term", other,
@@ -863,6 +888,15 @@ fn read_parent_edge(r: &mut WireReader<'_>, refs: &[ContentHash]) -> Result<Pare
     }
 }
 
+fn read_schema_flags(r: &mut WireReader<'_>) -> Result<(bool, ResourceMode), ObjError> {
+    let flags = r.read_u8().map_err(ObjError::WireDecode)?;
+    let is_opaque = (flags & 1) != 0;
+    let mode = ResourceMode::from_tag(flags >> 1).ok_or(ObjError::WireDecode(
+        HashError::InvalidWireTag("ResourceMode", flags >> 1),
+    ))?;
+    Ok((is_opaque, mode))
+}
+
 fn write_slot_body(w: &mut WireWriter, body: &SlotBody) {
     match body {
         SlotBody::Term { term, deps } => {
@@ -870,8 +904,15 @@ fn write_slot_body(w: &mut WireWriter, body: &SlotBody) {
             write_term(w, term);
             write_read_deps(w, deps);
         }
-        SlotBody::DataSchema { params, deps } => {
-            w.write_u8(1).write_u32(params.len() as u32);
+        SlotBody::DataSchema {
+            params,
+            is_opaque,
+            mode,
+            deps,
+        } => {
+            w.write_u8(1)
+                .write_u8((*is_opaque as u8) | (mode.tag() << 1))
+                .write_u32(params.len() as u32);
             for (u, ty) in params {
                 write_usage(w, *u);
                 write_term(w, ty);
@@ -886,8 +927,9 @@ fn write_slot_body(w: &mut WireWriter, body: &SlotBody) {
             }
             write_read_deps(w, deps);
         }
-        SlotBody::StructSchema => {
-            w.write_u8(3);
+        SlotBody::StructSchema { is_opaque, mode } => {
+            w.write_u8(3)
+                .write_u8((*is_opaque as u8) | (mode.tag() << 1));
         }
         SlotBody::StructField { field_ty, deps } => {
             w.write_u8(4);
@@ -905,13 +947,19 @@ fn read_slot_body(r: &mut WireReader<'_>) -> Result<SlotBody, ObjError> {
             Ok(SlotBody::Term { term, deps })
         }
         1 => {
+            let (is_opaque, mode) = read_schema_flags(r)?;
             let plen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
             let mut params = Vec::with_capacity(plen.min(32));
             for _ in 0..plen {
                 params.push((read_usage(r)?, read_term(r)?));
             }
             let deps = read_read_deps(r)?;
-            Ok(SlotBody::DataSchema { params, deps })
+            Ok(SlotBody::DataSchema {
+                params,
+                is_opaque,
+                mode,
+                deps,
+            })
         }
         2 => {
             let flen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
@@ -922,7 +970,10 @@ fn read_slot_body(r: &mut WireReader<'_>) -> Result<SlotBody, ObjError> {
             let deps = read_read_deps(r)?;
             Ok(SlotBody::CtorField { fields, deps })
         }
-        3 => Ok(SlotBody::StructSchema),
+        3 => {
+            let (is_opaque, mode) = read_schema_flags(r)?;
+            Ok(SlotBody::StructSchema { is_opaque, mode })
+        }
         4 => {
             let field_ty = read_term(r)?;
             let deps = read_read_deps(r)?;

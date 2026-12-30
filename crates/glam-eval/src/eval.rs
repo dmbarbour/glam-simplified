@@ -384,20 +384,28 @@ pub fn std_eval_env() -> Env {
     env
 }
 
+/// Internal evaluator stack slot: first-order `Value` OR non-escaping second-class callable
+/// (trait methods, callbacks passed to second-class functions). NEVER stored in `Value`.
+#[derive(Clone, Debug)]
+enum EnvSlot {
+    Val(Value),
+    SecondClass { term: Term, env: Vec<EnvSlot> },
+}
+
 /// Active structural recursion frame (`Rec` self-reference stays second-class, never escapes!).
 #[derive(Clone, Copy)]
 struct RecCtx<'a> {
     rec_slot: usize,
     rec_term: &'a Term,
     rec_body: &'a Term,
-    rec_outer_env: &'a [Value],
+    rec_outer_env: &'a [EnvSlot],
 }
 
 /// Non-escaping second-class callable passed transiently into higher-order builtins (`map`, `scan`, etc.).
 #[derive(Clone, Debug)]
 struct SecondClassFn<'a> {
     term: &'a Term,
-    env: Vec<Value>,
+    env: Vec<EnvSlot>,
 }
 
 /// Memoized, thread-safe staged evaluator over a resolved open object (`ResolvedObject`).
@@ -483,13 +491,14 @@ impl ObjectEvaluator {
 
     /// Evaluate any closed or locally-scoped `Term` against this object's slots.
     pub fn eval_term(self: &Arc<Self>, term: &Term, env: &[Value]) -> Result<Value, EvalError> {
-        self.eval_inner(term, env, None)
+        let slots: Vec<EnvSlot> = env.iter().cloned().map(EnvSlot::Val).collect();
+        self.eval_inner(term, &slots, None)
     }
 
     fn eval_inner(
         self: &Arc<Self>,
         term: &Term,
-        env: &[Value],
+        env: &[EnvSlot],
         rec: Option<RecCtx<'_>>,
     ) -> Result<Value, EvalError> {
         let s = self.steps.fetch_add(1, Ordering::Relaxed) + 1;
@@ -508,6 +517,7 @@ impl ObjectEvaluator {
             | Term::RecordTy(_)
             | Term::ArrayTy { .. }
             | Term::LazyTy(_)
+            | Term::BorrowTy(_)
             | Term::IsFlat(_)
             | Term::FlatProof(_)
             | Term::DataTy { .. }
@@ -533,7 +543,10 @@ impl ObjectEvaluator {
                 {
                     return Err(EvalError::FirstClassFunctionEscaped);
                 }
-                Ok(env[pos].clone())
+                match &env[pos] {
+                    EnvSlot::Val(v) => Ok(v.clone()),
+                    EnvSlot::SecondClass { .. } => Err(EvalError::FirstClassFunctionEscaped),
+                }
             }
             Term::Global(name) => {
                 if name == "dir_empty" {
@@ -551,14 +564,14 @@ impl ObjectEvaluator {
                 mult, val, body, ..
             } => {
                 // `0`-erased bindings are NEVER evaluated!
-                let v = if *mult == Usage::Zero {
-                    Value::Erased
+                let slot = if *mult == Usage::Zero {
+                    EnvSlot::Val(Value::Erased)
                 } else {
-                    self.eval_inner(val, env, rec)?
+                    EnvSlot::Val(self.eval_inner(val, env, rec)?)
                 };
                 let mut next_env = Vec::with_capacity(env.len() + 1);
                 next_env.extend_from_slice(env);
-                next_env.push(v);
+                next_env.push(slot);
                 self.eval_inner(body, &next_env, rec)
             }
             Term::Pair {
@@ -578,8 +591,8 @@ impl ObjectEvaluator {
                 };
                 let mut next_env = Vec::with_capacity(env.len() + 2);
                 next_env.extend_from_slice(env);
-                next_env.push(*v1);
-                next_env.push(*v2);
+                next_env.push(EnvSlot::Val(*v1));
+                next_env.push(EnvSlot::Val(*v2));
                 self.eval_inner(body, &next_env, rec)
             }
             Term::If {
@@ -636,7 +649,13 @@ impl ObjectEvaluator {
                 root_spec: Some(self.object.root_spec.clone()),
                 slot: None,
                 expr: (**inner).clone(),
-                env_data: env.to_vec(),
+                env_data: env
+                    .iter()
+                    .map(|s| match s {
+                        EnvSlot::Val(v) => v.clone(),
+                        EnvSlot::SecondClass { .. } => Value::Erased,
+                    })
+                    .collect(),
             }))),
             Term::Force(expr) => {
                 let Value::Lazy(handle) = self.eval_inner(expr, env, rec)? else {
@@ -677,20 +696,84 @@ impl ObjectEvaluator {
                     })?;
                 let mut next_env = Vec::with_capacity(env.len() + fields.len());
                 next_env.extend_from_slice(env);
-                next_env.extend(fields);
+                next_env.extend(fields.into_iter().map(EnvSlot::Val));
                 self.eval_inner(&arm.body, &next_env, rec)
+            }
+            Term::Borrow { target, obs, cont } => {
+                let target_val = self.eval_inner(target, env, rec)?;
+                let mut obs_env = Vec::with_capacity(env.len() + 1);
+                obs_env.extend_from_slice(env);
+                obs_env.push(EnvSlot::Val(target_val.clone()));
+                let obs_val = self.eval_inner(obs, &obs_env, rec)?;
+                let mut cont_env = Vec::with_capacity(env.len() + 2);
+                cont_env.extend_from_slice(env);
+                cont_env.push(EnvSlot::Val(target_val));
+                cont_env.push(EnvSlot::Val(obs_val));
+                self.eval_inner(cont, &cont_env, rec)
+            }
+            Term::TryAlt { primary, fallback } => {
+                let p = self.eval_inner(primary, env, rec)?;
+                if let Value::Pair(ref ok, _) = p
+                    && matches!(**ok, Value::Bool(true))
+                {
+                    return Ok(p);
+                }
+                self.eval_inner(fallback, env, rec)
             }
             Term::App { .. } => self.eval_app_spine(term, env, rec),
         }
     }
 
+    /// Evaluate an argument passed to a `Term::Lam` into either a first-order `EnvSlot::Val`
+    /// or a non-escaping `EnvSlot::SecondClass` callable (for trait methods & callbacks!).
+    fn eval_arg_slot(
+        self: &Arc<Self>,
+        arg: &Term,
+        env: &[EnvSlot],
+        rec: Option<RecCtx<'_>>,
+    ) -> Result<EnvSlot, EvalError> {
+        match arg {
+            Term::Lam { .. } | Term::Rec { .. } => Ok(EnvSlot::SecondClass {
+                term: arg.clone(),
+                env: env.to_vec(),
+            }),
+            Term::Var(idx) => {
+                let pos = env
+                    .len()
+                    .checked_sub(1 + *idx)
+                    .ok_or(EvalError::UnboundVar(*idx))?;
+                if let Some(r) = rec
+                    && pos == r.rec_slot
+                {
+                    return Ok(EnvSlot::SecondClass {
+                        term: r.rec_term.clone(),
+                        env: r.rec_outer_env.to_vec(),
+                    });
+                }
+                Ok(env[pos].clone())
+            }
+            Term::Global(name) if name != "dir_empty" => {
+                if let Ok(elab) = self.resolve_global_eval_term(name)
+                    && matches!(elab, Term::Lam { .. } | Term::Rec { .. })
+                {
+                    return Ok(EnvSlot::SecondClass {
+                        term: elab,
+                        env: Vec::new(),
+                    });
+                }
+                Ok(EnvSlot::Val(self.eval_inner(arg, env, rec)?))
+            }
+            _ => Ok(EnvSlot::Val(self.eval_inner(arg, env, rec)?)),
+        }
+    }
+
     /// Collect a curried application spine `head arg_0 arg_1 ... arg_k` and dispatch
-    /// directly to second-class builtins, lambdas, structural `Rec`, or object methods
-    /// with ZERO escaping heap closures and TRUE `0`-multiplicity argument skipping!
+    /// directly to second-class builtins, lambdas, structural `Rec`, local second-class params,
+    /// or object methods with ZERO escaping heap closures and TRUE `0`-multiplicity skipping!
     fn eval_app_spine(
         self: &Arc<Self>,
         term: &Term,
-        env: &[Value],
+        env: &[EnvSlot],
         rec: Option<RecCtx<'_>>,
     ) -> Result<Value, EvalError> {
         let mut spine: Vec<&Term> = Vec::new();
@@ -701,16 +784,28 @@ impl ObjectEvaluator {
         }
         spine.reverse();
 
-        // Direct self-recursive call inside `Rec` (`Var(idx)` resolving to `rec_slot`)!
-        if let Term::Var(idx) = head
-            && let Some(r) = rec
-            && env.len().checked_sub(1 + *idx) == Some(r.rec_slot)
-        {
-            if spine.len() != 1 {
-                return Err(EvalError::FirstClassFunctionEscaped);
+        // Direct self-recursive call inside `Rec` OR local second-class function call (`$m.op`)!
+        if let Term::Var(idx) = head {
+            let pos = env
+                .len()
+                .checked_sub(1 + *idx)
+                .ok_or(EvalError::UnboundVar(*idx))?;
+            if let Some(r) = rec
+                && pos == r.rec_slot
+            {
+                if spine.len() != 1 {
+                    return Err(EvalError::FirstClassFunctionEscaped);
+                }
+                let a = self.eval_inner(spine[0], env, rec)?;
+                return self.eval_rec_call(r.rec_term, r.rec_body, r.rec_outer_env, a);
             }
-            let a = self.eval_inner(spine[0], env, rec)?;
-            return self.eval_rec_call(r.rec_term, r.rec_body, r.rec_outer_env, a);
+            if let EnvSlot::SecondClass {
+                term: sc_term,
+                env: sc_env,
+            } = &env[pos]
+            {
+                return self.apply_callable_spine(sc_term, sc_env, &spine, env, rec);
+            }
         }
 
         if let Term::Global(name) = head {
@@ -729,9 +824,9 @@ impl ObjectEvaluator {
     fn apply_callable_spine(
         self: &Arc<Self>,
         callee: &Term,
-        callee_env: &[Value],
+        callee_env: &[EnvSlot],
         spine: &[&Term],
-        arg_env: &[Value],
+        arg_env: &[EnvSlot],
         arg_rec: Option<RecCtx<'_>>,
     ) -> Result<Value, EvalError> {
         let mut cur_term = callee;
@@ -741,12 +836,12 @@ impl ObjectEvaluator {
         while idx < spine.len() {
             match cur_term {
                 Term::Lam { mult, body, .. } => {
-                    let v = if *mult == Usage::Zero {
-                        Value::Erased
+                    let slot = if *mult == Usage::Zero {
+                        EnvSlot::Val(Value::Erased)
                     } else {
-                        self.eval_inner(spine[idx], arg_env, arg_rec)?
+                        self.eval_arg_slot(spine[idx], arg_env, arg_rec)?
                     };
-                    cur_env.push(v);
+                    cur_env.push(slot);
                     cur_term = body;
                     idx += 1;
                 }
@@ -754,9 +849,9 @@ impl ObjectEvaluator {
                     mult, val, body, ..
                 } => {
                     let v = if *mult == Usage::Zero {
-                        Value::Erased
+                        EnvSlot::Val(Value::Erased)
                     } else {
-                        self.eval_term(val, &cur_env)?
+                        EnvSlot::Val(self.eval_inner(val, &cur_env, None)?)
                     };
                     cur_env.push(v);
                     cur_term = body;
@@ -781,13 +876,13 @@ impl ObjectEvaluator {
                 }
             }
         }
-        self.eval_term(cur_term, &cur_env)
+        self.eval_inner(cur_term, &cur_env, None)
     }
 
     fn apply_callable_values(
         self: &Arc<Self>,
         callee: &Term,
-        callee_env: &[Value],
+        callee_env: &[EnvSlot],
         args: &[Value],
     ) -> Result<Value, EvalError> {
         let mut cur_term = callee;
@@ -802,7 +897,7 @@ impl ObjectEvaluator {
                     } else {
                         args[idx].clone()
                     };
-                    cur_env.push(v);
+                    cur_env.push(EnvSlot::Val(v));
                     cur_term = body;
                     idx += 1;
                 }
@@ -812,9 +907,9 @@ impl ObjectEvaluator {
                     let v = if *mult == Usage::Zero {
                         Value::Erased
                     } else {
-                        self.eval_term(val, &cur_env)?
+                        self.eval_inner(val, &cur_env, None)?
                     };
-                    cur_env.push(v);
+                    cur_env.push(EnvSlot::Val(v));
                     cur_term = body;
                 }
                 Term::Rec { mult, body, .. } => {
@@ -837,7 +932,7 @@ impl ObjectEvaluator {
                 }
             }
         }
-        self.eval_term(cur_term, &cur_env)
+        self.eval_inner(cur_term, &cur_env, None)
     }
 
     /// Execute a structurally terminating `Rec` call (`Var(0) = x`, `Var(1) = self_rec`).
@@ -845,13 +940,13 @@ impl ObjectEvaluator {
         self: &Arc<Self>,
         rec_term: &Term,
         body: &Term,
-        outer_env: &[Value],
+        outer_env: &[EnvSlot],
         arg_val: Value,
     ) -> Result<Value, EvalError> {
         let mut env = outer_env.to_vec();
         let rec_slot = env.len();
-        env.push(Value::Erased); // placeholder for second-class `self_rec`
-        env.push(arg_val);
+        env.push(EnvSlot::Val(Value::Erased)); // placeholder for second-class `self_rec`
+        env.push(EnvSlot::Val(arg_val));
         self.eval_inner(
             body,
             &env,
@@ -869,6 +964,16 @@ impl ObjectEvaluator {
         sc: &SecondClassFn<'_>,
         args: &[Value],
     ) -> Result<Value, EvalError> {
+        if let Term::Var(idx) = sc.term {
+            let pos = sc
+                .env
+                .len()
+                .checked_sub(1 + *idx)
+                .ok_or(EvalError::UnboundVar(*idx))?;
+            if let EnvSlot::SecondClass { term, env } = &sc.env[pos] {
+                return self.apply_callable_values(term, env, args);
+            }
+        }
         if let Term::Global(name) = sc.term {
             let elab = self.resolve_global_eval_term(name)?;
             return self.apply_callable_values(&elab, &[], args);
@@ -880,7 +985,7 @@ impl ObjectEvaluator {
         self: &Arc<Self>,
         name: &str,
         spine: &[&Term],
-        env: &[Value],
+        env: &[EnvSlot],
         rec: Option<RecCtx<'_>>,
     ) -> Result<Option<Value>, EvalError> {
         match name {

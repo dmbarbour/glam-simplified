@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::prim::{ArithOp, IntKind, PrimOp};
 use crate::term::Term;
-use crate::usage::{Usage, UsageVec};
+use crate::usage::{ResourceMode, Usage, UsageVec};
 
 /// Reduction fuel cap to guarantee decidable, bounded kernel checking.
 const DEFAULT_FUEL: usize = 4096;
@@ -38,6 +38,8 @@ pub struct InductiveDecl {
     pub ctors: Vec<CtorDecl>,
     /// `true` iff any constructor field recursively references `self.name`.
     pub is_recursive: bool,
+    /// Substructural resource discipline (`UNRESTRICTED`, `LINEAR`, `UNIQUE`, or both).
+    pub mode: ResourceMode,
 }
 
 /// Global typing environment (declarations + registered inductive datatypes).
@@ -51,11 +53,9 @@ impl Env {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn insert_opaque(&mut self, name: impl Into<String>, ty: Term) {
         self.decls.insert(name.into(), Decl { ty, body: None });
     }
-
     pub fn insert_transparent(&mut self, name: impl Into<String>, ty: Term, body: Term) {
         self.decls.insert(
             name.into(),
@@ -65,39 +65,52 @@ impl Env {
             },
         );
     }
-
     pub fn get(&self, name: &str) -> Option<&Decl> {
         self.decls.get(name)
     }
-
     pub fn get_inductive(&self, name: &str) -> Option<&InductiveDecl> {
         self.inductives.get(name)
     }
-
-    /// Register an inductive datatype after enforcing:
-    /// 1. Second-class runtime functions (no runtime `Pi` inside `1`/`ω` constructor fields),
-    /// 2. Strict positivity (no negative recursive occurrences of `name`).
     pub fn register_inductive(
         &mut self,
         name: impl Into<String>,
         params: Vec<(Usage, Term)>,
         ctors: Vec<CtorDecl>,
     ) -> Result<(), KernelError> {
+        self.register_inductive_with_mode(name, params, ctors, ResourceMode::UNRESTRICTED)
+    }
+
+    /// Register an inductive datatype with explicit `ResourceMode` (`UNRESTRICTED`/`LINEAR`/`UNIQUE`),
+    /// enforcing second-class function/borrow prohibition, strict positivity, and substructural rules.
+    pub fn register_inductive_with_mode(
+        &mut self,
+        name: impl Into<String>,
+        params: Vec<(Usage, Term)>,
+        ctors: Vec<CtorDecl>,
+        mode: ResourceMode,
+    ) -> Result<(), KernelError> {
         let name = name.into();
         let mut is_recursive = false;
+        let mut effective_mode = mode;
         for ctor in &ctors {
             for (mult, fty) in &ctor.fields {
-                if *mult != Usage::Zero && contains_runtime_pi(self, fty) {
-                    return Err(KernelError::FirstClassFunctionForbidden {
-                        context: format!("inductive {}::{}", name, ctor.name),
-                        ty: Box::new(fty.clone()),
-                    });
+                if *mult != Usage::Zero {
+                    check_first_order_raw(
+                        self,
+                        fty,
+                        &format!("inductive {}::{}", name, ctor.name),
+                    )?;
+                    ensure_binding_mult(self, *mult, fty)?;
+                    let fm = type_resource_mode(self, fty);
+                    if !mode.is_substructural() && fm.is_substructural() {
+                        return Err(KernelError::SubstructuralRequiresLinearUsage(Box::new(
+                            fty.clone(),
+                        )));
+                    }
+                    effective_mode = effective_mode.join(fm);
                 }
                 if !check_strictly_positive(&name, fty, true) {
-                    return Err(KernelError::NonPositiveInductive {
-                        data_name: name.clone(),
-                        ctor_name: ctor.name.clone(),
-                    });
+                    return Err(KernelError::NonPositiveInductive(name, ctor.name.clone()));
                 }
                 if mentions_data(&name, fty) {
                     is_recursive = true;
@@ -111,6 +124,7 @@ impl Env {
                 params,
                 ctors,
                 is_recursive,
+                mode: effective_mode,
             },
         );
         Ok(())
@@ -130,36 +144,15 @@ pub enum KernelError {
     UnboundVar(usize),
     UnknownGlobal(String),
     UnknownInductive(String),
-    UnknownCtor {
-        data_name: String,
-        ctor_idx: usize,
-    },
-    UnknownField {
-        field: String,
-    },
-    ExpectedType {
-        got: Box<Term>,
-    },
-    ExpectedPi {
-        got: Box<Term>,
-    },
-    ExpectedSigma {
-        got: Box<Term>,
-    },
-    ExpectedRecord {
-        got: Box<Term>,
-    },
-    ExpectedLazy {
-        got: Box<Term>,
-    },
-    ExpectedInductive {
-        got: Box<Term>,
-    },
-    ArityMismatch {
-        context: String,
-        expected: usize,
-        found: usize,
-    },
+    UnknownCtor(String, usize),
+    UnknownField(String),
+    ExpectedType(Box<Term>),
+    ExpectedPi(Box<Term>),
+    ExpectedSigma(Box<Term>),
+    ExpectedRecord(Box<Term>),
+    ExpectedLazy(Box<Term>),
+    ExpectedInductive(Box<Term>),
+    ArityMismatch(String, usize, usize),
     TypeMismatch {
         expected: Box<Term>,
         found: Box<Term>,
@@ -173,25 +166,14 @@ pub enum KernelError {
         then_usage: Vec<Usage>,
         else_usage: Vec<Usage>,
     },
-    PairMultiplicityMismatch {
-        expected: Usage,
-        found: Usage,
-    },
-    FirstClassFunctionForbidden {
-        context: String,
-        ty: Box<Term>,
-    },
-    NonPositiveInductive {
-        data_name: String,
-        ctor_name: String,
-    },
-    NonExhaustiveMatch {
-        data_name: String,
-        missing_ctor: usize,
-    },
-    NotFlatType {
-        ty: Box<Term>,
-    },
+    PairMultiplicityMismatch(Usage, Usage),
+    FirstClassFunctionForbidden(String, Box<Term>),
+    SecondClassBorrowEscaped(String, Box<Term>),
+    SubstructuralRequiresLinearUsage(Box<Term>),
+    UniqueCapturedInSpeculation(usize),
+    NonPositiveInductive(String, String),
+    NonExhaustiveMatch(String, usize),
+    NotFlatType(Box<Term>),
     NonStructuralRecursion,
     ReductionFuelExhausted,
 }
@@ -219,6 +201,17 @@ fn expect_eq(
     Ok(())
 }
 
+fn expect_sigma(env: &Env, ty: &Term) -> Result<(Usage, Box<Term>, Box<Term>), KernelError> {
+    match whnf(env, ty, DEFAULT_FUEL)? {
+        Term::Sigma {
+            fst_mult,
+            fst_ty,
+            snd_ty,
+        } => Ok((fst_mult, fst_ty, snd_ty)),
+        w => Err(KernelError::ExpectedSigma(Box::new(w))),
+    }
+}
+
 fn check_mult(binder_depth: usize, declared: Usage, consumed: Usage) -> Result<(), KernelError> {
     if !declared.allows_consumption(consumed) {
         return Err(KernelError::MultiplicityViolation {
@@ -230,32 +223,31 @@ fn check_mult(binder_depth: usize, declared: Usage, consumed: Usage) -> Result<(
     Ok(())
 }
 
-/// Check that `term` has type `expected_ty` in `env` at top-level runtime usage `Usage::One`.
 pub fn check(env: &Env, term: &Term, expected_ty: &Term) -> Result<(), KernelError> {
     let mut ctx = Vec::new();
-    let _sort = ensure_sort(env, &mut ctx, expected_ty)?;
-    let (inferred, _usages) = infer(env, &mut ctx, term, Usage::One)?;
+    let mode = if matches!(ensure_sort(env, &mut ctx, expected_ty)?, Term::Prop) {
+        Usage::Zero
+    } else {
+        Usage::One
+    };
+    let (inferred, _) = infer(env, &mut ctx, term, mode)?;
     expect_eq(env, &mut ctx, &inferred, expected_ty)
 }
 
-/// Infer the type of a closed `term` in `env` at usage `Usage::One`.
 pub fn infer_closed(env: &Env, term: &Term) -> Result<Term, KernelError> {
-    let mut ctx = Vec::new();
-    let (ty, _usages) = infer(env, &mut ctx, term, Usage::One)?;
-    Ok(ty)
+    Ok(infer(env, &mut Vec::new(), term, Usage::One)?.0)
 }
 
 fn locals_to_ctx(locals: &[(Usage, Term)]) -> Vec<LocalEntry> {
     locals
         .iter()
-        .map(|(m, t)| LocalEntry {
-            mult: *m,
-            ty: t.clone(),
+        .map(|(mult, ty)| LocalEntry {
+            mult: *mult,
+            ty: ty.clone(),
         })
         .collect()
 }
 
-/// Infer the type of `term` under explicit local binder types (`locals[0]` = outermost).
 pub fn infer_with_locals(
     env: &Env,
     locals: &[(Usage, Term)],
@@ -264,7 +256,6 @@ pub fn infer_with_locals(
     Ok(infer(env, &mut locals_to_ctx(locals), term, Usage::Zero)?.0)
 }
 
-/// Check definitional equality of `a` and `b` under explicit local binder types.
 pub fn def_eq_with_locals(
     env: &Env,
     locals: &[(Usage, Term)],
@@ -274,86 +265,269 @@ pub fn def_eq_with_locals(
     def_eq(env, &mut locals_to_ctx(locals), a, b, DEFAULT_FUEL)
 }
 
-/// Check whether `ty` is guaranteed fixed-stride unboxed (`IsFlat`) for JIT/GPGPU kernels.
 pub fn is_flat_type(env: &Env, ty: &Term) -> bool {
-    let mut ctx = Vec::new();
-    is_flat_in_ctx(env, &mut ctx, ty, 32)
+    is_flat_in_ctx(env, &mut Vec::new(), ty, 32)
+}
+
+fn whnf_or(env: &Env, ty: &Term) -> Term {
+    whnf(env, ty, DEFAULT_FUEL).unwrap_or_else(|_| ty.clone())
 }
 
 fn is_flat_in_ctx(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term, depth: usize) -> bool {
     if depth == 0 {
         return false;
     }
-    let w = whnf(env, ty, DEFAULT_FUEL).unwrap_or_else(|_| ty.clone());
-    match &w {
+    let ok = |ctx: &mut Vec<LocalEntry>, t: &Term| {
+        is_prop_type(env, ctx, t).unwrap_or(false) || is_flat_in_ctx(env, ctx, t, depth - 1)
+    };
+    match whnf_or(env, ty) {
         Term::UnitTy | Term::BoolTy | Term::IntTy(_) => true,
-        Term::RecordTy(fields) => fields.iter().all(|(_, fty)| {
-            is_prop_type(env, ctx, fty).unwrap_or(false) || is_flat_in_ctx(env, ctx, fty, depth - 1)
-        }),
+        Term::RecordTy(fields) => fields.iter().all(|(_, fty)| ok(ctx, fty)),
         Term::Sigma {
             fst_mult,
             fst_ty,
             snd_ty,
         } => {
-            let fst_ok = *fst_mult == Usage::Zero
-                || is_prop_type(env, ctx, fst_ty).unwrap_or(false)
-                || is_flat_in_ctx(env, ctx, fst_ty, depth - 1);
-            ctx.push(LocalEntry {
-                mult: *fst_mult,
-                ty: (**fst_ty).clone(),
-            });
-            let snd_ok = is_prop_type(env, ctx, snd_ty).unwrap_or(false)
-                || is_flat_in_ctx(env, ctx, snd_ty, depth - 1);
-            ctx.pop();
-            fst_ok && snd_ok
+            (fst_mult == Usage::Zero || ok(ctx, &fst_ty))
+                && with_local(ctx, fst_mult, *fst_ty, |ctx| ok(ctx, &snd_ty))
         }
-        Term::ArrayTy { elem_ty, .. } => is_flat_in_ctx(env, ctx, elem_ty, depth - 1),
-        Term::DataTy { name, args } => {
-            let Some(decl) = env.get_inductive(name) else {
-                return false;
-            };
-            if decl.is_recursive {
-                return false;
-            }
-            decl.ctors.iter().all(|ctor| {
-                ctor.fields.iter().all(|(m, fty)| {
-                    if *m == Usage::Zero {
-                        return true;
-                    }
-                    let inst = subst_params(fty, args);
-                    is_prop_type(env, ctx, &inst).unwrap_or(false)
-                        || is_flat_in_ctx(env, ctx, &inst, depth - 1)
-                })
-            })
-        }
+        Term::ArrayTy { elem_ty, .. } => is_flat_in_ctx(env, ctx, &elem_ty, depth - 1),
+        Term::DataTy { name, args } => env.get_inductive(&name).is_some_and(|decl| {
+            !decl.is_recursive
+                && decl
+                    .ctors
+                    .iter()
+                    .flat_map(|c| &c.fields)
+                    .all(|(m, fty)| *m == Usage::Zero || ok(ctx, &subst_params(fty, &args)))
+        }),
         _ => false,
     }
 }
 
-/// Check whether `ty` contains any escaping runtime (`1`/`ω`) function arrow `Pi`.
-fn contains_runtime_pi(env: &Env, ty: &Term) -> bool {
-    let w = whnf(env, ty, DEFAULT_FUEL).unwrap_or_else(|_| ty.clone());
-    match &w {
-        Term::Pi { body_ty, .. } => {
-            // `Prop`-valued universal propositions (`∀ x, P x`) are erased (`0`) and allowed.
-            !matches!(
-                whnf(env, body_ty, DEFAULT_FUEL).unwrap_or_else(|_| (**body_ty).clone()),
+fn type_has(env: &Env, ty: &Term, pi: bool, bor: bool) -> bool {
+    match whnf_or(env, ty) {
+        Term::BorrowTy(_) => bor,
+        Term::Pi {
+            param_ty, body_ty, ..
+        } => {
+            (pi && !matches!(
+                whnf_or(env, &body_ty),
                 Term::Prop | Term::Eq { .. } | Term::IsFlat(_)
-            )
+            )) || (bor
+                && (type_has(env, &param_ty, false, true) || type_has(env, &body_ty, false, true)))
         }
         Term::Sigma {
             fst_mult,
             fst_ty,
             snd_ty,
         } => {
-            (*fst_mult != Usage::Zero && contains_runtime_pi(env, fst_ty))
-                || contains_runtime_pi(env, snd_ty)
+            ((bor || fst_mult != Usage::Zero) && type_has(env, &fst_ty, pi, bor))
+                || type_has(env, &snd_ty, pi, bor)
         }
-        Term::RecordTy(fields) => fields.iter().any(|(_, t)| contains_runtime_pi(env, t)),
-        Term::ArrayTy { elem_ty, .. } => contains_runtime_pi(env, elem_ty),
-        Term::LazyTy(inner) => contains_runtime_pi(env, inner),
+        Term::RecordTy(fs) => fs.iter().any(|(_, t)| type_has(env, t, pi, bor)),
+        Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => type_has(env, &elem_ty, pi, bor),
+        Term::DataTy { args, .. } if bor => args.iter().any(|a| type_has(env, a, false, true)),
         _ => false,
     }
+}
+
+fn contains_borrow_ty(env: &Env, ty: &Term) -> bool {
+    type_has(env, ty, false, true)
+}
+
+fn borrow_field_ty(env: &Env, is_borrowed: bool, ty: Term) -> Term {
+    if is_borrowed && type_resource_mode(env, &ty).is_substructural() {
+        Term::borrow_ty(ty)
+    } else {
+        ty
+    }
+}
+
+fn with_local<R>(
+    ctx: &mut Vec<LocalEntry>,
+    mult: Usage,
+    ty: Term,
+    f: impl FnOnce(&mut Vec<LocalEntry>) -> R,
+) -> R {
+    ctx.push(LocalEntry { mult, ty });
+    let r = f(ctx);
+    ctx.pop();
+    r
+}
+
+fn check_expr(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    term: &Term,
+    expected: &Term,
+    mode: Usage,
+) -> Result<UsageVec, KernelError> {
+    let (ty, u) = infer(env, ctx, term, mode)?;
+    expect_eq(env, ctx, &ty, expected)?;
+    Ok(u)
+}
+
+/// Unified `(ResourceMode, is_concrete_copyable)` structural analysis of `ty`.
+/// `copyable == false` for polymorphic `Var` and opaque `Global` (e.g. `Cursor`).
+fn type_props(env: &Env, ty: &Term, depth: usize) -> (ResourceMode, bool) {
+    if depth == 0 {
+        return (ResourceMode::UNRESTRICTED, false);
+    }
+    match whnf_or(env, ty) {
+        Term::UnitTy
+        | Term::BoolTy
+        | Term::IntTy(_)
+        | Term::StrTy
+        | Term::BytesTy
+        | Term::BorrowTy(_)
+        | Term::Prop
+        | Term::Eq { .. }
+        | Term::IsFlat(_) => (ResourceMode::UNRESTRICTED, true),
+        Term::RecordTy(fs) => {
+            fs.iter()
+                .fold((ResourceMode::UNRESTRICTED, true), |(m, c), (_, f)| {
+                    let (fm, fc) = type_props(env, f, depth - 1);
+                    (m.join(fm), c && fc)
+                })
+        }
+        Term::Sigma {
+            fst_mult,
+            fst_ty,
+            snd_ty,
+        } => {
+            let (fm, fc) = if fst_mult == Usage::Zero {
+                (ResourceMode::UNRESTRICTED, true)
+            } else {
+                type_props(env, &fst_ty, depth - 1)
+            };
+            let (sm, sc) = type_props(env, &snd_ty, depth - 1);
+            (fm.join(sm), fc && sc)
+        }
+        Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
+            type_props(env, &elem_ty, depth - 1)
+        }
+        Term::DataTy { name, args } => {
+            env.get_inductive(&name)
+                .map_or((ResourceMode::UNRESTRICTED, false), |d| {
+                    let copyable = !d.mode.is_substructural()
+                        && d.ctors.iter().flat_map(|c| &c.fields).all(|(m, f)| {
+                            *m == Usage::Zero || {
+                                let inst = subst_params(f, &args);
+                                matches!(&inst, Term::DataTy { name: n, .. } if n == &name)
+                                    || type_props(env, &inst, depth - 1).1
+                            }
+                        });
+                    (d.mode, copyable)
+                })
+        }
+        _ => (ResourceMode::UNRESTRICTED, false),
+    }
+}
+
+/// Compute the structural substructural `ResourceMode` (`UNRESTRICTED`/`LINEAR`/`UNIQUE`) of `ty`.
+pub fn type_resource_mode(env: &Env, ty: &Term) -> ResourceMode {
+    type_props(env, ty, 16).0
+}
+
+fn is_copyable_ty(env: &Env, ty: &Term) -> bool {
+    type_props(env, ty, 16).1
+}
+
+fn get_ind<'a>(env: &'a Env, name: &str) -> Result<&'a InductiveDecl, KernelError> {
+    env.get_inductive(name)
+        .ok_or_else(|| KernelError::UnknownInductive(name.to_string()))
+}
+
+fn get_ctor(decl: &InductiveDecl, idx: usize) -> Result<&CtorDecl, KernelError> {
+    decl.ctors
+        .get(idx)
+        .ok_or_else(|| KernelError::UnknownCtor(decl.name.clone(), idx))
+}
+
+fn check_arity(
+    context: impl Into<String>,
+    expected: usize,
+    found: usize,
+) -> Result<(), KernelError> {
+    if found != expected {
+        return Err(KernelError::ArityMismatch(context.into(), expected, found));
+    }
+    Ok(())
+}
+
+fn unwrap_borrow(env: &Env, ty: &Term) -> Result<(bool, Term), KernelError> {
+    match whnf(env, ty, DEFAULT_FUEL)? {
+        Term::BorrowTy(b) => Ok((true, whnf(env, &b, DEFAULT_FUEL)?)),
+        other => Ok((false, other)),
+    }
+}
+
+fn cbv_mode(env: &Env, mode: Usage, mult: Usage, ty: &Term) -> Usage {
+    if mult == Usage::Zero {
+        Usage::Zero
+    } else if mult == Usage::Many && is_copyable_ty(env, ty) {
+        mode
+    } else {
+        mode * mult
+    }
+}
+
+fn ensure_binding_mult(env: &Env, mult: Usage, ty: &Term) -> Result<(), KernelError> {
+    if mult == Usage::Many && type_resource_mode(env, ty).is_substructural() {
+        return Err(KernelError::SubstructuralRequiresLinearUsage(Box::new(
+            ty.clone(),
+        )));
+    }
+    Ok(())
+}
+
+fn has_escaping_borrow_return(env: &Env, ty: &Term) -> bool {
+    match whnf_or(env, ty) {
+        Term::Pi { body_ty, .. } => has_escaping_borrow_return(env, &body_ty),
+        w => contains_borrow_ty(env, &w),
+    }
+}
+
+fn term_any(term: &Term, depth: usize, pred: &mut impl FnMut(usize, &Term) -> bool) -> bool {
+    pred(depth, term)
+        || term
+            .try_visit_children(&mut |d, c| {
+                if term_any(c, depth + d, pred) {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err()
+}
+
+fn mentions_var(target: usize, term: &Term) -> bool {
+    term_any(
+        term,
+        0,
+        &mut |d, t| matches!(t, Term::Var(i) if *i == target + d),
+    )
+}
+
+fn check_borrow_escape(cond: bool, context: &str, ty: &Term) -> Result<(), KernelError> {
+    if cond {
+        return Err(KernelError::SecondClassBorrowEscaped(
+            context.into(),
+            Box::new(ty.clone()),
+        ));
+    }
+    Ok(())
+}
+
+fn check_first_order_raw(env: &Env, ty: &Term, context: &str) -> Result<(), KernelError> {
+    check_borrow_escape(contains_borrow_ty(env, ty), context, ty)?;
+    if type_has(env, ty, true, false) {
+        return Err(KernelError::FirstClassFunctionForbidden(
+            context.into(),
+            Box::new(ty.clone()),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_first_order(
@@ -365,29 +539,15 @@ fn ensure_first_order(
     if is_prop_type(env, ctx, ty).unwrap_or(false) {
         return Ok(());
     }
-    if contains_runtime_pi(env, ty) {
-        return Err(KernelError::FirstClassFunctionForbidden {
-            context: context.to_string(),
-            ty: Box::new(ty.clone()),
-        });
-    }
-    Ok(())
+    check_first_order_raw(env, ty, context)
 }
 
 fn mentions_data(target: &str, term: &Term) -> bool {
-    if let Term::DataTy { name, .. } = term
-        && name == target
-    {
-        return true;
-    }
-    term.try_visit_children(&mut |_, c| {
-        if mentions_data(target, c) {
-            Err(())
-        } else {
-            Ok(())
-        }
-    })
-    .is_err()
+    term_any(
+        term,
+        0,
+        &mut |_, t| matches!(t, Term::DataTy { name, .. } if name == target),
+    )
 }
 
 fn check_strictly_positive(target: &str, term: &Term, positive: bool) -> bool {
@@ -413,44 +573,28 @@ fn check_strictly_positive(target: &str, term: &Term, positive: bool) -> bool {
     }
 }
 
-/// Substitute inductive type parameters (`params[0]` = outermost binder, `params[k-1]` = `Var(0)`).
 fn subst_params(ty: &Term, args: &[Term]) -> Term {
-    let mut cur = ty.clone();
-    for arg in args.iter().rev() {
-        cur = cur.subst_top(arg);
-    }
-    cur
+    args.iter()
+        .rev()
+        .fold(ty.clone(), |cur, arg| cur.subst_top(arg))
 }
 
 fn is_prop_type(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> Result<bool, KernelError> {
     let (sort, _) = infer(env, ctx, ty, Usage::Zero)?;
-    let sort_whnf = whnf(env, &sort, DEFAULT_FUEL)?;
-    Ok(matches!(sort_whnf, Term::Prop))
+    Ok(matches!(whnf(env, &sort, DEFAULT_FUEL)?, Term::Prop))
 }
 
 fn ensure_sort(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> Result<Term, KernelError> {
     let (sort, _) = infer(env, ctx, ty, Usage::Zero)?;
-    let sort_whnf = whnf(env, &sort, DEFAULT_FUEL)?;
-    match sort_whnf {
-        Term::Type(u) => Ok(Term::Type(u)),
-        Term::Prop => Ok(Term::Prop),
-        other => Err(KernelError::ExpectedType {
-            got: Box::new(other),
-        }),
+    match whnf(env, &sort, DEFAULT_FUEL)? {
+        s @ (Term::Type(_) | Term::Prop) => Ok(s),
+        other => Err(KernelError::ExpectedType(Box::new(other))),
     }
 }
 
-fn pi_sort(param_sort: &Term, body_sort: &Term) -> Term {
-    match (param_sort, body_sort) {
-        (_, Term::Prop) => Term::Prop,
-        (Term::Prop, Term::Type(v)) => Term::Type(*v),
-        (Term::Type(u), Term::Type(v)) => Term::Type((*u).max(*v)),
-        _ => Term::Type(0),
-    }
-}
-
-fn sigma_sort(fst_sort: &Term, snd_sort: &Term) -> Term {
-    match (fst_sort, snd_sort) {
+fn dep_sort(s1: &Term, s2: &Term, impredicative_right: bool) -> Term {
+    match (s1, s2) {
+        (_, Term::Prop) if impredicative_right => Term::Prop,
         (Term::Prop, Term::Prop) => Term::Prop,
         (Term::Prop, Term::Type(v)) => Term::Type(*v),
         (Term::Type(u), Term::Prop) => Term::Type(*u),
@@ -470,19 +614,12 @@ fn check_structural_rec(
 ) -> Result<(), KernelError> {
     match term {
         Term::Var(i) if *i == rec_var => Err(KernelError::NonStructuralRecursion),
-        Term::App { fun, arg } => {
-            if let Term::Var(f) = &**fun
-                && *f == rec_var
-            {
-                if let Term::Var(a) = &**arg
-                    && subterms.contains(a)
-                {
-                    return Ok(());
-                }
-                return Err(KernelError::NonStructuralRecursion);
+        Term::App { fun, arg } if matches!(&**fun, Term::Var(f) if *f == rec_var) => {
+            if matches!(&**arg, Term::Var(a) if subterms.contains(a)) {
+                Ok(())
+            } else {
+                Err(KernelError::NonStructuralRecursion)
             }
-            check_structural_rec(fun, rec_var, arg_var, subterms)?;
-            check_structural_rec(arg, rec_var, arg_var, subterms)
         }
         Term::Match {
             scrutinee,
@@ -491,29 +628,25 @@ fn check_structural_rec(
         } => {
             check_structural_rec(scrutinee, rec_var, arg_var, subterms)?;
             check_structural_rec(ret_ty, rec_var, arg_var, subterms)?;
-            let is_decreasing_scrut = matches!(
-                &**scrutinee,
-                Term::Var(v) if *v == arg_var || subterms.contains(v)
-            );
+            let dec = matches!(&**scrutinee, Term::Var(v) if *v == arg_var || subterms.contains(v));
             for arm in arms {
                 let k = arm.field_count;
-                let mut arm_subs: BTreeSet<usize> = subterms.iter().map(|s| s + k).collect();
-                if is_decreasing_scrut {
-                    for f in 0..k {
-                        arm_subs.insert(f);
-                    }
+                let mut subs: BTreeSet<usize> = subterms.iter().map(|s| s + k).collect();
+                if dec {
+                    subs.extend(0..k);
                 }
-                check_structural_rec(&arm.body, rec_var + k, arg_var + k, &arm_subs)?;
+                check_structural_rec(&arm.body, rec_var + k, arg_var + k, &subs)?;
             }
             Ok(())
         }
-        _ => term.try_visit_children(&mut |binders, child| {
-            if binders == 0 {
-                check_structural_rec(child, rec_var, arg_var, subterms)
-            } else {
-                let shifted: BTreeSet<usize> = subterms.iter().map(|s| s + binders).collect();
-                check_structural_rec(child, rec_var + binders, arg_var + binders, &shifted)
-            }
+        _ => term.try_visit_children(&mut |d, c| {
+            let shifted: BTreeSet<usize> = subterms.iter().map(|s| s + d).collect();
+            check_structural_rec(
+                c,
+                rec_var + d,
+                arg_var + d,
+                if d == 0 { subterms } else { &shifted },
+            )
         }),
     }
 }
@@ -527,35 +660,32 @@ fn infer(
     mode: Usage,
 ) -> Result<(Term, UsageVec), KernelError> {
     let n = ctx.len();
+    let z = || UsageVec::zeros(n);
     match term {
-        Term::Type(u) => Ok((Term::Type(u + 1), UsageVec::zeros(n))),
-        Term::Prop => Ok((Term::Type(0), UsageVec::zeros(n))),
-        Term::UnitTy | Term::BoolTy | Term::IntTy(_) | Term::StrTy | Term::BytesTy => {
-            Ok((Term::Type(0), UsageVec::zeros(n)))
+        Term::Type(u) => Ok((Term::Type(u + 1), z())),
+        Term::Prop | Term::UnitTy | Term::BoolTy | Term::IntTy(_) | Term::StrTy | Term::BytesTy => {
+            Ok((Term::Type(0), z()))
         }
-        Term::UnitVal => Ok((Term::UnitTy, UsageVec::zeros(n))),
-        Term::BoolVal(_) => Ok((Term::BoolTy, UsageVec::zeros(n))),
-        Term::IntVal(k, _) => Ok((Term::IntTy(*k), UsageVec::zeros(n))),
-        Term::StrVal(_) => Ok((Term::StrTy, UsageVec::zeros(n))),
-        Term::BytesVal(_) => Ok((Term::BytesTy, UsageVec::zeros(n))),
+        Term::UnitVal => Ok((Term::UnitTy, z())),
+        Term::BoolVal(_) => Ok((Term::BoolTy, z())),
+        Term::IntVal(k, _) => Ok((Term::IntTy(*k), z())),
+        Term::StrVal(_) => Ok((Term::StrTy, z())),
+        Term::BytesVal(_) => Ok((Term::BytesTy, z())),
 
         Term::Var(idx) => {
-            if *idx >= n {
-                return Err(KernelError::UnboundVar(*idx));
-            }
-            let pos = n - 1 - *idx;
-            let entry = &ctx[pos];
-            let ty = entry.ty.shift((*idx + 1) as isize, 0);
-            let mut usages = UsageVec::zeros(n);
-            usages.0[pos] = mode;
-            Ok((ty, usages))
+            let pos = n
+                .checked_sub(1 + *idx)
+                .ok_or(KernelError::UnboundVar(*idx))?;
+            let mut u = z();
+            u.0[pos] = mode;
+            Ok((ctx[pos].ty.shift((*idx + 1) as isize, 0), u))
         }
 
         Term::Global(name) => {
-            let decl = env
+            let d = env
                 .get(name)
                 .ok_or_else(|| KernelError::UnknownGlobal(name.clone()))?;
-            Ok((decl.ty.clone(), UsageVec::zeros(n)))
+            Ok((d.ty.clone(), z()))
         }
 
         Term::Pi {
@@ -564,13 +694,16 @@ fn infer(
             body_ty,
         } => {
             let s1 = ensure_sort(env, ctx, param_ty)?;
-            ctx.push(LocalEntry {
-                mult: *mult,
-                ty: (**param_ty).clone(),
-            });
-            let s2 = ensure_sort(env, ctx, body_ty);
-            ctx.pop();
-            Ok((pi_sort(&s1, &s2?), UsageVec::zeros(n)))
+            ensure_binding_mult(env, *mult, param_ty)?;
+            let s2 = with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
+                ensure_sort(env, ctx, body_ty)
+            })?;
+            check_borrow_escape(
+                has_escaping_borrow_return(env, body_ty),
+                "Pi.return",
+                body_ty,
+            )?;
+            Ok((dep_sort(&s1, &s2, true), z()))
         }
 
         Term::Lam {
@@ -579,33 +712,39 @@ fn infer(
             body,
         } => {
             let _ = ensure_sort(env, ctx, param_ty)?;
-            let expected_param_use = mode * *mult;
-            ctx.push(LocalEntry {
-                mult: expected_param_use,
-                ty: (**param_ty).clone(),
-            });
-            let res = infer(env, ctx, body, mode);
-            ctx.pop();
-            let (body_ty, mut body_usages) = res?;
-            check_mult(n, expected_param_use, body_usages.pop_last())?;
-            Ok((Term::pi(*mult, (**param_ty).clone(), body_ty), body_usages))
+            ensure_binding_mult(env, *mult, param_ty)?;
+            let exp = mode * *mult;
+            let (body_ty, mut body_u) = with_local(ctx, exp, (**param_ty).clone(), |ctx| {
+                infer(env, ctx, body, mode)
+            })?;
+            check_mult(n, exp, body_u.pop_last())?;
+            check_borrow_escape(
+                has_escaping_borrow_return(env, &body_ty),
+                "Lam.return",
+                &body_ty,
+            )?;
+            Ok((Term::pi(*mult, (**param_ty).clone(), body_ty), body_u))
         }
 
         Term::App { fun, arg } => {
             let (fun_ty, fun_u) = infer(env, ctx, fun, mode)?;
-            let fun_ty_whnf = whnf(env, &fun_ty, DEFAULT_FUEL)?;
+            let w = whnf(env, &fun_ty, DEFAULT_FUEL)?;
             let Term::Pi {
                 mult,
                 param_ty,
                 body_ty,
-            } = fun_ty_whnf
+            } = w
             else {
-                return Err(KernelError::ExpectedPi {
-                    got: Box::new(fun_ty_whnf),
-                });
+                return Err(KernelError::ExpectedPi(Box::new(w)));
             };
-            let (arg_ty, arg_u) = infer(env, ctx, arg, mode * mult)?;
-            expect_eq(env, ctx, &arg_ty, &param_ty)?;
+            ensure_binding_mult(env, mult, &param_ty)?;
+            let arg_u = check_expr(
+                env,
+                ctx,
+                arg,
+                &param_ty,
+                cbv_mode(env, mode, mult, &param_ty),
+            )?;
             Ok((body_ty.subst_top(arg), fun_u.add(&arg_u)))
         }
 
@@ -616,17 +755,13 @@ fn infer(
             body,
         } => {
             let _ = ensure_sort(env, ctx, ty)?;
-            let val_mode = mode * *mult;
-            let (val_ty, val_u) = infer(env, ctx, val, val_mode)?;
-            expect_eq(env, ctx, &val_ty, ty)?;
-            ctx.push(LocalEntry {
-                mult: val_mode,
-                ty: (**ty).clone(),
-            });
-            let res = infer(env, ctx, body, mode);
-            ctx.pop();
-            let (body_ty, mut body_u) = res?;
-            check_mult(n, val_mode, body_u.pop_last())?;
+            ensure_binding_mult(env, *mult, ty)?;
+            let bind_mode = mode * *mult;
+            let val_u = check_expr(env, ctx, val, ty, cbv_mode(env, mode, *mult, ty))?;
+            let (body_ty, mut body_u) = with_local(ctx, bind_mode, (**ty).clone(), |ctx| {
+                infer(env, ctx, body, mode)
+            })?;
+            check_mult(n, bind_mode, body_u.pop_last())?;
             Ok((body_ty.subst_top(val), val_u.add(&body_u)))
         }
 
@@ -636,18 +771,18 @@ fn infer(
             snd_ty,
         } => {
             let s1 = ensure_sort(env, ctx, fst_ty)?;
+            ensure_binding_mult(env, *fst_mult, fst_ty)?;
             if *fst_mult != Usage::Zero {
                 ensure_first_order(env, ctx, fst_ty, "Sigma.fst")?;
             }
-            ctx.push(LocalEntry {
-                mult: *fst_mult,
-                ty: (**fst_ty).clone(),
+            let (s2, fo) = with_local(ctx, *fst_mult, (**fst_ty).clone(), |ctx| {
+                (
+                    ensure_sort(env, ctx, snd_ty),
+                    ensure_first_order(env, ctx, snd_ty, "Sigma.snd"),
+                )
             });
-            let s2 = ensure_sort(env, ctx, snd_ty);
-            let fo_ok = ensure_first_order(env, ctx, snd_ty, "Sigma.snd");
-            ctx.pop();
-            fo_ok?;
-            Ok((sigma_sort(&s1, &s2?), UsageVec::zeros(n)))
+            fo?;
+            Ok((dep_sort(&s1, &s2?, false), z()))
         }
 
         Term::Pair {
@@ -657,59 +792,32 @@ fn infer(
             sigma_ty,
         } => {
             let _ = ensure_sort(env, ctx, sigma_ty)?;
-            let sig_whnf = whnf(env, sigma_ty, DEFAULT_FUEL)?;
-            let Term::Sigma {
-                fst_mult: sig_mult,
-                fst_ty,
-                snd_ty,
-            } = sig_whnf
-            else {
-                return Err(KernelError::ExpectedSigma {
-                    got: Box::new(sig_whnf),
-                });
-            };
+            let (sig_mult, fst_ty, snd_ty) = expect_sigma(env, sigma_ty)?;
             if *fst_mult != sig_mult {
-                return Err(KernelError::PairMultiplicityMismatch {
-                    expected: sig_mult,
-                    found: *fst_mult,
-                });
+                return Err(KernelError::PairMultiplicityMismatch(sig_mult, *fst_mult));
             }
-            let (t1, u1) = infer(env, ctx, fst, mode * *fst_mult)?;
-            expect_eq(env, ctx, &t1, &fst_ty)?;
-            let expected_snd_ty = snd_ty.subst_top(fst);
-            let snd_mode = sigma_snd_usage(env, ctx, mode, *fst_mult, &expected_snd_ty);
-            let (t2, u2) = infer(env, ctx, snd, snd_mode)?;
-            expect_eq(env, ctx, &t2, &expected_snd_ty)?;
+            let u1 = check_expr(
+                env,
+                ctx,
+                fst,
+                &fst_ty,
+                cbv_mode(env, mode, *fst_mult, &fst_ty),
+            )?;
+            let exp_snd = snd_ty.subst_top(fst);
+            let sm = sigma_snd_usage(env, ctx, Usage::One, *fst_mult, &exp_snd);
+            let u2 = check_expr(env, ctx, snd, &exp_snd, cbv_mode(env, mode, sm, &exp_snd))?;
             Ok(((**sigma_ty).clone(), u1.add(&u2)))
         }
 
         Term::LetPair { pair, body } => {
             let (pair_ty, pair_u) = infer(env, ctx, pair, mode)?;
-            let pair_ty_whnf = whnf(env, &pair_ty, DEFAULT_FUEL)?;
-            let Term::Sigma {
-                fst_mult,
-                fst_ty,
-                snd_ty,
-            } = pair_ty_whnf
-            else {
-                return Err(KernelError::ExpectedSigma {
-                    got: Box::new(pair_ty_whnf),
-                });
-            };
+            let (fst_mult, fst_ty, snd_ty) = expect_sigma(env, &pair_ty)?;
             let fst_use = mode * fst_mult;
-            ctx.push(LocalEntry {
-                mult: fst_use,
-                ty: *fst_ty,
-            });
-            let snd_use = sigma_snd_usage(env, ctx, mode, fst_mult, &snd_ty);
-            ctx.push(LocalEntry {
-                mult: snd_use,
-                ty: *snd_ty,
-            });
-            let res = infer(env, ctx, body, mode);
-            ctx.pop();
-            ctx.pop();
-            let (body_ty, mut body_u) = res?;
+            let (body_ty, mut body_u, snd_use) = with_local(ctx, fst_use, *fst_ty, |ctx| {
+                let su = sigma_snd_usage(env, ctx, mode, fst_mult, &snd_ty);
+                with_local(ctx, su, *snd_ty, |ctx| infer(env, ctx, body, mode))
+                    .map(|(bt, bu)| (bt, bu, su))
+            })?;
             check_mult(n + 1, snd_use, body_u.pop_last())?;
             check_mult(n, fst_use, body_u.pop_last())?;
             Ok((body_ty.shift(-2, 0), pair_u.add(&body_u)))
@@ -720,11 +828,9 @@ fn infer(
             then_br,
             else_br,
         } => {
-            let (cond_ty, cond_u) = infer(env, ctx, cond, mode)?;
-            expect_eq(env, ctx, &cond_ty, &Term::BoolTy)?;
+            let cond_u = check_expr(env, ctx, cond, &Term::BoolTy, mode)?;
             let (then_ty, then_u) = infer(env, ctx, then_br, mode)?;
-            let (else_ty, else_u) = infer(env, ctx, else_br, mode)?;
-            expect_eq(env, ctx, &else_ty, &then_ty)?;
+            let else_u = check_expr(env, ctx, else_br, &then_ty, mode)?;
             let joined = join_branch_usages(ctx, &then_u, &else_u)?;
             Ok((then_ty, cond_u.add(&joined)))
         }
@@ -733,64 +839,45 @@ fn infer(
             op: PrimOp::IntExact(k, aop),
             args,
         } => {
-            if args.len() != 3 {
-                return Err(KernelError::ArityMismatch {
-                    context: format!("PrimOp::IntExact({k}, {aop:?})"),
-                    expected: 3,
-                    found: args.len(),
-                });
-            }
-            let (t0, u0) = infer(env, ctx, &args[0], mode)?;
-            expect_eq(env, ctx, &t0, &Term::IntTy(*k))?;
-            let (t1, u1) = infer(env, ctx, &args[1], mode)?;
-            expect_eq(env, ctx, &t1, &Term::IntTy(*k))?;
-            let (t2, _) = infer(env, ctx, &args[2], Usage::Zero)?;
+            check_arity(format!("PrimOp::IntExact({k}, {aop:?})"), 3, args.len())?;
+            let u0 = check_expr(env, ctx, &args[0], &Term::IntTy(*k), mode)?;
+            let u1 = check_expr(env, ctx, &args[1], &Term::IntTy(*k), mode)?;
             let ok = Term::prim(
                 PrimOp::IntArithOk(*k, *aop),
                 vec![args[0].clone(), args[1].clone()],
             );
-            expect_eq(
+            let _ = check_expr(
                 env,
                 ctx,
-                &t2,
+                &args[2],
                 &Term::eq(Term::BoolTy, ok, Term::BoolVal(true)),
+                Usage::Zero,
             )?;
             Ok((Term::IntTy(*k), u0.add(&u1)))
         }
 
         Term::PrimOp { op, args } => {
             let (arg_tys, ret_ty) = op.signature();
-            if args.len() != arg_tys.len() {
-                return Err(KernelError::ArityMismatch {
-                    context: format!("PrimOp::{op:?}"),
-                    expected: arg_tys.len(),
-                    found: args.len(),
-                });
-            }
-            let mut total_u = UsageVec::zeros(n);
-            for (arg, exp_ty) in args.iter().zip(arg_tys.iter()) {
-                let (got_ty, u) = infer(env, ctx, arg, mode)?;
-                expect_eq(env, ctx, &got_ty, exp_ty)?;
-                total_u = total_u.add(&u);
-            }
+            check_arity(format!("PrimOp::{op:?}"), arg_tys.len(), args.len())?;
+            let total_u = args.iter().zip(&arg_tys).try_fold(z(), |acc, (a, ty)| {
+                Ok(acc.add(&check_expr(env, ctx, a, ty, mode)?))
+            })?;
             Ok((ret_ty, total_u))
         }
 
         Term::RecordTy(fields) => {
             let mut max_u = 0u32;
             for (fname, fty) in fields {
-                let s = ensure_sort(env, ctx, fty)?;
                 ensure_first_order(env, ctx, fty, &format!("RecordTy.{fname}"))?;
-                if let Term::Type(u) = s {
+                if let Term::Type(u) = ensure_sort(env, ctx, fty)? {
                     max_u = max_u.max(u);
                 }
             }
-            Ok((Term::Type(max_u), UsageVec::zeros(n)))
+            Ok((Term::Type(max_u), z()))
         }
 
         Term::RecordVal(fields) => {
-            let mut total_u = UsageVec::zeros(n);
-            let mut field_tys = Vec::with_capacity(fields.len());
+            let (mut total_u, mut field_tys) = (z(), Vec::with_capacity(fields.len()));
             for (fname, fval) in fields {
                 let (fty, u) = infer(env, ctx, fval, mode)?;
                 ensure_first_order(env, ctx, &fty, &format!("RecordVal.{fname}"))?;
@@ -802,78 +889,78 @@ fn infer(
 
         Term::Proj { expr, field } => {
             let (rec_ty, u) = infer(env, ctx, expr, mode)?;
-            let w = whnf(env, &rec_ty, DEFAULT_FUEL)?;
-            let Term::RecordTy(fields) = w else {
-                return Err(KernelError::ExpectedRecord { got: Box::new(w) });
+            let (is_borrowed, inner) = unwrap_borrow(env, &rec_ty)?;
+            let Term::RecordTy(fields) = inner else {
+                return Err(KernelError::ExpectedRecord(Box::new(inner)));
             };
             let (_, fty) = fields
                 .into_iter()
                 .find(|(k, _)| k == field)
-                .ok_or_else(|| KernelError::UnknownField {
-                    field: field.clone(),
-                })?;
-            Ok((fty, u))
+                .ok_or_else(|| KernelError::UnknownField(field.clone()))?;
+            Ok((borrow_field_ty(env, is_borrowed, fty), u))
         }
 
         Term::ArrayTy { len, elem_ty } => {
-            let (len_ty, _) = infer(env, ctx, len, Usage::Zero)?;
-            expect_eq(env, ctx, &len_ty, &Term::IntTy(IntKind::U64))?;
-            let s = ensure_sort(env, ctx, elem_ty)?;
+            let _ = check_expr(env, ctx, len, &Term::u64_ty(), Usage::Zero)?;
             ensure_first_order(env, ctx, elem_ty, "ArrayTy.elem")?;
-            Ok((s, UsageVec::zeros(n)))
+            Ok((ensure_sort(env, ctx, elem_ty)?, z()))
         }
-
         Term::LazyTy(inner) => {
-            let s = ensure_sort(env, ctx, inner)?;
             ensure_first_order(env, ctx, inner, "LazyTy")?;
-            Ok((s, UsageVec::zeros(n)))
+            Ok((ensure_sort(env, ctx, inner)?, z()))
         }
-
         Term::LazyVal(expr) => {
             let (ty, u) = infer(env, ctx, expr, mode)?;
             ensure_first_order(env, ctx, &ty, "LazyVal")?;
             Ok((Term::lazy_ty(ty), u))
         }
-
         Term::Force(expr) => {
             let (ty, u) = infer(env, ctx, expr, mode)?;
-            let w = whnf(env, &ty, DEFAULT_FUEL)?;
-            let Term::LazyTy(inner) = w else {
-                return Err(KernelError::ExpectedLazy { got: Box::new(w) });
-            };
-            Ok((*inner, u))
+            match whnf(env, &ty, DEFAULT_FUEL)? {
+                Term::LazyTy(inner) => Ok((*inner, u)),
+                w => Err(KernelError::ExpectedLazy(Box::new(w))),
+            }
         }
-
         Term::IsFlat(ty) => {
             let _ = ensure_sort(env, ctx, ty)?;
-            Ok((Term::Prop, UsageVec::zeros(n)))
+            Ok((Term::Prop, z()))
         }
-
         Term::FlatProof(ty) => {
             let _ = ensure_sort(env, ctx, ty)?;
             if !is_flat_in_ctx(env, ctx, ty, 32) {
-                return Err(KernelError::NotFlatType { ty: ty.clone() });
+                return Err(KernelError::NotFlatType(ty.clone()));
             }
-            Ok((Term::is_flat((**ty).clone()), UsageVec::zeros(n)))
+            Ok((Term::is_flat((**ty).clone()), z()))
         }
 
         Term::DataTy { name, args } => {
-            let decl = env
-                .get_inductive(name)
-                .ok_or_else(|| KernelError::UnknownInductive(name.clone()))?
-                .clone();
-            if args.len() != decl.params.len() {
-                return Err(KernelError::ArityMismatch {
-                    context: format!("DataTy::{name}"),
-                    expected: decl.params.len(),
-                    found: args.len(),
-                });
-            }
+            let decl = get_ind(env, name)?.clone();
+            check_arity(format!("DataTy::{name}"), decl.params.len(), args.len())?;
             for (arg, (_, pty)) in args.iter().zip(decl.params.iter()) {
-                let (got, _) = infer(env, ctx, arg, Usage::Zero)?;
-                expect_eq(env, ctx, &got, pty)?;
+                check_borrow_escape(
+                    contains_borrow_ty(env, arg),
+                    &format!("DataTy::{name}"),
+                    arg,
+                )?;
+                let _ = check_expr(env, ctx, arg, pty, Usage::Zero)?;
             }
-            Ok((Term::Type(0), UsageVec::zeros(n)))
+            for (fmult, fty) in decl
+                .ctors
+                .iter()
+                .flat_map(|c| &c.fields)
+                .filter(|(m, _)| *m != Usage::Zero)
+            {
+                let inst = subst_params(fty, args);
+                ensure_binding_mult(env, *fmult, &inst)?;
+                if !decl.mode.is_substructural()
+                    && type_resource_mode(env, &inst).is_substructural()
+                {
+                    return Err(KernelError::SubstructuralRequiresLinearUsage(Box::new(
+                        inst,
+                    )));
+                }
+            }
+            Ok((Term::Type(0), z()))
         }
 
         Term::Ctor {
@@ -882,38 +969,25 @@ fn infer(
             type_args,
             fields,
         } => {
-            let decl = env
-                .get_inductive(data_name)
-                .ok_or_else(|| KernelError::UnknownInductive(data_name.clone()))?
-                .clone();
-            let ctor = decl
-                .ctors
-                .get(*ctor_idx)
-                .ok_or_else(|| KernelError::UnknownCtor {
-                    data_name: data_name.clone(),
-                    ctor_idx: *ctor_idx,
-                })?;
-            if type_args.len() != decl.params.len() {
-                return Err(KernelError::ArityMismatch {
-                    context: format!("Ctor::{data_name}::{}", ctor.name),
-                    expected: decl.params.len(),
-                    found: type_args.len(),
-                });
-            }
-            if fields.len() != ctor.fields.len() {
-                return Err(KernelError::ArityMismatch {
-                    context: format!("Ctor::{data_name}::{}", ctor.name),
-                    expected: ctor.fields.len(),
-                    found: fields.len(),
-                });
-            }
-            let mut total_u = UsageVec::zeros(n);
-            for (fval, (fmult, fty)) in fields.iter().zip(ctor.fields.iter()) {
-                let exp_fty = subst_params(fty, type_args);
-                let (got_ty, u) = infer(env, ctx, fval, mode * *fmult)?;
-                expect_eq(env, ctx, &got_ty, &exp_fty)?;
-                total_u = total_u.add(&u);
-            }
+            let decl = get_ind(env, data_name)?.clone();
+            let ctor = get_ctor(&decl, *ctor_idx)?;
+            let lbl = format!("Ctor::{data_name}::{}", ctor.name);
+            check_arity(&lbl, decl.params.len(), type_args.len())?;
+            check_arity(&lbl, ctor.fields.len(), fields.len())?;
+            let total_u =
+                fields
+                    .iter()
+                    .zip(&ctor.fields)
+                    .try_fold(z(), |acc, (fv, (fm, ft))| {
+                        let exp = subst_params(ft, type_args);
+                        Ok(acc.add(&check_expr(
+                            env,
+                            ctx,
+                            fv,
+                            &exp,
+                            cbv_mode(env, mode, *fm, &exp),
+                        )?))
+                    })?;
             Ok((
                 Term::DataTy {
                     name: data_name.clone(),
@@ -929,75 +1003,66 @@ fn infer(
             arms,
         } => {
             let _ = ensure_sort(env, ctx, ret_ty)?;
+            check_borrow_escape(contains_borrow_ty(env, ret_ty), "Match.return", ret_ty)?;
             let (scrut_ty, scrut_u) = infer(env, ctx, scrutinee, mode)?;
-            let w = whnf(env, &scrut_ty, DEFAULT_FUEL)?;
+            let (is_borrowed, inner) = unwrap_borrow(env, &scrut_ty)?;
             let Term::DataTy {
                 name: data_name,
                 args: type_args,
-            } = w
+            } = inner
             else {
-                return Err(KernelError::ExpectedInductive { got: Box::new(w) });
+                return Err(KernelError::ExpectedInductive(Box::new(inner)));
             };
-            let decl = env
-                .get_inductive(&data_name)
-                .ok_or_else(|| KernelError::UnknownInductive(data_name.clone()))?
-                .clone();
-
+            let decl = get_ind(env, &data_name)?.clone();
             let mut covered = vec![false; decl.ctors.len()];
             let mut joined_arms: Option<UsageVec> = None;
 
             for arm in arms {
-                let ctor =
-                    decl.ctors
-                        .get(arm.ctor_idx)
-                        .ok_or_else(|| KernelError::UnknownCtor {
-                            data_name: data_name.clone(),
-                            ctor_idx: arm.ctor_idx,
-                        })?;
-                if arm.field_count != ctor.fields.len() {
-                    return Err(KernelError::ArityMismatch {
-                        context: format!("Match::{data_name}::{}", ctor.name),
-                        expected: ctor.fields.len(),
-                        found: arm.field_count,
-                    });
-                }
+                let ctor = get_ctor(&decl, arm.ctor_idx)?;
+                check_arity(
+                    format!("Match::{data_name}::{}", ctor.name),
+                    ctor.fields.len(),
+                    arm.field_count,
+                )?;
                 covered[arm.ctor_idx] = true;
-
                 let mut field_uses = Vec::with_capacity(ctor.fields.len());
                 for (fmult, fty) in &ctor.fields {
-                    let inst_ty = subst_params(fty, &type_args);
-                    let fuse = mode * *fmult;
+                    let inst = subst_params(fty, &type_args);
+                    let (fuse, bind_ty) = if is_borrowed && *fmult != Usage::Zero {
+                        (mode * Usage::Many, borrow_field_ty(env, true, inst))
+                    } else {
+                        (mode * *fmult, inst)
+                    };
                     field_uses.push(fuse);
                     ctx.push(LocalEntry {
                         mult: fuse,
-                        ty: inst_ty,
+                        ty: bind_ty,
                     });
                 }
                 let res = infer(env, ctx, &arm.body, mode);
-                for _ in 0..ctor.fields.len() {
-                    ctx.pop();
-                }
+                ctx.truncate(n);
                 let (arm_ty, mut arm_u) = res?;
-                for &expected_use in field_uses.iter().rev() {
-                    check_mult(n, expected_use, arm_u.pop_last())?;
+                for &exp in field_uses.iter().rev() {
+                    check_mult(n, exp, arm_u.pop_last())?;
                 }
-                let arm_ret_outer = arm_ty.shift(-(arm.field_count as isize), 0);
-                expect_eq(env, ctx, &arm_ret_outer, ret_ty)?;
-
+                expect_eq(
+                    env,
+                    ctx,
+                    &arm_ty.shift(-(arm.field_count as isize), 0),
+                    ret_ty,
+                )?;
                 joined_arms = Some(match joined_arms {
                     None => arm_u,
                     Some(prev) => join_branch_usages(ctx, &prev, &arm_u)?,
                 });
             }
-
-            if let Some(missing) = covered.iter().position(|c| !*c) {
-                return Err(KernelError::NonExhaustiveMatch {
-                    data_name,
-                    missing_ctor: missing,
-                });
+            if let Some(missing_ctor) = covered.iter().position(|c| !*c) {
+                return Err(KernelError::NonExhaustiveMatch(data_name, missing_ctor));
             }
-            let arms_u = joined_arms.unwrap_or_else(|| UsageVec::zeros(n));
-            Ok(((**ret_ty).clone(), scrut_u.add(&arms_u)))
+            Ok((
+                (**ret_ty).clone(),
+                scrut_u.add(&joined_arms.unwrap_or_else(z)),
+            ))
         }
 
         Term::Rec {
@@ -1009,56 +1074,101 @@ fn infer(
             let _ = ensure_sort(env, ctx, arg_ty)?;
             let arg_whnf = whnf(env, arg_ty, DEFAULT_FUEL)?;
             if !matches!(arg_whnf, Term::DataTy { .. }) {
-                return Err(KernelError::ExpectedInductive {
-                    got: Box::new(arg_whnf),
-                });
+                return Err(KernelError::ExpectedInductive(Box::new(arg_whnf)));
             }
             let fn_ty = Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone());
             let _ = ensure_sort(env, ctx, &fn_ty)?;
-
-            // Enforce structural termination before typing body:
-            // inside `body`, `Var(0)` = arg `x`, `Var(1)` = recursive `self_rec`.
             check_structural_rec(body, 1, 0, &BTreeSet::new())?;
-
-            // Push `self_rec : fn_ty` (unrestricted `Many` to allow multiple recursive subterm calls)
-            // then `x : arg_ty` at `mode * mult`.
-            ctx.push(LocalEntry {
-                mult: Usage::Many,
-                ty: fn_ty.clone(),
-            });
             let arg_use = mode * *mult;
-            ctx.push(LocalEntry {
-                mult: arg_use,
-                ty: arg_ty.shift(1, 0),
-            });
-            let res = infer(env, ctx, body, mode).and_then(|(body_ty, mut body_u)| {
-                check_mult(n + 1, arg_use, body_u.pop_last())?;
-                let _rec_consumed = body_u.pop_last();
-                expect_eq(env, ctx, &body_ty, &ret_ty.shift(1, 1))?;
-                Ok(body_u)
-            });
-            ctx.pop();
-            ctx.pop();
-            Ok((fn_ty, res?))
+            let body_u = with_local(ctx, Usage::Many, fn_ty.clone(), |ctx| {
+                with_local(ctx, arg_use, arg_ty.shift(1, 0), |ctx| {
+                    let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
+                    check_mult(n + 1, arg_use, body_u.pop_last())?;
+                    let _ = body_u.pop_last();
+                    expect_eq(env, ctx, &body_ty, &ret_ty.shift(1, 1))?;
+                    Ok(body_u)
+                })
+            })?;
+            Ok((fn_ty, body_u))
         }
 
         Term::Eq { ty, lhs, rhs } => {
-            let _ = ensure_sort(env, ctx, ty)?;
-            let (t_l, _) = infer(env, ctx, lhs, Usage::Zero)?;
-            expect_eq(env, ctx, &t_l, ty)?;
-            let (t_r, _) = infer(env, ctx, rhs, Usage::Zero)?;
-            expect_eq(env, ctx, &t_r, ty)?;
-            Ok((Term::Prop, UsageVec::zeros(n)))
+            let _ = (
+                ensure_sort(env, ctx, ty)?,
+                check_expr(env, ctx, lhs, ty, Usage::Zero)?,
+                check_expr(env, ctx, rhs, ty, Usage::Zero)?,
+            );
+            Ok((Term::Prop, z()))
         }
 
         Term::Refl { ty, val } => {
-            let _ = ensure_sort(env, ctx, ty)?;
-            let (t_v, _) = infer(env, ctx, val, Usage::Zero)?;
-            expect_eq(env, ctx, &t_v, ty)?;
+            let _ = (
+                ensure_sort(env, ctx, ty)?,
+                check_expr(env, ctx, val, ty, Usage::Zero)?,
+            );
             Ok((
                 Term::eq((**ty).clone(), (**val).clone(), (**val).clone()),
-                UsageVec::zeros(n),
+                z(),
             ))
+        }
+
+        Term::BorrowTy(inner) => Ok((ensure_sort(env, ctx, inner)?, z())),
+
+        Term::Borrow { target, obs, cont } => {
+            let (target_ty, target_u) = infer(env, ctx, target, mode)?;
+            let borrow_ty = match whnf(env, &target_ty, DEFAULT_FUEL)? {
+                b @ Term::BorrowTy(_) => b,
+                other => Term::borrow_ty(other),
+            };
+            let (obs_ty, mut obs_u) = with_local(ctx, mode * Usage::Many, borrow_ty, |ctx| {
+                infer(env, ctx, obs, mode)
+            })?;
+            let _ = obs_u.pop_last();
+            check_borrow_escape(
+                mentions_var(0, &obs_ty) || contains_borrow_ty(env, &obs_ty),
+                "Borrow.obs",
+                &obs_ty,
+            )?;
+            let obs_ty_outer = obs_ty.shift(-1, 0);
+            let use_of = |t: &Term| {
+                if is_copyable_ty(env, t) {
+                    mode * Usage::Many
+                } else {
+                    mode
+                }
+            };
+            let target_use = use_of(&target_ty);
+            let res_use = if is_prop_type(env, ctx, &obs_ty_outer).unwrap_or(false) {
+                Usage::Zero
+            } else {
+                use_of(&obs_ty_outer)
+            };
+            let (cont_ty, mut cont_u) = with_local(ctx, target_use, target_ty, |ctx| {
+                with_local(ctx, res_use, obs_ty_outer.shift(1, 0), |ctx| {
+                    infer(env, ctx, cont, mode)
+                })
+            })?;
+            check_mult(n + 1, res_use, cont_u.pop_last())?;
+            check_mult(n, target_use, cont_u.pop_last())?;
+            Ok((cont_ty.shift(-2, 0), target_u.add(&obs_u).add(&cont_u)))
+        }
+
+        Term::TryAlt { primary, fallback } => {
+            let (t1, u1) = infer(env, ctx, primary, mode)?;
+            let (fst_mult, fst_ty, _) = expect_sigma(env, &t1)?;
+            if fst_mult != Usage::Many {
+                return Err(KernelError::ExpectedSigma(Box::new(t1)));
+            }
+            expect_eq(env, ctx, &fst_ty, &Term::BoolTy)?;
+            let u2 = check_expr(env, ctx, fallback, &t1, mode)?;
+            for (i, entry) in ctx.iter().enumerate() {
+                if (u1.0[i] != Usage::Zero || u2.0[i] != Usage::Zero)
+                    && type_resource_mode(env, &entry.ty).is_unique()
+                {
+                    return Err(KernelError::UniqueCapturedInSpeculation(i));
+                }
+            }
+            Ok((t1, join_branch_usages(ctx, &u1, &u2)?))
         }
     }
 }
@@ -1072,7 +1182,7 @@ fn sigma_snd_usage(
 ) -> Usage {
     if is_prop_type(env, ctx, snd_ty).unwrap_or(false) {
         Usage::Zero
-    } else if fst_mult == Usage::Many {
+    } else if fst_mult == Usage::Many && !type_resource_mode(env, snd_ty).is_substructural() {
         mode * Usage::Many
     } else {
         mode
@@ -1084,18 +1194,21 @@ fn join_branch_usages(
     u1: &UsageVec,
     u2: &UsageVec,
 ) -> Result<UsageVec, KernelError> {
-    let mut joined = Vec::with_capacity(ctx.len());
-    for (i, entry) in ctx.iter().enumerate() {
-        let a = u1.0[i];
-        let b = u2.0[i];
-        if entry.mult == Usage::One && a != b {
-            return Err(KernelError::BranchMultiplicityMismatch {
-                then_usage: u1.0.clone(),
-                else_usage: u2.0.clone(),
-            });
-        }
-        joined.push(a.max(b));
-    }
+    let joined = ctx
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let (a, b) = (u1.0[i], u2.0[i]);
+            if e.mult == Usage::One && a != b {
+                Err(KernelError::BranchMultiplicityMismatch {
+                    then_usage: u1.0.clone(),
+                    else_usage: u2.0.clone(),
+                })
+            } else {
+                Ok(a.max(b))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(UsageVec(joined))
 }
 
@@ -1106,116 +1219,69 @@ pub fn whnf(env: &Env, term: &Term, fuel: usize) -> Result<Term, KernelError> {
         return Err(KernelError::ReductionFuelExhausted);
     }
     match term {
-        Term::Global(name) => {
-            if let Some(decl) = env.get(name)
-                && let Some(body) = &decl.body
-            {
-                return whnf(env, body, fuel - 1);
-            }
-            Ok(term.clone())
-        }
-        Term::App { fun, arg } => {
-            let f = whnf(env, fun, fuel - 1)?;
-            match f {
-                Term::Lam { body, .. } => whnf(env, &body.subst_top(arg), fuel - 1),
-                Term::Rec {
-                    mult,
-                    arg_ty,
-                    ret_ty,
-                    body,
-                } => {
-                    let a = whnf(env, arg, fuel - 1)?;
-                    if matches!(a, Term::Ctor { .. }) {
-                        let rec_self = Term::Rec {
-                            mult,
-                            arg_ty,
-                            ret_ty,
-                            body: body.clone(),
-                        };
-                        // `Var(0)` = arg `a`, `Var(1)` = `rec_self`.
-                        let b1 = body.subst_top(&a);
-                        let b2 = b1.subst_top(&rec_self);
-                        whnf(env, &b2, fuel - 1)
-                    } else {
-                        Ok(Term::app(
-                            Term::Rec {
-                                mult,
-                                arg_ty,
-                                ret_ty,
-                                body,
-                            },
-                            a,
-                        ))
-                    }
+        Term::Global(name) => match env.get(name).and_then(|d| d.body.as_ref()) {
+            Some(body) => whnf(env, body, fuel - 1),
+            None => Ok(term.clone()),
+        },
+        Term::App { fun, arg } => match whnf(env, fun, fuel - 1)? {
+            Term::Lam { body, .. } => whnf(env, &body.subst_top(arg), fuel - 1),
+            f @ Term::Rec { .. } => {
+                let a = whnf(env, arg, fuel - 1)?;
+                if let (true, Term::Rec { body, .. }) = (matches!(a, Term::Ctor { .. }), &f) {
+                    whnf(env, &body.subst_top(&a).subst_top(&f), fuel - 1)
+                } else {
+                    Ok(Term::app(f, a))
                 }
-                other => Ok(Term::app(other, (**arg).clone())),
             }
-        }
+            other => Ok(Term::app(other, (**arg).clone())),
+        },
         Term::Let { val, body, .. } => whnf(env, &body.subst_top(val), fuel - 1),
-        Term::LetPair { pair, body } => {
-            let p = whnf(env, pair, fuel - 1)?;
-            if let Term::Pair { fst, snd, .. } = p {
-                let b1 = body.subst_top(&snd);
-                let b2 = b1.subst_top(&fst);
-                whnf(env, &b2, fuel - 1)
-            } else {
-                Ok(Term::let_pair(p, (**body).clone()))
+        Term::LetPair { pair, body } => match whnf(env, pair, fuel - 1)? {
+            Term::Pair { fst, snd, .. } => {
+                whnf(env, &body.subst_top(&snd).subst_top(&fst), fuel - 1)
             }
-        }
+            p => Ok(Term::let_pair(p, (**body).clone())),
+        },
         Term::If {
             cond,
             then_br,
             else_br,
-        } => {
-            let c = whnf(env, cond, fuel - 1)?;
-            match c {
-                Term::BoolVal(true) => whnf(env, then_br, fuel - 1),
-                Term::BoolVal(false) => whnf(env, else_br, fuel - 1),
-                other => Ok(Term::If {
-                    cond: Box::new(other),
-                    then_br: then_br.clone(),
-                    else_br: else_br.clone(),
-                }),
-            }
-        }
+        } => match whnf(env, cond, fuel - 1)? {
+            Term::BoolVal(true) => whnf(env, then_br, fuel - 1),
+            Term::BoolVal(false) => whnf(env, else_br, fuel - 1),
+            c => Ok(Term::If {
+                cond: c.into(),
+                then_br: then_br.clone(),
+                else_br: else_br.clone(),
+            }),
+        },
         Term::PrimOp { op, args } => {
-            let mut red_args = Vec::with_capacity(args.len());
-            for (i, a) in args.iter().enumerate() {
-                if matches!(op, PrimOp::IntExact(_, _)) && i == 2 {
-                    red_args.push(a.clone());
-                } else {
-                    red_args.push(whnf(env, a, fuel - 1)?);
-                }
-            }
-            if let Some(folded) = op.eval_const(&red_args) {
-                Ok(folded)
-            } else {
-                Ok(Term::PrimOp {
-                    op: *op,
-                    args: red_args,
+            let red: Vec<Term> = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    if matches!(op, PrimOp::IntExact(_, _)) && i == 2 {
+                        Ok(a.clone())
+                    } else {
+                        whnf(env, a, fuel - 1)
+                    }
                 })
-            }
+                .collect::<Result<_, _>>()?;
+            Ok(op.eval_const(&red).unwrap_or_else(|| Term::prim(*op, red)))
         }
         Term::Proj { expr, field } => {
             let r = whnf(env, expr, fuel - 1)?;
-            if let Term::RecordVal(fields) = &r
-                && let Some((_, v)) = fields.iter().find(|(k, _)| k == field)
+            if let Term::RecordVal(fs) = &r
+                && let Some((_, v)) = fs.iter().find(|(k, _)| k == field)
             {
                 return whnf(env, v, fuel - 1);
             }
-            Ok(Term::Proj {
-                expr: Box::new(r),
-                field: field.clone(),
-            })
+            Ok(Term::proj(r, field.clone()))
         }
-        Term::Force(expr) => {
-            let v = whnf(env, expr, fuel - 1)?;
-            if let Term::LazyVal(inner) = v {
-                whnf(env, &inner, fuel - 1)
-            } else {
-                Ok(Term::Force(Box::new(v)))
-            }
-        }
+        Term::Force(expr) => match whnf(env, expr, fuel - 1)? {
+            Term::LazyVal(inner) => whnf(env, &inner, fuel - 1),
+            v => Ok(Term::force(v)),
+        },
         Term::Match {
             scrutinee,
             ret_ty,
@@ -1227,47 +1293,38 @@ pub fn whnf(env: &Env, term: &Term, fuel: usize) -> Result<Term, KernelError> {
             } = &s
                 && let Some(arm) = arms.iter().find(|a| a.ctor_idx == *ctor_idx)
             {
-                // `Var(0)` = last field, `Var(k-1)` = first field -> substitute in reverse order.
-                let mut cur = arm.body.clone();
-                for f in fields.iter().rev() {
-                    cur = cur.subst_top(f);
-                }
-                return whnf(env, &cur, fuel - 1);
+                return whnf(env, &subst_params(&arm.body, fields), fuel - 1);
             }
             Ok(Term::Match {
-                scrutinee: Box::new(s),
+                scrutinee: s.into(),
                 ret_ty: ret_ty.clone(),
                 arms: arms.clone(),
             })
+        }
+        Term::Borrow { target, obs, cont } => {
+            let r = obs.subst_top(target);
+            whnf(env, &cont.subst_top(&r).subst_top(target), fuel - 1)
+        }
+        Term::TryAlt { primary, fallback } => {
+            let p = whnf(env, primary, fuel - 1)?;
+            if let Term::Pair { fst, .. } = &p {
+                match whnf(env, fst, fuel - 1)? {
+                    Term::BoolVal(true) => return Ok(p),
+                    Term::BoolVal(false) => return whnf(env, fallback, fuel - 1),
+                    _ => {}
+                }
+            }
+            Ok(Term::try_alt(p, (**fallback).clone()))
         }
         _ => Ok(term.clone()),
     }
 }
 
-fn def_eq_binder(
+fn eq_refs(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
-    a: (Usage, &Term, &Term),
-    b: (Usage, &Term, &Term),
-    fuel: usize,
-) -> Result<bool, KernelError> {
-    if a.0 != b.0 || !def_eq(env, ctx, a.1, b.1, fuel)? {
-        return Ok(false);
-    }
-    ctx.push(LocalEntry {
-        mult: a.0,
-        ty: a.1.clone(),
-    });
-    let eq = def_eq(env, ctx, a.2, b.2, fuel);
-    ctx.pop();
-    eq
-}
-
-fn def_eq_slice(
-    env: &Env,
-    ctx: &mut Vec<LocalEntry>,
-    a: &[Term],
-    b: &[Term],
+    a: &[&Term],
+    b: &[&Term],
     fuel: usize,
 ) -> Result<bool, KernelError> {
     if a.len() != b.len() {
@@ -1279,6 +1336,38 @@ fn def_eq_slice(
         }
     }
     Ok(true)
+}
+
+fn as_binder(t: &Term) -> Option<(u8, Usage, &Term, &Term)> {
+    match t {
+        Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+        } => Some((0, *mult, param_ty, body_ty)),
+        Term::Lam {
+            mult,
+            param_ty,
+            body,
+        } => Some((1, *mult, param_ty, body)),
+        Term::Sigma {
+            fst_mult,
+            fst_ty,
+            snd_ty,
+        } => Some((2, *fst_mult, fst_ty, snd_ty)),
+        _ => None,
+    }
+}
+
+fn as_unary(t: &Term) -> Option<(u8, &Term)> {
+    match t {
+        Term::LazyTy(x) => Some((0, x)),
+        Term::LazyVal(x) => Some((1, x)),
+        Term::Force(x) => Some((2, x)),
+        Term::IsFlat(x) => Some((3, x)),
+        Term::BorrowTy(x) => Some((4, x)),
+        _ => None,
+    }
 }
 
 /// Definitional equality with WHNF reduction, lambda-eta, and strict `Prop` irrelevance.
@@ -1302,53 +1391,35 @@ fn def_eq(
     {
         return Ok(true);
     }
-
-    let wa = whnf(env, a, fuel - 1)?;
-    let wb = whnf(env, b, fuel - 1)?;
+    let (wa, wb) = (whnf(env, a, fuel - 1)?, whnf(env, b, fuel - 1)?);
     if wa == wb {
         return Ok(true);
     }
-    if let Some(k) = abelian_kind(&wa).or_else(|| abelian_kind(&wb)) {
+    if let Some((k, ..)) = abelian_op(&wa).or_else(|| abelian_op(&wb)) {
         return abelian_eq(env, ctx, k, &wa, &wb, fuel - 1);
     }
+    if let (Some((k1, m1, p1, b1)), Some((k2, m2, p2, b2))) = (as_binder(&wa), as_binder(&wb)) {
+        return Ok(k1 == k2
+            && m1 == m2
+            && def_eq(env, ctx, p1, p2, fuel - 1)?
+            && with_local(ctx, m1, p1.clone(), |ctx| {
+                def_eq(env, ctx, b1, b2, fuel - 1)
+            })?);
+    }
+    if let (Some((k1, x1)), Some((k2, x2))) = (as_unary(&wa), as_unary(&wb)) {
+        return Ok(k1 == k2 && def_eq(env, ctx, x1, x2, fuel - 1)?);
+    }
+    let slice_eq = |ctx: &mut Vec<LocalEntry>, xs: &[Term], ys: &[Term]| {
+        eq_refs(
+            env,
+            ctx,
+            &xs.iter().collect::<Vec<_>>(),
+            &ys.iter().collect::<Vec<_>>(),
+            fuel - 1,
+        )
+    };
     match (&wa, &wb) {
         (
-            Term::Pi {
-                mult: m1,
-                param_ty: p1,
-                body_ty: b1,
-            },
-            Term::Pi {
-                mult: m2,
-                param_ty: p2,
-                body_ty: b2,
-            },
-        )
-        | (
-            Term::Lam {
-                mult: m1,
-                param_ty: p1,
-                body: b1,
-            },
-            Term::Lam {
-                mult: m2,
-                param_ty: p2,
-                body: b2,
-            },
-        )
-        | (
-            Term::Sigma {
-                fst_mult: m1,
-                fst_ty: p1,
-                snd_ty: b1,
-            },
-            Term::Sigma {
-                fst_mult: m2,
-                fst_ty: p2,
-                snd_ty: b2,
-            },
-        ) => def_eq_binder(env, ctx, (*m1, p1, b1), (*m2, p2, b2), fuel - 1),
-        (
             Term::Lam {
                 mult,
                 param_ty,
@@ -1363,18 +1434,17 @@ fn def_eq(
                 param_ty,
                 body,
             },
-        ) => {
-            ctx.push(LocalEntry {
-                mult: *mult,
-                ty: (**param_ty).clone(),
-            });
-            let applied = Term::app(other.shift(1, 0), Term::Var(0));
-            let eq = def_eq(env, ctx, body, &applied, fuel - 1);
-            ctx.pop();
-            eq
-        }
+        ) => with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
+            def_eq(
+                env,
+                ctx,
+                body,
+                &Term::app(other.shift(1, 0), Term::Var(0)),
+                fuel - 1,
+            )
+        }),
         (Term::App { fun: f1, arg: a1 }, Term::App { fun: f2, arg: a2 }) => {
-            Ok(def_eq(env, ctx, f1, f2, fuel - 1)? && def_eq(env, ctx, a1, a2, fuel - 1)?)
+            eq_refs(env, ctx, &[f1, a1], &[f2, a2], fuel - 1)
         }
         (
             Term::Pair {
@@ -1389,20 +1459,17 @@ fn def_eq(
                 snd: s2,
                 sigma_ty: t2,
             },
-        ) => Ok(m1 == m2
-            && def_eq(env, ctx, t1, t2, fuel - 1)?
-            && def_eq(env, ctx, f1, f2, fuel - 1)?
-            && def_eq(env, ctx, s1, s2, fuel - 1)?),
+        ) => Ok(m1 == m2 && eq_refs(env, ctx, &[t1, f1, s1], &[t2, f2, s2], fuel - 1)?),
         (Term::RecordTy(f1), Term::RecordTy(f2)) | (Term::RecordVal(f1), Term::RecordVal(f2)) => {
-            if f1.len() != f2.len() {
-                return Ok(false);
-            }
-            for ((k1, v1), (k2, v2)) in f1.iter().zip(f2.iter()) {
-                if k1 != k2 || !def_eq(env, ctx, v1, v2, fuel - 1)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            Ok(f1.len() == f2.len()
+                && f1.iter().zip(f2).all(|((k1, _), (k2, _))| k1 == k2)
+                && eq_refs(
+                    env,
+                    ctx,
+                    &f1.iter().map(|(_, v)| v).collect::<Vec<_>>(),
+                    &f2.iter().map(|(_, v)| v).collect::<Vec<_>>(),
+                    fuel - 1,
+                )?)
         }
         (
             Term::ArrayTy {
@@ -1413,16 +1480,12 @@ fn def_eq(
                 len: l2,
                 elem_ty: e2,
             },
-        ) => Ok(def_eq(env, ctx, l1, l2, fuel - 1)? && def_eq(env, ctx, e1, e2, fuel - 1)?),
-        (Term::LazyTy(t1), Term::LazyTy(t2))
-        | (Term::LazyVal(t1), Term::LazyVal(t2))
-        | (Term::Force(t1), Term::Force(t2))
-        | (Term::IsFlat(t1), Term::IsFlat(t2)) => def_eq(env, ctx, t1, t2, fuel - 1),
+        ) => eq_refs(env, ctx, &[l1, e1], &[l2, e2], fuel - 1),
         (Term::DataTy { name: n1, args: a1 }, Term::DataTy { name: n2, args: a2 }) => {
-            Ok(n1 == n2 && def_eq_slice(env, ctx, a1, a2, fuel - 1)?)
+            Ok(n1 == n2 && slice_eq(ctx, a1, a2)?)
         }
         (Term::PrimOp { op: o1, args: a1 }, Term::PrimOp { op: o2, args: a2 }) => {
-            Ok(o1 == o2 && def_eq_slice(env, ctx, a1, a2, fuel - 1)?)
+            Ok(o1 == o2 && slice_eq(ctx, a1, a2)?)
         }
         (
             Term::Eq {
@@ -1435,23 +1498,29 @@ fn def_eq(
                 lhs: l2,
                 rhs: r2,
             },
-        ) => Ok(def_eq(env, ctx, t1, t2, fuel - 1)?
-            && def_eq(env, ctx, l1, l2, fuel - 1)?
-            && def_eq(env, ctx, r1, r2, fuel - 1)?),
+        ) => eq_refs(env, ctx, &[t1, l1, r1], &[t2, l2, r2], fuel - 1),
         _ => Ok(false),
     }
 }
 
-fn abelian_kind(t: &Term) -> Option<IntKind> {
+fn abelian_op(t: &Term) -> Option<(IntKind, bool, &Term, &Term)> {
     match t {
         Term::PrimOp {
-            op: PrimOp::IntAddWrap(k) | PrimOp::IntSubWrap(k),
+            op: PrimOp::IntAddWrap(k),
             args,
-        } if args.len() == 2 => Some(*k),
+        } if args.len() == 2 => Some((*k, false, &args[0], &args[1])),
         Term::PrimOp {
-            op: PrimOp::IntExact(k, ArithOp::Add | ArithOp::Sub),
+            op: PrimOp::IntSubWrap(k),
             args,
-        } if args.len() == 3 => Some(*k),
+        } if args.len() == 2 => Some((*k, true, &args[0], &args[1])),
+        Term::PrimOp {
+            op: PrimOp::IntExact(k, ArithOp::Add),
+            args,
+        } if args.len() == 3 => Some((*k, false, &args[0], &args[1])),
+        Term::PrimOp {
+            op: PrimOp::IntExact(k, ArithOp::Sub),
+            args,
+        } if args.len() == 3 => Some((*k, true, &args[0], &args[1])),
         _ => None,
     }
 }
@@ -1468,31 +1537,27 @@ fn flatten_abelian(
     if fuel == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
-    match whnf(env, term, fuel)? {
-        Term::IntVal(k2, v) if k2 == k => {
-            *const_acc = k.normalize(const_acc.wrapping_add(sign.wrapping_mul(k.normalize(v))));
-        }
-        Term::PrimOp { op, args }
-            if (op == PrimOp::IntAddWrap(k) && args.len() == 2)
-                || (op == PrimOp::IntExact(k, ArithOp::Add) && args.len() == 3) =>
-        {
-            flatten_abelian(env, k, &args[0], sign, const_acc, atoms, fuel - 1)?;
-            flatten_abelian(env, k, &args[1], sign, const_acc, atoms, fuel - 1)?;
-        }
-        Term::PrimOp { op, args }
-            if (op == PrimOp::IntSubWrap(k) && args.len() == 2)
-                || (op == PrimOp::IntExact(k, ArithOp::Sub) && args.len() == 3) =>
-        {
-            let neg = k.normalize(0u64.wrapping_sub(sign));
-            flatten_abelian(env, k, &args[0], sign, const_acc, atoms, fuel - 1)?;
-            flatten_abelian(env, k, &args[1], neg, const_acc, atoms, fuel - 1)?;
-        }
-        other => atoms.push((other, sign)),
+    let w = whnf(env, term, fuel)?;
+    if let Term::IntVal(k2, v) = w
+        && k2 == k
+    {
+        *const_acc = k.normalize(const_acc.wrapping_add(sign.wrapping_mul(k.normalize(v))));
+    } else if let Some((k2, is_sub, lhs, rhs)) = abelian_op(&w)
+        && k2 == k
+    {
+        let rhs_sign = if is_sub {
+            k.normalize(0u64.wrapping_sub(sign))
+        } else {
+            sign
+        };
+        flatten_abelian(env, k, lhs, sign, const_acc, atoms, fuel - 1)?;
+        flatten_abelian(env, k, rhs, rhs_sign, const_acc, atoms, fuel - 1)?;
+    } else {
+        atoms.push((w, sign));
     }
     Ok(())
 }
 
-/// Exact Abelian-group equivalence in `(ℤ / 2^w ℤ, +, -, 0)` for fixed-width `IntAdd`/`IntSub`.
 fn abelian_eq(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -1504,29 +1569,28 @@ fn abelian_eq(
     if fuel == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
-    let (mut const_diff, mut atoms) = (0u64, Vec::new());
-    flatten_abelian(env, k, a, 1, &mut const_diff, &mut atoms, fuel)?;
+    let (mut diff, mut atoms) = (0u64, Vec::new());
+    flatten_abelian(env, k, a, 1, &mut diff, &mut atoms, fuel)?;
     flatten_abelian(
         env,
         k,
         b,
         k.normalize(u64::MAX),
-        &mut const_diff,
+        &mut diff,
         &mut atoms,
         fuel,
     )?;
-    if const_diff != 0 {
+    if diff != 0 {
         return Ok(false);
     }
     let mut merged: Vec<(Term, u64)> = Vec::new();
     for (atom, coeff) in atoms {
-        if let Some((_, tot)) = merged
+        match merged
             .iter_mut()
-            .find(|(rep, _)| def_eq(env, ctx, rep, &atom, fuel - 1).unwrap_or(false))
+            .find(|(r, _)| def_eq(env, ctx, r, &atom, fuel - 1).unwrap_or(false))
         {
-            *tot = k.normalize(tot.wrapping_add(coeff));
-        } else {
-            merged.push((atom, k.normalize(coeff)));
+            Some((_, tot)) => *tot = k.normalize(tot.wrapping_add(coeff)),
+            None => merged.push((atom, k.normalize(coeff))),
         }
     }
     Ok(merged.iter().all(|(_, c)| *c == 0))

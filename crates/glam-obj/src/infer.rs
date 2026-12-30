@@ -6,12 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam_kernel::{
     CtorDecl, Env, MatchArm, PrimOp, Term, Usage, def_eq_with_locals, infer_with_locals,
-    is_flat_type, whnf,
+    is_flat_type, type_resource_mode, whnf,
 };
 
 use crate::ObjError;
 use crate::path::SlotPath;
-use crate::resolve::{PendingTermSlot, ResolvedDataInfo, is_ambient_builtin_global};
+use crate::resolve::{
+    PendingTermSlot, ResolvedDataInfo, ResolvedStructInfo, check_opaque_access,
+    is_ambient_builtin_global,
+};
 use crate::spec::ReadDep;
 
 const META_PREFIX: &str = "@meta:";
@@ -26,31 +29,40 @@ pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
     }
 }
 
-/// Synthesize all `:_` (`@infer`), `(:auto ...)` (`@auto`), and omitted `:ctor` `type_args`
-/// across all concrete slot layers in `lowered_terms` before Phase 6 hashing.
+/// Synthesize all `:_` (`@infer`), `(:auto ...)` (`@auto`), omitted `:ctor` `type_args`,
+/// and `:proj` projections on nominal `:opaque`/`:linear`/`:unique` `:struct`s before Phase 6 hashing.
 pub(crate) fn synthesize_object_implicits(
     lowered_terms: &mut BTreeMap<SlotPath, PendingTermSlot>,
     lowered_abstracts: &BTreeMap<SlotPath, Term>,
     lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     type_aliases: &BTreeSet<SlotPath>,
 ) -> Result<(), ObjError> {
-    // Fast-path: check if ANY layer in the object needs implicit synthesis at all!
+    let has_nominal_structs = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
+    // Fast-path: check if ANY layer in the object needs implicit synthesis or nominal struct proj lowering!
     let any_needed = lowered_terms.values().any(|pt| {
         pt.layers
             .iter()
-            .any(|l| needs_synthesis(&l.term, lowered_data))
+            .any(|l| needs_synthesis(&l.term, lowered_data, has_nominal_structs))
     });
     if !any_needed {
         return Ok(());
     }
 
-    // Build shared synthesis environment (ambient builtins + inductives + abstracts + terms,
+    // Build shared synthesis environment (ambient builtins + inductives + nominal structs + abstracts + terms,
     // with type aliases inserted transparently so `whnf` unfolds `Bytes`/`Reg5`/`Fin`!).
-    let base_env = build_synth_env(lowered_terms, lowered_abstracts, lowered_data, type_aliases);
+    let base_env = build_synth_env(
+        lowered_terms,
+        lowered_abstracts,
+        lowered_data,
+        lowered_structs,
+        type_aliases,
+    );
     let slot_names: BTreeSet<SlotPath> = lowered_terms
         .keys()
         .chain(lowered_abstracts.keys())
         .chain(lowered_data.keys())
+        .chain(lowered_structs.keys())
         .cloned()
         .collect();
 
@@ -58,15 +70,27 @@ pub(crate) fn synthesize_object_implicits(
     for path in paths {
         let layer_count = lowered_terms[&path].layers.len();
         for idx in 0..layer_count {
-            let needs = needs_synthesis(&lowered_terms[&path].layers[idx].term, lowered_data);
+            let needs = needs_synthesis(
+                &lowered_terms[&path].layers[idx].term,
+                lowered_data,
+                has_nominal_structs,
+            );
             if !needs {
                 continue;
             }
-            let (uses_prior, prev_contract, contract, raw_term) = {
+            let (uses_prior, prev_contract, contract, raw_term, impl_deps) = {
                 let pt = &lowered_terms[&path];
                 let l = &pt.layers[idx];
                 let pc = (l.uses_prior && idx > 0).then(|| pt.layers[idx - 1].contract.clone());
-                (l.uses_prior, pc, l.contract.clone(), l.term.clone())
+                let ideps: BTreeSet<SlotPath> = l
+                    .deps
+                    .iter()
+                    .filter_map(|d| match d {
+                        ReadDep::Impl { path, .. } => Some(path.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                (l.uses_prior, pc, l.contract.clone(), l.term.clone(), ideps)
             };
             let mut env = base_env.clone();
             if uses_prior && let Some(pc) = prev_contract {
@@ -77,6 +101,8 @@ pub(crate) fn synthesize_object_implicits(
             let mut synth = SynthCtx {
                 env: &env,
                 data: lowered_data,
+                structs: lowered_structs,
+                impl_deps: &impl_deps,
                 slot: &path,
                 next_meta: 0,
             };
@@ -110,9 +136,14 @@ pub(crate) fn synthesize_object_implicits(
     Ok(())
 }
 
-fn needs_synthesis(term: &Term, data: &BTreeMap<SlotPath, ResolvedDataInfo>) -> bool {
+fn needs_synthesis(
+    term: &Term,
+    data: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    has_nominal_structs: bool,
+) -> bool {
     match term {
         Term::Global(name) if name == "@infer" || name == "@auto" => true,
+        Term::Proj { .. } if has_nominal_structs => true,
         Term::Ctor {
             data_name,
             type_args,
@@ -123,12 +154,16 @@ fn needs_synthesis(term: &Term, data: &BTreeMap<SlotPath, ResolvedDataInfo>) -> 
             let missing_ta =
                 type_args.is_empty() && data.get(&sp).is_some_and(|info| !info.params.is_empty());
             missing_ta
-                || type_args.iter().any(|a| needs_synthesis(a, data))
-                || fields.iter().any(|f| needs_synthesis(f, data))
+                || type_args
+                    .iter()
+                    .any(|a| needs_synthesis(a, data, has_nominal_structs))
+                || fields
+                    .iter()
+                    .any(|f| needs_synthesis(f, data, has_nominal_structs))
         }
         _ => term
             .try_visit_children(&mut |_, c| {
-                if needs_synthesis(c, data) {
+                if needs_synthesis(c, data, has_nominal_structs) {
                     Err(())
                 } else {
                     Ok(())
@@ -142,11 +177,42 @@ fn build_synth_env(
     lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
     lowered_abstracts: &BTreeMap<SlotPath, Term>,
     lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     type_aliases: &BTreeSet<SlotPath>,
 ) -> Env {
     let mut env = ambient_synth_env();
     for (p, info) in lowered_data {
-        let _ = env.register_inductive(p.to_dotted(), info.params.clone(), info.ctors.clone());
+        let _ = env.register_inductive_with_mode(
+            p.to_dotted(),
+            info.params.clone(),
+            info.ctors.clone(),
+            info.mode,
+        );
+    }
+    for (p, info) in lowered_structs {
+        if info.is_nominal() {
+            let cfields: Vec<(Usage, Term)> = info
+                .fields
+                .iter()
+                .map(|(_, fty)| {
+                    let u = if type_resource_mode(&env, fty).is_substructural() {
+                        Usage::One
+                    } else {
+                        Usage::Many
+                    };
+                    (u, fty.clone())
+                })
+                .collect();
+            let _ = env.register_inductive_with_mode(
+                p.to_dotted(),
+                Vec::new(),
+                vec![CtorDecl {
+                    name: "Mk".to_string(),
+                    fields: cfields,
+                }],
+                info.mode,
+            );
+        }
     }
     for (p, ct) in lowered_abstracts {
         env.insert_opaque(p.to_dotted(), ct.clone());
@@ -458,6 +524,8 @@ fn ambient_synth_env() -> Env {
 struct SynthCtx<'a> {
     env: &'a Env,
     data: &'a BTreeMap<SlotPath, ResolvedDataInfo>,
+    structs: &'a BTreeMap<SlotPath, ResolvedStructInfo>,
+    impl_deps: &'a BTreeSet<SlotPath>,
     slot: &'a SlotPath,
     next_meta: usize,
 }
@@ -600,9 +668,87 @@ impl<'a> SynthCtx<'a> {
                 }
                 Ok(Term::RecordVal(out))
             }
-            Term::Proj { expr, field } => Ok(Term::proj(
-                self.synth_term(locals, expr, None)?,
-                field.clone(),
+            Term::Proj { expr, field } => {
+                let s_expr = self.synth_term(locals, expr, None)?;
+                if let Ok(ety) = infer_with_locals(self.env, locals, &s_expr)
+                    && let Ok(w) = whnf(self.env, &ety, WHNF_FUEL)
+                {
+                    let (is_borrowed, inner) = match w {
+                        Term::BorrowTy(b) => (
+                            true,
+                            whnf(self.env, &b, WHNF_FUEL).unwrap_or_else(|_| (*b).clone()),
+                        ),
+                        other => (false, other),
+                    };
+                    if let Term::DataTy { name, .. } = inner {
+                        let sp = SlotPath::from_dotted(&name);
+                        if let Some(sinfo) = self.structs.get(&sp)
+                            && sinfo.is_nominal()
+                        {
+                            check_opaque_access(self.slot, &sp, sinfo.is_opaque, self.impl_deps)?;
+                            let Some((idx, (_, fty))) = sinfo
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, (k, _))| k == field)
+                            else {
+                                return Err(ObjError::UnknownField {
+                                    schema: sp,
+                                    field: field.clone(),
+                                });
+                            };
+                            let ret_ty = if is_borrowed
+                                && type_resource_mode(self.env, fty).is_substructural()
+                            {
+                                Term::borrow_ty(fty.clone())
+                            } else {
+                                fty.clone()
+                            };
+                            let m = sinfo.fields.len();
+                            return Ok(Term::Match {
+                                scrutinee: Box::new(s_expr),
+                                ret_ty: Box::new(ret_ty),
+                                arms: vec![MatchArm {
+                                    ctor_idx: 0,
+                                    field_count: m,
+                                    body: Term::Var(m - 1 - idx),
+                                }],
+                            });
+                        }
+                    }
+                }
+                Ok(Term::proj(s_expr, field.clone()))
+            }
+            Term::Borrow { target, obs, cont } => {
+                let s_target = self.synth_term(locals, target, None)?;
+                let target_ty =
+                    infer_with_locals(self.env, locals, &s_target).unwrap_or(Term::UnitTy);
+                let borrow_ty = match whnf(self.env, &target_ty, WHNF_FUEL) {
+                    Ok(b @ Term::BorrowTy(_)) => b,
+                    Ok(other) => Term::borrow_ty(other),
+                    Err(_) => Term::borrow_ty(target_ty.clone()),
+                };
+                locals.push((Usage::Many, borrow_ty));
+                let s_obs = self.synth_term(locals, obs, None);
+                let obs_ty_outer = s_obs
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| infer_with_locals(self.env, locals, o).ok())
+                    .map(|t| t.shift(-1, 0))
+                    .unwrap_or(Term::UnitTy);
+                locals.pop();
+                let s_obs = s_obs?;
+                locals.push((Usage::One, target_ty));
+                locals.push((Usage::Many, obs_ty_outer.shift(1, 0)));
+                let exp_c = expected.map(|e| e.shift(2, 0));
+                let s_cont = self.synth_term(locals, cont, exp_c.as_ref());
+                locals.pop();
+                locals.pop();
+                Ok(Term::borrow(s_target, s_obs, s_cont?))
+            }
+            Term::TryAlt { primary, fallback } => Ok(Term::try_alt(
+                self.synth_term(locals, primary, expected)?,
+                self.synth_term(locals, fallback, expected)?,
             )),
             Term::LazyVal(inner) => {
                 let exp_in = expected.and_then(|e| match whnf(self.env, e, WHNF_FUEL).ok()? {
@@ -663,12 +809,18 @@ impl<'a> SynthCtx<'a> {
         let scrut_info = infer_with_locals(self.env, locals, &s_scrut)
             .ok()
             .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok())
-            .and_then(|w| match w {
-                Term::DataTy { name, args } => {
-                    let decl = self.env.get_inductive(&name)?.clone();
-                    Some((decl.ctors, args))
+            .and_then(|w| {
+                let inner = match w {
+                    Term::BorrowTy(b) => whnf(self.env, &b, WHNF_FUEL).ok()?,
+                    other => other,
+                };
+                match inner {
+                    Term::DataTy { name, args } => {
+                        let decl = self.env.get_inductive(&name)?.clone();
+                        Some((decl.ctors, args))
+                    }
+                    _ => None,
                 }
-                _ => None,
             });
         let mut s_arms = Vec::with_capacity(arms.len());
         for arm in arms {

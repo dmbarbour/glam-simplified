@@ -142,3 +142,20 @@ cone = [
   "stdlib/logic.glam",
   "stdlib/ranged_int_stress.glam",
 ]
+
+[[stress_tests]]
+name = "stress_test_6_substructural_borrows_and_traits"
+package = "glam-cli"
+target = "substructural_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/src/commands.rs",
+  "crates/glam-cli/tests/substructural_stress.rs",
+  "stdlib/substructural_stress.glam",
+]

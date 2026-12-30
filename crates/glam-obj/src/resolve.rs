@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glam_hash::{ImplHash, InterfaceHash, SpecHash};
-use glam_kernel::{CtorDecl, MatchArm, Term, Usage};
+use glam_kernel::{CtorDecl, MatchArm, ResourceMode, Term, Usage};
 
 use crate::ObjError;
 use crate::c3::{MappedSpec, linearize};
@@ -48,12 +48,16 @@ pub enum ResolvedSlot {
     DataDecl {
         params: Vec<(Usage, Term)>,
         ctors: Vec<CtorDecl>,
+        is_opaque: bool,
+        mode: ResourceMode,
         interface_hash: InterfaceHash,
         impl_hash: ImplHash,
     },
     /// Resolved open extensible `:struct` record schema (fields canonically sorted by name).
     StructDecl {
         fields: Vec<(String, Term)>,
+        is_opaque: bool,
+        mode: ResourceMode,
         interface_hash: InterfaceHash,
         impl_hash: ImplHash,
     },
@@ -210,19 +214,48 @@ struct SubParentOp {
 /// Typed parameter/field list paired with its read dependencies.
 type TypedFieldsWithDeps = (Vec<(Usage, Term)>, Vec<ReadDep>);
 
+/// Resolved `:data` header metadata (params + opacity + substructural mode + deps).
+type DataHeaderWithDeps = (Vec<(Usage, Term)>, bool, ResourceMode, Vec<ReadDep>);
+
 /// Fully resolved open `:data` schema metadata used during Phase 5 lowering.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedDataInfo {
     pub(crate) params: Vec<(Usage, Term)>,
     pub(crate) ctors: Vec<CtorDecl>,
+    pub(crate) is_opaque: bool,
+    pub(crate) mode: ResourceMode,
     ctor_index: BTreeMap<String, usize>,
 }
 
 /// Fully resolved open `:struct` schema metadata used during Phase 5 lowering.
 #[derive(Clone, Debug)]
-struct ResolvedStructInfo {
-    fields: Vec<(String, Term)>,
+pub(crate) struct ResolvedStructInfo {
+    pub(crate) fields: Vec<(String, Term)>,
+    pub(crate) is_opaque: bool,
+    pub(crate) mode: ResourceMode,
     field_set: BTreeSet<String>,
+}
+
+impl ResolvedStructInfo {
+    pub(crate) fn is_nominal(&self) -> bool {
+        self.is_opaque || self.mode.is_substructural()
+    }
+}
+
+/// One topologically ordered member of a second-class trait prefix-object.
+#[derive(Clone, Debug)]
+struct TraitMember {
+    name: String,
+    usage: Usage,
+    /// Contract with earlier sibling refs replaced by de Bruijn `Var(i - 1 - j)`.
+    contract: Term,
+}
+
+/// Flattened member telescope for a trait prefix-object (`(:using $m : Trait)` / `(:bundle Trait Inst)`).
+#[derive(Clone, Debug)]
+struct TraitInfo {
+    members: Vec<TraitMember>,
+    member_index: BTreeMap<String, usize>,
 }
 
 /// Resolve an object (`root`) from `store`, returning its C3 MRO, unified resolved slots
@@ -265,9 +298,9 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     // Phase 3: Apply the 7-form conflict lattice per leaf path!
     let mut resolved_abstracts: BTreeMap<SlotPath, (Term, Vec<ReadDep>)> = BTreeMap::new();
     let mut resolved_terms: BTreeMap<SlotPath, PendingTermSlot> = BTreeMap::new();
-    let mut data_headers: BTreeMap<SlotPath, TypedFieldsWithDeps> = BTreeMap::new();
+    let mut data_headers: BTreeMap<SlotPath, DataHeaderWithDeps> = BTreeMap::new();
     let mut ctor_fields: BTreeMap<SlotPath, TypedFieldsWithDeps> = BTreeMap::new();
-    let mut struct_headers: BTreeSet<SlotPath> = BTreeSet::new();
+    let mut struct_headers: BTreeMap<SlotPath, (bool, ResourceMode)> = BTreeMap::new();
     let mut struct_fields: BTreeMap<SlotPath, (Term, Vec<ReadDep>)> = BTreeMap::new();
 
     for (path, stream) in &clauses_by_path {
@@ -279,14 +312,14 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             SlotOutcome::Term(pending) => {
                 resolved_terms.insert(path.clone(), pending);
             }
-            SlotOutcome::DataSchema(params, deps) => {
-                data_headers.insert(path.clone(), (params, deps));
+            SlotOutcome::DataSchema(params, is_opaque, mode, deps) => {
+                data_headers.insert(path.clone(), (params, is_opaque, mode, deps));
             }
             SlotOutcome::CtorField(fields, deps) => {
                 ctor_fields.insert(path.clone(), (fields, deps));
             }
-            SlotOutcome::StructSchema => {
-                struct_headers.insert(path.clone());
+            SlotOutcome::StructSchema(is_opaque, mode) => {
+                struct_headers.insert(path.clone(), (is_opaque, mode));
             }
             SlotOutcome::StructField(field_ty, deps) => {
                 struct_fields.insert(path.clone(), (field_ty, deps));
@@ -296,7 +329,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
 
     // Phase 4: Assemble open `:data` and `:struct` schemas from surviving named child slots!
     let mut raw_data_schemas: BTreeMap<SlotPath, ResolvedDataInfo> = BTreeMap::new();
-    for (dpath, (params, _)) in data_headers {
+    for (dpath, (params, is_opaque, mode, _)) in data_headers {
         let mut ctors = Vec::new();
         let mut ctor_index = BTreeMap::new();
         for (cpath, (fields, _)) in &ctor_fields {
@@ -316,13 +349,15 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             ResolvedDataInfo {
                 params,
                 ctors,
+                is_opaque,
+                mode,
                 ctor_index,
             },
         );
     }
 
     let mut raw_struct_schemas: BTreeMap<SlotPath, ResolvedStructInfo> = BTreeMap::new();
-    for spath in struct_headers {
+    for (spath, (is_opaque, mode)) in struct_headers {
         let mut fields = Vec::new();
         let mut field_set = BTreeSet::new();
         for (fpath, (fty, _)) in &struct_fields {
@@ -333,21 +368,47 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 fields.push((fname.to_string(), fty.clone()));
             }
         }
-        raw_struct_schemas.insert(spath, ResolvedStructInfo { fields, field_set });
+        raw_struct_schemas.insert(
+            spath,
+            ResolvedStructInfo {
+                fields,
+                is_opaque,
+                mode,
+                field_set,
+            },
+        );
     }
 
-    // Phase 5: Lower high-level constructs (`@ctor`, `@match`, `@with`, Data/Struct type refs)
-    // down to pure `glam-kernel::Term`!
-    // First lower field types inside `:struct` schemas (in case one struct contains another struct/data!)
-    // in topological order, then lower `:data` constructor field types, then all contracts & terms!
+    // Phase 5: Lower high-level constructs (`@ctor`, `@match`, `@new`, `@with`,
+    // `@using`/`@bundle` second-class trait bundles, Data/Struct type refs) down to pure `glam-kernel::Term`!
+    let empty_traits: BTreeMap<SlotPath, TraitInfo> = BTreeMap::new();
+    let all_known_slots: BTreeSet<SlotPath> = resolved_abstracts
+        .keys()
+        .chain(resolved_terms.keys())
+        .chain(raw_data_schemas.keys())
+        .chain(raw_struct_schemas.keys())
+        .cloned()
+        .collect();
+    let empty_impls = BTreeSet::new();
+
+    // 5.1: Lower `:struct` field types (fixed point for nested struct-in-struct) and `:data` fields.
     let mut lowered_structs = raw_struct_schemas.clone();
-    // Iterate until fixed point (max 8 passes handles deeply nested struct-in-struct schemas cleanly).
     for _ in 0..8 {
         let snap_s = lowered_structs.clone();
         let mut changed = false;
-        for info in lowered_structs.values_mut() {
+        for (sp, info) in &mut lowered_structs {
+            let mut bdeps = Vec::new();
+            let mut ctx = LowerCtx {
+                caller: sp,
+                impl_deps: &empty_impls,
+                data_schemas: &raw_data_schemas,
+                struct_schemas: &snap_s,
+                traits: &empty_traits,
+                known_slots: &all_known_slots,
+                bundle_deps: &mut bdeps,
+            };
             for (_, fty) in &mut info.fields {
-                let next = lower_term(fty, &raw_data_schemas, &snap_s)?;
+                let next = lower_term(fty, &mut ctx)?;
                 if next != *fty {
                     *fty = next;
                     changed = true;
@@ -360,20 +421,70 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     }
 
     let mut lowered_data = raw_data_schemas.clone();
-    for info in lowered_data.values_mut() {
+    for (dp, info) in &mut lowered_data {
+        let mut bdeps = Vec::new();
+        let mut ctx = LowerCtx {
+            caller: dp,
+            impl_deps: &empty_impls,
+            data_schemas: &raw_data_schemas,
+            struct_schemas: &lowered_structs,
+            traits: &empty_traits,
+            known_slots: &all_known_slots,
+            bundle_deps: &mut bdeps,
+        };
         for (_, pty) in &mut info.params {
-            *pty = lower_term(pty, &raw_data_schemas, &lowered_structs)?;
+            *pty = lower_term(pty, &mut ctx)?;
         }
         for ctor in &mut info.ctors {
             for (_, fty) in &mut ctor.fields {
-                *fty = lower_term(fty, &raw_data_schemas, &lowered_structs)?;
+                *fty = lower_term(fty, &mut ctx)?;
             }
         }
     }
 
+    // 5.2: Discover all second-class trait prefixes referenced by `@using:` / `@bundle:` / `@bundle-var:`
+    // and build their canonically sorted flattened `TraitInfo` telescopes!
+    let mut trait_refs: BTreeSet<SlotPath> = BTreeSet::new();
+    for (ct, _) in resolved_abstracts.values() {
+        collect_trait_refs(ct, &mut trait_refs);
+    }
+    for pt in resolved_terms.values() {
+        collect_trait_refs(&pt.contract, &mut trait_refs);
+        for l in &pt.layers {
+            collect_trait_refs(&l.contract, &mut trait_refs);
+            collect_trait_refs(&l.term, &mut trait_refs);
+        }
+    }
+    let traits = build_trait_infos(
+        &trait_refs,
+        &resolved_abstracts,
+        &resolved_terms,
+        &lowered_data,
+        &lowered_structs,
+        &all_known_slots,
+    )?;
+
+    // 5.3: Lower abstract and term contracts & bodies (enforcing subjective opacity + flattening trait bundles!).
     let mut lowered_abstracts: BTreeMap<SlotPath, Term> = BTreeMap::new();
-    for (p, (ct, _)) in resolved_abstracts {
-        lowered_abstracts.insert(p, lower_term(&ct, &lowered_data, &lowered_structs)?);
+    for (p, (ct, deps)) in resolved_abstracts {
+        let impl_deps: BTreeSet<SlotPath> = deps
+            .iter()
+            .filter_map(|d| match d {
+                ReadDep::Impl { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut bdeps = Vec::new();
+        let mut ctx = LowerCtx {
+            caller: &p,
+            impl_deps: &impl_deps,
+            data_schemas: &lowered_data,
+            struct_schemas: &lowered_structs,
+            traits: &traits,
+            known_slots: &all_known_slots,
+            bundle_deps: &mut bdeps,
+        };
+        lowered_abstracts.insert(p.clone(), lower_term(&ct, &mut ctx)?);
     }
 
     // Identify all concrete type-alias slots (`:Type u` or `Pi(..., :Type u)`) so references
@@ -388,21 +499,46 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     // a slot whose contract mentions a type alias automatically pull in `ReadDep::Impl(alias)`.
     let mut lowered_contracts: BTreeMap<SlotPath, Term> = lowered_abstracts.clone();
     for (p, pt) in &resolved_terms {
-        lowered_contracts.insert(
-            p.clone(),
-            lower_term(&pt.contract, &lowered_data, &lowered_structs)?,
-        );
+        let mut bdeps = Vec::new();
+        let mut ctx = LowerCtx {
+            caller: p,
+            impl_deps: &empty_impls,
+            data_schemas: &lowered_data,
+            struct_schemas: &lowered_structs,
+            traits: &traits,
+            known_slots: &all_known_slots,
+            bundle_deps: &mut bdeps,
+        };
+        lowered_contracts.insert(p.clone(), lower_term(&pt.contract, &mut ctx)?);
     }
 
     let mut lowered_terms: BTreeMap<SlotPath, PendingTermSlot> = BTreeMap::new();
     for (p, mut pt) in resolved_terms {
         pt.contract = lowered_contracts[&p].clone();
         for layer in &mut pt.layers {
-            layer.contract = lower_term(&layer.contract, &lowered_data, &lowered_structs)?;
-            layer.term = lower_term(&layer.term, &lowered_data, &lowered_structs)?;
+            let impl_deps: BTreeSet<SlotPath> = layer
+                .deps
+                .iter()
+                .filter_map(|d| match d {
+                    ReadDep::Impl { path, .. } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut bundle_deps = Vec::new();
+            let mut ctx = LowerCtx {
+                caller: &p,
+                impl_deps: &impl_deps,
+                data_schemas: &lowered_data,
+                struct_schemas: &lowered_structs,
+                traits: &traits,
+                known_slots: &all_known_slots,
+                bundle_deps: &mut bundle_deps,
+            };
+            layer.contract = lower_term(&layer.contract, &mut ctx)?;
+            layer.term = lower_term(&layer.term, &mut ctx)?;
             // Prune `ReadDep` entries pointing at `DataSchema`/`StructSchema` child markers
             // that were subsumed into their parent schema, replacing them with the parent schema dep.
-            let mut norm_deps = Vec::with_capacity(layer.deps.len());
+            let mut norm_deps = Vec::with_capacity(layer.deps.len() + bundle_deps.len());
             for d in &layer.deps {
                 let dp = d.path();
                 if let Some(parent) = dp.parent()
@@ -425,6 +561,13 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     });
                 } else {
                     norm_deps.push(d.clone());
+                }
+            }
+            for bp in bundle_deps {
+                if type_aliases.contains(&bp) {
+                    norm_deps.push(ReadDep::Impl { depth: 0, path: bp });
+                } else {
+                    norm_deps.push(ReadDep::Interface { depth: 0, path: bp });
                 }
             }
             // Also pull in any type aliases exposed by lowering `:struct` / `:data` schemas
@@ -472,11 +615,13 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         lowered_terms.insert(p, pt);
     }
 
-    // Phase 5.5: Synthesize erased implicit arguments (`:_`, `(:auto ...)`, omitted `:ctor` type-args).
+    // Phase 5.5: Synthesize erased implicit arguments (`:_`, `(:auto ...)`, omitted `:ctor` type-args)
+    // AND lower `(:proj expr field)` on nominal `:opaque`/`:linear`/`:unique` `:struct`s!
     crate::infer::synthesize_object_implicits(
         &mut lowered_terms,
         &lowered_abstracts,
         &lowered_data,
+        &lowered_structs,
         &type_aliases,
     )?;
 
@@ -490,13 +635,13 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     }
     let mut data_hashes: BTreeMap<SlotPath, (InterfaceHash, ImplHash)> = BTreeMap::new();
     for (p, info) in &lowered_data {
-        let (ih, mh) = hash_data_decl(&info.params, &info.ctors);
+        let (ih, mh) = hash_data_decl(&info.params, &info.ctors, info.is_opaque, info.mode);
         iface_hashes.insert(p.clone(), ih);
         data_hashes.insert(p.clone(), (ih, mh));
     }
     let mut struct_hashes: BTreeMap<SlotPath, (InterfaceHash, ImplHash)> = BTreeMap::new();
     for (p, info) in &lowered_structs {
-        let (ih, mh) = hash_struct_decl(&info.fields);
+        let (ih, mh) = hash_struct_decl(&info.fields, info.is_opaque, info.mode);
         iface_hashes.insert(p.clone(), ih);
         struct_hashes.insert(p.clone(), (ih, mh));
     }
@@ -539,6 +684,8 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             ResolvedSlot::DataDecl {
                 params: info.params,
                 ctors: info.ctors,
+                is_opaque: info.is_opaque,
+                mode: info.mode,
                 interface_hash,
                 impl_hash,
             },
@@ -550,6 +697,8 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             p,
             ResolvedSlot::StructDecl {
                 fields: info.fields,
+                is_opaque: info.is_opaque,
+                mode: info.mode,
                 interface_hash,
                 impl_hash,
             },
@@ -920,7 +1069,12 @@ fn transform_body(
                 transform_term_and_deps(term, deps, raw_prefix, raw_full, mapped_path, edge_map)?;
             Ok(SlotBody::Term { term: t, deps: d })
         }
-        SlotBody::DataSchema { params, deps } => {
+        SlotBody::DataSchema {
+            params,
+            is_opaque,
+            mode,
+            deps,
+        } => {
             let mut m_params = Vec::with_capacity(params.len());
             for (u, ty) in params {
                 m_params.push((
@@ -931,6 +1085,8 @@ fn transform_body(
             let m_deps = transform_deps(deps, raw_prefix, edge_map)?;
             Ok(SlotBody::DataSchema {
                 params: m_params,
+                is_opaque: *is_opaque,
+                mode: *mode,
                 deps: m_deps,
             })
         }
@@ -948,7 +1104,10 @@ fn transform_body(
                 deps: m_deps,
             })
         }
-        SlotBody::StructSchema => Ok(SlotBody::StructSchema),
+        SlotBody::StructSchema { is_opaque, mode } => Ok(SlotBody::StructSchema {
+            is_opaque: *is_opaque,
+            mode: *mode,
+        }),
         SlotBody::StructField { field_ty, deps } => {
             let m_ty = transform_term_only(field_ty, raw_prefix, raw_full, mapped_path, edge_map)?;
             let m_deps = transform_deps(deps, raw_prefix, edge_map)?;
@@ -1065,19 +1224,28 @@ fn transform_term_only(
     {
         match term {
             Term::Global(name) => {
-                if let Some(rest) = name.strip_prefix("@match:") {
-                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest) {
-                        let mapped = map_ref(false, depth, &path)?;
-                        return Ok(Term::Global(format!("@match:{mapped}")));
+                for pfx in ["@match:", "@with:", "@new:", "@using:", "@bundle-var:"] {
+                    if let Some(rest) = name.strip_prefix(pfx) {
+                        if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest)
+                        {
+                            let mapped = map_ref(false, depth, &path)?;
+                            return Ok(Term::Global(format!("{pfx}{mapped}")));
+                        }
+                        return Ok(term.clone());
                     }
-                    return Ok(term.clone());
                 }
-                if let Some(rest) = name.strip_prefix("@with:") {
-                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest) {
-                        let mapped = map_ref(false, depth, &path)?;
-                        return Ok(Term::Global(format!("@with:{mapped}")));
-                    }
-                    return Ok(term.clone());
+                if let Some(rest) = name.strip_prefix("@bundle:")
+                    && let Some((t_sym, i_sym)) = rest.split_once('|')
+                {
+                    let mt = match parse_slot_symbol(t_sym) {
+                        Some(GlobalSlotRef::Final { depth, path }) => map_ref(false, depth, &path)?,
+                        _ => t_sym.to_string(),
+                    };
+                    let mi = match parse_slot_symbol(i_sym) {
+                        Some(GlobalSlotRef::Final { depth, path }) => map_ref(false, depth, &path)?,
+                        _ => i_sym.to_string(),
+                    };
+                    return Ok(Term::Global(format!("@bundle:{mt}|{mi}")));
                 }
                 if is_ambient_builtin_global(name) {
                     return Ok(term.clone());
@@ -1509,11 +1677,18 @@ fn relativize_body(body: &SlotBody, prefix: &SlotPath) -> SlotBody {
             term: relativize_term(term, prefix),
             deps: relativize_deps(deps, prefix),
         },
-        SlotBody::DataSchema { params, deps } => SlotBody::DataSchema {
+        SlotBody::DataSchema {
+            params,
+            is_opaque,
+            mode,
+            deps,
+        } => SlotBody::DataSchema {
             params: params
                 .iter()
                 .map(|(u, ty)| (*u, relativize_term(ty, prefix)))
                 .collect(),
+            is_opaque: *is_opaque,
+            mode: *mode,
             deps: relativize_deps(deps, prefix),
         },
         SlotBody::CtorField { fields, deps } => SlotBody::CtorField {
@@ -1523,7 +1698,10 @@ fn relativize_body(body: &SlotBody, prefix: &SlotPath) -> SlotBody {
                 .collect(),
             deps: relativize_deps(deps, prefix),
         },
-        SlotBody::StructSchema => SlotBody::StructSchema,
+        SlotBody::StructSchema { is_opaque, mode } => SlotBody::StructSchema {
+            is_opaque: *is_opaque,
+            mode: *mode,
+        },
         SlotBody::StructField { field_ty, deps } => SlotBody::StructField {
             field_ty: relativize_term(field_ty, prefix),
             deps: relativize_deps(deps, prefix),
@@ -1532,11 +1710,19 @@ fn relativize_body(body: &SlotBody, prefix: &SlotPath) -> SlotBody {
 }
 
 fn relativize_sym(sym: &str, prefix: &SlotPath) -> String {
-    if let Some(rest) = sym.strip_prefix("@match:") {
-        return format!("@match:{}", relativize_sym(rest, prefix));
+    for pfx in ["@match:", "@with:", "@new:", "@using:", "@bundle-var:"] {
+        if let Some(rest) = sym.strip_prefix(pfx) {
+            return format!("{pfx}{}", relativize_sym(rest, prefix));
+        }
     }
-    if let Some(rest) = sym.strip_prefix("@with:") {
-        return format!("@with:{}", relativize_sym(rest, prefix));
+    if let Some(rest) = sym.strip_prefix("@bundle:")
+        && let Some((t_sym, i_sym)) = rest.split_once('|')
+    {
+        return format!(
+            "@bundle:{}|{}",
+            relativize_sym(t_sym, prefix),
+            relativize_sym(i_sym, prefix)
+        );
     }
     if is_ambient_builtin_global(sym) || sym.starts_with("@root.") {
         return sym.to_string();
@@ -1663,13 +1849,20 @@ fn remount_local_body(
             term: remount_local_term(term, target_prefix, edge_map)?,
             deps: remount_local_deps(deps, target_prefix, edge_map)?,
         }),
-        SlotBody::DataSchema { params, deps } => {
+        SlotBody::DataSchema {
+            params,
+            is_opaque,
+            mode,
+            deps,
+        } => {
             let mut mp = Vec::with_capacity(params.len());
             for (u, ty) in params {
                 mp.push((*u, remount_local_term(ty, target_prefix, edge_map)?));
             }
             Ok(SlotBody::DataSchema {
                 params: mp,
+                is_opaque: *is_opaque,
+                mode: *mode,
                 deps: remount_local_deps(deps, target_prefix, edge_map)?,
             })
         }
@@ -1683,7 +1876,10 @@ fn remount_local_body(
                 deps: remount_local_deps(deps, target_prefix, edge_map)?,
             })
         }
-        SlotBody::StructSchema => Ok(SlotBody::StructSchema),
+        SlotBody::StructSchema { is_opaque, mode } => Ok(SlotBody::StructSchema {
+            is_opaque: *is_opaque,
+            mode: *mode,
+        }),
         SlotBody::StructField { field_ty, deps } => Ok(SlotBody::StructField {
             field_ty: remount_local_term(field_ty, target_prefix, edge_map)?,
             deps: remount_local_deps(deps, target_prefix, edge_map)?,
@@ -1696,16 +1892,21 @@ fn remount_local_sym(
     target_prefix: &SlotPath,
     edge_map: &EdgeMap,
 ) -> Result<String, ObjError> {
-    if let Some(rest) = sym.strip_prefix("@match:") {
-        return Ok(format!(
-            "@match:{}",
-            remount_local_sym(rest, target_prefix, edge_map)?
-        ));
+    for pfx in ["@match:", "@with:", "@new:", "@using:", "@bundle-var:"] {
+        if let Some(rest) = sym.strip_prefix(pfx) {
+            return Ok(format!(
+                "{pfx}{}",
+                remount_local_sym(rest, target_prefix, edge_map)?
+            ));
+        }
     }
-    if let Some(rest) = sym.strip_prefix("@with:") {
+    if let Some(rest) = sym.strip_prefix("@bundle:")
+        && let Some((t_sym, i_sym)) = rest.split_once('|')
+    {
         return Ok(format!(
-            "@with:{}",
-            remount_local_sym(rest, target_prefix, edge_map)?
+            "@bundle:{}|{}",
+            remount_local_sym(t_sym, target_prefix, edge_map)?,
+            remount_local_sym(i_sym, target_prefix, edge_map)?
         ));
     }
     if let Some(anchored) = sym.strip_prefix("@root.") {
@@ -1906,9 +2107,9 @@ enum SlotOutcome {
     Removed,
     Abstract(Term, Vec<ReadDep>),
     Term(PendingTermSlot),
-    DataSchema(Vec<(Usage, Term)>, Vec<ReadDep>),
+    DataSchema(Vec<(Usage, Term)>, bool, ResourceMode, Vec<ReadDep>),
     CtorField(Vec<(Usage, Term)>, Vec<ReadDep>),
-    StructSchema,
+    StructSchema(bool, ResourceMode),
     StructField(Term, Vec<ReadDep>),
 }
 
@@ -1937,9 +2138,9 @@ fn resolve_single_slot_clauses(
     let mut contract: Option<Term> = None;
     let mut abstract_deps: Vec<ReadDep> = Vec::new();
     let mut active_layers: Vec<PendingLayer> = Vec::new();
-    let mut active_data_schema: Option<TypedFieldsWithDeps> = None;
+    let mut active_data_schema: Option<DataHeaderWithDeps> = None;
     let mut active_ctor_field: Option<TypedFieldsWithDeps> = None;
-    let mut active_struct_schema = false;
+    let mut active_struct_schema: Option<(bool, ResourceMode)> = None;
     let mut active_struct_field: Option<(Term, Vec<ReadDep>)> = None;
     let mut is_default_only = false;
     let mut active_branches: Vec<(MappedSpec, BranchAction)> = Vec::new();
@@ -1947,14 +2148,14 @@ fn resolve_single_slot_clauses(
     let mut contract_replaced = false;
 
     let clear_concrete = |layers: &mut Vec<PendingLayer>,
-                          ds: &mut Option<TypedFieldsWithDeps>,
+                          ds: &mut Option<DataHeaderWithDeps>,
                           cf: &mut Option<TypedFieldsWithDeps>,
-                          ss: &mut bool,
+                          ss: &mut Option<(bool, ResourceMode)>,
                           sf: &mut Option<(Term, Vec<ReadDep>)>| {
         layers.clear();
         *ds = None;
         *cf = None;
-        *ss = false;
+        *ss = None;
         *sf = None;
     };
 
@@ -1982,7 +2183,7 @@ fn resolve_single_slot_clauses(
                     && (!active_layers.is_empty()
                         || active_data_schema.is_some()
                         || active_ctor_field.is_some()
-                        || active_struct_schema
+                        || active_struct_schema.is_some()
                         || active_struct_field.is_some());
                 if !has_strong {
                     clear_concrete(
@@ -2215,14 +2416,14 @@ fn resolve_single_slot_clauses(
     if currently_removed {
         return Ok(SlotOutcome::Removed);
     }
-    if let Some((params, deps)) = active_data_schema {
-        return Ok(SlotOutcome::DataSchema(params, deps));
+    if let Some((params, is_opaque, mode, deps)) = active_data_schema {
+        return Ok(SlotOutcome::DataSchema(params, is_opaque, mode, deps));
     }
     if let Some((fields, deps)) = active_ctor_field {
         return Ok(SlotOutcome::CtorField(fields, deps));
     }
-    if active_struct_schema {
-        return Ok(SlotOutcome::StructSchema);
+    if let Some((is_opaque, mode)) = active_struct_schema {
+        return Ok(SlotOutcome::StructSchema(is_opaque, mode));
     }
     if let Some((fty, deps)) = active_struct_field {
         return Ok(SlotOutcome::StructField(fty, deps));
@@ -2246,9 +2447,9 @@ fn apply_body(
     layer_ct: Term,
     uses_prior: bool,
     active_layers: &mut Vec<PendingLayer>,
-    active_data_schema: &mut Option<TypedFieldsWithDeps>,
+    active_data_schema: &mut Option<DataHeaderWithDeps>,
     active_ctor_field: &mut Option<TypedFieldsWithDeps>,
-    active_struct_schema: &mut bool,
+    active_struct_schema: &mut Option<(bool, ResourceMode)>,
     active_struct_field: &mut Option<(Term, Vec<ReadDep>)>,
 ) {
     match body {
@@ -2266,14 +2467,19 @@ fn apply_body(
                 *active_layers = vec![layer];
             }
         }
-        SlotBody::DataSchema { params, deps } => {
-            *active_data_schema = Some((params.clone(), deps.clone()));
+        SlotBody::DataSchema {
+            params,
+            is_opaque,
+            mode,
+            deps,
+        } => {
+            *active_data_schema = Some((params.clone(), *is_opaque, *mode, deps.clone()));
         }
         SlotBody::CtorField { fields, deps } => {
             *active_ctor_field = Some((fields.clone(), deps.clone()));
         }
-        SlotBody::StructSchema => {
-            *active_struct_schema = true;
+        SlotBody::StructSchema { is_opaque, mode } => {
+            *active_struct_schema = Some((*is_opaque, *mode));
         }
         SlotBody::StructField { field_ty, deps } => {
             *active_struct_field = Some((field_ty.clone(), deps.clone()));
@@ -2282,45 +2488,499 @@ fn apply_body(
 }
 
 // ============================================================================
-// Phase 5: Lowering Named `:ctor`, Named `:match`, Polymorphic `:with`, & Schemas
+// Phase 5: Lowering Named `:ctor`, `:match`, `:new`, `:with`, Opaque Access, & Traits
 // ============================================================================
 
-fn lower_term(
-    term: &Term,
+struct LowerCtx<'a> {
+    caller: &'a SlotPath,
+    impl_deps: &'a BTreeSet<SlotPath>,
+    data_schemas: &'a BTreeMap<SlotPath, ResolvedDataInfo>,
+    struct_schemas: &'a BTreeMap<SlotPath, ResolvedStructInfo>,
+    traits: &'a BTreeMap<SlotPath, TraitInfo>,
+    known_slots: &'a BTreeSet<SlotPath>,
+    bundle_deps: &'a mut Vec<SlotPath>,
+}
+
+/// Subjective opacity + Inverted Access Control:
+/// Accessing internals of an `:opaque` `:data` or `:struct` at `target` is permitted ONLY
+/// inside `(:extend <target> ...)` (`caller.starts_with(target)`) OR via explicit `(:unfold <target>)`
+/// (`impl_deps.contains(target)`).
+pub(crate) fn check_opaque_access(
+    caller: &SlotPath,
+    target: &SlotPath,
+    is_opaque: bool,
+    impl_deps: &BTreeSet<SlotPath>,
+) -> Result<(), ObjError> {
+    if is_opaque && !caller.starts_with(target) && !impl_deps.contains(target) {
+        return Err(ObjError::OpaqueTypeViolation {
+            slot: caller.clone(),
+            opaque_type: target.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn collect_trait_refs(term: &Term, out: &mut BTreeSet<SlotPath>) {
+    match term {
+        Term::Global(g) => {
+            if let Some(rest) = g
+                .strip_prefix("@using:")
+                .or_else(|| g.strip_prefix("@bundle-var:"))
+            {
+                out.insert(SlotPath::from_dotted(rest));
+            } else if let Some(rest) = g.strip_prefix("@bundle:")
+                && let Some((t_sym, _)) = rest.split_once('|')
+            {
+                out.insert(SlotPath::from_dotted(t_sym));
+            }
+        }
+        _ => {
+            let _ = term.try_visit_children(&mut |_, c| -> Result<(), ()> {
+                collect_trait_refs(c, out);
+                Ok(())
+            });
+        }
+    }
+}
+
+fn is_erased_trait_member(contract: &Term) -> bool {
+    match contract {
+        Term::Type(_) | Term::Prop | Term::Eq { .. } | Term::IsFlat(_) => true,
+        Term::Pi { body_ty, .. } => is_erased_trait_member(body_ty),
+        _ => false,
+    }
+}
+
+fn is_substructural_term_ty(
+    ty: &Term,
     data_schemas: &BTreeMap<SlotPath, ResolvedDataInfo>,
     struct_schemas: &BTreeMap<SlotPath, ResolvedStructInfo>,
-) -> Result<Term, ObjError> {
+) -> bool {
+    match ty {
+        Term::DataTy { name, .. } => {
+            let sp = SlotPath::from_dotted(name);
+            data_schemas
+                .get(&sp)
+                .is_some_and(|d| d.mode.is_substructural())
+                || struct_schemas
+                    .get(&sp)
+                    .is_some_and(|s| s.mode.is_substructural())
+        }
+        Term::Sigma {
+            fst_mult,
+            fst_ty,
+            snd_ty,
+        } => {
+            (*fst_mult != Usage::Zero
+                && is_substructural_term_ty(fst_ty, data_schemas, struct_schemas))
+                || is_substructural_term_ty(snd_ty, data_schemas, struct_schemas)
+        }
+        Term::RecordTy(fs) => fs
+            .iter()
+            .any(|(_, t)| is_substructural_term_ty(t, data_schemas, struct_schemas)),
+        Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
+            is_substructural_term_ty(elem_ty, data_schemas, struct_schemas)
+        }
+        _ => false,
+    }
+}
+
+fn build_trait_infos(
+    trait_refs: &BTreeSet<SlotPath>,
+    resolved_abstracts: &BTreeMap<SlotPath, (Term, Vec<ReadDep>)>,
+    resolved_terms: &BTreeMap<SlotPath, PendingTermSlot>,
+    lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
+    known_slots: &BTreeSet<SlotPath>,
+) -> Result<BTreeMap<SlotPath, TraitInfo>, ObjError> {
+    let empty_traits = BTreeMap::new();
+    let empty_impls = BTreeSet::new();
+    let mut out = BTreeMap::new();
+
+    for tpath in trait_refs {
+        // Collect all direct child slots of `tpath` (excluding `META`).
+        let mut raw_members: BTreeMap<String, Term> = BTreeMap::new();
+        for (p, (ct, _)) in resolved_abstracts {
+            if p.parent().as_ref() == Some(tpath)
+                && let Some(leaf) = p.leaf_name()
+                && leaf != "META"
+            {
+                let mut bdeps = Vec::new();
+                let mut ctx = LowerCtx {
+                    caller: p,
+                    impl_deps: &empty_impls,
+                    data_schemas: lowered_data,
+                    struct_schemas: lowered_structs,
+                    traits: &empty_traits,
+                    known_slots,
+                    bundle_deps: &mut bdeps,
+                };
+                raw_members.insert(leaf.to_string(), lower_term(ct, &mut ctx)?);
+            }
+        }
+        for (p, pt) in resolved_terms {
+            if p.parent().as_ref() == Some(tpath)
+                && let Some(leaf) = p.leaf_name()
+                && leaf != "META"
+            {
+                let mut bdeps = Vec::new();
+                let mut ctx = LowerCtx {
+                    caller: p,
+                    impl_deps: &empty_impls,
+                    data_schemas: lowered_data,
+                    struct_schemas: lowered_structs,
+                    traits: &empty_traits,
+                    known_slots,
+                    bundle_deps: &mut bdeps,
+                };
+                raw_members.insert(leaf.to_string(), lower_term(&pt.contract, &mut ctx)?);
+            }
+        }
+        if raw_members.is_empty() {
+            return Err(ObjError::InvalidTraitBundle {
+                slot: tpath.clone(),
+                reason: format!("trait '{}' has no member slots", tpath.to_dotted()),
+            });
+        }
+
+        // Topologically sort trait members by intra-trait contract dependencies (Kahn's with BTreeSet tie-breaking).
+        let mut indegree: BTreeMap<String, usize> =
+            raw_members.keys().map(|k| (k.clone(), 0)).collect();
+        let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (mname, ct) in &raw_members {
+            let mut globals = BTreeSet::new();
+            crate::infer::collect_term_globals(ct, &mut globals);
+            let mut deps_seen = BTreeSet::new();
+            for g in globals {
+                let gsp = SlotPath::from_dotted(&g);
+                if gsp.parent().as_ref() == Some(tpath)
+                    && let Some(dep_name) = gsp.leaf_name()
+                    && dep_name != mname
+                    && raw_members.contains_key(dep_name)
+                    && deps_seen.insert(dep_name.to_string())
+                {
+                    *indegree.get_mut(mname).unwrap() += 1;
+                    dependents
+                        .entry(dep_name.to_string())
+                        .or_default()
+                        .push(mname.clone());
+                }
+            }
+        }
+        let mut ready: BTreeSet<String> = indegree
+            .iter()
+            .filter(|&(_, &deg)| deg == 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut order: Vec<String> = Vec::with_capacity(raw_members.len());
+        while let Some(next) = ready.pop_first() {
+            order.push(next.clone());
+            if let Some(ds) = dependents.get(&next) {
+                for d in ds {
+                    let deg = indegree.get_mut(d).unwrap();
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready.insert(d.clone());
+                    }
+                }
+            }
+        }
+        if order.len() != raw_members.len() {
+            return Err(ObjError::InvalidTraitBundle {
+                slot: tpath.clone(),
+                reason: format!(
+                    "cyclic member contract dependencies inside trait '{}'",
+                    tpath.to_dotted()
+                ),
+            });
+        }
+
+        // Build flattened telescope contracts with earlier sibling globals replaced by `Var(i - 1 - j)`.
+        let mut member_index = BTreeMap::new();
+        let mut global_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut members = Vec::with_capacity(order.len());
+        for (i, mname) in order.into_iter().enumerate() {
+            let raw_ct = &raw_members[&mname];
+            let usage = if is_erased_trait_member(raw_ct) {
+                Usage::Zero
+            } else if is_substructural_term_ty(raw_ct, lowered_data, lowered_structs) {
+                Usage::One
+            } else {
+                Usage::Many
+            };
+            let contract = replace_trait_globals(raw_ct, &global_to_idx, i, 0);
+            let full_sym = tpath.join(&SlotPath::single(&mname)).to_dotted();
+            global_to_idx.insert(full_sym, i);
+            member_index.insert(mname.clone(), i);
+            members.push(TraitMember {
+                name: mname,
+                usage,
+                contract,
+            });
+        }
+        out.insert(
+            tpath.clone(),
+            TraitInfo {
+                members,
+                member_index,
+            },
+        );
+    }
+
+    Ok(out)
+}
+
+fn replace_trait_globals(
+    term: &Term,
+    global_to_idx: &HashMap<String, usize>,
+    cur_member: usize,
+    depth: usize,
+) -> Term {
     match term {
+        Term::Global(g) => {
+            if let Some(&j) = global_to_idx.get(g)
+                && j < cur_member
+            {
+                return Term::Var(depth + (cur_member - 1 - j));
+            }
+            term.clone()
+        }
+        _ => term.map_children(&mut |d, c| {
+            replace_trait_globals(c, global_to_idx, cur_member, depth + d)
+        }),
+    }
+}
+
+/// Replace single trait-bundle binder `Var(depth)` with flattened `k` member binders
+/// `Var(depth + k - 1 - j)`, shifting outer vars `> depth` up by `k - 1`.
+fn expand_using_binder_body(
+    term: &Term,
+    tpath: &SlotPath,
+    tinfo: &TraitInfo,
+    traits: &BTreeMap<SlotPath, TraitInfo>,
+    caller: &SlotPath,
+    depth: usize,
+) -> Result<Term, ObjError> {
+    let k = tinfo.members.len();
+    match term {
+        Term::Var(v) => {
+            if *v == depth {
+                Err(ObjError::InvalidTraitBundle {
+                    slot: caller.clone(),
+                    reason: format!(
+                        "second-class trait bundle '{}' cannot be used as a first-class value; access `$m.<member>` or forward via `(:bundle {} $m)`",
+                        tpath.to_dotted(),
+                        tpath.to_dotted()
+                    ),
+                })
+            } else if *v > depth {
+                Ok(Term::Var(*v + k - 1))
+            } else {
+                Ok(Term::Var(*v))
+            }
+        }
+        Term::Proj { expr, field } if matches!(&**expr, Term::Var(v) if *v == depth) => {
+            let Some(&j) = tinfo.member_index.get(field) else {
+                return Err(ObjError::InvalidTraitBundle {
+                    slot: caller.clone(),
+                    reason: format!("trait '{}' has no member '{field}'", tpath.to_dotted()),
+                });
+            };
+            Ok(Term::Var(depth + (k - 1 - j)))
+        }
+        // Forwarding a trait bundle parameter via `(:bundle TargetTrait $m)` (supports super-trait upcasting!).
+        Term::App { fun, arg }
+            if matches!(
+                &**arg,
+                Term::App { fun: bv, arg: v }
+                    if matches!(&**bv, Term::Global(g) if g.starts_with("@bundle-var:"))
+                        && matches!(&**v, Term::Var(idx) if *idx == depth)
+            ) =>
+        {
+            let Term::App { fun: bv, .. } = &**arg else {
+                unreachable!()
+            };
+            let Term::Global(g) = &**bv else {
+                unreachable!()
+            };
+            let target_tp = SlotPath::from_dotted(g.strip_prefix("@bundle-var:").unwrap());
+            let Some(target_info) = traits.get(&target_tp) else {
+                return Err(ObjError::InvalidTraitBundle {
+                    slot: caller.clone(),
+                    reason: format!("unknown trait '{}'", target_tp.to_dotted()),
+                });
+            };
+            let mut acc = expand_using_binder_body(fun, tpath, tinfo, traits, caller, depth)?;
+            for m in &target_info.members {
+                let Some(&j) = tinfo.member_index.get(&m.name) else {
+                    return Err(ObjError::InvalidTraitBundle {
+                        slot: caller.clone(),
+                        reason: format!(
+                            "trait '{}' lacks member '{}' required to forward as '{}'",
+                            tpath.to_dotted(),
+                            m.name,
+                            target_tp.to_dotted()
+                        ),
+                    });
+                };
+                acc = Term::app(acc, Term::Var(depth + (k - 1 - j)));
+            }
+            Ok(acc)
+        }
+        _ => {
+            let mut err: Option<ObjError> = None;
+            let res = term.map_children(&mut |d, c| {
+                if err.is_some() {
+                    return c.clone();
+                }
+                match expand_using_binder_body(c, tpath, tinfo, traits, caller, depth + d) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        err = Some(e);
+                        c.clone()
+                    }
+                }
+            });
+            if let Some(e) = err { Err(e) } else { Ok(res) }
+        }
+    }
+}
+
+fn lower_term(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    match term {
+        // 0a. Second-class trait binder in `:pi`: `Pi(_, Global("@using:<Trait>"), body_ty)` -> flattened Pi telescope!
+        Term::Pi {
+            param_ty, body_ty, ..
+        } if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) => {
+            let Term::Global(g) = &**param_ty else {
+                unreachable!()
+            };
+            let tpath = SlotPath::from_dotted(g.strip_prefix("@using:").unwrap());
+            let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+                return Err(ObjError::InvalidTraitBundle {
+                    slot: ctx.caller.clone(),
+                    reason: format!("unknown trait '{}'", tpath.to_dotted()),
+                });
+            };
+            let expanded =
+                expand_using_binder_body(body_ty, &tpath, &tinfo, ctx.traits, ctx.caller, 0)?;
+            let mut acc = lower_term(&expanded, ctx)?;
+            for m in tinfo.members.iter().rev() {
+                acc = Term::pi(m.usage, m.contract.clone(), acc);
+            }
+            Ok(acc)
+        }
+
+        // 0b. Second-class trait binder in `:lam`: `Lam(_, Global("@using:<Trait>"), body)` -> flattened Lam telescope!
+        Term::Lam { param_ty, body, .. } if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) =>
+        {
+            let Term::Global(g) = &**param_ty else {
+                unreachable!()
+            };
+            let tpath = SlotPath::from_dotted(g.strip_prefix("@using:").unwrap());
+            let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+                return Err(ObjError::InvalidTraitBundle {
+                    slot: ctx.caller.clone(),
+                    reason: format!("unknown trait '{}'", tpath.to_dotted()),
+                });
+            };
+            let expanded =
+                expand_using_binder_body(body, &tpath, &tinfo, ctx.traits, ctx.caller, 0)?;
+            let mut acc = lower_term(&expanded, ctx)?;
+            for m in tinfo.members.iter().rev() {
+                acc = Term::lam(m.usage, m.contract.clone(), acc);
+            }
+            Ok(acc)
+        }
+
+        // 0c. Trait bundle application: `App(fun, Global("@bundle:<Trait>|<Inst>"))` -> spliced member args!
+        Term::App { fun, arg } if matches!(&**arg, Term::Global(g) if g.starts_with("@bundle:")) => {
+            let Term::Global(g) = &**arg else {
+                unreachable!()
+            };
+            let (t_sym, i_sym) = g
+                .strip_prefix("@bundle:")
+                .unwrap()
+                .split_once('|')
+                .ok_or_else(|| ObjError::InvalidTraitBundle {
+                    slot: ctx.caller.clone(),
+                    reason: format!("malformed bundle sentinel '{g}'"),
+                })?;
+            let tpath = SlotPath::from_dotted(t_sym);
+            let ipath = SlotPath::from_dotted(i_sym);
+            let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+                return Err(ObjError::InvalidTraitBundle {
+                    slot: ctx.caller.clone(),
+                    reason: format!("unknown trait '{}'", tpath.to_dotted()),
+                });
+            };
+            let mut acc = lower_term(fun, ctx)?;
+            for m in &tinfo.members {
+                let mpath = ipath.join(&SlotPath::single(&m.name));
+                if !ctx.known_slots.contains(&mpath) {
+                    return Err(ObjError::InvalidTraitBundle {
+                        slot: ctx.caller.clone(),
+                        reason: format!(
+                            "instance '{}' is missing member '{}' required by trait '{}'",
+                            ipath.to_dotted(),
+                            m.name,
+                            tpath.to_dotted()
+                        ),
+                    });
+                }
+                ctx.bundle_deps.push(mpath.clone());
+                acc = Term::app(acc, Term::Global(mpath.to_dotted()));
+            }
+            Ok(acc)
+        }
+
         // 1. Named `:match` sentinel: `App(Global("@match:<DataPath>"), RecordVal([("__scrut__", s), ("__motive__", m), ("arm:<Ctor>", lam_body)...]))`
         Term::App { fun, arg } if matches!(&**fun, Term::Global(g) if g.starts_with("@match:")) => {
             let Term::Global(g) = &**fun else {
                 unreachable!()
             };
             let dpath = SlotPath::from_dotted(g.strip_prefix("@match:").unwrap());
-            let Some(dinfo) = data_schemas.get(&dpath) else {
-                return Err(ObjError::NotADataSchema(dpath));
-            };
             let Term::RecordVal(entries) = &**arg else {
                 return Err(ObjError::NotADataSchema(dpath));
             };
+            // Allow matching either a `:data` schema OR a nominal `:struct` (`:arm Mk (...)`)!
+            let (is_opaque, ctor_map): (bool, BTreeMap<String, (usize, usize)>) =
+                if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
+                    (
+                        dinfo.is_opaque,
+                        dinfo
+                            .ctor_index
+                            .iter()
+                            .map(|(n, &idx)| (n.clone(), (idx, dinfo.ctors[idx].fields.len())))
+                            .collect(),
+                    )
+                } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
+                    && sinfo.is_nominal()
+                {
+                    let mut m = BTreeMap::new();
+                    m.insert("Mk".to_string(), (0, sinfo.fields.len()));
+                    (sinfo.is_opaque, m)
+                } else {
+                    return Err(ObjError::NotADataSchema(dpath));
+                };
+            check_opaque_access(ctx.caller, &dpath, is_opaque, ctx.impl_deps)?;
             let mut scrut: Option<Term> = None;
             let mut motive: Option<Term> = None;
             let mut arms: Vec<MatchArm> = Vec::new();
             for (k, v) in entries {
                 if k == "__scrut__" {
-                    scrut = Some(lower_term(v, data_schemas, struct_schemas)?);
+                    scrut = Some(lower_term(v, ctx)?);
                 } else if k == "__motive__" {
-                    motive = Some(lower_term(v, data_schemas, struct_schemas)?);
+                    motive = Some(lower_term(v, ctx)?);
                 } else if let Some(cname) = k.strip_prefix("arm:") {
-                    let Some(&cidx) = dinfo.ctor_index.get(cname) else {
+                    let Some(&(cidx, arity)) = ctor_map.get(cname) else {
                         return Err(ObjError::UnknownCtor {
                             data: dpath.clone(),
                             ctor: cname.to_string(),
                         });
                     };
-                    let arity = dinfo.ctors[cidx].fields.len();
                     let body_raw = peel_arm_lambdas(v, arity)?;
-                    let body = lower_term(&body_raw, data_schemas, struct_schemas)?;
+                    let body = lower_term(&body_raw, ctx)?;
                     arms.push(MatchArm {
                         ctor_idx: cidx,
                         field_count: arity,
@@ -2336,7 +2996,52 @@ fn lower_term(
             })
         }
 
-        // 2. Polymorphic `:with` sentinel: `App(App(Global("@with:<StructPath>"), scrut), RecordVal(updates))`
+        // 2a. Nominal/Record `:new` sentinel: `App(Global("@new:<StructPath>"), RecordVal(fields))`
+        Term::App { fun, arg } if matches!(&**fun, Term::Global(g) if g.starts_with("@new:")) => {
+            let Term::Global(g) = &**fun else {
+                unreachable!()
+            };
+            let spath = SlotPath::from_dotted(g.strip_prefix("@new:").unwrap());
+            let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+                return Err(ObjError::NotAStructSchema(spath));
+            };
+            check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
+            let Term::RecordVal(raw_fields) = &**arg else {
+                return Err(ObjError::NotAStructSchema(spath));
+            };
+            let mut provided: BTreeMap<String, Term> = BTreeMap::new();
+            for (fname, fval) in raw_fields {
+                if !sinfo.field_set.contains(fname) {
+                    return Err(ObjError::UnknownField {
+                        schema: spath.clone(),
+                        field: fname.clone(),
+                    });
+                }
+                provided.insert(fname.clone(), lower_term(fval, ctx)?);
+            }
+            let mut ordered = Vec::with_capacity(sinfo.fields.len());
+            for (fname, _) in &sinfo.fields {
+                let val = provided
+                    .remove(fname)
+                    .ok_or_else(|| ObjError::UnknownField {
+                        schema: spath.clone(),
+                        field: format!("missing required field '{fname}'"),
+                    })?;
+                ordered.push((fname.clone(), val));
+            }
+            if sinfo.is_nominal() {
+                Ok(Term::Ctor {
+                    data_name: spath.to_dotted(),
+                    ctor_idx: 0,
+                    type_args: Vec::new(),
+                    fields: ordered.into_iter().map(|(_, v)| v).collect(),
+                })
+            } else {
+                Ok(Term::RecordVal(ordered))
+            }
+        }
+
+        // 2b. Polymorphic `:with` sentinel: `App(App(Global("@with:<StructPath>"), scrut), RecordVal(updates))`
         Term::App { fun, arg }
             if matches!(
                 &**fun,
@@ -2355,9 +3060,10 @@ fn lower_term(
                 unreachable!()
             };
             let spath = SlotPath::from_dotted(g.strip_prefix("@with:").unwrap());
-            let Some(sinfo) = struct_schemas.get(&spath) else {
+            let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
                 return Err(ObjError::NotAStructSchema(spath));
             };
+            check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
             let Term::RecordVal(raw_updates) = &**arg else {
                 return Err(ObjError::NotAStructSchema(spath));
             };
@@ -2369,10 +3075,39 @@ fn lower_term(
                         field: fname.clone(),
                     });
                 }
-                let lowered_val = lower_term(fval, data_schemas, struct_schemas)?;
+                let lowered_val = lower_term(fval, ctx)?;
                 updates.insert(fname.clone(), lowered_val);
             }
-            let scrut = lower_term(scrut_raw, data_schemas, struct_schemas)?;
+            let scrut = lower_term(scrut_raw, ctx)?;
+            if sinfo.is_nominal() {
+                // Nominal `:opaque`/`:linear`/`:unique` `:struct`: lower `:with` to a linear-safe 1-arm `Match`!
+                let m = sinfo.fields.len();
+                let mut ctor_fields = Vec::with_capacity(m);
+                for (i, (fname, _)) in sinfo.fields.iter().enumerate() {
+                    if let Some(uval) = updates.get(fname) {
+                        ctor_fields.push(shift_vars(uval, m, 0));
+                    } else {
+                        ctor_fields.push(Term::Var(m - 1 - i));
+                    }
+                }
+                return Ok(Term::Match {
+                    scrutinee: Box::new(scrut),
+                    ret_ty: Box::new(Term::DataTy {
+                        name: spath.to_dotted(),
+                        args: Vec::new(),
+                    }),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: m,
+                        body: Term::Ctor {
+                            data_name: spath.to_dotted(),
+                            ctor_idx: 0,
+                            type_args: Vec::new(),
+                            fields: ctor_fields,
+                        },
+                    }],
+                });
+            }
             let mut out_fields = Vec::with_capacity(sinfo.fields.len());
             for (fname, _) in &sinfo.fields {
                 if let Some(uval) = updates.get(fname) {
@@ -2405,30 +3140,51 @@ fn lower_term(
         } => {
             let mut l_ta = Vec::with_capacity(type_args.len());
             for a in type_args {
-                l_ta.push(lower_term(a, data_schemas, struct_schemas)?);
+                l_ta.push(lower_term(a, ctx)?);
             }
             let mut l_fields = Vec::with_capacity(fields.len());
             for f in fields {
-                l_fields.push(lower_term(f, data_schemas, struct_schemas)?);
+                l_fields.push(lower_term(f, ctx)?);
             }
             if let Some((dpart, cname)) = data_name.split_once("::") {
                 let dpath = SlotPath::from_dotted(dpart);
-                let Some(dinfo) = data_schemas.get(&dpath) else {
-                    return Err(ObjError::NotADataSchema(dpath));
-                };
-                let Some(&resolved_idx) = dinfo.ctor_index.get(cname) else {
-                    return Err(ObjError::UnknownCtor {
-                        data: dpath,
-                        ctor: cname.to_string(),
-                    });
-                };
-                Ok(Term::Ctor {
-                    data_name: dpath.to_dotted(),
-                    ctor_idx: resolved_idx,
-                    type_args: l_ta,
-                    fields: l_fields,
-                })
+                if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
+                    check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
+                    let Some(&resolved_idx) = dinfo.ctor_index.get(cname) else {
+                        return Err(ObjError::UnknownCtor {
+                            data: dpath,
+                            ctor: cname.to_string(),
+                        });
+                    };
+                    Ok(Term::Ctor {
+                        data_name: dpath.to_dotted(),
+                        ctor_idx: resolved_idx,
+                        type_args: l_ta,
+                        fields: l_fields,
+                    })
+                } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
+                    && sinfo.is_nominal()
+                    && cname == "Mk"
+                {
+                    check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
+                    Ok(Term::Ctor {
+                        data_name: dpath.to_dotted(),
+                        ctor_idx: 0,
+                        type_args: l_ta,
+                        fields: l_fields,
+                    })
+                } else {
+                    Err(ObjError::NotADataSchema(dpath))
+                }
             } else {
+                let dpath = SlotPath::from_dotted(data_name);
+                if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
+                    check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
+                } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
+                    && sinfo.is_nominal()
+                {
+                    check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
+                }
                 Ok(Term::Ctor {
                     data_name: data_name.clone(),
                     ctor_idx: *ctor_idx,
@@ -2441,10 +3197,10 @@ fn lower_term(
         // 4. Parameterized `DataSchema` type application (`App(Global(D), arg)` -> `DataTy { name: D, args }`)
         Term::App { fun, arg } => {
             // Check if spine head is a `DataSchema` name.
-            if let Some((dpath, mut raw_args)) = extract_data_app_spine(term, data_schemas) {
+            if let Some((dpath, mut raw_args)) = extract_data_app_spine(term, ctx.data_schemas) {
                 let mut l_args = Vec::with_capacity(raw_args.len());
                 for a in raw_args.drain(..) {
-                    l_args.push(lower_term(&a, data_schemas, struct_schemas)?);
+                    l_args.push(lower_term(&a, ctx)?);
                 }
                 return Ok(Term::DataTy {
                     name: dpath.to_dotted(),
@@ -2452,23 +3208,29 @@ fn lower_term(
                 });
             }
             Ok(Term::App {
-                fun: Box::new(lower_term(fun, data_schemas, struct_schemas)?),
-                arg: Box::new(lower_term(arg, data_schemas, struct_schemas)?),
+                fun: Box::new(lower_term(fun, ctx)?),
+                arg: Box::new(lower_term(arg, ctx)?),
             })
         }
 
-        // 5. Bare schema type reference (`Global("Expr")` -> `DataTy`, `Global("Rv64State")` -> `RecordTy`)!
+        // 5. Bare schema type reference (`Global("Expr")` -> `DataTy`, `Global("MutBuf")` -> nominal `DataTy`, `Global("Rv64State")` -> `RecordTy`)!
+        // User-declared schemas take precedence over ambient names (Absolute Control).
         Term::Global(name) => {
-            if !is_ambient_builtin_global(name) && !name.starts_with('@') && !name.starts_with('^')
-            {
+            if !name.starts_with('@') && !name.starts_with('^') {
                 let sp = SlotPath::from_dotted(name);
-                if data_schemas.contains_key(&sp) {
+                if ctx.data_schemas.contains_key(&sp) {
                     return Ok(Term::DataTy {
                         name: sp.to_dotted(),
                         args: Vec::new(),
                     });
                 }
-                if let Some(sinfo) = struct_schemas.get(&sp) {
+                if let Some(sinfo) = ctx.struct_schemas.get(&sp) {
+                    if sinfo.is_nominal() {
+                        return Ok(Term::DataTy {
+                            name: sp.to_dotted(),
+                            args: Vec::new(),
+                        });
+                    }
                     return Ok(Term::RecordTy(sinfo.fields.clone()));
                 }
             }
@@ -2482,7 +3244,7 @@ fn lower_term(
                 if err.is_some() {
                     return child.clone();
                 }
-                match lower_term(child, data_schemas, struct_schemas) {
+                match lower_term(child, ctx) {
                     Ok(t) => t,
                     Err(e) => {
                         err = Some(e);
@@ -2543,9 +3305,17 @@ fn hash_interface(contract: &Term) -> InterfaceHash {
     InterfaceHash::from_digest(h.finish())
 }
 
-fn hash_data_decl(params: &[(Usage, Term)], ctors: &[CtorDecl]) -> (InterfaceHash, ImplHash) {
+fn hash_data_decl(
+    params: &[(Usage, Term)],
+    ctors: &[CtorDecl],
+    is_opaque: bool,
+    mode: ResourceMode,
+) -> (InterfaceHash, ImplHash) {
     let mut ih = InterfaceHash::hasher();
-    ih.write_u8(0xDA).write_usize(params.len());
+    ih.write_u8(0xDA)
+        .write_bool(is_opaque)
+        .write_u8(mode.tag())
+        .write_usize(params.len());
     for (u, ty) in params {
         ih.write_u8(u.tag());
         ty.encode(&mut ih);
@@ -2562,9 +3332,16 @@ fn hash_data_decl(params: &[(Usage, Term)], ctors: &[CtorDecl]) -> (InterfaceHas
     (InterfaceHash::from_digest(d), ImplHash::from_digest(d))
 }
 
-fn hash_struct_decl(fields: &[(String, Term)]) -> (InterfaceHash, ImplHash) {
+fn hash_struct_decl(
+    fields: &[(String, Term)],
+    is_opaque: bool,
+    mode: ResourceMode,
+) -> (InterfaceHash, ImplHash) {
     let mut ih = InterfaceHash::hasher();
-    ih.write_u8(0x57).write_usize(fields.len());
+    ih.write_u8(0x57)
+        .write_bool(is_opaque)
+        .write_u8(mode.tag())
+        .write_usize(fields.len());
     for (name, ty) in fields {
         ih.write_str(name);
         ty.encode(&mut ih);

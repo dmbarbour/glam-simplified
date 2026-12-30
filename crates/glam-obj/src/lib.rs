@@ -88,6 +88,14 @@ pub enum ObjError {
         slot: SlotPath,
         reason: String,
     },
+    OpaqueTypeViolation {
+        slot: SlotPath,
+        opaque_type: SlotPath,
+    },
+    InvalidTraitBundle {
+        slot: SlotPath,
+        reason: String,
+    },
     WireDecode(HashError),
     EnvelopeDecode(String),
     KernelCheckFailed {

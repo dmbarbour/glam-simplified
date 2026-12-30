@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use glam_hash::{CanonicalHasher, CasEnvelope, HashAlg, SpecHash};
-use glam_kernel::{Term, Usage};
+use glam_kernel::{ResourceMode, Term, Usage};
 
 use crate::ObjError;
 use crate::path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
@@ -258,13 +258,18 @@ pub enum SlotBody {
     },
     DataSchema {
         params: Vec<(Usage, Term)>,
+        is_opaque: bool,
+        mode: ResourceMode,
         deps: Vec<ReadDep>,
     },
     CtorField {
         fields: Vec<(Usage, Term)>,
         deps: Vec<ReadDep>,
     },
-    StructSchema,
+    StructSchema {
+        is_opaque: bool,
+        mode: ResourceMode,
+    },
     StructField {
         field_ty: Term,
         deps: Vec<ReadDep>,
@@ -277,7 +282,37 @@ impl SlotBody {
     }
 
     pub fn data_schema(params: Vec<(Usage, Term)>, deps: Vec<ReadDep>) -> Self {
-        SlotBody::DataSchema { params, deps }
+        SlotBody::DataSchema {
+            params,
+            is_opaque: false,
+            mode: ResourceMode::UNRESTRICTED,
+            deps,
+        }
+    }
+
+    pub fn data_schema_with(
+        params: Vec<(Usage, Term)>,
+        is_opaque: bool,
+        mode: ResourceMode,
+        deps: Vec<ReadDep>,
+    ) -> Self {
+        SlotBody::DataSchema {
+            params,
+            is_opaque,
+            mode,
+            deps,
+        }
+    }
+
+    pub fn struct_schema() -> Self {
+        SlotBody::StructSchema {
+            is_opaque: false,
+            mode: ResourceMode::UNRESTRICTED,
+        }
+    }
+
+    pub fn struct_schema_with(is_opaque: bool, mode: ResourceMode) -> Self {
+        SlotBody::StructSchema { is_opaque, mode }
     }
 
     pub fn ctor_field(fields: Vec<(Usage, Term)>, deps: Vec<ReadDep>) -> Self {
@@ -295,8 +330,16 @@ impl SlotBody {
                 term.encode(h);
                 encode_deps(deps, h);
             }
-            SlotBody::DataSchema { params, deps } => {
-                h.write_u8(1).write_usize(params.len());
+            SlotBody::DataSchema {
+                params,
+                is_opaque,
+                mode,
+                deps,
+            } => {
+                h.write_u8(1)
+                    .write_bool(*is_opaque)
+                    .write_u8(mode.tag())
+                    .write_usize(params.len());
                 for (u, ty) in params {
                     h.write_u8(u.tag());
                     ty.encode(h);
@@ -311,8 +354,8 @@ impl SlotBody {
                 }
                 encode_deps(deps, h);
             }
-            SlotBody::StructSchema => {
-                h.write_u8(3);
+            SlotBody::StructSchema { is_opaque, mode } => {
+                h.write_u8(3).write_bool(*is_opaque).write_u8(mode.tag());
             }
             SlotBody::StructField { field_ty, deps } => {
                 h.write_u8(4);
