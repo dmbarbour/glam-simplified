@@ -93,14 +93,14 @@ fn bench_lazy_10k() -> (f64, usize, usize) {
     for i in 0..10_000usize {
         let c = Arc::clone(&dir_evals);
         dir.insert(
-            format!("bin/fn_{i:05}"),
+            format!("fn_{i:05}.bin"),
             LazyArtifact::lazy(move || {
                 c.fetch_add(1, Ordering::Relaxed);
                 Artifact::Blob(BlobRope::from_bytes(vec![(i & 0xff) as u8; 128]))
             }),
         );
     }
-    let Artifact::Blob(b) = dir.open_path(&["bin/fn_08192"]).expect("found") else {
+    let Artifact::Blob(b) = dir.open_path(&["fn_08192.bin"]).expect("found") else {
         panic!("expected blob");
     };
     let _ = b.read_slice(0, 64);

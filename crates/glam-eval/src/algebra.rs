@@ -55,23 +55,28 @@ impl<K: Ord, V> WriteOncePool<K, V> {
 
     /// Ensure `key` is bound to `val` in this write-once pool.
     ///
-    /// Idempotent when `val == existing`; deterministically records `Conflict` otherwise.
+    /// Idempotent when `val == existing`; deterministically records canonical sorted
+    /// distinct `Conflict` witness otherwise (`1-core == N-core`, AUD-059).
     pub fn ensure(&mut self, key: K, val: V)
     where
-        V: PartialEq + Clone,
+        V: Ord + Clone,
     {
-        match self.entries.get_mut(&key) {
+        match self.entries.remove(&key) {
             None => {
                 self.entries.insert(key, PoolEntry::Value(val));
             }
             Some(PoolEntry::Value(existing)) => {
-                if *existing != val {
-                    let prev = existing.clone();
-                    // Keep deterministic canonical order of conflicting pair.
-                    *self.entries.get_mut(&key).unwrap() = PoolEntry::Conflict(prev, val);
+                if existing == val {
+                    self.entries.insert(key, PoolEntry::Value(existing));
+                } else {
+                    self.entries
+                        .insert(key, canonical_conflict_pair(vec![existing, val]));
                 }
             }
-            Some(PoolEntry::Conflict(_, _)) => {}
+            Some(PoolEntry::Conflict(a, b)) => {
+                self.entries
+                    .insert(key, canonical_conflict_pair(vec![a, b, val]));
+            }
         }
     }
 
@@ -131,21 +136,28 @@ impl<K: Ord + Send, V: PartialEq + Ord + Clone + Send> Monoid for WriteOncePool<
                 }
                 (Some(PoolEntry::Conflict(a, b)), PoolEntry::Value(c))
                 | (Some(PoolEntry::Value(c)), PoolEntry::Conflict(a, b)) => {
-                    // Preserve canonical smallest pair as conflict witness (commutative & associative).
-                    let mut trio = [a, b, c];
-                    trio.sort();
-                    let [x, y, _] = trio;
-                    self.entries.insert(k, PoolEntry::Conflict(x, y));
+                    self.entries
+                        .insert(k, canonical_conflict_pair(vec![a, b, c]));
                 }
                 (Some(PoolEntry::Conflict(a, b)), PoolEntry::Conflict(c, d)) => {
-                    let mut quad = [a, b, c, d];
-                    quad.sort();
-                    let [x, y, _, _] = quad;
-                    self.entries.insert(k, PoolEntry::Conflict(x, y));
+                    self.entries
+                        .insert(k, canonical_conflict_pair(vec![a, b, c, d]));
                 }
             }
         }
         self
+    }
+}
+
+/// Canonical two-smallest-distinct witness preserving commutativity, associativity, AND idempotence (AUD-059).
+fn canonical_conflict_pair<V: Ord>(mut vals: Vec<V>) -> PoolEntry<V> {
+    vals.sort();
+    vals.dedup();
+    let mut it = vals.into_iter();
+    let x = it.next().expect("non-empty conflict set");
+    match it.next() {
+        Some(y) => PoolEntry::Conflict(x, y),
+        None => PoolEntry::Value(x),
     }
 }
 
