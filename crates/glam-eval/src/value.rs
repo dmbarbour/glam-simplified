@@ -5,6 +5,7 @@
 //! (unboxed flat scalars/arrays, inductive `data`, records, `Bytes`/`Str`, lazy CAS handles,
 //! or Merkle `Dir`/`BlobRope` artifacts).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use glam_hash::{CanonicalHasher, Digest, SpecHash};
 use glam_kernel::{IntKind, Term};
 use glam_obj::SlotPath;
 
+use crate::arena::symbolic_count_if_no_generic_array;
 use crate::artifact::{BlobRope, Dir};
 
 /// Compact unboxed-fast-path array backing buffer (representation-independent `PartialEq`/`content_hash`, AUD-067).
@@ -21,7 +23,13 @@ pub enum ArrayBuf {
     U32(Vec<u32>),
     I32(Vec<i32>),
     U64(Vec<u64>),
-    Generic(Vec<Value>),
+    Generic {
+        items: Vec<Value>,
+        /// Cached exact symbolic node count across `items` when `!has_nested_array` (`R2-S3-11`).
+        sym_nodes: usize,
+        /// `true` iff any element transitively contains an `ArrayBuf::Generic` (fall back to DAG walk).
+        has_nested_array: bool,
+    },
 }
 
 impl PartialEq for ArrayBuf {
@@ -31,7 +39,7 @@ impl PartialEq for ArrayBuf {
             (ArrayBuf::U32(a), ArrayBuf::U32(b)) => a == b,
             (ArrayBuf::I32(a), ArrayBuf::I32(b)) => a == b,
             (ArrayBuf::U64(a), ArrayBuf::U64(b)) => a == b,
-            (ArrayBuf::Generic(a), ArrayBuf::Generic(b)) => a == b,
+            (ArrayBuf::Generic { items: a, .. }, ArrayBuf::Generic { items: b, .. }) => a == b,
             _ => self.len() == other.len() && (0..self.len()).all(|i| self.get(i) == other.get(i)),
         }
     }
@@ -40,13 +48,33 @@ impl PartialEq for ArrayBuf {
 impl Eq for ArrayBuf {}
 
 impl ArrayBuf {
+    /// Construct a `Generic` backing buffer with cached symbolic-node metadata (`R2-S3-11`).
+    pub fn generic(items: Vec<Value>) -> Self {
+        let mut sym_nodes = 0usize;
+        let mut has_nested_array = false;
+        for item in &items {
+            match symbolic_count_if_no_generic_array(item) {
+                Some(n) => sym_nodes = sym_nodes.saturating_add(n),
+                None => {
+                    has_nested_array = true;
+                    break;
+                }
+            }
+        }
+        ArrayBuf::Generic {
+            items,
+            sym_nodes,
+            has_nested_array,
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             ArrayBuf::U8(v) => v.len(),
             ArrayBuf::U32(v) => v.len(),
             ArrayBuf::I32(v) => v.len(),
             ArrayBuf::U64(v) => v.len(),
-            ArrayBuf::Generic(v) => v.len(),
+            ArrayBuf::Generic { items, .. } => items.len(),
         }
     }
 
@@ -62,7 +90,7 @@ impl ArrayBuf {
                 .get(idx)
                 .map(|&x| Value::Int(IntKind::I32, IntKind::I32.normalize(x as i64 as u64))),
             ArrayBuf::U64(v) => v.get(idx).map(|&x| Value::Int(IntKind::U64, x)),
-            ArrayBuf::Generic(v) => v.get(idx).cloned(),
+            ArrayBuf::Generic { items, .. } => items.get(idx).cloned(),
         }
     }
 
@@ -91,15 +119,31 @@ impl ArrayBuf {
                 v[idx] = x;
                 Ok(())
             }
-            (ArrayBuf::Generic(v), val) => {
-                v[idx] = val;
+            (
+                ArrayBuf::Generic {
+                    items,
+                    sym_nodes,
+                    has_nested_array,
+                },
+                val,
+            ) => {
+                if !*has_nested_array {
+                    let old_cnt = symbolic_count_if_no_generic_array(&items[idx]).unwrap_or(0);
+                    match symbolic_count_if_no_generic_array(&val) {
+                        Some(new_cnt) => {
+                            *sym_nodes = sym_nodes.saturating_sub(old_cnt).saturating_add(new_cnt);
+                        }
+                        None => *has_nested_array = true,
+                    }
+                }
+                items[idx] = val;
                 Ok(())
             }
             (buf, val) => {
                 // Fallback: promote specialized buffer to generic if element tag differs.
                 let mut items: Vec<Value> = (0..buf.len()).map(|i| buf.get(i).unwrap()).collect();
                 items[idx] = val;
-                *buf = ArrayBuf::Generic(items);
+                *buf = ArrayBuf::generic(items);
                 Ok(())
             }
         }
@@ -162,7 +206,7 @@ impl ArrayBuf {
                         .collect(),
                 )
             }
-            _ => ArrayBuf::Generic(vals),
+            _ => ArrayBuf::generic(vals),
         }
     }
 }
@@ -224,7 +268,7 @@ impl PartialEq for Value {
                     fields: fb,
                 },
             ) => na == nb && ca == cb && fa == fb,
-            (Value::Array(a), Value::Array(b)) => a == b,
+            (Value::Array(a), Value::Array(b)) => Arc::ptr_eq(a, b) || a == b,
             (Value::Lazy(a), Value::Lazy(b)) => a == b,
             (Value::Blob(a), Value::Blob(b)) => a.content_hash() == b.content_hash(),
             (Value::Dir(a), Value::Dir(b)) => a.content_hash() == b.content_hash(),
@@ -258,118 +302,144 @@ impl Value {
     }
 
     /// Canonical BLAKE3-256 content hash of any pure first-order runtime `Value`.
+    /// Memoizes shared `Arc<ArrayBuf>` sub-digests so DAGs hash in `O(unique nodes)` (`R2-S3-07`).
     pub fn content_hash(&self) -> Digest {
         let mut h = CanonicalHasher::new(b"glam:value:v1");
-        self.encode_hash(&mut h);
+        let mut memo: HashMap<usize, Digest> = HashMap::new();
+        self.encode_hash(&mut h, &mut memo);
         h.finish()
     }
 
-    fn encode_hash(&self, h: &mut CanonicalHasher) {
-        match self {
-            Value::Erased => {
-                h.write_u8(0);
-            }
-            Value::Unit => {
-                h.write_u8(1);
-            }
-            Value::Bool(b) => {
-                h.write_u8(2).write_bool(*b);
-            }
-            Value::Int(k, v) => {
-                h.write_u8(3).write_u8(k.tag()).write_u64(k.normalize(*v));
-            }
-            Value::Str(s) => {
-                h.write_u8(4).write_str(s);
-            }
-            Value::Bytes(b) => {
-                h.write_u8(5).write_bytes(b);
-            }
-            Value::Record(fields) => {
-                h.write_u8(6).write_usize(fields.len());
-                for (k, v) in fields {
-                    h.write_str(k);
-                    v.encode_hash(h);
+    fn encode_hash(&self, h: &mut CanonicalHasher, memo: &mut HashMap<usize, Digest>) {
+        // Explicit work-frame stack prevents stack overflow on deeply nested Values (`R2-S3-10`).
+        enum Frame<'a> {
+            Val(&'a Value),
+            Str(&'a str),
+        }
+        let mut stack = vec![Frame::Val(self)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Str(s) => {
+                    h.write_str(s);
                 }
-            }
-            Value::Pair(a, b) => {
-                h.write_u8(7);
-                a.encode_hash(h);
-                b.encode_hash(h);
-            }
-            Value::Data {
-                data_name,
-                ctor_idx,
-                fields,
-            } => {
-                h.write_u8(8)
-                    .write_str(data_name)
-                    .write_usize(*ctor_idx)
-                    .write_usize(fields.len());
-                for f in fields {
-                    f.encode_hash(h);
-                }
-            }
-            Value::Array(buf) => {
-                // Canonical representation-independent element hashing (U8([x]) == Generic([Int(U8, x)]), AUD-067)!
-                h.write_u8(9).write_usize(buf.len());
-                match buf.as_ref() {
-                    ArrayBuf::U8(v) => {
-                        for &x in v {
-                            h.write_u8(3)
-                                .write_u8(IntKind::U8.tag())
-                                .write_u64(x as u64);
+                Frame::Val(cur) => match cur {
+                    Value::Erased => {
+                        h.write_u8(0);
+                    }
+                    Value::Unit => {
+                        h.write_u8(1);
+                    }
+                    Value::Bool(b) => {
+                        h.write_u8(2).write_bool(*b);
+                    }
+                    Value::Int(k, v) => {
+                        h.write_u8(3).write_u8(k.tag()).write_u64(k.normalize(*v));
+                    }
+                    Value::Str(s) => {
+                        h.write_u8(4).write_str(s);
+                    }
+                    Value::Bytes(b) => {
+                        h.write_u8(5).write_bytes(b);
+                    }
+                    Value::Record(fields) => {
+                        h.write_u8(6).write_usize(fields.len());
+                        for (k, v) in fields.iter().rev() {
+                            stack.push(Frame::Val(v));
+                            stack.push(Frame::Str(k));
                         }
                     }
-                    ArrayBuf::U32(v) => {
-                        for &x in v {
-                            h.write_u8(3)
-                                .write_u8(IntKind::U32.tag())
-                                .write_u64(x as u64);
+                    Value::Pair(a, b) => {
+                        h.write_u8(7);
+                        stack.push(Frame::Val(b));
+                        stack.push(Frame::Val(a));
+                    }
+                    Value::Data {
+                        data_name,
+                        ctor_idx,
+                        fields,
+                    } => {
+                        h.write_u8(8)
+                            .write_str(data_name)
+                            .write_usize(*ctor_idx)
+                            .write_usize(fields.len());
+                        for f in fields.iter().rev() {
+                            stack.push(Frame::Val(f));
                         }
                     }
-                    ArrayBuf::I32(v) => {
-                        for &x in v {
-                            h.write_u8(3)
-                                .write_u8(IntKind::I32.tag())
-                                .write_u64(IntKind::I32.normalize(x as i64 as u64));
+                    Value::Array(buf) => {
+                        // Canonical representation-independent element sub-hash cached per `Arc<ArrayBuf>`
+                        // (`U8([x]) == Generic([Int(U8, x)])`, AUD-067 + R2-S3-07 O(unique nodes) DAG!).
+                        let key = Arc::as_ptr(buf) as usize;
+                        let digest = if let Some(&cached) = memo.get(&key) {
+                            cached
+                        } else {
+                            let mut ah = CanonicalHasher::new(b"glam:array:v1");
+                            ah.write_usize(buf.len());
+                            match buf.as_ref() {
+                                ArrayBuf::U8(v) => {
+                                    for &x in v {
+                                        ah.write_u8(3)
+                                            .write_u8(IntKind::U8.tag())
+                                            .write_u64(x as u64);
+                                    }
+                                }
+                                ArrayBuf::U32(v) => {
+                                    for &x in v {
+                                        ah.write_u8(3)
+                                            .write_u8(IntKind::U32.tag())
+                                            .write_u64(x as u64);
+                                    }
+                                }
+                                ArrayBuf::I32(v) => {
+                                    for &x in v {
+                                        ah.write_u8(3)
+                                            .write_u8(IntKind::I32.tag())
+                                            .write_u64(IntKind::I32.normalize(x as i64 as u64));
+                                    }
+                                }
+                                ArrayBuf::U64(v) => {
+                                    for &x in v {
+                                        ah.write_u8(3).write_u8(IntKind::U64.tag()).write_u64(x);
+                                    }
+                                }
+                                ArrayBuf::Generic { items: v, .. } => {
+                                    for x in v {
+                                        x.encode_hash(&mut ah, memo);
+                                    }
+                                }
+                            }
+                            let d = ah.finish();
+                            memo.insert(key, d);
+                            d
+                        };
+                        h.write_u8(9).write_digest(digest);
+                    }
+                    Value::Lazy(lh) => {
+                        h.write_u8(10);
+                        if let Some(sh) = &lh.root_spec {
+                            h.write_u8(1).write_spec_hash(sh);
+                        } else {
+                            h.write_u8(0);
+                        }
+                        if let Some(sp) = &lh.slot {
+                            h.write_u8(1);
+                            sp.encode(h);
+                        } else {
+                            h.write_u8(0);
+                        }
+                        lh.expr.encode(h);
+                        h.write_usize(lh.env_data.len());
+                        for v in lh.env_data.iter().rev() {
+                            stack.push(Frame::Val(v));
                         }
                     }
-                    ArrayBuf::U64(v) => {
-                        for &x in v {
-                            h.write_u8(3).write_u8(IntKind::U64.tag()).write_u64(x);
-                        }
+                    Value::Blob(b) => {
+                        h.write_u8(11).write_digest(b.content_hash().digest());
                     }
-                    ArrayBuf::Generic(v) => {
-                        for x in v {
-                            x.encode_hash(h);
-                        }
+                    Value::Dir(d) => {
+                        h.write_u8(12).write_digest(d.content_hash().digest());
                     }
-                }
-            }
-            Value::Lazy(lh) => {
-                h.write_u8(10);
-                if let Some(sh) = &lh.root_spec {
-                    h.write_u8(1).write_spec_hash(sh);
-                } else {
-                    h.write_u8(0);
-                }
-                if let Some(sp) = &lh.slot {
-                    h.write_u8(1);
-                    sp.encode(h);
-                } else {
-                    h.write_u8(0);
-                }
-                lh.expr.encode(h);
-                h.write_usize(lh.env_data.len());
-                for v in &lh.env_data {
-                    v.encode_hash(h);
-                }
-            }
-            Value::Blob(b) => {
-                h.write_u8(11).write_digest(b.content_hash().digest());
-            }
-            Value::Dir(d) => {
-                h.write_u8(12).write_digest(d.content_hash().digest());
+                },
             }
         }
     }
@@ -408,8 +478,8 @@ impl fmt::Display for Value {
             } => write!(f, "{data_name}#{ctor_idx}({} fields)", fields.len()),
             Value::Array(buf) => write!(f, "Array[{}]", buf.len()),
             Value::Lazy(_) => write!(f, "<lazy>"),
-            Value::Blob(b) => write!(f, "Blob({} B, {})", b.len(), b.content_hash().short_hex()),
-            Value::Dir(d) => write!(f, "Dir({})", d.content_hash().short_hex()),
+            Value::Blob(b) => write!(f, "Blob({} B)", b.len()),
+            Value::Dir(d) => write!(f, "Dir({} entries)", d.len()),
         }
     }
 }

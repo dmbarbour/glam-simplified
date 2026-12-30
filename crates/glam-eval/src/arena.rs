@@ -4,22 +4,15 @@
 //! 100% `#![forbid(unsafe_code)]`, zero-dependency, thread-safe tracking implementing
 //! the three-part bounded-memory discipline from `docs/DataAndAcceleration.md` §1.B:
 //! - Flat scalars & unboxed `ArrayBuf` slabs are excluded from symbolic node counts.
-//! - Every speculative `:try-alt` saves a bump-arena mark; a failed branch (`false`)
-//!   rewinds to the mark in `O(1)`, reclaiming every transient symbolic allocation.
-//! - Loops (`for_range`, `for_range_lin`, `iterate_until`) alternate ping-pong frames,
-//!   evacuating only live `state` nodes and resetting the dead arena each step so peak
-//!   live symbolic nodes stay strictly bounded to `O(live_state)`.
+//! - Each evaluation task carries an explicit `task_live: &mut usize` watermark (no global
+//!   TLS sharing across evaluators), and parallel worker threads fold their net live-node
+//!   deltas back into their parent task on join so `1T == NT` bounded memory holds strictly.
 
-use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::value::Value;
-
-thread_local! {
-    /// Per-thread bump-arena watermark so `rewind` / `ping_pong_swap` on one worker thread
-    /// NEVER clobbers live symbolic allocations on sibling threads (`1T == NT`, AUD-066).
-    static LOCAL_LIVE: Cell<usize> = const { Cell::new(0) };
-}
+use crate::value::{ArrayBuf, Value};
 
 /// Snapshot of bump-arena allocation, `O(1)` rewind, and ping-pong reclamation metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,40 +43,32 @@ impl ArenaTracker {
         Self::default()
     }
 
-    /// Record allocation of `n` symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`).
+    /// Record allocation of `n` symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`)
+    /// in the active task's explicit live counter `task_live`.
     #[inline]
-    pub fn alloc_symbolic(&self, n: usize) {
+    pub fn alloc_symbolic(&self, task_live: &mut usize, n: usize) {
         if n == 0 {
             return;
         }
-        LOCAL_LIVE.with(|c| c.set(c.get().saturating_add(n)));
+        *task_live = task_live.saturating_add(n);
         self.total_allocs.fetch_add(n, Ordering::Relaxed);
         let cur = self.current_live.fetch_add(n, Ordering::Relaxed) + n;
         self.peak_live.fetch_max(cur, Ordering::Relaxed);
     }
 
-    /// Save an `O(1)` thread-local bump-arena watermark before entering a choice point or loop.
+    /// Rewind this task's bump arena back to `mark` in `O(1)` when a speculative branch fails.
     #[inline]
-    pub fn mark(&self) -> usize {
-        LOCAL_LIVE.with(Cell::get)
-    }
-
-    /// Rewind this thread's bump arena back to `mark` in `O(1)` when a speculative branch fails.
-    #[inline]
-    pub fn rewind(&self, mark: usize) {
-        let reclaimed = LOCAL_LIVE.with(|c| {
-            let cur = c.get();
-            let rec = cur.saturating_sub(mark);
-            if cur > mark {
-                c.set(mark);
-            }
-            rec
-        });
+    pub fn rewind(&self, task_live: &mut usize, mark: usize) {
+        let cur = *task_live;
+        let reclaimed = cur.saturating_sub(mark);
+        if cur > mark {
+            *task_live = mark;
+        }
         if reclaimed > 0 {
             let _ = self
                 .current_live
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(reclaimed))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(reclaimed))
                 });
         }
         self.rewinds.fetch_add(1, Ordering::Relaxed);
@@ -94,21 +79,18 @@ impl ArenaTracker {
     /// Evacuate `live_state_nodes` from the active ping-pong half into the next half and
     /// reset the previous half in `O(1)`, keeping live memory bounded to `O(live_state)`.
     #[inline]
-    pub fn ping_pong_swap(&self, base_mark: usize, live_state_nodes: usize) {
+    pub fn ping_pong_swap(&self, task_live: &mut usize, base_mark: usize, live_state_nodes: usize) {
         let target_live = base_mark.saturating_add(live_state_nodes);
-        let reclaimed = LOCAL_LIVE.with(|c| {
-            let cur = c.get();
-            let rec = cur.saturating_sub(target_live);
-            if cur > target_live {
-                c.set(target_live);
-            }
-            rec
-        });
+        let cur = *task_live;
+        let reclaimed = cur.saturating_sub(target_live);
+        if cur > target_live {
+            *task_live = target_live;
+        }
         if reclaimed > 0 {
             let _ = self
                 .current_live
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(reclaimed))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(reclaimed))
                 });
         }
         self.ping_pong_swaps.fetch_add(1, Ordering::Relaxed);
@@ -129,33 +111,115 @@ impl ArenaTracker {
     }
 }
 
-/// Count retained symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`) reachable from `v`.
-/// Flat scalars and unboxed flat `ArrayBuf` slabs contribute `0` symbolic nodes.
-pub fn symbolic_node_count(v: &Value) -> usize {
-    match v {
-        Value::Erased
-        | Value::Unit
-        | Value::Bool(_)
-        | Value::Int(_, _)
-        | Value::Str(_)
-        | Value::Bytes(_)
-        | Value::Blob(_)
-        | Value::Dir(_) => 0,
-        Value::Pair(a, b) => 1 + symbolic_node_count(a) + symbolic_node_count(b),
-        Value::Record(fs) => {
-            1 + fs
-                .iter()
-                .map(|(_, x)| symbolic_node_count(x))
-                .sum::<usize>()
+/// Count symbolic nodes in `v` in `O(size)` iff `v` contains NO nested `ArrayBuf::Generic`.
+/// Returns `None` immediately upon hitting any `ArrayBuf::Generic` (O(1) abort on DAGs).
+pub(crate) fn symbolic_count_if_no_generic_array(v: &Value) -> Option<usize> {
+    let mut stack: Vec<&Value> = vec![v];
+    let mut count = 0usize;
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Erased
+            | Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_, _)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Blob(_)
+            | Value::Dir(_) => {}
+            Value::Pair(a, b) => {
+                count = count.saturating_add(1);
+                stack.push(a);
+                stack.push(b);
+            }
+            Value::Record(fs) => {
+                count = count.saturating_add(1);
+                for (_, x) in fs {
+                    stack.push(x);
+                }
+            }
+            Value::Data { fields, .. } => {
+                count = count.saturating_add(1);
+                for f in fields {
+                    stack.push(f);
+                }
+            }
+            Value::Lazy(lh) => {
+                count = count.saturating_add(1);
+                for x in &lh.env_data {
+                    stack.push(x);
+                }
+            }
+            Value::Array(buf) => match buf.as_ref() {
+                ArrayBuf::U8(_) | ArrayBuf::U32(_) | ArrayBuf::I32(_) | ArrayBuf::U64(_) => {}
+                ArrayBuf::Generic { .. } => return None,
+            },
         }
-        Value::Data { fields, .. } => 1 + fields.iter().map(symbolic_node_count).sum::<usize>(),
-        Value::Lazy(lh) => 1 + lh.env_data.iter().map(symbolic_node_count).sum::<usize>(),
-        Value::Array(buf) => match buf.as_ref() {
-            crate::value::ArrayBuf::U8(_)
-            | crate::value::ArrayBuf::U32(_)
-            | crate::value::ArrayBuf::I32(_)
-            | crate::value::ArrayBuf::U64(_) => 0,
-            crate::value::ArrayBuf::Generic(xs) => xs.iter().map(symbolic_node_count).sum(),
-        },
     }
+    Some(count)
+}
+
+/// Iteratively count unique retained symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`)
+/// reachable from `v`, memoizing shared `Arc<ArrayBuf>` DAG nodes so depth-N binary DAGs
+/// stay `O(unique nodes)` and never overflow the call stack (`R2-S3-07`, `R2-S3-10`).
+/// Uses cached `sym_nodes` on non-nested `ArrayBuf::Generic` so `for_range_lin` stays `O(1)`
+/// per iteration even over generic arrays (`R2-S3-11`).
+pub fn symbolic_node_count(v: &Value) -> usize {
+    let mut visited_arrays: HashMap<usize, ()> = HashMap::new();
+    let mut stack: Vec<&Value> = vec![v];
+    let mut count = 0usize;
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Erased
+            | Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_, _)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Blob(_)
+            | Value::Dir(_) => {}
+            Value::Pair(a, b) => {
+                count = count.saturating_add(1);
+                stack.push(a);
+                stack.push(b);
+            }
+            Value::Record(fs) => {
+                count = count.saturating_add(1);
+                for (_, x) in fs {
+                    stack.push(x);
+                }
+            }
+            Value::Data { fields, .. } => {
+                count = count.saturating_add(1);
+                for f in fields {
+                    stack.push(f);
+                }
+            }
+            Value::Lazy(lh) => {
+                count = count.saturating_add(1);
+                for x in &lh.env_data {
+                    stack.push(x);
+                }
+            }
+            Value::Array(buf) => match buf.as_ref() {
+                ArrayBuf::U8(_) | ArrayBuf::U32(_) | ArrayBuf::I32(_) | ArrayBuf::U64(_) => {}
+                ArrayBuf::Generic {
+                    items,
+                    sym_nodes,
+                    has_nested_array,
+                } => {
+                    let key = Arc::as_ptr(buf) as usize;
+                    if visited_arrays.insert(key, ()).is_none() {
+                        if !*has_nested_array {
+                            count = count.saturating_add(*sym_nodes);
+                        } else {
+                            for x in items {
+                                stack.push(x);
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    count
 }
