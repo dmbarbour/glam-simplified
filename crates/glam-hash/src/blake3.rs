@@ -109,8 +109,8 @@ fn first_8_words(out: [u32; 16]) -> [u32; 8] {
 
 fn words_from_le_bytes(bytes: &[u8; 64]) -> [u32; 16] {
     let mut words = [0u32; 16];
-    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-        words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        words[i] = u32::from_le_bytes(*chunk);
     }
     words
 }

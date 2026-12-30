@@ -1102,15 +1102,12 @@ impl<'a> SynthCtx<'a> {
                     )
                 });
             if !exp_wants_zero_pi {
-                loop {
-                    let Ok(Term::Pi {
-                        mult: Usage::Zero,
-                        body_ty,
-                        ..
-                    }) = whnf(self.env, &probe_ty, WHNF_FUEL)
-                    else {
-                        break;
-                    };
+                while let Ok(Term::Pi {
+                    mult: Usage::Zero,
+                    body_ty,
+                    ..
+                }) = whnf(self.env, &probe_ty, WHNF_FUEL)
+                {
                     let (_, dummy_meta) = self.fresh_meta();
                     eff_args.push(Term::Global("@infer".into()));
                     probe_ty = body_ty.subst_top(&dummy_meta);

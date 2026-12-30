@@ -1542,7 +1542,7 @@ impl ObjectEvaluator {
         // Pass 2 (parallel): fill exclusive prefixes for each chunk from its offset
         let parts: Vec<Result<Vec<Value>, EvalError>> = thread::scope(|s| {
             let mut handles = Vec::new();
-            for (&(start, end), offset) in ranges.iter().zip(chunk_offsets.into_iter()) {
+            for (&(start, end), offset) in ranges.iter().zip(chunk_offsets) {
                 let me = Arc::clone(self);
                 handles.push(s.spawn(move || {
                     let mut local = Vec::with_capacity(end - start);
