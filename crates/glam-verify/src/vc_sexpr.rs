@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use glam_obj::sexpr::{Sexpr, parse_sexprs};
 
-use crate::vc::{Pred, SymExpr, VCSet, VerificationCondition};
+use crate::vc::{Pred, SymExpr, SymMem, VCSet, VerificationCondition};
 
 /// Parse one or more declarative S-expr VCs / Hoare programs into a `VCSet`.
 pub fn parse_vc_spec(src: &str) -> Result<VCSet, String> {
@@ -81,6 +81,9 @@ fn parse_single_vc(args: &[Sexpr]) -> Result<VerificationCondition, String> {
                 if parts.len() != 2 {
                     return Err("`goal` expects exactly 1 predicate".into());
                 }
+                if goal.is_some() {
+                    return Err(format!("duplicate `(goal ...)` clause in vc '{name}'"));
+                }
                 goal = Some(parse_pred(&parts[1], None)?);
             }
             other => return Err(format!("unknown `vc` clause '{other}'")),
@@ -90,26 +93,34 @@ fn parse_single_vc(args: &[Sexpr]) -> Result<VerificationCondition, String> {
     Ok(VerificationCondition::new(name, assumptions, goal))
 }
 
-/// Symbolic machine state for declarative `(hoare-prog ...)` execution (supports both
-/// RV64I and x86-64 register conventions via clean numeric register indices `0..=31`).
+/// Symbolic machine state for declarative `(hoare-prog ...)` execution:
+/// RV64I registers live in `0..=31` (`0`/`zero` is hardwired `0`), and x86-64 registers live
+/// in `32..=47` (`rsp=36`, disjoint from RV64 `sp=2` and x86 `rdx=34`).
+/// Memory uses McCarthy functional `SymMem` (`Store`/`Select`) for sound aliasing semantics.
 struct ProgState {
     regs: BTreeMap<u8, SymExpr>,
-    mem: BTreeMap<SymExpr, SymExpr>,
+    mem: SymMem,
 }
 
 impl ProgState {
     fn new() -> Self {
         Self {
             regs: BTreeMap::new(),
-            mem: BTreeMap::new(),
+            mem: SymMem::Init("mem".into()),
         }
     }
 
     fn get_reg(&self, r: u8) -> SymExpr {
+        if r == 0 {
+            return SymExpr::Const(0);
+        }
         self.regs.get(&r).cloned().unwrap_or(SymExpr::InitReg(r))
     }
 
     fn set_reg(&mut self, r: u8, v: SymExpr) {
+        if r == 0 {
+            return;
+        }
         self.regs.insert(r, v.simplify());
     }
 }
@@ -140,9 +151,9 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
                     vec![],
                     if valid { Pred::True } else { Pred::False },
                 ));
-                // Default entry SP alignment assumption (reg 2 = RV64 sp / reg 4 = x86 rsp).
+                // Default entry SP alignment assumption (reg 2 = RV64 sp / reg 36 = x86 rsp, disjoint from rdx=34).
                 assumptions.push(Pred::aligned(SymExpr::InitReg(2), a));
-                assumptions.push(Pred::aligned(SymExpr::InitReg(4), a));
+                assumptions.push(Pred::aligned(SymExpr::InitReg(36), a));
             }
             "pre" => {
                 for p in &parts[1..] {
@@ -222,7 +233,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
                 let off = parse_i64_sexpr(&parts[3])?;
                 let addr = add_signed(st.get_reg(rs_base), off);
                 let val = st.get_reg(rs_val);
-                st.mem.insert(addr, val);
+                st.mem = SymMem::store(st.mem, addr, val);
             }
             "ld" | "load64" => {
                 expect_arity(mnem, parts, 3)?;
@@ -230,11 +241,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
                 let rs_base = parse_reg(&parts[2])?;
                 let off = parse_i64_sexpr(&parts[3])?;
                 let addr = add_signed(st.get_reg(rs_base), off);
-                let val = st
-                    .mem
-                    .get(&addr)
-                    .cloned()
-                    .unwrap_or_else(|| SymExpr::Param(format!("mem[{addr:?}]")));
+                let val = SymExpr::select(st.mem.clone(), addr).simplify();
                 st.set_reg(rd, val);
             }
             "assert-aligned" => {
@@ -414,23 +421,23 @@ fn parse_reg_name(a: &str) -> Result<u8, String> {
         "a1" | "x11" => Ok(11),
         "a2" | "x12" => Ok(12),
         "a7" | "x17" => Ok(17),
-        // x86-64 ABI (mapped cleanly into 0..15)
-        "rax" => Ok(0),
-        "rcx" => Ok(1),
-        "rdx" => Ok(2),
-        "rbx" => Ok(3),
-        "rsp" => Ok(4),
-        "rbp" => Ok(5),
-        "rsi" => Ok(6),
-        "rdi" => Ok(7),
-        "r8" => Ok(8),
-        "r9" => Ok(9),
-        "r10" => Ok(10),
-        "r11" => Ok(11),
-        "r12" => Ok(12),
-        "r13" => Ok(13),
-        "r14" => Ok(14),
-        "r15" => Ok(15),
+        // x86-64 ABI (mapped cleanly into 32..47, completely disjoint from RV64 0..31!)
+        "rax" => Ok(32),
+        "rcx" => Ok(33),
+        "rdx" => Ok(34),
+        "rbx" => Ok(35),
+        "rsp" => Ok(36),
+        "rbp" => Ok(37),
+        "rsi" => Ok(38),
+        "rdi" => Ok(39),
+        "r8" => Ok(40),
+        "r9" => Ok(41),
+        "r10" => Ok(42),
+        "r11" => Ok(43),
+        "r12" => Ok(44),
+        "r13" => Ok(45),
+        "r14" => Ok(46),
+        "r15" => Ok(47),
         _ => Err(format!("unknown register '{a}'")),
     }
 }
