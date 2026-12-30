@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash, WireWriter};
-use glam_kernel::{CtorDecl, Env, Usage, check, type_resource_mode};
+use glam_kernel::{CtorDecl, Env, Term, Usage, check, infer_with_locals, type_resource_mode, whnf};
 
 use crate::ObjError;
 use crate::envelope::write_term;
@@ -26,6 +26,7 @@ fn hash_base_env(env: &Env) -> Digest {
     w.write_u32(decls.len() as u32);
     for (name, decl) in decls {
         w.write_str(name);
+        w.write_u32(decl.linear_type_params_mask);
         write_term(&mut w, &decl.ty);
         match &decl.body {
             None => {
@@ -42,7 +43,12 @@ fn hash_base_env(env: &Env) -> Digest {
     for (name, ind) in inds {
         w.write_str(name)
             .write_u8(ind.mode.tag())
-            .write_u32(ind.level);
+            .write_u32(ind.level)
+            .write_bool(ind.is_recursive);
+        w.write_u32(ind.param_strictly_positive.len() as u32);
+        for &sp in &ind.param_strictly_positive {
+            w.write_bool(sp);
+        }
         w.write_u32(ind.params.len() as u32);
         for (u, pty) in &ind.params {
             w.write_u8(u.tag());
@@ -154,10 +160,8 @@ fn check_resolved(
     for (path, slot) in &obj.slots {
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
-                let name = path.to_dotted();
-                if schema_env.get(&name).is_none() {
-                    schema_env.insert_opaque(name, contract.clone());
-                }
+                // Always override shadowed `base_env` decls with this object's slot (`R3-S2-01`).
+                schema_env.insert_opaque(path.to_dotted(), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
@@ -169,7 +173,7 @@ fn check_resolved(
                         contract.clone(),
                         elaborate_layers(path, layers),
                     );
-                } else if schema_env.get(&name).is_none() {
+                } else {
                     schema_env.insert_opaque(name, contract.clone());
                 }
             }
@@ -304,15 +308,43 @@ fn check_resolved(
             }
         }
     }
+    let ind_names: Vec<String> = ind_group.iter().map(|(n, _, _, _)| n.clone()).collect();
     schema_env
         .register_inductive_group(ind_group)
         .map_err(|(name, err)| ObjError::KernelCheckFailed {
             slot: SlotPath::from_dotted(&name),
             err,
         })?;
+    // Hash computed `InductiveDecl` metadata (`level`, `mode`, `is_recursive`, `psp`) into
+    // `data_digest` so changes to referenced `Abstract` sorts invalidate cache (`R3-S2-02`).
+    for name in &ind_names {
+        if let Some(ind) = schema_env.get_inductive(name) {
+            data_digest_h
+                .write_str(name)
+                .write_u32(ind.level)
+                .write_u8(ind.mode.tag())
+                .write_bool(ind.is_recursive)
+                .write_usize(ind.param_strictly_positive.len());
+            for &sp in &ind.param_strictly_positive {
+                data_digest_h.write_bool(sp);
+            }
+        }
+    }
     env_with_data.copy_inductives_from(&schema_env);
     let data_digest = has_data.then(|| data_digest_h.finish());
     let base_env_digest = hash_base_env(base_env);
+    let has_opaque_schema = obj.slots.values().any(|s| {
+        matches!(
+            s,
+            ResolvedSlot::DataDecl {
+                is_opaque: true,
+                ..
+            } | ResolvedSlot::StructDecl {
+                is_opaque: true,
+                ..
+            }
+        )
+    });
 
     for (path, slot) in &obj.slots {
         match slot {
@@ -330,7 +362,13 @@ fn check_resolved(
                     }
                     let fact_key = FactHash::from_digest(fh.finish());
 
-                    if cache.verified_facts.contains(&fact_key) {
+                    // Even on cache hit, enforce `:opaque` access control on any `Term::Match`
+                    // so a privileged `Secret.helper` cache entry cannot authorize an outside `steal`
+                    // slot containing a raw `Term::Match` (`R3-S2-04`)!
+                    let needs_opacity_check = has_opaque_schema
+                        && (term_has_match(&layer.term) || term_has_match(&layer.contract));
+
+                    if cache.verified_facts.contains(&fact_key) && !needs_opacity_check {
                         *cached_slots += 1;
                         hit_facts.push(fact_key);
                         continue;
@@ -420,6 +458,24 @@ fn check_resolved(
                         }
                     }
 
+                    if needs_opacity_check {
+                        let impl_deps: BTreeSet<SlotPath> = layer
+                            .deps
+                            .iter()
+                            .filter_map(|d| match d {
+                                ReadDep::Impl { path: dp, .. } => Some(dp.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        verify_match_opacity(obj, path, &local_env, &layer.contract, &impl_deps)?;
+                        verify_match_opacity(obj, path, &local_env, &layer.term, &impl_deps)?;
+                        if cache.verified_facts.contains(&fact_key) {
+                            *cached_slots += 1;
+                            hit_facts.push(fact_key);
+                            continue;
+                        }
+                    }
+
                     check(&local_env, &layer.term, &layer.contract).map_err(|err| {
                         ObjError::KernelCheckFailed {
                             slot: path.clone(),
@@ -472,7 +528,7 @@ fn insert_impl_dep_transitive(
                     ) = obj.slots.get(sub_dp)
                 {
                     let name = sub_dp.to_dotted();
-                    if local_env.get(&name).is_none() {
+                    if !visited.contains(sub_dp) {
                         local_env.insert_opaque(name, sct.clone());
                     }
                 }
@@ -486,6 +542,220 @@ fn insert_impl_dep_transitive(
         ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {}
     }
     Ok(())
+}
+
+fn term_has_match(term: &Term) -> bool {
+    matches!(term, Term::Match { .. })
+        || term
+            .try_visit_children(&mut |_, c| (!term_has_match(c)).then_some(()).ok_or(()))
+            .is_err()
+}
+
+/// Enforce `:opaque` schema access control on every `Term::Match` (including raw `Term::Match`
+/// inside untrusted wire `CasEnvelope`s) against the exact kernel `local_env` (`R3-S2-04`).
+fn verify_match_opacity(
+    obj: &ResolvedObject,
+    caller: &SlotPath,
+    local_env: &Env,
+    term: &Term,
+    impl_deps: &BTreeSet<SlotPath>,
+) -> Result<(), ObjError> {
+    fn subst_params(ty: &Term, args: &[Term]) -> Term {
+        let k = args.len();
+        args.iter()
+            .rev()
+            .enumerate()
+            .fold(ty.clone(), |cur, (i, arg)| {
+                cur.subst_top(&arg.shift((k - 1 - i) as isize, 0))
+            })
+    }
+    fn unwrap_data_ty(env: &Env, mut sty: Term) -> Option<(bool, String, Vec<Term>)> {
+        let mut is_b = false;
+        for _ in 0..16 {
+            sty = whnf(env, &sty, 512).ok()?;
+            match sty {
+                Term::BorrowTy(inner) => {
+                    is_b = true;
+                    sty = *inner;
+                }
+                Term::DataTy { name, args } => return Some((is_b, name, args)),
+                _ => return None,
+            }
+        }
+        None
+    }
+    fn walk(
+        obj: &ResolvedObject,
+        caller: &SlotPath,
+        env: &Env,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+        impl_deps: &BTreeSet<SlotPath>,
+    ) -> Result<(), ObjError> {
+        match term {
+            Term::Match {
+                scrutinee,
+                ret_ty,
+                arms,
+            } => {
+                walk(obj, caller, env, locals, scrutinee, impl_deps)?;
+                walk(obj, caller, env, locals, ret_ty, impl_deps)?;
+                let mut scrut_info = None;
+                if let Ok(sty) = infer_with_locals(env, locals, scrutinee)
+                    && let Some((is_b, name, args)) = unwrap_data_ty(env, sty)
+                {
+                    let dpath = SlotPath::from_dotted(&name);
+                    let is_opaque = matches!(
+                        obj.slots.get(&dpath),
+                        Some(
+                            ResolvedSlot::DataDecl {
+                                is_opaque: true,
+                                ..
+                            } | ResolvedSlot::StructDecl {
+                                is_opaque: true,
+                                ..
+                            }
+                        )
+                    );
+                    if is_opaque && !caller.starts_with(&dpath) && !impl_deps.contains(&dpath) {
+                        return Err(ObjError::OpaqueTypeViolation {
+                            slot: caller.clone(),
+                            opaque_type: dpath,
+                        });
+                    }
+                    scrut_info = Some((is_b, name, args));
+                }
+                for arm in arms {
+                    let n0 = locals.len();
+                    if let Some((is_b, ref name, ref args)) = scrut_info
+                        && let Some(decl) = env.get_inductive(name)
+                        && let Some(c) = decl.ctors.get(arm.ctor_idx)
+                    {
+                        for (fi, (fm, ft)) in c.fields.iter().enumerate() {
+                            let inst = subst_params(ft, args).shift(fi as isize, 0);
+                            let ty = if is_b && *fm != Usage::Zero {
+                                Term::borrow_ty(inst)
+                            } else {
+                                inst
+                            };
+                            locals.push((*fm, ty));
+                        }
+                    } else {
+                        for _ in 0..arm.field_count {
+                            locals.push((Usage::Many, Term::UnitTy));
+                        }
+                    }
+                    let res = walk(obj, caller, env, locals, &arm.body, impl_deps);
+                    locals.truncate(n0);
+                    res?;
+                }
+                Ok(())
+            }
+            Term::Pi {
+                mult,
+                param_ty,
+                body_ty,
+            }
+            | Term::Lam {
+                mult,
+                param_ty,
+                body: body_ty,
+            } => {
+                walk(obj, caller, env, locals, param_ty, impl_deps)?;
+                locals.push((*mult, (**param_ty).clone()));
+                let res = walk(obj, caller, env, locals, body_ty, impl_deps);
+                locals.pop();
+                res
+            }
+            Term::Sigma {
+                fst_mult,
+                fst_ty,
+                snd_ty,
+            } => {
+                walk(obj, caller, env, locals, fst_ty, impl_deps)?;
+                locals.push((*fst_mult, (**fst_ty).clone()));
+                let res = walk(obj, caller, env, locals, snd_ty, impl_deps);
+                locals.pop();
+                res
+            }
+            Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } => {
+                walk(obj, caller, env, locals, ty, impl_deps)?;
+                walk(obj, caller, env, locals, val, impl_deps)?;
+                locals.push((*mult, (**ty).clone()));
+                let res = walk(obj, caller, env, locals, body, impl_deps);
+                locals.pop();
+                res
+            }
+            Term::LetPair { pair, body } => {
+                walk(obj, caller, env, locals, pair, impl_deps)?;
+                let (fm, ft, st) = if let Ok(pt) = infer_with_locals(env, locals, pair)
+                    && let Ok(Term::Sigma {
+                        fst_mult,
+                        fst_ty,
+                        snd_ty,
+                    }) = whnf(env, &pt, 512)
+                {
+                    (fst_mult, *fst_ty, *snd_ty)
+                } else {
+                    (Usage::Many, Term::UnitTy, Term::UnitTy)
+                };
+                locals.push((fm, ft));
+                locals.push((Usage::Many, st));
+                let res = walk(obj, caller, env, locals, body, impl_deps);
+                locals.pop();
+                locals.pop();
+                res
+            }
+            Term::Rec {
+                mult,
+                arg_ty,
+                ret_ty,
+                body,
+            } => {
+                walk(obj, caller, env, locals, arg_ty, impl_deps)?;
+                locals.push((*mult, (**arg_ty).clone()));
+                let r1 = walk(obj, caller, env, locals, ret_ty, impl_deps);
+                locals.pop();
+                r1?;
+                locals.push((
+                    Usage::Many,
+                    Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone()),
+                ));
+                locals.push((*mult, arg_ty.shift(1, 0)));
+                let r2 = walk(obj, caller, env, locals, body, impl_deps);
+                locals.pop();
+                locals.pop();
+                r2
+            }
+            Term::Borrow { target, obs, cont } => {
+                walk(obj, caller, env, locals, target, impl_deps)?;
+                let tty = infer_with_locals(env, locals, target).unwrap_or(Term::UnitTy);
+                locals.push((Usage::Many, Term::borrow_ty(tty.clone())));
+                let r1 = walk(obj, caller, env, locals, obs, impl_deps);
+                let obs_ty = infer_with_locals(env, locals, obs)
+                    .map(|t| t.shift(-1, 0))
+                    .unwrap_or(Term::UnitTy);
+                locals.pop();
+                r1?;
+                locals.push((Usage::One, tty));
+                locals.push((Usage::Many, obs_ty.shift(1, 0)));
+                let r2 = walk(obj, caller, env, locals, cont, impl_deps);
+                locals.pop();
+                locals.pop();
+                r2
+            }
+            other => {
+                other.try_visit_children(&mut |_, c| walk(obj, caller, env, locals, c, impl_deps))
+            }
+        }
+    }
+    let mut locals = Vec::new();
+    walk(obj, caller, local_env, &mut locals, term, impl_deps)
 }
 
 /// Inspect a single slot's exact blast radius: all slots in `obj` whose footprint
