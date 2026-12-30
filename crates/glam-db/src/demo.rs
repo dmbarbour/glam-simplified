@@ -25,7 +25,29 @@ fn str_concat(a: Term, b: Term) -> Term {
 }
 
 /// Seed realistic verified Scenario A & B projects into `db`.
+/// Refuses to overwrite a non-empty user-modified `main/head` unless `force` is true (AUD-082).
 pub fn seed_demo_projects(db: &GlamDb) -> Result<(ContentHash, ContentHash), DbError> {
+    seed_demo_projects_with_force(db, false)
+}
+
+/// Seed demo projects, optionally overwriting an existing non-demo `main/head` when `force = true`.
+pub fn seed_demo_projects_with_force(
+    db: &GlamDb,
+    force: bool,
+) -> Result<(ContentHash, ContentHash), DbError> {
+    if !force
+        && let Some(existing) = db.get_ref("main", "head")?
+        && let Ok(c) = db.get_commit(&existing.commit_hash)
+    {
+        let is_empty_init = c.parents.is_empty() && c.author == "system" && c.write_set.is_empty();
+        let is_demo = c.author == "demo";
+        if !is_empty_init && !is_demo {
+            return Err(DbError::InvalidInput(
+                "refusing to overwrite existing user commits on 'main/head' (pass --force to overwrite)"
+                    .into(),
+            ));
+        }
+    }
     db.init_defaults()?;
 
     let mut store = SpecStore::new();

@@ -102,6 +102,8 @@ pub struct CheckReport {
     pub checked_slots: usize,
     /// Number of concrete slot layers satisfied from `CheckCache` without re-checking.
     pub cached_slots: usize,
+    /// Exact `FactHash` keys hit during this check (avoids `O(total_db_facts)` hit updates).
+    pub hit_facts: Vec<FactHash>,
 }
 
 /// Resolve and incrementally QTT-check all concrete slot layers of `root`.
@@ -114,17 +116,20 @@ pub fn check_object(
     let resolved = resolve_object(store, root)?;
     let mut checked_slots = 0;
     let mut cached_slots = 0;
+    let mut hit_facts = Vec::new();
     check_resolved(
         &resolved,
         cache,
         base_env,
         &mut checked_slots,
         &mut cached_slots,
+        &mut hit_facts,
     )?;
     Ok(CheckReport {
         resolved,
         checked_slots,
         cached_slots,
+        hit_facts,
     })
 }
 
@@ -134,6 +139,7 @@ fn check_resolved(
     base_env: &Env,
     checked_slots: &mut usize,
     cached_slots: &mut usize,
+    hit_facts: &mut Vec<FactHash>,
 ) -> Result<(), ObjError> {
     // Register all user-declared `(:data ...)` inductives and nominal `:opaque`/`:linear`/`:unique`
     // `(:struct ...)` types into a derived `Env`, hashing their interfaces into `data_digest`.
@@ -326,6 +332,7 @@ fn check_resolved(
 
                     if cache.verified_facts.contains(&fact_key) {
                         *cached_slots += 1;
+                        hit_facts.push(fact_key);
                         continue;
                     }
 

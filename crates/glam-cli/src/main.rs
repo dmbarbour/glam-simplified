@@ -90,6 +90,7 @@ fn main() -> ExitCode {
         projects,
         users,
         pure,
+        macro_stack: Vec::new(),
     };
 
     match dispatch(&ctx, &rest) {
@@ -261,6 +262,7 @@ mod tests {
             projects: vec!["main".into()],
             users: vec!["user".into()],
             pure: false,
+            macro_stack: Vec::new(),
         };
 
         // Seed, run user macro `:smoke` (check + verify + mutate), ensure `--pure` blocks `:smoke`!
@@ -341,5 +343,43 @@ mod tests {
         drop(server);
         let _ = std::fs::remove_dir_all(&src_home);
         let _ = std::fs::remove_dir_all(&dst_home);
+    }
+
+    #[test]
+    fn audit_d1_cyclic_user_macro_and_shell_quoting() {
+        let home = temp_dir("audit_d1_macro_cycle");
+        let db = GlamDb::open(&home).expect("open");
+        db.init_defaults().expect("init");
+
+        // AUD-076b: Cyclic conf.cli macros (`:loop_a -> :loop_b -> :loop_a`) must error cleanly, never overflow stack.
+        let ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["main".into()],
+            users: vec![
+                "user".into(),
+                "glam:(:tx (:introduce conf.cli.loop_a : :Str = \":loop_b\") (:introduce conf.cli.loop_b : :Str = \":loop_a\"))".into(),
+            ],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+        let err = dispatch(&ctx, &[":loop_a".into()])
+            .expect_err("AUD-076b: cyclic user macro must return an error");
+        assert!(
+            err.contains("cyclic user macro"),
+            "expected cyclic macro error, got: {err}"
+        );
+
+        // AUD-081e: split_shell_words preserves quoted strings with spaces and S-expressions.
+        let words = crate::commands::split_shell_words(
+            "tx -e '(:introduce x : U64 = 1)' -m \"hello world\"",
+        )
+        .expect("parse quoted shell words");
+        assert_eq!(
+            words,
+            vec!["tx", "-e", "(:introduce x : U64 = 1)", "-m", "hello world"]
+        );
+        assert!(crate::commands::split_shell_words("tx -m \"unterminated").is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

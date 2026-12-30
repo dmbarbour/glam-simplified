@@ -75,10 +75,12 @@ pub trait StorageBackend {
     fn load_typecheck_facts(&self) -> Result<Vec<FactHash>, DbError>;
     fn put_typecheck_fact(&self, fact: FactHash, project: &str) -> Result<(), DbError>;
     fn record_typecheck_hit(&self, fact: FactHash) -> Result<(), DbError>;
+    fn record_typecheck_hits(&self, facts: &[FactHash]) -> Result<(), DbError>;
 
     fn load_verified_proof_certs(&self) -> Result<Vec<StoredProofCert>, DbError>;
     fn get_proof_cert(&self, goal: GoalHash) -> Result<Option<StoredProofCert>, DbError>;
     fn put_proof_cert(&self, cert: &StoredProofCert) -> Result<(), DbError>;
+    fn record_proof_cert_hit(&self, goal: GoalHash) -> Result<(), DbError>;
     fn list_all_proof_certs(&self) -> Result<Vec<StoredProofCert>, DbError>;
 
     fn load_law_mutations(&self) -> Result<Vec<(FactHash, MutantOutcome)>, DbError>;
@@ -660,6 +662,32 @@ impl StorageBackend for SqliteBackend {
         Ok(())
     }
 
+    fn record_typecheck_hits(&self, facts: &[FactHash]) -> Result<(), DbError> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        self.cache.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), DbError> {
+            let mut stmt = self
+                .cache
+                .prepare("UPDATE typecheck_facts SET hits = hits + 1 WHERE fact_hash = ?1")?;
+            for fact in facts {
+                stmt.execute(params![fact.as_bytes().as_slice()])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.cache.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.cache.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
     fn load_verified_proof_certs(&self) -> Result<Vec<StoredProofCert>, DbError> {
         let mut stmt = self.cache.prepare(
             "SELECT goal_hash, checker_ver, status, trust_source, backend, witness_trace, project
@@ -720,6 +748,14 @@ impl StorageBackend for SqliteBackend {
                 byte_len,
                 now_unix_s() as i64,
             ],
+        )?;
+        Ok(())
+    }
+
+    fn record_proof_cert_hit(&self, goal: GoalHash) -> Result<(), DbError> {
+        self.cache.execute(
+            "UPDATE proof_certs SET hits = hits + 1 WHERE goal_hash = ?1",
+            params![goal.as_bytes().as_slice()],
         )?;
         Ok(())
     }
@@ -797,21 +833,24 @@ impl StorageBackend for SqliteBackend {
         ref_name: &str,
         records: &[DiscoveryRecord],
     ) -> Result<(), DbError> {
-        self.cache.execute(
-            "DELETE FROM discovery_index WHERE project = ?1 AND ref_name = ?2",
-            params![project, ref_name],
-        )?;
-        let ts = now_unix_s() as i64;
-        for rec in records {
-            let byte_len = (rec.slot_path.len()
-                + rec.doc_summary.len()
-                + rec.doc_tags.len()
-                + rec.contract_repr.len()
-                + 32) as i64;
+        self.cache.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), DbError> {
             self.cache.execute(
+                "DELETE FROM discovery_index WHERE project = ?1 AND ref_name = ?2",
+                params![project, ref_name],
+            )?;
+            let ts = now_unix_s() as i64;
+            let mut stmt = self.cache.prepare(
                 "INSERT OR REPLACE INTO discovery_index(project, ref_name, slot_path, doc_summary, doc_tags, contract_repr, impl_hash, byte_len, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
+            )?;
+            for rec in records {
+                let byte_len = (rec.slot_path.len()
+                    + rec.doc_summary.len()
+                    + rec.doc_tags.len()
+                    + rec.contract_repr.len()
+                    + 32) as i64;
+                stmt.execute(params![
                     &rec.project,
                     &rec.ref_name,
                     &rec.slot_path,
@@ -821,10 +860,20 @@ impl StorageBackend for SqliteBackend {
                     rec.impl_hash.map(|h| h.as_bytes().to_vec()),
                     byte_len,
                     ts,
-                ],
-            )?;
+                ])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.cache.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.cache.execute_batch("ROLLBACK;");
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     fn search_discovery(
@@ -905,9 +954,14 @@ impl StorageBackend for SqliteBackend {
                 let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp_path = shard_dir.join(format!(".tmp.{}.{seq}", std::process::id()));
                 fs::write(&tmp_path, bytes)?;
-                // Atomic rename on POSIX; safe if another process raced to create the same CAS blob.
-                let _ = fs::rename(&tmp_path, &final_path);
-                let _ = fs::remove_file(&tmp_path);
+                // Atomic rename on POSIX; tolerate concurrent writer creating identical CAS blob,
+                // but propagate genuine I/O errors if `final_path` still does not exist (AUD-081).
+                if let Err(e) = fs::rename(&tmp_path, &final_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    if !final_path.exists() {
+                        return Err(DbError::Io(e));
+                    }
+                }
             }
             let rel = format!("{shard}/{hex}");
             self.cache.execute(

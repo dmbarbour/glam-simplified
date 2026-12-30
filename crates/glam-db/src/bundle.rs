@@ -53,6 +53,40 @@ pub struct ExportSummary {
     pub root_hash: ContentHash,
 }
 
+/// Validate a project/ref target name from untrusted bundles or CLI inputs.
+pub fn validate_ref_target(project: &str, ref_name: &str) -> Result<(), DbError> {
+    let bad_part = |s: &str, allow_slash: bool| -> bool {
+        if s.is_empty() || s.len() > 128 {
+            return true;
+        }
+        if s.starts_with('/')
+            || s.ends_with('/')
+            || s.starts_with('@')
+            || s.starts_with('<')
+            || s == "."
+            || s == ".."
+            || s.contains("..")
+            || s.contains("//")
+            || s.contains('\\')
+        {
+            return true;
+        }
+        s.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || (!allow_slash && c == '/'))
+    };
+    if bad_part(project, false) {
+        return Err(DbError::InvalidBundle(format!(
+            "invalid project name '{project}'"
+        )));
+    }
+    if bad_part(ref_name, true) {
+        return Err(DbError::InvalidBundle(format!(
+            "invalid ref name '{ref_name}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Summary of importing a `glam-bundle-v1` archive.
 #[derive(Clone, Debug)]
 pub struct ImportSummary {
@@ -61,6 +95,8 @@ pub struct ImportSummary {
     pub proofs_marked_unverified: usize,
     pub proofs_trusted_externally: usize,
     pub ref_hints: Vec<(String, String, ContentHash)>,
+    /// Last `NodeKind::Commit` envelope present in the bundle (topological root).
+    pub last_commit: Option<ContentHash>,
 }
 
 /// Encode a topological list of `CasEnvelope`s + optional ref hints into `glam-bundle-v1` bytes.
@@ -102,6 +138,18 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
     project_hint: &str,
     mode: &ProofImportMode,
 ) -> Result<ImportSummary, DbError> {
+    decode_and_import_bundle_with_policy(backend, bytes, project_hint, mode, false)
+}
+
+/// Decode, checksum-verify, and import a `glam-bundle-v1` byte stream into `backend`,
+/// optionally allowing `0x02` ref hints targeting the protected `user` profile.
+pub fn decode_and_import_bundle_with_policy<B: StorageBackend>(
+    backend: &B,
+    bytes: &[u8],
+    project_hint: &str,
+    mode: &ProofImportMode,
+    allow_user_ref_hints: bool,
+) -> Result<ImportSummary, DbError> {
     if bytes.len() < 8 + 2 + 2 + 4 + 32 {
         return Err(DbError::InvalidBundle("bundle truncated".into()));
     }
@@ -131,11 +179,13 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
     let record_count = r.read_u32()? as usize;
 
     let mut staged_envelopes = Vec::new();
+    let mut staged_kinds = std::collections::HashMap::new();
     let mut staged_certs = Vec::new();
     let mut proofs_verified_locally = 0usize;
     let mut proofs_marked_unverified = 0usize;
     let mut proofs_trusted_externally = 0usize;
     let mut ref_hints = Vec::new();
+    let mut last_commit: Option<ContentHash> = None;
 
     // Phase 1: Decode and verify every envelope & witness BEFORE persisting any bytes to DB!
     for _ in 0..record_count {
@@ -143,6 +193,11 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
             0x01 => {
                 let wire = r.read_bytes()?;
                 let env = CasEnvelope::decode_wire(wire)?;
+                let env_hash = env.content_hash();
+                if env.kind == NodeKind::Commit {
+                    last_commit = Some(env_hash.clone());
+                }
+                staged_kinds.insert(env_hash, env.kind);
 
                 // `NodeKind::Spec` nodes are imported 100% zero-parse (`SpecHash == CasEnvelope::content_hash()`).
                 if env.kind == NodeKind::Witness {
@@ -229,7 +284,28 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
         )));
     }
 
-    // Phase 2: All records and proofs validated — persist envelopes and certs!
+    // Validate every `0x02` ref hint BEFORE persisting any envelope (AUD-074):
+    // names must be well-formed, protected `user` profile cannot be overwritten implicitly,
+    // and target hashes must resolve to an actual `Commit` envelope!
+    for (proj, ref_name, commit_hash) in &ref_hints {
+        validate_ref_target(proj, ref_name)?;
+        if !allow_user_ref_hints && proj == "user" {
+            return Err(DbError::InvalidBundle(format!(
+                "refusing to apply untrusted bundle ref hint targeting protected 'user/{ref_name}' (pass --as explicitly to override)"
+            )));
+        }
+        let kind = match staged_kinds.get(commit_hash).copied() {
+            Some(k) => Some(k),
+            None => backend.get_envelope(commit_hash)?.map(|e| e.kind),
+        };
+        if kind != Some(NodeKind::Commit) {
+            return Err(DbError::InvalidBundle(format!(
+                "ref hint '{proj}/{ref_name}' targets missing or non-commit hash {commit_hash}"
+            )));
+        }
+    }
+
+    // Phase 2: All records, proofs, and ref hints validated — persist envelopes and certs!
     let envelopes_imported = staged_envelopes.len();
     for env in &staged_envelopes {
         backend.put_envelope(env)?;
@@ -244,6 +320,7 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
         proofs_marked_unverified,
         proofs_trusted_externally,
         ref_hints,
+        last_commit,
     })
 }
 

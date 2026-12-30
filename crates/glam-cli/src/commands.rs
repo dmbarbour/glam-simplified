@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use glam_db::{
     GlamDb, LandOutcome, LandPolicy, ProofImportMode, RefEntry, RefKind, RemoteRefEntry,
-    eval_str_slot, format_term_brief, now_unix_s, seed_demo_projects,
+    eval_str_slot, format_term_brief, now_unix_s, seed_demo_projects_with_force,
 };
 use glam_eval::EvalConfig;
 use glam_hash::ContentHash;
@@ -32,6 +32,7 @@ pub struct CliContext {
     pub projects: Vec<String>,
     pub users: Vec<String>,
     pub pure: bool,
+    pub macro_stack: Vec<String>,
 }
 
 impl CliContext {
@@ -79,7 +80,7 @@ pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 
     match cmd {
         "init" => cmd_init(ctx),
-        "seed-demo" => cmd_seed_demo(ctx),
+        "seed-demo" => cmd_seed_demo(ctx, rest),
         "project" => cmd_project(ctx, rest),
         "draft" => cmd_draft(ctx, rest),
         "edit" => cmd_edit(ctx, rest),
@@ -120,9 +121,10 @@ fn cmd_init(ctx: &CliContext) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_seed_demo(ctx: &CliContext) -> Result<(), String> {
+fn cmd_seed_demo(ctx: &CliContext, args: &[String]) -> Result<(), String> {
+    let force = args.iter().any(|a| a == "--force");
     let db = open_db(ctx)?;
-    let (c16, c32) = seed_demo_projects(&db).map_err(|e| e.to_string())?;
+    let (c16, c32) = seed_demo_projects_with_force(&db, force).map_err(|e| e.to_string())?;
     println!("Seeded demo projects in {}", ctx.home.display());
     println!(
         "  main/head     -> {} (RV64I Scenario A+B, stack_align=16)",
@@ -1714,10 +1716,28 @@ fn cmd_cache(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     }
 }
 
+const MAX_USER_MACRO_DEPTH: usize = 16;
+
 fn cmd_user_macro(ctx: &CliContext, macro_name: &str) -> Result<(), String> {
     if ctx.pure {
         return Err(format!(
             "user macro ':{macro_name}' is disabled in --pure mode"
+        ));
+    }
+    if ctx.macro_stack.iter().any(|m| m == macro_name) {
+        let chain = ctx
+            .macro_stack
+            .iter()
+            .map(|m| format!(":{m}"))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(format!(
+            "cyclic user macro expansion detected: {chain} -> :{macro_name}"
+        ));
+    }
+    if ctx.macro_stack.len() >= MAX_USER_MACRO_DEPTH {
+        return Err(format!(
+            "user macro expansion depth exceeded (max {MAX_USER_MACRO_DEPTH})"
         ));
     }
     let db = open_db(ctx)?;
@@ -1734,13 +1754,132 @@ fn cmd_user_macro(ctx: &CliContext, macro_name: &str) -> Result<(), String> {
         "Running user macro ':{macro_name}' (from {user_label}) -> [{pipeline}] on project '{}'",
         ctx.display_projects()
     );
-    for step in pipeline.split(';') {
-        let tokens: Vec<String> = step.split_whitespace().map(String::from).collect();
+    let mut next_ctx = ctx.clone();
+    next_ctx.macro_stack.push(macro_name.to_string());
+    for step in split_shell_pipeline(&pipeline)? {
+        let tokens = split_shell_words(&step)?;
         if !tokens.is_empty() {
-            dispatch(ctx, &tokens)?;
+            dispatch(&next_ctx, &tokens)?;
         }
     }
     Ok(())
+}
+
+/// Split a shell line into argument tokens honoring `'...'`, `"..."`, and `\` escapes (AUD-081).
+pub(crate) fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    } else {
+                        return Err("unterminated escape in double-quoted shell string".into());
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                        in_token = true;
+                    } else {
+                        return Err("trailing backslash in shell command".into());
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            },
+            _ => unreachable!(),
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("unterminated {q} quote in shell command"));
+    }
+    if in_token {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+fn split_shell_pipeline(input: &str) -> Result<Vec<String>, String> {
+    let mut steps = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                cur.push(c);
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                    cur.push(c);
+                } else if c == '\\' {
+                    cur.push(c);
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '\\' => {
+                    cur.push(c);
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                }
+                ';' => {
+                    steps.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(c),
+            },
+            _ => unreachable!(),
+        }
+    }
+    if let Some(q) = quote {
+        return Err(format!("unterminated {q} quote in macro pipeline"));
+    }
+    steps.push(cur);
+    Ok(steps)
 }
 
 fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
@@ -1751,6 +1890,10 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
         .cloned()
         .unwrap_or_else(|| "main".into());
     let mut cur_ref = String::from("head");
+    if let Some((p, r)) = cur_proj.clone().split_once('/') {
+        cur_proj = p.to_string();
+        cur_ref = r.to_string();
+    }
     let mut cwd_prefix: Vec<String> = Vec::new();
     println!(
         "glam shell (home={}, project={cur_proj}/{cur_ref}). Type `help` or `quit`.",
@@ -1774,7 +1917,13 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
         if n == 0 {
             break;
         }
-        let tokens: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let tokens = match split_shell_words(&line) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {e}");
+                continue;
+            }
+        };
         if tokens.is_empty() {
             continue;
         }
@@ -1797,8 +1946,13 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
                     cwd_prefix.pop();
                 }
                 Some(seg) => {
+                    if seg.starts_with('/') {
+                        cwd_prefix.clear();
+                    }
                     for s in seg.trim_start_matches('/').split(['/', '.']) {
-                        if !s.is_empty() {
+                        if s == ".." {
+                            cwd_prefix.pop();
+                        } else if !s.is_empty() && s != "." {
                             cwd_prefix.push(s.to_string());
                         }
                     }
@@ -1821,11 +1975,17 @@ fn cmd_shell(ctx: &CliContext) -> Result<(), String> {
                 );
             }
             _ => {
+                let target_spec = if cur_ref == "head" {
+                    cur_proj.clone()
+                } else {
+                    format!("{cur_proj}/{cur_ref}")
+                };
                 let sub_ctx = CliContext {
                     home: ctx.home.clone(),
-                    projects: vec![cur_proj.clone()],
+                    projects: vec![target_spec],
                     users: ctx.users.clone(),
                     pure: ctx.pure,
+                    macro_stack: Vec::new(),
                 };
                 if let Err(e) = dispatch(&sub_ctx, &tokens) {
                     eprintln!("error: {e}");
