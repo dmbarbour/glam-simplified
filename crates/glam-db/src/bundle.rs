@@ -11,10 +11,11 @@
 //! - Trailing 32-byte BLAKE3-256 digest over all preceding bytes!
 //!
 //! **Verify proofs by default on import**:
-//! - `ProofImportMode::VerifyEager` (default): re-runs `BuiltInSymbolicSolver` on every
-//!   `NodeKind::Witness` envelope, checks `vc.goal_hash() == claimed_goal`, and promotes
-//!   valid certificates into `cache.sqlite` as `VerificationStatus::VerifiedLocally`.
-//!   Forged or invalid proofs are rejected immediately!
+//! - `ProofImportMode::VerifyEager` (default): runs `verify_witness_locally` on every
+//!   `NodeKind::Witness` envelope (offline zero-solver LRAT checking for `lrat-v1:` proofs,
+//!   falling back to `BuiltInSymbolicSolver` for Tier-1 witnesses), checks
+//!   `vc.goal_hash() == claimed_goal`, and promotes valid certificates into `cache.sqlite`
+//!   as `VerificationStatus::VerifiedLocally`. Forged or invalid proofs are rejected immediately!
 //! - `ProofImportMode::Lazy`: records witnesses explicitly as `UnverifiedCandidate`
 //!   (never treated as proven until checked on demand).
 //! - `ProofImportMode::TrustExternal`: opt-in `--trust-proofs` (`TrustedExternally`).

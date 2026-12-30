@@ -1,6 +1,6 @@
 //! Demo project seeder populating `$GLAM_HOME` with real Scenario A & B objects:
 //! - `main/head`: RV64I ABI (`abi.stack_align = 16`), diamond `ModCycles` + `ModCryptoTaint`
-//!   cooperative `base` chaining (`exec_add`), late-bound `OpProto`/`Op_ADD`/`Op_CZERO_EQZ`,
+//!   cooperative `prior` chaining (`exec_add`), late-bound `OpProto`/`Op_ADD`/`Op_CZERO_EQZ`,
 //!   `fn_report`, `fn_log_add`, live-computed `META.doc.*` & `META.view.html` templates,
 //!   and pure-`glam` evaluated `META.out` Merkle `Dir`.
 //! - `main/align-32`: Downstream deep override (`abi.stack_align = 32`) demonstrating

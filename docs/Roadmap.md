@@ -9,11 +9,11 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 - Verified foundations:
   - Pure-Rust BLAKE3-256 + crypto-agile `CasEnvelope` (`HashAlg` + `RefIdx(u32)` indirection).
   - Tiny QTT (`0`/`1`/`ω`) kernel (`1,154` non-test LOC `<= 2,500` cap) with strict `Prop` irrelevance.
-  - Open-object C3 MRO, 6-form conflict lattice, cooperative `@base` elaboration, late-bound `inherit self.*`, `InterfaceHash`/`ImplHash` caching.
+  - Open-object C3 MRO, 6-form conflict lattice, cooperative `@base` elaboration, late-bound `inherit self.*`, `InterfaceHash`/`ImplHash` caching *(superseded in Phase 4.5 by unified prefix-objects, 7-form lattice with `:remove`, and `final`/`prior`+`depth`)*.
   - Parallel RV64I/RVC direct-style emission + Knaster-Tarski relaxation, lazy Merkle `BlobRope`/`Dir`.
   - Symbolic BV64 Hoare splicing, cone-of-influence `GoalHash`, SMT-LIB2 export, sidecar PCC, timeout-guarded law mutation testing.
   - Two-tier SQLite WAL (`$GLAM_HOME/durable.sqlite` + `cache.sqlite` + lock-free `blobs/`), unified refs, 3-tier multi-agent OCC (`glam land`), `glam-bundle-v1` (eager proof verification by default), `glam shell`, concurrent `glam serve` (`/v1/...` + sandboxed HTML/cache UI) + parallel BFS `glam pull`.
-- Baseline metrics: `3.66 MiB` stripped release binary, `3.31 ms` cold CLI metadata latency, `3.15 s` warm 7-crate gate.
+- Phase 0 baseline metrics: `3.66 MiB` stripped release binary, `3.31 ms` cold CLI metadata latency, `3.15 s` warm 7-crate gate.
 
 ---
 
@@ -34,7 +34,7 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 > **Goal:** Enable AI agents and humans to author, query, diff, and verify arbitrary `glam` objects without writing Rust.
 
 - **Design Session 2 (Complete — [`docs/AuthoringAndSpecs.md`](AuthoringAndSpecs.md)):**
-  - Canonical zero-dependency S-expression transaction & source IR, explicit linear `(seq (&c : Ty) ...)` sugar, automatic `ReadDep::Interface` + explicit `(unfold ...)` for `Impl`, and the reserved `META` sandbox (`*.META.{doc,view,proof,tactic,mutant}.*`, `META.out`, `META.user.*`).
+  - Canonical zero-dependency S-expression transaction & source IR, explicit linear `(:seq (!c : Ty) ...)` sugar *(originally `(seq (&c : Ty) ...)` before Phase 4.5 sigils)*, automatic `ReadDep::Interface` + explicit `(:unfold ...)` for `Impl`, and the reserved `META` sandbox (`*.META.{doc,view,proof,tactic,mutant}.*`).
 - **Implementation (Complete):**
   - `glam-obj::sexpr` parser/elaborator/lossless printer (`glam tx`, `glam view --src`), `--json` machine diagnostics across CLI commands, and `glam-verify::vc_sexpr` declarative S-expr `(vc ...)` / `(hoare-prog ...)` verification.
   - Object-level `*.META.proof.*`, `*.META.tactic.*`, and speculative in-memory `*.META.mutant.*` execution integrated into `glam-db` (`verify`, `mutate`, and pure `extract` sidecar `proofs/obligations.{cert,smt2}`).
@@ -46,7 +46,7 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 
 - **Design Session 3 (Complete):** Dual-ISA targets (`x86-64` + `RV64I`) sharing one pure-`glam` `std/elf64` parent object by content hash.
 - **Implementation (Complete):**
-  - Authored pure-`glam` [`stdlib/elf64.glam`](../stdlib/elf64.glam), [`stdlib/isa_x86_64.glam`](../stdlib/isa_x86_64.glam), and [`stdlib/isa_rv64i.glam`](../stdlib/isa_rv64i.glam) using QTT linear `(seq (&c : Bytes) ...)` cursors, 2-pass dynamic `.rodata` layout, declarative Hoare/ELF64 proofs, and 3/3 killed declarative law mutants per target.
+  - Authored pure-`glam` [`stdlib/elf64.glam`](../stdlib/elf64.glam), [`stdlib/isa_x86_64.glam`](../stdlib/isa_x86_64.glam), and [`stdlib/isa_rv64i.glam`](../stdlib/isa_rv64i.glam) (upgraded in Phase 4 / 4.5 to single-source typed `VCList` cursors, open `:struct State` + polymorphic `:with`, QTT-sigil `(:seq (!c : ...) ...)` syntax, and 5/5 killed code-body & ABI law mutants per target).
   - End-to-end integration test (`phase3_verified_elf64.rs`): verified both ELF64 binaries with `readelf`, **executed `bin/hello_x86_64` natively on Linux** (`stdout = "Hello from glam x86-64!\n"`, exit `42` -> 1-slot override exit `7`), and executed `bin/hello_rv64i` in a reference RV64I ELF64 emulator (`stdout = "Hello from glam RV64I!\n"`, exit `42` -> 1-slot override exit `77`).
 
 ---
@@ -56,7 +56,7 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 
 - **Design Session 4 (Complete — [`docs/VerificationAndSearch.md`](VerificationAndSearch.md)):**
   - Discovery vs. Checking separation: tiny zero-dep `#![forbid(unsafe_code)]` `QF_ABV` Ackermannizer + Tseitin bit-blaster + linear-time LRAT proof checker inside `glam-verify`; isolated `glam-solver` crate wrapping CaDiCaL 2.2.1 (`rustsat-cadical`, in-memory online LRAT tracing + backward RUP proof trimming) and optional `z3`/`cvc5` SMT-LIB2 subprocess escalation (`TrustedExternally`) & differential oracle.
-  - Explicit `O(local blast radius)` scoped law mutation (`(mutant (expect-vc ...) ...)` / `(expect-qtt)`) with localized per-mutant cache keys and accidental-kill rejection.
+  - Explicit `O(local blast radius)` scoped law mutation (`(:mutant (:expect-vc ...) ...)` / `(:expect-qtt)`) with localized per-mutant cache keys and accidental-kill rejection.
   - Deterministic cost-level parallel `ArgMin` branch-and-bound search with two-stage CEGIS filtering and LRAT-certified `2^64` equivalence.
 - **Implementation & Proof Stress Tests (Complete):**
   - `glam-verify::{lrat, bitblast, search}` (zero deps) + `glam-solver::{cadical, external_smt}` verified via 8/8 differential agreement against `Z3 4.13.3` and `cvc5 1.3.2`, plus offline zero-solver LRAT re-verification on `glam import` / `glam pull` (with tamper rejection).
@@ -73,16 +73,23 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 
 - **Completed:**
   - Unified prefix-object hierarchy (`(:introduce a.b ...)` == `(:extend a (:introduce b ...))`), open extensible `:data` & `:struct` schemas with type inheritance (`ExtExpr` inheriting `^Expr`, `TracedState` inheriting `^State`), polymorphic `(:with Struct $st ...)`, non-monotonic 7th conflict lattice form (`:remove` / `:remove-tree`), `final`/`prior` + strict lexical `depth` (`^` forbidden to escape a spec's root), and context-free QTT-sigil syntax (`:kw`, `$x`, `!c`, `~p`).
-  - Name-based `VC`/`Pred`/`Expr` decoding via `ResolvedObject` (`glam-verify::vc_value`) and full migration of all 7 `stdlib/*.glam` modules.
-  - Design lock-in for subjective `:opaque` + `:linear` vs. `:unique` resource disciplines, second-class object-based trait/method bundles, bump-arena `O(1)` backtrack rewind + ping-pong loop arenas, and total type-first integer overflow semantics.
+  - Name-based `VC`/`Pred`/`Expr` decoding via `ResolvedObject` (`glam-verify::vc_value`) and full migration of all 7 existing `stdlib/*.glam` modules.
+  - Design lock-in for subjective `:opaque` + `:linear` vs. `:unique` disciplines, second-class scoped read-only borrows (`&x`, zero `'a` lifetime annotations), second-class object-based trait bundles, speculative `:try-alt`/`:speculate` (`DeltaBuilder`/`OverlayBuilder`/`Reversible`), bump-arena `O(1)` rewind + ping-pong loop arenas, top-level `asm.result` + `conf.*` separation, multi-layer CLI `-p`/`-u`/`-e`/URL composition, and total type-first integer overflow semantics.
   - Cone-of-effect stress-test gating & parallel fast gate ([`scripts/check.sh`](../scripts/check.sh), [`scripts/metrics.py`](../scripts/metrics.py), [`guardrails.toml`](../guardrails.toml)): single parallel `--lib --tests` fast pass + content-hashed source cones in `results/metrics.sqlite` cutting warm gate from `26.99s` to `~9.8s`.
   - Multi-function QTT `0`-erased **Units-of-Measure stressor** ([`stdlib/units_stress.glam`](../stdlib/units_stress.glam), `units_of_measure_stress.rs`): 4D `(Bytes, Words, Cycles, Insns)` algebra across 9 functions, 5/5 QTT dimensional-safety mutants killed, verified `0`-erasure, and fixed dependent telescope scoping in multi-binder `:lam`/`:pi`.
-- **Up Next:**
-  - **Dependent-type & UoM ergonomics** (surfaced by `units_stress.glam`): symbolic abelian-group normalization on erased integer exponents (`0 + ~b == ~b`, `~b - ~b == 0`, commutativity), erased implicit-argument synthesis (`_`) in `glam-obj`, and ranged integers (`Range`/`Fin`).
+- **Up Next (Core Ergonomics, Substructural Hardening & Stressor Matrix):**
+  - **Top-level convention cleanup & multi-layer CLI flavors**: separate `asm.result` (default extraction target, overridable via `--target`) and `conf.*` (user/host configuration) from attached `*.META.*` metadata; support repeated `-p`, `-u`, inline `-e` deltas, and remote ref URLs composing into anonymous cached C3 specs on the CLI.
+  - **Dependent-type & UoM ergonomics** (surfaced by `units_stress.glam`): symbolic abelian-group normalization on erased integer exponents (`0 + ~b == ~b`, `~b - ~b == 0`, commutativity), erased implicit-argument synthesis (`_`) and type aliases in `glam-obj`.
   - **Type-first total arithmetic & overflow discipline**: migrate primops to `:u64.add.wrap` / `:u64.add.exact` / `:u64.add.carry` / `:u64.mul.wide` / `:u64.add.opt` / total `:u64.div.*` (plus optional assembly-time exact `Int`/`Rat` and scoped total `:try`/`:catch` or indexed `:shift`/`:reset` effects).
-  - **Subjective `:opaque` + `:linear` / `:unique` enforcement & second-class trait bundles** (`Monoid`, `CommutativeMonoid`, `Reversible`, `CursorOps` flattened at elaboration time with zero global orphan rules).
+  - **Subjective `:opaque` + `:linear` / `:unique` + scoped `&x` read-only borrows & second-class trait bundles** (`Monoid`, `CommutativeMonoid`, `JoinSemilattice`, `DeltaBuilder`, `OverlayBuilder`, `Reversible`, `CursorOps` flattened at elaboration time with zero global orphan rules or runtime vtables).
   - **Crypto-agile surface `@<alg>:<hex>` & single-hash `SpecHash` unification** (`glam-obj` `SpecHash` carrying `HashAlg` / unifying with `CasEnvelope` `ContentHash`).
-  - **Pure-`glam` library milestones**: operational AoS <-> SoA `Refines Rep Spec` column-refinement stressor; lifting multi-section `Cursor.split` + propositional Hoare splicing + `WriteOncePool` + Knaster-Tarski branch relaxation from Rust into `stdlib/*.glam`; productive codata (`CoIter F`) + scoped `:alt`/`:fail`/`:cut` + ping-pong/rewind arena runtime.
+  - **Cone-Gated Core Stressor Suite** (ensuring every pillar of [`DataAndAcceleration.md`](DataAndAcceleration.md) & [`FoundationAndEffects.md`](FoundationAndEffects.md) is battle-tested):
+    - *Stressor 5 — Ranged Integers (`Range`/`Fin`)*: zero-cost `U8[0..31]` regs, `I32[-2048..2047]` imms, and unchecked `Fin n` array indexing.
+    - *Stressor 6 — Generalized View-Based Refinement (`Refines Rep Spec` — AoS <-> SoA)*: item-level & column-level `0`-erased commuting proofs across AoS, SoA, and bit-packed views.
+    - *Stressor 7 — Balanced Ropes (`BlobRope`)*: pure-`glam` chunked rope with non-bijective `Refines` (`flatten(concat r1 r2) == flatten r1 ++ flatten r2`) and `O(log N)` slicing.
+    - *Stressor 8 — Defunctionalized Codata (`CoIter F`) & Pure-`glam` `Lazy A`*: productive streaming emission + surgical 1-slice extraction from a 10k-entry `Dir` without forcing siblings.
+    - *Stressor 9 — Subjective `:opaque` `:linear`/`:unique` + `&x` Borrows + Proof Obligations*: unforgeable `Cursor`/`Obligation`/`LabelDef`, non-capturable `:unique` across `:try-alt`/`par_*`, and parallel read-only `&x` observers.
+    - *Stressor 10 — Speculative `:try-alt`/`:speculate` + `ST` Local Mutables + Parallel CRDTs*: pure-`glam` `Cursor.split` + propositional Hoare splicing, `WriteOncePool` deduplication, Knaster-Tarski relaxation, bump-arena rewind + ping-pong loop arenas, bit-identical 1T vs. 4T.
 
 ---
 
@@ -90,13 +97,22 @@ This roadmap separates **Design Sessions** (high-leverage architectural decision
 > **Goal:** Scale `$GLAM_HOME` smoothly to whole-system assemblies and multi-machine workflows. *(Mostly autonomous.)*
 
 - True `O(change)` parent-overlay `ResolvedObject` caching in `glam-db` (benchmarked at 100k+ slots).
-- Mark-and-sweep CAS GC (`glam gc`) walking `envelope.refs` from all `refs` + pinned witnesses.
+- Mark-and-sweep CAS GC (`glam gc`) walking `envelope.refs` from all `refs` + pinned witnesses (reclaiming anonymous CLI composite specs).
 - `glam push`, PKI-signed bundles & trusted CAs (upgrading `TrustedExternally`).
 - `glam fuse` lazy filesystem projection (read-only Merkle browsing first, then editable slot projections wired into draft transactions) and LSP / IDE projection over `$GLAM_HOME`.
 
 ---
 
-## Phase 6 — Post-Bootstrap Hardening *(Low Priority / Long Term)*
-- Lean 4 1-to-1 formalization mirroring `glam-kernel` TCB.
-- NaN-free `F32`/`F64` (strict IEEE-754 RNE, SoA validity bitmasks, pure-`glam` transcendentals).
-- JIT / GPGPU backend for the staged evaluator (or self-hosted `glam` compiling itself) and distributed build/proof caches across machines.
+## Phase 6 — Post-Bootstrap Hardening & Grand-Challenge Verification *(Long Term)*
+- **Kernel & Runtime Hardening**:
+  - Lean 4 1-to-1 formalization mirroring `glam-kernel` TCB.
+  - NaN-free `F32`/`F64` (strict IEEE-754 RNE, SoA validity bitmasks, pure-`glam` transcendentals).
+  - JIT / GPGPU backend for the staged evaluator (or self-hosted `glam` compiling itself) and distributed build/proof caches across machines.
+- **Parametric & Algebraic Logic Extensions** (`stdlib/logic.glam` + `glam-verify` seam):
+  - Parametric bit-widths `BV<N>` + `popcount` + algebraic / word-level / ring proof tactics (routing wide modular/polynomial arithmetic to algebraic/SMT/Lean checkers while keeping `<= 64`-bit machine/protocol VCs on local LRAT).
+- **Grand-Challenge Artifact Verification Stressors**:
+  1. *Memory Safety (Spatial + Temporal)*: Separation Logic permission/region maps layered over `SymMem`.
+  2. *Progress, Termination & Bounded Signal/Interrupt Responsiveness*: WCET ghost cycle/poll counters (`cycles_since_poll <=u K`) added non-invasively to open `State` via `:extend` + `prior`.
+  3. *Hostile / Radiation Environments (Multi-Bit Flip / SEU Recovery)*: Fault-injection ISA transition relation (`popcount(fault_mask) <= k`) proving TMR majority-voting, ECC, and control-flow signature recovery—paired with fault-injection law mutants.
+  4. *Cryptography & Data-Independent Timing (Constant-Time Resistance)*: Ghost `Public | Secret` taint tracking (zero secret-dependent branches, memory addresses, or variable-latency ops) and 2-state relational Hoare non-interference `(State_L, State_R)` on real crypto primitives (e.g., ChaCha20 / Curve25519 / bitsliced AES).
+  5. *Homomorphic Encryption (FHE) Circuit Synthesis & Verification*: FHE gates modeled as an oblivious target ISA tracking multiplicative depth and noise budgets via erased `Qty`/`Expr`, minimized via parallel `ArgMin`, and proved sound under `noise < threshold`.

@@ -1,4 +1,4 @@
-//! CLI command dispatcher shared by one-shot `glam` invocations, `user.cli.*` macros,
+//! CLI command dispatcher shared by one-shot `glam` invocations, `META.user.cli.*` macros,
 //! and the warm interactive `glam shell`.
 
 use std::collections::BTreeSet;
@@ -1817,7 +1817,7 @@ fn print_help() {
            remote add|list|status                 Manage remote mirrors & staleness checks\n\
            pull <remote|url> <proj/ref|hash>      BFS wavefront GET /v1/cas pull\n\
            cache stats|clear|gc [--keep-proofs]   Inspect and prune evictable cache spend\n\
-           :<macro>                               Execute user.cli.<macro> from user/head\n\
+           :<macro>                               Execute META.user.cli.<macro> from user/head\n\
            shell                                  Warm interactive REPL\n\
            serve [--bind 127.0.0.1:7420]          Concurrent WAL web browser + /v1/... API"
     );

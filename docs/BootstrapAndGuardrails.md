@@ -14,13 +14,14 @@ Every crate stays narrow, independently testable, and free of cyclic dependencie
 
 | Layer | Crate | Responsibility | Notes |
 |---|---|---|---|
-| **0** | `glam-hash` | BLAKE3 content addressing & canonical wire encoding (`SpecHash`, `TermHash`, `InterfaceHash`, `ImplHash`, `ArtifactHash`, `GoalHash`) | Minimal deps; deterministic canonical encoding |
-| **0** | `glam-kernel` | Tiny QTT (`0`/`1`/`ω`) core AST, multiplicity checker, dependent type checker, and certificate boundary | Target `<= 2,500` LOC, zero ambient IO, zero heavy deps; clean 1-to-1 mirror target for future Lean 4 verification |
-| **1** | `glam-obj` | Open `spec` objects, `PathMap` (`mount`/`remap`), late-bound `inherit self.*`, C3 linearization, 6-form conflict lattice, `SpecDelta` parent edits, per-slot read footprints, elaboration to `glam-kernel` | Pure library; zero filesystem IO |
-| **1** | `glam-db` | Two-tier CAS store (durable Source+Witness vs. evictable Cache+Artifact), out-of-band branch/doc metadata, atomic/speculative transactions, incremental `FactNode` memoizer, query engine | Drives `O(change)` incremental rebuilds and AI/human queries |
-| **2** | `glam-eval` | Fast native evaluator: in-place `LinearBuilder<Monoid>` with disjoint `split`, lock-free `ParallelAccum<L>` (work-stealing), lazy Merkle `BlobRope`/`Dir` trees, deterministic `argmin` scoped search | Zero custom GC / zero custom interaction-net VM |
-| **2** | `glam-verify` | Hoare VC collector (`VCSet`), abstract certificate interface, hash-cached SMT adapter, and built-in timeout-guarded law mutation checker | Heavy external solvers (Z3/cvc5/CaDiCaL) isolated behind adapter/features |
-| **3** | `glam-cli` | Thin CLI (`check`, `query`, `eval`, `extract`, `diff`, `mutate`, `bench`) | Heavy optional backends (`glam-fuse`, GPU/accelerator adapters) live in separate optional crates/features |
+| **0** | `glam-hash` | BLAKE3-256 content addressing, crypto-agile `CasEnvelope` (`HashAlg` + `RefIdx(u32)`), typed hashes & canonical wire encoding | Zero third-party deps |
+| **1** | `glam-kernel` | Tiny QTT (`0`/`1`/`ω`) core AST, multiplicity checker, dependent type checker, strict `Prop` irrelevance, second-class function & `IsFlat` enforcement | Target `<= 2,500` LOC (currently `2,308`), zero IO, zero third-party deps; clean 1-to-1 mirror target for future Lean 4 verification |
+| **2** | `glam-obj` | Unified open prefix-objects (`SpecNode`), greedy `PathMap` / split `EdgeMap`, `LateBound` inheritance with strict relative `depth` (`^`), C3 MRO, **7-form conflict lattice** (incl. `remove`/`remove-tree`), cooperative `prior`, open `:data`/`:struct` schemas + `:with`, context-free QTT-sigil S-expr parser/printer, `InterfaceHash`/`ImplHash` incremental cache | Pure library; zero IO, zero third-party deps |
+| **3** | `glam-eval` | Erased multicore `ObjectEvaluator` (`0`-erasure, parallel Blelloch `array_scan`/`reduce`/`tabulate`/`map`, linear in-place `array_set`), `LinearBuilder<Monoid>` with disjoint `split`, `WriteOncePool`/`ArgMin` CRDTs, lazy Merkle `BlobRope`/`Dir`, RV64I/RVC relaxation | Zero third-party deps; zero custom GC |
+| **4** | `glam-verify` | `QF_ABV` Hoare VC collector (`VCSet`), name-based typed `VCList` decoder (`vc_value.rs`), zero-dep Ackermannizer + Tseitin bit-blaster, linear-time LRAT checker (`lrat.rs`), deterministic parallel `ArgMin` superopt (`search.rs`), timeout-guarded law mutation checker | Zero third-party deps; `#![forbid(unsafe_code)]` |
+| **5** | `glam-solver` | Isolated untrusted proof discovery: CaDiCaL 2.2.1 (`rustsat-cadical`, online LRAT tracing + backward RUP proof trimming) and optional `z3`/`cvc5` SMT-LIB2 subprocess escalation & differential oracle | Isolates `rustsat` / `rustsat-cadical` outside core crates |
+| **6** | `glam-db` | Two-tier SQLite WAL store (`durable.sqlite` + `cache.sqlite` + `blobs/`), refs/remotes, `CommitNode` DAG, 3-tier multi-agent OCC (`land_draft`), derived `discovery_index` over `META.doc.*`, scoped `O(cone)` law mutation runner, crypto-agile `glam-bundle-v1` (offline LRAT re-verification by default) | Isolates `rusqlite` (`bundled`) |
+| **7** | `glam-cli` | Thin `glam` binary (`tx`, `edit`, `land`, `check`, `eval`, `verify`, `mutate`, `view`, `query`, `diff`, `extract`, `export`, `import`, `remote`, `pull`, `cache`, `shell`, `serve`, `:<macro>`) | Workspace deps only; future heavy backends (`glam-fuse`, GPU/JIT) live in optional crates/features |
 
 ---
 
@@ -54,9 +55,9 @@ Guardrails are concrete, measured budgets configured in [`guardrails.toml`](../g
 
 ---
 
-## 3. Stage 3 Validation Spikes (Before Full Engine Buildout)
+## 3. Stage 3 Validation Spikes *(Historical — Completed in Phase 0)*
 
-Before scaling out all crates, validate the three highest-risk design pillars with focused, benchmarked spikes:
+Before scaling out all crates, we validated the three highest-risk design pillars with focused, benchmarked spikes (subsequently expanded in Phases 1–4.5 to unified prefix-objects, the 7-form lattice, `final`/`prior`+`depth`, and LRAT-certified `QF_ABV`):
 
 1. **Spike 1 — Open Objects + `InterfaceHash`/`ImplHash` Caching + Minimal QTT Kernel (`glam-hash`, `glam-kernel`, `glam-obj`)**
    - Validate: `PathMap` (`mount`/`remap`), late-bound `inherit self.*`, `SpecDelta` parent edits, C3 + 6-form conflict lattice, tiny `0`/`1`/`ω` QTT checker (testing linear `LabelDef` / `Obligation` rejection on drop/dup and `0`-erasure).

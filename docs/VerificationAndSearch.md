@@ -25,12 +25,11 @@ Every `VerificationCondition` (64-bit bitvectors + functional memory arrays + al
 - **TCB inside `glam-verify` (zero third-party deps, `#![forbid(unsafe_code)]`)**:
   1. **Exact Array Ackermannization**: Eliminates `SymMem::Store` via `ite(a == b, v, select(m, b))` and adds congruence axioms `(a_i == a_j) => (select(m, a_i) == select(m, a_j))` over remaining `Init` array reads.
   2. **Deterministic Tseitin Bit-Blasting**: Lowers every 64-bit operator (`add`, `sub`, `and`, `or`, `xor`, `shl`, `lshr`, `ashr`, `mul` by constant or bounded widths, `eq`, `ne`, `ult`, `ule`, `slt`, `sle`, `aligned`, boolean connectives) into a canonical DIMACS CNF formula (`CnfFormula`) plus a symbol-to-bit-vector variable map.
-  3. **Linear-Time LRAT Proof Checker (`lrat.rs`, ~150 LOC)**: Verifies step-by-step RUP (Reverse Unit Propagation) and RAT (Resolution Asymmetric Tautology) clause additions and deletions using explicit clause-ID hints until the empty clause `⊥` is derived.
+  3. **Linear-Time LRAT Proof Checker (`lrat.rs`, ~485 non-test LOC)**: Verifies step-by-step RUP (Reverse Unit Propagation) and RAT (Resolution Asymmetric Tautology) clause additions and deletions using explicit clause-ID hints until the empty clause `⊥` is derived.
 - **Untrusted SAT Discovery inside `glam-solver` (isolated crate, matching `rusqlite` in `glam-db`)**:
-  - Uses `rustsat-cadical` (CaDiCaL >= 2.0 with native online LRAT proof emission).
-  - On **`UNSAT`**: CaDiCaL emits an LRAT proof, which `glam-verify::check_lrat` validates **before** `glam` accepts the VC as `VerifiedLocally`! The LRAT proof is serialized into the `NodeKind::Witness` envelope so `glam import` / `glam verify` can re-check it locally in microseconds without re-solving.
+  - Uses `rustsat-cadical` (CaDiCaL >= 2.0 with native online LRAT proof emission and backward RUP dead-clause trimming).
+  - On **`UNSAT`**: CaDiCaL emits an LRAT proof, which `glam-verify::verify_lrat` validates **before** `glam` accepts the VC as `VerifiedLocally`! The LRAT proof is serialized into the `NodeKind::Witness` envelope so `glam import` / `glam verify` can re-check it locally in microseconds without re-solving.
   - On **`SAT`**: Reads back the 64-bit variable assignment from the SAT model and formats an exact **concrete counterexample** (e.g. `len = 0xffffffffffffffff`, `lo = 0x8000000000000000`) in diagnostics!
-  - **Self-contained fallback**: A compact pure-Rust LRAT-emitting CDCL solver is also available in `glam-verify` for zero-dependency unit tests and tiny VCs.
 
 ### Tier 3 — External SMT Subprocess Escalation & Differential Oracle (`z3` / `cvc5`)
 - Zero-dependency SMT-LIB2 subprocess adapter in `glam-solver` with hard per-VC timeouts and model extraction (`(get-value ...)`).
@@ -63,4 +62,13 @@ To verify that our logic IR, cursor model, solver, and certificate checker handl
 3. **Bit-Exact RV64I Instruction Encoder/Decoder Codec Proofs** (`stdlib/rv64_codecs.glam`):
    - Proves `decode_itype(enc_itype(op, rd, rs1, imm)) == (op, rd, rs1, imm)` and `decode_btype(enc_btype(funct3, rs1, rs2, off)) == (funct3, rs1, rs2, off)` for *all* valid registers (`0..32`) and signed immediates (`[-4096, 4094]` even), catching scattered B-type bit-11 bugs that small positive offsets (`+8`) miss.
 4. **Verified Superoptimization (`ArgMin` + LRAT Equivalence)**:
-   - Synthesizes minimal bit-exact instruction sequences for `branchless_abs`, `align_up_16`, and `branchless_min`, certified by LRAT across all `2^64` inputs.
+   - Synthesizes minimal bit-exact instruction sequences for `branchless_abs`, `align_up_16`, and `mul_by_10` (shift-add multiply by 10), certified by LRAT across all `2^64` inputs.
+
+---
+
+## 5. Extension Seam for Phase 5/6 Logics (Parametric `BV<N>`, Algebraic Rings & Grand Challenges)
+
+Our current `QF_ABV` stack hardcodes 64-bit bitvectors solely inside `glam-verify` (`vc.rs`, `bitblast.rs`, `vc_value.rs`), while `stdlib/logic.glam` is already an open extensible `:data` object and `NodeKind::Witness` is versioned—leaving a clean future extension seam (no `glam-kernel` or `glam-db` rework required):
+- **Parametric bit-widths (`BV<N>`) & `popcount`**: Extends `Expr` to `(:data Expr ((~w : :U32)) ...)` with width-indexed `Concat`/`Extract`/`Popcount` for 128/256-bit cryptography, ECC/radiation-hardened Hamming-distance bounds, and FHE rings.
+- **Algebraic / word-level / ring proof tactics**: Routes wide modular arithmetic (e.g., Curve25519 fields, FHE polynomial rings) that cannot be SAT bit-blasted to algebraic rewrite / Groebner / Lean-checked ring tactics while keeping `<= 64`-bit machine/protocol VCs on our fast local LRAT bit-blaster.
+- **Ghost-state & relational extensions on open `State`**: Memory safety (Separation Logic permission maps over `SymMem`), bounded signal/interrupt responsiveness (WCET `cycles_since_poll` ghost counter), hostile multi-bit-flip fault injection (`popcount(fault_mask) <= k`), constant-time taint / 2-state relational non-interference `(State_L, State_R)`, and FHE multiplicative-depth/noise tracking all compose non-invasively via `:extend` + `:with` + `prior`.
