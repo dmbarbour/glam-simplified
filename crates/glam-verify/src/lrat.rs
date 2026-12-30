@@ -107,27 +107,53 @@ impl LratProof {
             }
 
             let mut lits = Vec::new();
+            let mut lits_terminated = false;
             let mut cur = Some(second);
             while let Some(tok) = cur {
                 let v: i32 = tok
                     .parse()
                     .map_err(|e| format!("lrat line {}: bad literal '{tok}': {e}", lineno + 1))?;
                 if v == 0 {
+                    lits_terminated = true;
                     break;
                 }
+                validate_lrat_lit(v, &format!("lrat line {}", lineno + 1))?;
                 lits.push(v);
                 cur = toks.next();
             }
+            if !lits_terminated {
+                return Err(format!(
+                    "lrat line {}: clause literals missing terminating 0",
+                    lineno + 1
+                ));
+            }
 
             let mut hints = Vec::new();
-            for tok in toks {
+            let mut hints_terminated = false;
+            for tok in toks.by_ref() {
                 let h: i64 = tok
                     .parse()
                     .map_err(|e| format!("lrat line {}: bad hint '{tok}': {e}", lineno + 1))?;
                 if h == 0 {
+                    hints_terminated = true;
                     break;
                 }
+                if h == i64::MIN {
+                    return Err(format!("lrat line {}: invalid hint {h}", lineno + 1));
+                }
                 hints.push(h);
+            }
+            if !hints_terminated {
+                return Err(format!(
+                    "lrat line {}: hint list missing terminating 0",
+                    lineno + 1
+                ));
+            }
+            if let Some(extra) = toks.next() {
+                return Err(format!(
+                    "lrat line {}: unexpected trailing token '{extra}'",
+                    lineno + 1
+                ));
             }
 
             steps.push(LratStep::Add { id, lits, hints });
@@ -166,19 +192,47 @@ impl LratProof {
     }
 }
 
+/// Hard upper bound on CNF/LRAT variable IDs to prevent OOM DoS from untrusted witnesses.
+const MAX_LRAT_VAR: usize = 2_000_000;
+
+fn validate_lrat_lit(lit: i32, ctx: &str) -> Result<(), String> {
+    if lit == 0 || lit == i32::MIN {
+        return Err(format!("{ctx}: invalid literal {lit}"));
+    }
+    if (lit.unsigned_abs() as usize) > MAX_LRAT_VAR {
+        return Err(format!(
+            "{ctx}: variable id {} exceeds max allowed ({MAX_LRAT_VAR})",
+            lit.unsigned_abs()
+        ));
+    }
+    Ok(())
+}
+
 fn parse_delete_ids<'a>(
     toks: &mut impl Iterator<Item = &'a str>,
     lineno: usize,
 ) -> Result<Vec<u64>, String> {
     let mut ids = Vec::new();
-    for tok in toks {
+    let mut terminated = false;
+    for tok in toks.by_ref() {
         let id: u64 = tok
             .parse()
             .map_err(|e| format!("lrat line {lineno}: bad delete id '{tok}': {e}"))?;
         if id == 0 {
+            terminated = true;
             break;
         }
         ids.push(id);
+    }
+    if !terminated {
+        return Err(format!(
+            "lrat line {lineno}: delete step missing trailing 0"
+        ));
+    }
+    if let Some(extra) = toks.next() {
+        return Err(format!(
+            "lrat line {lineno}: unexpected trailing token '{extra}' after delete terminator"
+        ));
     }
     Ok(ids)
 }
@@ -264,8 +318,8 @@ impl ClauseDb {
 
     #[inline]
     fn contains(&self, id: u64) -> bool {
-        if id < DENSE_LIMIT {
-            self.dense.get(id as usize).is_some_and(Option::is_some)
+        if (id as usize) < self.dense.len() {
+            self.dense[id as usize].is_some()
         } else {
             self.sparse.contains_key(&id)
         }
@@ -273,8 +327,8 @@ impl ClauseDb {
 
     #[inline]
     fn get(&self, id: u64) -> Option<&[i32]> {
-        if id < DENSE_LIMIT {
-            self.dense.get(id as usize).and_then(|o| o.as_deref())
+        if (id as usize) < self.dense.len() {
+            self.dense[id as usize].as_deref()
         } else {
             self.sparse.get(&id).map(Vec::as_slice)
         }
@@ -282,7 +336,9 @@ impl ClauseDb {
 
     #[inline]
     fn insert(&mut self, id: u64, cl: Vec<i32>) {
-        if id < DENSE_LIMIT {
+        // Avoid sparse-ID memory amplification: only grow `dense` contiguously up to DENSE_LIMIT.
+        let max_dense_grow = (self.dense.len() as u64).saturating_add(4096).max(4096);
+        if id < DENSE_LIMIT && id <= max_dense_grow {
             let idx = id as usize;
             if idx >= self.dense.len() {
                 self.dense.resize(idx + 1, None);
@@ -295,10 +351,8 @@ impl ClauseDb {
 
     #[inline]
     fn remove(&mut self, id: u64) {
-        if id < DENSE_LIMIT {
-            if let Some(slot) = self.dense.get_mut(id as usize) {
-                *slot = None;
-            }
+        if (id as usize) < self.dense.len() {
+            self.dense[id as usize] = None;
         } else {
             self.sparse.remove(&id);
         }
@@ -320,10 +374,19 @@ impl ClauseDb {
 /// Succeeds iff every derivation step is sound (RUP or RAT with complete resolution coverage)
 /// and the proof derives the empty clause `⊥`.
 pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckStats, String> {
+    if (formula.num_vars as usize) > MAX_LRAT_VAR {
+        return Err(format!(
+            "CNF num_vars {} exceeds max allowed ({MAX_LRAT_VAR})",
+            formula.num_vars
+        ));
+    }
     let mut db = ClauseDb::with_capacity(formula.clauses.len() + proof.steps.len() + 4);
     let mut has_input_empty = false;
     for (idx, cl) in formula.clauses.iter().enumerate() {
         let cid = (idx as u64) + 1;
+        for &lit in cl {
+            validate_lrat_lit(lit, &format!("CNF clause {cid}"))?;
+        }
         if cl.is_empty() {
             has_input_empty = true;
         }
@@ -356,6 +419,14 @@ pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckS
                 stats.steps_checked += 1;
                 if *id == 0 || db.contains(*id) {
                     return Err(format!("invalid or duplicate LRAT clause id {id}"));
+                }
+                for &lit in lits {
+                    validate_lrat_lit(lit, &format!("LRAT clause {id}"))?;
+                }
+                for &h in hints {
+                    if h == 0 || h == i64::MIN {
+                        return Err(format!("LRAT clause {id}: invalid hint {h}"));
+                    }
                 }
 
                 // Split hints into leading RUP hints and optional RAT groups `(neg_id, pos_hints)`.
@@ -452,10 +523,12 @@ fn replay_rup_hints(
                 }
                 Some(false) => {}
                 None => {
-                    unassigned_lit = Some(lit);
-                    unassigned_count += 1;
-                    if unassigned_count > 1 {
-                        break;
+                    if unassigned_lit != Some(lit) {
+                        unassigned_lit = Some(lit);
+                        unassigned_count += 1;
+                        if unassigned_count > 1 {
+                            break;
+                        }
                     }
                 }
             }

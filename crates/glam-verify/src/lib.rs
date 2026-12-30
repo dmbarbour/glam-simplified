@@ -607,4 +607,106 @@ mod tests {
             "AUD-032: raw LRAT newline must be escaped in .cert:\n{cert_bytes}"
         );
     }
+
+    #[test]
+    fn audit_v4_lrat_hardening_mutate_panic_and_search_determinism() {
+        // AUD-023a: i32::MIN literal, i64::MIN hint, huge OOM var, lit==0, truncated/trailing lines
+        assert!(
+            LratProof::parse_ascii("1 -2147483648 0 0\n").is_err(),
+            "AUD-023a: i32::MIN literal must be rejected at parse time (no negation overflow)"
+        );
+        assert!(
+            LratProof::parse_ascii("1 2000000000 0 0\n").is_err(),
+            "AUD-023b: out-of-range variable ID must be rejected (no 32 GiB OOM DoS)"
+        );
+        assert!(
+            LratProof::parse_ascii("1 1 0 -9223372036854775808 0\n").is_err(),
+            "AUD-023c: i64::MIN RAT hint must be rejected (no negation overflow)"
+        );
+        assert!(
+            LratProof::parse_ascii("1 1 2\n").is_err(),
+            "AUD-023d: truncated add line missing trailing 0 must be rejected"
+        );
+        assert!(
+            LratProof::parse_ascii("1 0 0 garbage\n").is_err(),
+            "AUD-023e: trailing garbage after final 0 must be rejected"
+        );
+        // Rust API lit == 0 rejection
+        let mut bad_cnf = CnfFormula::new();
+        bad_cnf.add_clause(vec![0]);
+        let empty_proof = LratProof::parse_ascii("2 0 1 0\n").unwrap();
+        assert!(
+            verify_lrat(&bad_cnf, &empty_proof).is_err(),
+            "AUD-023f: literal 0 in CNF must be rejected"
+        );
+        // Duplicate literal [1, 1] in clause must propagate cleanly as unit 1
+        let mut dup_cnf = CnfFormula::new();
+        dup_cnf.add_clause(vec![1, 1]);
+        dup_cnf.add_clause(vec![-1]);
+        let dup_proof = LratProof::parse_ascii("3 0 1 2 0\n").unwrap();
+        verify_lrat(&dup_cnf, &dup_proof)
+            .expect("AUD-023g: duplicate literal [1, 1] should propagate as unit 1");
+
+        // AUD-026: Panicking mutant harness must NOT be cached as `Killed` or pass `all_caught()`
+        let mut mcache = MutationCache::new();
+        let panic_gh = VerificationCondition::new("p", vec![], Pred::True).goal_hash();
+        let panic_mut = LawMutant::new("panicking_harness", panic_gh, "panic_v4", || {
+            panic!("accidental test harness panic");
+        });
+        let mrep = run_law_mutations(vec![panic_mut], &mut mcache, Duration::from_millis(500));
+        assert!(
+            !mrep.all_caught(),
+            "AUD-026: panicking mutant must NOT pass all_caught(): {mrep:?}"
+        );
+        assert_eq!(
+            mcache.len(),
+            0,
+            "AUD-026: panicking mutant must NOT be cached in MutationCache"
+        );
+
+        // AUD-027a: StraightLineProg::eval_concrete must NOT panic on > 16 instructions!
+        let long_prog = StraightLineProg {
+            input_names: vec!["x".into()],
+            insts: vec![
+                SsaInst {
+                    op: SsaOp::Add,
+                    lhs: SsaOpnd::Input(0),
+                    rhs: SsaOpnd::Imm(1),
+                };
+                20
+            ],
+        };
+        assert_eq!(
+            long_prog.eval_concrete(&[41]),
+            42,
+            "AUD-027a: eval_concrete must handle > 16 instructions without panicking"
+        );
+
+        // AUD-027b: parallel_argmin_search must break equal-canonical-key ties deterministically (1T == 4T)
+        let cands: Vec<SearchCandidate<usize>> = (0..16usize)
+            .map(|i| SearchCandidate {
+                cost: 1,
+                canonical_key: "same_key".into(),
+                item: i,
+            })
+            .collect();
+        let r1 = parallel_argmin_search(cands.clone(), 1, &|&item| {
+            if item == 0 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Some(item)
+        })
+        .unwrap();
+        let r4 = parallel_argmin_search(cands, 4, &|&item| {
+            if item == 0 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Some(item)
+        })
+        .unwrap();
+        assert_eq!(
+            r1.item, r4.item,
+            "AUD-027b: parallel_argmin_search must select identical tie-break item on 1T vs 4T"
+        );
+    }
 }

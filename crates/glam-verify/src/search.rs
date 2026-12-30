@@ -64,11 +64,12 @@ where
         bucket.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
         let bucket_len = bucket.len();
 
-        let hits: Vec<(String, C, W)> = if n_threads == 1 || bucket_len <= 1 {
+        let hits: Vec<(String, usize, C, W)> = if n_threads == 1 || bucket_len <= 1 {
             bucket
                 .iter()
-                .filter_map(|c| {
-                    evaluate(&c.item).map(|w| (c.canonical_key.clone(), c.item.clone(), w))
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    evaluate(&c.item).map(|w| (c.canonical_key.clone(), i, c.item.clone(), w))
                 })
                 .collect()
         } else {
@@ -89,7 +90,7 @@ where
                             }
                             let c = &bucket_ref[i];
                             if let Some(w) = evaluate(&c.item) {
-                                local_hits.push((c.canonical_key.clone(), c.item.clone(), w));
+                                local_hits.push((c.canonical_key.clone(), i, c.item.clone(), w));
                             }
                         }
                         local_hits
@@ -104,7 +105,10 @@ where
         };
 
         evaluated += bucket_len;
-        if let Some((key, item, witness)) = hits.into_iter().min_by(|a, b| a.0.cmp(&b.0)) {
+        if let Some((key, _, item, witness)) = hits
+            .into_iter()
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)))
+        {
             return Some(ArgMinResult {
                 best_cost: cost,
                 canonical_key: key,
@@ -234,7 +238,7 @@ impl StraightLineProg {
 
     /// Fast concrete evaluation (`O(insts.len())`, nanoseconds) for Stage A CEGIS filtering.
     pub fn eval_concrete(&self, inputs: &[u64]) -> u64 {
-        let mut temps = [0u64; 16];
+        let mut temps = vec![0u64; self.insts.len()];
         for (idx, inst) in self.insts.iter().enumerate() {
             let l = match inst.lhs {
                 SsaOpnd::Input(i) => inputs[i],
@@ -481,8 +485,12 @@ pub fn superopt_bv64<S: SolverBackend + Sync>(
     let solver_calls = AtomicUsize::new(0);
     let empty_mem = BTreeMap::new();
 
-    // Pre-build symbolic goal template `spec_goal(Sym("__cand_out__"))` for fast Stage A concrete check.
-    let concrete_goal = (spec.spec_goal)(SymExpr::Sym("__cand_out__".into()));
+    // Pick a fresh output symbol name guaranteed not to collide with any `spec.input_names`.
+    let mut cand_out = "__cand_out__".to_string();
+    while spec.input_names.iter().any(|n| n == &cand_out) {
+        cand_out.push('_');
+    }
+    let concrete_goal = (spec.spec_goal)(SymExpr::Sym(cand_out.clone()));
 
     let res = parallel_argmin_search(candidates, threads, &|prog: &StraightLineProg| {
         // Stage A: fast concrete vector rejection!
@@ -492,7 +500,7 @@ pub fn superopt_bv64<S: SolverBackend + Sync>(
             for (name, &v) in spec.input_names.iter().zip(vec) {
                 env.insert(name.clone(), v);
             }
-            env.insert("__cand_out__".into(), out_val);
+            env.insert(cand_out.clone(), out_val);
             if !eval_pred_concrete(&concrete_goal, &env, &empty_mem) {
                 return None;
             }

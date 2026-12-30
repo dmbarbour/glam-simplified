@@ -287,4 +287,66 @@ mod tests {
         verify_vc_lrat_witness(&m10_vc, &m10.certificate.witness_trace)
             .expect("synthesized mul_by_10 LRAT proof must re-verify offline");
     }
+
+    #[test]
+    fn audit_v4_external_smt_pipe_deadlock_errors_and_cadical_duration_max() {
+        use glam_verify::{CnfFormula, SatDiscoveryBackend, SatDiscoveryResult};
+
+        // AUD-031: CaDiCaL with Duration::MAX must not panic on `Instant::now() + timeout`
+        let mut cnf = CnfFormula::new();
+        cnf.add_clause(vec![1]);
+        cnf.add_clause(vec![-1]);
+        let res = CaDiCaLSatBackend.solve_with_lrat(&cnf, Duration::MAX);
+        assert!(
+            matches!(res, SatDiscoveryResult::Unsat { .. }),
+            "AUD-031: Duration::MAX must solve cleanly without panic, got: {res:?}"
+        );
+
+        // AUD-024: External SMT runner must handle > 64 KiB queries & > 64 KiB models without pipe deadlock,
+        // accept Duration::MAX without panic, and reject SMT2 syntax errors cleanly.
+        if let Some(ext) = ExternalSmtRunner::detect_any() {
+            let mut huge_query =
+                String::from("(set-logic QF_BV)\n(set-option :produce-models true)\n");
+            for i in 0..1600 {
+                huge_query.push_str(&format!(
+                    "(declare-const v_{i} (_ BitVec 64))\n(assert (= v_{i} (_ bv{i} 64)))\n"
+                ));
+            }
+            huge_query.push_str("(check-sat)\n(get-model)\n");
+            assert!(
+                huge_query.len() > 80_000,
+                "query must exceed 64 KiB OS pipe buffer"
+            );
+            let (status, stdout) = ext
+                .query_raw(&huge_query, Duration::from_secs(10))
+                .expect("AUD-024: >64 KiB query + >64 KiB model must not deadlock");
+            assert_eq!(status, "sat");
+            assert!(
+                stdout.len() > 65_536,
+                "stdout model ({} bytes) must exceed 64 KiB pipe buffer",
+                stdout.len()
+            );
+
+            // Clean unsat via solve_vc + Duration::MAX (no unconditional `(get-model)` error!)
+            let vc_valid =
+                VerificationCondition::new("ext_unsat_clean", vec![], Pred::Eq(sym("x"), sym("x")));
+            assert!(
+                matches!(
+                    ext.solve_vc(&vc_valid, Duration::MAX),
+                    VerifyOutcome::Valid(_)
+                ),
+                "AUD-024: solve_vc with Duration::MAX must cleanly prove valid VC"
+            );
+
+            // Malformed SMT2 must be rejected as Err (not ignored due to exit-1!)
+            assert!(
+                ext.query_raw(
+                    "(assert (= bogus_undeclared 1))\n(check-sat)\n",
+                    Duration::from_secs(5)
+                )
+                .is_err(),
+                "AUD-024: undeclared symbol SMT2 error must return Err"
+            );
+        }
+    }
 }

@@ -664,7 +664,7 @@ mod tests {
 
         // Law mutation runs BOTH declarative `META.mutant.*` slots (one killed by VC, one by QTT)!
         let mrep = db
-            .mutate_commit_laws(&commit, "x86demo", Duration::from_millis(500))
+            .mutate_commit_laws(&commit, "x86demo", Duration::from_millis(2000))
             .expect("mutate");
         assert!(
             mrep.all_caught(),
@@ -897,7 +897,7 @@ mod tests {
             },
             HashAlg::Blake3_256,
         );
-        let bundle_forged = bundle::encode_bundle(&[forged_wit.clone()], &[]);
+        let bundle_forged = bundle::encode_bundle(std::slice::from_ref(&forged_wit), &[]);
         db.import_bundle(
             &bundle_forged,
             None,

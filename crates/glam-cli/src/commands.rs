@@ -903,28 +903,38 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             })
             .collect();
         println!(
-            "{{\"status\":{},\"project\":{},\"ref\":{},\"killed\":{},\"timed_out\":{},\"survived\":{},\"cached\":{},\"elapsed_ms\":{:.2},\"results\":[{}]}}",
-            json::escape(if rep.all_caught() { "ok" } else { "survived" }),
+            "{{\"status\":{},\"project\":{},\"ref\":{},\"killed\":{},\"timed_out\":{},\"survived\":{},\"panicked\":{},\"cached\":{},\"elapsed_ms\":{:.2},\"results\":[{}]}}",
+            json::escape(if rep.all_caught() {
+                "ok"
+            } else if rep.panicked > 0 {
+                "panicked"
+            } else {
+                "survived"
+            }),
             json::escape(proj),
             json::escape(ref_name),
             rep.killed,
             rep.timed_out,
             rep.survived,
+            rep.panicked,
             rep.cached,
             rep.elapsed_ms,
             items.join(",")
         );
     } else {
         println!(
-            "MUTATE {proj}/{ref_name}: killed={}, timed_out={}, survived={}, cached={} ({:.2} ms)",
-            rep.killed, rep.timed_out, rep.survived, rep.cached, rep.elapsed_ms
+            "MUTATE {proj}/{ref_name}: killed={}, timed_out={}, survived={}, panicked={}, cached={} ({:.2} ms)",
+            rep.killed, rep.timed_out, rep.survived, rep.panicked, rep.cached, rep.elapsed_ms
         );
         for (name, outcome) in &rep.results {
             println!("  - {name:<24} {outcome:?}");
         }
     }
     if !rep.all_caught() {
-        return Err(format!("{} mutant(s) survived!", rep.survived));
+        return Err(format!(
+            "{} mutant(s) survived, {} panicked!",
+            rep.survived, rep.panicked
+        ));
     }
     Ok(())
 }
