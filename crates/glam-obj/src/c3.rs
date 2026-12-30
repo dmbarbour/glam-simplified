@@ -59,13 +59,17 @@ fn linearize_node(
         .ok_or_else(|| ObjError::UnknownSpec(node.spec.clone()))?;
 
     let mut direct_parents = Vec::with_capacity(spec_node.parents.len());
+    let mut seen_direct = HashSet::with_capacity(spec_node.parents.len());
     for edge in &spec_node.parents {
         match edge {
             ParentEdge::Static { spec, edge_map } => {
-                direct_parents.push(MappedSpec {
+                let ms = MappedSpec {
                     spec: spec.clone(),
                     edge_map: node.edge_map.compose(edge_map),
-                });
+                };
+                if seen_direct.insert(ms.clone()) {
+                    direct_parents.push(ms);
+                }
             }
             ParentEdge::LateBound {
                 depth, target_slot, ..

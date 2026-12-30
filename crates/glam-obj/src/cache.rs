@@ -332,6 +332,7 @@ fn check_resolved(
                     // Elaborate minimal local kernel `Env` for this layer's exact footprint.
                     let mut local_env = env_with_data.clone();
 
+                    let mut visited_impls = HashSet::new();
                     // Bind `@prior.<path>` to the preceding layer `layers[idx - 1]` when cooperative.
                     if layer.uses_prior && idx > 0 {
                         let prev = &layers[idx - 1];
@@ -339,6 +340,37 @@ fn check_resolved(
                             |d| matches!(d, ReadDep::PriorImpl { path: bp, .. } if bp == path),
                         );
                         if transparent_prior {
+                            // Unfolding `@prior` exposes lower layers' bodies in `whnf`, so
+                            // seed `local_env` with every lower layer's dependencies (AUD-043b).
+                            for lower in &layers[..idx] {
+                                for ldep in &lower.deps {
+                                    match ldep {
+                                        ReadDep::Interface { path: dp, .. } => {
+                                            if let Some(
+                                                ResolvedSlot::Abstract { contract: ct, .. }
+                                                | ResolvedSlot::Term { contract: ct, .. },
+                                            ) = obj.slots.get(dp)
+                                            {
+                                                let name = dp.to_dotted();
+                                                if local_env.get(&name).is_none() {
+                                                    local_env.insert_opaque(name, ct.clone());
+                                                }
+                                            }
+                                        }
+                                        ReadDep::Impl { path: dp, .. } => {
+                                            insert_impl_dep_transitive(
+                                                obj,
+                                                path,
+                                                dp,
+                                                &mut local_env,
+                                                &mut visited_impls,
+                                            )?;
+                                        }
+                                        ReadDep::PriorInterface { .. }
+                                        | ReadDep::PriorImpl { .. } => {}
+                                    }
+                                }
+                            }
                             let prev_term = elaborate_layers(path, &layers[..idx]);
                             local_env.insert_transparent(
                                 path.prior_symbol(0),
@@ -350,7 +382,6 @@ fn check_resolved(
                         }
                     }
 
-                    let mut visited_impls = HashSet::new();
                     for dep in &layer.deps {
                         match dep {
                             ReadDep::Interface { path: dp, .. } => {
