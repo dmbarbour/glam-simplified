@@ -92,6 +92,43 @@ pub(crate) fn synthesize_object_implicits(
         lowered_abstracts.insert(ap, resolved_ct);
     }
 
+    let insert_pending_impl_deps =
+        |env: &mut Env,
+         deps: &[ReadDep],
+         lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
+         lowered_abstracts: &BTreeMap<SlotPath, Term>| {
+            fn add_impl(
+                dp: &SlotPath,
+                env: &mut Env,
+                lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
+                lowered_abstracts: &BTreeMap<SlotPath, Term>,
+                visited: &mut BTreeSet<SlotPath>,
+            ) {
+                if !visited.insert(dp.clone()) {
+                    return;
+                }
+                if let Some(pt) = lowered_terms.get(dp) {
+                    for l in &pt.layers {
+                        for d in &l.deps {
+                            if let ReadDep::Impl { path: sub, .. } = d {
+                                add_impl(sub, env, lowered_terms, lowered_abstracts, visited);
+                            }
+                        }
+                    }
+                    let body = elaborate_pending_layers(dp, &pt.layers);
+                    env.insert_transparent(dp.to_dotted(), pt.contract.clone(), body);
+                } else if let Some(ct) = lowered_abstracts.get(dp) {
+                    env.insert_opaque(dp.to_dotted(), ct.clone());
+                }
+            }
+            let mut visited = BTreeSet::new();
+            for d in deps {
+                if let ReadDep::Impl { path: dp, .. } = d {
+                    add_impl(dp, env, lowered_terms, lowered_abstracts, &mut visited);
+                }
+            }
+        };
+
     // Pass 1b: Synthesize all term contracts first and refresh `base_env` before Pass 2 bodies (R2-S2-07)!
     let paths: Vec<SlotPath> = lowered_terms.keys().cloned().collect();
     for path in &paths {
@@ -106,7 +143,7 @@ pub(crate) fn synthesize_object_implicits(
             if !needs_ct {
                 continue;
             }
-            let (raw_contract, impl_deps) = {
+            let (raw_contract, deps, impl_deps) = {
                 let l = &lowered_terms[path].layers[idx];
                 let ideps: BTreeSet<SlotPath> = l
                     .deps
@@ -116,11 +153,13 @@ pub(crate) fn synthesize_object_implicits(
                         _ => None,
                     })
                     .collect();
-                (l.contract.clone(), ideps)
+                (l.contract.clone(), l.deps.clone(), ideps)
             };
+            let mut env = base_env.clone();
+            insert_pending_impl_deps(&mut env, &deps, lowered_terms, lowered_abstracts);
             let mut locals = Vec::new();
             let mut synth = SynthCtx {
-                env: &base_env,
+                env: &env,
                 data: lowered_data,
                 structs: lowered_structs,
                 impl_deps: &impl_deps,
@@ -166,9 +205,23 @@ pub(crate) fn synthesize_object_implicits(
         }
     }
 
-    // Pass 2: Synthesize term bodies against the refreshed `base_env`!
-    for path in paths {
+    // Pass 2: Synthesize `:alias` bodies first (refreshing `base_env` so downstream slots see
+    // synthesized alias bodies, R3-S2-08), then synthesize non-alias term bodies with transparent
+    // `ReadDep::Impl` / `ReadDep::PriorImpl` unfolding!
+    let mut ordered_paths: Vec<SlotPath> = Vec::with_capacity(paths.len());
+    for p in &paths {
+        if type_aliases.contains(p) {
+            ordered_paths.push(p.clone());
+        }
+    }
+    for p in paths {
+        if !type_aliases.contains(&p) {
+            ordered_paths.push(p);
+        }
+    }
+    for path in ordered_paths {
         let layer_count = lowered_terms[&path].layers.len();
+        let mut updated_alias = false;
         for idx in 0..layer_count {
             let needs_tm = needs_synthesis(
                 &lowered_terms[&path].layers[idx].term,
@@ -178,10 +231,24 @@ pub(crate) fn synthesize_object_implicits(
             if !needs_tm {
                 continue;
             }
-            let (uses_prior, prev_contract, resolved_contract, raw_term, impl_deps) = {
+            let (
+                uses_prior,
+                prev_contract,
+                prev_body,
+                resolved_contract,
+                raw_term,
+                deps,
+                impl_deps,
+            ) = {
                 let pt = &lowered_terms[&path];
                 let l = &pt.layers[idx];
                 let pc = (l.uses_prior && idx > 0).then(|| pt.layers[idx - 1].contract.clone());
+                let pb = (l.uses_prior
+                    && idx > 0
+                    && l.deps
+                        .iter()
+                        .any(|d| matches!(d, ReadDep::PriorImpl { path: dp, .. } if dp == &path)))
+                .then(|| elaborate_pending_layers(&path, &pt.layers[..idx]));
                 let ideps: BTreeSet<SlotPath> = l
                     .deps
                     .iter()
@@ -190,11 +257,24 @@ pub(crate) fn synthesize_object_implicits(
                         _ => None,
                     })
                     .collect();
-                (l.uses_prior, pc, l.contract.clone(), l.term.clone(), ideps)
+                (
+                    l.uses_prior,
+                    pc,
+                    pb,
+                    l.contract.clone(),
+                    l.term.clone(),
+                    l.deps.clone(),
+                    ideps,
+                )
             };
             let mut env = base_env.clone();
+            insert_pending_impl_deps(&mut env, &deps, lowered_terms, lowered_abstracts);
             if uses_prior && let Some(pc) = prev_contract {
-                env.insert_opaque(path.prior_symbol(0), pc);
+                if let Some(pb) = prev_body {
+                    env.insert_transparent(path.prior_symbol(0), pc, pb);
+                } else {
+                    env.insert_opaque(path.prior_symbol(0), pc);
+                }
             }
 
             let mut locals = Vec::new();
@@ -215,6 +295,7 @@ pub(crate) fn synthesize_object_implicits(
             let pt = lowered_terms.get_mut(&path).unwrap();
             let layer = &mut pt.layers[idx];
             layer.term = resolved_term;
+            updated_alias = true;
             for g in extra_globals {
                 if is_ambient_builtin_global(&g) || g.starts_with('@') {
                     continue;
@@ -236,6 +317,11 @@ pub(crate) fn synthesize_object_implicits(
             if idx + 1 == layer_count {
                 pt.contract = resolved_contract;
             }
+        }
+        if updated_alias && type_aliases.contains(&path) {
+            let pt = &lowered_terms[&path];
+            let body = elaborate_pending_layers(&path, &pt.layers);
+            base_env.insert_transparent(path.to_dotted(), pt.contract.clone(), body);
         }
     }
     Ok(())
@@ -377,7 +463,7 @@ fn build_synth_env(
 
 /// Minimal ambient runtime builtin signatures matching `glam_eval::std_eval_env()`
 /// so `(:auto :array_get $arr $i)` / `(:auto :array_tabulate $n $f)` work seamlessly!
-fn ambient_synth_env() -> Env {
+pub(crate) fn ambient_synth_env() -> Env {
     let mut env = Env::new();
     let u64_ty = Term::u64_ty();
     let u32_ty = Term::u32_ty();
@@ -1163,18 +1249,27 @@ impl<'a> SynthCtx<'a> {
             .iter()
             .any(|t| matches!(t, Term::Global(g) if g == "@infer"));
         if !has_infer {
+            // Synthesize any nested `(:auto ...)` / `:_` / nominal `:proj` inside explicit `type_args` (`R3-S2-09`)!
+            let mut s_ta = Vec::with_capacity(eff_ta.len());
+            for (i, ta) in eff_ta.iter().enumerate() {
+                let exp_pta = info
+                    .params
+                    .get(i)
+                    .map(|(_, pty)| subst_params(pty, &s_ta[..i]));
+                s_ta.push(self.synth_term(locals, ta, exp_pta.as_ref())?);
+            }
             let mut s_fields = Vec::with_capacity(fields.len());
             let ctor: Option<&CtorDecl> = info.ctors.get(ctor_idx);
             for (i, f) in fields.iter().enumerate() {
                 let exp_f = ctor
                     .and_then(|c| c.fields.get(i))
-                    .map(|(_, fty)| subst_params(fty, &eff_ta));
+                    .map(|(_, fty)| subst_params(fty, &s_ta));
                 s_fields.push(self.synth_term(locals, f, exp_f.as_ref())?);
             }
             return Ok(Term::Ctor {
                 data_name: data_name.to_string(),
                 ctor_idx,
-                type_args: eff_ta,
+                type_args: s_ta,
                 fields: s_fields,
             });
         }

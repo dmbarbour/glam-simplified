@@ -2742,4 +2742,564 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r3_s2_cache_access_resolve_infer_printer_and_lattice() {
+        let uri = |h: &SpecHash| format!("@{h}");
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+
+        // ------------------------------------------------------------------
+        // R3-S2-01: `insert_impl_dep_transitive` & `schema_env` MUST override shadowed `base_env` decls!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let mut base_env = Env::new();
+            base_env.insert_transparent("foo", Term::u64_ty(), Term::u64_val(1));
+            let h = insert_tx(
+                &mut store,
+                "(:tx
+                  (:introduce foo : :U64 = 2)
+                  (:introduce a : :U64 = foo)
+                  (:introduce bogus : (:Eq :U64 (:unfold a) 1) = (:refl :U64 1)))",
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &base_env, h).is_err(),
+                "R3-S2-01: shadowed base_env decl `foo = 1` MUST NOT leak through `(:unfold a)` to prove `2 == 1`"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-02: `hash_base_env` must hash `linear_type_params_mask` and `data_digest`
+        // must hash computed `InductiveDecl` metadata (`level`, `mode`, `is_recursive`, `psp`)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let comb_ty = Term::pi(
+                Usage::Zero,
+                Term::Type(0),
+                Term::pi(Usage::One, Term::Var(0), Term::Var(1)),
+            );
+            let mut env_lin = Env::new();
+            env_lin.insert_opaque_linear_poly("comb", comb_ty.clone(), 1);
+            let mut env_unr = Env::new();
+            env_unr.insert_opaque("comb", comb_ty);
+
+            let tok_parent = insert_tx(&mut store, "(:tx (:struct :linear Tok (v : :U64)))");
+            let h = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(tok_parent)],
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("bad"),
+                    ClauseKind::Introduce {
+                        contract: Term::pi(
+                            Usage::One,
+                            Term::DataTy {
+                                name: "Tok".into(),
+                                args: vec![],
+                            },
+                            Term::DataTy {
+                                name: "Tok".into(),
+                                args: vec![],
+                            },
+                        ),
+                        body: SlotBody::term(
+                            Term::lam(
+                                Usage::One,
+                                Term::DataTy {
+                                    name: "Tok".into(),
+                                    args: vec![],
+                                },
+                                Term::app(
+                                    Term::app(
+                                        Term::Global("comb".into()),
+                                        Term::DataTy {
+                                            name: "Tok".into(),
+                                            args: vec![],
+                                        },
+                                    ),
+                                    Term::Var(0),
+                                ),
+                            ),
+                            vec![],
+                        ),
+                    },
+                )],
+            });
+            check_object(&mut store, &mut cache, &env_lin, h.clone())
+                .expect("R3-S2-02a: valid under env_lin");
+            assert!(
+                check_object(&mut store, &mut cache, &env_unr, h).is_err(),
+                "R3-S2-02a: MUST NOT get cache hit under env_unr with linear_type_params_mask = 0"
+            );
+
+            // R3-S2-02b: computed `InductiveDecl.level` changing via `Abstract T : Type 0` -> `Type 1`!
+            let mut base_env = Env::new();
+            base_env.insert_transparent(
+                "ext_box",
+                Term::Type(0),
+                Term::DataTy {
+                    name: "Box".into(),
+                    args: vec![],
+                },
+            );
+            let mut cache2 = CheckCache::new();
+            let p1 = insert_tx(
+                &mut store,
+                "(:tx (:abstract T : (:Type 0)) (:data Box () (Mk ($ ^T))))",
+            );
+            let p2 = insert_tx(
+                &mut store,
+                "(:tx (:abstract T : (:Type 1)) (:data Box () (Mk ($ ^T))))",
+            );
+            let ok_clause = SlotClause::new(
+                SlotPath::single("ok"),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::term(
+                        Term::DataTy {
+                            name: "Box".into(),
+                            args: vec![],
+                        },
+                        vec![],
+                    ),
+                },
+            );
+            let h1 = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(p1)],
+                clauses: vec![ok_clause.clone()],
+            });
+            let h2 = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(p2)],
+                clauses: vec![ok_clause],
+            });
+            check_object(&mut store, &mut cache2, &base_env, h1)
+                .expect("R3-S2-02b: Box.level == 0 should pass");
+            assert!(
+                check_object(&mut store, &mut cache2, &base_env, h2).is_err(),
+                "R3-S2-02b: Box.level == 1 MUST NOT hit cached fact from Box.level == 0"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-03: `@root.` sentinel MUST be rejected in untrusted Static sub-parents & wire envelopes!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let malicious = SpecNode {
+                parents: vec![],
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("leak"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(
+                            Term::Global("@root.secret".into()),
+                            vec![ReadDep::impl_dep(SlotPath::new(["@root", "secret"]))],
+                        ),
+                    },
+                )],
+            };
+            // Wire decode MUST reject `@root` sentinel!
+            let env = malicious.to_envelope(glam_hash::HashAlg::Blake3_256);
+            assert!(
+                SpecNode::from_envelope(&env).is_err(),
+                "R3-S2-03a: unpack_spec_envelope MUST reject `@root` sentinels"
+            );
+            // Even via in-memory SpecStore, static sub-parent MUST NOT honor `@root.`!
+            let mal_h = store.insert(malicious);
+            let host = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx
+                      (:introduce secret : :U64 = 999)
+                      (:extend Sandbox (:add-parent {} (:map (:rule * :forbid) (:rule leak leak)))))",
+                    uri(&mal_h)
+                ),
+            );
+            assert!(
+                resolve_object(&mut store, host).is_err(),
+                "R3-S2-03b: static sub-parent MUST NOT honor `@root.secret` sentinel to bypass EdgeMap firewall"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-04: Raw `Term::Match` in a `SpecNode` MUST NOT bypass `:opaque` access control!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let host_h = insert_tx(
+                &mut store,
+                "(:tx
+                  (:data :opaque Secret () (Mk ($ :U64)))
+                  (:extend Secret (:introduce val : . = (:ctor .Mk 1234))))",
+            );
+            let steal_h = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(host_h)],
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("steal"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(
+                            Term::Match {
+                                scrutinee: Box::new(Term::Global("Secret.val".into())),
+                                ret_ty: Box::new(Term::u64_ty()),
+                                arms: vec![glam_kernel::MatchArm {
+                                    ctor_idx: 0,
+                                    field_count: 1,
+                                    body: Term::Var(0),
+                                }],
+                            },
+                            vec![ReadDep::interface(SlotPath::new(["Secret", "val"]))],
+                        ),
+                    },
+                )],
+            });
+            assert!(
+                check_object(&mut store, &mut cache, &Env::new(), steal_h).is_err(),
+                "R3-S2-04: raw Term::Match in SpecNode MUST NOT bypass `:opaque Secret` access control"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-05: Non-nominal struct containing nominal struct, and nominal struct containing
+        // later-alphabetical nominal struct MUST lower cleanly!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let h1 = insert_tx(
+                &mut store,
+                "(:tx
+                  (:struct :opaque Secret (x : :U64))
+                  (:struct Wrapper (s : ^Secret))
+                  (:introduce wrap : (:-> Secret Wrapper) = (:lam ($s : Secret) (:new Wrapper (s $s)))))",
+            );
+            check_object(&mut store, &mut cache, &Env::new(), h1).expect(
+                "R3-S2-05a: non-nominal struct containing nominal `:opaque` struct must check",
+            );
+
+            let h2 = insert_tx(
+                &mut store,
+                "(:tx
+                  (:struct :opaque Zeta (x : :U64))
+                  (:struct :opaque Alpha (z : ^Zeta)))",
+            );
+            check_object(&mut store, &mut cache, &Env::new(), h2)
+                .expect("R3-S2-05b: nominal struct Alpha referencing later-alphabetical nominal Zeta must check");
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-06: Phase-2 `LateBound` `local_spec` causal `RemoveTree` & diamond resolution!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            // 06a: Sub removed then re-populated -> Derived MUST see `Sub.y = 2` (NOT deleted!)
+            let h1 = insert_tx(
+                &mut store,
+                "(:tx
+                  (:extend Proto
+                    (:extend Sub (:introduce x : :U64 = 1))
+                    (:remove-tree Sub)
+                    (:extend Sub (:introduce y : :U64 = 2)))
+                  (:extend Derived (:add-parent ^Proto)))",
+            );
+            let r1 = resolve_object(&mut store, h1).expect("R3-S2-06a: resolve");
+            assert!(
+                !r1.slots
+                    .contains_key(&SlotPath::new(["Derived", "Sub", "x"])),
+                "R3-S2-06a: removed Sub.x must not appear in Derived"
+            );
+            assert!(
+                r1.slots
+                    .contains_key(&SlotPath::new(["Derived", "Sub", "y"])),
+                "R3-S2-06a: re-introduced Sub.y MUST appear in Derived"
+            );
+
+            // 06b: `(:remove-tree Proto)` then re-populated -> Derived MUST NOT inherit deleted `x`!
+            let h2 = insert_tx(
+                &mut store,
+                "(:tx
+                  (:extend Proto (:introduce x : :U64 = 1))
+                  (:remove-tree Proto)
+                  (:extend Proto (:introduce y : :U64 = 2))
+                  (:extend Derived (:add-parent ^Proto)))",
+            );
+            let r2 = resolve_object(&mut store, h2).expect("R3-S2-06b: resolve");
+            assert!(
+                !r2.slots.contains_key(&SlotPath::new(["Derived", "x"])),
+                "R3-S2-06b: deleted Proto.x MUST NOT resurrect in Derived"
+            );
+            assert!(
+                r2.slots.contains_key(&SlotPath::new(["Derived", "y"])),
+                "R3-S2-06b: re-introduced Proto.y MUST appear in Derived"
+            );
+
+            // 06c: Diamond-resolved `Proto` inherited via `LateBound` `^Proto`!
+            let left = insert_tx(
+                &mut store,
+                "(:tx (:extend Proto (:introduce y : :U64 = 10)))",
+            );
+            let right = insert_tx(
+                &mut store,
+                "(:tx (:extend Proto (:introduce y : :U64 = 20)))",
+            );
+            let join = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx
+                      (:add-parent {})
+                      (:add-parent {})
+                      (:extend Proto (:replace y : :U64 = 30))
+                      (:extend Derived (:add-parent ^Proto)))",
+                    uri(&left),
+                    uri(&right)
+                ),
+            );
+            let r3 = resolve_object(&mut store, join)
+                .expect("R3-S2-06c: diamond-resolved Proto inherited by Derived must succeed");
+            assert!(r3.slots.contains_key(&SlotPath::new(["Derived", "y"])));
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-07: Per-edge `origin_op` in `resolve_sub_prefix_inheritance`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let s1 = insert_tx(
+                &mut store,
+                "(:tx (:extend Inner (:introduce a : :U64 = 1)))",
+            );
+            let s2 = insert_tx(
+                &mut store,
+                "(:tx (:extend Inner (:introduce b : :U64 = 2)))",
+            );
+            let root = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx
+                      (:extend Sub (:add-parent {}))
+                      (:remove-tree Sub.Inner)
+                      (:extend Sub (:add-parent {})))",
+                    uri(&s1),
+                    uri(&s2)
+                ),
+            );
+            let r = resolve_object(&mut store, root)
+                .expect("R3-S2-07: RemoveTree between two Static sub-parents must remove Static1 and keep Static2");
+            assert!(!r.slots.contains_key(&SlotPath::new(["Sub", "Inner", "a"])));
+            assert!(r.slots.contains_key(&SlotPath::new(["Sub", "Inner", "b"])));
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-08 & R3-S2-09: `:alias` body synthesis, `ReadDep::Impl` unfolding in `infer`,
+        // and `!has_infer` `synth_ctor` `type_args` synthesis!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let amb_env = crate::infer::ambient_synth_env();
+            let h_alias = insert_tx(
+                &mut store,
+                "(:tx
+                  (:introduce id : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T) = (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+                  (:alias MyArr = (:Array (:auto id 4) :U64))
+                  (:introduce get0 : (:-> MyArr :U64) = (:lam ($a : MyArr) (:auto :array-get $a 0))))",
+            );
+            check_object(&mut store, &mut cache, &amb_env, h_alias)
+                .expect("R3-S2-08a: synthesized `:alias` body must refresh base_env before Pass 2");
+
+            let h_unfold = insert_tx(
+                &mut store,
+                "(:tx
+                  (:introduce a : :U64 = 10)
+                  (:introduce b : :U64 = (:u64.add.exact (:unfold a) 20 :_)))",
+            );
+            check_object(&mut store, &mut cache, &amb_env, h_unfold).expect(
+                "R3-S2-08b: `(:unfold a)` must unfold transparently during `:_` proof synthesis",
+            );
+
+            let h_ctor = insert_tx(
+                &mut store,
+                "(:tx
+                  (:introduce id : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T) = (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+                  (:data Box ((~n : :U64)) (Mk ($ (:Array ~n :U64))))
+                  (:introduce b : (:Data Box 2) =
+                    (:ctor Box.Mk (:type-args (:auto (:unfold id) 2)) (:auto :array-tabulate 2 (:lam ($i : :U64) $i)))))",
+            );
+            check_object(&mut store, &mut cache, &amb_env, h_ctor).expect(
+                "R3-S2-09: explicit `(:type-args (:auto ...))` in `:ctor` must be synthesized",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-10: `fmt_term` lossless roundtrip for `Global`-scrutinee `Match` and schema `Ctor`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let h1 = insert_tx(
+                &mut store,
+                "(:tx
+                  (:data :opaque Alpha () (A ($ :U64)))
+                  (:data Beta () (B ($ :U64)))
+                  (:introduce b_val : Beta = (:ctor Beta.B 42))
+                  (:introduce read_b : :U64 = (:match b_val Beta :U64 (:arm B ($x) $x))))",
+            );
+            let r1 = check_object(&mut store, &mut cache, &Env::new(), h1).unwrap();
+            let printed1 = print_resolved_object(&r1.resolved);
+            let h1_rt = insert_tx(&mut store, &format!("(:tx\n{printed1}\n)"));
+            let r1_rt = check_object(&mut store, &mut cache, &Env::new(), h1_rt)
+                .expect("R3-S2-10a: printed Global-scrutinee Match must roundtrip cleanly");
+            assert_eq!(
+                r1.resolved.slots[&SlotPath::single("read_b")].impl_hash(),
+                r1_rt.resolved.slots[&SlotPath::single("read_b")].impl_hash(),
+                "R3-S2-10a: read_b ImplHash must be lossless across print/parse roundtrip"
+            );
+
+            let h2 = insert_tx(
+                &mut store,
+                "(:tx
+                  (:data Tag () (One))
+                  (:data Tagged ((~t : ^Tag)) (Mk (~ (:Eq ^Tag ~t (:ctor ^Tag.One))))))",
+            );
+            let r2 = check_object(&mut store, &mut cache, &Env::new(), h2).unwrap();
+            let printed2 = print_resolved_object(&r2.resolved);
+            let h2_rt = insert_tx(&mut store, &format!("(:tx\n{printed2}\n)"));
+            check_object(&mut store, &mut cache, &Env::new(), h2_rt)
+                .expect("R3-S2-10b: printed schema `(:ctor ^Tag.One)` must roundtrip cleanly");
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-11: 7-form conflict lattice (`Default` contract mismatch, symmetric `Abstract` vs `Remove`,
+        // `Introduce` refusing to resolve `Remove`-vs-`Override` diamond)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let bad_def = insert_tx(
+                &mut store,
+                "(:tx (:abstract x : :U64) (:default x : :Bool = 42))",
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, bad_def),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R3-S2-11a: Default with mismatched contract must return OverrideContractMismatch"
+            );
+
+            let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let left_rm = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+            );
+            let right_abs = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:abstract x : :U64))", uri(&base)),
+            );
+            let j_lr = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&left_rm),
+                    uri(&right_abs)
+                ),
+            );
+            let j_rl = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&right_abs),
+                    uri(&left_rm)
+                ),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, j_lr),
+                    Err(ObjError::DiamondConflict { .. })
+                ) && matches!(
+                    resolve_object(&mut store, j_rl),
+                    Err(ObjError::DiamondConflict { .. })
+                ),
+                "R3-S2-11b: Remove vs Abstract diamond MUST fail with DiamondConflict in BOTH C3 orders"
+            );
+
+            let right_ov = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:override x = 2))", uri(&base)),
+            );
+            let bad_join_intro = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}) (:introduce x : :Bool = :true))",
+                    uri(&left_rm),
+                    uri(&right_ov)
+                ),
+            );
+            assert!(
+                resolve_object(&mut store, bad_join_intro).is_err(),
+                "R3-S2-11c: Introduce MUST NOT resolve Remove-vs-Override diamond without Replace"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S2-12: `uses_prior: true` without `ReadDep::Prior*` MUST still hash `path` & `prev_iface`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let h_bar = store.insert(SpecNode {
+                parents: vec![],
+                clauses: vec![
+                    SlotClause::new(
+                        SlotPath::single("bar"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                        },
+                    ),
+                    SlotClause::new(
+                        SlotPath::single("bar"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(Term::Global("@prior.bar".into()), vec![]),
+                            uses_prior: true,
+                        },
+                    ),
+                ],
+            });
+            let h_foo = store.insert(SpecNode {
+                parents: vec![],
+                clauses: vec![
+                    SlotClause::new(
+                        SlotPath::single("foo"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                        },
+                    ),
+                    SlotClause::new(
+                        SlotPath::single("foo"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(Term::Global("@prior.bar".into()), vec![]),
+                            uses_prior: true,
+                        },
+                    ),
+                ],
+            });
+            check_object(&mut store, &mut cache, &Env::new(), h_bar)
+                .expect("R3-S2-12: bar referencing @prior.bar should pass");
+            assert!(
+                check_object(&mut store, &mut cache, &Env::new(), h_foo).is_err(),
+                "R3-S2-12: foo referencing @prior.bar MUST NOT get a cache hit from bar's FactHash"
+            );
+        }
+    }
 }

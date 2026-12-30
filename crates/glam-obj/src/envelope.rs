@@ -80,6 +80,21 @@ pub fn write_slot_path(w: &mut WireWriter, p: &SlotPath) {
     }
 }
 
+fn reject_root_sentinel(s: &str) -> Result<(), ObjError> {
+    if s == "@root"
+        || s.starts_with("@root.")
+        || s.contains(":@root.")
+        || s.contains("|@root.")
+        || s.ends_with(":@root")
+        || s.ends_with("|@root")
+    {
+        return Err(ObjError::EnvelopeDecode(format!(
+            "reserved @root sentinel forbidden in wire envelope: '{s}'"
+        )));
+    }
+    Ok(())
+}
+
 pub fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, ObjError> {
     let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
     let mut segs = Vec::with_capacity(len.min(128));
@@ -88,6 +103,11 @@ pub fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, ObjError> {
         if seg.is_empty() {
             return Err(ObjError::EnvelopeDecode(
                 "SlotPath segment must be non-empty".into(),
+            ));
+        }
+        if seg == "@root" {
+            return Err(ObjError::EnvelopeDecode(
+                "reserved @root segment forbidden in wire SlotPath".into(),
             ));
         }
         segs.push(seg);
@@ -679,7 +699,11 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             0 => Term::Type(r.read_u32().map_err(ObjError::WireDecode)?),
             1 => Term::Prop,
             2 => Term::Var(r.read_u32().map_err(ObjError::WireDecode)? as usize),
-            3 => Term::Global(r.read_str().map_err(ObjError::WireDecode)?),
+            3 => {
+                let g = r.read_str().map_err(ObjError::WireDecode)?;
+                reject_root_sentinel(&g)?;
+                Term::Global(g)
+            }
             4 | 5 | 8 => {
                 let usage = read_usage(r)?;
                 frames.push(TermFrame::Binary {
@@ -777,6 +801,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             }
             34 => {
                 let name = r.read_str().map_err(ObjError::WireDecode)?;
+                reject_root_sentinel(&name)?;
                 let total = r.read_u32().map_err(ObjError::WireDecode)? as usize;
                 if total == 0 {
                     Term::DataTy {
@@ -794,6 +819,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             }
             35 => {
                 let data_name = r.read_str().map_err(ObjError::WireDecode)?;
+                reject_root_sentinel(&data_name)?;
                 let ctor_idx = decode_ctor_idx(r.read_u32().map_err(ObjError::WireDecode)?);
                 let tlen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
                 if tlen > 0 {
@@ -1446,7 +1472,7 @@ fn read_spec_delta_depth(
     let cl_len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
     let mut clauses = Vec::with_capacity(cl_len.min(256));
     for _ in 0..cl_len {
-        clauses.push(read_slot_clause_depth(r, refs, depth + 1)?);
+        clauses.push(read_slot_clause_depth(r, refs, depth)?);
     }
     Ok(SpecDelta {
         add_parents,

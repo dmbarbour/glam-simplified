@@ -2431,12 +2431,118 @@ pub fn print_term(
     print_term_with_data(term, impl_deps, prior_impl_deps, known_slots, &empty_data)
 }
 
-fn print_term_with_data(
+struct PrintLookup<'a> {
+    data: &'a BTreeMap<String, Vec<CtorDecl>>,
+    env: Option<&'a glam_kernel::Env>,
+    own_schema: Option<&'a str>,
+}
+
+fn usage_from_local_name(name: &str) -> Usage {
+    match name.as_bytes().first() {
+        Some(b'~') => Usage::Zero,
+        Some(b'!') => Usage::One,
+        _ => Usage::Many,
+    }
+}
+
+fn infer_match_scrut_data(
+    scrutinee: &Term,
+    locals: &[(String, Option<Term>)],
+    lookup: &PrintLookup<'_>,
+) -> Option<String> {
+    let env = lookup.env?;
+    let k_locals: Vec<(Usage, Term)> = locals
+        .iter()
+        .map(|(n, ty)| (usage_from_local_name(n), ty.clone().unwrap_or(Term::UnitTy)))
+        .collect();
+    let mut sty = glam_kernel::infer_with_locals(env, &k_locals, scrutinee).ok()?;
+    for _ in 0..16 {
+        sty = glam_kernel::whnf(env, &sty, 512).unwrap_or(sty);
+        match sty {
+            Term::BorrowTy(inner) => sty = *inner,
+            Term::DataTy { name, .. } => {
+                let key = if name == "." {
+                    lookup.own_schema.unwrap_or(".")
+                } else {
+                    name.trim_start_matches('^')
+                };
+                if lookup.data.contains_key(key) {
+                    return Some(key.to_string());
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn build_print_env(obj: &ResolvedObject) -> glam_kernel::Env {
+    let mut env = glam_kernel::Env::new();
+    for (p, slot) in &obj.slots {
+        match slot {
+            ResolvedSlot::Abstract { contract, .. } => {
+                env.insert_opaque(p.to_dotted(), contract.clone());
+            }
+            ResolvedSlot::Term {
+                contract, layers, ..
+            } => {
+                if crate::infer::is_type_alias_contract(contract) {
+                    env.insert_transparent(
+                        p.to_dotted(),
+                        contract.clone(),
+                        crate::resolve::elaborate_layers(p, layers),
+                    );
+                } else {
+                    env.insert_opaque(p.to_dotted(), contract.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ind_group = Vec::new();
+    for (p, slot) in &obj.slots {
+        match slot {
+            ResolvedSlot::DataDecl {
+                params,
+                ctors,
+                mode,
+                ..
+            } => {
+                ind_group.push((p.to_dotted(), params.clone(), ctors.clone(), *mode));
+            }
+            ResolvedSlot::StructDecl {
+                fields,
+                is_opaque,
+                mode,
+                ..
+            } if *is_opaque || mode.is_substructural() => {
+                ind_group.push((
+                    p.to_dotted(),
+                    Vec::new(),
+                    vec![CtorDecl {
+                        name: "Mk".to_string(),
+                        fields: fields
+                            .iter()
+                            .map(|(_, ty)| (Usage::Many, ty.clone()))
+                            .collect(),
+                    }],
+                    *mode,
+                ));
+            }
+            _ => {}
+        }
+    }
+    let _ = env.register_inductive_group(ind_group);
+    env
+}
+
+fn print_term_with_lookup(
     term: &Term,
     impl_deps: &BTreeSet<SlotPath>,
     prior_impl_deps: &BTreeSet<SlotPath>,
     known_slots: &BTreeSet<SlotPath>,
-    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+    known_data: &PrintLookup<'_>,
 ) -> String {
     let mut locals = Vec::new();
     let mut out = String::new();
@@ -2450,6 +2556,21 @@ fn print_term_with_data(
         &mut out,
     );
     out
+}
+
+fn print_term_with_data(
+    term: &Term,
+    impl_deps: &BTreeSet<SlotPath>,
+    prior_impl_deps: &BTreeSet<SlotPath>,
+    known_slots: &BTreeSet<SlotPath>,
+    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+) -> String {
+    let lookup = PrintLookup {
+        data: known_data,
+        env: None,
+        own_schema: None,
+    };
+    print_term_with_lookup(term, impl_deps, prior_impl_deps, known_slots, &lookup)
 }
 
 fn sigil_for_usage(u: Usage) -> char {
@@ -2470,7 +2591,7 @@ fn fmt_term(
     impl_deps: &BTreeSet<SlotPath>,
     prior_impl_deps: &BTreeSet<SlotPath>,
     known_slots: &BTreeSet<SlotPath>,
-    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+    known_data: &PrintLookup<'_>,
     out: &mut String,
 ) {
     match term {
@@ -2988,16 +3109,28 @@ fn fmt_term(
             type_args,
             fields,
         } => {
+            // Look up constructor name after stripping schema-relative `^` prefixes / resolving `.` (`R3-S2-10`).
+            let lookup_key = if data_name == "." {
+                known_data.own_schema.unwrap_or(".")
+            } else {
+                data_name.trim_start_matches('^')
+            };
             let cname = known_data
-                .get(data_name)
+                .data
+                .get(lookup_key)
                 .and_then(|cs| cs.get(*ctor_idx))
                 .map(|c| c.name.as_str())
                 .unwrap_or("Ctor");
-            let sp = SlotPath::from_dotted(data_name);
-            if impl_deps.contains(&sp) {
-                out.push_str(&format!("(:ctor (:unfold {data_name}.{cname})"));
+            let ctor_head = if data_name == "." {
+                format!(".{cname}")
             } else {
-                out.push_str(&format!("(:ctor {data_name}.{cname}"));
+                format!("{data_name}.{cname}")
+            };
+            let sp = SlotPath::from_dotted(lookup_key);
+            if impl_deps.contains(&sp) {
+                out.push_str(&format!("(:ctor (:unfold {ctor_head})"));
+            } else {
+                out.push_str(&format!("(:ctor {ctor_head}"));
             }
             if !type_args.is_empty() {
                 out.push_str(" (:type-args");
@@ -3034,31 +3167,45 @@ fn fmt_term(
             ret_ty,
             arms,
         } => {
-            let scrut_data_hint: Option<String> = match &**scrutinee {
-                Term::Ctor { data_name, .. } if known_data.contains_key(data_name) => {
-                    Some(data_name.clone())
+            let scrut_data_hint: Option<String> = infer_match_scrut_data(
+                scrutinee, locals, known_data,
+            )
+            .or_else(|| match &**scrutinee {
+                Term::Ctor { data_name, .. } => {
+                    let key = if data_name == "." {
+                        known_data.own_schema.unwrap_or(".")
+                    } else {
+                        data_name.trim_start_matches('^')
+                    };
+                    known_data.data.contains_key(key).then(|| key.to_string())
                 }
                 Term::Var(idx) => locals
                     .len()
                     .checked_sub(1 + *idx)
                     .and_then(|pos| locals[pos].1.as_ref())
-                    .map(|ty| match ty {
-                        Term::BorrowTy(inner) => inner.as_ref(),
-                        other => other,
+                    .map(|mut ty| {
+                        while let Term::BorrowTy(inner) = ty {
+                            ty = inner.as_ref();
+                        }
+                        ty
                     })
                     .and_then(|ty| match ty {
-                        Term::DataTy { name, .. } | Term::Global(name)
-                            if known_data.contains_key(name) =>
-                        {
-                            Some(name.clone())
+                        Term::DataTy { name, .. } | Term::Global(name) => {
+                            let key = if name == "." {
+                                known_data.own_schema.unwrap_or(".")
+                            } else {
+                                name.trim_start_matches('^')
+                            };
+                            known_data.data.contains_key(key).then(|| key.to_string())
                         }
                         _ => None,
                     }),
                 _ => None,
-            };
+            });
             let inferred_data: String = scrut_data_hint
                 .or_else(|| {
                     known_data
+                        .data
                         .iter()
                         .find(|(_, cs)| {
                             cs.len() == arms.len()
@@ -3071,12 +3218,13 @@ fn fmt_term(
                 })
                 .or_else(|| {
                     known_data
+                        .data
                         .iter()
                         .find(|(_, cs)| cs.len() == arms.len())
                         .map(|(n, _)| n.clone())
                 })
                 .unwrap_or_else(|| "<Data>".to_string());
-            let ctors_opt = known_data.get(inferred_data.as_str());
+            let ctors_opt = known_data.data.get(inferred_data.as_str());
             out.push_str("(:match ");
             fmt_term(
                 scrutinee,
@@ -3338,21 +3486,26 @@ pub fn print_resolved_slot(
     known_slots: &BTreeSet<SlotPath>,
 ) -> String {
     let empty_data = BTreeMap::new();
-    print_resolved_slot_with_data(path, slot, known_slots, &empty_data)
+    let lookup = PrintLookup {
+        data: &empty_data,
+        env: None,
+        own_schema: None,
+    };
+    print_resolved_slot_with_data(path, slot, known_slots, &lookup)
 }
 
 fn print_resolved_slot_with_data(
     path: &SlotPath,
     slot: &ResolvedSlot,
     known_slots: &BTreeSet<SlotPath>,
-    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+    known_data: &PrintLookup<'_>,
 ) -> String {
     let empty = BTreeSet::new();
     match slot {
         ResolvedSlot::Abstract { contract, .. } => format!(
             "(:abstract {} : {})",
             path.to_dotted(),
-            print_term_with_data(contract, &empty, &empty, known_slots, known_data)
+            print_term_with_lookup(contract, &empty, &empty, known_slots, known_data)
         ),
         ResolvedSlot::Term {
             contract, layers, ..
@@ -3372,14 +3525,14 @@ fn print_resolved_slot_with_data(
                         _ => {}
                     }
                 }
-                let contract_s = print_term_with_data(
+                let contract_s = print_term_with_lookup(
                     contract,
                     &impl_deps,
                     &prior_impl_deps,
                     known_slots,
                     known_data,
                 );
-                let body_s = print_term_with_data(
+                let body_s = print_term_with_lookup(
                     &layer.term,
                     &impl_deps,
                     &prior_impl_deps,
@@ -3547,11 +3700,17 @@ fn fmt_term_shifted(
     impl_deps: &BTreeSet<SlotPath>,
     prior_impl_deps: &BTreeSet<SlotPath>,
     known_slots: &BTreeSet<SlotPath>,
-    known_data: &BTreeMap<String, Vec<CtorDecl>>,
+    known_data: &PrintLookup<'_>,
     own_path: &SlotPath,
     depth_carets: &str,
     out: &mut String,
 ) {
+    let own_dotted = own_path.to_dotted();
+    let shifted_lookup = PrintLookup {
+        data: known_data.data,
+        env: known_data.env,
+        own_schema: Some(own_dotted.as_str()),
+    };
     let shifted = relativize_term_for_print(term, own_path, depth_carets);
     fmt_term(
         &shifted,
@@ -3559,7 +3718,7 @@ fn fmt_term_shifted(
         impl_deps,
         prior_impl_deps,
         known_slots,
-        known_data,
+        &shifted_lookup,
         out,
     );
 }
@@ -3590,9 +3749,15 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
             _ => None,
         })
         .collect();
+    let print_env = build_print_env(obj);
+    let lookup = PrintLookup {
+        data: &known_data,
+        env: Some(&print_env),
+        own_schema: None,
+    };
     let mut lines = Vec::new();
     for (p, slot) in &obj.slots {
-        lines.push(print_resolved_slot_with_data(p, slot, &known, &known_data));
+        lines.push(print_resolved_slot_with_data(p, slot, &known, &lookup));
     }
     lines.join("\n")
 }
