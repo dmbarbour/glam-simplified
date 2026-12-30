@@ -346,4 +346,140 @@ mod tests {
             .expect("shifted VC verifies!");
         assert_eq!(rep2.solved_count, 1);
     }
+
+    #[test]
+    fn audit_v1_goalhash_smt_ident_aligned_and_model_soundness() {
+        // AUD-017: Trojan disconnected contradictory assumptions MUST NOT prove Pred::False
+        // or poison VerifyCache under identical GoalHash!
+        let vc_trojan = VerificationCondition::new(
+            "trojan",
+            vec![
+                Pred::eq(SymExpr::Sym("junk".into()), SymExpr::Const(0)),
+                Pred::ne(SymExpr::Sym("junk".into()), SymExpr::Const(0)),
+            ],
+            Pred::False,
+        );
+        let vc_false = VerificationCondition::new("false", vec![], Pred::False);
+        assert_eq!(vc_trojan.goal_hash(), vc_false.goal_hash());
+        let mut cache = VerifyCache::new();
+        let mut set1 = VCSet::new();
+        set1.push(vc_trojan.clone());
+        assert!(
+            verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &set1).is_err(),
+            "AUD-017: BuiltInSymbolicSolver must evaluate only relevant_assumptions matching GoalHash"
+        );
+        let mut set2 = VCSet::new();
+        set2.push(vc_false);
+        assert!(
+            verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &set2).is_err(),
+            "AUD-017: VerifyCache must not be poisoned to prove Pred::False"
+        );
+        // Also verify_counterexample must check only relevant_assumptions (no spurious SECURITY error
+        // on satisfiable disconnected assumption y == 1):
+        let vc_disconn = VerificationCondition::new(
+            "disconn_sat",
+            vec![Pred::eq(SymExpr::Sym("y".into()), SymExpr::Const(1))],
+            Pred::eq(SymExpr::Sym("x".into()), SymExpr::Const(0)),
+        );
+        let bb = bitblast_vc(&vc_disconn, &BitBlastLimits::default()).unwrap();
+        // Model setting all vars to false gives x = 0? Set x = 1:
+        let mut model = vec![false; bb.cnf.num_vars as usize + 1];
+        if let Some(xbits) = bb.sym_bits.get("sym:x") {
+            model[xbits[0] as usize] = true; // x = 1 != 0
+        }
+        bb.verify_counterexample(&vc_disconn, &model)
+            .expect("AUD-017: disconnected assumption y==1 must not reject valid counterexample");
+
+        // AUD-018: smt_ident must be collision-free (`a.b` vs `a_b` vs `a-b`)
+        let vc_alias = VerificationCondition::new(
+            "alias_bug",
+            vec![],
+            Pred::eq(SymExpr::Sym("a.b".into()), SymExpr::Sym("a_b".into())),
+        );
+        let smt = vc_alias.to_smt2_query();
+        assert_eq!(
+            smt.matches("(declare-const ").count(),
+            2,
+            "AUD-018: Sym(\"a.b\") and Sym(\"a_b\") must declare two distinct SMT2 constants:\n{smt}"
+        );
+
+        // AUD-019: Pred::Aligned(e, 0) must NEVER be vacuously true, and non-pow2 must be exact
+        let vc_zero = VerificationCondition::new(
+            "align_zero",
+            vec![],
+            Pred::aligned(SymExpr::Sym("x".into()), 0),
+        );
+        assert!(
+            matches!(
+                BuiltInSymbolicSolver.solve(&vc_zero),
+                VerifyOutcome::Refuted { .. }
+            ),
+            "AUD-019: Aligned(x, 0) must be refuted in BuiltInSymbolicSolver"
+        );
+        assert!(
+            !eval_pred_concrete(
+                &Pred::aligned(SymExpr::Const(0), 0),
+                &Default::default(),
+                &Default::default()
+            ),
+            "AUD-019: Aligned(0, 0) must be false concretely"
+        );
+        assert!(
+            vc_zero.to_smt2_query().contains("(not false)"),
+            "AUD-019: Aligned(x, 0) must emit false in SMT2:\n{}",
+            vc_zero.to_smt2_query()
+        );
+        let vc_nonpow2_assump = VerificationCondition::new(
+            "align_3_exfalso",
+            vec![Pred::aligned(SymExpr::Sym("x".into()), 3)],
+            Pred::eq(SymExpr::Sym("x".into()), SymExpr::Const(1)),
+        );
+        assert!(
+            matches!(
+                bitblast_vc(&vc_nonpow2_assump, &BitBlastLimits::default()),
+                Err(BitBlastError::UnsupportedAlignment(3))
+            ),
+            "AUD-019: non-power-of-two Aligned(x, 3) must fail closed in bitblast (never FALSE_LIT)"
+        );
+        let smt3 = Pred::aligned(SymExpr::Const(1), 3).to_smt2();
+        assert!(
+            smt3.contains("bvurem"),
+            "AUD-019: non-power-of-two Aligned must emit bvurem in SMT2, got {smt3}"
+        );
+        assert!(
+            eval_pred_concrete(
+                &Pred::aligned(SymExpr::Const(9), 3),
+                &Default::default(),
+                &Default::default()
+            ),
+            "AUD-019: 9 % 3 == 0 must be true concretely"
+        );
+        assert!(
+            !eval_pred_concrete(
+                &Pred::aligned(SymExpr::Const(1), 3),
+                &Default::default(),
+                &Default::default()
+            ),
+            "AUD-019: 1 % 3 != 0 must be false concretely"
+        );
+
+        // AUD-029: decode_full_model must not let Sym("reg:r0") overwrite InitReg(0)
+        let vc_ns = VerificationCondition::new(
+            "ns_clash",
+            vec![],
+            Pred::eq(SymExpr::Sym("reg:r0".into()), SymExpr::InitReg(0)),
+        );
+        let bb_ns = bitblast_vc(&vc_ns, &BitBlastLimits::default()).unwrap();
+        let mut model_ns = vec![false; bb_ns.cnf.num_vars as usize + 1];
+        if let Some(sbits) = bb_ns.sym_bits.get("sym:reg:r0") {
+            model_ns[sbits[0] as usize] = true; // sym:reg:r0 = 1, reg:r0 = 0
+        }
+        bb_ns
+            .verify_counterexample(&vc_ns, &model_ns)
+            .expect("AUD-029: sym:reg:r0 must not overwrite reg:r0 in decode_full_model");
+
+        // AUD-030: Unary And/Or must not emit invalid SMT2 `(and p)` / `(or p)`
+        assert_eq!(Pred::And(vec![Pred::True]).to_smt2(), "true");
+        assert_eq!(Pred::Or(vec![Pred::False]).to_smt2(), "false");
+    }
 }

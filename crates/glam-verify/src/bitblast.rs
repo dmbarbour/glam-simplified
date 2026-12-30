@@ -56,6 +56,7 @@ pub enum BitBlastError {
         limit: usize,
     },
     SymbolicMulDisabled,
+    UnsupportedAlignment(u64),
 }
 
 impl std::fmt::Display for BitBlastError {
@@ -72,6 +73,12 @@ impl std::fmt::Display for BitBlastError {
             }
             BitBlastError::SymbolicMulDisabled => {
                 write!(f, "symbolic 64x64 multiplication disabled in bit-blaster")
+            }
+            BitBlastError::UnsupportedAlignment(align) => {
+                write!(
+                    f,
+                    "non-power-of-two alignment {align} requires external SMT escalation"
+                )
             }
         }
     }
@@ -113,9 +120,6 @@ impl BitBlastedVc {
         for (name, bits) in &self.sym_bits {
             let val = decode_bv64(bits, model);
             sym_env.insert(name.clone(), val);
-            if let Some(short) = name.strip_prefix("sym:") {
-                sym_env.insert(short.to_string(), val);
-            }
         }
         let mut mem_env = BTreeMap::new();
         for (mname, reads) in &self.mem_reads {
@@ -136,7 +140,7 @@ impl BitBlastedVc {
         model: &[bool],
     ) -> Result<(), String> {
         let (sym_env, mem_env) = self.decode_full_model(model);
-        for (idx, a) in vc.assumptions.iter().enumerate() {
+        for (idx, a) in vc.relevant_assumptions().iter().enumerate() {
             if !eval_pred_concrete(a, &sym_env, &mem_env) {
                 return Err(format!(
                     "decoded model violates assumption #{idx} ({})",
@@ -725,11 +729,14 @@ impl BitBlaster {
                 Ok(-self.mk_bv_slt(&bb, &ba)?)
             }
             Pred::Aligned(expr, align) => {
-                if *align <= 1 {
+                if *align == 0 {
+                    return Ok(FALSE_LIT);
+                }
+                if *align == 1 {
                     return Ok(TRUE_LIT);
                 }
                 if !align.is_power_of_two() {
-                    return Ok(FALSE_LIT);
+                    return Err(BitBlastError::UnsupportedAlignment(*align));
                 }
                 let ba = self.encode_expr(expr)?;
                 let tz = align.trailing_zeros() as usize;
@@ -996,7 +1003,11 @@ pub fn eval_expr_concrete(
 ) -> u64 {
     match expr {
         SymExpr::Const(c) => *c,
-        SymExpr::Sym(s) => env.get(s).copied().unwrap_or(0),
+        SymExpr::Sym(s) => env
+            .get(&format!("sym:{s}"))
+            .or_else(|| env.get(s))
+            .copied()
+            .unwrap_or(0),
         SymExpr::InitReg(r) => env.get(&format!("reg:r{r}")).copied().unwrap_or(0),
         SymExpr::Param(p) => env.get(&format!("param:{p}")).copied().unwrap_or(0),
         SymExpr::PoolAddr(id) => env.get(&format!("pool:{id}")).copied().unwrap_or(0),
@@ -1092,12 +1103,14 @@ pub fn eval_pred_concrete(
                 <= (eval_expr_concrete(b, env, mem_env) as i64)
         }
         Pred::Aligned(e, align) => {
-            if *align <= 1 {
-                true
-            } else if !align.is_power_of_two() {
+            if *align == 0 {
                 false
-            } else {
+            } else if *align == 1 {
+                true
+            } else if align.is_power_of_two() {
                 eval_expr_concrete(e, env, mem_env) & (*align - 1) == 0
+            } else {
+                eval_expr_concrete(e, env, mem_env) % *align == 0
             }
         }
         Pred::Not(p) => !eval_pred_concrete(p, env, mem_env),
