@@ -52,7 +52,7 @@ Five immutable node kinds + derived memo cache:
   - **Interactive/Tooling Context (`Compose(project, <user>/head)`)**: Used by `view`, `serve`, `shell`, and custom CLI macros (`glam :<macro>`). Selected via `-u`/`--user <SPEC>` > `$GLAM_USER` > default `user`; `<user>/head` is an ordinary versioned object in `$GLAM_HOME` using the dedicated `conf.*` namespace (`conf.cli.<macro>`, `conf.view.*`, `conf.shell.*`), disabled cleanly via `--pure` / `--no-user`.
   - **Uniform Composable Multi-Layer CLI Flavors**: Both `-p <spec>` (assembly layers) and `-u <spec>` (configuration layers) accept the exact same uniform specifier grammar—no separate asymmetric `-e` flag needed:
     1. Local ref: `<project>` or `<project>/<ref>`
-    2. Content hash: `@<64-hex>`, `@<alg>:<hex>`, or `@b3:<hex>`
+    2. Content hash: `@<alg>:<hex>` (explicit algorithm required, e.g. `@blake3-256:<64-hex>`)
     3. Remote ref URL: `http://...` / `https://...` (e.g., `https://.../v1/refs/<proj>/<ref>`)
     4. Local `.glam` file: `./path.glam` or `file:///...`
     5. Inline S-expression: recognized either by leading `(` or explicit `glam:(...)` URI prefix (e.g., `glam -p rv64-app -p mod-align32 -p '(:override app.exit_code = 7u32)' extract`, or `glam -u user -u 'glam:(:override conf.cli.v = "view --src")' :v`)

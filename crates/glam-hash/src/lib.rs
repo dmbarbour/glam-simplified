@@ -20,6 +20,7 @@ pub use wire::{WireReader, WireWriter};
 pub enum HashError {
     InvalidHex,
     InvalidDigestLength { expected: usize, found: usize },
+    MissingHashAlg,
     UnknownHashAlg(u8),
     UnknownHashAlgName(String),
     UnexpectedEof,
@@ -118,6 +119,11 @@ macro_rules! define_hash_type {
 
             pub fn short_hex(&self) -> String {
                 self.0.short_hex()
+            }
+
+            /// Canonical algorithm-tagged URI string (`blake3-256:<64-hex>`).
+            pub fn to_uri_string(&self) -> String {
+                format!("{}:{}", HashAlg::Blake3_256.name(), self.0.to_hex())
             }
 
             pub fn hasher() -> CanonicalHasher {
@@ -356,21 +362,15 @@ mod tests {
         assert_eq!(decoded, parent);
         assert_eq!(decoded.content_hash(), parent.content_hash());
 
-        // URI parsing roundtrip (canonical `<alg>:<hex>`, `blake3:`, `b3:` shorthand, bare hex)
+        // Canonical `<alg>:<hex>` parsing succeeds; bare hex and shorthand aliases are rejected.
         let uri = leaf_h.to_uri_string();
         assert_eq!(ContentHash::parse(&uri).expect("parse uri"), leaf_h);
         assert_eq!(
-            ContentHash::parse(&format!("blake3:{}", leaf_h.to_hex())).expect("parse blake3:"),
-            leaf_h
+            ContentHash::parse(&leaf_h.to_hex()),
+            Err(HashError::MissingHashAlg)
         );
-        assert_eq!(
-            ContentHash::parse(&format!("b3:{}", leaf_h.to_hex())).expect("parse b3:"),
-            leaf_h
-        );
-        assert_eq!(
-            ContentHash::parse(&leaf_h.to_hex()).expect("parse bare hex"),
-            leaf_h
-        );
+        assert!(ContentHash::parse(&format!("b3:{}", leaf_h.to_hex())).is_err());
+        assert!(ContentHash::parse(&format!("blake3:{}", leaf_h.to_hex())).is_err());
 
         // Zero-parse rehash preserves opaque body verbatim while updating refs.
         let synthetic_new_leaf = HashAlg::Blake3_256.hash_bytes(b"migrated-leaf");

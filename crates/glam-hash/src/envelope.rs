@@ -40,7 +40,7 @@ impl HashAlg {
 
     pub fn from_name(name: &str) -> Result<Self, HashError> {
         match name {
-            "blake3-256" | "blake3" | "b3" => Ok(Self::Blake3_256),
+            "blake3-256" => Ok(Self::Blake3_256),
             _ => Err(HashError::UnknownHashAlgName(name.to_string())),
         }
     }
@@ -123,17 +123,13 @@ impl ContentHash {
         format!("{}:{}", self.alg.name(), self.to_hex())
     }
 
-    /// Parse `<alg>:<hex>` or bare 64-char BLAKE3-256 `<hex>`.
+    /// Parse canonical `<alg>:<hex>` (algorithm tag is strictly required, e.g. `blake3-256:<64-hex>`).
     pub fn parse(s: &str) -> Result<Self, HashError> {
         let trimmed = s.trim();
-        if let Some((alg_str, hex_str)) = trimmed.split_once(':') {
-            let alg = HashAlg::from_name(alg_str)?;
-            let bytes = decode_hex_bytes(hex_str)?;
-            Self::new(alg, bytes)
-        } else {
-            let d = Digest::from_hex(trimmed)?;
-            Ok(Self::blake3(d))
-        }
+        let (alg_str, hex_str) = trimmed.split_once(':').ok_or(HashError::MissingHashAlg)?;
+        let alg = HashAlg::from_name(alg_str)?;
+        let bytes = decode_hex_bytes(hex_str)?;
+        Self::new(alg, bytes)
     }
 
     pub fn encode_wire(&self, w: &mut WireWriter) {

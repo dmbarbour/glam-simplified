@@ -3,7 +3,7 @@
 //! Both `-p <spec>` (assembly layers) and `-u <spec>` (configuration layers) accept the exact
 //! same specifier grammar:
 //! 1. Local DB ref: `<project>` or `<project>/<ref>`
-//! 2. Content hash: `@<64-hex>`, `@<alg>:<hex>`, or `@b3:<hex>` (Commit, Spec, or `SpecHash`)
+//! 2. Content hash: `@<alg>:<hex>` (e.g. `@blake3-256:<64-hex>`; Commit, Spec, or `SpecHash`)
 //! 3. Remote URL: `http(s)://<host>/v1/refs/<proj>/<ref>` or `.../v1/cas/<alg>/<hex>`
 //! 4. Local `.glam` file: `./path.glam`, `/abs/path.glam`, or `file:///...`
 //! 5. Inline S-expression: `(...)` or `glam:(...)`
@@ -25,7 +25,7 @@ use crate::http_client::{RemoteRefStatus, fetch_remote_ref, pull_cas_wavefront};
 pub struct ResolvedCliTarget {
     /// Display/cache project label (e.g. `"main"`, `"composite"`).
     pub project_label: String,
-    /// Display ref label (e.g. `"head"`, `"@b3:..."`, `"<composite:...>"`).
+    /// Display ref label (e.g. `"head"`, `"@blake3-256:..."`, `"<composite:...>"`).
     pub ref_label: String,
     /// Root `NodeKind::Spec` CAS hash persisted in `durable.sqlite`.
     pub root_spec_cas: ContentHash,
@@ -93,7 +93,7 @@ fn parse_single_layer(
         });
     }
 
-    // 2. Crypto-agile content hash: `@<hex>`, `@<alg>:<hex>`, `@b3:<hex>`
+    // 2. Crypto-agile content hash: `@<alg>:<hex>` (e.g. `@blake3-256:<64-hex>`)
     if let Some(hash_str) = trimmed.strip_prefix('@') {
         let h = ContentHash::parse(hash_str)
             .map_err(|e| format!("invalid hash specifier '{raw}': {e}"))?;

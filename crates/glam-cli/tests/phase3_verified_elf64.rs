@@ -78,7 +78,10 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     let logic_spec_hash = run_glam(&home, &["query", "spec-hash", "logic/head"])
         .trim()
         .to_string();
-    assert_eq!(logic_spec_hash.len(), 64, "expected 64-hex logic SpecHash");
+    assert!(
+        logic_spec_hash.starts_with("blake3-256:") && logic_spec_hash.len() == 11 + 64,
+        "expected canonical blake3-256:<64-hex> SpecHash: {logic_spec_hash}"
+    );
 
     run_glam(&home, &["project", "new", "elf64"]);
     let add_logic_parent = format!("(:add-parent @{logic_spec_hash})");
@@ -102,7 +105,10 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     let elf64_spec_hash = run_glam(&home, &["query", "spec-hash", "elf64/head"])
         .trim()
         .to_string();
-    assert_eq!(elf64_spec_hash.len(), 64, "expected 64-hex SpecHash");
+    assert!(
+        elf64_spec_hash.starts_with("blake3-256:") && elf64_spec_hash.len() == 11 + 64,
+        "expected canonical blake3-256:<64-hex> SpecHash: {elf64_spec_hash}"
+    );
 
     // =========================================================================
     // 2. Native Linux `x86-64` ELF64 inheriting `@<elf64_spec_hash>`

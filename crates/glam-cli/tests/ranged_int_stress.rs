@@ -64,7 +64,7 @@ fn stress_test_5_ranged_integers_and_fin() {
     let root = workspace_root();
     run_glam(&home, &["init"]);
 
-    // 1. Load `stdlib/logic.glam` and inherit into `ranged` using `@b3:<hex>`
+    // 1. Load `stdlib/logic.glam` and inherit into `ranged` using canonical `@blake3-256:<hex>`
     run_glam(&home, &["project", "new", "std_logic"]);
     run_glam(
         &home,
@@ -87,7 +87,7 @@ fn stress_test_5_ranged_integers_and_fin() {
             "--into",
             "ranged/head",
             "-e",
-            &format!("(:add-parent @b3:{logic_spec})"),
+            &format!("(:add-parent @{logic_spec})"),
             "-m",
             "inherit std/logic",
         ],

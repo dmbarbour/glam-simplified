@@ -20,7 +20,7 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 | `_foo`, `_a.b` | **`prior`** layer of slot at current prefix (`depth = 0`) | Prior C3 / sequential override layer |
 | `^foo`, `^^foo` | **`final`** slot `1, 2, ...` enclosing prefix levels up (`depth = 1, 2, ...`) | Relative lexical depth (1 segment = 1 `^`) |
 | `^_foo`, `^^_foo` | **`prior`** layer `1, 2, ...` enclosing prefix levels up | Relative lexical depth |
-| `@<64-hex>`, `@<alg>:<hex>`, `@b3:<hex>` | Crypto-agile content-addressed `SpecHash` reference (`@b3:...` shorthand for `@blake3-256:...`) | Global content address |
+| `@<alg>:<hex>` | Crypto-agile content-addressed `SpecHash` reference (explicit algorithm required, e.g., `@blake3-256:<64-hex>`) | Global content address |
 | `#x"..."`, `"..."` | Hex `Bytes` literal, UTF-8 `Str` literal | Literals |
 | `42`, `7u32`, `-8i32` | Typed numeric literals (`U64` default, or `u8`/`u16`/`u32`/`u64`/`i8`/`i16`/`i32`/`i64` suffix) | Literals |
 

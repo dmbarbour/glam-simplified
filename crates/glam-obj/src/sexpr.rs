@@ -11,7 +11,7 @@
 //! - `_foo`, `_a`  — `prior` layer of slot at current prefix (`depth = 0`)
 //! - `^foo`, `^^a` — `final` slot `1, 2, ...` prefix levels up (`depth = 1, 2, ...`)
 //! - `^_foo`       — `prior` layer `1, ...` prefix levels up
-//! - `@<64-hex>`, `@<alg>:<hex>`, `@b3:<hex>` — crypto-agile content-addressed `SpecHash`
+//! - `@<alg>:<hex>` — crypto-agile content-addressed `SpecHash` (e.g. `@blake3-256:<64-hex>`)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -3172,17 +3172,18 @@ mod tests {
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let expected =
             SpecHash::from_digest(glam_hash::Digest::from_hex(hex).expect("valid test digest"));
-        let src = format!(
-            "((:add-parent @{hex}) (:add-parent @blake3-256:{hex}) (:add-parent @blake3:{hex}) (:add-parent @b3:{hex}) (:remove-parent @b3:{hex}))"
+        let src = format!("((:add-parent @blake3-256:{hex}) (:remove-parent @blake3-256:{hex}))");
+        let doc = parse_tx_sexpr(&src).expect("parse canonical algorithm-tagged hash");
+        assert_eq!(
+            doc.delta.add_parents,
+            vec![ParentEdge::static_parent(expected)]
         );
-        let doc = parse_tx_sexpr(&src).expect("parse crypto-agile hashes");
-        assert_eq!(doc.delta.add_parents.len(), 4);
-        for edge in &doc.delta.add_parents {
-            assert_eq!(edge, &ParentEdge::static_parent(expected));
-        }
         assert_eq!(doc.delta.remove_parents, vec![expected]);
 
-        // Reject unknown hash algorithm cleanly!
+        // Bare hex, shorthand aliases, and unknown algorithms MUST all be rejected!
+        assert!(parse_tx_sexpr(&format!("(:add-parent @{hex})")).is_err());
+        assert!(parse_tx_sexpr(&format!("(:add-parent @b3:{hex})")).is_err());
+        assert!(parse_tx_sexpr(&format!("(:add-parent @blake3:{hex})")).is_err());
         assert!(parse_tx_sexpr(&format!("(:add-parent @sha999:{hex})")).is_err());
     }
 }

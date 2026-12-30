@@ -1,9 +1,9 @@
 //! Integration tests for Phase 4.5a:
 //! - Top-level `asm.result` default extraction target + `--target <slot>` override
 //! - Dedicated `conf.*` configuration namespace (CLI macros & viewer settings)
-//! - Crypto-agile `@<alg>:<hex>` / `@b3:<hex>` surface spec hashes
+//! - Crypto-agile `@<alg>:<hex>` surface spec hashes (requiring explicit algorithm tag)
 //! - Uniform composable multi-layer `-p` and `-u` CLI specifiers:
-//!   local refs, `@b3:<hex>` / `@blake3-256:<hex>`, inline `(...)` & `glam:(...)`,
+//!   local refs, `@blake3-256:<hex>`, inline `(...)` & `glam:(...)`,
 //!   local `.glam` files, and live HTTP `http://.../v1/refs/<proj>/<ref>` URLs,
 //!   producing anonymous cached C3 composites without mutating any named `refs`.
 
@@ -94,7 +94,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
     run_glam(&home, &["seed-demo"]);
 
     // =========================================================================
-    // 1. Seed pure-glam x86-64 ELF64 using crypto-agile `@b3:<hex>` parent refs!
+    // 1. Seed pure-glam x86-64 ELF64 using canonical `@blake3-256:<hex>` parent refs!
     // =========================================================================
     run_glam(&home, &["project", "new", "logic"]);
     run_glam(
@@ -109,8 +109,37 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
     let logic_sh = run_glam(&home, &["query", "spec-hash", "logic/head"])
         .trim()
         .to_string();
+    assert!(
+        logic_sh.starts_with("blake3-256:"),
+        "spec-hash must include canonical algorithm tag: {logic_sh}"
+    );
+    let logic_bare_hex = logic_sh.strip_prefix("blake3-256:").unwrap();
 
+    // Bare `@<hex>` and shorthand `@b3:<hex>` MUST be rejected in both `tx` and `-p`!
     run_glam(&home, &["project", "new", "elf64"]);
+    run_glam_fail(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "elf64/head",
+            "-e",
+            &format!("(:add-parent @{logic_bare_hex})"),
+        ],
+    );
+    run_glam_fail(
+        &home,
+        &[
+            "tx",
+            "--into",
+            "elf64/head",
+            "-e",
+            &format!("(:add-parent @b3:{logic_bare_hex})"),
+        ],
+    );
+    run_glam_fail(&home, &["-p", &format!("@{logic_bare_hex}"), "check"]);
+    run_glam_fail(&home, &["-p", &format!("@b3:{logic_bare_hex}"), "check"]);
+
     run_glam(
         &home,
         &[
@@ -118,7 +147,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "--into",
             "elf64/head",
             "-e",
-            &format!("(:add-parent @b3:{logic_sh})"),
+            &format!("(:add-parent @{logic_sh})"),
         ],
     );
     run_glam(
@@ -142,7 +171,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "--into",
             "hello_x86/head",
             "-e",
-            &format!("(:add-parent @blake3-256:{elf_sh})"),
+            &format!("(:add-parent @{elf_sh})"),
         ],
     );
     run_glam(
@@ -257,7 +286,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
     );
 
     // =========================================================================
-    // 4. Multi-project C3 diamond composition + cache hit + `@b3:<hash>` + `.glam` file
+    // 4. Multi-project C3 diamond composition + cache hit + `@blake3-256:<hex>` + `.glam` file
     // =========================================================================
     run_glam(&home, &["project", "new", "base"]);
     run_glam(
@@ -283,7 +312,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "mod_add10/head",
             "-e",
             &format!(
-                "(:add-parent @b3:{base_sh}) \
+                "(:add-parent @{base_sh}) \
                  (:override f = (:lam ($x : :U64) (:add.u64 (_f $x) 10)))"
             ),
         ],
@@ -301,7 +330,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "mod_mul2/head",
             "-e",
             &format!(
-                "(:add-parent @b3:{base_sh}) \
+                "(:add-parent @{base_sh}) \
                  (:override f = (:lam ($x : :U64) (:mul.u64 (_f $x) 2)))"
             ),
         ],
@@ -318,7 +347,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "-p",
             "base",
             "-p",
-            &format!("@b3:{mod_add10_sh}"),
+            &format!("@{mod_add10_sh}"),
             "-p",
             "mod_mul2",
             "-p",
@@ -336,7 +365,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "-p",
             "base",
             "-p",
-            &format!("@b3:{mod_add10_sh}"),
+            &format!("@{mod_add10_sh}"),
             "-p",
             "mod_mul2",
             "-p",
@@ -356,7 +385,7 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
             "-p",
             "base",
             "-p",
-            &format!("@b3:{mod_add10_sh}"),
+            &format!("@{mod_add10_sh}"),
             "-p",
             "mod_mul2",
             "-p",

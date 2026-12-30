@@ -1043,16 +1043,17 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             let obj = db
                 .resolve_spec(&resolved.root_spec_cas)
                 .map_err(|e| e.to_string())?;
+            let spec_uri = obj.root_spec.to_uri_string();
             if json_mode {
                 println!(
                     "{{\"project\":{},\"ref\":{},\"commit\":{},\"spec_hash\":{}}}",
                     json::escape(proj),
                     json::escape(ref_name),
                     json::escape(&ch.to_uri_string()),
-                    json::escape(&obj.root_spec.to_string())
+                    json::escape(&spec_uri)
                 );
             } else {
-                println!("{}", obj.root_spec);
+                println!("{spec_uri}");
             }
             Ok(())
         }
@@ -1107,7 +1108,7 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     .map(|ms| {
                         format!(
                             "{{\"spec\":{},\"edge_map\":{}}}",
-                            json::escape(&ms.spec.to_string()),
+                            json::escape(&ms.spec.to_uri_string()),
                             json::escape(&format!("{:?}", ms.edge_map))
                         )
                     })
