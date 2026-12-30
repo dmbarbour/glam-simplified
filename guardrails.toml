@@ -46,9 +46,21 @@ kernel_max_loc = 2500
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
 warn_regression_pct = 15.0
 
-# Heavy proof/type stress tests gated by content-hashed source cones in `results/metrics.sqlite`.
-# `scripts/check.sh` automatically runs any stress test whose cone changed since its last pass
+# Heavy proof/type/external-solver stress tests gated by content-hashed source cones in `results/metrics.sqlite`.
+# `scripts/check.sh` skips compiling these dedicated stress targets during the fast gate and
+# automatically runs any stress test whose cone changed since its last pass
 # (pass `--all-stress` to force all of them; bare `cargo test` always runs everything).
+[[stress_tests]]
+name = "stress_test_external_smt_differential_z3_and_cvc5"
+package = "glam-solver"
+target = "external_smt_differential"
+cone = [
+  "Cargo.toml",
+  "crates/glam-verify/src",
+  "crates/glam-solver/src",
+  "crates/glam-solver/tests/external_smt_differential.rs",
+]
+
 [[stress_tests]]
 name = "stress_test_1_tlv_protocol_and_offline_lrat_pcc"
 package = "glam-cli"

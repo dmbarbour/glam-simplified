@@ -74,7 +74,7 @@ These components are intentionally kept small in Phase 1 and designed as additiv
   - **Unique manifest arrays** (`!arr : MutArray ~n ~T`) support `O(1)` alias-free in-place `set`, scoped read-only `&arr` borrows, and `O(1)` `freeze` to immutable `Array ~n ~T`.
 - **Algebraic bulk combinators (CPU multicore in Phase 1 -> SIMD JIT / GPGPU in Phase 6):**
   - `map`, `reduce` (over `Monoid`), `scan` (Blelloch parallel prefix sum over `Monoid` for `O(log N)` instruction/label offset layout), `gather`, `scatter_reduce` (over `CommutativeMonoid`/`JoinSemilattice`), and `iterate_until` (monotone Knaster-Tarski fixpoint for parallel branch relaxation).
-- **Additive future extensions:** Well-founded `<` recursion, mutual SCC recursion, `segmented_scan`, `radix_sort`, `BitArray`.
+- **Additive future extensions:** Full `O(1)`-stack evaluator TCO + accumulator-passing structural `:rec`, well-founded `<` recursion, mutual SCC recursion, `segmented_scan`, `radix_sort`, `BitArray`.
 
 ### Codata & Lazy Data Thunks
 - **Productive codata via defunctionalized coalgebras:** `CoIter F = ∃ (S : Type). (S × (S -> F S))`. Guarantees observation progress without adding a syntactic guardedness checker to `glam-kernel`, and unboxes cleanly when `IsFlat S`.
