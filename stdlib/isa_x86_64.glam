@@ -49,8 +49,8 @@
           ^logic.pnil)
         (^logic.vcons
           (^logic.vc "x86_abi_align_ge16_pow2" ^logic.pnil
-            (:if (:and (:le.u64 16 ^abi.stack_align)
-                       (:eq.u64 (:and.u64 ^abi.stack_align (:sub.u64 ^abi.stack_align 1)) 0))
+            (:if (:bool.and (:u64.le 16 ^abi.stack_align)
+                       (:u64.eq (:u64.and ^abi.stack_align (:u64.sub.wrap ^abi.stack_align 1)) 0))
               ^logic.true
               ^logic.false))
           ^logic.vnil)))
@@ -60,10 +60,10 @@
       (:lam ((!c : ^X86Cursor) ($n : :U8))
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
-            (:let* (($n64     : :U64 (:cast.u8.u64 $n))
+            (:let* (($n64     : :U64 (:u8.cast.u64 $n))
                     ($new_rsp : ^Expr (^logic.sub (:proj $st rsp) (^logic.const $n64))))
               (:ctor ^X86Cursor.MkX86Cursor
-                (:bytes-push-u8 (:bytes-concat !buf #x"4883ec") $n)
+                (:bytes.push-le.u8 (:bytes.concat !buf #x"4883ec") $n)
                 (:with ^X86State $st
                   (rsp $new_rsp)
                   (open_frames (^logic.add (:proj $st open_frames) (^logic.const 1))))
@@ -77,9 +77,9 @@
       (:lam ((!c : ^X86Cursor) ($n : :U8))
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
-            (:let ($n64 : :U64) (:cast.u8.u64 $n)
+            (:let ($n64 : :U64) (:u8.cast.u64 $n)
               (:ctor ^X86Cursor.MkX86Cursor
-                (:bytes-push-u8 (:bytes-concat !buf #x"4883c4") $n)
+                (:bytes.push-le.u8 (:bytes.concat !buf #x"4883c4") $n)
                 (:with ^X86State $st
                   (rsp (^logic.add (:proj $st rsp) (^logic.const $n64)))
                   (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
@@ -92,7 +92,7 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-concat !buf #x"48892c24")
+              (:bytes.concat !buf #x"48892c24")
               (:with ^X86State $st
                 (mem (^logic.store (:proj $st mem) (:proj $st rsp) (:proj $st rbp))))
               $path
@@ -107,7 +107,7 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-concat !buf #x"488b2c24")
+              (:bytes.concat !buf #x"488b2c24")
               (:with ^X86State $st
                 (rbp (^logic.select (:proj $st mem) (:proj $st rsp))))
               $path
@@ -118,9 +118,9 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-push-u32 (:bytes-concat !buf #x"b8") $imm)
+              (:bytes.push-le.u32 (:bytes.concat !buf #x"b8") $imm)
               (:with ^X86State $st
-                (rax (^logic.const (:cast.u32.u64 $imm))))
+                (rax (^logic.const (:u32.cast.u64 $imm))))
               $path
               $vcs)))))
 
@@ -129,9 +129,9 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-push-u32 (:bytes-concat !buf #x"bf") $imm)
+              (:bytes.push-le.u32 (:bytes.concat !buf #x"bf") $imm)
               (:with ^X86State $st
-                (rdi (^logic.const (:cast.u32.u64 $imm))))
+                (rdi (^logic.const (:u32.cast.u64 $imm))))
               $path
               $vcs)))))
 
@@ -140,7 +140,7 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-push-u64 (:bytes-concat !buf #x"48be") $imm)
+              (:bytes.push-le.u64 (:bytes.concat !buf #x"48be") $imm)
               (:with ^X86State $st
                 (rsi (^logic.const $imm)))
               $path
@@ -151,9 +151,9 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-push-u32 (:bytes-concat !buf #x"ba") $imm)
+              (:bytes.push-le.u32 (:bytes.concat !buf #x"ba") $imm)
               (:with ^X86State $st
-                (rdx (^logic.const (:cast.u32.u64 $imm))))
+                (rdx (^logic.const (:u32.cast.u64 $imm))))
               $path
               $vcs)))))
 
@@ -164,9 +164,9 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-push-u32 (:bytes-concat !buf #x"bd") $imm)
+              (:bytes.push-le.u32 (:bytes.concat !buf #x"bd") $imm)
               (:with ^X86State $st
-                (rbp (^logic.const (:cast.u32.u64 $imm))))
+                (rbp (^logic.const (:u32.cast.u64 $imm))))
               $path
               $vcs)))))
 
@@ -175,7 +175,7 @@
         (:match !c ^X86Cursor ^X86Cursor
           (:arm MkX86Cursor (!buf $st $path $vcs)
             (:ctor ^X86Cursor.MkX86Cursor
-              (:bytes-concat !buf #x"0f05")
+              (:bytes.concat !buf #x"0f05")
               $st
               $path
               (^logic.vcons
@@ -207,7 +207,7 @@
                         (^logic.eq (:proj $st rax) (^logic.const 60)))
                       (^logic.vcons
                         (^logic.vc "L_exit::exit_code_matches" $path
-                          (^logic.eq (:proj $st rdi) (^logic.const (:cast.u32.u64 ^app.exit_code))))
+                          (^logic.eq (:proj $st rdi) (^logic.const (:u32.cast.u64 ^app.exit_code))))
                         $vcs))))))))))
 
     ; Consume linear `X86Cursor` ONCE into finalized `{ bytes, vcs }` artifact+proof bundle!
@@ -224,7 +224,7 @@
         (:let (!c : ^X86Cursor) ^x86.init_cursor
           (:seq (!c : ^X86Cursor)
             ; Aligned prologue saving `rbp` on stack & acquiring 1 linear frame obligation
-            (^x86.sub_rsp_u8 (:cast.u64.u8 ^abi.stack_align))
+            (^x86.sub_rsp_u8 (:u64.cast.u8 ^abi.stack_align))
             (^x86.save_rbp_rsp)
             ; Use `rbp` as scratch inside body (so forgetting `load_rbp_rsp` breaks Hoare proof!)
             (^x86.mov_ebp_u32 0x1234u32)
@@ -232,11 +232,11 @@
             (^x86.mov_eax_u32 1u32)
             (^x86.mov_edi_u32 1u32)
             (^x86.mov_rsi_u64 $msg_vaddr)
-            (^x86.mov_edx_u32 (:cast.u64.u32 (:bytes-len message)))
+            (^x86.mov_edx_u32 (:u64.cast.u32 (:bytes.len message)))
             (^x86.syscall)
             ; Epilogue restoring `rbp` from `mem[rsp]` & releasing linear frame obligation
             (^x86.load_rbp_rsp)
-            (^x86.add_rsp_u8 (:cast.u64.u8 ^abi.stack_align))
+            (^x86.add_rsp_u8 (:u64.cast.u8 ^abi.stack_align))
             ; Linux x86-64 SYS_exit(code=app.exit_code) at typed label `L_exit`
             (^x86.mov_eax_u32 60u32)
             (^x86.mov_edi_u32 exit_code)
@@ -245,8 +245,8 @@
 
     ; Automatic 2-pass layout + single memoized `app.built` feeding BOTH binary AND Hoare proof!
     (:introduce code_len  : :U64 =
-      (:bytes-len (:proj (^x86.finish (emit_prog 0)) bytes)))
-    (:introduce msg_vaddr : :U64 = (:add.u64 ^elf.entry_vaddr code_len))
+      (:bytes.len (:proj (^x86.finish (emit_prog 0)) bytes)))
+    (:introduce msg_vaddr : :U64 = (:u64.add.wrap ^elf.entry_vaddr code_len))
     (:introduce built     : (:Record (bytes :Bytes) (vcs ^VCList)) =
       (^x86.finish (emit_prog msg_vaddr)))
     (:introduce code      : :Bytes = (:proj built bytes))
@@ -269,26 +269,26 @@
 
   ; Fulfill inherited `std/elf64` abstract slots for EM_X86_64 (62)
   (:override elf.e_machine = 62u16)
-  (:override elf.payload   = (:bytes-concat app.code app.message))
+  (:override elf.payload   = (:bytes.concat app.code app.message))
 
   ; Live computed docs & sandboxed HTML view
   (:override META.doc.summary =
-    (:str-concat
+    (:str.concat
       "Verified pure-glam Linux x86-64 ELF64 binary (exit="
-      (:str-from-u64 (:cast.u32.u64 app.exit_code))
+      (:str.from-u64 (:u32.cast.u64 app.exit_code))
       ", stack_align="
-      (:str-from-u64 abi.stack_align)
+      (:str.from-u64 abi.stack_align)
       ", size="
-      (:str-from-u64 elf.total_size)
+      (:str.from-u64 elf.total_size)
       " B)"))
   (:introduce META.doc.tags : :Str = "x86-64,elf64,linux,verified,hoare,typed-vc,pure-glam")
   (:introduce META.view.html : :Str =
-    (:str-concat
+    (:str.concat
       "<section><h2>Pure-glam Linux x86-64 ELF64 (Single-Source VerifiedCursor)</h2><ul>"
       "<li><code>e_machine = 62 (EM_X86_64)</code></li>"
-      "<li><code>abi.stack_align = " (:str-from-u64 abi.stack_align) "</code></li>"
-      "<li><code>app.exit_code = " (:str-from-u64 (:cast.u32.u64 app.exit_code)) "</code></li>"
-      "<li><code>elf.total_size = " (:str-from-u64 elf.total_size) " B</code></li>"
+      "<li><code>abi.stack_align = " (:str.from-u64 abi.stack_align) "</code></li>"
+      "<li><code>app.exit_code = " (:str.from-u64 (:u32.cast.u64 app.exit_code)) "</code></li>"
+      "<li><code>elf.total_size = " (:str.from-u64 elf.total_size) " B</code></li>"
       "</ul></section>"))
 
   (:introduce asm.result : :Dir =

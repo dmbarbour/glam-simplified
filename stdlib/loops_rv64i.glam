@@ -15,65 +15,65 @@
   (:extend rv64
     (:introduce enc_addi : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
       (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
-        (:let ($uimm : :U32) (:and.u32 (:cast.i32.u32 $imm) 0xfffu32)
-          (:or.u32 (:shl.u32 $uimm 20u32)
-            (:or.u32 (:shl.u32 $rs1 15u32)
-              (:or.u32 (:shl.u32 $rd 7u32) 0x13u32))))))
+        (:let ($uimm : :U32) (:u32.and (:i32.cast.u32 $imm) 0xfffu32)
+          (:u32.or (:u32.shl $uimm 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x13u32))))))
 
     (:introduce enc_srli : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
       (:lam (($rd : :U32) ($rs1 : :U32) ($shamt : :U32))
-        (:or.u32 (:shl.u32 (:and.u32 $shamt 0x3fu32) 20u32)
-          (:or.u32 (:shl.u32 $rs1 15u32)
-            (:or.u32 (:shl.u32 5u32 12u32)
-              (:or.u32 (:shl.u32 $rd 7u32) 0x13u32))))))
+        (:u32.or (:u32.shl (:u32.and $shamt 0x3fu32) 20u32)
+          (:u32.or (:u32.shl $rs1 15u32)
+            (:u32.or (:u32.shl 5u32 12u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x13u32))))))
 
     (:introduce enc_add : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
       (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
-        (:or.u32 (:shl.u32 $rs2 20u32)
-          (:or.u32 (:shl.u32 $rs1 15u32)
-            (:or.u32 (:shl.u32 $rd 7u32) 0x33u32)))))
+        (:u32.or (:u32.shl $rs2 20u32)
+          (:u32.or (:u32.shl $rs1 15u32)
+            (:u32.or (:u32.shl $rd 7u32) 0x33u32)))))
 
     (:introduce enc_sub : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
       (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
-        (:or.u32 (:shl.u32 0x20u32 25u32)
-          (:or.u32 (:shl.u32 $rs2 20u32)
-            (:or.u32 (:shl.u32 $rs1 15u32)
-              (:or.u32 (:shl.u32 $rd 7u32) 0x33u32))))))
+        (:u32.or (:u32.shl 0x20u32 25u32)
+          (:u32.or (:u32.shl $rs2 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x33u32))))))
 
     (:introduce enc_sd : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
       (:lam (($rs2 : :U32) ($rs1 : :U32) ($imm : :I32))
-        (:let* (($uimm : :U32 (:and.u32 (:cast.i32.u32 $imm) 0xfffu32))
-                ($hi   : :U32 (:and.u32 (:shr.u32 $uimm 5u32) 0x7fu32))
-                ($lo   : :U32 (:and.u32 $uimm 0x1fu32)))
-          (:or.u32 (:shl.u32 $hi 25u32)
-            (:or.u32 (:shl.u32 $rs2 20u32)
-              (:or.u32 (:shl.u32 $rs1 15u32)
-                (:or.u32 (:shl.u32 3u32 12u32)
-                  (:or.u32 (:shl.u32 $lo 7u32) 0x23u32))))))))
+        (:let* (($uimm : :U32 (:u32.and (:i32.cast.u32 $imm) 0xfffu32))
+                ($hi   : :U32 (:u32.and (:u32.shr $uimm 5u32) 0x7fu32))
+                ($lo   : :U32 (:u32.and $uimm 0x1fu32)))
+          (:u32.or (:u32.shl $hi 25u32)
+            (:u32.or (:u32.shl $rs2 20u32)
+              (:u32.or (:u32.shl $rs1 15u32)
+                (:u32.or (:u32.shl 3u32 12u32)
+                  (:u32.or (:u32.shl $lo 7u32) 0x23u32))))))))
 
     (:introduce enc_ld : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
       (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
-        (:let ($uimm : :U32) (:and.u32 (:cast.i32.u32 $imm) 0xfffu32)
-          (:or.u32 (:shl.u32 $uimm 20u32)
-            (:or.u32 (:shl.u32 $rs1 15u32)
-              (:or.u32 (:shl.u32 3u32 12u32)
-                (:or.u32 (:shl.u32 $rd 7u32) 0x03u32)))))))
+        (:let ($uimm : :U32) (:u32.and (:i32.cast.u32 $imm) 0xfffu32)
+          (:u32.or (:u32.shl $uimm 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl 3u32 12u32)
+                (:u32.or (:u32.shl $rd 7u32) 0x03u32)))))))
 
     ; B-type `bne rs1, rs2, imm13` (funct3 = 1, opcode = 0x63) — supports backward negative offsets!
     (:introduce enc_bne : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
       (:lam (($rs1 : :U32) ($rs2 : :U32) ($imm : :I32))
-        (:let* (($u     : :U32 (:cast.i32.u32 $imm))
-                ($b12   : :U32 (:and.u32 (:shr.u32 $u 12u32) 1u32))
-                ($b10_5 : :U32 (:and.u32 (:shr.u32 $u 5u32) 0x3fu32))
-                ($b4_1  : :U32 (:and.u32 (:shr.u32 $u 1u32) 0xfu32))
-                ($b11   : :U32 (:and.u32 (:shr.u32 $u 11u32) 1u32)))
-          (:or.u32 (:shl.u32 $b12 31u32)
-            (:or.u32 (:shl.u32 $b10_5 25u32)
-              (:or.u32 (:shl.u32 $rs2 20u32)
-                (:or.u32 (:shl.u32 $rs1 15u32)
-                  (:or.u32 (:shl.u32 1u32 12u32)
-                    (:or.u32 (:shl.u32 $b4_1 8u32)
-                      (:or.u32 (:shl.u32 $b11 7u32) 0x63u32))))))))))
+        (:let* (($u     : :U32 (:i32.cast.u32 $imm))
+                ($b12   : :U32 (:u32.and (:u32.shr $u 12u32) 1u32))
+                ($b10_5 : :U32 (:u32.and (:u32.shr $u 5u32) 0x3fu32))
+                ($b4_1  : :U32 (:u32.and (:u32.shr $u 1u32) 0xfu32))
+                ($b11   : :U32 (:u32.and (:u32.shr $u 11u32) 1u32)))
+          (:u32.or (:u32.shl $b12 31u32)
+            (:u32.or (:u32.shl $b10_5 25u32)
+              (:u32.or (:u32.shl $rs2 20u32)
+                (:u32.or (:u32.shl $rs1 15u32)
+                  (:u32.or (:u32.shl 1u32 12u32)
+                    (:u32.or (:u32.shl $b4_1 8u32)
+                      (:u32.or (:u32.shl $b11 7u32) 0x63u32))))))))))
 
     (:introduce enc_ecall : :U32 = 0x00000073u32))
 
@@ -98,15 +98,15 @@
       (:let* (
              ; Phase A: Prologue + initialize 4 source words `[10, 20, 30, 40]` at `sp+32..sp+56`
              ($b0 : :Bytes
-               (:bytes-push-u32
-                 (:bytes-push-u32
-                   (:bytes-push-u32
-                     (:bytes-push-u32
-                       (:bytes-push-u32
-                         (:bytes-push-u32
-                           (:bytes-push-u32
-                             (:bytes-push-u32
-                               (:bytes-push-u32 #x""
+               (:bytes.push-le.u32
+                 (:bytes.push-le.u32
+                   (:bytes.push-le.u32
+                     (:bytes.push-le.u32
+                       (:bytes.push-le.u32
+                         (:bytes.push-le.u32
+                           (:bytes.push-le.u32
+                             (:bytes.push-le.u32
+                               (:bytes.push-le.u32 #x""
                                  (^rv64.enc_addi 2u32 2u32 -64i32))
                                (^rv64.enc_addi 5u32 0u32 10i32))
                              (^rv64.enc_sd 5u32 2u32 32i32))
@@ -118,66 +118,66 @@
                  (^rv64.enc_sd 5u32 2u32 56i32)))
              ; Setup memcpy registers: t1(6) = dst = sp+0, t2(7) = src = sp+32, t3(28) = rem = 4
              ($b1 : :Bytes
-               (:bytes-push-u32
-                 (:bytes-push-u32
-                   (:bytes-push-u32 $b0
+               (:bytes.push-le.u32
+                 (:bytes.push-le.u32
+                   (:bytes.push-le.u32 $b0
                      (^rv64.enc_addi 6u32 2u32 0i32))
                    (^rv64.enc_addi 7u32 2u32 32i32))
-                 (^rv64.enc_addi 28u32 0u32 (:cast.u64.i32 ^loop.word_count))))
+                 (^rv64.enc_addi 28u32 0u32 (:u64.cast.i32 ^loop.word_count))))
              ; Record exact label PC for `L_memcpy_loop`!
-             ($memcpy_loop_pc : :U64 (:bytes-len $b1))
+             ($memcpy_loop_pc : :U64 (:bytes.len $b1))
              ; Loop body: ld t0, 0(src); sd t0, 0(dst); addi src, src, 8; addi dst, dst, 8; addi rem, rem, -1
              ($b2 : :Bytes
-               (:bytes-push-u32
-                 (:bytes-push-u32
-                   (:bytes-push-u32
-                     (:bytes-push-u32
-                       (:bytes-push-u32 $b1
+               (:bytes.push-le.u32
+                 (:bytes.push-le.u32
+                   (:bytes.push-le.u32
+                     (:bytes.push-le.u32
+                       (:bytes.push-le.u32 $b1
                          (^rv64.enc_ld 5u32 7u32 0i32))
                        (^rv64.enc_sd 5u32 6u32 0i32))
                      (^rv64.enc_addi 7u32 7u32 8i32))
                    (^rv64.enc_addi 6u32 6u32 8i32))
                  (^rv64.enc_addi 28u32 28u32 -1i32)))
              ; Dynamic PC-relative label backpatching for `bne t3, x0, (L_memcpy_loop - branch_pc)`!
-             ($memcpy_branch_pc : :U64 (:bytes-len $b2))
-             ($memcpy_off_u64   : :U64 (:add.u64 (:sub.u64 $memcpy_loop_pc $memcpy_branch_pc) ^loop.back_branch_fudge))
-             ($memcpy_off_i32   : :I32 (:cast.u64.i32 $memcpy_off_u64))
+             ($memcpy_branch_pc : :U64 (:bytes.len $b2))
+             ($memcpy_off_u64   : :U64 (:u64.add.wrap (:u64.sub.wrap $memcpy_loop_pc $memcpy_branch_pc) ^loop.back_branch_fudge))
+             ($memcpy_off_i32   : :I32 (:u64.cast.i32 $memcpy_off_u64))
              ($b3 : :Bytes
-               (:bytes-push-u32 $b2 (^rv64.enc_bne 28u32 0u32 $memcpy_off_i32)))
+               (:bytes.push-le.u32 $b2 (^rv64.enc_bne 28u32 0u32 $memcpy_off_i32)))
              ; Setup sum loop over copied `dst`: a0(10) = 0, t1(6) = sp+0, t3(28) = 4
              ($b4 : :Bytes
-               (:bytes-push-u32
-                 (:bytes-push-u32
-                   (:bytes-push-u32 $b3
+               (:bytes.push-le.u32
+                 (:bytes.push-le.u32
+                   (:bytes.push-le.u32 $b3
                      (^rv64.enc_addi 10u32 0u32 0i32))
                    (^rv64.enc_addi 6u32 2u32 0i32))
-                 (^rv64.enc_addi 28u32 0u32 (:cast.u64.i32 ^loop.word_count))))
-             ($sum_loop_pc : :U64 (:bytes-len $b4))
+                 (^rv64.enc_addi 28u32 0u32 (:u64.cast.i32 ^loop.word_count))))
+             ($sum_loop_pc : :U64 (:bytes.len $b4))
              ($b5 : :Bytes
-               (:bytes-push-u32
-                 (:bytes-push-u32
-                   (:bytes-push-u32
-                     (:bytes-push-u32 $b4
+               (:bytes.push-le.u32
+                 (:bytes.push-le.u32
+                   (:bytes.push-le.u32
+                     (:bytes.push-le.u32 $b4
                        (^rv64.enc_ld 5u32 6u32 0i32))
                      (^rv64.enc_add 10u32 10u32 5u32))
                    (^rv64.enc_addi 6u32 6u32 8i32))
                  (^rv64.enc_addi 28u32 28u32 -1i32)))
-             ($sum_branch_pc : :U64 (:bytes-len $b5))
-             ($sum_off_i32   : :I32 (:cast.u64.i32 (:sub.u64 $sum_loop_pc $sum_branch_pc)))
+             ($sum_branch_pc : :U64 (:bytes.len $b5))
+             ($sum_off_i32   : :I32 (:u64.cast.i32 (:u64.sub.wrap $sum_loop_pc $sum_branch_pc)))
              ($b6 : :Bytes
-               (:bytes-push-u32 $b5 (^rv64.enc_bne 28u32 0u32 $sum_off_i32)))
+               (:bytes.push-le.u32 $b5 (^rv64.enc_bne 28u32 0u32 $sum_off_i32)))
              ; Exercise overflow-safe midpoint on `lo = -8`, `hi = -4` (`lo + hi` wraps unsigned 64-bit!)
              ($b7 : :Bytes
-               (:bytes-push-u32
-                 (:bytes-push-u32
-                   (:bytes-push-u32
-                     (:bytes-push-u32
-                       (:bytes-push-u32
-                         (:bytes-push-u32
-                           (:bytes-push-u32
-                             (:bytes-push-u32
-                               (:bytes-push-u32
-                                 (:bytes-push-u32 $b6
+               (:bytes.push-le.u32
+                 (:bytes.push-le.u32
+                   (:bytes.push-le.u32
+                     (:bytes.push-le.u32
+                       (:bytes.push-le.u32
+                         (:bytes.push-le.u32
+                           (:bytes.push-le.u32
+                             (:bytes.push-le.u32
+                               (:bytes.push-le.u32
+                                 (:bytes.push-le.u32 $b6
                                    (^rv64.enc_addi 6u32 0u32 -8i32))
                                  (^rv64.enc_addi 7u32 0u32 -4i32))
                                (^rv64.enc_sub 5u32 7u32 6u32))

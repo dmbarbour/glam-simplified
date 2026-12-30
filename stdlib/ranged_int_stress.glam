@@ -16,13 +16,13 @@
   ; 1. Parameterized Zero-Cost Ranged Integer & `Fin n` Type Aliases
   ; ===========================================================================
   (:alias (RangeU8 (~lo : :U8) (~hi : :U8)) =
-    (:sigma ($v : :U8) (:Eq :Bool (:and (:le.u8 ~lo $v) (:le.u8 $v ~hi)) :true)))
+    (:sigma ($v : :U8) (:Eq :Bool (:bool.and (:u8.le ~lo $v) (:u8.le $v ~hi)) :true)))
 
   (:alias (RangeI32 (~lo : :I32) (~hi : :I32)) =
-    (:sigma ($v : :I32) (:Eq :Bool (:and (:le.i32 ~lo $v) (:le.i32 $v ~hi)) :true)))
+    (:sigma ($v : :I32) (:Eq :Bool (:bool.and (:i32.le ~lo $v) (:i32.le $v ~hi)) :true)))
 
   (:alias (Fin (~n : :U64)) =
-    (:sigma ($i : :U64) (:Eq :Bool (:lt.u64 $i ~n) :true)))
+    (:sigma ($i : :U64) (:Eq :Bool (:u64.lt $i ~n) :true)))
 
   ; Concrete ISA hardware range types
   (:alias Reg5    = (RangeU8 0u8 31u8))
@@ -53,10 +53,10 @@
     ; `(:auto ^range.u8_mk 2u8)` infers `~lo`, `~hi` from expected type AND synthesizes `~pf`!
     (:introduce u8_mk :
       (:pi ((~lo : :U8) (~hi : :U8) ($v : :U8)
-            (~pf : (:Eq :Bool (:and (:le.u8 ~lo $v) (:le.u8 $v ~hi)) :true)))
+            (~pf : (:Eq :Bool (:bool.and (:u8.le ~lo $v) (:u8.le $v ~hi)) :true)))
         (^RangeU8 ~lo ~hi)) =
       (:lam ((~lo : :U8) (~hi : :U8) ($v : :U8)
-             (~pf : (:Eq :Bool (:and (:le.u8 ~lo $v) (:le.u8 $v ~hi)) :true)))
+             (~pf : (:Eq :Bool (:bool.and (:u8.le ~lo $v) (:u8.le $v ~hi)) :true)))
         (:pair $v ~pf : (^RangeU8 ~lo ~hi))))
 
     (:introduce u8_val :
@@ -67,10 +67,10 @@
 
     (:introduce i32_mk :
       (:pi ((~lo : :I32) (~hi : :I32) ($v : :I32)
-            (~pf : (:Eq :Bool (:and (:le.i32 ~lo $v) (:le.i32 $v ~hi)) :true)))
+            (~pf : (:Eq :Bool (:bool.and (:i32.le ~lo $v) (:i32.le $v ~hi)) :true)))
         (^RangeI32 ~lo ~hi)) =
       (:lam ((~lo : :I32) (~hi : :I32) ($v : :I32)
-             (~pf : (:Eq :Bool (:and (:le.i32 ~lo $v) (:le.i32 $v ~hi)) :true)))
+             (~pf : (:Eq :Bool (:bool.and (:i32.le ~lo $v) (:i32.le $v ~hi)) :true)))
         (:pair $v ~pf : (^RangeI32 ~lo ~hi))))
 
     (:introduce i32_val :
@@ -81,9 +81,9 @@
 
   (:extend fin
     (:introduce mk :
-      (:pi ((~n : :U64) ($i : :U64) (~pf : (:Eq :Bool (:lt.u64 $i ~n) :true)))
+      (:pi ((~n : :U64) ($i : :U64) (~pf : (:Eq :Bool (:u64.lt $i ~n) :true)))
         (^Fin ~n)) =
-      (:lam ((~n : :U64) ($i : :U64) (~pf : (:Eq :Bool (:lt.u64 $i ~n) :true)))
+      (:lam ((~n : :U64) ($i : :U64) (~pf : (:Eq :Bool (:u64.lt $i ~n) :true)))
         (:pair $i ~pf : (^Fin ~n))))
 
     (:introduce val :
@@ -101,8 +101,8 @@
     ; Proof-carrying symbolic index shift: `(n + 1)` vs `(1 + n)` via kernel Abelian `def_eq`!
     (:introduce cast_comm :
       (:pi ((~a : :U64) (~b : :U64))
-        (:-> ($ (^Fin (:add.u64 ~a ~b))) (^Fin (:add.u64 ~b ~a)))) =
-      (:lam ((~a : :U64) (~b : :U64) ($f : (^Fin (:add.u64 ~a ~b))))
+        (:-> ($ (^Fin (:u64.add.wrap ~a ~b))) (^Fin (:u64.add.wrap ~b ~a)))) =
+      (:lam ((~a : :U64) (~b : :U64) ($f : (^Fin (:u64.add.wrap ~a ~b))))
         $f)))
 
   ; ===========================================================================
@@ -122,14 +122,14 @@
     ; Type-safe I-type encoder: impossible to pass out-of-range register or 12-bit immediate!
     (:introduce encode_itype : (:-> ($ ^ITypeInsn) :U32) =
       (:lam ($insn : ^ITypeInsn)
-        (:let* (($rd_u32  : :U32 (:cast.u8.u32 (:auto ^range.u8_val (:proj $insn rd))))
-                ($rs1_u32 : :U32 (:cast.u8.u32 (:auto ^range.u8_val (:proj $insn rs1))))
-                ($f3_u32  : :U32 (:cast.u8.u32 (:auto ^range.u8_val (:proj $insn funct3))))
-                ($imm_u32 : :U32 (:and.u32 (:cast.i32.u32 (:auto ^range.i32_val (:proj $insn imm))) 0xfffu32)))
-          (:or.u32
-            (:or.u32
-              (:or.u32 (:shl.u32 $imm_u32 imm_shift) (:shl.u32 $rs1_u32 15u32))
-              (:or.u32 (:shl.u32 $f3_u32 12u32) (:shl.u32 $rd_u32 7u32)))
+        (:let* (($rd_u32  : :U32 (:u8.cast.u32 (:auto ^range.u8_val (:proj $insn rd))))
+                ($rs1_u32 : :U32 (:u8.cast.u32 (:auto ^range.u8_val (:proj $insn rs1))))
+                ($f3_u32  : :U32 (:u8.cast.u32 (:auto ^range.u8_val (:proj $insn funct3))))
+                ($imm_u32 : :U32 (:u32.and (:i32.cast.u32 (:auto ^range.i32_val (:proj $insn imm))) 0xfffu32)))
+          (:u32.or
+            (:u32.or
+              (:u32.or (:u32.shl $imm_u32 imm_shift) (:u32.shl $rs1_u32 15u32))
+              (:u32.or (:u32.shl $f3_u32 12u32) (:u32.shl $rd_u32 7u32)))
             0x13u32))))
 
     ; `addi sp, sp, -16` => 0xff01_0113
@@ -164,9 +164,9 @@
     (:introduce prog_lut : (:Array 4 :U32) =
       (:array_tabulate :U32 4
         (:lam ($i : :U64)
-          (:if (:eq.u64 $i 0) word_alloc_frame
-            (:if (:eq.u64 $i 1) word_max_imm
-              (:if (:eq.u64 $i 2) word_min_imm
+          (:if (:u64.eq $i 0) word_alloc_frame
+            (:if (:u64.eq $i 1) word_max_imm
+              (:if (:u64.eq $i 2) word_min_imm
                 0x0000_0013u32))))))
 
     (:introduce idx_0 : (^Fin 4) = (:auto ^fin.mk 0))
@@ -183,13 +183,13 @@
     (:introduce META.proof.ranged_codec : ^VCList =
       (^logic.vcons
         (^logic.vc "ranged_addi_sp_neg16_exact" ^logic.pnil
-          (^logic.eq (^logic.const (:cast.u32.u64 lut_word_0)) (^logic.const 0xff01_0113)))
+          (^logic.eq (^logic.const (:u32.cast.u64 lut_word_0)) (^logic.const 0xff01_0113)))
         (^logic.vcons
           (^logic.vc "ranged_addi_max_imm2047_exact" ^logic.pnil
-            (^logic.eq (^logic.const (:cast.u32.u64 lut_word_1)) (^logic.const 0x7ff5_8513)))
+            (^logic.eq (^logic.const (:u32.cast.u64 lut_word_1)) (^logic.const 0x7ff5_8513)))
           (^logic.vcons
             (^logic.vc "ranged_addi_min_imm_neg2048_exact" ^logic.pnil
-              (^logic.eq (^logic.const (:cast.u32.u64 lut_word_2)) (^logic.const 0x8000_0f93)))
+              (^logic.eq (^logic.const (:u32.cast.u64 lut_word_2)) (^logic.const 0x8000_0f93)))
             ^logic.vnil))))
 
     ; =========================================================================

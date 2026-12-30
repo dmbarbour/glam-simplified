@@ -2,7 +2,7 @@
 //! and lossless canonical printer (`docs/AuthoringAndSpecs.md`).
 //!
 //! Context-free sigil grammar:
-//! - `:name`       — reserved builtin keyword, core type, or `PrimOp` (`:lam`, `:let`, `:U64`, `:add.u64`, `:with`, ...)
+//! - `:name`       — reserved builtin keyword, core type, or `PrimOp` (`:lam`, `:let`, `:U64`, `:u64.add.wrap`, `:with`, ...)
 //! - `$name`       — local variable, unrestricted `ω` (`Usage::Many`), **shadowing forbidden**
 //! - `!name`       — local variable, linear `1` (`Usage::One`), **shadowing allowed** (cursor rebinding!)
 //! - `~name`       — local variable, erased `0` (`Usage::Zero`), **shadowing forbidden**
@@ -13,11 +13,11 @@
 //! - `^_foo`       — `prior` layer `1, ...` prefix levels up
 //! - `@<alg>:<hex>` — crypto-agile content-addressed `SpecHash` (e.g. `@blake3-256:<64-hex>`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use glam_hash::SpecHash;
-use glam_kernel::{CtorDecl, IntKind, PrimOp, Term, Usage};
+use glam_kernel::{ArithOp, CtorDecl, IntKind, PrimOp, Term, Usage};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
 use crate::resolve::{ResolvedObject, ResolvedSlot, is_ambient_builtin_global};
@@ -169,57 +169,69 @@ impl<'a> Lexer<'a> {
     }
 
     fn parse_one(&mut self) -> Result<Sexpr, SexprError> {
-        self.skip_ws_and_comments();
-        let (line, col) = (self.line, self.col);
-        let Some(b) = self.peek() else {
-            return Err(SexprError::new("unexpected EOF", line, col));
-        };
-        match b {
-            b'(' => {
-                self.bump();
-                let mut items = Vec::new();
-                loop {
-                    self.skip_ws_and_comments();
-                    match self.peek() {
-                        Some(b')') => {
-                            self.bump();
-                            return Ok(Sexpr::List(items));
-                        }
-                        None => {
-                            return Err(SexprError::new("unterminated '('", line, col));
-                        }
-                        _ => items.push(self.parse_one()?),
+        let mut stack: Vec<(Vec<Sexpr>, usize, usize)> = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            let (line, col) = (self.line, self.col);
+            let Some(b) = self.peek() else {
+                return match stack.pop() {
+                    Some((_, open_line, open_col)) => {
+                        Err(SexprError::new("unterminated '('", open_line, open_col))
                     }
-                }
-            }
-            b')' => Err(SexprError::new("unexpected ')'", line, col)),
-            b'"' => Ok(Sexpr::Str(self.parse_string()?)),
-            b'#' if self.bytes.get(self.pos + 1) == Some(&b'x')
-                && self.bytes.get(self.pos + 2) == Some(&b'"') =>
-            {
-                self.bump();
-                self.bump();
-                let hex = self.parse_string()?;
-                let clean: String = hex
-                    .chars()
-                    .filter(|c| !c.is_whitespace() && *c != '_')
-                    .collect();
-                let bytes = glam_hash::decode_hex_bytes(&clean).map_err(|_| {
-                    SexprError::new(format!("invalid hex bytes '{hex}'"), line, col)
-                })?;
-                Ok(Sexpr::Bytes(bytes))
-            }
-            _ => {
-                let start = self.pos;
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_whitespace() || c == b'(' || c == b')' || c == b';' || c == b'"' {
-                        break;
-                    }
+                    None => Err(SexprError::new("unexpected EOF", line, col)),
+                };
+            };
+            let node = match b {
+                b'(' => {
                     self.bump();
+                    stack.push((Vec::new(), line, col));
+                    continue;
                 }
-                let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| SexprError::new("invalid UTF-8 atom", line, col))?;
-                Ok(Sexpr::Atom(s.to_string()))
+                b')' => {
+                    self.bump();
+                    let Some((items, _, _)) = stack.pop() else {
+                        return Err(SexprError::new("unexpected ')'", line, col));
+                    };
+                    Sexpr::List(items)
+                }
+                b'"' => Sexpr::Str(self.parse_string()?),
+                b'#' if self.bytes.get(self.pos + 1) == Some(&b'x')
+                    && self.bytes.get(self.pos + 2) == Some(&b'"') =>
+                {
+                    self.bump();
+                    self.bump();
+                    let hex = self.parse_string()?;
+                    let clean: String = hex
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && *c != '_')
+                        .collect();
+                    let bytes = glam_hash::decode_hex_bytes(&clean).map_err(|_| {
+                        SexprError::new(format!("invalid hex bytes '{hex}'"), line, col)
+                    })?;
+                    Sexpr::Bytes(bytes)
+                }
+                _ => {
+                    let start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_whitespace()
+                            || c == b'('
+                            || c == b')'
+                            || c == b';'
+                            || c == b'"'
+                        {
+                            break;
+                        }
+                        self.bump();
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| SexprError::new("invalid UTF-8 atom", line, col))?;
+                    Sexpr::Atom(s.to_string())
+                }
+            };
+            if let Some((parent, _, _)) = stack.last_mut() {
+                parent.push(node);
+            } else {
+                return Ok(node);
             }
         }
     }
@@ -421,6 +433,10 @@ fn map_ambient_builtin(kw: &str) -> Option<&'static str> {
 struct ElabCtx {
     /// Stack of `(usage, full_sigil_name)` local binders.
     locals: Vec<(Usage, String)>,
+    /// `O(1)` lookup from full sigil name (e.g. `"$x"`, `"!c"`) to stack positions.
+    by_name: HashMap<String, Vec<usize>>,
+    /// `O(1)` active count per bare stem (e.g. `"x"`) to reject cross-sigil shadowing.
+    stem_counts: HashMap<String, usize>,
     /// `(is_prior, depth, path) -> is_impl` (upgradable from `false` Interface to `true` Impl).
     deps: BTreeMap<(bool, usize, SlotPath), bool>,
 }
@@ -428,25 +444,39 @@ struct ElabCtx {
 impl ElabCtx {
     fn push_local(&mut self, mult: Usage, name: String) -> Result<(), SexprError> {
         // Reject shadowing for non-linear (`ω` / `0`) local variables; allow shadowing ONLY for `!` (`1`)!
-        if mult != Usage::One && self.locals.iter().any(|(_, n)| n == &name) {
-            return Err(SexprError::elab(format!(
-                "local variable '{name}' shadows an existing binding; only linear `!` variables may shadow"
-            )));
+        if mult != Usage::One {
+            if self.by_name.get(&name).is_some_and(|v| !v.is_empty()) {
+                return Err(SexprError::elab(format!(
+                    "local variable '{name}' shadows an existing binding; only linear `!` variables may shadow"
+                )));
+            }
+            // Also disallow shadowing an active binding with the same bare stem under a different sigil
+            // (e.g. binding `$x` when `!x` is in scope) unless both are linear `!`.
+            let stem = &name[1..];
+            if self.stem_counts.get(stem).copied().unwrap_or(0) > 0 {
+                return Err(SexprError::elab(format!(
+                    "local variable '{name}' collides with outer local stem '{stem}'"
+                )));
+            }
         }
-        // Also disallow shadowing an active binding with the same bare stem under a different sigil
-        // (e.g. binding `$x` when `!x` is in scope) unless both are linear `!`.
-        let stem = &name[1..];
-        if mult != Usage::One && self.locals.iter().any(|(_, n)| &n[1..] == stem) {
-            return Err(SexprError::elab(format!(
-                "local variable '{name}' collides with outer local stem '{stem}'"
-            )));
-        }
+        let pos = self.locals.len();
+        let stem = name[1..].to_string();
+        self.by_name.entry(name.clone()).or_default().push(pos);
+        *self.stem_counts.entry(stem).or_insert(0) += 1;
         self.locals.push((mult, name));
         Ok(())
     }
 
     fn pop_local(&mut self) {
-        self.locals.pop();
+        if let Some((_, name)) = self.locals.pop() {
+            if let Some(positions) = self.by_name.get_mut(&name) {
+                positions.pop();
+            }
+            let stem = &name[1..];
+            if let Some(cnt) = self.stem_counts.get_mut(stem) {
+                *cnt -= 1;
+            }
+        }
     }
 
     fn record_dep(&mut self, is_prior: bool, depth: usize, path: SlotPath, is_impl: bool) {
@@ -471,7 +501,8 @@ impl ElabCtx {
     }
 
     fn lookup_local(&self, name: &str) -> Option<usize> {
-        self.locals.iter().rev().position(|(_, n)| n == name)
+        let pos = *self.by_name.get(name)?.last()?;
+        Some(self.locals.len() - 1 - pos)
     }
 
     fn elab_term(&mut self, s: &Sexpr) -> Result<Term, SexprError> {
@@ -1048,9 +1079,9 @@ impl ElabCtx {
                         body: Box::new(body),
                     });
                 }
-                "str-concat" => {
+                "str.concat" => {
                     if items.len() < 3 {
-                        return Err(SexprError::elab("`:str-concat` requires >= 2 args"));
+                        return Err(SexprError::elab("`:str.concat` requires >= 2 args"));
                     }
                     let mut acc = self.elab_term(&items[1])?;
                     for next in &items[2..] {
@@ -1059,9 +1090,9 @@ impl ElabCtx {
                     }
                     return Ok(acc);
                 }
-                "bytes-concat" => {
+                "bytes.concat" => {
                     if items.len() < 3 {
-                        return Err(SexprError::elab("`:bytes-concat` requires >= 2 args"));
+                        return Err(SexprError::elab("`:bytes.concat` requires >= 2 args"));
                     }
                     let mut acc = self.elab_term(&items[1])?;
                     for next in &items[2..] {
@@ -1482,22 +1513,37 @@ fn parse_prefix_pattern(s: &Sexpr) -> Result<Vec<String>, SexprError> {
 
 type TypedFieldsWithDeps = (Vec<(Usage, Term)>, Vec<ReadDep>);
 
-fn parse_data_params(s: &Sexpr) -> Result<TypedFieldsWithDeps, SexprError> {
+type DataParamsWithBinders = (Vec<(Usage, Term)>, Vec<(Usage, String)>, Vec<ReadDep>);
+
+fn parse_data_params_with_binders(s: &Sexpr) -> Result<DataParamsWithBinders, SexprError> {
     let Sexpr::List(param_items) = s else {
         return Err(SexprError::elab("`:data` parameters must be a list"));
     };
     let mut ctx = ElabCtx::default();
     let mut params = Vec::with_capacity(param_items.len());
+    let mut binders = Vec::with_capacity(param_items.len());
     for p in param_items {
         let (m, pname, pty) = ctx.parse_typed_binder(p)?;
-        ctx.push_local(m, pname)?;
+        ctx.push_local(m, pname.clone())?;
         params.push((m, pty));
+        binders.push((m, pname));
     }
-    Ok((params, ctx.into_read_deps()))
+    Ok((params, binders, ctx.into_read_deps()))
 }
 
-fn parse_ctor_field_list(items: &[Sexpr]) -> Result<TypedFieldsWithDeps, SexprError> {
+fn parse_data_params(s: &Sexpr) -> Result<TypedFieldsWithDeps, SexprError> {
+    let (params, _, deps) = parse_data_params_with_binders(s)?;
+    Ok((params, deps))
+}
+
+fn parse_ctor_field_list_in_scope(
+    items: &[Sexpr],
+    param_binders: &[(Usage, String)],
+) -> Result<TypedFieldsWithDeps, SexprError> {
     let mut ctx = ElabCtx::default();
+    for (m, pname) in param_binders {
+        ctx.push_local(*m, pname.clone())?;
+    }
     let mut fields = Vec::with_capacity(items.len());
     for f in items {
         let (fm, fty) = match f {
@@ -1513,6 +1559,10 @@ fn parse_ctor_field_list(items: &[Sexpr]) -> Result<TypedFieldsWithDeps, SexprEr
         fields.push((fm, fty));
     }
     Ok((fields, ctx.into_read_deps()))
+}
+
+fn parse_ctor_field_list(items: &[Sexpr]) -> Result<TypedFieldsWithDeps, SexprError> {
+    parse_ctor_field_list_in_scope(items, &[])
 }
 
 fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
@@ -1659,7 +1709,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
             let param_sexpr = rest
                 .first()
                 .ok_or_else(|| SexprError::elab("`:data` expects parameter list `(...)`"))?;
-            let (params, pdeps) = parse_data_params(param_sexpr)?;
+            let (params, param_binders, pdeps) = parse_data_params_with_binders(param_sexpr)?;
             let mut sub = SpecDelta::default();
             sub.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
@@ -1680,7 +1730,7 @@ fn parse_slot_clause(parts: &[Sexpr]) -> Result<SlotClause, SexprError> {
                         .ok_or_else(|| SexprError::elab("empty constructor"))?,
                     "constructor name",
                 )?;
-                let (fields, fdeps) = parse_ctor_field_list(&cparts[1..])?;
+                let (fields, fdeps) = parse_ctor_field_list_in_scope(&cparts[1..], &param_binders)?;
                 sub.clauses.push(SlotClause::new(
                     SlotPath::single(cname),
                     ClauseKind::Introduce {
@@ -2888,36 +2938,52 @@ fn try_parse_int_atom(a: &str) -> Option<Term> {
     None
 }
 
+fn parse_arith_op(s: &str) -> Option<ArithOp> {
+    match s {
+        "add" => Some(ArithOp::Add),
+        "sub" => Some(ArithOp::Sub),
+        "mul" => Some(ArithOp::Mul),
+        "div" => Some(ArithOp::Div),
+        "rem" => Some(ArithOp::Rem),
+        _ => None,
+    }
+}
+
 fn try_parse_prim_op(name: &str) -> Option<PrimOp> {
     match name {
-        "not" | "bool-not" => return Some(PrimOp::BoolNot),
-        "and" | "bool-and" => return Some(PrimOp::BoolAnd),
-        "or" | "bool-or" => return Some(PrimOp::BoolOr),
-        "str-from-u64" => return Some(PrimOp::StrFromU64),
-        "bytes-len" => return Some(PrimOp::BytesLen),
+        "bool.not" => return Some(PrimOp::BoolNot),
+        "bool.and" => return Some(PrimOp::BoolAnd),
+        "bool.or" => return Some(PrimOp::BoolOr),
+        "str.from-u64" => return Some(PrimOp::StrFromU64),
+        "bytes.len" => return Some(PrimOp::BytesLen),
         _ => {}
     }
-    if let Some(rest) = name
-        .strip_prefix("bytes-push-")
-        .or_else(|| name.strip_prefix("bytes-push-le."))
+    if let Some(rest) = name.strip_prefix("bytes.push-le.")
         && let Some(k) = parse_int_kind_lower(rest)
     {
         return Some(PrimOp::BytesPushLe(k));
     }
-    if let Some(rest) = name.strip_prefix("cast.")
-        && let Some((f, t)) = rest.split_once('.')
-        && let (Some(from), Some(to)) = (parse_int_kind_lower(f), parse_int_kind_lower(t))
-    {
-        return Some(PrimOp::IntCast { from, to });
+    let (head, rest) = name.split_once('.')?;
+    let k = parse_int_kind_lower(head)?;
+    if let Some((op_s, mode_s)) = rest.split_once('.') {
+        if op_s == "cast" {
+            let to = parse_int_kind_lower(mode_s)?;
+            return Some(PrimOp::IntCast { from: k, to });
+        }
+        return match (op_s, mode_s) {
+            ("add", "wrap") => Some(PrimOp::IntAddWrap(k)),
+            ("sub", "wrap") => Some(PrimOp::IntSubWrap(k)),
+            ("mul", "wrap") => Some(PrimOp::IntMulWrap(k)),
+            ("add", "carry") => Some(PrimOp::IntAddCarry(k)),
+            ("sub", "borrow") => Some(PrimOp::IntSubBorrow(k)),
+            ("mul", "wide") => Some(PrimOp::IntMulWide(k)),
+            (a, "ok") => Some(PrimOp::IntArithOk(k, parse_arith_op(a)?)),
+            (a, "exact") => Some(PrimOp::IntExact(k, parse_arith_op(a)?)),
+            (a, "opt") => Some(PrimOp::IntOpt(k, parse_arith_op(a)?)),
+            _ => None,
+        };
     }
-    let (op_name, kind_s) = name.split_once('.')?;
-    let k = parse_int_kind_lower(kind_s)?;
-    match op_name {
-        "add" => Some(PrimOp::IntAdd(k)),
-        "sub" => Some(PrimOp::IntSub(k)),
-        "mul" => Some(PrimOp::IntMul(k)),
-        "div" => Some(PrimOp::IntDiv(k)),
-        "rem" => Some(PrimOp::IntRem(k)),
+    match rest {
         "and" => Some(PrimOp::IntAnd(k)),
         "or" => Some(PrimOp::IntOr(k)),
         "xor" => Some(PrimOp::IntXor(k)),
@@ -2934,29 +3000,33 @@ fn try_parse_prim_op(name: &str) -> Option<PrimOp> {
 fn fmt_prim_op(op: PrimOp) -> String {
     let k = |ik: IntKind| ik.name().to_ascii_lowercase();
     match op {
-        PrimOp::IntAdd(ik) => format!("add.{}", k(ik)),
-        PrimOp::IntSub(ik) => format!("sub.{}", k(ik)),
-        PrimOp::IntMul(ik) => format!("mul.{}", k(ik)),
-        PrimOp::IntDiv(ik) => format!("div.{}", k(ik)),
-        PrimOp::IntRem(ik) => format!("rem.{}", k(ik)),
-        PrimOp::IntAnd(ik) => format!("and.{}", k(ik)),
-        PrimOp::IntOr(ik) => format!("or.{}", k(ik)),
-        PrimOp::IntXor(ik) => format!("xor.{}", k(ik)),
-        PrimOp::IntShl(ik) => format!("shl.{}", k(ik)),
-        PrimOp::IntShr(ik) => format!("shr.{}", k(ik)),
-        PrimOp::IntEq(ik) => format!("eq.{}", k(ik)),
-        PrimOp::IntNe(ik) => format!("ne.{}", k(ik)),
-        PrimOp::IntLt(ik) => format!("lt.{}", k(ik)),
-        PrimOp::IntLe(ik) => format!("le.{}", k(ik)),
-        PrimOp::IntCast { from, to } => format!("cast.{}.{}", k(from), k(to)),
-        PrimOp::BoolNot => "not".into(),
-        PrimOp::BoolAnd => "and".into(),
-        PrimOp::BoolOr => "or".into(),
-        PrimOp::StrConcat => "str-concat".into(),
-        PrimOp::StrFromU64 => "str-from-u64".into(),
-        PrimOp::BytesLen => "bytes-len".into(),
-        PrimOp::BytesConcat => "bytes-concat".into(),
-        PrimOp::BytesPushLe(ik) => format!("bytes-push-{}", k(ik)),
+        PrimOp::IntAddWrap(ik) => format!("{}.add.wrap", k(ik)),
+        PrimOp::IntSubWrap(ik) => format!("{}.sub.wrap", k(ik)),
+        PrimOp::IntMulWrap(ik) => format!("{}.mul.wrap", k(ik)),
+        PrimOp::IntArithOk(ik, aop) => format!("{}.{}.ok", k(ik), aop.name()),
+        PrimOp::IntExact(ik, aop) => format!("{}.{}.exact", k(ik), aop.name()),
+        PrimOp::IntOpt(ik, aop) => format!("{}.{}.opt", k(ik), aop.name()),
+        PrimOp::IntAddCarry(ik) => format!("{}.add.carry", k(ik)),
+        PrimOp::IntSubBorrow(ik) => format!("{}.sub.borrow", k(ik)),
+        PrimOp::IntMulWide(ik) => format!("{}.mul.wide", k(ik)),
+        PrimOp::IntAnd(ik) => format!("{}.and", k(ik)),
+        PrimOp::IntOr(ik) => format!("{}.or", k(ik)),
+        PrimOp::IntXor(ik) => format!("{}.xor", k(ik)),
+        PrimOp::IntShl(ik) => format!("{}.shl", k(ik)),
+        PrimOp::IntShr(ik) => format!("{}.shr", k(ik)),
+        PrimOp::IntEq(ik) => format!("{}.eq", k(ik)),
+        PrimOp::IntNe(ik) => format!("{}.ne", k(ik)),
+        PrimOp::IntLt(ik) => format!("{}.lt", k(ik)),
+        PrimOp::IntLe(ik) => format!("{}.le", k(ik)),
+        PrimOp::IntCast { from, to } => format!("{}.cast.{}", k(from), k(to)),
+        PrimOp::BoolNot => "bool.not".into(),
+        PrimOp::BoolAnd => "bool.and".into(),
+        PrimOp::BoolOr => "bool.or".into(),
+        PrimOp::StrConcat => "str.concat".into(),
+        PrimOp::StrFromU64 => "str.from-u64".into(),
+        PrimOp::BytesLen => "bytes.len".into(),
+        PrimOp::BytesConcat => "bytes.concat".into(),
+        PrimOp::BytesPushLe(ik) => format!("bytes.push-le.{}", k(ik)),
     }
 }
 
@@ -2993,14 +3063,14 @@ mod tests {
                  (:message "add verified helper")
               (:introduce abi.stack_align : :U64 = 16)
               (:introduce step_add : (:-> (! :U64) ($ :U64) :U64) =
-                (:lam ((!c : :U64) ($d : :U64)) (:add.u64 !c $d)))
+                (:lam ((!c : :U64) ($d : :U64)) (:u64.add.wrap !c $d)))
               (:introduce linear_pipe : (:-> (! :U64) :U64) =
                 (:lam (!c : :U64)
                   (:seq (!c : :U64)
                     (step_add (:unfold abi.stack_align))
                     (step_add 4))))
               (:introduce META.doc.summary : :Str =
-                (:str-concat "align=" (:str-from-u64 abi.stack_align)))
+                (:str.concat "align=" (:str.from-u64 abi.stack_align)))
               (:introduce magic : :Bytes = #x"7f454c46"))
         "#;
 
@@ -3057,7 +3127,8 @@ mod tests {
             "shadowing erased `~t` MUST be rejected"
         );
         assert!(
-            parse_term_sexpr("(:lam (!c : :U64) (:let (!c : :U64) (:add.u64 !c 1) !c))").is_ok(),
+            parse_term_sexpr("(:lam (!c : :U64) (:let (!c : :U64) (:u64.add.wrap !c 1) !c))")
+                .is_ok(),
             "linear `!c` shadowing/rebinding MUST be accepted"
         );
     }
@@ -3177,5 +3248,148 @@ mod tests {
         assert!(parse_tx_sexpr(&format!("(:add-parent @b3:{hex})")).is_err());
         assert!(parse_tx_sexpr(&format!("(:add-parent @blake3:{hex})")).is_err());
         assert!(parse_tx_sexpr(&format!("(:add-parent @sha999:{hex})")).is_err());
+    }
+
+    #[test]
+    fn type_first_total_arithmetic_syntax_and_auto_exact_proof_synthesis() {
+        // Bare silent-wrap names (`:u64.add`, `:add.u64`, `:div.u64`) MUST be rejected!
+        assert!(parse_term_sexpr("(:u64.add 1 2)").is_err());
+        assert!(parse_term_sexpr("(:add.u64 1 2)").is_err());
+        assert!(parse_term_sexpr("(:div.u64 10 2)").is_err());
+
+        let tx_src = r#"
+            (:tx
+              (:introduce wrap_ok : :U64 = (:u64.add.wrap 18446744073709551615 1))
+              (:introduce exact_ok : :U64 = (:u64.add.exact 10 20 :_))
+              (:introduce div_ok : :U64 = (:u64.div.exact 100 4 :_))
+              (:introduce opt_div0 : (:prod :Bool :U64) = (:u64.div.opt 100 0))
+              (:introduce carry_sum : (:prod :Bool :U64) = (:u64.add.carry 18446744073709551615 5))
+              (:introduce borrow_diff : (:prod :Bool :U64) = (:u64.sub.borrow 3 5))
+              (:introduce wide_u64 : (:prod :U64 :U64) = (:u64.mul.wide 18446744073709551615 18446744073709551615))
+              (:introduce wide_i8 : (:prod :I8 :U8) = (:i8.mul.wide -1i8 1i8))
+              (:introduce cast_val : :U32 = (:u64.cast.u32 42))
+              (:introduce bytes_val : :Bytes = (:bytes.push-le.u32 (:bytes.concat #x"01" #x"02") 0x11223344u32)))
+        "#;
+        let doc = parse_tx_sexpr(tx_src).expect("parse type-first total arithmetic");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: vec![],
+            clauses: doc.delta.clauses,
+        });
+        let mut cache = CheckCache::new();
+        let rep = check_object(&mut store, &mut cache, &Env::new(), root)
+            .expect("all type-first total arithmetic ops QTT-check cleanly!");
+
+        // Lossless print -> re-parse roundtrip!
+        let printed = print_resolved_object(&rep.resolved);
+        let reparsed = parse_delta_sexpr(&printed).expect("reparse printed arithmetic");
+        let root2 = store.insert(SpecNode {
+            parents: vec![],
+            clauses: reparsed.clauses,
+        });
+        check_object(&mut store, &mut cache, &Env::new(), root2).expect("roundtrip checks");
+
+        // Overflowing `:u64.add.exact` MUST be rejected at implicit synthesis / QTT check!
+        let bad_ovf = parse_delta_sexpr(
+            "(:introduce bad : :U64 = (:u64.add.exact 18446744073709551615 1 :_))",
+        )
+        .unwrap();
+        let bad_root = store.insert(SpecNode {
+            parents: vec![],
+            clauses: bad_ovf.clauses,
+        });
+        assert!(check_object(&mut store, &mut cache, &Env::new(), bad_root).is_err());
+
+        // Division by zero `:u64.div.exact` and signed `I8::MIN / -1` MUST be rejected!
+        for bad_src in [
+            "(:introduce bad : :U64 = (:u64.div.exact 10 0 :_))",
+            "(:introduce bad : :I8 = (:i8.div.exact -128i8 -1i8 :_))",
+            "(:introduce bad : :I8 = (:i8.rem.exact -128i8 -1i8 :_))",
+        ] {
+            let d = parse_delta_sexpr(bad_src).unwrap();
+            let r = store.insert(SpecNode {
+                parents: vec![],
+                clauses: d.clauses,
+            });
+            assert!(
+                check_object(&mut store, &mut cache, &Env::new(), r).is_err(),
+                "expected QTT rejection for {bad_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_scales_linearly_on_wide_tx_and_deep_let_chains() {
+        use std::time::Instant;
+
+        fn build_deep_let_star(n: usize) -> String {
+            let mut s = String::with_capacity(n * 42 + 64);
+            s.push_str("(:introduce deep : :U64 = (:let* (");
+            s.push_str("($x0 : :U64 0)");
+            for i in 1..n {
+                s.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
+            }
+            s.push_str(&format!(") $x{}))", n - 1));
+            s
+        }
+
+        fn build_wide_tx(n: usize) -> String {
+            let mut s = String::with_capacity(n * 48 + 32);
+            s.push_str("(:tx");
+            for i in 0..n {
+                s.push_str(&format!(
+                    " (:introduce s_{i} : :U64 = (:u64.add.wrap {i} 1))"
+                ));
+            }
+            s.push(')');
+            s
+        }
+
+        // Deeply nested raw S-expression (4,000 levels) must parse iteratively without stack overflow!
+        let depth = 4_000;
+        let mut deep_sexpr = String::with_capacity(depth * 2 + 4);
+        for _ in 0..depth {
+            deep_sexpr.push('(');
+        }
+        deep_sexpr.push('1');
+        for _ in 0..depth {
+            deep_sexpr.push(')');
+        }
+        parse_sexprs(&deep_sexpr)
+            .expect("4000-deep iterative S-expr parses without stack overflow");
+
+        // Verify linear scaling on deep `:let*` chains (previously O(N^2) in ElabCtx!)
+        let d_small = build_deep_let_star(1_000);
+        let d_large = build_deep_let_star(2_000);
+        let t0 = Instant::now();
+        let p_s = parse_tx_sexpr(&d_small).expect("parse 1k let*");
+        let dt_s = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let p_l = parse_tx_sexpr(&d_large).expect("parse 2k let*");
+        let dt_l = t1.elapsed().as_secs_f64();
+        assert_eq!(p_s.delta.clauses.len(), 1);
+        assert_eq!(p_l.delta.clauses.len(), 1);
+        let deep_ratio = dt_l / dt_s.max(1e-6);
+        assert!(
+            deep_ratio < 3.2,
+            "deep :let* elaboration appears superlinear: 1k={dt_s:.4}s 2k={dt_l:.4}s ratio={deep_ratio:.2}x"
+        );
+
+        // Verify linear scaling on wide transactions (2k -> 4k clauses)
+        let w_small = build_wide_tx(2_000);
+        let w_large = build_wide_tx(4_000);
+        let t2 = Instant::now();
+        let pw_s = parse_tx_sexpr(&w_small).expect("parse 2k tx");
+        let wt_s = t2.elapsed().as_secs_f64();
+        let t3 = Instant::now();
+        let pw_l = parse_tx_sexpr(&w_large).expect("parse 4k tx");
+        let wt_l = t3.elapsed().as_secs_f64();
+        assert_eq!(pw_s.delta.clauses.len(), 2_000);
+        assert_eq!(pw_l.delta.clauses.len(), 4_000);
+        let wide_ratio = wt_l / wt_s.max(1e-6);
+        assert!(
+            wide_ratio < 3.2,
+            "wide tx parsing appears superlinear: 2k={wt_s:.4}s 4k={wt_l:.4}s ratio={wide_ratio:.2}x"
+        );
     }
 }

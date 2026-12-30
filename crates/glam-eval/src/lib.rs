@@ -248,7 +248,7 @@ mod tests {
                 Usage::Many,
                 u64_ty.clone(),
                 Term::prim(
-                    PrimOp::IntAdd(IntKind::U64),
+                    PrimOp::IntAddWrap(IntKind::U64),
                     vec![Term::Var(1), Term::Var(0)],
                 ),
             ),
@@ -494,6 +494,7 @@ mod tests {
             ],
         )
         .expect("register U64List");
+        env.insert_opaque("erased_only_axiom", u64_ty.clone());
 
         let list_ty = Term::DataTy {
             name: "U64List".into(),
@@ -533,7 +534,7 @@ mod tests {
                         ctor_idx: 1,
                         field_count: 2,
                         body: Term::prim(
-                            PrimOp::IntAdd(IntKind::U64),
+                            PrimOp::IntAddWrap(IntKind::U64),
                             vec![Term::Var(1), Term::app(Term::Var(3), Term::Var(0))],
                         ),
                     },
@@ -541,14 +542,11 @@ mod tests {
             }),
         };
 
-        // 0-erasure test: `let (0 _ : U64) = (1 / 0) in 42` — div-by-zero is NEVER evaluated!
+        // 0-erasure test: `let (0 _ : U64) = erased_only_axiom in 42` — opaque axiom is NEVER evaluated!
         let erased_let = Term::let_in(
             Usage::Zero,
             u64_ty.clone(),
-            Term::prim(
-                PrimOp::IntDiv(IntKind::U64),
-                vec![Term::u64_val(1), Term::u64_val(0)],
-            ),
+            Term::Global("erased_only_axiom".into()),
             Term::u64_val(42),
         );
 
@@ -568,7 +566,7 @@ mod tests {
                     Usage::Many,
                     u64_ty.clone(),
                     Term::prim(
-                        PrimOp::IntAdd(IntKind::U64),
+                        PrimOp::IntAddWrap(IntKind::U64),
                         vec![Term::Var(0), Term::Var(1)],
                     ),
                 ),
@@ -603,7 +601,7 @@ mod tests {
                         Usage::Many,
                         Term::BoolVal(false),
                         Term::prim(
-                            PrimOp::IntMul(IntKind::U64),
+                            PrimOp::IntMulWrap(IntKind::U64),
                             vec![Term::Var(0), Term::u64_val(2)],
                         ),
                         Term::sigma(Usage::Many, Term::BoolTy, u64_ty.clone()),
@@ -656,7 +654,7 @@ mod tests {
                                 Usage::Many,
                                 u64_ty.clone(),
                                 Term::prim(
-                                    PrimOp::IntAdd(IntKind::U64),
+                                    PrimOp::IntAddWrap(IntKind::U64),
                                     vec![Term::Var(1), Term::Var(0)],
                                 ),
                             ),

@@ -272,6 +272,18 @@ impl Term {
     /// Calls `f(binder_delta, child)` on every immediate subterm, guaranteeing exact
     /// de Bruijn depth tracking across all AST variants in one place.
     pub fn map_children(&self, f: &mut impl FnMut(usize, &Term) -> Term) -> Term {
+        fn bx(f: &mut impl FnMut(usize, &Term) -> Term, d: usize, t: &Term) -> Box<Term> {
+            Box::new(f(d, t))
+        }
+        fn mv(f: &mut impl FnMut(usize, &Term) -> Term, ts: &[Term]) -> Vec<Term> {
+            ts.iter().map(|a| f(0, a)).collect()
+        }
+        fn mf(
+            f: &mut impl FnMut(usize, &Term) -> Term,
+            fs: &[(String, Term)],
+        ) -> Vec<(String, Term)> {
+            fs.iter().map(|(k, v)| (k.clone(), f(0, v))).collect()
+        }
         match self {
             Term::Pi {
                 mult,
@@ -279,8 +291,8 @@ impl Term {
                 body_ty,
             } => Term::Pi {
                 mult: *mult,
-                param_ty: Box::new(f(0, param_ty)),
-                body_ty: Box::new(f(1, body_ty)),
+                param_ty: bx(f, 0, param_ty),
+                body_ty: bx(f, 1, body_ty),
             },
             Term::Lam {
                 mult,
@@ -288,12 +300,12 @@ impl Term {
                 body,
             } => Term::Lam {
                 mult: *mult,
-                param_ty: Box::new(f(0, param_ty)),
-                body: Box::new(f(1, body)),
+                param_ty: bx(f, 0, param_ty),
+                body: bx(f, 1, body),
             },
             Term::App { fun, arg } => Term::App {
-                fun: Box::new(f(0, fun)),
-                arg: Box::new(f(0, arg)),
+                fun: bx(f, 0, fun),
+                arg: bx(f, 0, arg),
             },
             Term::Let {
                 mult,
@@ -302,9 +314,9 @@ impl Term {
                 body,
             } => Term::Let {
                 mult: *mult,
-                ty: Box::new(f(0, ty)),
-                val: Box::new(f(0, val)),
-                body: Box::new(f(1, body)),
+                ty: bx(f, 0, ty),
+                val: bx(f, 0, val),
+                body: bx(f, 1, body),
             },
             Term::Sigma {
                 fst_mult,
@@ -312,8 +324,8 @@ impl Term {
                 snd_ty,
             } => Term::Sigma {
                 fst_mult: *fst_mult,
-                fst_ty: Box::new(f(0, fst_ty)),
-                snd_ty: Box::new(f(1, snd_ty)),
+                fst_ty: bx(f, 0, fst_ty),
+                snd_ty: bx(f, 1, snd_ty),
             },
             Term::Pair {
                 fst_mult,
@@ -322,49 +334,45 @@ impl Term {
                 sigma_ty,
             } => Term::Pair {
                 fst_mult: *fst_mult,
-                fst: Box::new(f(0, fst)),
-                snd: Box::new(f(0, snd)),
-                sigma_ty: Box::new(f(0, sigma_ty)),
+                fst: bx(f, 0, fst),
+                snd: bx(f, 0, snd),
+                sigma_ty: bx(f, 0, sigma_ty),
             },
             Term::LetPair { pair, body } => Term::LetPair {
-                pair: Box::new(f(0, pair)),
-                body: Box::new(f(2, body)),
+                pair: bx(f, 0, pair),
+                body: bx(f, 2, body),
             },
             Term::If {
                 cond,
                 then_br,
                 else_br,
             } => Term::If {
-                cond: Box::new(f(0, cond)),
-                then_br: Box::new(f(0, then_br)),
-                else_br: Box::new(f(0, else_br)),
+                cond: bx(f, 0, cond),
+                then_br: bx(f, 0, then_br),
+                else_br: bx(f, 0, else_br),
             },
             Term::PrimOp { op, args } => Term::PrimOp {
                 op: *op,
-                args: args.iter().map(|a| f(0, a)).collect(),
+                args: mv(f, args),
             },
-            Term::RecordTy(fields) => {
-                Term::RecordTy(fields.iter().map(|(k, v)| (k.clone(), f(0, v))).collect())
-            }
-            Term::RecordVal(fields) => {
-                Term::RecordVal(fields.iter().map(|(k, v)| (k.clone(), f(0, v))).collect())
-            }
+            Term::RecordTy(fields) => Term::RecordTy(mf(f, fields)),
+            Term::RecordVal(fields) => Term::RecordVal(mf(f, fields)),
             Term::Proj { expr, field } => Term::Proj {
-                expr: Box::new(f(0, expr)),
+                expr: bx(f, 0, expr),
                 field: field.clone(),
             },
             Term::ArrayTy { len, elem_ty } => Term::ArrayTy {
-                len: Box::new(f(0, len)),
-                elem_ty: Box::new(f(0, elem_ty)),
+                len: bx(f, 0, len),
+                elem_ty: bx(f, 0, elem_ty),
             },
-            Term::LazyTy(t) => Term::LazyTy(Box::new(f(0, t))),
-            Term::LazyVal(t) => Term::LazyVal(Box::new(f(0, t))),
-            Term::Force(t) => Term::Force(Box::new(f(0, t))),
-            Term::IsFlat(t) => Term::IsFlat(Box::new(f(0, t))),
-            Term::FlatProof(t) => Term::FlatProof(Box::new(f(0, t))),
+            Term::LazyTy(t) => Term::LazyTy(bx(f, 0, t)),
+            Term::LazyVal(t) => Term::LazyVal(bx(f, 0, t)),
+            Term::Force(t) => Term::Force(bx(f, 0, t)),
+            Term::IsFlat(t) => Term::IsFlat(bx(f, 0, t)),
+            Term::FlatProof(t) => Term::FlatProof(bx(f, 0, t)),
             Term::DataTy { name, args } => Term::DataTy {
                 name: name.clone(),
-                args: args.iter().map(|a| f(0, a)).collect(),
+                args: mv(f, args),
             },
             Term::Ctor {
                 data_name,
@@ -374,16 +382,16 @@ impl Term {
             } => Term::Ctor {
                 data_name: data_name.clone(),
                 ctor_idx: *ctor_idx,
-                type_args: type_args.iter().map(|a| f(0, a)).collect(),
-                fields: fields.iter().map(|a| f(0, a)).collect(),
+                type_args: mv(f, type_args),
+                fields: mv(f, fields),
             },
             Term::Match {
                 scrutinee,
                 ret_ty,
                 arms,
             } => Term::Match {
-                scrutinee: Box::new(f(0, scrutinee)),
-                ret_ty: Box::new(f(0, ret_ty)),
+                scrutinee: bx(f, 0, scrutinee),
+                ret_ty: bx(f, 0, ret_ty),
                 arms: arms
                     .iter()
                     .map(|arm| MatchArm {
@@ -400,18 +408,18 @@ impl Term {
                 body,
             } => Term::Rec {
                 mult: *mult,
-                arg_ty: Box::new(f(0, arg_ty)),
-                ret_ty: Box::new(f(1, ret_ty)),
-                body: Box::new(f(2, body)),
+                arg_ty: bx(f, 0, arg_ty),
+                ret_ty: bx(f, 1, ret_ty),
+                body: bx(f, 2, body),
             },
             Term::Eq { ty, lhs, rhs } => Term::Eq {
-                ty: Box::new(f(0, ty)),
-                lhs: Box::new(f(0, lhs)),
-                rhs: Box::new(f(0, rhs)),
+                ty: bx(f, 0, ty),
+                lhs: bx(f, 0, lhs),
+                rhs: bx(f, 0, rhs),
             },
             Term::Refl { ty, val } => Term::Refl {
-                ty: Box::new(f(0, ty)),
-                val: Box::new(f(0, val)),
+                ty: bx(f, 0, ty),
+                val: bx(f, 0, val),
             },
             leaf => leaf.clone(),
         }
@@ -473,186 +481,102 @@ impl Term {
 
     /// Encode canonically into `CanonicalHasher` (alpha-invariant).
     pub fn encode(&self, h: &mut CanonicalHasher) {
+        fn enc(h: &mut CanonicalHasher, tag: u8, ts: &[&Term]) {
+            h.write_u8(tag);
+            for t in ts {
+                t.encode(h);
+            }
+        }
+        fn enc_u(h: &mut CanonicalHasher, tag: u8, m: Usage, ts: &[&Term]) {
+            h.write_u8(tag).write_u8(m.tag());
+            for t in ts {
+                t.encode(h);
+            }
+        }
+        fn enc_slice(h: &mut CanonicalHasher, ts: &[Term]) {
+            h.write_usize(ts.len());
+            for t in ts {
+                t.encode(h);
+            }
+        }
+        fn enc_fields(h: &mut CanonicalHasher, tag: u8, fs: &[(String, Term)]) {
+            h.write_u8(tag).write_usize(fs.len());
+            for (k, v) in fs {
+                h.write_str(k);
+                v.encode(h);
+            }
+        }
         match self {
-            Term::Type(u) => {
-                h.write_u8(0).write_u32(*u);
-            }
-            Term::Prop => {
-                h.write_u8(1);
-            }
-            Term::Var(i) => {
-                h.write_u8(2).write_usize(*i);
-            }
-            Term::Global(s) => {
-                h.write_u8(3).write_str(s);
-            }
+            Term::Type(u) => _ = h.write_u8(0).write_u32(*u),
+            Term::Prop => _ = h.write_u8(1),
+            Term::Var(i) => _ = h.write_u8(2).write_usize(*i),
+            Term::Global(s) => _ = h.write_u8(3).write_str(s),
             Term::Pi {
                 mult,
                 param_ty,
                 body_ty,
-            } => {
-                h.write_u8(4).write_u8(mult.tag());
-                param_ty.encode(h);
-                body_ty.encode(h);
-            }
+            } => enc_u(h, 4, *mult, &[param_ty, body_ty]),
             Term::Lam {
                 mult,
                 param_ty,
                 body,
-            } => {
-                h.write_u8(5).write_u8(mult.tag());
-                param_ty.encode(h);
-                body.encode(h);
-            }
-            Term::App { fun, arg } => {
-                h.write_u8(6);
-                fun.encode(h);
-                arg.encode(h);
-            }
+            } => enc_u(h, 5, *mult, &[param_ty, body]),
+            Term::App { fun, arg } => enc(h, 6, &[fun, arg]),
             Term::Let {
                 mult,
                 ty,
                 val,
                 body,
-            } => {
-                h.write_u8(7).write_u8(mult.tag());
-                ty.encode(h);
-                val.encode(h);
-                body.encode(h);
-            }
+            } => enc_u(h, 7, *mult, &[ty, val, body]),
             Term::Sigma {
                 fst_mult,
                 fst_ty,
                 snd_ty,
-            } => {
-                h.write_u8(8).write_u8(fst_mult.tag());
-                fst_ty.encode(h);
-                snd_ty.encode(h);
-            }
+            } => enc_u(h, 8, *fst_mult, &[fst_ty, snd_ty]),
             Term::Pair {
                 fst_mult,
                 fst,
                 snd,
                 sigma_ty,
-            } => {
-                h.write_u8(9).write_u8(fst_mult.tag());
-                fst.encode(h);
-                snd.encode(h);
-                sigma_ty.encode(h);
-            }
-            Term::LetPair { pair, body } => {
-                h.write_u8(10);
-                pair.encode(h);
-                body.encode(h);
-            }
-            Term::UnitTy => {
-                h.write_u8(11);
-            }
-            Term::UnitVal => {
-                h.write_u8(12);
-            }
-            Term::BoolTy => {
-                h.write_u8(13);
-            }
-            Term::BoolVal(b) => {
-                h.write_u8(14).write_bool(*b);
-            }
+            } => enc_u(h, 9, *fst_mult, &[fst, snd, sigma_ty]),
+            Term::LetPair { pair, body } => enc(h, 10, &[pair, body]),
+            Term::UnitTy => _ = h.write_u8(11),
+            Term::UnitVal => _ = h.write_u8(12),
+            Term::BoolTy => _ = h.write_u8(13),
+            Term::BoolVal(b) => _ = h.write_u8(14).write_bool(*b),
             Term::If {
                 cond,
                 then_br,
                 else_br,
-            } => {
-                h.write_u8(15);
-                cond.encode(h);
-                then_br.encode(h);
-                else_br.encode(h);
-            }
-            Term::IntTy(k) => {
-                h.write_u8(16).write_u8(k.tag());
-            }
-            Term::IntVal(k, n) => {
-                h.write_u8(17).write_u8(k.tag()).write_u64(k.normalize(*n));
-            }
-            Term::Eq { ty, lhs, rhs } => {
-                h.write_u8(18);
-                ty.encode(h);
-                lhs.encode(h);
-                rhs.encode(h);
-            }
-            Term::Refl { ty, val } => {
-                h.write_u8(19);
-                ty.encode(h);
-                val.encode(h);
-            }
-            Term::StrTy => {
-                h.write_u8(20);
-            }
-            Term::StrVal(s) => {
-                h.write_u8(21).write_str(s);
-            }
-            Term::BytesTy => {
-                h.write_u8(22);
-            }
-            Term::BytesVal(b) => {
-                h.write_u8(23).write_bytes(b);
-            }
+            } => enc(h, 15, &[cond, then_br, else_br]),
+            Term::IntTy(k) => _ = h.write_u8(16).write_u8(k.tag()),
+            Term::IntVal(k, n) => _ = h.write_u8(17).write_u8(k.tag()).write_u64(k.normalize(*n)),
+            Term::Eq { ty, lhs, rhs } => enc(h, 18, &[ty, lhs, rhs]),
+            Term::Refl { ty, val } => enc(h, 19, &[ty, val]),
+            Term::StrTy => _ = h.write_u8(20),
+            Term::StrVal(s) => _ = h.write_u8(21).write_str(s),
+            Term::BytesTy => _ = h.write_u8(22),
+            Term::BytesVal(b) => _ = h.write_u8(23).write_bytes(b),
             Term::PrimOp { op, args } => {
                 h.write_u8(24);
                 op.encode(h);
-                h.write_usize(args.len());
-                for a in args {
-                    a.encode(h);
-                }
+                enc_slice(h, args);
             }
-            Term::RecordTy(fields) => {
-                h.write_u8(25).write_usize(fields.len());
-                for (k, v) in fields {
-                    h.write_str(k);
-                    v.encode(h);
-                }
-            }
-            Term::RecordVal(fields) => {
-                h.write_u8(26).write_usize(fields.len());
-                for (k, v) in fields {
-                    h.write_str(k);
-                    v.encode(h);
-                }
-            }
+            Term::RecordTy(fields) => enc_fields(h, 25, fields),
+            Term::RecordVal(fields) => enc_fields(h, 26, fields),
             Term::Proj { expr, field } => {
-                h.write_u8(27);
-                expr.encode(h);
+                enc(h, 27, &[expr]);
                 h.write_str(field);
             }
-            Term::ArrayTy { len, elem_ty } => {
-                h.write_u8(28);
-                len.encode(h);
-                elem_ty.encode(h);
-            }
-            Term::LazyTy(t) => {
-                h.write_u8(29);
-                t.encode(h);
-            }
-            Term::LazyVal(t) => {
-                h.write_u8(30);
-                t.encode(h);
-            }
-            Term::Force(t) => {
-                h.write_u8(31);
-                t.encode(h);
-            }
-            Term::IsFlat(t) => {
-                h.write_u8(32);
-                t.encode(h);
-            }
-            Term::FlatProof(t) => {
-                h.write_u8(33);
-                t.encode(h);
-            }
+            Term::ArrayTy { len, elem_ty } => enc(h, 28, &[len, elem_ty]),
+            Term::LazyTy(t) => enc(h, 29, &[t]),
+            Term::LazyVal(t) => enc(h, 30, &[t]),
+            Term::Force(t) => enc(h, 31, &[t]),
+            Term::IsFlat(t) => enc(h, 32, &[t]),
+            Term::FlatProof(t) => enc(h, 33, &[t]),
             Term::DataTy { name, args } => {
-                h.write_u8(34).write_str(name).write_usize(args.len());
-                for a in args {
-                    a.encode(h);
-                }
+                h.write_u8(34).write_str(name);
+                enc_slice(h, args);
             }
             Term::Ctor {
                 data_name,
@@ -660,26 +584,16 @@ impl Term {
                 type_args,
                 fields,
             } => {
-                h.write_u8(35)
-                    .write_str(data_name)
-                    .write_usize(*ctor_idx)
-                    .write_usize(type_args.len());
-                for a in type_args {
-                    a.encode(h);
-                }
-                h.write_usize(fields.len());
-                for f in fields {
-                    f.encode(h);
-                }
+                h.write_u8(35).write_str(data_name).write_usize(*ctor_idx);
+                enc_slice(h, type_args);
+                enc_slice(h, fields);
             }
             Term::Match {
                 scrutinee,
                 ret_ty,
                 arms,
             } => {
-                h.write_u8(36);
-                scrutinee.encode(h);
-                ret_ty.encode(h);
+                enc(h, 36, &[scrutinee, ret_ty]);
                 h.write_usize(arms.len());
                 for arm in arms {
                     h.write_usize(arm.ctor_idx).write_usize(arm.field_count);
@@ -691,12 +605,7 @@ impl Term {
                 arg_ty,
                 ret_ty,
                 body,
-            } => {
-                h.write_u8(37).write_u8(mult.tag());
-                arg_ty.encode(h);
-                ret_ty.encode(h);
-                body.encode(h);
-            }
+            } => enc_u(h, 37, *mult, &[arg_ty, ret_ty, body]),
         }
     }
 

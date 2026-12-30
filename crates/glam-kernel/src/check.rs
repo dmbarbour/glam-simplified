@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::prim::{IntKind, PrimOp};
+use crate::prim::{ArithOp, IntKind, PrimOp};
 use crate::term::Term;
 use crate::usage::{Usage, UsageVec};
 
@@ -677,11 +677,7 @@ fn infer(
             let (t1, u1) = infer(env, ctx, fst, mode * *fst_mult)?;
             expect_eq(env, ctx, &t1, &fst_ty)?;
             let expected_snd_ty = snd_ty.subst_top(fst);
-            let snd_mode = if is_prop_type(env, ctx, &expected_snd_ty).unwrap_or(false) {
-                Usage::Zero
-            } else {
-                mode
-            };
+            let snd_mode = sigma_snd_usage(env, ctx, mode, *fst_mult, &expected_snd_ty);
             let (t2, u2) = infer(env, ctx, snd, snd_mode)?;
             expect_eq(env, ctx, &t2, &expected_snd_ty)?;
             Ok(((**sigma_ty).clone(), u1.add(&u2)))
@@ -705,11 +701,7 @@ fn infer(
                 mult: fst_use,
                 ty: *fst_ty,
             });
-            let snd_use = if is_prop_type(env, ctx, &snd_ty).unwrap_or(false) {
-                Usage::Zero
-            } else {
-                mode
-            };
+            let snd_use = sigma_snd_usage(env, ctx, mode, fst_mult, &snd_ty);
             ctx.push(LocalEntry {
                 mult: snd_use,
                 ty: *snd_ty,
@@ -735,6 +727,35 @@ fn infer(
             expect_eq(env, ctx, &else_ty, &then_ty)?;
             let joined = join_branch_usages(ctx, &then_u, &else_u)?;
             Ok((then_ty, cond_u.add(&joined)))
+        }
+
+        Term::PrimOp {
+            op: PrimOp::IntExact(k, aop),
+            args,
+        } => {
+            if args.len() != 3 {
+                return Err(KernelError::ArityMismatch {
+                    context: format!("PrimOp::IntExact({k}, {aop:?})"),
+                    expected: 3,
+                    found: args.len(),
+                });
+            }
+            let (t0, u0) = infer(env, ctx, &args[0], mode)?;
+            expect_eq(env, ctx, &t0, &Term::IntTy(*k))?;
+            let (t1, u1) = infer(env, ctx, &args[1], mode)?;
+            expect_eq(env, ctx, &t1, &Term::IntTy(*k))?;
+            let (t2, _) = infer(env, ctx, &args[2], Usage::Zero)?;
+            let ok = Term::prim(
+                PrimOp::IntArithOk(*k, *aop),
+                vec![args[0].clone(), args[1].clone()],
+            );
+            expect_eq(
+                env,
+                ctx,
+                &t2,
+                &Term::eq(Term::BoolTy, ok, Term::BoolVal(true)),
+            )?;
+            Ok((Term::IntTy(*k), u0.add(&u1)))
         }
 
         Term::PrimOp { op, args } => {
@@ -1010,26 +1031,15 @@ fn infer(
                 mult: arg_use,
                 ty: arg_ty.shift(1, 0),
             });
-            let res = infer(env, ctx, body, mode);
-            ctx.pop();
-            ctx.pop();
-            let (body_ty, mut body_u) = res?;
-            check_mult(n + 1, arg_use, body_u.pop_last())?;
-            let _rec_consumed = body_u.pop_last();
-            let expected_body_ty = ret_ty.shift(1, 1);
-            ctx.push(LocalEntry {
-                mult: Usage::Many,
-                ty: fn_ty.clone(),
+            let res = infer(env, ctx, body, mode).and_then(|(body_ty, mut body_u)| {
+                check_mult(n + 1, arg_use, body_u.pop_last())?;
+                let _rec_consumed = body_u.pop_last();
+                expect_eq(env, ctx, &body_ty, &ret_ty.shift(1, 1))?;
+                Ok(body_u)
             });
-            ctx.push(LocalEntry {
-                mult: arg_use,
-                ty: arg_ty.shift(1, 0),
-            });
-            let eq_res = expect_eq(env, ctx, &body_ty, &expected_body_ty);
             ctx.pop();
             ctx.pop();
-            eq_res?;
-            Ok((fn_ty, body_u))
+            Ok((fn_ty, res?))
         }
 
         Term::Eq { ty, lhs, rhs } => {
@@ -1050,6 +1060,22 @@ fn infer(
                 UsageVec::zeros(n),
             ))
         }
+    }
+}
+
+fn sigma_snd_usage(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    mode: Usage,
+    fst_mult: Usage,
+    snd_ty: &Term,
+) -> Usage {
+    if is_prop_type(env, ctx, snd_ty).unwrap_or(false) {
+        Usage::Zero
+    } else if fst_mult == Usage::Many {
+        mode * Usage::Many
+    } else {
+        mode
     }
 }
 
@@ -1154,8 +1180,12 @@ pub fn whnf(env: &Env, term: &Term, fuel: usize) -> Result<Term, KernelError> {
         }
         Term::PrimOp { op, args } => {
             let mut red_args = Vec::with_capacity(args.len());
-            for a in args {
-                red_args.push(whnf(env, a, fuel - 1)?);
+            for (i, a) in args.iter().enumerate() {
+                if matches!(op, PrimOp::IntExact(_, _)) && i == 2 {
+                    red_args.push(a.clone());
+                } else {
+                    red_args.push(whnf(env, a, fuel - 1)?);
+                }
             }
             if let Some(folded) = op.eval_const(&red_args) {
                 Ok(folded)
@@ -1214,6 +1244,43 @@ pub fn whnf(env: &Env, term: &Term, fuel: usize) -> Result<Term, KernelError> {
     }
 }
 
+fn def_eq_binder(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    a: (Usage, &Term, &Term),
+    b: (Usage, &Term, &Term),
+    fuel: usize,
+) -> Result<bool, KernelError> {
+    if a.0 != b.0 || !def_eq(env, ctx, a.1, b.1, fuel)? {
+        return Ok(false);
+    }
+    ctx.push(LocalEntry {
+        mult: a.0,
+        ty: a.1.clone(),
+    });
+    let eq = def_eq(env, ctx, a.2, b.2, fuel);
+    ctx.pop();
+    eq
+}
+
+fn def_eq_slice(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    a: &[Term],
+    b: &[Term],
+    fuel: usize,
+) -> Result<bool, KernelError> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        if !def_eq(env, ctx, x, y, fuel)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Definitional equality with WHNF reduction, lambda-eta, and strict `Prop` irrelevance.
 fn def_eq(
     env: &Env,
@@ -1256,19 +1323,8 @@ fn def_eq(
                 param_ty: p2,
                 body_ty: b2,
             },
-        ) => {
-            if m1 != m2 || !def_eq(env, ctx, p1, p2, fuel - 1)? {
-                return Ok(false);
-            }
-            ctx.push(LocalEntry {
-                mult: *m1,
-                ty: (**p1).clone(),
-            });
-            let eq = def_eq(env, ctx, b1, b2, fuel - 1);
-            ctx.pop();
-            eq
-        }
-        (
+        )
+        | (
             Term::Lam {
                 mult: m1,
                 param_ty: p1,
@@ -1279,18 +1335,19 @@ fn def_eq(
                 param_ty: p2,
                 body: b2,
             },
-        ) => {
-            if m1 != m2 || !def_eq(env, ctx, p1, p2, fuel - 1)? {
-                return Ok(false);
-            }
-            ctx.push(LocalEntry {
-                mult: *m1,
-                ty: (**p1).clone(),
-            });
-            let eq = def_eq(env, ctx, b1, b2, fuel - 1);
-            ctx.pop();
-            eq
-        }
+        )
+        | (
+            Term::Sigma {
+                fst_mult: m1,
+                fst_ty: p1,
+                snd_ty: b1,
+            },
+            Term::Sigma {
+                fst_mult: m2,
+                fst_ty: p2,
+                snd_ty: b2,
+            },
+        ) => def_eq_binder(env, ctx, (*m1, p1, b1), (*m2, p2, b2), fuel - 1),
         (
             Term::Lam {
                 mult,
@@ -1318,29 +1375,6 @@ fn def_eq(
         }
         (Term::App { fun: f1, arg: a1 }, Term::App { fun: f2, arg: a2 }) => {
             Ok(def_eq(env, ctx, f1, f2, fuel - 1)? && def_eq(env, ctx, a1, a2, fuel - 1)?)
-        }
-        (
-            Term::Sigma {
-                fst_mult: m1,
-                fst_ty: f1,
-                snd_ty: s1,
-            },
-            Term::Sigma {
-                fst_mult: m2,
-                fst_ty: f2,
-                snd_ty: s2,
-            },
-        ) => {
-            if m1 != m2 || !def_eq(env, ctx, f1, f2, fuel - 1)? {
-                return Ok(false);
-            }
-            ctx.push(LocalEntry {
-                mult: *m1,
-                ty: (**f1).clone(),
-            });
-            let eq = def_eq(env, ctx, s1, s2, fuel - 1);
-            ctx.pop();
-            eq
         }
         (
             Term::Pair {
@@ -1385,26 +1419,10 @@ fn def_eq(
         | (Term::Force(t1), Term::Force(t2))
         | (Term::IsFlat(t1), Term::IsFlat(t2)) => def_eq(env, ctx, t1, t2, fuel - 1),
         (Term::DataTy { name: n1, args: a1 }, Term::DataTy { name: n2, args: a2 }) => {
-            if n1 != n2 || a1.len() != a2.len() {
-                return Ok(false);
-            }
-            for (x, y) in a1.iter().zip(a2.iter()) {
-                if !def_eq(env, ctx, x, y, fuel - 1)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            Ok(n1 == n2 && def_eq_slice(env, ctx, a1, a2, fuel - 1)?)
         }
         (Term::PrimOp { op: o1, args: a1 }, Term::PrimOp { op: o2, args: a2 }) => {
-            if o1 != o2 || a1.len() != a2.len() {
-                return Ok(false);
-            }
-            for (x, y) in a1.iter().zip(a2.iter()) {
-                if !def_eq(env, ctx, x, y, fuel - 1)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            Ok(o1 == o2 && def_eq_slice(env, ctx, a1, a2, fuel - 1)?)
         }
         (
             Term::Eq {
@@ -1427,9 +1445,13 @@ fn def_eq(
 fn abelian_kind(t: &Term) -> Option<IntKind> {
     match t {
         Term::PrimOp {
-            op: PrimOp::IntAdd(k) | PrimOp::IntSub(k),
+            op: PrimOp::IntAddWrap(k) | PrimOp::IntSubWrap(k),
             args,
         } if args.len() == 2 => Some(*k),
+        Term::PrimOp {
+            op: PrimOp::IntExact(k, ArithOp::Add | ArithOp::Sub),
+            args,
+        } if args.len() == 3 => Some(*k),
         _ => None,
     }
 }
@@ -1450,17 +1472,17 @@ fn flatten_abelian(
         Term::IntVal(k2, v) if k2 == k => {
             *const_acc = k.normalize(const_acc.wrapping_add(sign.wrapping_mul(k.normalize(v))));
         }
-        Term::PrimOp {
-            op: PrimOp::IntAdd(k2),
-            args,
-        } if k2 == k && args.len() == 2 => {
+        Term::PrimOp { op, args }
+            if (op == PrimOp::IntAddWrap(k) && args.len() == 2)
+                || (op == PrimOp::IntExact(k, ArithOp::Add) && args.len() == 3) =>
+        {
             flatten_abelian(env, k, &args[0], sign, const_acc, atoms, fuel - 1)?;
             flatten_abelian(env, k, &args[1], sign, const_acc, atoms, fuel - 1)?;
         }
-        Term::PrimOp {
-            op: PrimOp::IntSub(k2),
-            args,
-        } if k2 == k && args.len() == 2 => {
+        Term::PrimOp { op, args }
+            if (op == PrimOp::IntSubWrap(k) && args.len() == 2)
+                || (op == PrimOp::IntExact(k, ArithOp::Sub) && args.len() == 3) =>
+        {
             let neg = k.normalize(0u64.wrapping_sub(sign));
             flatten_abelian(env, k, &args[0], sign, const_acc, atoms, fuel - 1)?;
             flatten_abelian(env, k, &args[1], neg, const_acc, atoms, fuel - 1)?;

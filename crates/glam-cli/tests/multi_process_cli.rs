@@ -165,7 +165,7 @@ fn multi_process_wal_concurrent_agents_and_full_cli_workflow() {
         writeln!(
             stdin,
             r#"(:tx (:author "ai-agent") (:message "tx phase2 test")
-                 (:introduce tx_banner : :Str = (:str-concat "tx-align=" (:str-from-u64 abi.stack_align))))"#
+                 (:introduce tx_banner : :Str = (:str.concat "tx-align=" (:str.from-u64 abi.stack_align))))"#
         )
         .unwrap();
     }

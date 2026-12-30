@@ -52,7 +52,7 @@
           (:arm MkQty ($vx)
             (:match $y ^Qty (:Data ^Qty ~b ~w ~c ~k)
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty (:add.u64 $vx $vy))))))))
+                (:ctor ^Qty.MkQty (:u64.add.wrap $vx $vy))))))))
 
     (:introduce sub :
       (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
@@ -63,7 +63,7 @@
           (:arm MkQty ($vx)
             (:match $y ^Qty (:Data ^Qty ~b ~w ~c ~k)
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty (:sub.u64 $vx $vy))))))))
+                (:ctor ^Qty.MkQty (:u64.sub.wrap $vx $vy))))))))
 
     ; Dimension-combining multiplication: adds all 4 erased exponents!
     (:introduce mul :
@@ -71,15 +71,15 @@
             (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32))
         (:-> ($ (:Data ^Qty ~b1 ~w1 ~c1 ~k1))
              ($ (:Data ^Qty ~b2 ~w2 ~c2 ~k2))
-             (:Data ^Qty (:add.i32 ~b1 ~b2) (:add.i32 ~w1 ~w2) (:add.i32 ~c1 ~c2) (:add.i32 ~k1 ~k2)))) =
+             (:Data ^Qty (:i32.add.wrap ~b1 ~b2) (:i32.add.wrap ~w1 ~w2) (:i32.add.wrap ~c1 ~c2) (:i32.add.wrap ~k1 ~k2)))) =
       (:lam ((~b1 : :I32) (~w1 : :I32) (~c1 : :I32) (~k1 : :I32)
              (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32)
              ($x : (:Data ^Qty ~b1 ~w1 ~c1 ~k1)) ($y : (:Data ^Qty ~b2 ~w2 ~c2 ~k2)))
-        (:match $x ^Qty (:Data ^Qty (:add.i32 ~b1 ~b2) (:add.i32 ~w1 ~w2) (:add.i32 ~c1 ~c2) (:add.i32 ~k1 ~k2))
+        (:match $x ^Qty (:Data ^Qty (:i32.add.wrap ~b1 ~b2) (:i32.add.wrap ~w1 ~w2) (:i32.add.wrap ~c1 ~c2) (:i32.add.wrap ~k1 ~k2))
           (:arm MkQty ($vx)
-            (:match $y ^Qty (:Data ^Qty (:add.i32 ~b1 ~b2) (:add.i32 ~w1 ~w2) (:add.i32 ~c1 ~c2) (:add.i32 ~k1 ~k2))
+            (:match $y ^Qty (:Data ^Qty (:i32.add.wrap ~b1 ~b2) (:i32.add.wrap ~w1 ~w2) (:i32.add.wrap ~c1 ~c2) (:i32.add.wrap ~k1 ~k2))
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty (:mul.u64 $vx $vy))))))))
+                (:ctor ^Qty.MkQty (:u64.mul.wrap $vx $vy))))))))
 
     ; Dimension-combining division: subtracts all 4 erased exponents!
     (:introduce div :
@@ -87,15 +87,16 @@
             (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32))
         (:-> ($ (:Data ^Qty ~b1 ~w1 ~c1 ~k1))
              ($ (:Data ^Qty ~b2 ~w2 ~c2 ~k2))
-             (:Data ^Qty (:sub.i32 ~b1 ~b2) (:sub.i32 ~w1 ~w2) (:sub.i32 ~c1 ~c2) (:sub.i32 ~k1 ~k2)))) =
+             (:Data ^Qty (:i32.sub.wrap ~b1 ~b2) (:i32.sub.wrap ~w1 ~w2) (:i32.sub.wrap ~c1 ~c2) (:i32.sub.wrap ~k1 ~k2)))) =
       (:lam ((~b1 : :I32) (~w1 : :I32) (~c1 : :I32) (~k1 : :I32)
              (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32)
              ($x : (:Data ^Qty ~b1 ~w1 ~c1 ~k1)) ($y : (:Data ^Qty ~b2 ~w2 ~c2 ~k2)))
-        (:match $x ^Qty (:Data ^Qty (:sub.i32 ~b1 ~b2) (:sub.i32 ~w1 ~w2) (:sub.i32 ~c1 ~c2) (:sub.i32 ~k1 ~k2))
+        (:match $x ^Qty (:Data ^Qty (:i32.sub.wrap ~b1 ~b2) (:i32.sub.wrap ~w1 ~w2) (:i32.sub.wrap ~c1 ~c2) (:i32.sub.wrap ~k1 ~k2))
           (:arm MkQty ($vx)
-            (:match $y ^Qty (:Data ^Qty (:sub.i32 ~b1 ~b2) (:sub.i32 ~w1 ~w2) (:sub.i32 ~c1 ~c2) (:sub.i32 ~k1 ~k2))
+            (:match $y ^Qty (:Data ^Qty (:i32.sub.wrap ~b1 ~b2) (:i32.sub.wrap ~w1 ~w2) (:i32.sub.wrap ~c1 ~c2) (:i32.sub.wrap ~k1 ~k2))
               (:arm MkQty ($vy)
-                (:ctor ^Qty.MkQty (:div.u64 $vx $vy))))))))
+                (:let-pair ($ok $q) (:u64.div.opt $vx $vy)
+                  (:ctor ^Qty.MkQty (:if $ok $q 0)))))))))
 
     ; Polymorphic dimension-preserving & symbolic Abelian-group helpers!
     (:introduce double :
@@ -126,7 +127,7 @@
             (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32))
         (:-> ($ (:Data ^Qty ~b1 ~w1 ~c1 ~k1))
              ($ (:Data ^Qty ~b2 ~w2 ~c2 ~k2))
-             (:Data ^Qty (:add.i32 ~b2 ~b1) (:add.i32 ~w2 ~w1) (:add.i32 ~c2 ~c1) (:add.i32 ~k2 ~k1)))) =
+             (:Data ^Qty (:i32.add.wrap ~b2 ~b1) (:i32.add.wrap ~w2 ~w1) (:i32.add.wrap ~c2 ~c1) (:i32.add.wrap ~k2 ~k1)))) =
       (:lam ((~b1 : :I32) (~w1 : :I32) (~c1 : :I32) (~k1 : :I32)
              (~b2 : :I32) (~w2 : :I32) (~c2 : :I32) (~k2 : :I32)
              ($x : (:Data ^Qty ~b1 ~w1 ~c1 ~k1)) ($y : (:Data ^Qty ~b2 ~w2 ~c2 ~k2)))
@@ -252,11 +253,11 @@
       "(:mutant (:expect-qtt) (:introduce bad_sym_ratio : (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32)) (:-> ($ (:Data Qty ~b ~w ~c ~k)) ($ (:Data Qty ~b ~w ~c ~k)) Bytes)) = (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32) ($x : (:Data Qty ~b ~w ~c ~k)) ($y : (:Data Qty ~b ~w ~c ~k))) (:auto uom.div $x $y))))"))
 
   (:override META.doc.summary =
-    (:str-concat
+    (:str.concat
       "QTT 0-erased Units-of-Measure pipeline (footprint="
-      (:str-from-u64 calc.sample_footprint_bytes)
+      (:str.from-u64 calc.sample_footprint_bytes)
       " B, cycles="
-      (:str-from-u64 calc.sample_cycles)
+      (:str.from-u64 calc.sample_cycles)
       ", code_share="
-      (:str-from-u64 calc.sample_code_pct)
+      (:str.from-u64 calc.sample_code_pct)
       "%)")))

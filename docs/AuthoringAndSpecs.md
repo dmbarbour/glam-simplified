@@ -10,7 +10,7 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
 
 | Token Form | Namespace / Semantics | Shadowing Rule |
 |---|---|---|
-| `:name` | Builtin keyword, type, or `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:with`, `:alias`, `:auto`, `:_`, `:U64`, `:add.u64`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:tx`) | Reserved (future builtins can never collide with user slots) |
+| `:name` | Builtin keyword, type, or type-first `PrimOp` (`:lam`, `:let`, `:match`, `:ctor`, `:with`, `:alias`, `:auto`, `:_`, `:U64`, `:u64.add.wrap`, `:u64.add.exact`, `:u64.add.opt`, `:u64.add.carry`, `:u64.sub.borrow`, `:u64.mul.wide`, `:u64.cast.u32`, `:bool.and`, `:str.concat`, `:bytes.push-le.u32`, `:introduce`, `:override`, `:replace`, `:remove`, `:remove-tree`, `:extend`, `:data`, `:struct`, `:tx`) | Reserved (future builtins can never collide with user slots) |
 | `$name` | Local variable, **unrestricted (`ω` / `Usage::Many`)** | **Shadowing forbidden** |
 | `!name` | Local variable, **linear (`1` / `Usage::One`)** | **Shadowing allowed** — ergonomic linear cursor rebinding (`!c` → `!c`); QTT guarantees the outer `!c` must be consumed by the RHS (zero silent leaks) |
 | `~name` | Local variable, **erased (`0` / `Usage::Zero`)** (types / proofs) | **Shadowing forbidden** |
@@ -44,7 +44,7 @@ Every token in `glam`'s canonical S-expression IR is **100% context-independent*
           (:arm MkCursor (!buf $st $path $vcs)
             (:let ($new_sp : ^Expr) (^logic.sub (:proj $st sp) (^logic.const ^abi.stack_align))
               (:let ($st2 : State) (:with State $st (sp $new_sp))
-                (:let (!buf : :Bytes) (:bytes-push-u32 !buf (enc_addi 2u32 2u32 -16i32))
+                (:let (!buf : :Bytes) (:bytes.push-le.u32 !buf (enc_addi 2u32 2u32 -16i32))
                   (:ctor Cursor.MkCursor !buf $st2 $path $vcs))))))))))
 ```
 

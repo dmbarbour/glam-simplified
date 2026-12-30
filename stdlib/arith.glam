@@ -1,0 +1,164 @@
+; `stdlib/arith.glam` — Type-First Total Arithmetic, Overflow Disciplines & 128-Bit Carry/Wide Arithmetic
+;
+; Demonstrates all five total integer tiers without trapping partiality:
+;   1. Explicit modular wrapping:   `:<t>.add.wrap`, `:<t>.sub.wrap`, `:<t>.mul.wrap`
+;   2. Proof-guarded exact (0-cost):`:<t>.add.exact`, `:<t>.sub.exact`, `:<t>.mul.exact`,
+;                                   `:<t>.div.exact`, `:<t>.rem.exact` (erased `~pf : Eq Bool (ok a b) true`)
+;   3. Carry / borrow flags:        `:<t>.add.carry`, `:<t>.sub.borrow` -> `(:prod :Bool :T)`
+;   4. Full double-width multiply:  `:<t>.mul.wide` -> `(:prod :T :Unsigned(T))`
+;   5. Total optional arithmetic:   `:<t>.{add,sub,mul,div,rem}.opt` -> `IsFlat` `(:prod :Bool :T)`
+;                                   + algebraic `Option T` adapter below!
+
+(:tx (:author "glam-stdlib")
+     (:message "Add stdlib/arith.glam total arithmetic & overflow discipline module")
+
+  ; =========================================================================
+  ; 1. Open algebraic `Option` + zero-cost bridge from `IsFlat` `(:prod :Bool T)`
+  ; =========================================================================
+  (:data Option ((~T : (:Type 0)))
+    (None)
+    (Some ($ ~T)))
+
+  (:extend opt
+    (:introduce from_pair :
+      (:pi ((~T : (:Type 0)))
+        (:-> ($ (:prod :Bool ~T)) (:Data ^Option ~T))) =
+      (:lam ((~T : (:Type 0)) ($p : (:prod :Bool ~T)))
+        (:let-pair ($ok $v) $p
+          (:if $ok
+            (:ctor ^Option.Some (:type-args ~T) $v)
+            (:ctor ^Option.None (:type-args ~T))))))
+
+    (:introduce unwrap_or :
+      (:pi ((~T : (:Type 0)))
+        (:-> ($ (:Data ^Option ~T)) ($ ~T) ~T)) =
+      (:lam ((~T : (:Type 0)) ($o : (:Data ^Option ~T)) ($def : ~T))
+        (:match $o ^Option ~T
+          (:arm None () $def)
+          (:arm Some ($v) $v))))
+
+    (:introduce u64_add : (:-> ($ :U64) ($ :U64) (:Data ^Option :U64)) =
+      (:lam (($a : :U64) ($b : :U64))
+        (:auto from_pair (:u64.add.opt $a $b))))
+
+    (:introduce u64_div : (:-> ($ :U64) ($ :U64) (:Data ^Option :U64)) =
+      (:lam (($a : :U64) ($b : :U64))
+        (:auto from_pair (:u64.div.opt $a $b))))
+
+    (:introduce i8_div : (:-> ($ :I8) ($ :I8) (:Data ^Option :I8)) =
+      (:lam (($a : :I8) ($b : :I8))
+        (:auto from_pair (:i8.div.opt $a $b)))))
+
+  ; =========================================================================
+  ; 2. Exact 128-bit unsigned arithmetic (`U128`, `IsFlat`) via `.add.carry`,
+  ;    `.sub.borrow`, and `.mul.wide`!
+  ; =========================================================================
+  (:struct U128
+    (hi : :U64)
+    (lo : :U64))
+
+  (:extend u128
+    (:introduce is_flat : (:IsFlat ^U128) = (:flat-proof ^U128))
+
+    (:introduce add : (:-> ($ ^U128) ($ ^U128) ^U128) =
+      (:lam (($a : ^U128) ($b : ^U128))
+        (:let-pair ($c $lo) (:u64.add.carry (:proj $a lo) (:proj $b lo))
+          (:let ($hi0 : :U64) (:u64.add.wrap (:proj $a hi) (:proj $b hi))
+            (:let ($hi : :U64) (:if $c (:u64.add.wrap $hi0 1) $hi0)
+              (:record (hi $hi) (lo $lo)))))))
+
+    (:introduce sub : (:-> ($ ^U128) ($ ^U128) ^U128) =
+      (:lam (($a : ^U128) ($b : ^U128))
+        (:let-pair ($br $lo) (:u64.sub.borrow (:proj $a lo) (:proj $b lo))
+          (:let ($hi0 : :U64) (:u64.sub.wrap (:proj $a hi) (:proj $b hi))
+            (:let ($hi : :U64) (:if $br (:u64.sub.wrap $hi0 1) $hi0)
+              (:record (hi $hi) (lo $lo)))))))
+
+    (:introduce mul_u64 : (:-> ($ :U64) ($ :U64) ^U128) =
+      (:lam (($a : :U64) ($b : :U64))
+        (:let-pair ($hi $lo) (:u64.mul.wide $a $b)
+          (:record (hi $hi) (lo $lo))))))
+
+  ; =========================================================================
+  ; 3. Proof-guarded exact arithmetic (0-cost erased witnesses + Abelian def_eq!)
+  ; =========================================================================
+  (:extend exact
+    (:introduce add_u64 :
+      (:pi (($a : :U64) ($b : :U64) (~pf : (:Eq :Bool (:u64.add.ok $a $b) :true))) :U64) =
+      (:lam (($a : :U64) ($b : :U64) (~pf : (:Eq :Bool (:u64.add.ok $a $b) :true)))
+        (:u64.add.exact $a $b ~pf)))
+
+    (:introduce div_u64 :
+      (:pi (($a : :U64) ($b : :U64) (~pf : (:Eq :Bool (:u64.div.ok $a $b) :true))) :U64) =
+      (:lam (($a : :U64) ($b : :U64) (~pf : (:Eq :Bool (:u64.div.ok $a $b) :true)))
+        (:u64.div.exact $a $b ~pf)))
+
+    ; Symbolic theorem: whenever `a + b` doesn't overflow, `exact == wrap` AND `exact` commutes!
+    (:introduce thm_exact_eq_wrap :
+      (:pi ((~a : :U64) (~b : :U64) (~pf : (:Eq :Bool (:u64.add.ok ~a ~b) :true)))
+        (:Eq :U64 (:u64.add.exact ~a ~b ~pf) (:u64.add.wrap ~a ~b))) =
+      (:lam ((~a : :U64) (~b : :U64) (~pf : (:Eq :Bool (:u64.add.ok ~a ~b) :true)))
+        (:refl :U64 (:u64.add.wrap ~a ~b))))
+
+    (:introduce thm_exact_comm :
+      (:pi ((~a : :U64) (~b : :U64)
+            (~p1 : (:Eq :Bool (:u64.add.ok ~a ~b) :true))
+            (~p2 : (:Eq :Bool (:u64.add.ok ~b ~a) :true)))
+        (:Eq :U64 (:u64.add.exact ~a ~b ~p1) (:u64.add.exact ~b ~a ~p2))) =
+      (:lam ((~a : :U64) (~b : :U64)
+             (~p1 : (:Eq :Bool (:u64.add.ok ~a ~b) :true))
+             (~p2 : (:Eq :Bool (:u64.add.ok ~b ~a) :true)))
+        (:refl :U64 (:u64.add.exact ~a ~b ~p1)))))
+
+  ; =========================================================================
+  ; 4. Concrete evaluated samples verifying every tier end-to-end
+  ; =========================================================================
+  (:extend sample
+    ; `u64::MAX * u64::MAX = (u64::MAX - 1) * 2^64 + 1`
+    (:introduce sq_max : ^U128 =
+      (^u128.mul_u64 18446744073709551615 18446744073709551615))
+    (:introduce sq_max_hi : :U64 = (:proj sq_max hi))
+    (:introduce sq_max_lo : :U64 = (:proj sq_max lo))
+
+    ; `(0, u64::MAX) + (0, 5) = (1, 4)` and `(1, 4) - (0, 5) = (0, u64::MAX)`
+    (:introduce carry_roundtrip : ^U128 =
+      (^u128.sub
+        (^u128.add (:record (hi 0) (lo 18446744073709551615)) (:record (hi 0) (lo 5)))
+        (:record (hi 0) (lo 5))))
+    (:introduce carry_rt_hi : :U64 = (:proj carry_roundtrip hi))
+    (:introduce carry_rt_lo : :U64 = (:proj carry_roundtrip lo))
+
+    ; Auto-discharged exact arithmetic
+    (:introduce exact_sum : :U64 = (:u64.add.exact 100 250 :_))
+    (:introduce exact_div : :U64 = (:u64.div.exact 1000 8 :_))
+
+    ; Total optional division returning default on 0 or `I8::MIN / -1` (ZERO runtime traps!)
+    (:introduce opt_div_zero : :U64 =
+      (:auto ^opt.unwrap_or (^opt.u64_div 42 0) 999))
+    (:introduce opt_ovf_add : :U64 =
+      (:auto ^opt.unwrap_or (^opt.u64_add 18446744073709551615 1) 777))
+    (:introduce opt_i8_min_div_neg1 : :I8 =
+      (:auto ^opt.unwrap_or (^opt.i8_div -128i8 -1i8) 55i8))
+
+    ; Signed wide multiply `(-128i8) * (-128i8) = 16384 = 64 * 256 + 0`
+    (:introduce wide_i8_hi : :I8 =
+      (:let-pair ($hi $lo) (:i8.mul.wide -128i8 -128i8) $hi)))
+
+  ; =========================================================================
+  ; 5. Declarative QTT Law Mutants — every overflow / partiality hole rejected!
+  ; =========================================================================
+  (:introduce arith.META.mutant.ovf_u64_add : :Str =
+    "(:mutant (:expect-qtt) (:introduce bad : :U64 = (:u64.add.exact 18446744073709551615 1 :_)))")
+  (:introduce arith.META.mutant.und_u64_sub : :Str =
+    "(:mutant (:expect-qtt) (:introduce bad : :U64 = (:u64.sub.exact 5 6 :_)))")
+  (:introduce arith.META.mutant.ovf_u64_mul : :Str =
+    "(:mutant (:expect-qtt) (:introduce bad : :U64 = (:u64.mul.exact 4294967296 4294967296 :_)))")
+  (:introduce arith.META.mutant.div_zero_u64 : :Str =
+    "(:mutant (:expect-qtt) (:introduce bad : :U64 = (:u64.div.exact 42 0 :_)))")
+  (:introduce arith.META.mutant.min_div_neg1_i8 : :Str =
+    "(:mutant (:expect-qtt) (:introduce bad : :I8 = (:i8.div.exact -128i8 -1i8 :_)))")
+  (:introduce arith.META.mutant.min_rem_neg1_i8 : :Str =
+    "(:mutant (:expect-qtt) (:introduce bad : :I8 = (:i8.rem.exact -128i8 -1i8 :_)))")
+
+  (:introduce META.doc.summary : :Str =
+    "Type-first total integer arithmetic: wrap, proof-guarded exact, carry/borrow, mul.wide, and total Option"))

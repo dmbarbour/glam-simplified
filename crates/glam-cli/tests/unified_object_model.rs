@@ -98,8 +98,8 @@ fn open_data_and_struct_inheritance_polymorphic_with_and_bundle_roundtrip() {
           (:introduce push_frame : (:-> ($ State) State) =
             (:lam ($st : State)
               (:with State $st
-                (sp (:sub.u64 (:proj $st sp) 16))
-                (open_frames (:add.u64 (:proj $st open_frames) 1)))))
+                (sp (:u64.sub.wrap (:proj $st sp) 16))
+                (open_frames (:u64.add.wrap (:proj $st open_frames) 1)))))
 
           ; Evaluate `ExtExpr` (rebound `Add` takes `ExtExpr`, `Div` works!)
           (:introduce ext_val : ExtExpr =
@@ -352,8 +352,8 @@ fn symmetric_remove_diamond_relative_depth_mounting_and_sigil_shadowing() {
                 (:extend outer
                   (:introduce base_val : :U64 = 100)
                   (:extend inner
-                    (:introduce computed : :U64 = (:add.u64 (:add.u64 ^base_val ^^root_k) 18))
-                    (:override computed = (:add.u64 _computed 7)))))"#,
+                    (:introduce computed : :U64 = (:u64.add.wrap (:u64.add.wrap ^base_val ^^root_k) 18))
+                    (:override computed = (:u64.add.wrap _computed 7)))))"#,
         ],
     );
     assert!(run_glam(&home, &["eval", "nested/head", "outer.inner.computed"]).contains("130"));
@@ -439,12 +439,67 @@ fn symmetric_remove_diamond_relative_depth_mounting_and_sigil_shadowing() {
             r#"(:tx
                 (:introduce ok_rebind : (:-> (! :U64) :U64) =
                   (:lam (!c : :U64)
-                    (:let (!c : :U64) (:add.u64 !c 10)
-                      (:add.u64 !c 32))))
+                    (:let (!c : :U64) (:u64.add.wrap !c 10)
+                      (:u64.add.wrap !c 32))))
                 (:introduce res : :U64 = (ok_rebind 0)))"#,
         ],
     );
     assert!(run_glam(&home, &["eval", "sigils/head", "res"]).contains("42"));
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn total_arithmetic_overflow_disciplines_and_128bit_stdlib() {
+    let home = temp_dir("total_arith");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    run_glam(&home, &["init"]);
+    run_glam(&home, &["project", "new", "arith"]);
+    run_glam(
+        &home,
+        &[
+            "tx",
+            root.join("stdlib/arith.glam").to_str().unwrap(),
+            "--into",
+            "arith/head",
+        ],
+    );
+
+    // 1. QTT typecheck + symbolic theorems + IsFlat U128 witness all check cleanly!
+    let chk = run_glam(&home, &["check", "arith/head", "--json"]);
+    assert!(chk.contains("\"status\":\"ok\""), "{chk}");
+
+    // 2. Verify all 128-bit `.add.carry`/`.sub.borrow`/`.mul.wide`, `.exact`, and `.opt` values!
+    assert!(
+        run_glam(&home, &["eval", "arith/head", "sample.sq_max_hi"])
+            .contains("= 18446744073709551614 ")
+    );
+    assert!(run_glam(&home, &["eval", "arith/head", "sample.sq_max_lo"]).contains("= 1 "));
+    assert!(run_glam(&home, &["eval", "arith/head", "sample.carry_rt_hi"]).contains("= 0 "));
+    assert!(
+        run_glam(&home, &["eval", "arith/head", "sample.carry_rt_lo"])
+            .contains("= 18446744073709551615 ")
+    );
+    assert!(run_glam(&home, &["eval", "arith/head", "sample.exact_sum"]).contains("= 350 "));
+    assert!(run_glam(&home, &["eval", "arith/head", "sample.exact_div"]).contains("= 125 "));
+    assert!(run_glam(&home, &["eval", "arith/head", "sample.opt_div_zero"]).contains("= 999 "));
+    assert!(run_glam(&home, &["eval", "arith/head", "sample.opt_ovf_add"]).contains("= 777 "));
+    assert!(
+        run_glam(&home, &["eval", "arith/head", "sample.opt_i8_min_div_neg1"]).contains("= 55 ")
+    );
+    assert!(run_glam(&home, &["eval", "arith/head", "sample.wide_i8_hi"]).contains("= 64 "));
+
+    // 3. All 6 overflow/underflow/div-by-0/I8::MIN-div-(-1) QTT law mutants MUST be killed!
+    let mut_out = run_glam(&home, &["mutate", "arith/head", "--json"]);
+    assert!(
+        mut_out.contains("\"killed\":6") && mut_out.contains("\"survived\":0"),
+        "expected 6/6 overflow/partiality mutants killed: {mut_out}"
+    );
 
     let _ = fs::remove_dir_all(&home);
 }

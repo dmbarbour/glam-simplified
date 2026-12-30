@@ -229,6 +229,7 @@ def cmd_check_guardrails(_args: argparse.Namespace) -> int:
         ("cli_cold_ms", "glam-cli", g["latency"]["cli_cold_max_ms"], "ms"),
         ("incremental_1k_ms", "glam-obj", g["latency"]["incremental_1k_max_ms"], "ms"),
         ("doubling_ratio", "glam-obj", g["throughput"]["max_doubling_ratio"], "x"),
+        ("parser_doubling_ratio", "glam-obj", g["throughput"]["max_doubling_ratio"], "x"),
         ("lazy_slice_10k_ms", "glam-eval", g["latency"]["lazy_slice_10k_max_ms"], "ms"),
         ("eval_doubling_ratio", "glam-eval", g["throughput"]["max_doubling_ratio"], "x"),
     ]
