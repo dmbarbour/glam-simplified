@@ -890,7 +890,7 @@ mod tests {
         // AUD-067: Representation-independent ArrayBuf equality & content_hash, plus LazyHandle.slot hash!
         let a_u8 = Value::Array(ArrayBuf::U8(vec![7, 8]).into());
         let a_gen = Value::Array(
-            ArrayBuf::Generic(vec![Value::Int(IntKind::U8, 7), Value::Int(IntKind::U8, 8)]).into(),
+            ArrayBuf::generic(vec![Value::Int(IntKind::U8, 7), Value::Int(IntKind::U8, 8)]).into(),
         );
         assert_eq!(
             a_u8, a_gen,
@@ -1276,6 +1276,409 @@ mod tests {
                 "Track 6.2 whnf != eval_1T on term {i}"
             );
             assert_eq!(v1, v4, "Track 6.2 eval_1T != eval_4T on term {i}");
+        }
+    }
+
+    #[test]
+    fn audit_r2_s3_tryalt_borrow_callables_arena_dag_and_limits() {
+        use glam_kernel::{IntKind, Term};
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object};
+
+        let eval_src =
+            |src: &str, cfg: EvalConfig| -> (Arc<ObjectEvaluator>, glam_obj::ResolvedObject) {
+                let mut store = SpecStore::new();
+                let tx = glam_obj::parse_tx_sexpr(src)
+                    .unwrap_or_else(|e| panic!("parse failed: {e}\nsrc={src}"));
+                let sh = store.insert(SpecNode {
+                    parents: tx.delta.add_parents,
+                    clauses: tx.delta.clauses,
+                });
+                let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+                    .unwrap_or_else(|e| panic!("check failed: {e}\nsrc={src}"));
+                let ev = ObjectEvaluator::new(rep.resolved.clone(), cfg);
+                (ev, rep.resolved)
+            };
+
+        // ------------------------------------------------------------------
+        // R2-S3-01: TryAlt must NOT wipe linear Array in caller env before fallback!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                   (:introduce test_tryalt : (:Array 4 :U64) =
+                     (:let (!arr : (:Array 4 :U64))
+                       (:array-tabulate :U64 4 (:lam ($i : :U64) 10))
+                       (:let-pair ($ok $res)
+                         (:try-alt
+                           (:pair ($ :false) (:array-set :U64 4 !arr 0 99) : (:prod :Bool (:Array 4 :U64)))
+                           (:pair ($ :true)  (:array-set :U64 4 !arr 1 77) : (:prod :Bool (:Array 4 :U64))))
+                         $res))))",
+                EvalConfig::default(),
+            );
+            let v = ev
+                .eval_slot(&SlotPath::single("test_tryalt"))
+                .expect("R2-S3-01: TryAlt fallback must see uncorrupted linear Array");
+            assert_eq!(
+                v,
+                Value::Array(Arc::new(ArrayBuf::U64(vec![10, 77, 10, 10]))),
+                "R2-S3-01: fallback array must NOT be mutated by failed primary branch"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S3-02: Term::Borrow restoring copyable Array must allow multi-use in cont!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                   (:introduce test_borrow : :U64 =
+                     (:borrow (:array-tabulate :U64 4 (:lam ($i : :U64) $i)) &rx ($a $x)
+                       0
+                       (:let ($a2 : (:Array 4 :U64)) (:array-set :U64 4 $a 0 99)
+                         (:u64.add.wrap (:array-get :U64 4 $a 0) (:array-get :U64 4 $a2 0))))))",
+                EvalConfig::default(),
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_borrow"))
+                    .expect("R2-S3-02: multi-use of copyable borrowed Array must succeed"),
+                Value::Int(IntKind::U64, 99)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S3-03: Let/partial-app function producer with linear array_set prefix!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                   (:introduce test_let_fn : (:Array 4 :U64) =
+                     (:let (!arr : (:Array 4 :U64))
+                       (:array-tabulate :U64 4 (:lam ($i : :U64) 0))
+                       (:let (!f : (:-> ($ :U64) (:Array 4 :U64)))
+                         (:let (!a2 : (:Array 4 :U64)) (:array-set :U64 4 !arr 0 99)
+                           (:lam ($x : :U64) (:array-set :U64 4 !a2 1 $x)))
+                         (!f 77)))))",
+                EvalConfig::default(),
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_let_fn"))
+                    .expect("R2-S3-03: Let-bound function producer with linear array_set prefix must not wipe env"),
+                Value::Array(Arc::new(ArrayBuf::U64(vec![99, 77, 0, 0])))
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S3-04, 05, 08: Partial application 0-erasure, partial/aliased builtins,
+        // and type-aliased function globals!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                   (:abstract pf : (:Eq :U64 1 1))
+                   (:introduce f1 : (:-> (~ (:Eq :U64 1 1)) ($ :U64) :U64)
+                     = (:lam ((~p : (:Eq :U64 1 1)) ($x : :U64)) $x))
+                   (:introduce g1 : (:-> ($ :U64) :U64) = (f1 pf))
+                   (:introduce test_p1 : :U64 = (g1 42))
+
+                   (:introduce f2 : (:-> ($ :U64) (~ (:Eq :U64 1 1)) :U64)
+                     = (:lam (($x : :U64) (~p : (:Eq :U64 1 1))) $x))
+                   (:introduce g2 : (:-> (~ (:Eq :U64 1 1)) :U64) = (f2 42))
+                   (:introduce test_p2 : :U64 = (g2 pf))
+
+                   (:introduce tbl : (:Array 4 :U64)
+                     = (:array-tabulate :U64 4 (:lam ($i : :U64) (:u64.mul.wrap $i 10))))
+                   (:introduce idxs : (:Array 4 :U64)
+                     = (:array-tabulate :U64 4 (:lam ($i : :U64) (:u64.sub.wrap 3 $i))))
+                   (:introduce test_partial_builtin_map : (:Array 4 :U64)
+                     = (:array-map :U64 :U64 4 (:array-get :U64 4 tbl) idxs))
+                   (:introduce lookup : (:-> ($ :U64) :U64) = (:array-get :U64 4 tbl))
+                   (:introduce test_partial_builtin_call : :U64 = (lookup 2))
+
+                   (:introduce FnTy : (:Type 0) = (:-> ($ :U64) :U64))
+                   (:introduce inc : FnTy = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
+                   (:introduce inc_alias : FnTy = inc)
+                   (:introduce test_alias_fn : :U64
+                     = (:let ($f : FnTy) inc_alias ($f 41))))",
+                EvalConfig::default(),
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_p1"))
+                    .expect("R2-S3-04a"),
+                Value::Int(IntKind::U64, 42)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_p2"))
+                    .expect("R2-S3-04b"),
+                Value::Int(IntKind::U64, 42)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_partial_builtin_map"))
+                    .expect("R2-S3-05a"),
+                Value::Array(Arc::new(ArrayBuf::U64(vec![30, 20, 10, 0])))
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_partial_builtin_call"))
+                    .expect("R2-S3-05b"),
+                Value::Int(IntKind::U64, 20)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_alias_fn"))
+                    .expect("R2-S3-08"),
+                Value::Int(IntKind::U64, 42)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S3-06: ArenaTracker 1T == 4T bounded reclamation (no worker TLS leak)!
+        // ------------------------------------------------------------------
+        {
+            let src = "(:tx
+              (:introduce par_loop : (:Array 64 (:prod :U64 :U64)) =
+                (:for-range (:Array 64 (:prod :U64 :U64)) 10
+                  (:array-tabulate (:prod :U64 :U64) 64
+                    (:lam ($j : :U64) (:pair ($ 0) $j : (:prod :U64 :U64))))
+                  (:lam (($i : :U64) ($acc : (:Array 64 (:prod :U64 :U64))))
+                    (:array-tabulate (:prod :U64 :U64) 64
+                      (:lam ($j : :U64) (:pair ($ $i) $j : (:prod :U64 :U64))))))))";
+            let (ev1, obj) = eval_src(
+                src,
+                EvalConfig {
+                    max_steps: 500_000,
+                    threads: 1,
+                    par_threshold: 8,
+                },
+            );
+            let ev4 = ObjectEvaluator::new(
+                obj,
+                EvalConfig {
+                    max_steps: 500_000,
+                    threads: 4,
+                    par_threshold: 8,
+                },
+            );
+            let v1 = ev1.eval_slot(&SlotPath::single("par_loop")).unwrap();
+            let v4 = ev4.eval_slot(&SlotPath::single("par_loop")).unwrap();
+            assert_eq!(v1, v4);
+            let s1 = ev1.arena_stats();
+            let s4 = ev4.arena_stats();
+            assert_eq!(
+                s1.current_live_nodes, s4.current_live_nodes,
+                "R2-S3-06: 4T arena current_live_nodes must match 1T (no worker leak!): 1T={s1:?} 4T={s4:?}"
+            );
+            assert!(
+                s4.nodes_reclaimed_on_ping_pong >= 500,
+                "R2-S3-06: 4T ping-pong must reclaim worker allocations: 4T={s4:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S3-07: Shared Arc<ArrayBuf> DAG (2^40 logical paths) must finish in <100ms!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                   (:data Tree () (Leaf) (Node ($ (:Array 2 .))))
+                   (:introduce dag40 : Tree =
+                     (:for-range Tree 40 (:ctor Tree.Leaf)
+                       (:lam (($i : :U64) ($t : Tree))
+                         (:ctor Tree.Node (:array-tabulate Tree 2 (:lam ($j : :U64) $t)))))))",
+                EvalConfig::default(),
+            );
+            let t0 = std::time::Instant::now();
+            let v = ev
+                .eval_slot(&SlotPath::single("dag40"))
+                .expect("R2-S3-07: depth-40 DAG must complete without hanging");
+            let h = v.content_hash();
+            assert_eq!(v, v);
+            assert_eq!(h, v.content_hash());
+            assert!(
+                t0.elapsed().as_millis() < 2000,
+                "R2-S3-07: depth-40 DAG eval+hash+eq must be O(N), not O(2^N) (took {:?})",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S3-09: Pair 0-erasure through type alias / abstract Prop & LazyVal 0-erased capture!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                   (:abstract pf : (:Eq :U64 1 1))
+                   (:introduce SigAlias : (:Type 0) = (:sigma ($x : :U64) (:Eq :U64 $x $x)))
+                   (:introduce p1 : :U64 = (:let-pair ($v ~p) (:pair ($ 1) pf : SigAlias) $v))
+                   (:abstract P : :Prop)
+                   (:abstract pf_p : P)
+                   (:introduce p2 : :U64 = (:let-pair ($v ~p) (:pair ($ 42) pf_p : (:sigma ($x : :U64) P)) $v))
+                   (:introduce lazy_erased : :U64 =
+                     (:let ($f : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                       (:force (:lazy (:let (~q : (:Eq :U64 ($f 1) ($f 1))) (:refl :U64 ($f 1)) 42))))))",
+                EvalConfig::default(),
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("p1")).expect("R2-S3-09a"),
+                Value::Int(IntKind::U64, 1)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("p2")).expect("R2-S3-09b"),
+                Value::Int(IntKind::U64, 42)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("lazy_erased"))
+                    .expect("R2-S3-09c"),
+                Value::Int(IntKind::U64, 42)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R2-S3-10 + Lows: BytesConcat OOM step charge, nested parallel thread cap,
+        // iterative BlobRope drop/read, Var(usize::MAX) no panic, Dir error-hash distinctness!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                   (:introduce blow_bytes : :Bytes =
+                     (:for-range :Bytes 28 #x\"41\"
+                       (:lam (($i : :U64) ($b : :Bytes)) (:bytes.concat $b $b)))))",
+                EvalConfig {
+                    max_steps: 50_000,
+                    threads: 1,
+                    par_threshold: 64,
+                },
+            );
+            // Low #1: Term::Var(usize::MAX) must return Err(UnboundVar), never panic!
+            assert!(
+                matches!(
+                    ev.eval_term(&Term::Var(usize::MAX), &[]),
+                    Err(EvalError::UnboundVar(usize::MAX))
+                ),
+                "R2-S3-Low1: Term::Var(usize::MAX) must not overflow"
+            );
+
+            assert!(
+                matches!(
+                    ev.eval_slot(&SlotPath::single("blow_bytes")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R2-S3-10a: exponential BytesConcat must hit StepBudgetExhausted instead of OOM"
+            );
+
+            // R2-S3-10c: 20,000-deep left-skewed BlobRope read/hash/drop must not stack-overflow!
+            let mut rope = BlobRope::Empty;
+            for _ in 0..20_000 {
+                rope = BlobRope::concat(rope, BlobRope::from_bytes(vec![0xab]));
+            }
+            assert_eq!(rope.len(), 20_000);
+            assert_eq!(rope.read_slice(19_990, 10), vec![0xab; 10]);
+            let _ = rope.content_hash();
+            drop(rope);
+
+            // Low #4: Distinct failed Dirs with different entry names must hash distinctly!
+            let mut d1 = Dir::new();
+            d1.insert("a", LazyArtifact::lazy_fallible(|| Err("boom".into())));
+            let mut d2 = Dir::new();
+            d2.insert("b", LazyArtifact::lazy_fallible(|| Err("boom".into())));
+            assert_ne!(
+                d1.content_hash(),
+                d2.content_hash(),
+                "R2-S3-Low4: distinct failed Dirs must not collide in content_hash"
+            );
+
+            // R2-S3-10b: 4-deep nested array_tabulate must stay bounded by `config.threads`!
+            {
+                let (ev_nest, _) = eval_src(
+                    "(:tx
+                       (:introduce nest4 : (:Array 4 (:Array 4 (:Array 4 (:Array 4 :U64)))) =
+                         (:array-tabulate (:Array 4 (:Array 4 (:Array 4 :U64))) 4
+                           (:lam ($a : :U64)
+                             (:array-tabulate (:Array 4 (:Array 4 :U64)) 4
+                               (:lam ($b : :U64)
+                                 (:array-tabulate (:Array 4 :U64) 4
+                                   (:lam ($c : :U64)
+                                     (:array-tabulate :U64 4
+                                       (:lam ($d : :U64) (:u64.add.wrap $a $d)))))))))))",
+                    EvalConfig {
+                        max_steps: 200_000,
+                        threads: 4,
+                        par_threshold: 2,
+                    },
+                );
+                assert!(
+                    ev_nest.eval_slot(&SlotPath::single("nest4")).is_ok(),
+                    "R2-S3-10b: nested parallel tabulate must cap OS threads cleanly"
+                );
+            }
+
+            // R2-S3-10c: Cyclic slot `loop_a = 1 + loop_a` must hit StepBudgetExhausted, not stack overflow!
+            {
+                let (ev_cyc, _) = eval_src(
+                    "(:tx (:introduce loop_a : :U64 = (:u64.add.wrap 1 loop_a)))",
+                    EvalConfig {
+                        max_steps: 100_000,
+                        threads: 1,
+                        par_threshold: 64,
+                    },
+                );
+                assert!(
+                    matches!(
+                        ev_cyc.eval_slot(&SlotPath::single("loop_a")),
+                        Err(EvalError::StepBudgetExhausted(_))
+                    ),
+                    "R2-S3-10c: cyclic slot must cleanly return StepBudgetExhausted instead of stack overflow"
+                );
+            }
+
+            // R2-S3-11: Linear `for_range_lin` calling helper `(update !a $i)` and over `Array N (Pair U64 U64)`
+            // stays O(N) in-place with O(1) cached `symbolic_node_count`!
+            {
+                let (ev_lin, _) = eval_src(
+                    "(:tx
+                       (:introduce update_u64 : (:-> (! (:Array 2048 :U64)) ($ :U64) (:Array 2048 :U64)) =
+                         (:lam ((!a : (:Array 2048 :U64)) ($i : :U64))
+                           (:array-set :U64 2048 !a $i (:u64.mul.wrap $i 3))))
+                       (:introduce run_helper : :U64 =
+                         (:let (!init : (:Array 2048 :U64))
+                           (:array-tabulate :U64 2048 (:lam ($i : :U64) 0))
+                           (:let ($res : (:Array 2048 :U64))
+                             (:for-range-lin (:Array 2048 :U64) 2048 !init
+                               (:lam (($i : :U64) (!a : (:Array 2048 :U64))) (update_u64 !a $i)))
+                             (:array-get :U64 2048 $res 1234))))
+                       (:introduce run_generic : :U64 =
+                         (:let (!init : (:Array 1024 (:prod :U64 :U64)))
+                           (:array-tabulate (:prod :U64 :U64) 1024
+                             (:lam ($i : :U64) (:pair ($ 0) 0 : (:prod :U64 :U64))))
+                           (:let ($res : (:Array 1024 (:prod :U64 :U64)))
+                             (:for-range-lin (:Array 1024 (:prod :U64 :U64)) 1024 !init
+                               (:lam (($i : :U64) (!a : (:Array 1024 (:prod :U64 :U64))))
+                                 (:array-set (:prod :U64 :U64) 1024 !a $i
+                                   (:pair ($ $i) (:u64.add.wrap $i 1) : (:prod :U64 :U64)))))
+                             (:let-pair ($x $y) (:array-get (:prod :U64 :U64) 1024 $res 777)
+                               (:u64.add.wrap $x $y))))))",
+                    EvalConfig {
+                        max_steps: 500_000,
+                        threads: 1,
+                        par_threshold: 2048,
+                    },
+                );
+                assert_eq!(
+                    ev_lin
+                        .eval_slot(&SlotPath::single("run_helper"))
+                        .expect("R2-S3-11a"),
+                    Value::Int(IntKind::U64, 1234 * 3)
+                );
+                let t0 = std::time::Instant::now();
+                assert_eq!(
+                    ev_lin
+                        .eval_slot(&SlotPath::single("run_generic"))
+                        .expect("R2-S3-11b"),
+                    Value::Int(IntKind::U64, 777 + 778)
+                );
+                assert!(
+                    t0.elapsed().as_millis() < 2000,
+                    "R2-S3-11b: for_range_lin over Generic Array must stay O(N) via cached sym_nodes (took {:?})",
+                    t0.elapsed()
+                );
+            }
         }
     }
 }

@@ -12,11 +12,15 @@
 //! - **Linear `1` in-place array updates**: `array_set` mutates unboxed `ArrayBuf` in `O(1)`.
 //! - **Lazy memoized object slots & first-order `Lazy A` handles** powering lazy Merkle `Dir`s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
+
+/// Hard call-depth ceiling preventing uncatchable Rust stack overflow on cyclic slots or deep Rec
+/// even on default 2 MiB debug test stacks (`R2-S3-10`).
+const MAX_EVAL_DEPTH: usize = 192;
 
 use glam_kernel::{
     Env, IntKind, PrimOp, Term, Usage, eval_add_carry, eval_arith_checked, eval_mul_wide,
@@ -429,13 +433,48 @@ pub fn std_eval_env() -> Env {
     env
 }
 
+/// Builtin runtime arity and `Usage::Zero` erased-parameter bitmask (`bit i == 1` => arg `i` is erased).
+fn builtin_spec(name: &str) -> Option<(usize, u32)> {
+    match name {
+        "array_tabulate" => Some((3, 0b0001)),
+        "array_map" => Some((5, 0b00111)),
+        "array_get" => Some((4, 0b0011)),
+        "array_set" => Some((5, 0b0011)),
+        "array_reduce" => Some((5, 0b0011)),
+        "array_scan" => Some((5, 0b0011)),
+        "array_u32_to_bytes_le" => Some((2, 0b0001)),
+        "for_range" | "for_range_lin" => Some((4, 0b0001)),
+        "iterate_until" => Some((4, 0b0001)),
+        "par_pair" => Some((4, 0b0011)),
+        "dir_insert_blob" | "dir_insert_dir" | "dir_insert_lazy_blob" => Some((3, 0)),
+        "dir_tabulate_lazy" => Some((2, 0)),
+        _ => None,
+    }
+}
+
+/// Safe de Bruijn index resolution (`idx.checked_add(1)` prevents `usize::MAX` overflow, `R2-S3-Low1`).
+#[inline]
+fn db_pos(env_len: usize, idx: usize) -> Result<usize, EvalError> {
+    idx.checked_add(1)
+        .and_then(|s| env_len.checked_sub(s))
+        .ok_or(EvalError::UnboundVar(idx))
+}
+
 /// Internal evaluator stack slot: first-order `Value` (carrying `linear` ownership tag for
-/// `O(1)` in-place `array_set` move) OR non-escaping second-class callable (trait methods,
-/// `Rec` self-refs, local `let`-bound functions, and callbacks). NEVER stored in `Value`.
+/// `O(1)` in-place `array_set` move), non-escaping second-class callable, or partially applied
+/// builtin (`R2-S3-05`). NEVER stored in `Value`.
 #[derive(Clone, Debug)]
 enum EnvSlot {
     Val { val: Value, linear: bool },
     SecondClass { term: Term, env: Vec<EnvSlot> },
+    PartialBuiltin { name: String, args: Vec<PendingArg> },
+}
+
+/// Queued argument for unified second-class callable dispatch (`R2-S3-04` lazy `0`-erasure).
+#[derive(Clone, Debug)]
+enum PendingArg {
+    Uneval { term: Term, env: Vec<EnvSlot> },
+    Slot(EnvSlot),
 }
 
 impl EnvSlot {
@@ -458,16 +497,21 @@ impl EnvSlot {
 
 /// Non-escaping second-class callable passed transiently into higher-order builtins (`map`, `scan`, etc.).
 #[derive(Clone, Debug)]
-struct SecondClassFn<'a> {
-    term: &'a Term,
-    env: Vec<EnvSlot>,
+struct SecondClassFn {
+    slot: EnvSlot,
 }
 
-/// RAII decrement guard bounding concurrent `par_pair` worker threads (AUD-065).
-struct ThreadSlotGuard<'a>(&'a AtomicUsize);
-impl Drop for ThreadSlotGuard<'_> {
+/// RAII decrement guard bounding total concurrent parallel worker threads across nested combinators (`R2-S3-10`).
+struct MultiThreadSlotGuard<'a> {
+    counter: &'a AtomicUsize,
+    reserved: usize,
+}
+
+impl Drop for MultiThreadSlotGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if self.reserved > 0 {
+            self.counter.fetch_sub(self.reserved, Ordering::Relaxed);
+        }
     }
 }
 
@@ -551,43 +595,177 @@ impl ObjectEvaluator {
         }
     }
 
+    /// Reserve up to `want` additional OS worker threads under `self.config.threads` (`R2-S3-10`).
+    fn acquire_worker_slots(&self, want: usize) -> MultiThreadSlotGuard<'_> {
+        let cap = self.config.threads.saturating_sub(1);
+        if want == 0 || cap == 0 {
+            return MultiThreadSlotGuard {
+                counter: &self.active_par_threads,
+                reserved: 0,
+            };
+        }
+        let mut reserved = 0usize;
+        let _ = self
+            .active_par_threads
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let avail = cap.saturating_sub(cur);
+                let take = avail.min(want);
+                reserved = take;
+                (take > 0).then_some(cur + take)
+            });
+        MultiThreadSlotGuard {
+            counter: &self.active_par_threads,
+            reserved,
+        }
+    }
+
+    /// Charge `n` steps against `max_steps` (used both per evaluation step and for bulk byte allocations).
+    #[inline]
+    fn charge_steps(&self, n: usize) -> Result<(), EvalError> {
+        let s = self.steps.fetch_add(n, Ordering::Relaxed).saturating_add(n);
+        if s > self.config.max_steps {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
+        Ok(())
+    }
+
     /// Evaluate a concrete slot by `SlotPath`, memoizing its first-order `Value`.
     ///
     /// Skips memoizing values that contain a `Dir` (whose lazy thunks capture `Arc<Self>`)
     /// to prevent strong reference cycles leaking `ObjectEvaluator` (AUD-058).
     pub fn eval_slot(self: &Arc<Self>, path: &SlotPath) -> Result<Value, EvalError> {
+        let mut task_live = 0usize;
+        self.eval_slot_depth(path, 0, &mut task_live)
+    }
+
+    fn eval_slot_depth(
+        self: &Arc<Self>,
+        path: &SlotPath,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
         if let Some(cached) = self.memo.read().unwrap().get(path) {
             return Ok(cached.clone());
         }
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
         let elab = self.resolve_global_eval_term(&path.to_dotted())?;
-        let val = self.eval_term(&elab, &[])?;
+        let val = self.eval_inner(&elab, &mut [], depth + 1, task_live)?;
         if !value_contains_dir(&val) {
             self.memo.write().unwrap().insert(path.clone(), val.clone());
         }
         Ok(val)
     }
 
-    /// True iff `name` refers to a resolved term slot whose contract is a `Pi` function type
-    /// (covering `Lam`, `Rec`, slot aliases, `@layer` prior overrides, and conditional functions, AUD-064).
+    /// Unfold type-alias globals through `self.object.slots` to inspect underlying `Pi`/`Sigma`/`Prop`.
+    fn unfold_type_head<'a>(&'a self, ty: &'a Term, mut depth: usize) -> &'a Term {
+        let mut cur = ty;
+        while depth > 0 {
+            depth -= 1;
+            match cur {
+                Term::Global(name) => {
+                    let sp = SlotPath::from_dotted(name);
+                    if let Some(ResolvedSlot::Term { layers, .. }) = self.object.slots.get(&sp)
+                        && let Some(top) = layers.last()
+                    {
+                        cur = &top.term;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    /// True iff `ty` is a `0`-erased proposition or type sort (unfolding type aliases and checking
+    /// `Prop`-valued abstract/term contracts and predicate applications, `R2-S3-09`).
+    fn is_erased_type(&self, ty: &Term, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match self.unfold_type_head(ty, 16) {
+            Term::Prop | Term::Eq { .. } | Term::IsFlat(_) | Term::Type(_) => true,
+            Term::Pi { body_ty, .. } => self.is_erased_type(body_ty, depth - 1),
+            Term::Sigma {
+                fst_mult,
+                fst_ty,
+                snd_ty,
+            } => {
+                (*fst_mult == Usage::Zero || self.is_erased_type(fst_ty, depth - 1))
+                    && self.is_erased_type(snd_ty, depth - 1)
+            }
+            Term::If {
+                then_br, else_br, ..
+            } => self.is_erased_type(then_br, depth - 1) && self.is_erased_type(else_br, depth - 1),
+            Term::Global(name) => {
+                let sp = SlotPath::from_dotted(name);
+                match self.object.slots.get(&sp) {
+                    Some(
+                        ResolvedSlot::Abstract { contract, .. }
+                        | ResolvedSlot::Term { contract, .. },
+                    ) => matches!(self.unfold_type_head(contract, 8), Term::Prop),
+                    _ => false,
+                }
+            }
+            Term::App { fun, .. } => {
+                let mut h = fun.as_ref();
+                while let Term::App { fun: f, .. } = h {
+                    h = f;
+                }
+                if let Term::Global(name) = h {
+                    let sp = SlotPath::from_dotted(name);
+                    if let Some(
+                        ResolvedSlot::Abstract { contract, .. }
+                        | ResolvedSlot::Term { contract, .. },
+                    ) = self.object.slots.get(&sp)
+                    {
+                        let mut ct = self.unfold_type_head(contract, 8);
+                        while let Term::Pi { body_ty, .. } = ct {
+                            ct = self.unfold_type_head(body_ty, 8);
+                        }
+                        return matches!(ct, Term::Prop);
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// True iff `name` refers to a builtin function or resolved term slot whose contract unfolds to
+    /// `Term::Pi` (or whose target layer/explicit `@layer.<k>` body is `Lam`/`Rec`, `R2-S3-05`, `R2-S3-08`).
     fn is_function_global(&self, name: &str) -> bool {
-        let sp = if let Some(rest) = name.strip_prefix("@layer.")
-            && let Some((_, dotted)) = rest.split_once('.')
+        if builtin_spec(name).is_some() {
+            return true;
+        }
+        let (sp, explicit_layer) = if let Some(rest) = name.strip_prefix("@layer.")
+            && let Some((idx_s, dotted)) = rest.split_once('.')
         {
-            SlotPath::from_dotted(dotted)
+            (SlotPath::from_dotted(dotted), idx_s.parse::<usize>().ok())
         } else {
-            SlotPath::from_dotted(name)
+            (SlotPath::from_dotted(name), None)
         };
         if let Some(ResolvedSlot::Term {
             contract, layers, ..
         }) = self.object.slots.get(&sp)
         {
-            if matches!(contract, Term::Pi { .. }) {
+            if matches!(self.unfold_type_head(contract, 16), Term::Pi { .. }) {
                 return true;
             }
-            if let Some(top) = layers.last()
-                && matches!(top.term, Term::Lam { .. } | Term::Rec { .. })
-            {
-                return true;
+            let target_layer = match explicit_layer {
+                Some(i) => layers.get(i),
+                None => layers.last(),
+            };
+            if let Some(l) = target_layer {
+                if matches!(self.unfold_type_head(&l.contract, 16), Term::Pi { .. }) {
+                    return true;
+                }
+                if matches!(l.term, Term::Lam { .. } | Term::Rec { .. }) {
+                    return true;
+                }
             }
         }
         false
@@ -596,14 +774,21 @@ impl ObjectEvaluator {
     /// Evaluate any closed or locally-scoped `Term` against this object's slots.
     pub fn eval_term(self: &Arc<Self>, term: &Term, env: &[Value]) -> Result<Value, EvalError> {
         let mut slots: Vec<EnvSlot> = env.iter().cloned().map(EnvSlot::val).collect();
-        self.eval_inner(term, &mut slots)
+        let mut task_live = 0usize;
+        self.eval_inner(term, &mut slots, 0, &mut task_live)
     }
 
-    fn eval_inner(self: &Arc<Self>, term: &Term, env: &mut [EnvSlot]) -> Result<Value, EvalError> {
-        let s = self.steps.fetch_add(1, Ordering::Relaxed) + 1;
-        if s > self.config.max_steps {
+    fn eval_inner(
+        self: &Arc<Self>,
+        term: &Term,
+        env: &mut [EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        if depth >= MAX_EVAL_DEPTH {
             return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
         }
+        self.charge_steps(1)?;
 
         match term {
             Term::Type(_)
@@ -623,50 +808,48 @@ impl ObjectEvaluator {
             | Term::Pi { .. }
             | Term::Sigma { .. }
             | Term::Eq { .. }
-            | Term::Refl { .. } => {
-                // Types and proofs are strictly `0`-erased at runtime!
-                Ok(Value::Erased)
-            }
+            | Term::Refl { .. } => Ok(Value::Erased),
             Term::UnitVal => Ok(Value::Unit),
             Term::BoolVal(b) => Ok(Value::Bool(*b)),
             Term::IntVal(k, v) => Ok(Value::Int(*k, k.normalize(*v))),
             Term::StrVal(s) => Ok(Value::Str(s.clone())),
             Term::BytesVal(b) => Ok(Value::Bytes(b.clone())),
             Term::Var(idx) => {
-                let pos = env
-                    .len()
-                    .checked_sub(1 + *idx)
-                    .ok_or(EvalError::UnboundVar(*idx))?;
+                let pos = db_pos(env.len(), *idx)?;
                 match &env[pos] {
                     EnvSlot::Val { val, .. } => Ok(val.clone()),
-                    EnvSlot::SecondClass { .. } => Err(EvalError::FirstClassFunctionEscaped),
+                    EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
+                        Err(EvalError::FirstClassFunctionEscaped)
+                    }
                 }
             }
             Term::Global(name) => {
                 if name == "dir_empty" {
                     return Ok(Value::Dir(Dir::new()));
                 }
+                if builtin_spec(name).is_some() {
+                    return Err(EvalError::FirstClassFunctionEscaped);
+                }
                 if name.starts_with("@layer.") {
                     let term = self.resolve_global_eval_term(name)?;
-                    return self.eval_term(&term, &[]);
+                    return self.eval_inner(&term, &mut [], depth + 1, task_live);
                 }
                 let sp = SlotPath::from_dotted(name);
-                self.eval_slot(&sp)
+                self.eval_slot_depth(&sp, depth + 1, task_live)
             }
             Term::Lam { .. } | Term::Rec { .. } => Err(EvalError::FirstClassFunctionEscaped),
             Term::Let {
                 mult, val, body, ..
             } => {
-                // `0`-erased bindings are NEVER evaluated; second-class functions bind cleanly (AUD-064)!
                 let slot = if *mult == Usage::Zero {
                     EnvSlot::val(Value::Erased)
                 } else {
-                    self.eval_arg_slot(val, env, *mult)?
+                    self.eval_to_slot(val, env, *mult, depth + 1, task_live)?
                 };
                 let mut next_env = Vec::with_capacity(env.len() + 1);
                 next_env.extend_from_slice(env);
                 next_env.push(slot);
-                self.eval_inner(body, &mut next_env)
+                self.eval_inner(body, &mut next_env, depth + 1, task_live)
             }
             Term::Pair {
                 fst_mult,
@@ -677,43 +860,43 @@ impl ObjectEvaluator {
                 let v1 = if *fst_mult == Usage::Zero {
                     Value::Erased
                 } else {
-                    self.eval_inner(fst, env)?
+                    self.eval_inner(fst, env, depth + 1, task_live)?
                 };
-                // Skip `Prop` / `Eq` / `IsFlat` / `Type` second components at runtime (AUD-061b)!
-                let snd_erased = matches!(
-                    sigma_ty.as_ref(),
-                    Term::Sigma { snd_ty, .. } if is_erased_prop_or_type(snd_ty)
-                );
+                // Unfold type aliases & check abstract/applied `Prop` contracts (`R2-S3-09`)!
+                let snd_erased = match self.unfold_type_head(sigma_ty, 16) {
+                    Term::Sigma { snd_ty, .. } => self.is_erased_type(snd_ty, 16),
+                    _ => false,
+                };
                 let v2 = if snd_erased {
                     Value::Erased
                 } else {
-                    self.eval_inner(snd, env)?
+                    self.eval_inner(snd, env, depth + 1, task_live)?
                 };
-                self.arena.alloc_symbolic(1);
+                self.arena.alloc_symbolic(task_live, 1);
                 Ok(Value::Pair(Box::new(v1), Box::new(v2)))
             }
             Term::LetPair { pair, body } => {
-                let Value::Pair(v1, v2) = self.eval_inner(pair, env)? else {
+                let Value::Pair(v1, v2) = self.eval_inner(pair, env, depth + 1, task_live)? else {
                     return Err(EvalError::TypeError("LetPair expected Pair".into()));
                 };
                 let mut next_env = Vec::with_capacity(env.len() + 2);
                 next_env.extend_from_slice(env);
                 next_env.push(EnvSlot::val(*v1));
                 next_env.push(EnvSlot::val(*v2));
-                self.eval_inner(body, &mut next_env)
+                self.eval_inner(body, &mut next_env, depth + 1, task_live)
             }
             Term::If {
                 cond,
                 then_br,
                 else_br,
             } => {
-                let Value::Bool(b) = self.eval_inner(cond, env)? else {
+                let Value::Bool(b) = self.eval_inner(cond, env, depth + 1, task_live)? else {
                     return Err(EvalError::TypeError("If expected Bool".into()));
                 };
                 if b {
-                    self.eval_inner(then_br, env)
+                    self.eval_inner(then_br, env, depth + 1, task_live)
                 } else {
-                    self.eval_inner(else_br, env)
+                    self.eval_inner(else_br, env, depth + 1, task_live)
                 }
             }
             Term::PrimOp {
@@ -723,32 +906,48 @@ impl ObjectEvaluator {
                 if args.len() != 3 {
                     return Err(EvalError::TypeError("IntExact expected 3 args".into()));
                 }
-                // True runtime `0`-erasure: NEVER evaluate `args[2]` (`~pf` witness)!
-                let v0 = self.eval_inner(&args[0], env)?;
-                let v1 = self.eval_inner(&args[1], env)?;
+                let v0 = self.eval_inner(&args[0], env, depth + 1, task_live)?;
+                let v1 = self.eval_inner(&args[1], env, depth + 1, task_live)?;
                 eval_prim_value(PrimOp::IntExact(*k, *aop), &[v0, v1])
             }
             Term::PrimOp { op, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.eval_inner(a, env)?);
+                    vals.push(self.eval_inner(a, env, depth + 1, task_live)?);
+                }
+                // Charge byte/string allocation growth BEFORE allocating to prevent OOM (`R2-S3-10`)!
+                match (op, vals.as_slice()) {
+                    (PrimOp::BytesConcat, [Value::Bytes(a), Value::Bytes(b)]) => {
+                        let new_len = a.len().saturating_add(b.len());
+                        self.charge_steps(new_len / 64)?;
+                    }
+                    (PrimOp::StrConcat, [Value::Str(a), Value::Str(b)]) => {
+                        let new_len = a.len().saturating_add(b.len());
+                        self.charge_steps(new_len / 64)?;
+                    }
+                    (PrimOp::BytesPushLe(k), [Value::Bytes(b), _]) => {
+                        let new_len = b.len().saturating_add(k.byte_len());
+                        self.charge_steps(new_len / 64)?;
+                    }
+                    _ => {}
                 }
                 let out = eval_prim_value(*op, &vals)?;
                 if matches!(out, Value::Pair(..)) {
-                    self.arena.alloc_symbolic(1);
+                    self.arena.alloc_symbolic(task_live, 1);
                 }
                 Ok(out)
             }
             Term::RecordVal(fields) => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (k, v) in fields {
-                    out.push((k.clone(), self.eval_inner(v, env)?));
+                    out.push((k.clone(), self.eval_inner(v, env, depth + 1, task_live)?));
                 }
-                self.arena.alloc_symbolic(1);
+                self.arena.alloc_symbolic(task_live, 1);
                 Ok(Value::Record(out))
             }
             Term::Proj { expr, field } => {
-                let Value::Record(fields) = self.eval_inner(expr, env)? else {
+                let Value::Record(fields) = self.eval_inner(expr, env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("Proj expected Record".into()));
                 };
                 fields
@@ -758,21 +957,22 @@ impl ObjectEvaluator {
                     .ok_or_else(|| EvalError::TypeError(format!("unknown record field '{field}'")))
             }
             Term::LazyVal(inner) => {
-                // Fail closed if `inner` references any captured second-class callable (AUD-063).
+                // Fail closed if `inner` references any captured second-class callable in a runtime
+                // (non-`0`-erased) position (`AUD-063`, `R2-S3-09`).
                 let mut env_data = Vec::with_capacity(env.len());
                 for (pos, s) in env.iter().enumerate() {
                     match s {
                         EnvSlot::Val { val, .. } => env_data.push(val.clone()),
-                        EnvSlot::SecondClass { .. } => {
+                        EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
                             let db_idx = env.len() - 1 - pos;
-                            if term_mentions_free_var(inner, db_idx, 0) {
+                            if term_mentions_runtime_free_var(inner, db_idx, 0) {
                                 return Err(EvalError::FirstClassFunctionEscaped);
                             }
                             env_data.push(Value::Erased);
                         }
                     }
                 }
-                self.arena.alloc_symbolic(1);
+                self.arena.alloc_symbolic(task_live, 1);
                 Ok(Value::Lazy(Box::new(LazyHandle {
                     root_spec: Some(self.object.root_spec.clone()),
                     slot: None,
@@ -781,10 +981,12 @@ impl ObjectEvaluator {
                 })))
             }
             Term::Force(expr) => {
-                let Value::Lazy(handle) = self.eval_inner(expr, env)? else {
+                let Value::Lazy(handle) = self.eval_inner(expr, env, depth + 1, task_live)? else {
                     return Err(EvalError::TypeError("Force expected Lazy".into()));
                 };
-                self.eval_term(&handle.expr, &handle.env_data)
+                let mut slots: Vec<EnvSlot> =
+                    handle.env_data.into_iter().map(EnvSlot::val).collect();
+                self.eval_inner(&handle.expr, &mut slots, depth + 1, task_live)
             }
             Term::Ctor {
                 data_name,
@@ -792,7 +994,6 @@ impl ObjectEvaluator {
                 fields,
                 ..
             } => {
-                // Skip evaluating `Usage::Zero` constructor fields (true 0-erasure parity, AUD-061a)!
                 let ctor_field_mults: Option<&[(Usage, Term)]> = self
                     .object
                     .slots
@@ -811,10 +1012,10 @@ impl ObjectEvaluator {
                     {
                         vals.push(Value::Erased);
                     } else {
-                        vals.push(self.eval_inner(f, env)?);
+                        vals.push(self.eval_inner(f, env, depth + 1, task_live)?);
                     }
                 }
-                self.arena.alloc_symbolic(1);
+                self.arena.alloc_symbolic(task_live, 1);
                 Ok(Value::Data {
                     data_name: data_name.clone(),
                     ctor_idx: *ctor_idx,
@@ -826,7 +1027,7 @@ impl ObjectEvaluator {
             } => {
                 let Value::Data {
                     ctor_idx, fields, ..
-                } = self.eval_inner(scrutinee, env)?
+                } = self.eval_inner(scrutinee, env, depth + 1, task_live)?
                 else {
                     return Err(EvalError::TypeError("Match expected inductive Data".into()));
                 };
@@ -839,76 +1040,277 @@ impl ObjectEvaluator {
                 let mut next_env = Vec::with_capacity(env.len() + fields.len());
                 next_env.extend_from_slice(env);
                 next_env.extend(fields.into_iter().map(EnvSlot::val));
-                self.eval_inner(&arm.body, &mut next_env)
+                self.eval_inner(&arm.body, &mut next_env, depth + 1, task_live)
             }
             Term::Borrow { target, obs, cont } => {
-                let target_val = self.eval_inner(target, env)?;
+                let target_val = self.eval_inner(target, env, depth + 1, task_live)?;
                 let mut obs_env = Vec::with_capacity(env.len() + 1);
                 obs_env.extend_from_slice(env);
                 obs_env.push(EnvSlot::val(target_val.clone()));
-                let obs_val = self.eval_inner(obs, &mut obs_env)?;
+                let obs_val = self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
+                // Push restored `target_val` as non-linear (`linear: false`) so copyable borrowed
+                // Arrays legally reused multiple times in `cont` are never wiped (`R2-S3-02`)!
                 let mut cont_env = Vec::with_capacity(env.len() + 2);
                 cont_env.extend_from_slice(env);
-                cont_env.push(EnvSlot::with_mult(Usage::One, target_val));
+                cont_env.push(EnvSlot::val(target_val));
                 cont_env.push(EnvSlot::val(obs_val));
-                self.eval_inner(cont, &mut cont_env)
+                self.eval_inner(cont, &mut cont_env, depth + 1, task_live)
             }
             Term::TryAlt { primary, fallback } => {
-                let mark = self.arena.mark();
-                let p = self.eval_inner(primary, env)?;
+                let mark = *task_live;
+                // Clone `env` for `primary` so linear `take_array_arg` moves NEVER wipe caller `env`
+                // before `fallback` runs and `Arc::make_mut` stays copy-on-write (`R2-S3-01`)!
+                let mut primary_env = env.to_vec();
+                let p = self.eval_inner(primary, &mut primary_env, depth + 1, task_live)?;
                 if let Value::Pair(ref ok, _) = p
                     && matches!(**ok, Value::Bool(true))
                 {
                     return Ok(p);
                 }
-                // `O(1)` bump-arena rewind reclaiming every failed-branch symbolic allocation!
-                self.arena.rewind(mark);
-                self.eval_inner(fallback, env)
+                self.arena.rewind(task_live, mark);
+                self.eval_inner(fallback, env, depth + 1, task_live)
             }
-            Term::App { .. } => self.eval_app_spine(term, env),
+            Term::App { .. } => self.eval_app_spine(term, env, depth, task_live),
         }
     }
 
-    /// Evaluate an argument passed to a `Lam` / `Let` into either a first-order `EnvSlot::Val`
-    /// or a non-escaping `EnvSlot::SecondClass` callable (for trait methods, aliases, callbacks).
-    fn eval_arg_slot(
+    /// Non-speculative reducer turning any `Term` into an `EnvSlot` (`Val`, `SecondClass`, or
+    /// `PartialBuiltin`) WITHOUT speculative `eval_inner` mutation or double-evaluation (`R2-S3-03`)!
+    fn eval_to_slot(
         self: &Arc<Self>,
-        arg: &Term,
+        term: &Term,
         env: &mut [EnvSlot],
         mult: Usage,
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<EnvSlot, EvalError> {
-        match arg {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
+        match term {
             Term::Lam { .. } | Term::Rec { .. } => Ok(EnvSlot::SecondClass {
-                term: arg.clone(),
+                term: term.clone(),
                 env: env.to_vec(),
             }),
             Term::Var(idx) => {
-                let pos = env
-                    .len()
-                    .checked_sub(1 + *idx)
-                    .ok_or(EvalError::UnboundVar(*idx))?;
-                match &env[pos] {
-                    EnvSlot::Val { val, .. } => Ok(EnvSlot::with_mult(mult, val.clone())),
-                    sc @ EnvSlot::SecondClass { .. } => Ok(sc.clone()),
+                let pos = db_pos(env.len(), *idx)?;
+                match &mut env[pos] {
+                    EnvSlot::Val { val, linear } => {
+                        // Move linear `Usage::One` values in `O(1)` so `Arc::strong_count == 1`
+                        // across `let` aliases and helper function calls (`R2-S3-11`)!
+                        if mult == Usage::One && *linear {
+                            let moved = std::mem::replace(val, Value::Erased);
+                            Ok(EnvSlot::with_mult(Usage::One, moved))
+                        } else {
+                            Ok(EnvSlot::with_mult(mult, val.clone()))
+                        }
+                    }
+                    sc => Ok(sc.clone()),
                 }
             }
-            Term::Global(name) if name != "dir_empty" => {
+            Term::Global(name) => {
+                if name == "dir_empty" {
+                    return Ok(EnvSlot::with_mult(mult, Value::Dir(Dir::new())));
+                }
+                if builtin_spec(name).is_some() {
+                    return Ok(EnvSlot::PartialBuiltin {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    });
+                }
                 if self.is_function_global(name) {
                     return Ok(EnvSlot::SecondClass {
-                        term: arg.clone(),
+                        term: term.clone(),
                         env: Vec::new(),
                     });
                 }
-                Ok(EnvSlot::with_mult(mult, self.eval_inner(arg, env)?))
+                Ok(EnvSlot::with_mult(
+                    mult,
+                    self.eval_inner(term, env, depth + 1, task_live)?,
+                ))
             }
-            _ => match self.eval_inner(arg, env) {
-                Ok(v) => Ok(EnvSlot::with_mult(mult, v)),
-                Err(EvalError::FirstClassFunctionEscaped) => Ok(EnvSlot::SecondClass {
-                    term: arg.clone(),
-                    env: env.to_vec(),
-                }),
-                Err(e) => Err(e),
-            },
+            Term::Let {
+                mult: lm,
+                val,
+                body,
+                ..
+            } => {
+                self.charge_steps(1)?;
+                let slot = if *lm == Usage::Zero {
+                    EnvSlot::val(Value::Erased)
+                } else {
+                    self.eval_to_slot(val, env, *lm, depth + 1, task_live)?
+                };
+                let mut next_env = Vec::with_capacity(env.len() + 1);
+                next_env.extend_from_slice(env);
+                next_env.push(slot);
+                self.eval_to_slot(body, &mut next_env, mult, depth + 1, task_live)
+            }
+            Term::LetPair { pair, body } => {
+                self.charge_steps(1)?;
+                let Value::Pair(v1, v2) = self.eval_inner(pair, env, depth + 1, task_live)? else {
+                    return Err(EvalError::TypeError("LetPair expected Pair".into()));
+                };
+                let mut next_env = Vec::with_capacity(env.len() + 2);
+                next_env.extend_from_slice(env);
+                next_env.push(EnvSlot::val(*v1));
+                next_env.push(EnvSlot::val(*v2));
+                self.eval_to_slot(body, &mut next_env, mult, depth + 1, task_live)
+            }
+            Term::Borrow { target, obs, cont } => {
+                self.charge_steps(1)?;
+                let target_val = self.eval_inner(target, env, depth + 1, task_live)?;
+                let mut obs_env = Vec::with_capacity(env.len() + 1);
+                obs_env.extend_from_slice(env);
+                obs_env.push(EnvSlot::val(target_val.clone()));
+                let obs_val = self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
+                let mut cont_env = Vec::with_capacity(env.len() + 2);
+                cont_env.extend_from_slice(env);
+                cont_env.push(EnvSlot::val(target_val));
+                cont_env.push(EnvSlot::val(obs_val));
+                self.eval_to_slot(cont, &mut cont_env, mult, depth + 1, task_live)
+            }
+            Term::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.charge_steps(1)?;
+                let Value::Bool(b) = self.eval_inner(cond, env, depth + 1, task_live)? else {
+                    return Err(EvalError::TypeError("If expected Bool".into()));
+                };
+                if b {
+                    self.eval_to_slot(then_br, env, mult, depth + 1, task_live)
+                } else {
+                    self.eval_to_slot(else_br, env, mult, depth + 1, task_live)
+                }
+            }
+            Term::Match {
+                scrutinee, arms, ..
+            } => {
+                self.charge_steps(1)?;
+                let Value::Data {
+                    ctor_idx, fields, ..
+                } = self.eval_inner(scrutinee, env, depth + 1, task_live)?
+                else {
+                    return Err(EvalError::TypeError("Match expected inductive Data".into()));
+                };
+                let arm = arms
+                    .iter()
+                    .find(|a| a.ctor_idx == ctor_idx)
+                    .ok_or_else(|| {
+                        EvalError::TypeError(format!("missing arm for ctor {ctor_idx}"))
+                    })?;
+                let mut next_env = Vec::with_capacity(env.len() + fields.len());
+                next_env.extend_from_slice(env);
+                next_env.extend(fields.into_iter().map(EnvSlot::val));
+                self.eval_to_slot(&arm.body, &mut next_env, mult, depth + 1, task_live)
+            }
+            Term::App { .. } => {
+                let mut spine: Vec<&Term> = Vec::new();
+                let mut head = term;
+                while let Term::App { fun, arg } = head {
+                    spine.push(arg);
+                    head = fun;
+                }
+                spine.reverse();
+                // Fast path: direct saturated builtin call producing a value!
+                if let Term::Global(name) = head
+                    && let Some((arity, _)) = builtin_spec(name)
+                {
+                    if spine.len() == arity
+                        && let Some(res) =
+                            self.try_eval_builtin(name, &spine, env, depth, task_live)?
+                    {
+                        return Ok(EnvSlot::with_mult(mult, res));
+                    }
+                    if spine.len() < arity {
+                        let (_, erased_mask) = builtin_spec(name).unwrap();
+                        let mut saved = Vec::with_capacity(spine.len());
+                        for (i, a) in spine.iter().enumerate() {
+                            if i < 32 && (erased_mask & (1u32 << i)) != 0 {
+                                saved.push(PendingArg::Slot(EnvSlot::val(Value::Erased)));
+                            } else if name == "par_pair" {
+                                saved.push(PendingArg::Uneval {
+                                    term: (*a).clone(),
+                                    env: env.to_vec(),
+                                });
+                            } else {
+                                let am =
+                                    if (name == "array_set" || name == "for_range_lin") && i == 2 {
+                                        Usage::One
+                                    } else {
+                                        Usage::Many
+                                    };
+                                saved.push(PendingArg::Slot(self.eval_to_slot(
+                                    a,
+                                    env,
+                                    am,
+                                    depth + 1,
+                                    task_live,
+                                )?));
+                            }
+                        }
+                        return Ok(EnvSlot::PartialBuiltin {
+                            name: name.clone(),
+                            args: saved,
+                        });
+                    }
+                }
+                let callee_env = if matches!(head, Term::Global(_)) {
+                    Vec::new()
+                } else {
+                    env.to_vec()
+                };
+                let mut args: VecDeque<PendingArg> = VecDeque::with_capacity(spine.len());
+                for a in spine {
+                    args.push_back(PendingArg::Uneval {
+                        term: a.clone(),
+                        env: env.to_vec(),
+                    });
+                }
+                self.apply_callable_to_slot(head, callee_env, args, mult, depth + 1, task_live)
+            }
+            _ => Ok(EnvSlot::with_mult(
+                mult,
+                self.eval_inner(term, env, depth + 1, task_live)?,
+            )),
+        }
+    }
+
+    /// Resolve one `PendingArg` into an `EnvSlot` at parameter multiplicity `mult` (skipping `Usage::Zero`!).
+    fn force_pending_arg(
+        self: &Arc<Self>,
+        arg: PendingArg,
+        mult: Usage,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<EnvSlot, EvalError> {
+        if mult == Usage::Zero {
+            return Ok(EnvSlot::val(Value::Erased));
+        }
+        match arg {
+            PendingArg::Uneval { term, mut env } => {
+                self.eval_to_slot(&term, &mut env, mult, depth + 1, task_live)
+            }
+            PendingArg::Slot(slot) => Ok(match slot {
+                EnvSlot::Val { val, .. } => EnvSlot::with_mult(mult, val),
+                sc => sc,
+            }),
+        }
+    }
+
+    fn force_pending_val(
+        self: &Arc<Self>,
+        arg: PendingArg,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        match self.force_pending_arg(arg, Usage::Many, depth, task_live)? {
+            EnvSlot::Val { val, .. } => Ok(val),
+            EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
+                Err(EvalError::FirstClassFunctionEscaped)
+            }
         }
     }
 
@@ -919,6 +1321,8 @@ impl ObjectEvaluator {
         self: &Arc<Self>,
         term: &Term,
         env: &mut [EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Value, EvalError> {
         let mut spine: Vec<&Term> = Vec::new();
         let mut head = term;
@@ -929,59 +1333,154 @@ impl ObjectEvaluator {
         spine.reverse();
 
         if let Term::Global(name) = head
-            && let Some(res) = self.try_eval_builtin(name, &spine, env)?
+            && let Some(res) = self.try_eval_builtin(name, &spine, env, depth, task_live)?
         {
             return Ok(res);
         }
 
-        let callee_env = env.to_vec();
-        self.apply_callable_spine(head, &callee_env, &spine, env)
+        // Fast linear-move path for direct closed `Global` / `Lam` / `Rec` calls so `env` is not
+        // cloned before moving a `Usage::One` argument (`R2-S3-11`)!
+        let (callee_head, callee_env) = match head {
+            Term::Global(name) => {
+                if builtin_spec(name).is_some() {
+                    return Err(EvalError::FirstClassFunctionEscaped);
+                }
+                (head.clone(), Vec::new())
+            }
+            Term::Var(idx) => {
+                let pos = db_pos(env.len(), *idx)?;
+                match env[pos].clone() {
+                    EnvSlot::SecondClass {
+                        term: sc_t,
+                        env: sc_e,
+                    } => (sc_t, sc_e),
+                    EnvSlot::PartialBuiltin { name, mut args } => {
+                        for a in spine {
+                            args.push(PendingArg::Uneval {
+                                term: a.clone(),
+                                env: env.to_vec(),
+                            });
+                        }
+                        return self.eval_builtin_pending_to_val(
+                            &name,
+                            args.into(),
+                            depth + 1,
+                            task_live,
+                        );
+                    }
+                    EnvSlot::Val { .. } => {
+                        return Err(EvalError::TypeError(
+                            "cannot apply non-callable local value".into(),
+                        ));
+                    }
+                }
+            }
+            _ => (head.clone(), env.to_vec()),
+        };
+
+        // For direct `Global`/`Lam` calls, evaluate non-`Zero` linear `Var` args directly from `env`
+        // BEFORE cloning `env` into `PendingArg::Uneval` so `Arc::strong_count` stays 1 (`R2-S3-11`)!
+        let mut args: VecDeque<PendingArg> = VecDeque::with_capacity(spine.len());
+        let resolved_direct = if let Term::Global(ref name) = callee_head {
+            self.resolve_global_eval_term(name).ok()
+        } else {
+            None
+        };
+        let (start_term, start_env) = match resolved_direct {
+            Some(t) => (t, Vec::new()),
+            None => (callee_head, callee_env),
+        };
+        if matches!(start_term, Term::Lam { .. }) {
+            let mut cur = &start_term;
+            let mut mults = Vec::with_capacity(spine.len());
+            for _ in 0..spine.len() {
+                if let Term::Lam { mult, body, .. } = cur {
+                    mults.push(Some(*mult));
+                    cur = body;
+                } else {
+                    mults.push(None);
+                }
+            }
+            for (a, m_opt) in spine.into_iter().zip(mults) {
+                match m_opt {
+                    Some(Usage::Zero) => {
+                        args.push_back(PendingArg::Slot(EnvSlot::val(Value::Erased)));
+                    }
+                    Some(Usage::One) => {
+                        let s = self.eval_to_slot(a, env, Usage::One, depth + 1, task_live)?;
+                        args.push_back(PendingArg::Slot(s));
+                    }
+                    _ => {
+                        args.push_back(PendingArg::Uneval {
+                            term: a.clone(),
+                            env: env.to_vec(),
+                        });
+                    }
+                }
+            }
+        } else {
+            for a in spine {
+                args.push_back(PendingArg::Uneval {
+                    term: a.clone(),
+                    env: env.to_vec(),
+                });
+            }
+        }
+
+        match self.apply_callable_to_slot(
+            &start_term,
+            start_env,
+            args,
+            Usage::Many,
+            depth + 1,
+            task_live,
+        )? {
+            EnvSlot::Val { val, .. } => Ok(val),
+            EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
+                Err(EvalError::FirstClassFunctionEscaped)
+            }
+        }
     }
 
-    /// Apply any second-class callable term (`Lam`, `Rec`, `Let`, `If`, `Match`, `Global` alias,
-    /// `Var(SecondClass)`, or partial `App`) to an unevaluated `spine`, skipping `Usage::Zero` args!
-    fn apply_callable_spine(
+    /// Unified second-class callable dispatch over `VecDeque<PendingArg>` supporting lazy `0`-erasure,
+    /// partial applications, aliased/higher-order builtins, and linear moves (`R2-S3-03`, `04`, `05`, `08`).
+    fn apply_callable_to_slot(
         self: &Arc<Self>,
         callee: &Term,
-        callee_env: &[EnvSlot],
-        spine: &[&Term],
-        arg_env: &mut [EnvSlot],
-    ) -> Result<Value, EvalError> {
-        let mut cur_term: Term = callee.clone();
-        let mut cur_env: Vec<EnvSlot> = callee_env.to_vec();
-        let mut idx = 0;
+        mut cur_env: Vec<EnvSlot>,
+        mut args: VecDeque<PendingArg>,
+        res_mult: Usage,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<EnvSlot, EvalError> {
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        }
+        let mut cur_term = callee.clone();
 
-        while idx < spine.len() {
-            let s = self.steps.fetch_add(1, Ordering::Relaxed) + 1;
-            if s > self.config.max_steps {
-                return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        loop {
+            if args.is_empty() {
+                return self.eval_to_slot(&cur_term, &mut cur_env, res_mult, depth + 1, task_live);
             }
+            self.charge_steps(1)?;
             match cur_term {
                 Term::Lam { mult, body, .. } => {
-                    let slot = if mult == Usage::Zero {
-                        EnvSlot::val(Value::Erased)
-                    } else {
-                        self.eval_arg_slot(spine[idx], arg_env, mult)?
-                    };
+                    let arg = args.pop_front().unwrap();
+                    let slot = self.force_pending_arg(arg, mult, depth + 1, task_live)?;
                     cur_env.push(slot);
                     cur_term = *body;
-                    idx += 1;
                 }
                 Term::Rec { mult, ref body, .. } => {
-                    let arg_val = if mult == Usage::Zero {
-                        Value::Erased
-                    } else {
-                        self.eval_inner(spine[idx], arg_env)?
-                    };
+                    let arg = args.pop_front().unwrap();
+                    let slot = self.force_pending_arg(arg, mult, depth + 1, task_live)?;
                     let rec_self = EnvSlot::SecondClass {
                         term: cur_term.clone(),
                         env: cur_env.clone(),
                     };
                     let next_body = (**body).clone();
                     cur_env.push(rec_self);
-                    cur_env.push(EnvSlot::with_mult(mult, arg_val));
+                    cur_env.push(slot);
                     cur_term = next_body;
-                    idx += 1;
                 }
                 Term::Let {
                     mult, val, body, ..
@@ -989,13 +1488,15 @@ impl ObjectEvaluator {
                     let slot = if mult == Usage::Zero {
                         EnvSlot::val(Value::Erased)
                     } else {
-                        self.eval_arg_slot(&val, &mut cur_env, mult)?
+                        self.eval_to_slot(&val, &mut cur_env, mult, depth + 1, task_live)?
                     };
                     cur_env.push(slot);
                     cur_term = *body;
                 }
                 Term::LetPair { pair, body } => {
-                    let Value::Pair(v1, v2) = self.eval_inner(&pair, &mut cur_env)? else {
+                    let Value::Pair(v1, v2) =
+                        self.eval_inner(&pair, &mut cur_env, depth + 1, task_live)?
+                    else {
                         return Err(EvalError::TypeError("LetPair expected Pair".into()));
                     };
                     cur_env.push(EnvSlot::val(*v1));
@@ -1003,12 +1504,13 @@ impl ObjectEvaluator {
                     cur_term = *body;
                 }
                 Term::Borrow { target, obs, cont } => {
-                    let target_val = self.eval_inner(&target, &mut cur_env)?;
+                    let target_val =
+                        self.eval_inner(&target, &mut cur_env, depth + 1, task_live)?;
                     let mut obs_env = Vec::with_capacity(cur_env.len() + 1);
                     obs_env.extend_from_slice(&cur_env);
                     obs_env.push(EnvSlot::val(target_val.clone()));
-                    let obs_val = self.eval_inner(&obs, &mut obs_env)?;
-                    cur_env.push(EnvSlot::with_mult(Usage::One, target_val));
+                    let obs_val = self.eval_inner(&obs, &mut obs_env, depth + 1, task_live)?;
+                    cur_env.push(EnvSlot::val(target_val));
                     cur_env.push(EnvSlot::val(obs_val));
                     cur_term = *cont;
                 }
@@ -1017,7 +1519,9 @@ impl ObjectEvaluator {
                     then_br,
                     else_br,
                 } => {
-                    let Value::Bool(b) = self.eval_inner(&cond, &mut cur_env)? else {
+                    let Value::Bool(b) =
+                        self.eval_inner(&cond, &mut cur_env, depth + 1, task_live)?
+                    else {
                         return Err(EvalError::TypeError("If expected Bool".into()));
                     };
                     cur_term = if b { *then_br } else { *else_br };
@@ -1027,7 +1531,7 @@ impl ObjectEvaluator {
                 } => {
                     let Value::Data {
                         ctor_idx, fields, ..
-                    } = self.eval_inner(&scrutinee, &mut cur_env)?
+                    } = self.eval_inner(&scrutinee, &mut cur_env, depth + 1, task_live)?
                     else {
                         return Err(EvalError::TypeError("Match expected inductive Data".into()));
                     };
@@ -1041,14 +1545,22 @@ impl ObjectEvaluator {
                     cur_term = arm.body;
                 }
                 Term::Var(vidx) => {
-                    let pos = cur_env
-                        .len()
-                        .checked_sub(1 + vidx)
-                        .ok_or(EvalError::UnboundVar(vidx))?;
+                    let pos = db_pos(cur_env.len(), vidx)?;
                     match cur_env[pos].clone() {
                         EnvSlot::SecondClass { term, env } => {
                             cur_term = term;
                             cur_env = env;
+                        }
+                        EnvSlot::PartialBuiltin { name, args: prev } => {
+                            let mut combined: VecDeque<PendingArg> = prev.into();
+                            combined.extend(args);
+                            return self.eval_builtin_pending_to_slot(
+                                &name,
+                                combined,
+                                res_mult,
+                                depth + 1,
+                                task_live,
+                            );
                         }
                         EnvSlot::Val { .. } => {
                             return Err(EvalError::TypeError(
@@ -1058,29 +1570,34 @@ impl ObjectEvaluator {
                     }
                 }
                 Term::Global(name) => {
-                    if let Some(res) = self.try_eval_builtin(&name, &spine[idx..], arg_env)? {
-                        return Ok(res);
+                    if builtin_spec(&name).is_some() {
+                        return self.eval_builtin_pending_to_slot(
+                            &name,
+                            args,
+                            res_mult,
+                            depth + 1,
+                            task_live,
+                        );
                     }
                     cur_term = self.resolve_global_eval_term(&name)?;
                     cur_env.clear();
                 }
                 Term::App { .. } => {
-                    // Partial application head `(f a1 ...) arg_idx ...`: evaluate inner args in `cur_env`!
+                    // Prepend inner args unevaluated onto the front of `args` — ZERO eager eval
+                    // of `0`-erased arguments (`R2-S3-04`)!
                     let mut inner_args: Vec<Term> = Vec::new();
                     let mut inner_head = cur_term;
                     while let Term::App { fun, arg } = inner_head {
                         inner_args.push(*arg);
                         inner_head = *fun;
                     }
-                    inner_args.reverse();
-                    let mut combined_slots: Vec<EnvSlot> = Vec::with_capacity(inner_args.len());
-                    for ia in &inner_args {
-                        combined_slots.push(self.eval_arg_slot(ia, &mut cur_env, Usage::Many)?);
+                    for ia in inner_args {
+                        args.push_front(PendingArg::Uneval {
+                            term: ia,
+                            env: cur_env.clone(),
+                        });
                     }
-                    for &sa in &spine[idx..] {
-                        combined_slots.push(self.eval_arg_slot(sa, arg_env, Usage::Many)?);
-                    }
-                    return self.apply_callable_slots(&inner_head, &cur_env, combined_slots);
+                    cur_term = inner_head;
                 }
                 other => {
                     return Err(EvalError::TypeError(format!(
@@ -1090,186 +1607,509 @@ impl ObjectEvaluator {
                 }
             }
         }
-        self.eval_inner(&cur_term, &mut cur_env)
     }
 
-    fn apply_callable_values(
+    fn eval_builtin_pending_to_val(
         self: &Arc<Self>,
-        callee: &Term,
-        callee_env: &[EnvSlot],
-        args: Vec<Value>,
+        name: &str,
+        args: VecDeque<PendingArg>,
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Value, EvalError> {
-        let slots: Vec<EnvSlot> = args.into_iter().map(EnvSlot::val).collect();
-        self.apply_callable_slots(callee, callee_env, slots)
-    }
-
-    fn apply_callable_slots(
-        self: &Arc<Self>,
-        callee: &Term,
-        callee_env: &[EnvSlot],
-        args: Vec<EnvSlot>,
-    ) -> Result<Value, EvalError> {
-        let mut cur_term: Term = callee.clone();
-        let mut cur_env: Vec<EnvSlot> = callee_env.to_vec();
-        let mut arg_it = args.into_iter();
-        let mut pending = arg_it.next();
-
-        while let Some(arg_slot) = pending {
-            let s = self.steps.fetch_add(1, Ordering::Relaxed) + 1;
-            if s > self.config.max_steps {
-                return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+        match self.eval_builtin_pending_to_slot(name, args, Usage::Many, depth, task_live)? {
+            EnvSlot::Val { val, .. } => Ok(val),
+            EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
+                Err(EvalError::FirstClassFunctionEscaped)
             }
-            match cur_term {
-                Term::Lam { mult, body, .. } => {
-                    let pushed = if mult == Usage::Zero {
-                        EnvSlot::val(Value::Erased)
+        }
+    }
+
+    /// Dispatch a builtin invoked via partial application, alias, or higher-order combinator (`R2-S3-05`).
+    fn eval_builtin_pending_to_slot(
+        self: &Arc<Self>,
+        name: &str,
+        mut args: VecDeque<PendingArg>,
+        res_mult: Usage,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<EnvSlot, EvalError> {
+        let Some((arity, erased_mask)) = builtin_spec(name) else {
+            return Err(EvalError::UnknownSlot(name.to_string()));
+        };
+        if args.len() < arity {
+            let mut saved = Vec::with_capacity(args.len());
+            for (i, a) in args.into_iter().enumerate() {
+                if i < 32 && (erased_mask & (1u32 << i)) != 0 {
+                    saved.push(PendingArg::Slot(EnvSlot::val(Value::Erased)));
+                } else if name == "par_pair" {
+                    saved.push(a);
+                } else {
+                    let am = if (name == "array_set" || name == "for_range_lin") && i == 2 {
+                        Usage::One
                     } else {
-                        match arg_slot {
-                            EnvSlot::Val { val, .. } => EnvSlot::with_mult(mult, val),
-                            sc @ EnvSlot::SecondClass { .. } => sc,
+                        Usage::Many
+                    };
+                    saved.push(PendingArg::Slot(self.force_pending_arg(
+                        a,
+                        am,
+                        depth + 1,
+                        task_live,
+                    )?));
+                }
+            }
+            return Ok(EnvSlot::PartialBuiltin {
+                name: name.to_string(),
+                args: saved,
+            });
+        }
+        let mut batch: Vec<PendingArg> = Vec::with_capacity(arity);
+        for _ in 0..arity {
+            batch.push(args.pop_front().unwrap());
+        }
+        let mut it = batch.into_iter();
+        let val = match name {
+            "array_tabulate" => {
+                let _t = it.next().unwrap();
+                let n_u64 = self
+                    .force_pending_val(it.next().unwrap(), depth, task_live)?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::TypeError("array_tabulate n must be U64".into()))?;
+                let n = usize::try_from(n_u64)
+                    .map_err(|_| EvalError::StepBudgetExhausted(self.config.max_steps))?;
+                let sc = SecondClassFn {
+                    slot: self.force_pending_arg(
+                        it.next().unwrap(),
+                        Usage::Many,
+                        depth,
+                        task_live,
+                    )?,
+                };
+                let vals = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
+                Value::Array(Arc::new(ArrayBuf::from_values(vals)))
+            }
+            "array_map" => {
+                let (_a, _b, _n) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+                let sc = SecondClassFn {
+                    slot: self.force_pending_arg(
+                        it.next().unwrap(),
+                        Usage::Many,
+                        depth,
+                        task_live,
+                    )?,
+                };
+                let Value::Array(buf) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("array_map expected Array".into()));
+                };
+                let vals = self.parallel_map(&buf, &sc, depth + 1, task_live)?;
+                Value::Array(Arc::new(ArrayBuf::from_values(vals)))
+            }
+            "array_get" => {
+                let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
+                let Value::Array(buf) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("array_get expected Array".into()));
+                };
+                let idx = self
+                    .force_pending_val(it.next().unwrap(), depth, task_live)?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::TypeError("array_get idx must be U64".into()))?;
+                let idx = usize::try_from(idx)
+                    .map_err(|_| EvalError::PrimOpError(format!("index {idx} out of bounds")))?;
+                buf.get(idx)
+                    .ok_or_else(|| EvalError::PrimOpError(format!("index {idx} out of bounds")))?
+            }
+            "array_set" => {
+                let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
+                let EnvSlot::Val {
+                    val: Value::Array(mut arc_buf),
+                    ..
+                } = self.force_pending_arg(it.next().unwrap(), Usage::One, depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("array_set expected Array".into()));
+                };
+                let idx = self
+                    .force_pending_val(it.next().unwrap(), depth, task_live)?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::TypeError("array_set idx must be U64".into()))?;
+                let idx = usize::try_from(idx)
+                    .map_err(|_| EvalError::PrimOpError(format!("index {idx} out of bounds")))?;
+                let val = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
+                Arc::make_mut(&mut arc_buf)
+                    .set_in_place(idx, val)
+                    .map_err(EvalError::PrimOpError)?;
+                Value::Array(arc_buf)
+            }
+            "array_reduce" => {
+                let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
+                let empty = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
+                let sc = SecondClassFn {
+                    slot: self.force_pending_arg(
+                        it.next().unwrap(),
+                        Usage::Many,
+                        depth,
+                        task_live,
+                    )?,
+                };
+                let Value::Array(buf) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("array_reduce expected Array".into()));
+                };
+                self.parallel_reduce(&buf, empty, &sc, depth + 1, task_live)?
+            }
+            "array_scan" => {
+                let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
+                let empty = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
+                let sc = SecondClassFn {
+                    slot: self.force_pending_arg(
+                        it.next().unwrap(),
+                        Usage::Many,
+                        depth,
+                        task_live,
+                    )?,
+                };
+                let Value::Array(buf) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("array_scan expected Array".into()));
+                };
+                let (prefixes, total) =
+                    self.parallel_scan(&buf, empty, &sc, depth + 1, task_live)?;
+                self.arena.alloc_symbolic(task_live, 1);
+                Value::Pair(
+                    Box::new(Value::Array(Arc::new(ArrayBuf::from_values(prefixes)))),
+                    Box::new(total),
+                )
+            }
+            "array_u32_to_bytes_le" => {
+                let _n = it.next().unwrap();
+                let Value::Array(buf) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError(
+                        "array_u32_to_bytes_le expected Array".into(),
+                    ));
+                };
+                let mut bytes = Vec::with_capacity(buf.len().saturating_mul(4));
+                match buf.as_ref() {
+                    ArrayBuf::U32(v) => {
+                        for &x in v {
+                            bytes.extend_from_slice(&x.to_le_bytes());
                         }
-                    };
-                    cur_env.push(pushed);
-                    cur_term = *body;
-                    pending = arg_it.next();
-                }
-                Term::Rec { mult, ref body, .. } => {
-                    let pushed = if mult == Usage::Zero {
-                        EnvSlot::val(Value::Erased)
-                    } else {
-                        match arg_slot {
-                            EnvSlot::Val { val, .. } => EnvSlot::with_mult(mult, val),
-                            sc @ EnvSlot::SecondClass { .. } => sc,
+                    }
+                    other => {
+                        for i in 0..other.len() {
+                            let Value::Int(IntKind::U32, x) = other.get(i).unwrap() else {
+                                return Err(EvalError::TypeError("expected U32 element".into()));
+                            };
+                            bytes.extend_from_slice(&(x as u32).to_le_bytes());
                         }
-                    };
-                    let rec_self = EnvSlot::SecondClass {
-                        term: cur_term.clone(),
-                        env: cur_env.clone(),
-                    };
-                    let next_body = (**body).clone();
-                    cur_env.push(rec_self);
-                    cur_env.push(pushed);
-                    cur_term = next_body;
-                    pending = arg_it.next();
+                    }
                 }
-                Term::Let {
-                    mult, val, body, ..
-                } => {
-                    let slot = if mult == Usage::Zero {
-                        EnvSlot::val(Value::Erased)
-                    } else {
-                        self.eval_arg_slot(&val, &mut cur_env, mult)?
-                    };
-                    cur_env.push(slot);
-                    cur_term = *body;
-                    pending = Some(arg_slot);
+                Value::Bytes(bytes)
+            }
+            "for_range" | "for_range_lin" => {
+                let is_lin = name == "for_range_lin";
+                let _s = it.next().unwrap();
+                let n = self
+                    .force_pending_val(it.next().unwrap(), depth, task_live)?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::TypeError("for_range n must be U64".into()))?;
+                let base_mark = *task_live;
+                let init_mult = if is_lin { Usage::One } else { Usage::Many };
+                let mut state = match self.force_pending_arg(
+                    it.next().unwrap(),
+                    init_mult,
+                    depth,
+                    task_live,
+                )? {
+                    EnvSlot::Val { val, .. } => val,
+                    EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
+                        return Err(EvalError::FirstClassFunctionEscaped);
+                    }
+                };
+                let sc = SecondClassFn {
+                    slot: self.force_pending_arg(
+                        it.next().unwrap(),
+                        Usage::Many,
+                        depth,
+                        task_live,
+                    )?,
+                };
+                let st_mult = if is_lin { Usage::One } else { Usage::Many };
+                for i in 0..n {
+                    state = self.invoke_sc_slots(
+                        &sc,
+                        vec![
+                            EnvSlot::val(Value::Int(IntKind::U64, i)),
+                            EnvSlot::with_mult(st_mult, state),
+                        ],
+                        depth + 1,
+                        task_live,
+                    )?;
+                    self.arena
+                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
                 }
-                Term::LetPair { pair, body } => {
-                    let Value::Pair(v1, v2) = self.eval_inner(&pair, &mut cur_env)? else {
-                        return Err(EvalError::TypeError("LetPair expected Pair".into()));
-                    };
-                    cur_env.push(EnvSlot::val(*v1));
-                    cur_env.push(EnvSlot::val(*v2));
-                    cur_term = *body;
-                    pending = Some(arg_slot);
-                }
-                Term::Borrow { target, obs, cont } => {
-                    let target_val = self.eval_inner(&target, &mut cur_env)?;
-                    let mut obs_env = Vec::with_capacity(cur_env.len() + 1);
-                    obs_env.extend_from_slice(&cur_env);
-                    obs_env.push(EnvSlot::val(target_val.clone()));
-                    let obs_val = self.eval_inner(&obs, &mut obs_env)?;
-                    cur_env.push(EnvSlot::with_mult(Usage::One, target_val));
-                    cur_env.push(EnvSlot::val(obs_val));
-                    cur_term = *cont;
-                    pending = Some(arg_slot);
-                }
-                Term::If {
-                    cond,
-                    then_br,
-                    else_br,
-                } => {
-                    let Value::Bool(b) = self.eval_inner(&cond, &mut cur_env)? else {
-                        return Err(EvalError::TypeError("If expected Bool".into()));
-                    };
-                    cur_term = if b { *then_br } else { *else_br };
-                    pending = Some(arg_slot);
-                }
-                Term::Match {
-                    scrutinee, arms, ..
-                } => {
-                    let Value::Data {
-                        ctor_idx, fields, ..
-                    } = self.eval_inner(&scrutinee, &mut cur_env)?
+                state
+            }
+            "iterate_until" => {
+                let _s = it.next().unwrap();
+                let max_iters = self
+                    .force_pending_val(it.next().unwrap(), depth, task_live)?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::TypeError("iterate_until max must be U64".into()))?;
+                let base_mark = *task_live;
+                let mut state = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
+                let sc = SecondClassFn {
+                    slot: self.force_pending_arg(
+                        it.next().unwrap(),
+                        Usage::Many,
+                        depth,
+                        task_live,
+                    )?,
+                };
+                for _ in 0..max_iters {
+                    let Value::Pair(done, next) =
+                        self.invoke_sc(&sc, vec![state], depth + 1, task_live)?
                     else {
-                        return Err(EvalError::TypeError("Match expected inductive Data".into()));
+                        return Err(EvalError::TypeError(
+                            "iterate_until step must return (Bool, S)".into(),
+                        ));
                     };
-                    let arm = arms
-                        .into_iter()
-                        .find(|a| a.ctor_idx == ctor_idx)
-                        .ok_or_else(|| {
-                            EvalError::TypeError(format!("missing arm for ctor {ctor_idx}"))
-                        })?;
-                    cur_env.extend(fields.into_iter().map(EnvSlot::val));
-                    cur_term = arm.body;
-                    pending = Some(arg_slot);
-                }
-                Term::Var(vidx) => {
-                    let pos = cur_env
-                        .len()
-                        .checked_sub(1 + vidx)
-                        .ok_or(EvalError::UnboundVar(vidx))?;
-                    match cur_env[pos].clone() {
-                        EnvSlot::SecondClass { term, env } => {
-                            cur_term = term;
-                            cur_env = env;
-                            pending = Some(arg_slot);
-                        }
-                        EnvSlot::Val { .. } => {
-                            return Err(EvalError::TypeError(
-                                "cannot apply non-callable local value".into(),
-                            ));
-                        }
+                    state = *next;
+                    self.arena
+                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
+                    if matches!(*done, Value::Bool(true)) {
+                        break;
                     }
                 }
-                Term::Global(name) => {
-                    cur_term = self.resolve_global_eval_term(&name)?;
-                    cur_env.clear();
-                    pending = Some(arg_slot);
-                }
-                Term::App { .. } => {
-                    let mut inner_args: Vec<Term> = Vec::new();
-                    let mut inner_head = cur_term;
-                    while let Term::App { fun, arg } = inner_head {
-                        inner_args.push(*arg);
-                        inner_head = *fun;
-                    }
-                    inner_args.reverse();
-                    let mut combined: Vec<EnvSlot> = Vec::with_capacity(inner_args.len() + 1);
-                    for ia in &inner_args {
-                        combined.push(self.eval_arg_slot(ia, &mut cur_env, Usage::Many)?);
-                    }
-                    combined.push(arg_slot);
-                    combined.extend(arg_it);
-                    return self.apply_callable_slots(&inner_head, &cur_env, combined);
-                }
-                other => {
-                    return Err(EvalError::TypeError(format!(
-                        "cannot apply non-callable term {:?}",
-                        other
-                    )));
-                }
+                state
             }
+            "par_pair" => {
+                let (_a, _b) = (it.next().unwrap(), it.next().unwrap());
+                let pa = it.next().unwrap();
+                let pb = it.next().unwrap();
+                let guard = self.acquire_worker_slots(1);
+                let (va, vb) = if guard.reserved > 0 {
+                    let me_a = Arc::clone(self);
+                    let me_b = Arc::clone(self);
+                    let (ra, w_live, rb) = thread::scope(|s| {
+                        let ha = s.spawn(move || {
+                            let mut wl = 0usize;
+                            let r = me_a.force_pending_val(pa, depth + 1, &mut wl);
+                            (r, wl)
+                        });
+                        let rb = me_b.force_pending_val(pb, depth + 1, task_live);
+                        let (ra, wl) = ha.join().map_err(|_| {
+                            EvalError::PrimOpError("par_pair worker panicked".into())
+                        })?;
+                        Ok::<_, EvalError>((ra, wl, rb))
+                    })?;
+                    *task_live = task_live.saturating_add(w_live);
+                    (ra?, rb?)
+                } else {
+                    (
+                        self.force_pending_val(pa, depth + 1, task_live)?,
+                        self.force_pending_val(pb, depth + 1, task_live)?,
+                    )
+                };
+                self.arena.alloc_symbolic(task_live, 1);
+                Value::Pair(Box::new(va), Box::new(vb))
+            }
+            "dir_insert_blob" => {
+                let Value::Dir(mut dir) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("dir_insert_blob expected Dir".into()));
+                };
+                let Value::Str(entry_name) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("dir_insert_blob expected Str".into()));
+                };
+                let Value::Bytes(bytes) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError(
+                        "dir_insert_blob expected Bytes".into(),
+                    ));
+                };
+                dir.try_insert(
+                    entry_name,
+                    LazyArtifact::eager(Artifact::Blob(BlobRope::from_bytes(bytes))),
+                )
+                .map_err(EvalError::PrimOpError)?;
+                Value::Dir(dir)
+            }
+            "dir_insert_dir" => {
+                let Value::Dir(mut dir) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("dir_insert_dir expected Dir".into()));
+                };
+                let Value::Str(entry_name) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError("dir_insert_dir expected Str".into()));
+                };
+                let Value::Dir(sub) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError(
+                        "dir_insert_dir expected sub Dir".into(),
+                    ));
+                };
+                dir.try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
+                    .map_err(EvalError::PrimOpError)?;
+                Value::Dir(dir)
+            }
+            "dir_insert_lazy_blob" => {
+                let Value::Dir(mut dir) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError(
+                        "dir_insert_lazy_blob expected Dir".into(),
+                    ));
+                };
+                let Value::Str(entry_name) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError(
+                        "dir_insert_lazy_blob expected Str".into(),
+                    ));
+                };
+                let Value::Lazy(handle) =
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?
+                else {
+                    return Err(EvalError::TypeError(
+                        "dir_insert_lazy_blob expected Lazy Bytes".into(),
+                    ));
+                };
+                let me = Arc::clone(self);
+                dir.try_insert(
+                    entry_name,
+                    LazyArtifact::lazy_fallible(move || {
+                        match me.eval_term(&handle.expr, &handle.env_data) {
+                            Ok(Value::Bytes(bytes)) => {
+                                Ok(Artifact::Blob(BlobRope::from_bytes(bytes)))
+                            }
+                            Ok(other) => Err(format!(
+                                "lazy Dir entry expected Bytes, evaluated to {other}"
+                            )),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }),
+                )
+                .map_err(EvalError::PrimOpError)?;
+                Value::Dir(dir)
+            }
+            "dir_tabulate_lazy" => {
+                let n_u64 = self
+                    .force_pending_val(it.next().unwrap(), depth, task_live)?
+                    .as_u64()
+                    .ok_or_else(|| {
+                        EvalError::TypeError("dir_tabulate_lazy n must be U64".into())
+                    })?;
+                let n = usize::try_from(n_u64)
+                    .map_err(|_| EvalError::StepBudgetExhausted(self.config.max_steps))?;
+                let sc = SecondClassFn {
+                    slot: self.force_pending_arg(
+                        it.next().unwrap(),
+                        Usage::Many,
+                        depth,
+                        task_live,
+                    )?,
+                };
+                let pairs = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
+                let mut dir = Dir::new();
+                for p in pairs {
+                    let Value::Pair(name_v, lazy_v) = p else {
+                        return Err(EvalError::TypeError(
+                            "dir_tabulate_lazy f must return (Str, Lazy Bytes)".into(),
+                        ));
+                    };
+                    let Value::Str(entry_name) = *name_v else {
+                        return Err(EvalError::TypeError(
+                            "dir_tabulate_lazy entry name must be Str".into(),
+                        ));
+                    };
+                    let Value::Lazy(handle) = *lazy_v else {
+                        return Err(EvalError::TypeError(
+                            "dir_tabulate_lazy entry value must be Lazy Bytes".into(),
+                        ));
+                    };
+                    let me = Arc::clone(self);
+                    dir.try_insert(
+                        entry_name,
+                        LazyArtifact::lazy_fallible(move || {
+                            match me.eval_term(&handle.expr, &handle.env_data) {
+                                Ok(Value::Bytes(bytes)) => {
+                                    Ok(Artifact::Blob(BlobRope::from_bytes(bytes)))
+                                }
+                                Ok(other) => Err(format!(
+                                    "lazy Dir entry expected Bytes, evaluated to {other}"
+                                )),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }),
+                    )
+                    .map_err(EvalError::PrimOpError)?;
+                }
+                Value::Dir(dir)
+            }
+            _ => return Err(EvalError::UnknownSlot(name.to_string())),
+        };
+        if !args.is_empty() {
+            return Err(EvalError::TypeError(format!(
+                "builtin `{name}` returned non-callable value with extra args"
+            )));
         }
-        self.eval_inner(&cur_term, &mut cur_env)
+        Ok(EnvSlot::with_mult(res_mult, val))
     }
 
     fn invoke_sc(
         self: &Arc<Self>,
-        sc: &SecondClassFn<'_>,
+        sc: &SecondClassFn,
         args: Vec<Value>,
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Value, EvalError> {
-        self.apply_callable_values(sc.term, &sc.env, args)
+        let slots: Vec<EnvSlot> = args.into_iter().map(EnvSlot::val).collect();
+        self.invoke_sc_slots(sc, slots, depth, task_live)
+    }
+
+    fn invoke_sc_slots(
+        self: &Arc<Self>,
+        sc: &SecondClassFn,
+        args: Vec<EnvSlot>,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        let pending: VecDeque<PendingArg> = args.into_iter().map(PendingArg::Slot).collect();
+        match &sc.slot {
+            EnvSlot::SecondClass { term, env } => match self.apply_callable_to_slot(
+                term,
+                env.clone(),
+                pending,
+                Usage::Many,
+                depth,
+                task_live,
+            )? {
+                EnvSlot::Val { val, .. } => Ok(val),
+                _ => Err(EvalError::FirstClassFunctionEscaped),
+            },
+            EnvSlot::PartialBuiltin { name, args: prev } => {
+                let mut combined: VecDeque<PendingArg> = prev.iter().cloned().collect();
+                combined.extend(pending);
+                self.eval_builtin_pending_to_val(name, combined, depth, task_live)
+            }
+            EnvSlot::Val { .. } => Err(EvalError::TypeError(
+                "cannot invoke non-callable second-class value".into(),
+            )),
+        }
     }
 
     /// Take an `Array` argument in `O(1)` when backed by a linear (`Usage::One`) local variable,
@@ -1278,12 +2118,11 @@ impl ObjectEvaluator {
         self: &Arc<Self>,
         term: &Term,
         env: &mut [EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Arc<ArrayBuf>, EvalError> {
         if let Term::Var(idx) = term {
-            let pos = env
-                .len()
-                .checked_sub(1 + *idx)
-                .ok_or(EvalError::UnboundVar(*idx))?;
+            let pos = db_pos(env.len(), *idx)?;
             if let EnvSlot::Val { val, linear: true } = &mut env[pos]
                 && matches!(val, Value::Array(_))
                 && let Value::Array(arc_buf) = std::mem::replace(val, Value::Erased)
@@ -1291,10 +2130,27 @@ impl ObjectEvaluator {
                 return Ok(arc_buf);
             }
         }
-        let Value::Array(buf) = self.eval_inner(term, env)? else {
+        let Value::Array(buf) = self.eval_inner(term, env, depth + 1, task_live)? else {
             return Err(EvalError::TypeError("array_set expected Array".into()));
         };
         Ok(buf)
+    }
+
+    /// Move out of a linear (`Usage::One`) variable in `O(1)` when available (`R2-S3-11`).
+    fn take_linear_val(
+        self: &Arc<Self>,
+        term: &Term,
+        env: &mut [EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        if let Term::Var(idx) = term {
+            let pos = db_pos(env.len(), *idx)?;
+            if let EnvSlot::Val { val, linear: true } = &mut env[pos] {
+                return Ok(std::mem::replace(val, Value::Erased));
+            }
+        }
+        self.eval_inner(term, env, depth + 1, task_live)
     }
 
     fn try_eval_builtin(
@@ -1302,42 +2158,41 @@ impl ObjectEvaluator {
         name: &str,
         spine: &[&Term],
         env: &mut [EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Option<Value>, EvalError> {
         match name {
-            // `array_tabulate T n f`
             "array_tabulate" if spine.len() == 3 => {
                 let n_u64 = self
-                    .eval_inner(spine[1], env)?
+                    .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
                     .ok_or_else(|| EvalError::TypeError("array_tabulate n must be U64".into()))?;
                 let n = usize::try_from(n_u64)
                     .map_err(|_| EvalError::StepBudgetExhausted(self.config.max_steps))?;
                 let sc = SecondClassFn {
-                    term: spine[2],
-                    env: env.to_vec(),
+                    slot: self.eval_to_slot(spine[2], env, Usage::Many, depth + 1, task_live)?,
                 };
-                let vals = self.parallel_tabulate(n, &sc)?;
+                let vals = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
                 Ok(Some(Value::Array(Arc::new(ArrayBuf::from_values(vals)))))
             }
-            // `array_map A B n f arr`
             "array_map" if spine.len() == 5 => {
                 let sc = SecondClassFn {
-                    term: spine[3],
-                    env: env.to_vec(),
+                    slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
-                let Value::Array(buf) = self.eval_inner(spine[4], env)? else {
+                let Value::Array(buf) = self.eval_inner(spine[4], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("array_map expected Array".into()));
                 };
-                let vals = self.parallel_map(&buf, &sc)?;
+                let vals = self.parallel_map(&buf, &sc, depth + 1, task_live)?;
                 Ok(Some(Value::Array(Arc::new(ArrayBuf::from_values(vals)))))
             }
-            // `array_get T n arr idx`
             "array_get" if spine.len() == 4 => {
-                let Value::Array(buf) = self.eval_inner(spine[2], env)? else {
+                let Value::Array(buf) = self.eval_inner(spine[2], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("array_get expected Array".into()));
                 };
                 let idx = self
-                    .eval_inner(spine[3], env)?
+                    .eval_inner(spine[3], env, depth + 1, task_live)?
                     .as_u64()
                     .ok_or_else(|| EvalError::TypeError("array_get idx must be U64".into()))?;
                 let idx = usize::try_from(idx)
@@ -1347,54 +2202,52 @@ impl ObjectEvaluator {
                     .ok_or_else(|| EvalError::PrimOpError(format!("index {idx} out of bounds")))?;
                 Ok(Some(v))
             }
-            // `array_set T n arr idx val` (true O(1) in-place mutation via linear move + Arc::make_mut!)
             "array_set" if spine.len() == 5 => {
-                let mut arc_buf = self.take_array_arg(spine[2], env)?;
+                let mut arc_buf = self.take_array_arg(spine[2], env, depth, task_live)?;
                 let idx = self
-                    .eval_inner(spine[3], env)?
+                    .eval_inner(spine[3], env, depth + 1, task_live)?
                     .as_u64()
                     .ok_or_else(|| EvalError::TypeError("array_set idx must be U64".into()))?;
                 let idx = usize::try_from(idx)
                     .map_err(|_| EvalError::PrimOpError(format!("index {idx} out of bounds")))?;
-                let val = self.eval_inner(spine[4], env)?;
+                let val = self.eval_inner(spine[4], env, depth + 1, task_live)?;
                 Arc::make_mut(&mut arc_buf)
                     .set_in_place(idx, val)
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Array(arc_buf)))
             }
-            // `array_reduce T n empty combine arr` (balanced parallel tree reduction!)
             "array_reduce" if spine.len() == 5 => {
-                let empty = self.eval_inner(spine[2], env)?;
+                let empty = self.eval_inner(spine[2], env, depth + 1, task_live)?;
                 let sc = SecondClassFn {
-                    term: spine[3],
-                    env: env.to_vec(),
+                    slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
-                let Value::Array(buf) = self.eval_inner(spine[4], env)? else {
+                let Value::Array(buf) = self.eval_inner(spine[4], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("array_reduce expected Array".into()));
                 };
-                let out = self.parallel_reduce(&buf, empty, &sc)?;
+                let out = self.parallel_reduce(&buf, empty, &sc, depth + 1, task_live)?;
                 Ok(Some(out))
             }
-            // `array_scan T n empty combine arr` (Blelloch-style parallel exclusive prefix sum!)
             "array_scan" if spine.len() == 5 => {
-                let empty = self.eval_inner(spine[2], env)?;
+                let empty = self.eval_inner(spine[2], env, depth + 1, task_live)?;
                 let sc = SecondClassFn {
-                    term: spine[3],
-                    env: env.to_vec(),
+                    slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
-                let Value::Array(buf) = self.eval_inner(spine[4], env)? else {
+                let Value::Array(buf) = self.eval_inner(spine[4], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("array_scan expected Array".into()));
                 };
-                let (prefixes, total) = self.parallel_scan(&buf, empty, &sc)?;
-                self.arena.alloc_symbolic(1);
+                let (prefixes, total) =
+                    self.parallel_scan(&buf, empty, &sc, depth + 1, task_live)?;
+                self.arena.alloc_symbolic(task_live, 1);
                 Ok(Some(Value::Pair(
                     Box::new(Value::Array(Arc::new(ArrayBuf::from_values(prefixes)))),
                     Box::new(total),
                 )))
             }
-            // `array_u32_to_bytes_le n arr`
             "array_u32_to_bytes_le" if spine.len() == 2 => {
-                let Value::Array(buf) = self.eval_inner(spine[1], env)? else {
+                let Value::Array(buf) = self.eval_inner(spine[1], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError(
                         "array_u32_to_bytes_le expected Array".into(),
                     ));
@@ -1417,95 +2270,110 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(Value::Bytes(bytes)))
             }
-            // `for_range` / `for_range_lin` S n init step (with ping-pong loop arena reclamation!)
             "for_range" | "for_range_lin" if spine.len() == 4 => {
+                let is_lin = name == "for_range_lin";
                 let n = self
-                    .eval_inner(spine[1], env)?
+                    .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
                     .ok_or_else(|| EvalError::TypeError("for_range n must be U64".into()))?;
-                let base_mark = self.arena.mark();
-                let mut state = self.eval_inner(spine[2], env)?;
-                let sc = SecondClassFn {
-                    term: spine[3],
-                    env: env.to_vec(),
+                let base_mark = *task_live;
+                // Move linear `init` BEFORE capturing `sc` so `sc`'s env does NOT hold an extra
+                // clone of `init`'s `Arc<ArrayBuf>` (`R2-S3-11` O(1) in-place on iter 0 & nested loops)!
+                let mut state = if is_lin {
+                    self.take_linear_val(spine[2], env, depth, task_live)?
+                } else {
+                    self.eval_inner(spine[2], env, depth + 1, task_live)?
                 };
+                let sc = SecondClassFn {
+                    slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
+                };
+                let st_mult = if is_lin { Usage::One } else { Usage::Many };
                 for i in 0..n {
-                    state = self.invoke_sc(&sc, vec![Value::Int(IntKind::U64, i), state])?;
+                    state = self.invoke_sc_slots(
+                        &sc,
+                        vec![
+                            EnvSlot::val(Value::Int(IntKind::U64, i)),
+                            EnvSlot::with_mult(st_mult, state),
+                        ],
+                        depth + 1,
+                        task_live,
+                    )?;
                     self.arena
-                        .ping_pong_swap(base_mark, symbolic_node_count(&state));
+                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
                 }
                 Ok(Some(state))
             }
-            // `iterate_until S max_steps init step` (step returns `(done, next_state)` with ping-pong arena!)
             "iterate_until" if spine.len() == 4 => {
                 let max_iters = self
-                    .eval_inner(spine[1], env)?
+                    .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
                     .ok_or_else(|| EvalError::TypeError("iterate_until max must be U64".into()))?;
-                let base_mark = self.arena.mark();
-                let mut state = self.eval_inner(spine[2], env)?;
+                let base_mark = *task_live;
+                let mut state = self.eval_inner(spine[2], env, depth + 1, task_live)?;
                 let sc = SecondClassFn {
-                    term: spine[3],
-                    env: env.to_vec(),
+                    slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
                 for _ in 0..max_iters {
-                    let Value::Pair(done, next) = self.invoke_sc(&sc, vec![state])? else {
+                    let Value::Pair(done, next) =
+                        self.invoke_sc(&sc, vec![state], depth + 1, task_live)?
+                    else {
                         return Err(EvalError::TypeError(
                             "iterate_until step must return (Bool, S)".into(),
                         ));
                     };
                     state = *next;
                     self.arena
-                        .ping_pong_swap(base_mark, symbolic_node_count(&state));
+                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
                     if matches!(*done, Value::Bool(true)) {
                         break;
                     }
                 }
                 Ok(Some(state))
             }
-            // `par_pair A B a b` (bounded thread spawning to prevent thread explosion, AUD-065)
             "par_pair" if spine.len() == 4 => {
-                let can_spawn = self.config.threads > 1
-                    && self
-                        .active_par_threads
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                            (cur + 1 < self.config.threads).then_some(cur + 1)
-                        })
-                        .is_ok();
-                let (va, vb) = if can_spawn {
-                    let _guard = ThreadSlotGuard(&self.active_par_threads);
+                let guard = self.acquire_worker_slots(1);
+                let (va, vb) = if guard.reserved > 0 {
                     let me_a = Arc::clone(self);
                     let me_b = Arc::clone(self);
                     let ta = spine[2];
                     let tb = spine[3];
                     let mut env_a = env.to_vec();
                     let mut env_b = env.to_vec();
-                    thread::scope(|s| {
-                        let ha = s.spawn(move || me_a.eval_inner(ta, &mut env_a));
-                        let rb = me_b.eval_inner(tb, &mut env_b);
-                        let ra = ha.join().map_err(|_| {
+                    let (ra, w_live, rb) = thread::scope(|s| {
+                        let ha = s.spawn(move || {
+                            let mut wl = 0usize;
+                            let r = me_a.eval_inner(ta, &mut env_a, depth + 1, &mut wl);
+                            (r, wl)
+                        });
+                        let rb = me_b.eval_inner(tb, &mut env_b, depth + 1, task_live);
+                        let (ra, wl) = ha.join().map_err(|_| {
                             EvalError::PrimOpError("par_pair worker panicked".into())
                         })?;
-                        Ok::<(Value, Value), EvalError>((ra?, rb?))
-                    })?
+                        Ok::<_, EvalError>((ra, wl, rb))
+                    })?;
+                    *task_live = task_live.saturating_add(w_live);
+                    (ra?, rb?)
                 } else {
                     (
-                        self.eval_inner(spine[2], env)?,
-                        self.eval_inner(spine[3], env)?,
+                        self.eval_inner(spine[2], env, depth + 1, task_live)?,
+                        self.eval_inner(spine[3], env, depth + 1, task_live)?,
                     )
                 };
-                self.arena.alloc_symbolic(1);
+                self.arena.alloc_symbolic(task_live, 1);
                 Ok(Some(Value::Pair(Box::new(va), Box::new(vb))))
             }
-            // `dir_insert_blob dir name bytes`
             "dir_insert_blob" if spine.len() == 3 => {
-                let Value::Dir(mut dir) = self.eval_inner(spine[0], env)? else {
+                let Value::Dir(mut dir) = self.eval_inner(spine[0], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("dir_insert_blob expected Dir".into()));
                 };
-                let Value::Str(entry_name) = self.eval_inner(spine[1], env)? else {
+                let Value::Str(entry_name) =
+                    self.eval_inner(spine[1], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("dir_insert_blob expected Str".into()));
                 };
-                let Value::Bytes(bytes) = self.eval_inner(spine[2], env)? else {
+                let Value::Bytes(bytes) = self.eval_inner(spine[2], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError(
                         "dir_insert_blob expected Bytes".into(),
                     ));
@@ -1517,15 +2385,17 @@ impl ObjectEvaluator {
                 .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir)))
             }
-            // `dir_insert_dir dir name subdir`
             "dir_insert_dir" if spine.len() == 3 => {
-                let Value::Dir(mut dir) = self.eval_inner(spine[0], env)? else {
+                let Value::Dir(mut dir) = self.eval_inner(spine[0], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("dir_insert_dir expected Dir".into()));
                 };
-                let Value::Str(entry_name) = self.eval_inner(spine[1], env)? else {
+                let Value::Str(entry_name) =
+                    self.eval_inner(spine[1], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError("dir_insert_dir expected Str".into()));
                 };
-                let Value::Dir(sub) = self.eval_inner(spine[2], env)? else {
+                let Value::Dir(sub) = self.eval_inner(spine[2], env, depth + 1, task_live)? else {
                     return Err(EvalError::TypeError(
                         "dir_insert_dir expected sub Dir".into(),
                     ));
@@ -1534,19 +2404,22 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir)))
             }
-            // `dir_insert_lazy_blob dir name lazy_bytes` — evaluates ONLY when opened!
             "dir_insert_lazy_blob" if spine.len() == 3 => {
-                let Value::Dir(mut dir) = self.eval_inner(spine[0], env)? else {
+                let Value::Dir(mut dir) = self.eval_inner(spine[0], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError(
                         "dir_insert_lazy_blob expected Dir".into(),
                     ));
                 };
-                let Value::Str(entry_name) = self.eval_inner(spine[1], env)? else {
+                let Value::Str(entry_name) =
+                    self.eval_inner(spine[1], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError(
                         "dir_insert_lazy_blob expected Str".into(),
                     ));
                 };
-                let Value::Lazy(handle) = self.eval_inner(spine[2], env)? else {
+                let Value::Lazy(handle) = self.eval_inner(spine[2], env, depth + 1, task_live)?
+                else {
                     return Err(EvalError::TypeError(
                         "dir_insert_lazy_blob expected Lazy Bytes".into(),
                     ));
@@ -1569,18 +2442,19 @@ impl ObjectEvaluator {
                 .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir)))
             }
-            // `dir_tabulate_lazy n f` — builds an `O(N)` lazy Merkle `Dir` with ZERO forced thunks!
             "dir_tabulate_lazy" if spine.len() == 2 => {
-                let n_u64 = self.eval_inner(spine[0], env)?.as_u64().ok_or_else(|| {
-                    EvalError::TypeError("dir_tabulate_lazy n must be U64".into())
-                })?;
+                let n_u64 = self
+                    .eval_inner(spine[0], env, depth + 1, task_live)?
+                    .as_u64()
+                    .ok_or_else(|| {
+                        EvalError::TypeError("dir_tabulate_lazy n must be U64".into())
+                    })?;
                 let n = usize::try_from(n_u64)
                     .map_err(|_| EvalError::StepBudgetExhausted(self.config.max_steps))?;
                 let sc = SecondClassFn {
-                    term: spine[1],
-                    env: env.to_vec(),
+                    slot: self.eval_to_slot(spine[1], env, Usage::Many, depth + 1, task_live)?,
                 };
-                let pairs = self.parallel_tabulate(n, &sc)?;
+                let pairs = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
                 let mut dir = Dir::new();
                 for p in pairs {
                     let Value::Pair(name_v, lazy_v) = p else {
@@ -1624,12 +2498,13 @@ impl ObjectEvaluator {
     fn parallel_tabulate(
         self: &Arc<Self>,
         n: usize,
-        sc: &SecondClassFn<'_>,
+        sc: &SecondClassFn,
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Vec<Value>, EvalError> {
         if n == 0 {
             return Ok(Vec::new());
         }
-        // Reject impossible counts before pre-allocating memory (prevents OOM DoS, AUD-065).
         let remaining_steps = self
             .config
             .max_steps
@@ -1637,41 +2512,74 @@ impl ObjectEvaluator {
         if n > remaining_steps {
             return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
         }
-        let workers = self.config.threads.max(1);
-        if workers <= 1 || n < self.config.par_threshold {
+        let guard = if n >= self.config.par_threshold {
+            self.acquire_worker_slots(self.config.threads.saturating_sub(1))
+        } else {
+            self.acquire_worker_slots(0)
+        };
+        let workers = guard.reserved + 1;
+        if workers <= 1 {
             let mut out = Vec::with_capacity(n.min(4096));
             for i in 0..n {
-                out.push(self.invoke_sc(sc, vec![Value::Int(IntKind::U64, i as u64)])?);
+                out.push(self.invoke_sc(
+                    sc,
+                    vec![Value::Int(IntKind::U64, i as u64)],
+                    depth,
+                    task_live,
+                )?);
             }
             return Ok(out);
         }
         let chunk_sz = n.div_ceil(workers);
-        let parts: Vec<Result<Vec<Value>, EvalError>> = thread::scope(|s| {
+        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> = thread::scope(|s| {
             let mut handles = Vec::new();
             let mut start = 0usize;
             while start < n {
                 let end = start.saturating_add(chunk_sz).min(n);
                 let me = Arc::clone(self);
                 handles.push(s.spawn(move || {
+                    let mut wl = 0usize;
                     let mut local = Vec::with_capacity((end - start).min(4096));
                     for i in start..end {
-                        local.push(me.invoke_sc(sc, vec![Value::Int(IntKind::U64, i as u64)])?);
+                        match me.invoke_sc(
+                            sc,
+                            vec![Value::Int(IntKind::U64, i as u64)],
+                            depth,
+                            &mut wl,
+                        ) {
+                            Ok(v) => local.push(v),
+                            Err(e) => return (Err(e), wl),
+                        }
                     }
-                    Ok(local)
+                    (Ok(local), wl)
                 }));
                 start = end;
             }
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .map_err(|_| EvalError::PrimOpError("tabulate worker panicked".into()))?
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            Err(EvalError::PrimOpError("tabulate worker panicked".into())),
+                            0,
+                        )
+                    })
                 })
                 .collect()
         });
         let mut out = Vec::with_capacity(n.min(4096));
-        for p in parts {
-            out.extend(p?);
+        let mut first_err = None;
+        for (res, wl) in parts {
+            *task_live = task_live.saturating_add(wl);
+            match res {
+                Ok(v) if first_err.is_none() => out.extend(v),
+                Ok(_) => {}
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         Ok(out)
     }
@@ -1679,47 +2587,69 @@ impl ObjectEvaluator {
     fn parallel_map(
         self: &Arc<Self>,
         buf: &ArrayBuf,
-        sc: &SecondClassFn<'_>,
+        sc: &SecondClassFn,
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Vec<Value>, EvalError> {
         let n = buf.len();
         if n == 0 {
             return Ok(Vec::new());
         }
-        let workers = self.config.threads.max(1);
-        if workers <= 1 || n < self.config.par_threshold {
+        let guard = if n >= self.config.par_threshold {
+            self.acquire_worker_slots(self.config.threads.saturating_sub(1))
+        } else {
+            self.acquire_worker_slots(0)
+        };
+        let workers = guard.reserved + 1;
+        if workers <= 1 {
             let mut out = Vec::with_capacity(n.min(4096));
             for i in 0..n {
-                out.push(self.invoke_sc(sc, vec![buf.get(i).unwrap()])?);
+                out.push(self.invoke_sc(sc, vec![buf.get(i).unwrap()], depth, task_live)?);
             }
             return Ok(out);
         }
         let chunk_sz = n.div_ceil(workers);
-        let parts: Vec<Result<Vec<Value>, EvalError>> = thread::scope(|s| {
+        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> = thread::scope(|s| {
             let mut handles = Vec::new();
             let mut start = 0usize;
             while start < n {
                 let end = start.saturating_add(chunk_sz).min(n);
                 let me = Arc::clone(self);
                 handles.push(s.spawn(move || {
+                    let mut wl = 0usize;
                     let mut local = Vec::with_capacity((end - start).min(4096));
                     for i in start..end {
-                        local.push(me.invoke_sc(sc, vec![buf.get(i).unwrap()])?);
+                        match me.invoke_sc(sc, vec![buf.get(i).unwrap()], depth, &mut wl) {
+                            Ok(v) => local.push(v),
+                            Err(e) => return (Err(e), wl),
+                        }
                     }
-                    Ok(local)
+                    (Ok(local), wl)
                 }));
                 start = end;
             }
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .map_err(|_| EvalError::PrimOpError("map worker panicked".into()))?
+                    h.join().unwrap_or_else(|_| {
+                        (Err(EvalError::PrimOpError("map worker panicked".into())), 0)
+                    })
                 })
                 .collect()
         });
         let mut out = Vec::with_capacity(n.min(4096));
-        for p in parts {
-            out.extend(p?);
+        let mut first_err = None;
+        for (res, wl) in parts {
+            *task_live = task_live.saturating_add(wl);
+            match res {
+                Ok(v) if first_err.is_none() => out.extend(v),
+                Ok(_) => {}
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         Ok(out)
     }
@@ -1728,72 +2658,106 @@ impl ObjectEvaluator {
         self: &Arc<Self>,
         buf: &ArrayBuf,
         empty: Value,
-        sc: &SecondClassFn<'_>,
+        sc: &SecondClassFn,
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<Value, EvalError> {
         let n = buf.len();
         if n == 0 {
             return Ok(empty);
         }
-        let workers = self.config.threads.max(1);
-        if workers <= 1 || n < self.config.par_threshold {
+        let guard = if n >= self.config.par_threshold {
+            self.acquire_worker_slots(self.config.threads.saturating_sub(1))
+        } else {
+            self.acquire_worker_slots(0)
+        };
+        let workers = guard.reserved + 1;
+        if workers <= 1 {
             let mut acc = buf.get(0).unwrap();
             for i in 1..n {
-                acc = self.invoke_sc(sc, vec![acc, buf.get(i).unwrap()])?;
+                acc = self.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, task_live)?;
             }
             return Ok(acc);
         }
         let chunk_sz = n.div_ceil(workers);
-        let partials: Vec<Result<Value, EvalError>> = thread::scope(|s| {
+        let partials: Vec<(Result<Value, EvalError>, usize)> = thread::scope(|s| {
             let mut handles = Vec::new();
             let mut start = 0usize;
             while start < n {
                 let end = start.saturating_add(chunk_sz).min(n);
                 let me = Arc::clone(self);
                 handles.push(s.spawn(move || {
+                    let mut wl = 0usize;
                     let mut acc = buf.get(start).unwrap();
                     for i in (start + 1)..end {
-                        acc = me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()])?;
+                        match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
+                            Ok(v) => acc = v,
+                            Err(e) => return (Err(e), wl),
+                        }
                     }
-                    Ok(acc)
+                    (Ok(acc), wl)
                 }));
                 start = end;
             }
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .map_err(|_| EvalError::PrimOpError("reduce worker panicked".into()))?
+                    h.join().unwrap_or_else(|_| {
+                        (
+                            Err(EvalError::PrimOpError("reduce worker panicked".into())),
+                            0,
+                        )
+                    })
                 })
                 .collect()
         });
-        let mut it = partials.into_iter();
-        let mut total = it.next().unwrap()?;
+        let mut vals = Vec::with_capacity(partials.len());
+        let mut first_err = None;
+        for (res, wl) in partials {
+            *task_live = task_live.saturating_add(wl);
+            match res {
+                Ok(v) if first_err.is_none() => vals.push(v),
+                Ok(_) => {}
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        let mut it = vals.into_iter();
+        let mut total = it.next().unwrap();
         for p in it {
-            total = self.invoke_sc(sc, vec![total, p?])?;
+            total = self.invoke_sc(sc, vec![total, p], depth, task_live)?;
         }
         Ok(total)
     }
 
-    /// Two-pass Blelloch-style parallel exclusive prefix sum (`scan`) over any `Monoid`:
-    /// Pass 1 reduces each non-empty chunk from its first element (zero extra `empty` injections,
-    /// AUD-068); Pass 2 scans chunk sums and computes final exclusive prefixes per chunk in parallel.
+    /// Two-pass Blelloch-style parallel exclusive prefix sum (`scan`) over any `Monoid`.
     fn parallel_scan(
         self: &Arc<Self>,
         buf: &ArrayBuf,
         empty: Value,
-        sc: &SecondClassFn<'_>,
+        sc: &SecondClassFn,
+        depth: usize,
+        task_live: &mut usize,
     ) -> Result<(Vec<Value>, Value), EvalError> {
         let n = buf.len();
         if n == 0 {
             return Ok((Vec::new(), empty));
         }
-        let workers = self.config.threads.max(1);
-        if workers <= 1 || n < self.config.par_threshold {
+        let guard = if n >= self.config.par_threshold {
+            self.acquire_worker_slots(self.config.threads.saturating_sub(1))
+        } else {
+            self.acquire_worker_slots(0)
+        };
+        let workers = guard.reserved + 1;
+        if workers <= 1 {
             let mut prefixes = Vec::with_capacity(n);
             let mut acc = empty;
             for i in 0..n {
                 prefixes.push(acc.clone());
-                acc = self.invoke_sc(sc, vec![acc, buf.get(i).unwrap()])?;
+                acc = self.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, task_live)?;
             }
             return Ok((prefixes, acc));
         }
@@ -1807,107 +2771,247 @@ impl ObjectEvaluator {
             start = end;
         }
 
-        // Pass 1 (parallel): compute exact chunk totals without injecting extra `empty`s!
-        let chunk_sums: Vec<Result<Value, EvalError>> = thread::scope(|s| {
+        let chunk_sums: Vec<(Result<Value, EvalError>, usize)> = thread::scope(|s| {
             let mut handles = Vec::new();
             for &(start, end) in &ranges {
                 let me = Arc::clone(self);
                 handles.push(s.spawn(move || {
+                    let mut wl = 0usize;
                     let mut acc = buf.get(start).unwrap();
                     for i in (start + 1)..end {
-                        acc = me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()])?;
+                        match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
+                            Ok(v) => acc = v,
+                            Err(e) => return (Err(e), wl),
+                        }
                     }
-                    Ok(acc)
+                    (Ok(acc), wl)
                 }));
             }
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .map_err(|_| EvalError::PrimOpError("scan pass1 panicked".into()))?
+                    h.join().unwrap_or_else(|_| {
+                        (Err(EvalError::PrimOpError("scan pass1 panicked".into())), 0)
+                    })
                 })
                 .collect()
         });
 
         let mut chunk_offsets = Vec::with_capacity(ranges.len());
         let mut running = empty;
-        for cs in chunk_sums {
-            chunk_offsets.push(running.clone());
-            running = self.invoke_sc(sc, vec![running, cs?])?;
+        let mut first_err = None;
+        for (res, wl) in chunk_sums {
+            *task_live = task_live.saturating_add(wl);
+            match res {
+                Ok(v) if first_err.is_none() => {
+                    chunk_offsets.push(running.clone());
+                    match self.invoke_sc(sc, vec![running, v], depth, task_live) {
+                        Ok(next) => running = next,
+                        Err(e) => {
+                            running = Value::Erased;
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
         let total = running;
 
-        // Pass 2 (parallel): fill exclusive prefixes for each chunk from its offset
-        let parts: Vec<Result<Vec<Value>, EvalError>> = thread::scope(|s| {
+        let parts: Vec<(Result<Vec<Value>, EvalError>, usize)> = thread::scope(|s| {
             let mut handles = Vec::new();
             for (&(start, end), offset) in ranges.iter().zip(chunk_offsets) {
                 let me = Arc::clone(self);
                 handles.push(s.spawn(move || {
+                    let mut wl = 0usize;
                     let mut local = Vec::with_capacity(end - start);
                     let mut acc = offset;
                     for i in start..end {
                         local.push(acc.clone());
-                        acc = me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()])?;
+                        match me.invoke_sc(sc, vec![acc, buf.get(i).unwrap()], depth, &mut wl) {
+                            Ok(v) => acc = v,
+                            Err(e) => return (Err(e), wl),
+                        }
                     }
-                    Ok(local)
+                    (Ok(local), wl)
                 }));
             }
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .map_err(|_| EvalError::PrimOpError("scan pass2 panicked".into()))?
+                    h.join().unwrap_or_else(|_| {
+                        (Err(EvalError::PrimOpError("scan pass2 panicked".into())), 0)
+                    })
                 })
                 .collect()
         });
 
         let mut out = Vec::with_capacity(n);
-        for p in parts {
-            out.extend(p?);
+        let mut first_err2 = None;
+        for (res, wl) in parts {
+            *task_live = task_live.saturating_add(wl);
+            match res {
+                Ok(v) if first_err2.is_none() => out.extend(v),
+                Ok(_) => {}
+                Err(e) if first_err2.is_none() => first_err2 = Some(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err2 {
+            return Err(e);
         }
         Ok((out, total))
     }
 }
 
-/// True iff `ty` is a `0`-erased proposition or type sort (so `Pair.snd` is skipped at runtime, AUD-061b).
-fn is_erased_prop_or_type(ty: &Term) -> bool {
-    match ty {
-        Term::Prop | Term::Eq { .. } | Term::IsFlat(_) | Term::Type(_) => true,
-        Term::Pi { body_ty, .. } => is_erased_prop_or_type(body_ty),
-        _ => false,
-    }
-}
-
-/// True iff `term` mentions free de Bruijn variable `target_idx` under `cutoff` binders (AUD-063).
-fn term_mentions_free_var(term: &Term, target_idx: usize, cutoff: usize) -> bool {
+/// True iff `term` mentions free de Bruijn variable `target_idx` under `cutoff` binders in a
+/// **runtime-evaluated** (non-`0`-erased) position (`AUD-063`, `R2-S3-09`, `R2-S3-Low1`).
+fn term_mentions_runtime_free_var(term: &Term, target_idx: usize, cutoff: usize) -> bool {
     match term {
-        Term::Var(i) => *i == target_idx + cutoff,
-        _ => term
-            .try_visit_children(&mut |binders, child| {
-                if term_mentions_free_var(child, target_idx, cutoff + binders) {
-                    Err(())
-                } else {
-                    Ok(())
-                }
-            })
-            .is_err(),
+        // Strictly `0`-erased type/proof positions never capture runtime values!
+        Term::Type(_)
+        | Term::Prop
+        | Term::UnitTy
+        | Term::BoolTy
+        | Term::IntTy(_)
+        | Term::StrTy
+        | Term::BytesTy
+        | Term::RecordTy(_)
+        | Term::ArrayTy { .. }
+        | Term::LazyTy(_)
+        | Term::BorrowTy(_)
+        | Term::IsFlat(_)
+        | Term::FlatProof(_)
+        | Term::DataTy { .. }
+        | Term::Pi { .. }
+        | Term::Sigma { .. }
+        | Term::Eq { .. }
+        | Term::Refl { .. }
+        | Term::UnitVal
+        | Term::BoolVal(_)
+        | Term::IntVal(_, _)
+        | Term::StrVal(_)
+        | Term::BytesVal(_)
+        | Term::Global(_) => false,
+        Term::Var(i) => target_idx.checked_add(cutoff).is_some_and(|t| *i == t),
+        Term::Lam { body, .. } => term_mentions_runtime_free_var(body, target_idx, cutoff + 1),
+        Term::App { fun, arg } => {
+            term_mentions_runtime_free_var(fun, target_idx, cutoff)
+                || term_mentions_runtime_free_var(arg, target_idx, cutoff)
+        }
+        Term::Let {
+            mult, val, body, ..
+        } => {
+            (*mult != Usage::Zero && term_mentions_runtime_free_var(val, target_idx, cutoff))
+                || term_mentions_runtime_free_var(body, target_idx, cutoff + 1)
+        }
+        Term::Pair {
+            fst_mult, fst, snd, ..
+        } => {
+            (*fst_mult != Usage::Zero && term_mentions_runtime_free_var(fst, target_idx, cutoff))
+                || term_mentions_runtime_free_var(snd, target_idx, cutoff)
+        }
+        Term::LetPair { pair, body } => {
+            term_mentions_runtime_free_var(pair, target_idx, cutoff)
+                || term_mentions_runtime_free_var(body, target_idx, cutoff + 2)
+        }
+        Term::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            term_mentions_runtime_free_var(cond, target_idx, cutoff)
+                || term_mentions_runtime_free_var(then_br, target_idx, cutoff)
+                || term_mentions_runtime_free_var(else_br, target_idx, cutoff)
+        }
+        Term::PrimOp {
+            op: PrimOp::IntExact(_, _),
+            args,
+        } => args
+            .iter()
+            .take(2)
+            .any(|a| term_mentions_runtime_free_var(a, target_idx, cutoff)),
+        Term::PrimOp { args, .. } => args
+            .iter()
+            .any(|a| term_mentions_runtime_free_var(a, target_idx, cutoff)),
+        Term::RecordVal(fs) => fs
+            .iter()
+            .any(|(_, v)| term_mentions_runtime_free_var(v, target_idx, cutoff)),
+        Term::Proj { expr, .. } | Term::LazyVal(expr) | Term::Force(expr) => {
+            term_mentions_runtime_free_var(expr, target_idx, cutoff)
+        }
+        Term::Ctor { fields, .. } => fields
+            .iter()
+            .any(|f| term_mentions_runtime_free_var(f, target_idx, cutoff)),
+        Term::Match {
+            scrutinee, arms, ..
+        } => {
+            term_mentions_runtime_free_var(scrutinee, target_idx, cutoff)
+                || arms.iter().any(|a| {
+                    cutoff
+                        .checked_add(a.field_count)
+                        .is_none_or(|nc| term_mentions_runtime_free_var(&a.body, target_idx, nc))
+                })
+        }
+        Term::Rec { body, .. } => term_mentions_runtime_free_var(body, target_idx, cutoff + 2),
+        Term::Borrow { target, obs, cont } => {
+            term_mentions_runtime_free_var(target, target_idx, cutoff)
+                || term_mentions_runtime_free_var(obs, target_idx, cutoff + 1)
+                || term_mentions_runtime_free_var(cont, target_idx, cutoff + 2)
+        }
+        Term::TryAlt { primary, fallback } => {
+            term_mentions_runtime_free_var(primary, target_idx, cutoff)
+                || term_mentions_runtime_free_var(fallback, target_idx, cutoff)
+        }
     }
 }
 
-/// True iff `val` transitively holds a `Value::Dir` (whose lazy thunks may capture `Arc<ObjectEvaluator>`).
+/// Iteratively check if `val` transitively holds a `Value::Dir`, memoizing `Arc<ArrayBuf>`
+/// pointers so shared DAGs run in `O(unique nodes)` without stack overflow (`R2-S3-07`, `R2-S3-10`).
 fn value_contains_dir(val: &Value) -> bool {
-    match val {
-        Value::Dir(_) => true,
-        Value::Pair(a, b) => value_contains_dir(a) || value_contains_dir(b),
-        Value::Record(fs) => fs.iter().any(|(_, v)| value_contains_dir(v)),
-        Value::Data { fields, .. } => fields.iter().any(value_contains_dir),
-        Value::Array(buf) => match buf.as_ref() {
-            ArrayBuf::Generic(xs) => xs.iter().any(value_contains_dir),
-            _ => false,
-        },
-        Value::Lazy(lh) => lh.env_data.iter().any(value_contains_dir),
-        _ => false,
+    let mut visited_arrays: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<&Value> = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Dir(_) => return true,
+            Value::Pair(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Value::Record(fs) => {
+                for (_, v) in fs {
+                    stack.push(v);
+                }
+            }
+            Value::Data { fields, .. } => {
+                for f in fields {
+                    stack.push(f);
+                }
+            }
+            Value::Array(buf) => {
+                if let ArrayBuf::Generic { items: xs, .. } = buf.as_ref() {
+                    let key = Arc::as_ptr(buf) as usize;
+                    if visited_arrays.insert(key) {
+                        for x in xs {
+                            stack.push(x);
+                        }
+                    }
+                }
+            }
+            Value::Lazy(lh) => {
+                for v in &lh.env_data {
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
     }
+    false
 }
 
 /// Evaluate a pure `PrimOp` directly on runtime `Value`s (fast path matching `PrimOp::eval_const`).
@@ -2048,12 +3152,16 @@ pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
                 Value::Int(IntKind::U64, len),
             ],
         ) => {
-            let s = (*off as usize).min(b.len());
-            let e = s.saturating_add(*len as usize).min(b.len());
+            let s = usize::try_from(*off).unwrap_or(usize::MAX).min(b.len());
+            let l = usize::try_from(*len).unwrap_or(usize::MAX);
+            let e = s.saturating_add(l).min(b.len());
             Ok(Value::Bytes(b[s..e].to_vec()))
         }
         (PrimOp::BytesGet, [Value::Bytes(b), Value::Int(IntKind::U64, i)]) => {
-            let (ok, val) = b.get(*i as usize).map_or((false, 0), |&v| (true, v as u64));
+            let (ok, val) = usize::try_from(*i)
+                .ok()
+                .and_then(|idx| b.get(idx))
+                .map_or((false, 0), |&v| (true, v as u64));
             Ok(Value::Pair(
                 Box::new(Value::Bool(ok)),
                 Box::new(Value::Int(IntKind::U8, val)),

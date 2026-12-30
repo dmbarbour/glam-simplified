@@ -159,31 +159,35 @@ impl BlobRope {
     }
 
     fn read_into(&self, offset: usize, count: usize, out: &mut Vec<u8>) {
-        if count == 0 || offset >= self.len() {
-            return;
-        }
-        match self {
-            BlobRope::Empty => {}
-            BlobRope::Leaf { bytes } => {
-                let end = offset.saturating_add(count).min(bytes.len());
-                out.extend_from_slice(&bytes[offset..end]);
+        // Explicit stack prevents stack overflow on deeply skewed `BlobRope::Concat` trees (`R2-S3-10`).
+        let mut stack = vec![(self, offset, count)];
+        while let Some((node, off, cnt)) = stack.pop() {
+            if cnt == 0 || off >= node.len() {
+                continue;
             }
-            BlobRope::LazyLeaf { len, cache, thunk } => {
-                let bytes = Self::force_lazy_leaf(*len, cache, thunk);
-                let end = offset.saturating_add(count).min(bytes.len());
-                out.extend_from_slice(&bytes[offset..end]);
-            }
-            BlobRope::Concat { left, right, .. } => {
-                let l_len = left.len();
-                if offset < l_len {
-                    let take_left = count.min(l_len - offset);
-                    left.read_into(offset, take_left, out);
-                    let remaining = count - take_left;
-                    if remaining > 0 {
-                        right.read_into(0, remaining, out);
+            match node {
+                BlobRope::Empty => {}
+                BlobRope::Leaf { bytes } => {
+                    let end = off.saturating_add(cnt).min(bytes.len());
+                    out.extend_from_slice(&bytes[off..end]);
+                }
+                BlobRope::LazyLeaf { len, cache, thunk } => {
+                    let bytes = Self::force_lazy_leaf(*len, cache, thunk);
+                    let end = off.saturating_add(cnt).min(bytes.len());
+                    out.extend_from_slice(&bytes[off..end]);
+                }
+                BlobRope::Concat { left, right, .. } => {
+                    let l_len = left.len();
+                    if off < l_len {
+                        let take_left = cnt.min(l_len - off);
+                        let remaining = cnt - take_left;
+                        if remaining > 0 {
+                            stack.push((right.as_ref(), 0, remaining));
+                        }
+                        stack.push((left.as_ref(), off, take_left));
+                    } else {
+                        stack.push((right.as_ref(), off - l_len, cnt));
                     }
-                } else {
-                    right.read_into(offset - l_len, count, out);
                 }
             }
         }
@@ -206,16 +210,42 @@ impl BlobRope {
     }
 
     fn stream_raw(&self, hasher: &mut glam_hash::blake3::Blake3Hasher) {
-        match self {
-            BlobRope::Empty => {}
-            BlobRope::Leaf { bytes } => hasher.update(bytes),
-            BlobRope::LazyLeaf { len, cache, thunk } => {
-                let bytes = Self::force_lazy_leaf(*len, cache, thunk);
-                hasher.update(bytes);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                BlobRope::Empty => {}
+                BlobRope::Leaf { bytes } => hasher.update(bytes),
+                BlobRope::LazyLeaf { len, cache, thunk } => {
+                    let bytes = Self::force_lazy_leaf(*len, cache, thunk);
+                    hasher.update(bytes);
+                }
+                BlobRope::Concat { left, right, .. } => {
+                    stack.push(right.as_ref());
+                    stack.push(left.as_ref());
+                }
             }
-            BlobRope::Concat { left, right, .. } => {
-                left.stream_raw(hasher);
-                right.stream_raw(hasher);
+        }
+    }
+}
+
+impl Drop for BlobRope {
+    fn drop(&mut self) {
+        // Iterative drop prevents stack overflow on deeply skewed `Concat` chains (`R2-S3-10`).
+        if !matches!(self, BlobRope::Concat { .. }) {
+            return;
+        }
+        let empty = Arc::new(BlobRope::Empty);
+        let mut stack = Vec::new();
+        if let BlobRope::Concat { left, right, .. } = self {
+            stack.push(std::mem::replace(left, Arc::clone(&empty)));
+            stack.push(std::mem::replace(right, Arc::clone(&empty)));
+        }
+        while let Some(mut arc) = stack.pop() {
+            if let Some(inner) = Arc::get_mut(&mut arc)
+                && let BlobRope::Concat { left, right, .. } = inner
+            {
+                stack.push(std::mem::replace(left, Arc::clone(&empty)));
+                stack.push(std::mem::replace(right, Arc::clone(&empty)));
             }
         }
     }
@@ -396,10 +426,15 @@ impl Dir {
         match self.try_content_hash() {
             Ok(h) => h,
             Err(err) => {
-                // Distinguish failed dirs deterministically from valid blobs/dirs in infallible contexts.
+                // Distinguish failed dirs deterministically by structure + error message (`R2-S3-Low4`).
                 let mut hasher = glam_hash::blake3::Blake3Hasher::new();
                 hasher.update(ArtifactHash::DOMAIN_TAG);
                 hasher.update(&[0xFFu8]);
+                hasher.update(&(self.entries.len() as u64).to_le_bytes());
+                for name in self.entries.keys() {
+                    hasher.update(&(name.len() as u64).to_le_bytes());
+                    hasher.update(name.as_bytes());
+                }
                 hasher.update(err.as_bytes());
                 ArtifactHash::from_digest(glam_hash::Digest::from_bytes(hasher.finalize()))
             }
