@@ -75,7 +75,8 @@ impl SymState {
     }
 
     pub fn store_stack(&mut self, addr: SymExpr, val: SymExpr) {
-        self.stack_mem = SymMem::store(self.stack_mem.clone(), addr.simplify(), val.simplify());
+        self.stack_mem =
+            SymMem::store_presimplified(self.stack_mem.clone(), addr.simplify(), val.simplify());
     }
 
     pub fn load_stack(&self, addr: &SymExpr) -> SymExpr {
@@ -565,9 +566,31 @@ impl VerifiedFragBuilder {
             format!("ld_align8_x{rs1}_{imm12}"),
             Pred::aligned(addr.clone(), 8),
         );
-        let val = self.state.load_stack(&addr);
-        self.observe_reg_write(rd, &val);
-        self.state.set_reg(rd, val);
+        let raw_val = self.state.load_stack(&addr);
+        // Bind unresolved `Select(Store(..), ..)` to a fresh symbolic `Param` + exact equality
+        // assumption so alternating `ld`/`sd` stays `O(N)` instead of `O(2^N)` (`R10-S4-02`)!
+        if matches!(&raw_val, SymExpr::Select(m, _) if matches!(**m, SymMem::Store(..))) {
+            self.observe_reg_write(rd, &raw_val);
+            let pname = loop {
+                self.call_seq += 1;
+                let cand = format!("__ld#{}", self.call_seq);
+                if !self.used_params.contains(&cand) {
+                    break cand;
+                }
+            };
+            self.used_params.insert(pname.clone());
+            self.builder_params.insert(pname.clone());
+            self.non_sp_params.insert(pname.clone());
+            let pexpr = SymExpr::Param(pname);
+            self.state
+                .assumptions
+                .push(Pred::Eq(pexpr.clone(), raw_val));
+            self.observe_reg_write(rd, &pexpr);
+            self.state.set_reg(rd, pexpr);
+        } else {
+            self.observe_reg_write(rd, &raw_val);
+            self.state.set_reg(rd, raw_val);
+        }
     }
 
     pub fn emit_load_pool(&mut self, rd: u8, pool_key: u64) {

@@ -25,6 +25,12 @@ impl SymMem {
         )
     }
 
+    /// Construct a `Store` node when `mem`, `addr`, and `val` are already simplified
+    /// (`O(1)` instead of `O(|mem|)` recursive re-simplification, `R10-S4-02`).
+    pub(crate) fn store_presimplified(mem: SymMem, addr: SymExpr, val: SymExpr) -> SymMem {
+        SymMem::Store(Box::new(mem), Box::new(addr), Box::new(val))
+    }
+
     pub fn simplify(&self) -> SymMem {
         match self {
             SymMem::Init(s) => SymMem::Init(s.clone()),
@@ -324,6 +330,18 @@ impl SymExpr {
                 if sb == SymExpr::Const(1) {
                     return sa;
                 }
+                if let SymExpr::Const(k) = sa {
+                    let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
+                    let mut const_acc: u64 = 0;
+                    collect_linear_presimplified(&sb, k, &mut coeffs, &mut const_acc);
+                    return rebuild_linear(coeffs, const_acc);
+                }
+                if let SymExpr::Const(k) = sb {
+                    let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
+                    let mut const_acc: u64 = 0;
+                    collect_linear_presimplified(&sa, k, &mut coeffs, &mut const_acc);
+                    return rebuild_linear(coeffs, const_acc);
+                }
                 return SymExpr::Mul(Box::new(sa), Box::new(sb));
             }
             SymExpr::Select(m, addr) => {
@@ -332,62 +350,10 @@ impl SymExpr {
             _ => {}
         }
 
-        let mut coeffs: BTreeMap<SymAtom, i128> = BTreeMap::new();
+        let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
         let mut const_acc: u64 = 0;
         collect_linear(self, 1, &mut coeffs, &mut const_acc);
-        // Remove zeroed terms (e.g. `+x - x`).
-        coeffs.retain(|_, c| *c != 0);
-
-        let mut pos: Vec<SymExpr> = Vec::new();
-        let mut neg: Vec<SymExpr> = Vec::new();
-        for (atom, c) in coeffs {
-            let expr = atom.into_expr();
-            if c > 4 {
-                pos.push(SymExpr::Mul(
-                    Box::new(SymExpr::Const(c as u64)),
-                    Box::new(expr),
-                ));
-            } else if c > 0 {
-                for _ in 0..c {
-                    pos.push(expr.clone());
-                }
-            } else if c < -4 {
-                neg.push(SymExpr::Mul(
-                    Box::new(SymExpr::Const((-c) as u64)),
-                    Box::new(expr),
-                ));
-            } else {
-                for _ in 0..(-c) {
-                    neg.push(expr.clone());
-                }
-            }
-        }
-
-        let mut acc: Option<SymExpr> = None;
-        for e in pos {
-            acc = Some(match acc {
-                None => e,
-                Some(prev) => SymExpr::Add(Box::new(prev), Box::new(e)),
-            });
-        }
-        for e in neg {
-            acc = Some(match acc {
-                None => SymExpr::Sub(Box::new(SymExpr::Const(0)), Box::new(e)),
-                Some(prev) => SymExpr::Sub(Box::new(prev), Box::new(e)),
-            });
-        }
-        match (acc, const_acc) {
-            (None, c) => SymExpr::Const(c),
-            (Some(e), 0) => e,
-            (Some(e), c) => {
-                let signed = c as i64;
-                if signed < 0 && signed > -4096 {
-                    SymExpr::Sub(Box::new(e), Box::new(SymExpr::Const((-signed) as u64)))
-                } else {
-                    SymExpr::Add(Box::new(e), Box::new(SymExpr::Const(c)))
-                }
-            }
-        }
+        rebuild_linear(coeffs, const_acc)
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
@@ -482,18 +448,190 @@ impl SymExpr {
     }
 }
 
-/// Check if `a - b` cancels to a 64-bit constant `k` when `a` and `b` are ALREADY simplified,
-/// without re-invoking `.simplify()` on opaque subexpressions (`O(N)` linear on nested `Select`s, `R9-S4-02`).
+/// Check if `a - b` cancels to a 64-bit constant `k` modulo `2^64` when `a` and `b` are ALREADY
+/// simplified, without re-invoking `.simplify()` on opaque subexpressions (`O(N)` linear on nested
+/// `Select`s and `Mul(Const(k), x)` linear combinations, `R9-S4-02`, `R10-S4-01`).
 fn linear_const_diff_presimplified(a: &SymExpr, b: &SymExpr) -> Option<u64> {
-    let mut coeffs: BTreeMap<SymAtom, i128> = BTreeMap::new();
+    let mut coeffs: BTreeMap<SymAtom, u64> = BTreeMap::new();
     let mut const_acc: u64 = 0;
     collect_linear_presimplified(a, 1, &mut coeffs, &mut const_acc);
-    collect_linear_presimplified(b, -1, &mut coeffs, &mut const_acc);
+    collect_linear_presimplified(b, u64::MAX, &mut coeffs, &mut const_acc);
     if coeffs.values().all(|&c| c == 0) {
         Some(const_acc)
     } else {
         None
     }
+}
+
+fn rebuild_linear(mut coeffs: BTreeMap<SymAtom, u64>, const_acc: u64) -> SymExpr {
+    coeffs.retain(|_, c| *c != 0);
+
+    let mut pos: Vec<SymExpr> = Vec::new();
+    let mut neg: Vec<SymExpr> = Vec::new();
+    for (atom, c) in coeffs {
+        let expr = atom.into_expr();
+        let neg_c = c.wrapping_neg();
+        if c <= 4 {
+            for _ in 0..c {
+                pos.push(expr.clone());
+            }
+        } else if neg_c <= 4 {
+            for _ in 0..neg_c {
+                neg.push(expr.clone());
+            }
+        } else if (c as i64) < 0 && (c as i64) > -4096 {
+            neg.push(SymExpr::Mul(
+                Box::new(SymExpr::Const(neg_c)),
+                Box::new(expr),
+            ));
+        } else {
+            pos.push(SymExpr::Mul(Box::new(SymExpr::Const(c)), Box::new(expr)));
+        }
+    }
+
+    let mut acc: Option<SymExpr> = None;
+    for e in pos {
+        acc = Some(match acc {
+            None => e,
+            Some(prev) => SymExpr::Add(Box::new(prev), Box::new(e)),
+        });
+    }
+    for e in neg {
+        acc = Some(match acc {
+            None => SymExpr::Sub(Box::new(SymExpr::Const(0)), Box::new(e)),
+            Some(prev) => SymExpr::Sub(Box::new(prev), Box::new(e)),
+        });
+    }
+    match (acc, const_acc) {
+        (None, c) => SymExpr::Const(c),
+        (Some(e), 0) => e,
+        (Some(e), c) => {
+            let signed = c as i64;
+            if signed < 0 && signed > -4096 {
+                SymExpr::Sub(Box::new(e), Box::new(SymExpr::Const((-signed) as u64)))
+            } else {
+                SymExpr::Add(Box::new(e), Box::new(SymExpr::Const(c)))
+            }
+        }
+    }
+}
+
+/// Iterative `O(1)`-stack AST node counter capped at `cap` (`R10-S4-02`).
+pub(crate) fn expr_node_count_capped(root: &SymExpr, cap: usize) -> usize {
+    enum Item<'a> {
+        E(&'a SymExpr),
+        M(&'a SymMem),
+    }
+    let mut stack = vec![Item::E(root)];
+    let mut count = 0usize;
+    while let Some(it) = stack.pop() {
+        count += 1;
+        if count >= cap {
+            return cap;
+        }
+        match it {
+            Item::E(e) => match e {
+                SymExpr::Add(a, b)
+                | SymExpr::Sub(a, b)
+                | SymExpr::And(a, b)
+                | SymExpr::Or(a, b)
+                | SymExpr::Xor(a, b)
+                | SymExpr::Shl(a, b)
+                | SymExpr::LShr(a, b)
+                | SymExpr::AShr(a, b)
+                | SymExpr::Mul(a, b) => {
+                    stack.push(Item::E(a));
+                    stack.push(Item::E(b));
+                }
+                SymExpr::Select(m, a) => {
+                    stack.push(Item::M(m));
+                    stack.push(Item::E(a));
+                }
+                _ => {}
+            },
+            Item::M(m) => {
+                if let SymMem::Store(inner, a, v) = m {
+                    stack.push(Item::M(inner));
+                    stack.push(Item::E(a));
+                    stack.push(Item::E(v));
+                }
+            }
+        }
+    }
+    count
+}
+
+pub(crate) fn mem_node_count_capped(root: &SymMem, cap: usize) -> usize {
+    let mut cur = root;
+    let mut count = 0usize;
+    loop {
+        count += 1;
+        if count >= cap {
+            return cap;
+        }
+        match cur {
+            SymMem::Init(_) => return count,
+            SymMem::Store(inner, a, v) => {
+                let rem = cap - count;
+                count += expr_node_count_capped(a, rem);
+                if count >= cap {
+                    return cap;
+                }
+                let rem2 = cap - count;
+                count += expr_node_count_capped(v, rem2);
+                if count >= cap {
+                    return cap;
+                }
+                cur = inner;
+            }
+        }
+    }
+}
+
+pub(crate) fn pred_node_count_capped(root: &Pred, cap: usize) -> usize {
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    while let Some(p) = stack.pop() {
+        count += 1;
+        if count >= cap {
+            return cap;
+        }
+        match p {
+            Pred::True | Pred::False => {}
+            Pred::Eq(a, b)
+            | Pred::Ne(a, b)
+            | Pred::ULt(a, b)
+            | Pred::ULe(a, b)
+            | Pred::SLt(a, b)
+            | Pred::SLe(a, b) => {
+                count += expr_node_count_capped(a, cap - count);
+                if count >= cap {
+                    return cap;
+                }
+                count += expr_node_count_capped(b, cap - count);
+                if count >= cap {
+                    return cap;
+                }
+            }
+            Pred::Aligned(a, _) => {
+                count += expr_node_count_capped(a, cap - count);
+                if count >= cap {
+                    return cap;
+                }
+            }
+            Pred::Not(sub) => stack.push(sub),
+            Pred::Implies(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Pred::And(ps) | Pred::Or(ps) => {
+                for sub in ps {
+                    stack.push(sub);
+                }
+            }
+        }
+    }
+    count
 }
 
 /// McCarthy read-over-write simplification for `(select mem addr)` where `addr` is ALREADY simplified:
@@ -557,81 +695,109 @@ impl SymAtom {
 
 fn collect_linear_presimplified(
     expr: &SymExpr,
-    sign: i128,
-    coeffs: &mut BTreeMap<SymAtom, i128>,
+    scale: u64,
+    coeffs: &mut BTreeMap<SymAtom, u64>,
     const_acc: &mut u64,
 ) {
+    if scale == 0 {
+        return;
+    }
     match expr {
         SymExpr::Const(v) => {
-            if sign > 0 {
-                *const_acc = const_acc.wrapping_add(*v);
-            } else {
-                *const_acc = const_acc.wrapping_sub(*v);
-            }
+            *const_acc = const_acc.wrapping_add(scale.wrapping_mul(*v));
         }
         SymExpr::InitReg(r) => {
-            *coeffs.entry(SymAtom::InitReg(*r)).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::InitReg(*r)).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::Param(s) => {
-            *coeffs.entry(SymAtom::Param(s.clone())).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::Param(s.clone())).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::PoolAddr(k) => {
-            *coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::Sym(s) => {
-            *coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::Add(a, b) => {
-            collect_linear_presimplified(a, sign, coeffs, const_acc);
-            collect_linear_presimplified(b, sign, coeffs, const_acc);
+            collect_linear_presimplified(a, scale, coeffs, const_acc);
+            collect_linear_presimplified(b, scale, coeffs, const_acc);
         }
         SymExpr::Sub(a, b) => {
-            collect_linear_presimplified(a, sign, coeffs, const_acc);
-            collect_linear_presimplified(b, -sign, coeffs, const_acc);
+            collect_linear_presimplified(a, scale, coeffs, const_acc);
+            collect_linear_presimplified(b, scale.wrapping_neg(), coeffs, const_acc);
+        }
+        // Fold constant-scaled products linearly modulo 2^64 (`R10-S4-01`)!
+        SymExpr::Mul(a, b) => {
+            if let SymExpr::Const(k) = a.as_ref() {
+                collect_linear_presimplified(b, scale.wrapping_mul(*k), coeffs, const_acc);
+            } else if let SymExpr::Const(k) = b.as_ref() {
+                collect_linear_presimplified(a, scale.wrapping_mul(*k), coeffs, const_acc);
+            } else {
+                let e = coeffs.entry(SymAtom::Opaque(expr.clone())).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
         }
         other => {
-            *coeffs.entry(SymAtom::Opaque(other.clone())).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::Opaque(other.clone())).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
     }
 }
 
 fn collect_linear(
     expr: &SymExpr,
-    sign: i128,
-    coeffs: &mut BTreeMap<SymAtom, i128>,
+    scale: u64,
+    coeffs: &mut BTreeMap<SymAtom, u64>,
     const_acc: &mut u64,
 ) {
+    if scale == 0 {
+        return;
+    }
     match expr {
         SymExpr::Const(v) => {
-            if sign > 0 {
-                *const_acc = const_acc.wrapping_add(*v);
-            } else {
-                *const_acc = const_acc.wrapping_sub(*v);
-            }
+            *const_acc = const_acc.wrapping_add(scale.wrapping_mul(*v));
         }
         SymExpr::InitReg(r) => {
-            *coeffs.entry(SymAtom::InitReg(*r)).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::InitReg(*r)).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::Param(s) => {
-            *coeffs.entry(SymAtom::Param(s.clone())).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::Param(s.clone())).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::PoolAddr(k) => {
-            *coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::Sym(s) => {
-            *coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0) += sign;
+            let e = coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0);
+            *e = e.wrapping_add(scale);
         }
         SymExpr::Add(a, b) => {
-            collect_linear(a, sign, coeffs, const_acc);
-            collect_linear(b, sign, coeffs, const_acc);
+            collect_linear(a, scale, coeffs, const_acc);
+            collect_linear(b, scale, coeffs, const_acc);
         }
         SymExpr::Sub(a, b) => {
-            collect_linear(a, sign, coeffs, const_acc);
-            collect_linear(b, -sign, coeffs, const_acc);
+            collect_linear(a, scale, coeffs, const_acc);
+            collect_linear(b, scale.wrapping_neg(), coeffs, const_acc);
+        }
+        SymExpr::Mul(a, b) => {
+            if let SymExpr::Const(k) = a.as_ref() {
+                collect_linear(b, scale.wrapping_mul(*k), coeffs, const_acc);
+            } else if let SymExpr::Const(k) = b.as_ref() {
+                collect_linear(a, scale.wrapping_mul(*k), coeffs, const_acc);
+            } else {
+                let simp = expr.simplify();
+                collect_linear_presimplified(&simp, scale, coeffs, const_acc);
+            }
         }
         other => {
             let simp = other.simplify();
-            collect_linear_presimplified(&simp, sign, coeffs, const_acc);
+            collect_linear_presimplified(&simp, scale, coeffs, const_acc);
         }
     }
 }
