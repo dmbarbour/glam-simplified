@@ -1,7 +1,7 @@
 # Plan: `glam-kernel` Simplification & Lean 4 Formalization / Verification Export
 
 - **Date:** 2026-12-31
-- **Status:** Ready to Start *(Prerequisite ambient built-ins elimination DONE in `e7a43ae`; scheduled before opening Phase 5)*
+- **Status:** Queued *(Scheduled immediately after [Typed AST Separation](TypedAstSeparation-2026-12-31.md) and before opening Phase 5)*
 - **Owner:** Pre-Phase-5 TCB Hardening Track
 - **Baseline Measurement (`cb4b2e4`, post-Round 14):** `5,477` non-test LOC across `crates/glam-kernel/src/` (`check.rs`: `4,007`, `term.rs`: `970`, `prim.rs`: `396`, `usage.rs`: `91`, `lib.rs`: `13`; `guardrails.toml` `kernel_max_loc = 5500`).
 
@@ -72,8 +72,9 @@ Promoted from tentative Phase 6 into an **early Phase-5 / post-trim milestone** 
 
 ## 4. Sequencing & Exit Criteria
 
-1. **Prerequisite (DONE — `e7a43ae`):** Ambient built-ins eliminated — runtime builtins moved into the structurally disjoint `:`-prefixed global namespace (`:Dir`, `:dir_empty`, etc.), `AmbientGuard`/`is_ambient_builtin_global` and leaked test fixtures `wrap_cycles`/`wrap_taint` deleted (`-358` net LOC, `-450+` LOC in `resolve.rs`), `166/166` fast + `10/10` stress + `9/9` guardrails green.
-2. **Step 1 (A1):** Remove Abelian decision procedure from `glam-kernel::def_eq`; add propositional normalizer/synthesis for `stdlib/units.glam` and `stress_test_4`.
-3. **Step 2 (A2–A3):** Demote `TryAlt` (+ evaluate `Lazy*`/`IsFlat`/`Record*`) and collapse iterative AST boilerplate; tighten `guardrails.toml` `kernel_max_loc` to reflect the trimmed kernel.
-4. **Step 3 (B1–B2):** Bootstrap `formal/lean/` core metatheory proof + `glam verify --export-lean` VC/proof export smoke gate (with `lean` checked in CI/optional stress gate).
-5. **Step 4:** Run final Pre-Phase-5 adversarial convergence check on the simplified codebase + sweep the Deferred Low-Priority Backlog in [PrePhase5Audit-2026-12-30.md](../reviews/PrePhase5Audit-2026-12-30.md).
+1. **Prerequisite 1 (DONE — `e7a43ae`):** Ambient built-ins eliminated — runtime builtins moved into the structurally disjoint `:`-prefixed global namespace (`:Dir`, `:dir_empty`, etc.), `AmbientGuard`/`is_ambient_builtin_global` and leaked test fixtures `wrap_cycles`/`wrap_taint` deleted (`-358` net LOC, `-450+` LOC in `resolve.rs`), `166/166` fast + `10/10` stress + `9/9` guardrails green.
+2. **Prerequisite 2 (Next Up — [TypedAstSeparation-2026-12-31.md](TypedAstSeparation-2026-12-31.md)):** Replace stringly-typed `Term::Global(String)` multiplexing with typed `GlobalKey` (`Slot` / `Builtin(BuiltinId)` / `Layer`) and a dedicated typed `ObjTerm` in `glam-obj` lowering cleanly to `glam_kernel::Term`. This cleanly decouples `SpecNode`/wire/object ASTs from `glam-kernel` before A2 (`BuiltinId` demotions) and A3 (arena `TermId(u32)` DAG).
+3. **Step 1 (A1):** Remove Abelian decision procedure from `glam-kernel::def_eq`; add propositional normalizer/synthesis for `stdlib/units.glam` and `stress_test_4`.
+4. **Step 2 (A2–A3):** Demote `TryAlt` (+ evaluate `Lazy*`/`IsFlat`/`Record*`) into `BuiltinId` and collapse iterative AST boilerplate; tighten `guardrails.toml` `kernel_max_loc` to reflect the trimmed kernel.
+5. **Step 3 (B1–B2):** Bootstrap `formal/lean/` core metatheory proof + `glam verify --export-lean` VC/proof export smoke gate (with `lean` checked in CI/optional stress gate).
+6. **Step 4:** Run final Pre-Phase-5 adversarial convergence check (combining vertical slices + horizontal cross-cutting architectural passes) on the simplified codebase + sweep the Deferred Low-Priority Backlog in [PrePhase5Audit-2026-12-30.md](../reviews/PrePhase5Audit-2026-12-30.md).

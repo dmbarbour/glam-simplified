@@ -73,6 +73,18 @@
 - Each candidate finding must be independently verified against the source code and adjudicated as **`CONFIRMED`**, **`PARTIAL`**, or **`FALSE POSITIVE`** with file:line citations.
 - Every `CONFIRMED` or `PARTIAL` bug enters the §11 ledger and requires an RTG test before patching.
 
+### Methodology Lesson Learned (Post-Round 14 — Vertical vs. Horizontal Cross-Cutting Passes)
+Running 14 consecutive rounds with the **same 5 vertical crate-boundary slices (`S1`–`S5`)** was highly effective at finding local soundness, metering, and cache bugs (`452/452` fixed), but it created a structural blind spot: each slice auditor stayed inside its crate boundary and patched *symptoms* at its seams rather than challenging *cross-cutting architectural flaws* shared across crates. Two major examples only became obvious when stepping back after Round 14:
+1. **Stringly-typed `Term::Global(String)` multiplexing across 4 crates** (`@prior.`, `^`, `@root.`, `:builtin`, `@new:`, `@with:`, `@match:`, `@using:`, `@bundle:`, `@infer`, `@auto`, `@layer.<k>.`), which drove repeated firewall, wire-sentinel, shadowing, and cache-invalidation findings across `S2`, `S3`, and `S5` -> now addressed by [TypedAstSeparation-2026-12-31.md](../plans/TypedAstSeparation-2026-12-31.md).
+2. **Abelian normalization inside `glam-kernel::def_eq` + broad `Term` surface**, which forced `S1` (`whnf`/`def_eq`) and `S3` (erasure/type-hinting) to chase recurring congruence/SR bugs while pushing `glam-kernel` to `5,477` LOC -> now addressed by [KernelSimplificationAndLean-2026-12-31.md](../plans/KernelSimplificationAndLean-2026-12-31.md).
+
+**Updated Audit Protocol for Future Rounds (Pre-Phase-5 Certification & Beyond):**
+- **Alternate Vertical & Horizontal Passes:** Pair crate slices (`S1`–`S5`) with explicit **Horizontal Cross-Cutting Architectural Slices**:
+  - **H1 (AST & Representation Boundaries):** Hunt stringly-typed invariants, sentinel smuggling, and missing phase-separation types across crate seams.
+  - **H2 (Invariant Duplication & TCB Minimization):** Identify invariants checked in 2+ crates (`envelope` vs `resolve` vs `kernel` vs `eval` vs `vcs`) or logic that can be moved out of `glam-kernel` without weakening soundness.
+  - **H3 (End-to-End Threat & Cost Flows):** Trace hostile inputs and cache invalidations end-to-end across `sexpr`/`envelope` -> `resolve` -> `kernel` -> `eval` -> `verify` -> `db`.
+- **Root-Cause Clustering Trigger (`>= 3` findings rule):** Whenever a single mechanism (e.g., ambient builtins, wire sentinels, `abelian_eq`) generates `>= 3` findings across rounds, pause local patching and evaluate a structural refactor instead of layering another guard.
+
 ---
 
 ## 3. Track 3 — Top-Down Pipeline, Lexer/Parser Torture & Cache-Poisoning Torture
