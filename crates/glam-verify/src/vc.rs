@@ -1558,9 +1558,10 @@ impl SolverBackend for BuiltInSymbolicSolver {
 
     fn solve(&self, vc: &VerificationCondition) -> VerifyOutcome {
         let flat_assumps = vc.relevant_assumptions();
-        let index = AssumpIndex::build(&flat_assumps);
+        let index = AssumpIndex::build_overlay(None, &flat_assumps);
         let mut trace = Vec::new();
-        match discharge_goal_indexed(&flat_assumps, &index, &vc.goal, &mut trace, true, 0) {
+        let mut work_budget: usize = 262_144;
+        match discharge_goal_indexed(&index, &vc.goal, &mut trace, true, 0, &mut work_budget) {
             Ok(()) => VerifyOutcome::Valid(ProofCertificate {
                 goal_hash: vc.goal_hash(),
                 backend: self.name().into(),
@@ -1604,25 +1605,71 @@ fn split_const_offset(simp: &SymExpr) -> (SymExpr, u64) {
     }
 }
 
-/// Pre-indexed `O(N)` assumption summary built ONCE per assumption scope so `BuiltInSymbolicSolver`
-/// never executes `O(N^2)` ex-falso loops or `O(N^3)` repeated scans across `Pred::And`/`Or` (`R13-S4-02`).
+/// Pre-indexed `O(N)` assumption summary supporting lightweight `O(|lhs|)` parent overlays for
+/// `Pred::Implies` and symbol-indexed `sym_subst_map` so irrelevant assumptions are NEVER scanned
+/// (`R13-S4-02`, `R14-S4-01`).
 struct AssumpIndex<'a> {
+    parent: Option<&'a AssumpIndex<'a>>,
     contradiction: Option<String>,
     eq_diffs: HashSet<SymExpr>,
     ne_diffs: HashSet<SymExpr>,
     exact_preds: HashSet<&'a Pred>,
     aligned_by_base: HashMap<SymExpr, Vec<(u64, u64)>>,
-    sym_substs: Vec<(&'a str, &'a SymExpr)>,
+    sym_subst_map: HashMap<&'a str, Vec<&'a SymExpr>>,
 }
 
 impl<'a> AssumpIndex<'a> {
-    fn build(assumps: &'a [Pred]) -> Self {
-        let mut contradiction: Option<String> = None;
+    fn has_eq_diff(&self, d: &SymExpr) -> bool {
+        let mut cur = Some(self);
+        while let Some(idx) = cur {
+            if idx.eq_diffs.contains(d) {
+                return true;
+            }
+            cur = idx.parent;
+        }
+        false
+    }
+
+    fn has_ne_diff(&self, d: &SymExpr) -> bool {
+        let mut cur = Some(self);
+        while let Some(idx) = cur {
+            if idx.ne_diffs.contains(d) {
+                return true;
+            }
+            cur = idx.parent;
+        }
+        false
+    }
+
+    fn has_exact_pred(&self, p: &Pred) -> bool {
+        let mut cur = Some(self);
+        while let Some(idx) = cur {
+            if idx.exact_preds.contains(p) {
+                return true;
+            }
+            cur = idx.parent;
+        }
+        false
+    }
+
+    fn has_any_substs(&self) -> bool {
+        let mut cur = Some(self);
+        while let Some(idx) = cur {
+            if !idx.sym_subst_map.is_empty() {
+                return true;
+            }
+            cur = idx.parent;
+        }
+        false
+    }
+
+    fn build_overlay(parent: Option<&'a AssumpIndex<'a>>, assumps: &'a [Pred]) -> Self {
+        let mut contradiction: Option<String> = parent.and_then(|p| p.contradiction.clone());
         let mut eq_diffs: HashSet<SymExpr> = HashSet::new();
         let mut ne_diffs: HashSet<SymExpr> = HashSet::new();
         let mut exact_preds: HashSet<&'a Pred> = HashSet::with_capacity(assumps.len());
         let mut aligned_by_base: HashMap<SymExpr, Vec<(u64, u64)>> = HashMap::new();
-        let mut sym_substs: Vec<(&'a str, &'a SymExpr)> = Vec::new();
+        let mut sym_subst_map: HashMap<&'a str, Vec<&'a SymExpr>> = HashMap::new();
 
         for a in assumps {
             exact_preds.insert(a);
@@ -1642,7 +1689,9 @@ impl<'a> AssumpIndex<'a> {
                     }
                     let neg_d = SymExpr::bv_sub(r.clone(), l.clone()).simplify();
                     if contradiction.is_none()
-                        && (ne_diffs.contains(&d) || ne_diffs.contains(&neg_d))
+                        && (ne_diffs.contains(&d)
+                            || ne_diffs.contains(&neg_d)
+                            || parent.is_some_and(|p| p.has_ne_diff(&d) || p.has_ne_diff(&neg_d)))
                     {
                         contradiction = Some("ex_falso(eq_ne_conflict)".into());
                     }
@@ -1650,10 +1699,10 @@ impl<'a> AssumpIndex<'a> {
                     eq_diffs.insert(neg_d);
                     match (l, r) {
                         (SymExpr::Sym(k), rhs) if !mentions_sym(rhs, k) => {
-                            sym_substs.push((k.as_str(), rhs));
+                            sym_subst_map.entry(k.as_str()).or_default().push(rhs);
                         }
                         (lhs, SymExpr::Sym(k)) if !mentions_sym(lhs, k) => {
-                            sym_substs.push((k.as_str(), lhs));
+                            sym_subst_map.entry(k.as_str()).or_default().push(lhs);
                         }
                         _ => {}
                     }
@@ -1665,7 +1714,9 @@ impl<'a> AssumpIndex<'a> {
                     }
                     let neg_d = SymExpr::bv_sub(r.clone(), l.clone()).simplify();
                     if contradiction.is_none()
-                        && (eq_diffs.contains(&d) || eq_diffs.contains(&neg_d))
+                        && (eq_diffs.contains(&d)
+                            || eq_diffs.contains(&neg_d)
+                            || parent.is_some_and(|p| p.has_eq_diff(&d) || p.has_eq_diff(&neg_d)))
                     {
                         contradiction = Some("ex_falso(eq_ne_conflict)".into());
                     }
@@ -1684,52 +1735,161 @@ impl<'a> AssumpIndex<'a> {
         }
 
         Self {
+            parent,
             contradiction,
             eq_diffs,
             ne_diffs,
             exact_preds,
             aligned_by_base,
-            sym_substs,
+            sym_subst_map,
         }
     }
 }
 
+fn collect_sym_names_expr(e: &SymExpr, out: &mut HashSet<String>) {
+    match e {
+        SymExpr::Sym(s) => {
+            out.insert(s.clone());
+        }
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => {
+            collect_sym_names_expr(a, out);
+            collect_sym_names_expr(b, out);
+        }
+        SymExpr::Select(mem, addr) => {
+            collect_sym_names_mem(mem, out);
+            collect_sym_names_expr(addr, out);
+        }
+        SymExpr::Const(_) | SymExpr::InitReg(_) | SymExpr::Param(_) | SymExpr::PoolAddr(_) => {}
+    }
+}
+
+fn collect_sym_names_mem(m: &SymMem, out: &mut HashSet<String>) {
+    match m {
+        SymMem::Init(_) => {}
+        SymMem::Store(mem, addr, val) => {
+            collect_sym_names_mem(mem, out);
+            collect_sym_names_expr(addr, out);
+            collect_sym_names_expr(val, out);
+        }
+    }
+}
+
+fn collect_sym_names_pred(p: &Pred, out: &mut HashSet<String>) {
+    match p {
+        Pred::True | Pred::False => {}
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => {
+            collect_sym_names_expr(a, out);
+            collect_sym_names_expr(b, out);
+        }
+        Pred::Aligned(a, _) => collect_sym_names_expr(a, out),
+        Pred::Not(sub) => collect_sym_names_pred(sub, out),
+        Pred::And(ps) | Pred::Or(ps) => {
+            for sub in ps {
+                collect_sym_names_pred(sub, out);
+            }
+        }
+        Pred::Implies(a, b) => {
+            collect_sym_names_pred(a, out);
+            collect_sym_names_pred(b, out);
+        }
+    }
+}
+
+fn charge_solver_work(budget: &mut usize, cost: usize) -> Result<(), String> {
+    let c = cost.max(1);
+    if c > *budget {
+        return Err("symbolic solver work budget exhausted; escalate to Tier 2".into());
+    }
+    *budget -= c;
+    Ok(())
+}
+
 fn discharge_goal_indexed(
-    assumps: &[Pred],
     index: &AssumpIndex<'_>,
     goal: &Pred,
     trace: &mut Vec<String>,
     run_subst: bool,
     implies_depth: usize,
+    work_budget: &mut usize,
 ) -> Result<(), String> {
+    charge_solver_work(work_budget, 1)?;
     if let Some(reason) = &index.contradiction {
         trace.push(reason.clone());
         return Ok(());
     }
 
-    // Substitute direct `Sym(k) == rhs` equalities from assumptions into `goal` (one pass per
-    // assumption scope), enforcing a hard AST node budget (`MAX_SUBST_NODES`, `R2-S4-06`).
+    // Substitute ONLY `Sym(k) == rhs` equalities whose `k` actually appears in `goal` (`O(|goal|)`),
+    // enforcing both `MAX_SUBST_NODES` and cumulative `work_budget` (`R2-S4-06`, `R14-S4-01`).
     const MAX_SUBST_NODES: usize = 4096;
     const MAX_IMPLIES_DEPTH: usize = 64;
-    let rewritten_owned: Option<Pred> = if run_subst && !index.sym_substs.is_empty() {
-        let mut rewritten = goal.clone();
-        let mut cur_nodes = pred_node_count(&rewritten);
-        for &(k, rhs) in &index.sym_substs {
-            let occ = count_sym_pred(&rewritten, k);
-            if occ == 0 {
-                continue;
+    let rewritten_owned: Option<Pred> = if run_subst && index.has_any_substs() {
+        let mut cur_nodes = pred_node_count_capped(goal, MAX_SUBST_NODES + 1);
+        if cur_nodes <= MAX_SUBST_NODES {
+            charge_solver_work(work_budget, cur_nodes)?;
+            let mut present: HashSet<String> = HashSet::new();
+            collect_sym_names_pred(goal, &mut present);
+            let mut queue: Vec<String> = present.iter().cloned().collect();
+            let mut processed: HashSet<String> = HashSet::new();
+            let mut rewritten: Option<Pred> = None;
+            while let Some(sym) = queue.pop() {
+                if !processed.insert(sym.clone()) {
+                    continue;
+                }
+                // Gather substitutions for `sym` from outermost to innermost scope (deterministic order).
+                let mut scopes: Vec<&AssumpIndex<'_>> = Vec::new();
+                let mut cur_sc = Some(index);
+                while let Some(sc) = cur_sc {
+                    scopes.push(sc);
+                    cur_sc = sc.parent;
+                }
+                for sc in scopes.into_iter().rev() {
+                    let Some(rhss) = sc.sym_subst_map.get(sym.as_str()) else {
+                        continue;
+                    };
+                    for &rhs in rhss {
+                        let target = rewritten.as_ref().unwrap_or(goal);
+                        let occ = count_sym_pred(target, &sym);
+                        if occ == 0 {
+                            continue;
+                        }
+                        let rhs_nodes = expr_node_count_capped(rhs, MAX_SUBST_NODES + 1);
+                        let projected = cur_nodes.saturating_add(occ.saturating_mul(rhs_nodes));
+                        if projected > MAX_SUBST_NODES {
+                            return Err(format!(
+                                "symbolic substitution exceeded AST node budget ({projected} > {MAX_SUBST_NODES}); escalate to Tier 2"
+                            ));
+                        }
+                        charge_solver_work(work_budget, projected)?;
+                        let next = target.subst_sym(&sym, rhs);
+                        cur_nodes = pred_node_count(&next);
+                        let mut new_syms = HashSet::new();
+                        collect_sym_names_expr(rhs, &mut new_syms);
+                        for ns in new_syms {
+                            if !processed.contains(&ns) {
+                                queue.push(ns);
+                            }
+                        }
+                        rewritten = Some(next);
+                    }
+                }
             }
-            let rhs_nodes = expr_node_count(rhs);
-            let projected = cur_nodes.saturating_add(occ.saturating_mul(rhs_nodes));
-            if projected > MAX_SUBST_NODES {
-                return Err(format!(
-                    "symbolic substitution exceeded AST node budget ({projected} > {MAX_SUBST_NODES}); escalate to Tier 2"
-                ));
-            }
-            rewritten = rewritten.subst_sym(k, rhs);
-            cur_nodes = pred_node_count(&rewritten);
+            rewritten
+        } else {
+            None
         }
-        Some(rewritten)
     } else {
         None
     };
@@ -1743,15 +1903,22 @@ fn discharge_goal_indexed(
         Pred::False => Err("goal is False with consistent assumptions".into()),
         Pred::And(ps) => {
             for p in ps {
-                discharge_goal_indexed(assumps, index, p, trace, false, implies_depth)?;
+                discharge_goal_indexed(index, p, trace, false, implies_depth, work_budget)?;
             }
             Ok(())
         }
         Pred::Or(ps) => {
             for p in ps {
                 let mut sub_trace = Vec::new();
-                if discharge_goal_indexed(assumps, index, p, &mut sub_trace, false, implies_depth)
-                    .is_ok()
+                if discharge_goal_indexed(
+                    index,
+                    p,
+                    &mut sub_trace,
+                    false,
+                    implies_depth,
+                    work_budget,
+                )
+                .is_ok()
                 {
                     trace.extend(sub_trace);
                     return Ok(());
@@ -1768,14 +1935,22 @@ fn discharge_goal_indexed(
                     "implication nesting exceeded limit ({MAX_IMPLIES_DEPTH}); escalate to Tier 2"
                 ));
             }
-            let mut extended = assumps.to_vec();
-            let before = extended.len();
-            flatten_and(lhs, &mut extended);
-            if extended.len() == before {
-                discharge_goal_indexed(assumps, index, rhs, trace, false, implies_depth + 1)
+            let mut delta = Vec::new();
+            flatten_and(lhs, &mut delta);
+            charge_solver_work(work_budget, delta.len().max(1))?;
+            if delta.is_empty() {
+                discharge_goal_indexed(index, rhs, trace, false, implies_depth + 1, work_budget)
             } else {
-                let ext_index = AssumpIndex::build(&extended);
-                discharge_goal_indexed(&extended, &ext_index, rhs, trace, true, implies_depth + 1)
+                let ext_index = AssumpIndex::build_overlay(Some(index), &delta);
+                let has_new_substs = !ext_index.sym_subst_map.is_empty();
+                discharge_goal_indexed(
+                    &ext_index,
+                    rhs,
+                    trace,
+                    has_new_substs,
+                    implies_depth + 1,
+                    work_budget,
+                )
             }
         }
         Pred::Not(inner) => match &**inner {
@@ -1785,26 +1960,26 @@ fn discharge_goal_indexed(
                 Ok(())
             }
             Pred::Not(sub) => {
-                discharge_goal_indexed(assumps, index, sub, trace, false, implies_depth)
+                discharge_goal_indexed(index, sub, trace, false, implies_depth, work_budget)
             }
             Pred::Eq(a, b) => discharge_goal_indexed(
-                assumps,
                 index,
                 &Pred::ne(a.clone(), b.clone()),
                 trace,
                 false,
                 implies_depth,
+                work_budget,
             ),
             Pred::Ne(a, b) => discharge_goal_indexed(
-                assumps,
                 index,
                 &Pred::eq(a.clone(), b.clone()),
                 trace,
                 false,
                 implies_depth,
+                work_budget,
             ),
             other => {
-                if index.exact_preds.contains(rewritten_goal) {
+                if index.has_exact_pred(rewritten_goal) {
                     trace.push("assumption_not".into());
                     Ok(())
                 } else {
@@ -1821,7 +1996,7 @@ fn discharge_goal_indexed(
                     Err(format!("const {x} < {y} is false"))
                 };
             }
-            if index.exact_preds.contains(rewritten_goal) {
+            if index.has_exact_pred(rewritten_goal) {
                 trace.push("assumption_ult".into());
                 return Ok(());
             }
@@ -1845,7 +2020,7 @@ fn discharge_goal_indexed(
                     Err(format!("const {x} <= {y} is false"))
                 };
             }
-            if index.exact_preds.contains(rewritten_goal) {
+            if index.has_exact_pred(rewritten_goal) {
                 trace.push("assumption_ule".into());
                 return Ok(());
             }
@@ -1867,7 +2042,7 @@ fn discharge_goal_indexed(
                     ))
                 };
             }
-            if index.exact_preds.contains(rewritten_goal) {
+            if index.has_exact_pred(rewritten_goal) {
                 trace.push("assumption_slt".into());
                 return Ok(());
             }
@@ -1894,7 +2069,7 @@ fn discharge_goal_indexed(
                     ))
                 };
             }
-            if index.exact_preds.contains(rewritten_goal) {
+            if index.has_exact_pred(rewritten_goal) {
                 trace.push("assumption_sle".into());
                 return Ok(());
             }
@@ -1910,7 +2085,7 @@ fn discharge_goal_indexed(
                 trace.push("bv64_ring_refl".into());
                 return Ok(());
             }
-            if index.eq_diffs.contains(&diff) {
+            if index.has_eq_diff(&diff) {
                 trace.push("assumption_eq".into());
                 return Ok(());
             }
@@ -1929,7 +2104,7 @@ fn discharge_goal_indexed(
                 trace.push("const_ne".into());
                 return Ok(());
             }
-            if index.ne_diffs.contains(&diff) {
+            if index.has_ne_diff(&diff) {
                 trace.push("assumption_ne".into());
                 return Ok(());
             }
@@ -1959,22 +2134,26 @@ fn discharge_goal_indexed(
                 return Err(format!("non-power-of-two alignment {align}"));
             }
             let (simp_sym, c1) = split_const_offset(&simp);
-            if let Some(entries) = index.aligned_by_base.get(&simp_sym) {
-                for &(base_align, c0) in entries {
-                    if base_align >= *align {
-                        let k = c1.wrapping_sub(c0);
-                        if k % align == 0 {
-                            trace.push(format!(
-                                "align_preserve(base%{base_align}==0, delta%{align}==0)"
+            let mut cur_sc = Some(index);
+            while let Some(sc) = cur_sc {
+                if let Some(entries) = sc.aligned_by_base.get(&simp_sym) {
+                    for &(base_align, c0) in entries {
+                        if base_align >= *align {
+                            let k = c1.wrapping_sub(c0);
+                            if k % align == 0 {
+                                trace.push(format!(
+                                    "align_preserve(base%{base_align}==0, delta%{align}==0)"
+                                ));
+                                return Ok(());
+                            }
+                            return Err(format!(
+                                "misaligned offset delta={k} (as i64: {}) for alignment {align}",
+                                k as i64
                             ));
-                            return Ok(());
                         }
-                        return Err(format!(
-                            "misaligned offset delta={k} (as i64: {}) for alignment {align}",
-                            k as i64
-                        ));
                     }
                 }
+                cur_sc = sc.parent;
             }
             Err(format!(
                 "cannot prove {} aligned to {align}",

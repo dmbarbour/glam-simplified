@@ -139,17 +139,7 @@ impl ProgState {
         }
     }
 
-    fn get_reg(&self, r: u8) -> SymExpr {
-        if r == 0 {
-            return SymExpr::Const(0);
-        }
-        self.regs
-            .get(&r)
-            .map(|(e, _)| e.clone())
-            .unwrap_or(SymExpr::InitReg(r))
-    }
-
-    /// Charge the cached node weight BEFORE cloning `regs[r]` (`R13-S4-03`).
+    /// Charge the cached node weight BEFORE cloning `regs[r]` (`R13-S4-03`, `R14-S4-02`).
     fn get_reg_metered(
         &self,
         r: u8,
@@ -265,7 +255,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rd = parse_reg(&parts[1])?;
                 let rs = parse_reg(&parts[2])?;
                 let imm = parse_i64_sexpr(&parts[3])?;
-                let base = st.get_reg(rs);
+                let base = st.get_reg_metered(rs, &mut total_nodes, &label)?;
                 let val = if imm >= 0 {
                     SymExpr::bv_add(base, SymExpr::Const(imm as u64))
                 } else {
@@ -280,7 +270,9 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rd = parse_reg(&parts[1])?;
                 let rs1 = parse_reg(&parts[2])?;
                 let rs2 = parse_reg(&parts[3])?;
-                let v = SymExpr::bv_add(st.get_reg(rs1), st.get_reg(rs2));
+                let lhs = st.get_reg_metered(rs1, &mut total_nodes, &label)?;
+                let rhs = st.get_reg_metered(rs2, &mut total_nodes, &label)?;
+                let v = SymExpr::bv_add(lhs, rhs);
                 let cost = crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES);
                 charge_spec_nodes(&mut total_nodes, cost, &label)?;
                 st.set_reg(rd, v, cost);
@@ -290,7 +282,9 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rd = parse_reg(&parts[1])?;
                 let rs1 = parse_reg(&parts[2])?;
                 let rs2 = parse_reg(&parts[3])?;
-                let v = SymExpr::bv_sub(st.get_reg(rs1), st.get_reg(rs2));
+                let lhs = st.get_reg_metered(rs1, &mut total_nodes, &label)?;
+                let rhs = st.get_reg_metered(rs2, &mut total_nodes, &label)?;
+                let v = SymExpr::bv_sub(lhs, rhs);
                 let cost = crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES);
                 charge_spec_nodes(&mut total_nodes, cost, &label)?;
                 st.set_reg(rd, v, cost);
@@ -299,9 +293,8 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 expect_arity(mnem, parts, 2)?;
                 let rd = parse_reg(&parts[1])?;
                 let rs = parse_reg(&parts[2])?;
-                let v = st.get_reg(rs);
+                let v = st.get_reg_metered(rs, &mut total_nodes, &label)?;
                 let cost = crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES);
-                charge_spec_nodes(&mut total_nodes, cost, &label)?;
                 st.set_reg(rd, v, cost);
             }
             "mov64" => {
@@ -323,7 +316,8 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rs_val = parse_reg(&parts[1])?;
                 let rs_base = parse_reg(&parts[2])?;
                 let off = parse_i64_sexpr(&parts[3])?;
-                let addr = add_signed(st.get_reg(rs_base), off);
+                let base = st.get_reg_metered(rs_base, &mut total_nodes, &label)?;
+                let addr = add_signed(base, off);
                 assert_idx += 1;
                 let align_pred = Pred::aligned(addr.clone(), 8);
                 let vc_nodes = assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
@@ -336,7 +330,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                     assumptions.clone(),
                     align_pred,
                 ));
-                let val = st.get_reg(rs_val);
+                let val = st.get_reg_metered(rs_val, &mut total_nodes, &label)?;
                 st.mem = SymMem::store_presimplified(st.mem, addr, val);
                 charge_spec_nodes(
                     &mut total_nodes,
@@ -349,7 +343,8 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rd = parse_reg(&parts[1])?;
                 let rs_base = parse_reg(&parts[2])?;
                 let off = parse_i64_sexpr(&parts[3])?;
-                let addr = add_signed(st.get_reg(rs_base), off);
+                let base = st.get_reg_metered(rs_base, &mut total_nodes, &label)?;
+                let addr = add_signed(base, off);
                 assert_idx += 1;
                 let align_pred = Pred::aligned(addr.clone(), 8);
                 let vc_nodes = assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(

@@ -3570,4 +3570,186 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r14_s4_vc_sexpr_and_lrat_gen() {
+        use std::time::Instant;
+
+        // ------------------------------------------------------------------
+        // R14-S4-03a (MEDIUM): `ClauseDb::lit_occ` MUST NOT falsely reject a
+        // valid RAT proof when a deleted clause ID is reused for a clause
+        // without `-pivot`!
+        // ------------------------------------------------------------------
+        {
+            let mut cnf = CnfFormula::new();
+            cnf.add_clause(vec![-3, 1]); // id 1
+            cnf.add_clause(vec![2]); // id 2
+            cnf.add_clause(vec![-2]); // id 3
+            let proof = LratProof {
+                steps: vec![
+                    LratStep::Delete { ids: vec![1] },
+                    // Reuse deleted ID 1 with clause [2] (no longer contains -3!):
+                    LratStep::Add {
+                        id: 1,
+                        lits: vec![2],
+                        hints: vec![2],
+                    },
+                    // Pure-literal RAT on pivot 3 (no active clause contains -3!):
+                    LratStep::Add {
+                        id: 4,
+                        lits: vec![3],
+                        hints: vec![],
+                    },
+                    LratStep::Add {
+                        id: 5,
+                        lits: vec![],
+                        hints: vec![2, 3],
+                    },
+                ],
+            };
+            verify_lrat(&cnf, &proof).expect(
+                "R14-S4-03a: valid RAT step after reusing deleted ID 1 without -3 MUST pass",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S4-03b (MEDIUM): Repeated delete+reinsert of ID 1 MUST NOT
+        // accumulate duplicate stale entries in `lit_occ[-3]`!
+        // ------------------------------------------------------------------
+        {
+            let mut cnf = CnfFormula::new();
+            cnf.add_clause(vec![-3, 2]); // id 1
+            cnf.add_clause(vec![2]); // id 2
+            cnf.add_clause(vec![-2]); // id 3
+            let mut steps = Vec::new();
+            for _ in 0..2_000 {
+                steps.push(LratStep::Delete { ids: vec![1] });
+                steps.push(LratStep::Add {
+                    id: 1,
+                    lits: vec![-3, 2],
+                    hints: vec![2],
+                });
+            }
+            // One RAT step on pivot 3 (clause 1 is blocked by literal 2 from rup hint 2):
+            steps.push(LratStep::Add {
+                id: 4,
+                lits: vec![3],
+                hints: vec![2],
+            });
+            steps.push(LratStep::Add {
+                id: 5,
+                lits: vec![],
+                hints: vec![2, 3],
+            });
+            let t0 = Instant::now();
+            verify_lrat(&cnf, &LratProof { steps }).expect(
+                "R14-S4-03b: reused ID 1 must evict prior generations from lit_occ cleanly",
+            );
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R14-S4-03b: took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S4-01a & 01b (HIGH): `discharge_goal_indexed` MUST NOT scale
+        // O(D*M*|goal|) on irrelevant `sym_substs` OR O(K*M) on sibling `Implies`!
+        // ------------------------------------------------------------------
+        {
+            // (1a) 1,000 irrelevant Sym(x_i)==Sym(g) + 32 nested Implies wrapping 500-clause And:
+            let mut assumps = Vec::with_capacity(1_000);
+            for i in 0..1_000 {
+                assumps.push(Pred::eq(
+                    SymExpr::Sym(format!("x_{i}")),
+                    SymExpr::Sym("g".into()),
+                ));
+            }
+            let mut body = Pred::And(vec![
+                Pred::eq(SymExpr::Sym("g".into()), SymExpr::Const(0));
+                500
+            ]);
+            for j in 0..32 {
+                body = Pred::Implies(
+                    Box::new(Pred::eq(
+                        SymExpr::Sym(format!("y_{j}")),
+                        SymExpr::Sym("g".into()),
+                    )),
+                    Box::new(body),
+                );
+            }
+            let vc_a = VerificationCondition::new("r14_s4_01a", assumps.clone(), body);
+            let t0 = Instant::now();
+            let _ = BuiltInSymbolicSolver.solve(&vc_a);
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R14-S4-01a: nested Implies + irrelevant sym_substs took {:?}",
+                t0.elapsed()
+            );
+
+            // (1b) 1,000 assumptions + 1,000 sibling Implies(y_j == g, True):
+            let mut siblings = Vec::with_capacity(1_000);
+            for j in 0..1_000 {
+                siblings.push(Pred::Implies(
+                    Box::new(Pred::eq(
+                        SymExpr::Sym(format!("y_{j}")),
+                        SymExpr::Sym("g".into()),
+                    )),
+                    Box::new(Pred::True),
+                ));
+            }
+            let vc_b = VerificationCondition::new("r14_s4_01b", assumps, Pred::And(siblings));
+            let t1 = Instant::now();
+            let out_b = BuiltInSymbolicSolver.solve(&vc_b);
+            assert!(
+                matches!(out_b, VerifyOutcome::Valid(_)) && t1.elapsed().as_millis() < 500,
+                "R14-S4-01b: 1k sibling Implies over 1k assumptions must finish Valid in < 500ms (took {:?}, out={out_b:?})",
+                t1.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S4-02 (HIGH): Cancelling `(sub 2 10 10)` in `eval_hoare_prog`
+        // MUST meter `get_reg` clones BEFORE simplification!
+        // ------------------------------------------------------------------
+        {
+            let mut src = String::from("(hoare-prog \"sub_cancel_bypass\" (ops");
+            let mut cur: Vec<u8> = (1..=128).collect();
+            while cur.len() > 1 {
+                let mut nxt = Vec::new();
+                for pair in cur.chunks(2) {
+                    let dst = if cur.len() == 2 { 255 } else { pair[0] };
+                    src.push_str(&format!(" (add {dst} {} {})", pair[0], pair[1]));
+                    nxt.push(dst);
+                }
+                cur = nxt;
+            }
+            for i in 1..=8u8 {
+                src.push_str(&format!(" (ld {i} 255 {})", (i as i64) * 8));
+            }
+            let mut cur2: Vec<u8> = (1..=8).collect();
+            while cur2.len() > 1 {
+                let mut nxt = Vec::new();
+                for pair in cur2.chunks(2) {
+                    let dst = if cur2.len() == 2 { 10 } else { pair[0] };
+                    src.push_str(&format!(" (add {dst} {} {})", pair[0], pair[1]));
+                    nxt.push(dst);
+                }
+                cur2 = nxt;
+            }
+            // Repeat cancelling `(sub 2 10 10)` 200 times (~800,000 cloned nodes >> 65,536!):
+            for _ in 0..200 {
+                src.push_str(" (sub 2 10 10)");
+            }
+            src.push_str(") (post (= x2 0)))");
+            let t0 = Instant::now();
+            let res = parse_vc_spec(&src);
+            assert!(
+                res.is_err() && t0.elapsed().as_millis() < 1_000,
+                "R14-S4-02: cancelling (sub 2 10 10) must meter get_reg and reject (took {:?}, res={:?})",
+                t0.elapsed(),
+                res.as_ref().err()
+            );
+        }
+    }
 }
