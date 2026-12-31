@@ -813,6 +813,26 @@ impl GlamDb {
         eval_u64_slot(obj, &SlotPath::new(["abi", "stack_align"])).unwrap_or(16)
     }
 
+    /// Strictly resolve `abi.stack_align` for Hoare verification and law mutation:
+    /// defaults to `16` ONLY when `abi.stack_align` is absent from `obj.slots`, and
+    /// fails closed when present-but-abstract, non-`U64`, or failing evaluation (`R4-S5-06`).
+    pub fn resolved_stack_align_checked(obj: &ResolvedObject) -> Result<u64, DbError> {
+        let align_path = SlotPath::new(["abi", "stack_align"]);
+        if !obj.slots.contains_key(&align_path) {
+            return Ok(16);
+        }
+        match eval_slot_bounded(obj, &align_path, VIEW_EVAL_MAX_STEPS) {
+            Ok(v) => v.as_u64().ok_or_else(|| DbError::ProofVerificationFailed {
+                goal: "abi.stack_align".into(),
+                reason: format!("abi.stack_align must evaluate to U64, got {v}"),
+            }),
+            Err(e) => Err(DbError::ProofVerificationFailed {
+                goal: "abi.stack_align".into(),
+                reason: format!("abi.stack_align evaluation failed: {e}"),
+            }),
+        }
+    }
+
     /// Evaluate any slot on `root_spec_cas` using `glam-eval`'s staged `ObjectEvaluator`.
     pub fn eval_spec_slot(
         &self,
@@ -846,12 +866,17 @@ impl GlamDb {
         project: &str,
     ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
         let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
-        let stack_align = Self::resolved_stack_align(&obj);
+        let has_fn_log_add = obj.slots.contains_key(&SlotPath::single("fn_log_add"));
+        let stack_align = if has_fn_log_add {
+            Self::resolved_stack_align_checked(&obj)?
+        } else {
+            Self::resolved_stack_align(&obj)
+        };
 
         let (mut all_vcs, tactics, proof_slot_count) = collect_object_vcs(&obj)?;
 
         // If Scenario A's `fn_log_add` is present, also include its full branch/splice Hoare VCs.
-        if obj.slots.contains_key(&SlotPath::single("fn_log_add")) {
+        if has_fn_log_add {
             if !stack_align.is_power_of_two() || stack_align < 16 {
                 return Err(DbError::ProofVerificationFailed {
                     goal: "abi.stack_align".into(),
@@ -1001,7 +1026,12 @@ impl GlamDb {
             let _ = self.backend.put_typecheck_fact(*f, project);
         }
         let obj = base_report.resolved;
-        let align = Self::resolved_stack_align(&obj);
+        let has_fn_log_add = obj.slots.contains_key(&SlotPath::single("fn_log_add"));
+        let align = if has_fn_log_add {
+            Self::resolved_stack_align_checked(&obj)?
+        } else {
+            Self::resolved_stack_align(&obj)
+        };
         let base_chk_arc = Arc::new(base_chk);
 
         let mut base_vcache = VerifyCache::new();
@@ -1050,7 +1080,6 @@ impl GlamDb {
         );
         let mut mutants: Vec<LawMutant> = Vec::new();
         let mut mutant_law_hashes: Vec<(FactHash, GoalHash)> = Vec::new();
-        let has_fn_log_add = obj.slots.contains_key(&SlotPath::single("fn_log_add"));
 
         // 2. Collect all declarative `*.META.mutant.*` slots with localized `law_hash`!
         for path in obj.slots.keys() {
@@ -1275,7 +1304,8 @@ impl GlamDb {
                             .map_err(|e| format!("killed: {e}"))?;
                         }
                         if has_fn_log_add {
-                            let ma = Self::resolved_stack_align(&rep.resolved);
+                            let ma = Self::resolved_stack_align_checked(&rep.resolved)
+                                .map_err(|e| format!("killed by abi.stack_align invariant: {e}"))?;
                             if ma != align {
                                 if !ma.is_power_of_two() || ma < 16 {
                                     return Err(format!(
@@ -1929,6 +1959,7 @@ impl GlamDb {
             //   4. Parent graph mutations (`R2-S5-03`), diverged history (`!reached_base`), and
             //      `artifact_guard` on either side (`R2-S5-Low16`) always escalate out of Tier 1!
             let target_resolved = self.resolve_commit(&target_head)?;
+            let draft_resolved = self.resolve_commit(&draft_commit_h)?;
             let mut changed_deps = Vec::new();
             for (dp, expected_iface) in &draft_reads.interfaces {
                 let current_iface = target_resolved
@@ -1948,7 +1979,10 @@ impl GlamDb {
                     changed_deps.push(dp.clone());
                 }
             }
-            if draft_reads.artifact_guard.is_some() || intervening_reads.artifact_guard.is_some() {
+            if draft_reads.artifact_guard.is_some()
+                || intervening_reads.artifact_guard.is_some()
+                || draft_deltas.iter().any(delta_uses_trait_bundles)
+            {
                 changed_deps.push(SlotPath::single("<artifact_guard>"));
             }
             if draft_has_parent_mut || intervening_has_parent_mut {
@@ -1968,7 +2002,7 @@ impl GlamDb {
                     changed_deps.push(dp.clone());
                 }
             }
-            // Write-skew detection (`R2-S5-02`): check every existing observer in `target_resolved`!
+            // Write-skew detection (`R2-S5-02`) + ambient builtin shadowing (`R4-S5-02`)!
             let draft_touched = |p: &SlotPath| -> bool {
                 draft_writes.contains(p) || path_under_any_prefix(p, &draft_remove_trees)
             };
@@ -1976,7 +2010,8 @@ impl GlamDb {
                 intervening_writes.contains(p)
                     || path_under_any_prefix(p, &intervening_remove_trees)
             };
-            for obs in target_resolved.slots.keys() {
+            let mut raw_refs = BTreeSet::new();
+            for (obs, slot) in &target_resolved.slots {
                 if draft_touched(obs) {
                     continue;
                 }
@@ -1985,6 +2020,51 @@ impl GlamDb {
                 let hits_target = target_touched(obs) || cone.iter().any(&target_touched);
                 if hits_draft && hits_target && !changed_deps.contains(obs) {
                     changed_deps.push(obs.clone());
+                }
+                raw_refs.clear();
+                collect_slot_raw_refs(slot, &mut raw_refs);
+                for r in &raw_refs {
+                    if !target_resolved.slots.contains_key(r)
+                        && draft_touched(r)
+                        && !changed_deps.contains(r)
+                    {
+                        changed_deps.push(r.clone());
+                    }
+                }
+            }
+            for (obs, slot) in &draft_resolved.slots {
+                if target_touched(obs) {
+                    continue;
+                }
+                raw_refs.clear();
+                collect_slot_raw_refs(slot, &mut raw_refs);
+                for r in &raw_refs {
+                    if !draft_resolved.slots.contains_key(r)
+                        && target_touched(r)
+                        && !changed_deps.contains(r)
+                    {
+                        changed_deps.push(r.clone());
+                    }
+                }
+            }
+            // Implicit `fn_log_add` <-> `abi.stack_align` coupling (even when `abi.stack_align`
+            // was absent in `base`, `R4-S5-03`):
+            let fn_log_add_path = SlotPath::single("fn_log_add");
+            let align_path = SlotPath::new(["abi", "stack_align"]);
+            if target_resolved.slots.contains_key(&fn_log_add_path)
+                || draft_resolved.slots.contains_key(&fn_log_add_path)
+            {
+                let mut align_cone: BTreeSet<SlotPath> = BTreeSet::new();
+                align_cone.insert(align_path.clone());
+                align_cone.extend(slot_transitive_deps(&target_resolved, &align_path));
+                align_cone.extend(slot_transitive_deps(&draft_resolved, &align_path));
+                if (draft_touched(&fn_log_add_path)
+                    || target_touched(&fn_log_add_path)
+                    || align_cone.iter().any(&draft_touched)
+                    || align_cone.iter().any(&target_touched))
+                    && !changed_deps.contains(&align_path)
+                {
+                    changed_deps.push(align_path);
                 }
             }
 
@@ -2344,18 +2424,40 @@ impl GlamDb {
         let mut has_parent_mut = false;
         let mut cur = target_head.clone();
         let mut reached_base = false;
+        let mut trusted_linear_chain = true;
         for _ in 0..1024 {
             if &cur == base {
                 reached_base = true;
                 break;
             }
             let c = self.get_commit(&cur)?;
+            // Multi-parent merge commits or `delta: None` commits that modified `root_spec`
+            // cannot rely solely on recorded `write_set`/`read_set`; fall back to `semantic_diff`
+            // and escalate out of Tier 1 (`R4-S5-04`).
+            if c.parents.len() > 1 {
+                trusted_linear_chain = false;
+            }
             if let Some(d) = &c.delta {
                 if delta_has_parent_mut(d) {
                     has_parent_mut = true;
                 }
+                if delta_uses_trait_bundles(d) {
+                    reads.artifact_guard.get_or_insert_with(|| {
+                        ArtifactHash::from_digest(
+                            glam_hash::CanonicalHasher::new(b"trait_bundle_guard").finish(),
+                        )
+                    });
+                }
                 for pfx in collect_delta_remove_trees(d) {
                     remove_trees.insert(pfx);
+                }
+            } else {
+                let parent_spec = match c.parents.first() {
+                    Some(p) => Some(self.get_commit(p)?.root_spec),
+                    None => None,
+                };
+                if parent_spec.as_ref() != Some(&c.root_spec) {
+                    trusted_linear_chain = false;
                 }
             }
             for w in &c.write_set {
@@ -2375,8 +2477,10 @@ impl GlamDb {
                 None => break,
             }
         }
-        if !reached_base {
-            // Fallback when histories diverged without a linear chain: use exact semantic diff!
+        let fully_tracked = reached_base && trusted_linear_chain;
+        if !fully_tracked {
+            // Fallback when histories diverged, merged, or contain `delta: None` commits:
+            // compute exact `semantic_diff` so write conflicts are never missed!
             for entry in self.semantic_diff(base, target_head)? {
                 writes.insert(entry.path);
             }
@@ -2385,7 +2489,7 @@ impl GlamDb {
             writes,
             remove_trees,
             reads,
-            reached_base,
+            reached_base: fully_tracked,
             has_parent_mut,
         })
     }
@@ -2758,6 +2862,94 @@ fn delta_has_destructive_parent_mut(delta: &SpecDelta) -> bool {
     delta.clauses.iter().any(
         |c| matches!(&c.kind, ClauseKind::Extend(sub) if delta_has_destructive_parent_mut(sub)),
     )
+}
+
+/// Returns true iff `root` contains any second-class trait bundle sentinel
+/// (`@using:`, `@bundle:`, or `@bundle-var:`), which is erased during Phase 5 (`R4-S5-01`).
+fn term_uses_trait_bundle(root: &Term) -> bool {
+    let mut stack = vec![root];
+    while let Some(t) = stack.pop() {
+        if let Term::Global(name) = t
+            && (name.starts_with("@using:")
+                || name.starts_with("@bundle:")
+                || name.starts_with("@bundle-var:"))
+        {
+            return true;
+        }
+        let _ = t.try_visit_children(&mut |_, child| -> Result<(), ()> {
+            stack.push(child);
+            Ok(())
+        });
+    }
+    false
+}
+
+fn body_uses_trait_bundle(body: &SlotBody) -> bool {
+    match body {
+        SlotBody::Term { term, .. } => term_uses_trait_bundle(term),
+        SlotBody::DataSchema { params, .. } => {
+            params.iter().any(|(_, ty)| term_uses_trait_bundle(ty))
+        }
+        SlotBody::CtorField { fields, .. } => {
+            fields.iter().any(|(_, ty)| term_uses_trait_bundle(ty))
+        }
+        SlotBody::StructField { field_ty, .. } => term_uses_trait_bundle(field_ty),
+        SlotBody::StructSchema { .. } => false,
+    }
+}
+
+fn delta_uses_trait_bundles(delta: &SpecDelta) -> bool {
+    delta.clauses.iter().any(|c| match &c.kind {
+        ClauseKind::Abstract { contract, .. } => term_uses_trait_bundle(contract),
+        ClauseKind::Default { contract, body } => {
+            contract.as_ref().is_some_and(term_uses_trait_bundle) || body_uses_trait_bundle(body)
+        }
+        ClauseKind::Introduce { contract, body } | ClauseKind::Replace { contract, body } => {
+            term_uses_trait_bundle(contract) || body_uses_trait_bundle(body)
+        }
+        ClauseKind::Override { contract, body, .. } => {
+            contract.as_ref().is_some_and(term_uses_trait_bundle) || body_uses_trait_bundle(body)
+        }
+        ClauseKind::Extend(sub) => delta_uses_trait_bundles(sub),
+        ClauseKind::Remove | ClauseKind::RemoveTree => false,
+    })
+}
+
+/// Collect EVERY raw slot/global symbol referenced by `slot` (WITHOUT filtering out symbols
+/// absent from `obj.slots`, so ambient builtins like `dir_empty` or `Dir` are preserved for
+/// shadowing detection in OCC, `R4-S5-02`).
+fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
+    for dep in slot.all_deps() {
+        out.insert(dep.path().clone());
+    }
+    match slot {
+        ResolvedSlot::DataDecl { params, ctors, .. } => {
+            for (_, pty) in params {
+                collect_term_slot_refs(pty, out);
+            }
+            for ctor in ctors {
+                for (_, fty) in &ctor.fields {
+                    collect_term_slot_refs(fty, out);
+                }
+            }
+        }
+        ResolvedSlot::StructDecl { fields, .. } => {
+            for (_, fty) in fields {
+                collect_term_slot_refs(fty, out);
+            }
+        }
+        ResolvedSlot::Abstract { contract, .. } => {
+            collect_term_slot_refs(contract, out);
+        }
+        ResolvedSlot::Term {
+            contract, layers, ..
+        } => {
+            collect_term_slot_refs(contract, out);
+            for layer in layers {
+                collect_term_slot_refs(&layer.term, out);
+            }
+        }
+    }
 }
 
 /// Structural (non-transitive) equality check on a `ResolvedSlot`'s own definition, ignoring
@@ -3148,6 +3340,14 @@ fn compute_edit_read_set(
     // so `Abstract`, `DataDecl`, `StructDecl`, `CtorField`, and `StructField` referencing type
     // aliases or intermediate schemas never miss transitive mutations (`R2-S5-04`, `R3-S5-01`).
     if let Some(d) = delta {
+        if delta_uses_trait_bundles(d) {
+            let mut h = glam_hash::CanonicalHasher::new(b"trait_bundle_guard");
+            h.write_usize(write_set.len());
+            for wp in write_set {
+                wp.encode(&mut h);
+            }
+            fp.artifact_guard = Some(ArtifactHash::from_digest(h.finish()));
+        }
         for dp in collect_delta_reads(d) {
             if !write_lookup.contains(&dp)
                 && let Some(target) = parent_resolved.slots.get(&dp)
@@ -3352,7 +3552,7 @@ fn compute_local_mutant_law_hash(
         }
     }
 
-    if has_fn_log_add && delta_writes.contains(&SlotPath::new(["abi", "stack_align"])) {
+    if has_fn_log_add && qtt_cone.contains(&SlotPath::new(["abi", "stack_align"])) {
         h.write_u8(1).write_u64(align);
     } else {
         h.write_u8(0);

@@ -16,7 +16,10 @@ use std::path::Path;
 
 use glam_db::{GlamDb, ProofImportMode};
 use glam_hash::{ContentHash, SpecHash};
-use glam_obj::{ParentEdge, ResolvedObject, SpecDelta, SpecNode, SpecStore, parse_tx_sexpr};
+use glam_obj::{
+    ClauseKind, ParentEdge, ResolvedObject, SlotClause, SpecDelta, SpecNode, SpecStore,
+    parse_tx_sexpr,
+};
 
 use crate::http_client::{RemoteRefStatus, fetch_remote_ref, pull_cas_wavefront};
 
@@ -110,11 +113,15 @@ fn parse_single_layer(
     // 3. Remote HTTP(S) ref or CAS URL
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         if let Some((base_url, rest)) = trimmed.split_once("/v1/refs/") {
-            let (rproj, rref) = rest.split_once('/').ok_or_else(|| {
+            let (raw_proj, raw_ref) = rest.split_once('/').ok_or_else(|| {
                 format!("expected .../v1/refs/<project>/<ref> in remote specifier '{raw}'")
             })?;
+            let rproj = crate::http_server::percent_decode_path(raw_proj)
+                .map_err(|e| format!("invalid percent-encoded project in '{raw}': {e}"))?;
+            let rref = crate::http_server::percent_decode_path(raw_ref)
+                .map_err(|e| format!("invalid percent-encoded ref in '{raw}': {e}"))?;
             let RemoteRefStatus::Updated { commit_hash, .. } =
-                fetch_remote_ref(base_url, rproj, rref, None)?
+                fetch_remote_ref(base_url, &rproj, &rref, None)?
             else {
                 return Err(format!("unexpected 304 fetching remote ref '{raw}'"));
             };
@@ -122,7 +129,7 @@ fn parse_single_layer(
                 db,
                 base_url,
                 &commit_hash,
-                rproj,
+                &rproj,
                 &ProofImportMode::VerifyEager,
             )?;
             let (root_spec_cas, commit_opt) = db
@@ -131,7 +138,7 @@ fn parse_single_layer(
             return Ok(ParsedLayer::Spec {
                 root_spec_cas,
                 commit_hash: commit_opt,
-                project_hint: rproj.to_string(),
+                project_hint: rproj.clone(),
                 ref_label: format!("remote:{rproj}/{rref}"),
                 named_ref: None,
             });
@@ -443,6 +450,7 @@ pub fn resolve_user_config_readonly(
                     }
                 }
                 node.clauses = delta.clauses;
+                hydrate_node_static_parents(db, &node, &mut store)?;
                 let sh = store.insert(node);
                 pending_parents.push(sh);
             }
@@ -459,6 +467,47 @@ pub fn resolve_user_config_readonly(
     };
     let obj = glam_obj::resolve_object(&mut store, root_sh).map_err(|e| e.to_string())?;
     Ok(Some(obj))
+}
+
+fn hydrate_clause_static_parents(
+    db: &GlamDb,
+    clauses: &[SlotClause],
+    store: &mut SpecStore,
+) -> Result<(), String> {
+    for c in clauses {
+        if let ClauseKind::Extend(sub) = &c.kind {
+            for edge in sub
+                .add_parents
+                .iter()
+                .chain(sub.replace_parents.iter().flatten())
+            {
+                if let ParentEdge::Static { spec, .. } = edge
+                    && store.get(spec).is_none()
+                {
+                    db.hydrate_spec_into(spec.as_content_hash(), store)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            hydrate_clause_static_parents(db, &sub.clauses, store)?;
+        }
+    }
+    Ok(())
+}
+
+fn hydrate_node_static_parents(
+    db: &GlamDb,
+    node: &SpecNode,
+    store: &mut SpecStore,
+) -> Result<(), String> {
+    for edge in &node.parents {
+        if let ParentEdge::Static { spec, .. } = edge
+            && store.get(spec).is_none()
+        {
+            db.hydrate_spec_into(spec.as_content_hash(), store)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    hydrate_clause_static_parents(db, &node.clauses, store)
 }
 
 /// Resolve and compose `-u` user configuration layers (returning `Ok(None)` in `--pure` mode

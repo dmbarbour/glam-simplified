@@ -318,6 +318,24 @@ pub fn pull_cas_wavefront(
     proof_mode: &ProofImportMode,
 ) -> Result<PullSummary, String> {
     const MAX_PULL_BYTES: usize = 256 * 1024 * 1024;
+    pull_cas_wavefront_with_limit(
+        db,
+        base_url,
+        root_hash,
+        project_hint,
+        proof_mode,
+        MAX_PULL_BYTES,
+    )
+}
+
+pub(crate) fn pull_cas_wavefront_with_limit(
+    db: &GlamDb,
+    base_url: &str,
+    root_hash: &ContentHash,
+    project_hint: &str,
+    proof_mode: &ProofImportMode,
+    max_pull_bytes: usize,
+) -> Result<PullSummary, String> {
     let mut frontier: Vec<ContentHash> = vec![root_hash.clone()];
     let mut queued: HashSet<ContentHash> = HashSet::from([root_hash.clone()]);
     let mut seen: HashSet<ContentHash> = HashSet::new();
@@ -380,44 +398,45 @@ pub fn pull_cas_wavefront(
         }
         waves += 1;
 
-        // Fetch wave concurrently across up to 8 parallel stdlib HTTP workers!
-        let mut wave_results: Vec<Result<(ContentHash, CasEnvelope), String>> =
-            Vec::with_capacity(missing.len());
+        // Fetch wave concurrently across up to 8 parallel stdlib HTTP workers, enforcing
+        // `max_pull_bytes` and short-circuiting errors immediately after each chunk (`R4-S5-05`)!
         for chunk in missing.chunks(8) {
-            thread::scope(|s| {
-                let mut handles = Vec::new();
-                for h in chunk {
-                    let h_clone = h.clone();
-                    let url = base_url.to_string();
-                    handles.push(s.spawn(move || fetch_single_envelope(&url, &h_clone)));
-                }
-                for hnd in handles {
-                    wave_results.push(
-                        hnd.join()
-                            .map_err(|_| "HTTP worker thread panicked".to_string())?,
-                    );
-                }
-                Ok::<(), String>(())
-            })?;
-        }
+            let chunk_results: Vec<Result<(ContentHash, CasEnvelope), String>> =
+                thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for h in chunk {
+                        let h_clone = h.clone();
+                        let url = base_url.to_string();
+                        handles.push(s.spawn(move || fetch_single_envelope(&url, &h_clone)));
+                    }
+                    let mut out = Vec::with_capacity(handles.len());
+                    for hnd in handles {
+                        out.push(
+                            hnd.join()
+                                .map_err(|_| "HTTP worker thread panicked".to_string())?,
+                        );
+                    }
+                    Ok::<_, String>(out)
+                })?;
 
-        for res in wave_results {
-            let (expected_h, env) = res?;
-            total_fetched_bytes = total_fetched_bytes
-                .saturating_add(env.body.len())
-                .saturating_add(env.refs.len().saturating_mul(34));
-            if total_fetched_bytes > MAX_PULL_BYTES {
-                return Err(format!(
-                    "remote CAS closure exceeds {MAX_PULL_BYTES} byte cumulative safety cap"
-                ));
-            }
-            for child in &env.refs {
-                if !seen.contains(child) && queued.insert(child.clone()) {
-                    frontier.push(child.clone());
+            for res in chunk_results {
+                let (expected_h, env) = res?;
+                total_fetched_bytes = total_fetched_bytes
+                    .saturating_add(env.body.len())
+                    .saturating_add(env.refs.len().saturating_mul(34));
+                if total_fetched_bytes > max_pull_bytes {
+                    return Err(format!(
+                        "remote CAS closure exceeds {max_pull_bytes} byte cumulative safety cap"
+                    ));
                 }
+                for child in &env.refs {
+                    if !seen.contains(child) && queued.insert(child.clone()) {
+                        frontier.push(child.clone());
+                    }
+                }
+                fetched_order.push((expected_h, env));
+                fetched_envelopes += 1;
             }
-            fetched_order.push((expected_h, env));
-            fetched_envelopes += 1;
         }
     }
 

@@ -2247,16 +2247,8 @@ fn split_shell_pipeline(input: &str) -> Result<Vec<String>, String> {
     Ok(steps)
 }
 
-fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
-    if let Some(extra) = args.first() {
-        return Err(format!("unexpected shell argument '{extra}'"));
-    }
-    let db = open_db(ctx)?;
-    let mut cur_proj = ctx
-        .projects
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "main".into());
+pub(crate) fn parse_shell_initial_target(raw: &str) -> (String, String) {
+    let mut cur_proj = raw.to_string();
     let mut cur_ref = String::from("head");
     if !cur_proj.starts_with("http://")
         && !cur_proj.starts_with("https://")
@@ -2265,6 +2257,7 @@ fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         && !cur_proj.starts_with('(')
         && !cur_proj.starts_with('@')
         && !cur_proj.starts_with("./")
+        && !cur_proj.starts_with("../")
         && !cur_proj.starts_with('/')
         && !cur_proj.ends_with(".glam")
         && let Some((p, r)) = cur_proj.clone().split_once('/')
@@ -2272,6 +2265,83 @@ fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         cur_proj = p.to_string();
         cur_ref = r.to_string();
     }
+    (cur_proj, cur_ref)
+}
+
+pub(crate) fn shell_target_spec(
+    db: &GlamDb,
+    cur_proj: &str,
+    cur_ref: &str,
+    tokens: &[String],
+) -> String {
+    let sub_cmd = tokens.first().map(String::as_str).unwrap_or("");
+    let is_project_scoped = matches!(
+        sub_cmd,
+        "init"
+            | "project"
+            | "draft"
+            | "edit"
+            | "tx"
+            | "land"
+            | "diff"
+            | "import"
+            | "remote"
+            | "pull"
+            | "cache"
+            | "serve"
+    );
+    if is_project_scoped {
+        return cur_proj.to_string();
+    }
+    // Collect positional (non-flag) arguments after `sub_cmd` so an explicit `<ref>`
+    // argument routes to `cur_proj` instead of composing on top of `cur_proj/cur_ref` (`R4-S5-08`).
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if matches!(
+            tok,
+            "--timeout-ms" | "--threads" | "--target" | "-o" | "--output" | "--entry"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        pos.push(tok);
+        i += 1;
+    }
+    let has_explicit_ref = match sub_cmd {
+        "check" | "verify" | "mutate" | "extract" | "export" => !pos.is_empty(),
+        "eval" => pos.len() >= 2,
+        "view" => {
+            pos.len() >= 2 || (pos.len() == 1 && db.resolve_target(cur_proj, Some(pos[0])).is_ok())
+        }
+        "query" => match pos.first().copied() {
+            Some("spec-hash" | "slots" | "mro") => pos.len() >= 2,
+            Some("footprint" | "blast") => pos.len() >= 3,
+            _ => false,
+        },
+        _ => false,
+    };
+    if has_explicit_ref || cur_ref == "head" || !crate::layers::is_plain_project_name(cur_proj) {
+        cur_proj.to_string()
+    } else if cur_ref.starts_with('@') {
+        cur_ref.to_string()
+    } else {
+        format!("{cur_proj}/{cur_ref}")
+    }
+}
+
+fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("unexpected shell argument '{extra}'"));
+    }
+    let db = open_db(ctx)?;
+    let (mut cur_proj, mut cur_ref) =
+        parse_shell_initial_target(ctx.projects.first().map(String::as_str).unwrap_or("main"));
     let mut cwd_prefix: Vec<String> = Vec::new();
     println!(
         "glam shell (home={}, project={cur_proj}/{cur_ref}). Type `help` or `quit`.",
@@ -2355,16 +2425,8 @@ fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     "Shell commands: use <proj/ref>, cd <path|..|/>, ls, view, check, verify, mutate, query ..., diff ..., cache ..., :<macro>, quit"
                 );
             }
-            sub_cmd => {
-                let is_project_scoped =
-                    matches!(sub_cmd, "init" | "draft" | "edit" | "tx" | "land" | "diff");
-                let target_spec = if is_project_scoped || cur_ref == "head" {
-                    cur_proj.clone()
-                } else if cur_ref.starts_with('@') {
-                    cur_ref.clone()
-                } else {
-                    format!("{cur_proj}/{cur_ref}")
-                };
+            _ => {
+                let target_spec = shell_target_spec(&db, &cur_proj, &cur_ref, &tokens);
                 let sub_ctx = CliContext {
                     home: ctx.home.clone(),
                     projects: vec![target_spec],
