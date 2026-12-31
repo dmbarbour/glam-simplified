@@ -164,12 +164,12 @@ fn check_resolved(
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
                 // Always override shadowed `base_env` decls with this object's slot (`R3-S2-01`).
-                schema_env.insert_opaque(path.to_dotted(), contract.clone());
+                schema_env.insert_opaque(path.env_symbol(), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
             } => {
-                let name = path.to_dotted();
+                let name = path.env_symbol();
                 if crate::infer::is_type_alias_contract(contract) {
                     schema_env.insert_transparent(
                         name,
@@ -206,12 +206,12 @@ fn check_resolved(
                     mode,
                     ..
                 } => {
-                    pre_group.push((path.to_dotted(), params.clone(), ctors.clone(), *mode));
+                    pre_group.push((path.env_symbol(), params.clone(), ctors.clone(), *mode));
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
                 } if *is_opaque || mode.is_substructural() => {
-                    pre_group.push((path.to_dotted(), Vec::new(), Vec::new(), *mode));
+                    pre_group.push((path.env_symbol(), Vec::new(), Vec::new(), *mode));
                 }
                 _ => {}
             }
@@ -247,7 +247,7 @@ fn check_resolved(
                     }
                 }
                 schema_worklist.extend(refs);
-                ind_group.push((path.to_dotted(), params.clone(), ctors.clone(), *mode));
+                ind_group.push((path.env_symbol(), params.clone(), ctors.clone(), *mode));
             }
             ResolvedSlot::StructDecl {
                 fields,
@@ -276,7 +276,7 @@ fn check_resolved(
                     .collect();
                 schema_worklist.extend(refs);
                 ind_group.push((
-                    path.to_dotted(),
+                    path.env_symbol(),
                     Vec::new(),
                     vec![CtorDecl {
                         name: "Mk".to_string(),
@@ -530,7 +530,7 @@ fn check_resolved(
                                                 | ResolvedSlot::Term { contract: ct, .. },
                                             ) = obj.slots.get(dp)
                                         {
-                                            local_env.insert_opaque(dp.to_dotted(), ct.clone());
+                                            local_env.insert_opaque(dp.env_symbol(), ct.clone());
                                         }
                                     }
                                     ReadDep::Impl { path: dp, .. } => {
@@ -571,7 +571,7 @@ fn check_resolved(
                                 ResolvedSlot::Abstract { contract: ct, .. }
                                 | ResolvedSlot::Term { contract: ct, .. } => {
                                     if !visited_impls.contains(dp) {
-                                        local_env.insert_opaque(dp.to_dotted(), ct.clone());
+                                        local_env.insert_opaque(dp.env_symbol(), ct.clone());
                                     }
                                 }
                                 ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {
@@ -625,53 +625,70 @@ fn check_resolved(
 }
 
 /// Insert a `ReadDep::Impl(dp)` transparently into `local_env`, along with any transitive
-/// `ReadDep::Impl` dependencies of `dp` (enabling transparent Record type aliases like
-/// `X86Cursor -> X86State` to unfold cleanly in `whnf`!).
+/// `ReadDep::Impl` dependencies of `dp` (`O(1)`-stack iterative post-order DFS, `R9-S2-04`).
 fn insert_impl_dep_transitive(
     obj: &ResolvedObject,
     requester: &SlotPath,
-    dp: &SlotPath,
+    root_dp: &SlotPath,
     local_env: &mut Env,
     visited: &mut HashSet<SlotPath>,
 ) -> Result<(), ObjError> {
-    if !visited.insert(dp.clone()) {
-        return Ok(());
+    enum Step {
+        Enter(SlotPath, SlotPath),
+        Emit(SlotPath),
     }
-    let target = obj
-        .slots
-        .get(dp)
-        .ok_or_else(|| ObjError::MissingDependency {
-            from: requester.clone(),
-            missing: dp.clone(),
-        })?;
-    match target {
-        ResolvedSlot::Term {
-            contract: ct,
-            layers: dep_layers,
-            ..
-        } => {
-            for d in target.all_deps() {
-                if let ReadDep::Impl { path: sub_dp, .. } = d {
-                    insert_impl_dep_transitive(obj, dp, sub_dp, local_env, visited)?;
-                } else if let ReadDep::Interface { path: sub_dp, .. } = d
-                    && let Some(
-                        ResolvedSlot::Abstract { contract: sct, .. }
-                        | ResolvedSlot::Term { contract: sct, .. },
-                    ) = obj.slots.get(sub_dp)
-                {
-                    let name = sub_dp.to_dotted();
-                    if !visited.contains(sub_dp) {
-                        local_env.insert_opaque(name, sct.clone());
+    let mut stack = vec![Step::Enter(requester.clone(), root_dp.clone())];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(req, dp) => {
+                if !visited.insert(dp.clone()) {
+                    continue;
+                }
+                let target = obj
+                    .slots
+                    .get(&dp)
+                    .ok_or_else(|| ObjError::MissingDependency {
+                        from: req,
+                        missing: dp.clone(),
+                    })?;
+                match target {
+                    ResolvedSlot::Term { .. } => {
+                        stack.push(Step::Emit(dp.clone()));
+                        let deps = target.all_deps();
+                        for d in deps.into_iter().rev() {
+                            if let ReadDep::Impl { path: sub_dp, .. } = d {
+                                if !visited.contains(sub_dp) {
+                                    stack.push(Step::Enter(dp.clone(), sub_dp.clone()));
+                                }
+                            } else if let ReadDep::Interface { path: sub_dp, .. } = d
+                                && let Some(
+                                    ResolvedSlot::Abstract { contract: sct, .. }
+                                    | ResolvedSlot::Term { contract: sct, .. },
+                                ) = obj.slots.get(sub_dp)
+                                && !visited.contains(sub_dp)
+                            {
+                                local_env.insert_opaque(sub_dp.env_symbol(), sct.clone());
+                            }
+                        }
                     }
+                    ResolvedSlot::Abstract { contract: ct, .. } => {
+                        local_env.insert_opaque(dp.env_symbol(), ct.clone());
+                    }
+                    ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {}
                 }
             }
-            let body = elaborate_layers(dp, dep_layers);
-            local_env.insert_transparent(dp.to_dotted(), ct.clone(), body);
+            Step::Emit(dp) => {
+                if let Some(ResolvedSlot::Term {
+                    contract: ct,
+                    layers: dep_layers,
+                    ..
+                }) = obj.slots.get(&dp)
+                {
+                    let body = elaborate_layers(&dp, dep_layers);
+                    local_env.insert_transparent(dp.env_symbol(), ct.clone(), body);
+                }
+            }
         }
-        ResolvedSlot::Abstract { contract: ct, .. } => {
-            local_env.insert_opaque(dp.to_dotted(), ct.clone());
-        }
-        ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {}
     }
     Ok(())
 }

@@ -21,6 +21,7 @@ const WHNF_FUEL: usize = 512;
 const MAX_AUTO_IMPLICITS: usize = 128;
 const MAX_UNIFY_DEPTH: usize = 64;
 const MAX_UNIFY_STEPS: usize = 4_096;
+const MAX_SYNTH_SUBST_NODES: usize = 65_536;
 
 /// True iff `contract` is a type-level synonym (`Type u` or `Pi(..., Type u)`).
 pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
@@ -142,56 +143,48 @@ pub(crate) fn synthesize_object_implicits(
          impl_paths: &BTreeSet<SlotPath>,
          lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
          lowered_abstracts: &BTreeMap<SlotPath, Term>| {
-            fn add_impl(
-                dp: &SlotPath,
-                env: &mut Env,
-                lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
-                lowered_abstracts: &BTreeMap<SlotPath, Term>,
-                type_aliases: &BTreeSet<SlotPath>,
-                acyclic_aliases: &BTreeSet<SlotPath>,
-                visited: &mut BTreeSet<SlotPath>,
-            ) {
-                if !visited.insert(dp.clone()) {
-                    return;
-                }
-                if let Some(pt) = lowered_terms.get(dp) {
-                    // NEVER insert cyclic `:alias`es transparently into `whnf` (`R8-S2-05`)!
-                    if type_aliases.contains(dp) && !acyclic_aliases.contains(dp) {
-                        env.insert_opaque(dp.to_dotted(), pt.contract.clone());
-                        return;
-                    }
-                    for l in &pt.layers {
-                        for d in &l.deps {
-                            if let ReadDep::Impl { path: sub, .. } = d {
-                                add_impl(
-                                    sub,
-                                    env,
-                                    lowered_terms,
-                                    lowered_abstracts,
-                                    type_aliases,
-                                    acyclic_aliases,
-                                    visited,
-                                );
-                            }
-                        }
-                    }
-                    let body = elaborate_pending_layers(dp, &pt.layers);
-                    env.insert_transparent(dp.to_dotted(), pt.contract.clone(), body);
-                } else if let Some(ct) = lowered_abstracts.get(dp) {
-                    env.insert_opaque(dp.to_dotted(), ct.clone());
-                }
+            enum Step {
+                Enter(SlotPath),
+                Emit(SlotPath),
             }
             let mut visited = BTreeSet::new();
-            for dp in impl_paths {
-                add_impl(
-                    dp,
-                    env,
-                    lowered_terms,
-                    lowered_abstracts,
-                    type_aliases,
-                    &acyclic_aliases,
-                    &mut visited,
-                );
+            let mut stack = Vec::new();
+            for dp in impl_paths.iter().rev() {
+                stack.push(Step::Enter(dp.clone()));
+            }
+            while let Some(step) = stack.pop() {
+                match step {
+                    Step::Enter(dp) => {
+                        if !visited.insert(dp.clone()) {
+                            continue;
+                        }
+                        if let Some(pt) = lowered_terms.get(&dp) {
+                            // NEVER insert cyclic `:alias`es transparently into `whnf` (`R8-S2-05`)!
+                            if type_aliases.contains(&dp) && !acyclic_aliases.contains(&dp) {
+                                env.insert_opaque(dp.env_symbol(), pt.contract.clone());
+                                continue;
+                            }
+                            stack.push(Step::Emit(dp));
+                            for l in pt.layers.iter().rev() {
+                                for d in l.deps.iter().rev() {
+                                    if let ReadDep::Impl { path: sub, .. } = d
+                                        && !visited.contains(sub)
+                                    {
+                                        stack.push(Step::Enter(sub.clone()));
+                                    }
+                                }
+                            }
+                        } else if let Some(ct) = lowered_abstracts.get(&dp) {
+                            env.insert_opaque(dp.env_symbol(), ct.clone());
+                        }
+                    }
+                    Step::Emit(dp) => {
+                        if let Some(pt) = lowered_terms.get(&dp) {
+                            let body = elaborate_pending_layers(&dp, &pt.layers);
+                            env.insert_transparent(dp.env_symbol(), pt.contract.clone(), body);
+                        }
+                    }
+                }
             }
         };
 
@@ -217,9 +210,10 @@ pub(crate) fn synthesize_object_implicits(
             impl_deps: ideps,
             slot: &ap,
             next_meta: 0,
+            subst_budget: MAX_SYNTH_SUBST_NODES,
         };
         let resolved_ct = synth.synth_term(&mut locals, &raw_ct, None)?;
-        base_env.insert_opaque(ap.to_dotted(), resolved_ct.clone());
+        base_env.insert_opaque(ap.env_symbol(), resolved_ct.clone());
         lowered_abstracts.insert(ap, resolved_ct);
     }
 
@@ -258,6 +252,7 @@ pub(crate) fn synthesize_object_implicits(
                 impl_deps: &impl_deps,
                 slot: path,
                 next_meta: 0,
+                subst_budget: MAX_SYNTH_SUBST_NODES,
             };
             let resolved_ct = synth.synth_term(&mut locals, &raw_contract, None)?;
             let mut extra_globals = BTreeSet::new();
@@ -291,9 +286,9 @@ pub(crate) fn synthesize_object_implicits(
         if let Some(ct) = updated_final_ct {
             if acyclic_aliases.contains(path) {
                 let body = elaborate_pending_layers(path, &lowered_terms[path].layers);
-                base_env.insert_transparent(path.to_dotted(), ct, body);
+                base_env.insert_transparent(path.env_symbol(), ct, body);
             } else {
-                base_env.insert_opaque(path.to_dotted(), ct);
+                base_env.insert_opaque(path.env_symbol(), ct);
             }
         }
     }
@@ -357,6 +352,7 @@ pub(crate) fn synthesize_object_implicits(
                 impl_deps: &impl_deps,
                 slot: &path,
                 next_meta: 0,
+                subst_budget: MAX_SYNTH_SUBST_NODES,
             };
             let resolved_term =
                 synth.synth_term(&mut locals, &raw_term, Some(&resolved_contract))?;
@@ -393,7 +389,7 @@ pub(crate) fn synthesize_object_implicits(
         if updated_alias && acyclic_aliases.contains(&path) {
             let pt = &lowered_terms[&path];
             let body = elaborate_pending_layers(&path, &pt.layers);
-            base_env.insert_transparent(path.to_dotted(), pt.contract.clone(), body);
+            base_env.insert_transparent(path.env_symbol(), pt.contract.clone(), body);
         }
     }
     Ok(())
@@ -493,17 +489,17 @@ fn build_synth_env(
 ) -> Env {
     let mut env = ambient_synth_env();
     for (p, ct) in lowered_abstracts {
-        env.insert_opaque(p.to_dotted(), ct.clone());
+        env.insert_opaque(p.env_symbol(), ct.clone());
     }
     for (p, pt) in lowered_terms {
         if type_aliases.contains(p) && !pt.layers.is_empty() {
             env.insert_transparent(
-                p.to_dotted(),
+                p.env_symbol(),
                 pt.contract.clone(),
                 elaborate_pending_layers(p, &pt.layers),
             );
         } else {
-            env.insert_opaque(p.to_dotted(), pt.contract.clone());
+            env.insert_opaque(p.env_symbol(), pt.contract.clone());
         }
     }
     let has_nominal_struct = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
@@ -512,7 +508,7 @@ fn build_synth_env(
         let mut pre_group = Vec::new();
         for (p, info) in lowered_data {
             pre_group.push((
-                p.to_dotted(),
+                p.env_symbol(),
                 info.params.clone(),
                 info.ctors.clone(),
                 info.mode,
@@ -520,7 +516,7 @@ fn build_synth_env(
         }
         for (p, info) in lowered_structs {
             if info.is_nominal() {
-                pre_group.push((p.to_dotted(), Vec::new(), Vec::new(), info.mode));
+                pre_group.push((p.env_symbol(), Vec::new(), Vec::new(), info.mode));
             }
         }
         let _ = pe.register_inductive_group(pre_group);
@@ -532,7 +528,7 @@ fn build_synth_env(
     let mut group = Vec::new();
     for (p, info) in lowered_data {
         group.push((
-            p.to_dotted(),
+            p.env_symbol(),
             info.params.clone(),
             info.ctors.clone(),
             info.mode,
@@ -554,7 +550,7 @@ fn build_synth_env(
                 })
                 .collect();
             group.push((
-                p.to_dotted(),
+                p.env_symbol(),
                 Vec::new(),
                 vec![CtorDecl {
                     name: "Mk".to_string(),
@@ -910,9 +906,17 @@ struct SynthCtx<'a> {
     impl_deps: &'a BTreeSet<SlotPath>,
     slot: &'a SlotPath,
     next_meta: usize,
+    subst_budget: usize,
 }
 
 impl<'a> SynthCtx<'a> {
+    fn subst_metas_bounded(
+        &mut self,
+        t: &Term,
+        sols: &BTreeMap<usize, Term>,
+    ) -> Result<Term, ObjError> {
+        try_subst_metas(t, sols, &mut self.subst_budget).map_err(ObjError::ResourceLimitExceeded)
+    }
     fn fresh_meta(&mut self) -> (usize, Term) {
         let id = self.next_meta;
         self.next_meta += 1;
@@ -1674,7 +1678,7 @@ impl<'a> SynthCtx<'a> {
 
     #[inline(never)]
     fn finalize_ctor_metas(
-        &self,
+        &mut self,
         locals: &[(Usage, Term)],
         data_name: &str,
         meta_ids: &[(usize, Term)],
@@ -1683,7 +1687,7 @@ impl<'a> SynthCtx<'a> {
     ) -> Result<Vec<Term>, ObjError> {
         for (id, mty) in meta_ids {
             if !sols.contains_key(id) {
-                let resolved_mty = subst_metas(mty, sols);
+                let resolved_mty = self.subst_metas_bounded(mty, sols)?;
                 if let Some(pf) = self.try_auto_proof(locals, &resolved_mty)? {
                     sols.insert(*id, pf);
                 } else {
@@ -1693,7 +1697,10 @@ impl<'a> SynthCtx<'a> {
                 }
             }
         }
-        Ok(pat_ta.iter().map(|t| subst_metas(t, sols)).collect())
+        pat_ta
+            .iter()
+            .map(|t| self.subst_metas_bounded(t, sols))
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1737,10 +1744,13 @@ impl<'a> SynthCtx<'a> {
         let mut s_fields = Vec::with_capacity(fields.len());
         let ctor = info.ctors.get(ctor_idx);
         for (i, f) in fields.iter().enumerate() {
-            let exp_pat = ctor
+            let exp_pat = match ctor
                 .and_then(|c| c.fields.get(i))
                 .map(|(_, fty)| subst_params(fty, &pat_ta))
-                .map(|t| subst_metas(&t, &sols));
+            {
+                Some(t) => Some(self.subst_metas_bounded(&t, &sols)?),
+                None => None,
+            };
             let exp_clean = exp_pat.as_ref().filter(|t| !contains_meta(t));
             let sf = self.synth_term(locals, f, exp_clean)?;
             if let Some(ep) = &exp_pat
@@ -1892,7 +1902,7 @@ impl<'a> SynthCtx<'a> {
 
     #[inline(never)]
     fn finalize_app_metas(
-        &self,
+        &mut self,
         locals: &[(Usage, Term)],
         s_head: Term,
         metas: &[(usize, Term)],
@@ -1902,7 +1912,7 @@ impl<'a> SynthCtx<'a> {
         // Re-solve proof metas (`Eq` via `def_eq` -> `Refl`, `IsFlat` -> `FlatProof`) in order!
         for (id, raw_mty) in metas {
             if !sols.contains_key(id) {
-                let resolved_mty = subst_metas(raw_mty, sols);
+                let resolved_mty = self.subst_metas_bounded(raw_mty, sols)?;
                 if contains_meta(&resolved_mty) {
                     return Err(self.err(format!(
                         "unsolved implicit argument ?{id} (dependent type still has unsolved metas: {resolved_mty:?})"
@@ -1919,7 +1929,7 @@ impl<'a> SynthCtx<'a> {
         }
         let mut out = s_head;
         for (_, a) in built_args {
-            out = Term::app(out, subst_metas(&a, sols));
+            out = Term::app(out, self.subst_metas_bounded(&a, sols)?);
         }
         Ok(out)
     }
@@ -1933,7 +1943,7 @@ impl<'a> SynthCtx<'a> {
     ) -> Result<(), ObjError> {
         for (deferred, slot_arg) in built_args {
             if let Some((raw_arg, raw_pty)) = deferred.take() {
-                let exp_p = subst_metas(&raw_pty, sols);
+                let exp_p = self.subst_metas_bounded(&raw_pty, sols)?;
                 let exp_clean = (!contains_meta(&exp_p)).then_some(&exp_p);
                 let sa = self.synth_term(locals, &raw_arg, exp_clean)?;
                 if let Ok(got_ty) = infer_with_locals(self.env, locals, &sa) {
@@ -1950,11 +1960,11 @@ impl<'a> SynthCtx<'a> {
 
     #[inline(never)]
     fn synth_app_next_pi(
-        &self,
+        &mut self,
         cur_ty: &Term,
         sols: &BTreeMap<usize, Term>,
     ) -> Result<(Usage, Term, Term), ObjError> {
-        let cur_sub = subst_metas(cur_ty, sols);
+        let cur_sub = self.subst_metas_bounded(cur_ty, sols)?;
         let w = whnf(self.env, &cur_sub, WHNF_FUEL)
             .map_err(|e| self.err(format!("whnf failed in application: {e}")))?;
         let Term::Pi {
@@ -2008,7 +2018,7 @@ impl<'a> SynthCtx<'a> {
                 built_args.push((None, m.clone()));
                 cur_ty = body_ty.subst_top(&m);
             } else {
-                let p_sub = subst_metas(&param_ty, &sols);
+                let p_sub = self.subst_metas_bounded(&param_ty, &sols)?;
                 let p_has_meta = contains_meta(&p_sub);
                 let exp_arg = (!p_has_meta).then_some(&p_sub);
                 match self.synth_term(locals, arg, exp_arg) {
@@ -2030,7 +2040,7 @@ impl<'a> SynthCtx<'a> {
         }
 
         if let Some(exp) = expected {
-            let ret_sub = subst_metas(&cur_ty, &sols);
+            let ret_sub = self.subst_metas_bounded(&cur_ty, &sols)?;
             self.unify(locals, &ret_sub, exp, 0, &mut sols)?;
         }
 
@@ -2105,7 +2115,7 @@ impl<'a> SynthCtx<'a> {
     /// at binder nesting `depth` relative to the metas' creation scope (step-bounded against
     /// exponential `2^N` doubling-alias DAGs, `R8-S2-05`).
     fn unify(
-        &self,
+        &mut self,
         locals: &mut Vec<(Usage, Term)>,
         pat: &Term,
         tgt: &Term,
@@ -2118,7 +2128,7 @@ impl<'a> SynthCtx<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn unify_rec(
-        &self,
+        &mut self,
         locals: &mut Vec<(Usage, Term)>,
         pat: &Term,
         tgt: &Term,
@@ -2160,7 +2170,8 @@ impl<'a> SynthCtx<'a> {
             return Ok(());
         }
 
-        let p_sub = subst_metas_at(pat, sols, depth);
+        let p_sub = try_subst_metas_at(pat, sols, depth, &mut self.subst_budget)
+            .map_err(|msg| self.err(msg))?;
         let wp = whnf(self.env, &p_sub, WHNF_FUEL).unwrap_or(p_sub);
         if let Some(id) = parse_meta(&wp) {
             if let Some(unshifted) = unshift_free(tgt, depth) {
@@ -2304,44 +2315,88 @@ fn contains_meta(t: &Term) -> bool {
     false
 }
 
-fn subst_metas(t: &Term, sols: &BTreeMap<usize, Term>) -> Term {
-    subst_metas_at(t, sols, 0)
+fn charge_term_nodes_bounded(t: &Term, budget: &mut usize) -> Result<(), String> {
+    let mut stack = vec![t];
+    while let Some(cur) = stack.pop() {
+        if *budget == 0 {
+            return Err(format!(
+                "implicit meta substitution exceeded node limit ({MAX_SYNTH_SUBST_NODES})"
+            ));
+        }
+        *budget -= 1;
+        let _ = cur.try_visit_children(&mut |_, c| {
+            stack.push(c);
+            Ok::<(), ()>(())
+        });
+    }
+    Ok(())
 }
 
-fn subst_metas_at(t: &Term, sols: &BTreeMap<usize, Term>, init_depth: usize) -> Term {
+fn try_subst_metas(
+    t: &Term,
+    sols: &BTreeMap<usize, Term>,
+    budget: &mut usize,
+) -> Result<Term, String> {
+    try_subst_metas_at(t, sols, 0, budget)
+}
+
+fn try_subst_metas_at(
+    t: &Term,
+    sols: &BTreeMap<usize, Term>,
+    init_depth: usize,
+    budget: &mut usize,
+) -> Result<Term, String> {
     if sols.is_empty() {
-        return t.clone();
+        charge_term_nodes_bounded(t, budget)?;
+        return Ok(t.clone());
     }
-    fn walk(t: &Term, sols: &BTreeMap<usize, Term>, depth: usize) -> Term {
-        if matches!(t, Term::Let { .. }) {
-            let mut frames = Vec::new();
-            let mut cur = t;
-            let mut d = depth;
-            while let Term::Let {
-                mult,
-                ty,
-                val,
-                body,
-            } = cur
-            {
-                frames.push((*mult, walk(ty, sols, d), walk(val, sols, d)));
-                d += 1;
-                cur = body;
-            }
-            let mut acc = walk(cur, sols, d);
-            for (mult, ty, val) in frames.into_iter().rev() {
-                acc = Term::let_in(mult, ty, val, acc);
-            }
-            return acc;
-        }
-        if let Some(id) = parse_meta(t)
-            && let Some(sol) = sols.get(&id)
-        {
-            return sol.shift(depth as isize, 0);
-        }
-        t.map_children(&mut |b, c| walk(c, sols, depth + b))
+    // Iterative `O(1)`-stack + node-budgeted meta substitution (`R9-S2-03`).
+    enum Op<'a> {
+        Visit(&'a Term, usize),
+        Build(&'a Term, usize),
     }
-    walk(t, sols, init_depth)
+    let mut vals: Vec<Term> = Vec::new();
+    let mut ops: Vec<Op<'_>> = vec![Op::Visit(t, init_depth)];
+    let mut tmp: Vec<(usize, &Term)> = Vec::new();
+    while let Some(op) = ops.pop() {
+        match op {
+            Op::Visit(cur, d) => {
+                if let Some(id) = parse_meta(cur)
+                    && let Some(sol) = sols.get(&id)
+                {
+                    charge_term_nodes_bounded(sol, budget)?;
+                    vals.push(sol.shift(d as isize, 0));
+                    continue;
+                }
+                if *budget == 0 {
+                    return Err(format!(
+                        "implicit meta substitution exceeded node limit ({MAX_SYNTH_SUBST_NODES})"
+                    ));
+                }
+                *budget -= 1;
+                if cur.is_leaf() {
+                    vals.push(cur.clone());
+                } else {
+                    tmp.clear();
+                    let _ = cur.try_visit_children(&mut |delta, c| {
+                        tmp.push((d.saturating_add(delta), c));
+                        Ok::<(), ()>(())
+                    });
+                    ops.push(Op::Build(cur, tmp.len()));
+                    ops.extend(tmp.drain(..).rev().map(|(nd, c)| Op::Visit(c, nd)));
+                }
+            }
+            Op::Build(cur, n) => {
+                let start = vals.len() - n;
+                let built = {
+                    let mut it = vals.drain(start..);
+                    cur.map_children(&mut |_, _| it.next().unwrap())
+                };
+                vals.push(built);
+            }
+        }
+    }
+    Ok(vals.pop().unwrap())
 }
 
 /// Unshift `term` out of `depth` inner binders if it does not reference any of them (`Var(0..depth)`).

@@ -1160,6 +1160,11 @@ impl ElabCtx {
                         return Err(SexprError::elab("`:Record` fields must be `(name Ty)`"));
                     }
                     let k = expect_atom(&kv[0], "field name")?.to_string();
+                    if !crate::path::is_valid_slot_segment(&k) {
+                        return Err(SexprError::elab(format!(
+                            "invalid `:Record` field name `{k}`"
+                        )));
+                    }
                     let v = self.elab_term(&kv[1])?;
                     fields.push((k, v));
                 }
@@ -1175,6 +1180,11 @@ impl ElabCtx {
                         return Err(SexprError::elab("`:record` fields must be `(name expr)`"));
                     }
                     let k = expect_atom(&kv[0], "field name")?.to_string();
+                    if !crate::path::is_valid_slot_segment(&k) {
+                        return Err(SexprError::elab(format!(
+                            "invalid `:record` field name `{k}`"
+                        )));
+                    }
                     let v = self.elab_term(&kv[1])?;
                     fields.push((k, v));
                 }
@@ -1197,6 +1207,11 @@ impl ElabCtx {
                         return Err(SexprError::elab("`:new` field must be `(field expr)`"));
                     }
                     let fname = expect_atom(&kv[0], "struct field")?.to_string();
+                    if !crate::path::is_valid_slot_segment(&fname) {
+                        return Err(SexprError::elab(format!(
+                            "invalid `:new` field name `{fname}`"
+                        )));
+                    }
                     let fval = self.elab_term(&kv[1])?;
                     fields.push((fname, fval));
                 }
@@ -1224,6 +1239,11 @@ impl ElabCtx {
                         return Err(SexprError::elab("`:with` update must be `(field expr)`"));
                     }
                     let fname = expect_atom(&kv[0], "update field")?.to_string();
+                    if !crate::path::is_valid_slot_segment(&fname) {
+                        return Err(SexprError::elab(format!(
+                            "invalid `:with` field name `{fname}`"
+                        )));
+                    }
                     let fval = self.elab_term(&kv[1])?;
                     updates.push((fname, fval));
                 }
@@ -1237,6 +1257,11 @@ impl ElabCtx {
                 expect_len(":proj", items, 3)?;
                 let expr = self.elab_term(&items[1])?;
                 let field = expect_atom(&items[2], ":proj field")?.to_string();
+                if !crate::path::is_valid_slot_segment(&field) {
+                    return Err(SexprError::elab(format!(
+                        "invalid `:proj` field name `{field}`"
+                    )));
+                }
                 Ok(Term::proj(expr, field))
             }
             "Array" => {
@@ -1386,6 +1411,11 @@ impl ElabCtx {
                         ));
                     }
                     let cname = expect_atom(&ap[1], "arm constructor name")?.to_string();
+                    if !crate::path::is_valid_slot_segment(&cname) {
+                        return Err(SexprError::elab(format!(
+                            "invalid `:arm` constructor name `{cname}`"
+                        )));
+                    }
                     let Sexpr::List(vlist) = &ap[2] else {
                         return Err(SexprError::elab("`:arm` vars must be a list"));
                     };
@@ -2697,21 +2727,21 @@ fn build_print_env_and_data(
     for (p, slot) in &obj.slots {
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
-                env.insert_opaque(p.to_dotted(), contract.clone());
+                env.insert_opaque(p.env_symbol(), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
             } => {
                 if crate::infer::is_type_alias_contract(contract) {
                     let body = crate::resolve::elaborate_layers(p, layers);
-                    env.insert_transparent(p.to_dotted(), contract.clone(), body.clone());
+                    env.insert_transparent(p.env_symbol(), contract.clone(), body.clone());
                     // Register `@prior.<slot>` so cooperative override layers (`i > 0`) matching
                     // on `_slot` infer the exact scrutinee inductive type (`R8-S2-10`)!
                     if layers.len() > 1 {
                         env.insert_transparent(p.prior_symbol(0), contract.clone(), body);
                     }
                 } else {
-                    env.insert_opaque(p.to_dotted(), contract.clone());
+                    env.insert_opaque(p.env_symbol(), contract.clone());
                     if layers.len() > 1 {
                         env.insert_opaque(p.prior_symbol(0), contract.clone());
                     }
@@ -2739,12 +2769,12 @@ fn build_print_env_and_data(
                     mode,
                     ..
                 } => {
-                    pre_group.push((p.to_dotted(), params.clone(), ctors.clone(), *mode));
+                    pre_group.push((p.env_symbol(), params.clone(), ctors.clone(), *mode));
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
                 } if *is_opaque || mode.is_substructural() => {
-                    pre_group.push((p.to_dotted(), Vec::new(), Vec::new(), *mode));
+                    pre_group.push((p.env_symbol(), Vec::new(), Vec::new(), *mode));
                 }
                 _ => {}
             }
@@ -2765,8 +2795,8 @@ fn build_print_env_and_data(
                 mode,
                 ..
             } => {
-                known_data.insert(p.to_dotted(), ctors.clone());
-                ind_group.push((p.to_dotted(), params.clone(), ctors.clone(), *mode));
+                known_data.insert(p.env_symbol(), ctors.clone());
+                ind_group.push((p.env_symbol(), params.clone(), ctors.clone(), *mode));
             }
             ResolvedSlot::StructDecl {
                 fields,
@@ -2790,8 +2820,8 @@ fn build_print_env_and_data(
                     name: "Mk".to_string(),
                     fields: cfields,
                 }];
-                known_data.insert(p.to_dotted(), ctors.clone());
-                ind_group.push((p.to_dotted(), Vec::new(), ctors, *mode));
+                known_data.insert(p.env_symbol(), ctors.clone());
+                ind_group.push((p.env_symbol(), Vec::new(), ctors, *mode));
             }
             _ => {}
         }
@@ -2901,7 +2931,14 @@ fn fmt_term(
             }
         }
         Term::Global(name) => {
-            if let Some(rest) = name.strip_prefix("@prior.") {
+            if name == "@prior" {
+                let sp = SlotPath(Vec::new());
+                if prior_impl_deps.contains(&sp) {
+                    out.push_str("(:unfold _)");
+                } else {
+                    out.push('_');
+                }
+            } else if let Some(rest) = name.strip_prefix("@prior.") {
                 let sp = SlotPath::from_dotted(rest);
                 if prior_impl_deps.contains(&sp) {
                     out.push_str(&format!("(:unfold _{rest})"));
@@ -3373,10 +3410,76 @@ fn fmt_binder(
     known_data: &PrintLookup<'_>,
     out: &mut String,
 ) {
-    let name = format!("{}x{}", sigil_for_usage(mult), locals.len());
-    out.push_str(&format!("(:{kw} ({name} : "));
+    // Group consecutive `:lam` / `:pi` binders into a flat multi-binder telescope (`(:lam ((...) (...)) body)`)
+    // so wide >=65-binder spines stay `O(1)` S-expr depth and round-trip cleanly within `MAX_ELAB_DEPTH = 64` (`R9-S2-08`).
+    let mut binders: Vec<(Usage, &Term)> = vec![(mult, param_ty)];
+    let mut tail = body;
+    while binders.len() < 128 {
+        match (kw, tail) {
+            (
+                "lam",
+                Term::Lam {
+                    mult: m,
+                    param_ty: pt,
+                    body: b,
+                },
+            ) => {
+                binders.push((*m, pt));
+                tail = b;
+            }
+            (
+                "pi",
+                Term::Pi {
+                    mult: m,
+                    param_ty: pt,
+                    body_ty: b,
+                },
+            ) => {
+                binders.push((*m, pt));
+                tail = b;
+            }
+            _ => break,
+        }
+    }
+    let saved_len = locals.len();
+    if binders.len() == 1 {
+        let name = format!("{}x{}", sigil_for_usage(mult), locals.len());
+        out.push_str(&format!("(:{kw} ({name} : "));
+        fmt_term(
+            param_ty,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        out.push_str(") ");
+        locals.push((name, Some(param_ty.clone())));
+    } else {
+        out.push_str(&format!("(:{kw} ("));
+        for (i, (m, pt)) in binders.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let name = format!("{}x{}", sigil_for_usage(*m), locals.len());
+            out.push_str(&format!("({name} : "));
+            fmt_term(
+                pt,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push(')');
+            locals.push((name, Some((*pt).clone())));
+        }
+        out.push_str(") ");
+    }
     fmt_term(
-        param_ty,
+        tail,
         locals,
         impl_deps,
         prior_impl_deps,
@@ -3384,18 +3487,7 @@ fn fmt_binder(
         known_data,
         out,
     );
-    out.push_str(") ");
-    locals.push((name, Some(param_ty.clone())));
-    fmt_term(
-        body,
-        locals,
-        impl_deps,
-        prior_impl_deps,
-        known_slots,
-        known_data,
-        out,
-    );
-    locals.pop();
+    locals.truncate(saved_len);
     out.push(')');
 }
 
@@ -4292,14 +4384,69 @@ fn fmt_term_shifted(
 pub fn print_resolved_object(obj: &ResolvedObject) -> String {
     let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
     let (print_env, known_data) = build_print_env_and_data(obj);
-    let lookup = PrintLookup {
-        data: &known_data,
-        env: Some(&print_env),
-        own_schema: None,
-        shift_carets: None,
-    };
     let mut lines = Vec::new();
     for (p, slot) in &obj.slots {
+        // Collect any non-alias `ReadDep::Impl`s unfolded by this slot so `Term::Match` scrutinee
+        // inference unfolds `(:unfold tag)` cleanly when printing (`R9-S2-08`).
+        let mut slot_impls: BTreeSet<SlotPath> = BTreeSet::new();
+        match slot {
+            ResolvedSlot::Abstract { impl_deps, .. }
+            | ResolvedSlot::DataDecl { impl_deps, .. }
+            | ResolvedSlot::StructDecl { impl_deps, .. } => {
+                slot_impls.extend(impl_deps.iter().cloned());
+            }
+            ResolvedSlot::Term { layers, .. } => {
+                for l in layers {
+                    for d in &l.deps {
+                        if let ReadDep::Impl { path: dp, .. } = d {
+                            slot_impls.insert(dp.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let needs_unfold_env = slot_impls.iter().any(|dp| {
+            matches!(
+                obj.slots.get(dp),
+                Some(ResolvedSlot::Term { contract, .. })
+                    if !crate::infer::is_type_alias_contract(contract)
+            )
+        });
+        let custom_env = if needs_unfold_env {
+            let mut env = print_env.clone();
+            let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
+            let mut stack: Vec<SlotPath> = slot_impls.into_iter().collect();
+            while let Some(dp) = stack.pop() {
+                if !visited.insert(dp.clone()) {
+                    continue;
+                }
+                if let Some(ResolvedSlot::Term {
+                    contract, layers, ..
+                }) = obj.slots.get(&dp)
+                {
+                    for l in layers {
+                        for d in &l.deps {
+                            if let ReadDep::Impl { path: sub, .. } = d
+                                && !visited.contains(sub)
+                            {
+                                stack.push(sub.clone());
+                            }
+                        }
+                    }
+                    let body = crate::resolve::elaborate_layers(&dp, layers);
+                    env.insert_transparent(dp.env_symbol(), contract.clone(), body);
+                }
+            }
+            Some(env)
+        } else {
+            None
+        };
+        let lookup = PrintLookup {
+            data: &known_data,
+            env: Some(custom_env.as_ref().unwrap_or(&print_env)),
+            own_schema: None,
+            shift_carets: None,
+        };
         lines.push(print_resolved_slot_with_data(p, slot, &known, &lookup));
     }
     lines.join("\n")

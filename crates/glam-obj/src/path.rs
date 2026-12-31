@@ -26,7 +26,7 @@ impl SlotPath {
     }
 
     pub fn from_dotted(dotted: &str) -> Self {
-        if dotted.is_empty() {
+        if dotted.is_empty() || dotted == "." {
             Self(Vec::new())
         } else {
             Self(dotted.split('.').map(String::from).collect())
@@ -90,6 +90,16 @@ impl SlotPath {
     /// Canonical kernel symbol name for an elaborated slot path (e.g., `Op.ADD.encode`).
     pub fn to_dotted(&self) -> String {
         self.0.join(".")
+    }
+
+    /// Canonical kernel `Env` global/inductive symbol for this slot path:
+    /// `"."` for the top-level empty path `SlotPath([])`, `to_dotted()` otherwise (`R9-S2-08`).
+    pub fn env_symbol(&self) -> String {
+        if self.0.is_empty() {
+            ".".to_string()
+        } else {
+            self.to_dotted()
+        }
     }
 
     /// Canonical symbol for referencing the `final` slot at relative lexical `depth`.

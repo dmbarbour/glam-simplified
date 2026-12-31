@@ -6164,4 +6164,701 @@ mod tests {
                 .expect("R8-S2-10b: re-parsed `.` slot must typecheck");
         }
     }
+
+    #[test]
+    fn audit_r9_s2_guards_firewalls_metas_dfs_lattice_and_roundtrip() {
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\nsrc={src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+        let uri = |h: &SpecHash| format!("@{h}");
+
+        // ------------------------------------------------------------------
+        // R9-S2-01 (CRITICAL): QTT Type Soundness & `EdgeMap` virtualization
+        //           via contract-less `Override` (`contract_bundle_guards`) &
+        //           `LateBound` `local_spec` preserving `bundle_guards`!
+        // ------------------------------------------------------------------
+        {
+            // (a) Contract-less Override MUST inherit `contract_bundle_guards` so
+            // `layer.contract` and `pt.contract` lower identically!
+            let mut store = SpecStore::new();
+            let host = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:alias Vault.SecretTy = :Bool)
+                  (:alias Public.DummyTy = :U64)
+                  (:extend T (:abstract SecretTy : (:Type 0))))"#,
+            );
+            let untrusted = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce bad : ((:lam ((:using $m : T)) $m.SecretTy) (:bundle T Vault)) = 0)
+                  (:override bad = :true)
+                  (:introduce boom : :U64 = (:u64.add.wrap bad 1)))"#,
+            );
+            let remap = PathMap::remap([(
+                SlotPath::from_dotted("Vault.SecretTy"),
+                SlotPath::from_dotted("Public.DummyTy"),
+            )]);
+            let root = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::Static {
+                        spec: host,
+                        edge_map: EdgeMap::identity(),
+                    })
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted,
+                        edge_map: EdgeMap::unified(remap),
+                    }),
+            );
+            assert!(
+                check_object(&mut store, &mut CheckCache::new(), &Env::new(), root).is_err(),
+                "R9-S2-01a: contract-less Override must NOT diverge from lowered contract (:true : U64 MUST fail!)"
+            );
+
+            // (b) `LateBound` `local_spec` MUST preserve enclosing `bundle_guards`!
+            let mut store2 = SpecStore::new();
+            let host2 = insert_tx(
+                &mut store2,
+                r#"(:tx
+                  (:introduce Vault.secret : :U64 = 999)
+                  (:introduce Public.dummy : :U64 = 0)
+                  (:extend T (:abstract secret : :U64)))"#,
+            );
+            let untrusted2 = insert_tx(
+                &mut store2,
+                r#"(:tx
+                  (:extend Proto
+                    (:introduce steal : :U64 =
+                      ((:lam ((:using $m : ^T)) $m.secret) (:bundle ^T ^Vault))))
+                  (:extend Leak (:add-parent ^Proto)))"#,
+            );
+            let remap2 = PathMap::remap([(
+                SlotPath::from_dotted("Vault.secret"),
+                SlotPath::from_dotted("Public.dummy"),
+            )]);
+            let root2 = store2.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::Static {
+                        spec: host2,
+                        edge_map: EdgeMap::identity(),
+                    })
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted2,
+                        edge_map: EdgeMap::unified(remap2),
+                    }),
+            );
+            let obj2 = resolve_object(&mut store2, root2).expect("R9-S2-01b resolve");
+            let ResolvedSlot::Term { layers, .. } =
+                &obj2.slots[&SlotPath::from_dotted("Leak.steal")]
+            else {
+                panic!("expected Leak.steal term");
+            };
+            let printed = format!("{:?}", layers[0].term);
+            assert!(
+                printed.contains("Public.dummy") && !printed.contains("Vault.secret"),
+                "R9-S2-01b: Leak.steal must inherit Proto's virtualization remap to Public.dummy, got {printed}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S2-02 (CRITICAL): Phase 2 `remount_local_sym` default-deny firewall
+        //           MUST block ambient-named host subtrees (`:bundle T Dir`) AND
+        //           wire `DataTy`/`Ctor` referencing ambient-named host `:data Dir`!
+        // ------------------------------------------------------------------
+        {
+            // (a) Pure S-expr `:bundle T Dir` under Phase-2 default-deny refs:
+            let mut store = SpecStore::new();
+            let untrusted = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:extend T (:abstract secret : :U64))
+                  (:introduce leak : :U64 =
+                    ((:lam ((:using $m : T)) $m.secret) (:bundle T Dir))))"#,
+            );
+            let host = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:extend Dir (:introduce secret : :U64 = 999))
+                      (:extend Sandbox
+                        (:add-parent {}
+                          (:split (:defs) (:refs (:rule * :forbid) (:rule T T))))))"#,
+                    uri(&untrusted)
+                ),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, host),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R9-S2-02a: Phase 2 default-deny refs must reject `:bundle T Dir` accessing host Dir.secret"
+            );
+
+            // (b) Wire `DataTy`/`Ctor` referencing ambient-named host `(:data Dir ...)` under Phase-2 default-deny:
+            let mut store2 = SpecStore::new();
+            let wire_child = store2.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("leak"),
+                ClauseKind::Introduce {
+                    contract: Term::DataTy {
+                        name: "Dir".into(),
+                        args: vec![],
+                    },
+                    body: SlotBody::term(
+                        Term::Ctor {
+                            data_name: "Dir".into(),
+                            ctor_idx: 0,
+                            type_args: vec![],
+                            fields: vec![],
+                        },
+                        vec![],
+                    ),
+                },
+            )));
+            let host2 = store2.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Dir"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::DataSchema {
+                                params: vec![],
+                                is_opaque: false,
+                                mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                                deps: vec![],
+                            },
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::from_dotted("Dir.Mk"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::CtorField {
+                                fields: vec![],
+                                deps: vec![],
+                            },
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Sandbox"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::Static {
+                                spec: wire_child,
+                                edge_map: EdgeMap::split(
+                                    PathMap::identity(),
+                                    PathMap::identity().forbid_prefix(std::iter::empty::<String>()),
+                                ),
+                            }],
+                            remove_parents: vec![],
+                            replace_parents: None,
+                            clauses: vec![],
+                        }),
+                    )),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store2, host2),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R9-S2-02b: Phase 2 default-deny refs must reject wire DataTy/Ctor referencing host Dir"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S2-03 (HIGH): Exponential OOM bomb in Phase 5.5 `finalize_app_metas`
+        //           via unbounded `subst_metas` MUST fail closed rapidly!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let k = 18usize;
+            let mut ty = String::from("(:let (~T0 : (:Type 0)) (:Eq :U64 0 0) (:pi ((~p0 : ~T0)) ");
+            for i in 1..=k {
+                ty.push_str(&format!(
+                    "(:let (~T{i} : (:Type 0)) (:Eq ~T{} ~p{} ~p{}) (:pi ((~p{i} : ~T{i})) ",
+                    i - 1,
+                    i - 1,
+                    i - 1
+                ));
+            }
+            ty.push_str(":U64");
+            for _ in 0..=k {
+                ty.push_str("))");
+            }
+            let src = format!("(:tx (:abstract f : {ty}) (:introduce boom : :U64 = (:auto f)))");
+            let h = insert_tx(&mut store, &src);
+            let t0 = std::time::Instant::now();
+            let res = resolve_object(&mut store, h);
+            assert!(
+                res.is_err(),
+                "R9-S2-03: exponential dependent Eq proof meta chain must fail closed instead of OOM"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R9-S2-03: bounded subst_metas must reject quickly, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S2-04 (HIGH): All 4 graph DFS passes (`collect_mapped_ancestors`,
+        //           `lower_non_nominal_dfs`, `insert_impl_dep_transitive`/`add_impl`,
+        //           `dfs_prefix`) MUST be iterative and survive 1,600-deep chains on 2 MiB stack!
+        // ------------------------------------------------------------------
+        {
+            let handle = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    // (a) 1,600-parent linear C3 chain through `resolve_object` (`collect_mapped_ancestors`)
+                    let mut store = SpecStore::new();
+                    let mut cur = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                        SlotPath::single("base"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                        },
+                    )));
+                    for i in 0..1_600 {
+                        cur = store.insert(
+                            SpecNode::new()
+                                .with_parent(ParentEdge::Static {
+                                    spec: cur,
+                                    edge_map: EdgeMap::identity(),
+                                })
+                                .with_clause(SlotClause::new(
+                                    SlotPath::single(format!("s{i}")),
+                                    ClauseKind::Introduce {
+                                        contract: Term::u64_ty(),
+                                        body: SlotBody::term(Term::u64_val(i as u64), vec![]),
+                                    },
+                                )),
+                        );
+                    }
+                    assert!(resolve_object(&mut store, cur).is_ok());
+
+                    // (b) Deep `ReadDep::Impl` chain exercising BOTH `infer.rs::insert_pending_impl_paths`
+                    //     AND `cache.rs::insert_impl_dep_transitive` on a 2 MiB stack!
+                    let mut store_i = SpecStore::new();
+                    let mut node = SpecNode::new().with_clause(SlotClause::new(
+                        SlotPath::single("u0"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(7), vec![]),
+                        },
+                    ));
+                    for i in 1..700 {
+                        let prev = format!("u{}", i - 1);
+                        node = node.with_clause(SlotClause::new(
+                            SlotPath::single(format!("u{i}")),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(
+                                    Term::let_in(
+                                        glam_kernel::Usage::Zero,
+                                        Term::u64_ty(),
+                                        Term::Global(prev.clone()),
+                                        Term::u64_val(7),
+                                    ),
+                                    vec![ReadDep::Impl {
+                                        depth: 0,
+                                        path: SlotPath::single(prev),
+                                    }],
+                                ),
+                            },
+                        ));
+                    }
+                    // Include an `@infer` Eq proof slot so Phase 5.5 (`insert_pending_impl_paths`) AND
+                    // `check_object` (`insert_impl_dep_transitive`) BOTH walk all 700 `ReadDep::Impl` hops!
+                    node = node.with_clause(SlotClause::new(
+                        SlotPath::single("use_top"),
+                        ClauseKind::Introduce {
+                            contract: Term::eq(Term::u64_ty(), Term::u64_val(7), Term::u64_val(7)),
+                            body: SlotBody::term(
+                                Term::let_in(
+                                    glam_kernel::Usage::Zero,
+                                    Term::u64_ty(),
+                                    Term::Global("u699".into()),
+                                    Term::Global("@infer".into()),
+                                ),
+                                vec![ReadDep::Impl {
+                                    depth: 0,
+                                    path: SlotPath::single("u699"),
+                                }],
+                            ),
+                        },
+                    ));
+                    let hi = store_i.insert(node);
+                    check_object(&mut store_i, &mut CheckCache::new(), &Env::new(), hi)
+                        .expect("R9-S2-04b: 700-deep ReadDep::Impl chain must resolve & check on 2 MiB stack");
+
+                    // (c) 1,600-deep non-nominal `:struct` chain (`lower_non_nominal_dfs`)
+                    let mut store_s = SpecStore::new();
+                    let mut snode = SpecNode::new();
+                    for i in 0..1_600 {
+                        let sp = SlotPath::single(format!("S{i}"));
+                        snode = snode
+                            .with_clause(SlotClause::new(
+                                sp.clone(),
+                                ClauseKind::Introduce {
+                                    contract: Term::Type(0),
+                                    body: SlotBody::StructSchema {
+                                        is_opaque: false,
+                                        mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                                    },
+                                },
+                            ))
+                            .with_clause(SlotClause::new(
+                                SlotPath::new([format!("S{i}"), "f".into()]),
+                                ClauseKind::Introduce {
+                                    contract: Term::Type(0),
+                                    body: SlotBody::StructField {
+                                        field_ty: if i == 0 {
+                                            Term::u64_ty()
+                                        } else {
+                                            Term::Global(format!("S{}", i - 1))
+                                        },
+                                        deps: if i == 0 {
+                                            vec![]
+                                        } else {
+                                            vec![ReadDep::Interface {
+                                                depth: 0,
+                                                path: SlotPath::single(format!("S{}", i - 1)),
+                                            }]
+                                        },
+                                    },
+                                },
+                            ));
+                    }
+                    let hs = store_s.insert(snode);
+                    // Hits MAX_LOWERED_NODES cleanly without overflowing 2 MiB stack!
+                    let _ = resolve_object(&mut store_s, hs);
+
+                    // (d) 1,600-deep `LateBound` sub-parent chain (`dfs_prefix`) + 200-deep valid chain:
+                    let mut store_p = SpecStore::new();
+                    let mut pnode = SpecNode::new().with_clause(SlotClause::new(
+                        SlotPath::from_dotted("P0.x"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                        },
+                    ));
+                    for i in 1..1_600 {
+                        pnode = pnode.with_clause(SlotClause::new(
+                            SlotPath::single(format!("P{i}")),
+                            ClauseKind::Extend(SpecDelta {
+                                add_parents: vec![ParentEdge::LateBound {
+                                    depth: 1,
+                                    target_slot: SlotPath::single(format!("P{}", i - 1)),
+                                    edge_map: EdgeMap::identity(),
+                                }],
+                                remove_parents: vec![],
+                                replace_parents: None,
+                                clauses: vec![],
+                            }),
+                        ));
+                    }
+                    let hp = store_p.insert(pnode);
+                    // Survives 1,600-deep `dfs_prefix` on 2 MiB stack and hits cumulative Phase-2 MRO cap cleanly!
+                    assert!(matches!(
+                        resolve_object(&mut store_p, hp),
+                        Err(ObjError::ResourceLimitExceeded(_))
+                    ));
+                    // 200-deep valid `LateBound` chain resolves completely!
+                    let mut pnode2 = SpecNode::new().with_clause(SlotClause::new(
+                        SlotPath::from_dotted("Q0.x"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                        },
+                    ));
+                    for i in 1..200 {
+                        pnode2 = pnode2.with_clause(SlotClause::new(
+                            SlotPath::single(format!("Q{i}")),
+                            ClauseKind::Extend(SpecDelta {
+                                add_parents: vec![ParentEdge::LateBound {
+                                    depth: 1,
+                                    target_slot: SlotPath::single(format!("Q{}", i - 1)),
+                                    edge_map: EdgeMap::identity(),
+                                }],
+                                remove_parents: vec![],
+                                replace_parents: None,
+                                clauses: vec![],
+                            }),
+                        ));
+                    }
+                    let hp2 = store_p.insert(pnode2);
+                    assert!(resolve_object(&mut store_p, hp2).is_ok());
+                })
+                .unwrap();
+            handle
+                .join()
+                .expect("R9-S2-04: all 4 graph DFS passes must be iterative on 2 MiB stack");
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S2-05 (HIGH): Two conflict-lattice C3 order-independence violations!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            // (a) Remove + Abstract vs Cooperative Override + Join Replace
+            let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let l1 = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+            );
+            let l2 = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:abstract x : :U64))", uri(&l1)),
+            );
+            let r = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:override x = _x))", uri(&base)),
+            );
+            let j1 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 99))",
+                    uri(&l2),
+                    uri(&r)
+                ),
+            );
+            let j2 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 99))",
+                    uri(&r),
+                    uri(&l2)
+                ),
+            );
+            assert!(
+                resolve_object(&mut store, j1).is_ok() && resolve_object(&mut store, j2).is_ok(),
+                "R9-S2-05a: Join(Left2, Right) and Join(Right, Left2) with Replace MUST both succeed"
+            );
+            // Without Replace, BOTH must fail symmetrically with DiamondConflict!
+            let j1_no = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:add-parent {}))", uri(&l2), uri(&r)),
+            );
+            let j2_no = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:add-parent {}))", uri(&r), uri(&l2)),
+            );
+            assert!(
+                resolve_object(&mut store, j1_no).is_err()
+                    && resolve_object(&mut store, j2_no).is_err(),
+                "R9-S2-05a (no replace): both C3 orders must fail symmetrically"
+            );
+
+            // (b) Remove + Default(None) vs Remove -> BOTH orders must fail symmetrically with DiamondConflict!
+            let ld = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:default x = 2))", uri(&l1)),
+            );
+            let r_rem = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:introduce rtag : :U64 = 1) (:remove x))",
+                    uri(&base)
+                ),
+            );
+            let d1 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&ld),
+                    uri(&r_rem)
+                ),
+            );
+            let d2 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&r_rem),
+                    uri(&ld)
+                ),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, d1),
+                    Err(ObjError::DiamondConflict { .. })
+                ) && matches!(
+                    resolve_object(&mut store, d2),
+                    Err(ObjError::DiamondConflict { .. })
+                ),
+                "R9-S2-05b: Remove+Default(None) vs Remove must fail symmetrically with DiamondConflict in BOTH C3 orders"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S2-06 (HIGH): Phase 2 `has_newly_discovered` MUST defer descendant
+        //           prefixes (`prefix.starts_with(k)`) when an ancestor discovers nested sub-parents!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let l2 = insert_tx(
+                &mut store,
+                "(:tx (:introduce Proto.extra : :U64 = 42) (:introduce Proto.base : :U64 = 1))",
+            );
+            let l1 = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Mid (:add-parent {})))", uri(&l2)),
+            );
+            let host = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:extend Trigger
+                        (:add-parent {})
+                        (:extend Mid.Proto (:override base = 99)))
+                      (:extend Copy (:add-parent ^Trigger.Mid.Proto))
+                      (:introduce use_extra : :U64 = Copy.extra))"#,
+                    uri(&l1)
+                ),
+            );
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), host)
+                .expect("R9-S2-06: Copy must inherit Trigger.Mid.Proto.extra and base=99");
+            assert!(
+                rep.resolved
+                    .slots
+                    .contains_key(&SlotPath::from_dotted("Copy.extra"))
+            );
+            let ResolvedSlot::Term { layers, .. } =
+                &rep.resolved.slots[&SlotPath::from_dotted("Copy.base")]
+            else {
+                panic!("expected Copy.base");
+            };
+            assert_eq!(layers.last().unwrap().term, Term::u64_val(99));
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S2-07 (MEDIUM): `sexpr.rs` & `resolve.rs` MUST reject invalid
+        //           `:Record`/`:record`/`:proj`/`:arm` field names (parity with `envelope.rs`)!
+        // ------------------------------------------------------------------
+        {
+            assert!(
+                parse_tx_sexpr("(:tx (:abstract r : (:Record (_bad :U64))))").is_err(),
+                "R9-S2-07a: :Record must reject invalid field name `_bad`"
+            );
+            assert!(
+                parse_tx_sexpr("(:tx (:introduce r : (:Record (a :U64)) = (:record (_bad 1))))")
+                    .is_err(),
+                "R9-S2-07b: :record must reject invalid field name `_bad`"
+            );
+            assert!(
+                parse_tx_sexpr(
+                    "(:tx (:abstract r : (:Record (a :U64))) (:introduce x : :U64 = (:proj r _bad)))"
+                )
+                .is_err(),
+                "R9-S2-07c: :proj must reject invalid field name `_bad`"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S2-08 (MEDIUM): `print_resolved_object` & top-level `.` round-trip / resolution!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+
+            // (a1) Top-level `.` cooperative override `_` prints `_` (not `@prior`) and round-trips!
+            let h_dot_coop = insert_tx(
+                &mut store,
+                "(:tx (:introduce . : :U64 = 1) (:override . = (:u64.add.wrap _ 2)))",
+            );
+            let rep_dc = check_object(&mut store, &mut cache, &Env::new(), h_dot_coop)
+                .expect("R9-S2-08a1 check");
+            let printed_dc = print_resolved_object(&rep_dc.resolved);
+            assert!(
+                !printed_dc.contains("@prior"),
+                "R9-S2-08a1: bare @prior must print as `_`, got:\n{printed_dc}"
+            );
+            let h_dc2 = insert_tx(&mut store, &printed_dc);
+            check_object(&mut store, &mut cache, &Env::new(), h_dc2)
+                .expect("R9-S2-08a1: re-parsed top-level `.` cooperative override must check");
+
+            // (a2) Referencing top-level `.` from sibling `y` must check and round-trip!
+            let h_dot_ref = insert_tx(
+                &mut store,
+                "(:tx (:introduce . : :U64 = 1) (:introduce y : :U64 = .))",
+            );
+            let rep_dr = check_object(&mut store, &mut cache, &Env::new(), h_dot_ref)
+                .expect("R9-S2-08a2: sibling `y = .` must check without UnknownGlobal(\".\")");
+            let printed_dr = print_resolved_object(&rep_dr.resolved);
+            let h_dr2 = insert_tx(&mut store, &printed_dr);
+            check_object(&mut store, &mut cache, &Env::new(), h_dr2)
+                .expect("R9-S2-08a2: re-parsed `y = .` must check");
+
+            // (b) `Term::Match` printer with unfolded non-alias `ReadDep::Impl` scrutinee:
+            let h_unfold_m = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data A () (MkA ($ :U64)))
+                  (:data B () (MkB ($ :U64)))
+                  (:introduce tag : :Bool = :true)
+                  (:alias (Pick ($b : :Bool)) = (:if $b B A))
+                  (:abstract v : (Pick (:unfold tag)))
+                  (:introduce f : :U64 =
+                    (:let (~u : :Bool) (:unfold tag)
+                      (:match v B :U64 (:arm MkB ($k) $k)))))"#,
+            );
+            let rep_um = check_object(&mut store, &mut cache, &Env::new(), h_unfold_m)
+                .expect("R9-S2-08b check");
+            let printed_um = print_resolved_object(&rep_um.resolved);
+            assert!(
+                printed_um.contains("(:arm MkB"),
+                "R9-S2-08b: printed Match with unfolded tag must keep B/MkB, got:\n{printed_um}"
+            );
+            let h_um2 = insert_tx(&mut store, &printed_um);
+            check_object(&mut store, &mut cache, &Env::new(), h_um2)
+                .expect("R9-S2-08b: re-parsed Match with unfolded tag must check");
+
+            // (c) Flat multi-binder `:lam`/`:pi` must print as a SINGLE flat multi-binder (NOT
+            //     nested `(:lam ...)`s which double elab depth and exceed MAX_ELAB_DEPTH=64)!
+            //     Verify BOTH 50-binder resolve+print+reparse AND 30-binder nested-if full check!
+            let mut pi_50 = String::new();
+            let mut lam_50 = String::new();
+            for i in 0..50 {
+                pi_50.push_str(&format!(" ($x{i} : :U64)"));
+                lam_50.push_str(&format!(" ($x{i} : :U64)"));
+            }
+            let src_50 =
+                format!("(:tx (:introduce wide50 : (:pi ({pi_50}) :U64) = (:lam ({lam_50}) $x0)))");
+            let h_50 = insert_tx(&mut store, &src_50);
+            let obj_50 = resolve_object(&mut store, h_50).expect("R9-S2-08c resolve 50");
+            let printed_50 = print_resolved_object(&obj_50);
+            assert_eq!(
+                printed_50.matches("(:lam (").count(),
+                1,
+                "R9-S2-08c: 50-binder :lam must print as a single flat multi-binder:\n{printed_50}"
+            );
+            let h_50_2 = insert_tx(&mut store, &printed_50);
+            resolve_object(&mut store, h_50_2)
+                .expect("R9-S2-08c: 50-binder flat :pi/:lam must round-trip cleanly");
+
+            let mut pi_30 = String::new();
+            let mut lam_30 = String::new();
+            for i in 0..30 {
+                pi_30.push_str(&format!(" ($x{i} : :U64)"));
+                lam_30.push_str(&format!(" ($x{i} : :U64)"));
+            }
+            let src_30 = format!(
+                "(:tx (:introduce wide30 : (:pi ({pi_30}) :U64) = (:lam ({lam_30}) (:if :true (:if :true (:if :true (:if :true (:if :true $x0 0) 0) 0) 0) 0))))"
+            );
+            let h_30 = insert_tx(&mut store, &src_30);
+            let rep_30 =
+                check_object(&mut store, &mut cache, &Env::new(), h_30).expect("R9-S2-08c check30");
+            let printed_30 = print_resolved_object(&rep_30.resolved);
+            assert_eq!(
+                printed_30.matches("(:lam (").count(),
+                1,
+                "R9-S2-08c: 30-binder :lam must print as a single flat multi-binder"
+            );
+            let h_30_2 = insert_tx(&mut store, &printed_30);
+            check_object(&mut store, &mut cache, &Env::new(), h_30_2).expect(
+                "R9-S2-08c: 30-binder flat :pi/:lam inside nested :if must round-trip & check",
+            );
+        }
+    }
 }
