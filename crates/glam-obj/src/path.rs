@@ -386,6 +386,31 @@ impl PathMap {
         None
     }
 
+    /// Returns `true` iff this `PathMap` contains at least one `None` (forbid) rule.
+    pub fn has_forbids(&self) -> bool {
+        self.rules.values().any(Option::is_none)
+    }
+
+    /// Project any descendant `None` (forbid) rules strictly under `prefix` into a relative
+    /// identity-plus-forbid overlay `PathMap` (`R7-S2-02`: closes `LateBound` subtree bypasses).
+    pub fn forbid_overlay_under(&self, prefix: &SlotPath) -> PathMap {
+        let mut rules: BTreeMap<Vec<String>, Option<Vec<String>>> = BTreeMap::new();
+        let plen = prefix.0.len();
+        for (k, v) in &self.rules {
+            if k.len() > plen && k[..plen] == prefix.0[..] {
+                let rel = k[plen..].to_vec();
+                if v.is_none() {
+                    rules.insert(rel, None);
+                } else if (plen + 1..k.len())
+                    .any(|i| self.rules.get(&k[..i]).is_some_and(Option::is_none))
+                {
+                    rules.insert(rel.clone(), Some(rel));
+                }
+            }
+        }
+        PathMap { rules }
+    }
+
     fn apply_key_raw(&self, key: &[String]) -> Result<Vec<String>, Vec<String>> {
         for len in (0..=key.len()).rev() {
             let prefix = &key[..len];

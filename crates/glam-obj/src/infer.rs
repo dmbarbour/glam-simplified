@@ -13,12 +13,13 @@ use crate::ObjError;
 use crate::path::SlotPath;
 use crate::resolve::{
     PendingLayer, PendingTermSlot, ResolvedDataInfo, ResolvedStructInfo, check_opaque_access,
-    is_ambient_builtin_global,
 };
 use crate::spec::ReadDep;
 
 const META_PREFIX: &str = "@meta:";
 const WHNF_FUEL: usize = 512;
+const MAX_AUTO_IMPLICITS: usize = 128;
+const MAX_UNIFY_DEPTH: usize = 64;
 
 /// True iff `contract` is a type-level synonym (`Type u` or `Pi(..., Type u)`).
 pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
@@ -53,14 +54,78 @@ pub(crate) fn synthesize_object_implicits(
         return Ok(());
     }
 
+    // Detect cyclic `:alias`es via Kahn's topological sort BEFORE building `base_env` so
+    // cyclic aliases are NEVER inserted transparently into `whnf` during Phase 5.5 (`R7-S2-01`)!
+    let paths: Vec<SlotPath> = lowered_terms.keys().cloned().collect();
+    let mut alias_indeg: BTreeMap<SlotPath, usize> = BTreeMap::new();
+    let mut alias_rdeps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
+    let mut self_cyclic_aliases: BTreeSet<SlotPath> = BTreeSet::new();
+    for p in &paths {
+        if type_aliases.contains(p) {
+            alias_indeg.insert(p.clone(), 0);
+        }
+    }
+    for a in alias_indeg.keys().cloned().collect::<Vec<_>>() {
+        let mut refs = BTreeSet::new();
+        if let Some(pt) = lowered_terms.get(&a) {
+            collect_term_globals(&pt.contract, &mut refs);
+            for l in &pt.layers {
+                collect_term_globals(&l.contract, &mut refs);
+                collect_term_globals(&l.term, &mut refs);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for g in refs {
+            let dp = SlotPath::from_dotted(&g);
+            if dp == a {
+                self_cyclic_aliases.insert(a.clone());
+            } else if alias_indeg.contains_key(&dp) && seen.insert(dp.clone()) {
+                *alias_indeg.get_mut(&a).unwrap() += 1;
+                alias_rdeps.entry(dp).or_default().push(a.clone());
+            }
+        }
+    }
+    let mut ready_aliases: BTreeSet<SlotPath> = alias_indeg
+        .iter()
+        .filter(|(p, deg)| **deg == 0 && !self_cyclic_aliases.contains(*p))
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mut ordered_paths: Vec<SlotPath> = Vec::with_capacity(paths.len());
+    let mut acyclic_aliases: BTreeSet<SlotPath> = BTreeSet::new();
+    while let Some(next) = ready_aliases.pop_first() {
+        acyclic_aliases.insert(next.clone());
+        ordered_paths.push(next.clone());
+        if let Some(dependents) = alias_rdeps.get(&next) {
+            for dep in dependents {
+                if let Some(deg) = alias_indeg.get_mut(dep) {
+                    *deg -= 1;
+                    if *deg == 0 && !self_cyclic_aliases.contains(dep) {
+                        ready_aliases.insert(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Append any remaining (cyclic) aliases alphabetically so Phase 6 rejects the cycle cleanly.
+    for p in &paths {
+        if type_aliases.contains(p) && !acyclic_aliases.contains(p) {
+            ordered_paths.push(p.clone());
+        }
+    }
+    for p in &paths {
+        if !type_aliases.contains(p) {
+            ordered_paths.push(p.clone());
+        }
+    }
+
     // Build shared synthesis environment (ambient builtins + inductives + nominal structs + abstracts + terms,
-    // with type aliases inserted transparently so `whnf` unfolds `Bytes`/`Reg5`/`Fin`!).
+    // inserting ONLY acyclic type aliases transparently so cyclic aliases cannot diverge in Phase 5.5!).
     let mut base_env = build_synth_env(
         lowered_terms,
         lowered_abstracts,
         lowered_data,
         lowered_structs,
-        type_aliases,
+        &acyclic_aliases,
     );
     let slot_names: BTreeSet<SlotPath> = lowered_terms
         .keys()
@@ -130,7 +195,6 @@ pub(crate) fn synthesize_object_implicits(
         };
 
     // Pass 1b: Synthesize all term contracts first and refresh `base_env` before Pass 2 bodies (R2-S2-07)!
-    let paths: Vec<SlotPath> = lowered_terms.keys().cloned().collect();
     for path in &paths {
         let layer_count = lowered_terms[path].layers.len();
         let mut updated_final_ct: Option<Term> = None;
@@ -173,7 +237,7 @@ pub(crate) fn synthesize_object_implicits(
             let layer = &mut pt.layers[idx];
             layer.contract = resolved_ct.clone();
             for g in extra_globals {
-                if is_ambient_builtin_global(&g) || g.starts_with('@') {
+                if g.starts_with('@') {
                     continue;
                 }
                 let sp = SlotPath::from_dotted(&g);
@@ -196,7 +260,7 @@ pub(crate) fn synthesize_object_implicits(
             }
         }
         if let Some(ct) = updated_final_ct {
-            if type_aliases.contains(path) {
+            if acyclic_aliases.contains(path) {
                 let body = elaborate_pending_layers(path, &lowered_terms[path].layers);
                 base_env.insert_transparent(path.to_dotted(), ct, body);
             } else {
@@ -205,66 +269,8 @@ pub(crate) fn synthesize_object_implicits(
         }
     }
 
-    // Pass 2: Topologically sort `:alias` bodies first (alphabetical tie-breaking, `R4-S2-06`)
-    // refreshing `base_env` so downstream aliases and slots see synthesized alias bodies (`R3-S2-08`),
-    // then synthesize non-alias term bodies with transparent `ReadDep::Impl` / `ReadDep::PriorImpl` unfolding!
-    let mut alias_indeg: BTreeMap<SlotPath, usize> = BTreeMap::new();
-    let mut alias_rdeps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
-    for p in &paths {
-        if type_aliases.contains(p) {
-            alias_indeg.insert(p.clone(), 0);
-        }
-    }
-    for a in alias_indeg.keys().cloned().collect::<Vec<_>>() {
-        let mut refs = BTreeSet::new();
-        if let Some(pt) = lowered_terms.get(&a) {
-            collect_term_globals(&pt.contract, &mut refs);
-            for l in &pt.layers {
-                collect_term_globals(&l.contract, &mut refs);
-                collect_term_globals(&l.term, &mut refs);
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for g in refs {
-            let dp = SlotPath::from_dotted(&g);
-            if dp != a && alias_indeg.contains_key(&dp) && seen.insert(dp.clone()) {
-                *alias_indeg.get_mut(&a).unwrap() += 1;
-                alias_rdeps.entry(dp).or_default().push(a.clone());
-            }
-        }
-    }
-    let mut ready_aliases: BTreeSet<SlotPath> = alias_indeg
-        .iter()
-        .filter(|&(_, &deg)| deg == 0)
-        .map(|(p, _)| p.clone())
-        .collect();
-    let mut ordered_paths: Vec<SlotPath> = Vec::with_capacity(paths.len());
-    let mut emitted_aliases: BTreeSet<SlotPath> = BTreeSet::new();
-    while let Some(next) = ready_aliases.pop_first() {
-        emitted_aliases.insert(next.clone());
-        ordered_paths.push(next.clone());
-        if let Some(dependents) = alias_rdeps.get(&next) {
-            for dep in dependents {
-                if let Some(deg) = alias_indeg.get_mut(dep) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        ready_aliases.insert(dep.clone());
-                    }
-                }
-            }
-        }
-    }
-    // Append any remaining (cyclic) aliases alphabetically so Phase 6 rejects the cycle cleanly.
-    for p in &paths {
-        if type_aliases.contains(p) && !emitted_aliases.contains(p) {
-            ordered_paths.push(p.clone());
-        }
-    }
-    for p in paths {
-        if !type_aliases.contains(&p) {
-            ordered_paths.push(p);
-        }
-    }
+    // Pass 2: Synthesize topologically sorted acyclic `:alias` bodies first (alphabetical tie-breaking, `R4-S2-06`),
+    // refreshing `base_env`, then synthesize remaining slots with transparent `ReadDep::Impl` / `ReadDep::PriorImpl`!
     for path in ordered_paths {
         let layer_count = lowered_terms[&path].layers.len();
         let mut updated_alias = false;
@@ -343,7 +349,7 @@ pub(crate) fn synthesize_object_implicits(
             layer.term = resolved_term;
             updated_alias = true;
             for g in extra_globals {
-                if is_ambient_builtin_global(&g) || g.starts_with('@') {
+                if g.starts_with('@') {
                     continue;
                 }
                 let sp = SlotPath::from_dotted(&g);
@@ -364,7 +370,7 @@ pub(crate) fn synthesize_object_implicits(
                 pt.contract = resolved_contract;
             }
         }
-        if updated_alias && type_aliases.contains(&path) {
+        if updated_alias && acyclic_aliases.contains(&path) {
             let pt = &lowered_terms[&path];
             let body = elaborate_pending_layers(&path, &pt.layers);
             base_env.insert_transparent(path.to_dotted(), pt.contract.clone(), body);
@@ -1505,6 +1511,7 @@ impl<'a> SynthCtx<'a> {
         if is_auto {
             let mut probe_ty = head_ty.clone();
             let mut exp_idx = 0usize;
+            let mut inserted_implicits = 0usize;
             while exp_idx < raw_args.len() {
                 let w = whnf(self.env, &probe_ty, WHNF_FUEL)
                     .map_err(|e| self.err(format!("whnf failed during `:auto`: {e}")))?;
@@ -1515,6 +1522,12 @@ impl<'a> SynthCtx<'a> {
                     )));
                 };
                 if mult == Usage::Zero {
+                    inserted_implicits += 1;
+                    if inserted_implicits > MAX_AUTO_IMPLICITS {
+                        return Err(self.err(format!(
+                            "`:auto` exceeded max implicit binder count ({MAX_AUTO_IMPLICITS})"
+                        )));
+                    }
                     let (_, dummy_meta) = self.fresh_meta();
                     eff_args.push(Term::Global("@infer".into()));
                     probe_ty = body_ty.subst_top(&dummy_meta);
@@ -1544,6 +1557,12 @@ impl<'a> SynthCtx<'a> {
                     ..
                 }) = whnf(self.env, &probe_ty, WHNF_FUEL)
                 {
+                    inserted_implicits += 1;
+                    if inserted_implicits > MAX_AUTO_IMPLICITS {
+                        return Err(self.err(format!(
+                            "`:auto` exceeded max trailing implicit binder count ({MAX_AUTO_IMPLICITS})"
+                        )));
+                    }
                     let (_, dummy_meta) = self.fresh_meta();
                     eff_args.push(Term::Global("@infer".into()));
                     probe_ty = body_ty.subst_top(&dummy_meta);
@@ -1694,6 +1713,23 @@ impl<'a> SynthCtx<'a> {
         depth: usize,
         sols: &mut BTreeMap<usize, Term>,
     ) -> Result<(), ObjError> {
+        self.unify_rec(locals, pat, tgt, depth, 0, sols)
+    }
+
+    fn unify_rec(
+        &self,
+        locals: &mut Vec<(Usage, Term)>,
+        pat: &Term,
+        tgt: &Term,
+        depth: usize,
+        rec_depth: usize,
+        sols: &mut BTreeMap<usize, Term>,
+    ) -> Result<(), ObjError> {
+        if rec_depth >= MAX_UNIFY_DEPTH {
+            return Err(self.err(format!(
+                "implicit unification exceeded max recursion depth ({MAX_UNIFY_DEPTH})"
+            )));
+        }
         let outer_locals = &locals[..locals.len().saturating_sub(depth)];
         // Check `parse_meta(pat)` BEFORE substituting `sols` so conflicting solutions are checked!
         if let Some(id) = parse_meta(pat) {
@@ -1732,13 +1768,14 @@ impl<'a> SynthCtx<'a> {
             return Ok(());
         }
         let wt = whnf(self.env, tgt, WHNF_FUEL).unwrap_or_else(|_| tgt.clone());
+        let next_rd = rec_depth + 1;
 
         match (&wp, &wt) {
             (Term::DataTy { name: n1, args: a1 }, Term::DataTy { name: n2, args: a2 })
                 if n1 == n2 && a1.len() == a2.len() =>
             {
                 for (x, y) in a1.iter().zip(a2.iter()) {
-                    self.unify(locals, x, y, depth, sols)?;
+                    self.unify_rec(locals, x, y, depth, next_rd, sols)?;
                 }
             }
             (
@@ -1751,8 +1788,8 @@ impl<'a> SynthCtx<'a> {
                     elem_ty: e2,
                 },
             ) => {
-                self.unify(locals, l1, l2, depth, sols)?;
-                self.unify(locals, e1, e2, depth, sols)?;
+                self.unify_rec(locals, l1, l2, depth, next_rd, sols)?;
+                self.unify_rec(locals, e1, e2, depth, next_rd, sols)?;
             }
             (
                 Term::Sigma {
@@ -1766,9 +1803,9 @@ impl<'a> SynthCtx<'a> {
                     snd_ty: s2,
                 },
             ) if m1 == m2 => {
-                self.unify(locals, f1, f2, depth, sols)?;
+                self.unify_rec(locals, f1, f2, depth, next_rd, sols)?;
                 locals.push((*m2, (**f2).clone()));
-                let r = self.unify(locals, s1, s2, depth + 1, sols);
+                let r = self.unify_rec(locals, s1, s2, depth + 1, next_rd, sols);
                 locals.pop();
                 r?;
             }
@@ -1784,23 +1821,23 @@ impl<'a> SynthCtx<'a> {
                     body_ty: b2,
                 },
             ) if m1 == m2 => {
-                self.unify(locals, p1, p2, depth, sols)?;
+                self.unify_rec(locals, p1, p2, depth, next_rd, sols)?;
                 locals.push((*m2, (**p2).clone()));
-                let r = self.unify(locals, b1, b2, depth + 1, sols);
+                let r = self.unify_rec(locals, b1, b2, depth + 1, next_rd, sols);
                 locals.pop();
                 r?;
             }
             (Term::RecordTy(f1), Term::RecordTy(f2)) if f1.len() == f2.len() => {
                 for ((k1, t1), (k2, t2)) in f1.iter().zip(f2.iter()) {
                     if k1 == k2 {
-                        self.unify(locals, t1, t2, depth, sols)?;
+                        self.unify_rec(locals, t1, t2, depth, next_rd, sols)?;
                     }
                 }
             }
             (Term::LazyTy(a), Term::LazyTy(b))
             | (Term::IsFlat(a), Term::IsFlat(b))
             | (Term::BorrowTy(a), Term::BorrowTy(b)) => {
-                self.unify(locals, a, b, depth, sols)?;
+                self.unify_rec(locals, a, b, depth, next_rd, sols)?;
             }
             (
                 Term::Eq {
@@ -1814,19 +1851,19 @@ impl<'a> SynthCtx<'a> {
                     rhs: r2,
                 },
             ) => {
-                self.unify(locals, t1, t2, depth, sols)?;
-                self.unify(locals, l1, l2, depth, sols)?;
-                self.unify(locals, r1, r2, depth, sols)?;
+                self.unify_rec(locals, t1, t2, depth, next_rd, sols)?;
+                self.unify_rec(locals, l1, l2, depth, next_rd, sols)?;
+                self.unify_rec(locals, r1, r2, depth, next_rd, sols)?;
             }
             (Term::App { fun: f1, arg: a1 }, Term::App { fun: f2, arg: a2 }) => {
-                self.unify(locals, f1, f2, depth, sols)?;
-                self.unify(locals, a1, a2, depth, sols)?;
+                self.unify_rec(locals, f1, f2, depth, next_rd, sols)?;
+                self.unify_rec(locals, a1, a2, depth, next_rd, sols)?;
             }
             (Term::PrimOp { op: o1, args: a1 }, Term::PrimOp { op: o2, args: a2 })
                 if o1 == o2 && a1.len() == a2.len() =>
             {
                 for (x, y) in a1.iter().zip(a2.iter()) {
-                    self.unify(locals, x, y, depth, sols)?;
+                    self.unify_rec(locals, x, y, depth, next_rd, sols)?;
                 }
             }
             _ => {}

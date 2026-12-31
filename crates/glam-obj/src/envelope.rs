@@ -729,6 +729,26 @@ enum TermFrame {
     },
 }
 
+/// Maximum constructor fields allowed per wire `MatchArm` (`R7-S2-05`).
+const MAX_MATCH_ARM_FIELDS: usize = 256;
+
+fn validate_wire_field_name(field: &str, allow_match_arm_sentinel: bool) -> Result<(), ObjError> {
+    let ok = crate::path::is_valid_slot_segment(field)
+        || (allow_match_arm_sentinel
+            && (field == "__scrut__"
+                || field == "__motive__"
+                || field
+                    .strip_prefix("arm:")
+                    .is_some_and(crate::path::is_valid_slot_segment)));
+    if !ok {
+        return Err(ObjError::WireDecode(HashError::InvalidWireTag(
+            "RecordField",
+            field.as_bytes().first().copied().unwrap_or(0),
+        )));
+    }
+    Ok(())
+}
+
 /// Iteratively decode a `Term` from `WireReader` using an explicit heap frame stack
 /// (`O(1)` call stack regardless of nesting, hard depth cap `MAX_WIRE_DEPTH` for
 /// non-tail nesting and `MAX_LET_CHAIN` for flat `Term::Let` continuation spines).
@@ -841,6 +861,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
                     }
                 } else {
                     let cur_name = r.read_str().map_err(ObjError::WireDecode)?;
+                    validate_wire_field_name(&cur_name, is_val)?;
                     frames.push(TermFrame::Record {
                         is_val,
                         total,
@@ -941,6 +962,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
                 TermFrame::Unary(_) => unreachable!(),
                 TermFrame::Proj => {
                     let field = r.read_str().map_err(ObjError::WireDecode)?;
+                    validate_wire_field_name(&field, false)?;
                     Term::Proj {
                         expr: Box::new(completed),
                         field,
@@ -1090,6 +1112,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
                     fields.push((cur_name, completed));
                     if fields.len() < total {
                         let next_name = r.read_str().map_err(ObjError::WireDecode)?;
+                        validate_wire_field_name(&next_name, is_val)?;
                         frames.push(TermFrame::Record {
                             is_val,
                             total,
@@ -1197,6 +1220,11 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
                             let ctor_idx =
                                 decode_ctor_idx(r.read_u32().map_err(ObjError::WireDecode)?);
                             let field_count = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                            if field_count > MAX_MATCH_ARM_FIELDS {
+                                return Err(ObjError::ResourceLimitExceeded(format!(
+                                    "MatchArm.field_count {field_count} exceeds {MAX_MATCH_ARM_FIELDS}"
+                                )));
+                            }
                             frames.push(TermFrame::Match {
                                 scrutinee: Some(scrut),
                                 ret_ty: Some(completed),
@@ -1218,6 +1246,11 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
                             let next_ctor =
                                 decode_ctor_idx(r.read_u32().map_err(ObjError::WireDecode)?);
                             let next_fc = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                            if next_fc > MAX_MATCH_ARM_FIELDS {
+                                return Err(ObjError::ResourceLimitExceeded(format!(
+                                    "MatchArm.field_count {next_fc} exceeds {MAX_MATCH_ARM_FIELDS}"
+                                )));
+                            }
                             frames.push(TermFrame::Match {
                                 scrutinee: Some(scrut),
                                 ret_ty: Some(rty),
