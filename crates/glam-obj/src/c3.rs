@@ -91,6 +91,8 @@ pub const MAX_C3_MRO_LEN: usize = 4_096;
 pub const MAX_C3_TOTAL_RULES: usize = 262_144;
 /// Maximum cumulative `c3_merge` sequence cells across one C3 linearization (`R11-S2-04`).
 pub const MAX_C3_MERGE_CELLS: usize = 262_144;
+/// Maximum cumulative `PathMap::try_compose_metered` work units per C3 linearization (`R13-S2-02`).
+pub const MAX_C3_COMPOSE_WORK: usize = 524_288;
 
 /// Linearize `root` (with `EdgeMap::identity()`) via iterative C3 using static parent edges
 /// (`O(1)` Rust call stack even for `MAX_C3_MRO_LEN = 4_096` linear parent chains, `R8-S2-04`)
@@ -148,6 +150,7 @@ pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, O
     let mut visiting: HashSet<SpecHash> = HashSet::new();
     let mut visited_budget: usize = 0;
     let mut merge_cells_budget: usize = 0;
+    let mut compose_work_budget: usize = MAX_C3_COMPOSE_WORK;
     let mut stack: Vec<Frame> = vec![Frame::Enter(root_id)];
 
     while let Some(frame) = stack.pop() {
@@ -177,7 +180,7 @@ pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, O
                         ParentEdge::Static { spec, edge_map } => {
                             let composed_em = intern[node_id as usize]
                                 .edge_map
-                                .try_compose(edge_map)
+                                .try_compose_metered(edge_map, &mut compose_work_budget)
                                 .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
                             let ms = MappedSpec {
                                 spec: spec.clone(),

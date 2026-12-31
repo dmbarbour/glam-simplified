@@ -434,7 +434,7 @@ fn needs_synthesis(
     false
 }
 
-fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer]) -> Term {
+pub(crate) fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer]) -> Term {
     fn repl(term: &Term, target: &str, depth: usize) -> Term {
         if matches!(term, Term::Let { .. }) {
             let mut frames = Vec::new();
@@ -732,7 +732,24 @@ fn build_synth_env(
             ));
         }
     }
-    let _ = env.register_inductive_group(group);
+    // Register inductives by topological SCC so an indexed/invalid SCC NEVER rolls back
+    // earlier valid SCCs (e.g. `Tag` stays registered before `Indexed` or `Wrap`, `R13-S2-06`).
+    let sccs = partition_inductives_by_scc(&group, &env);
+    for scc in sccs {
+        let scc_items: Vec<IndGroupItem> = scc.iter().map(|&i| group[i].clone()).collect();
+        if env.register_inductive_group(scc_items).is_err() {
+            for &i in &scc {
+                let (n, ps, _, m) = &group[i];
+                if env
+                    .register_inductive_group(vec![(n.clone(), ps.clone(), Vec::new(), *m)])
+                    .is_err()
+                {
+                    let _ =
+                        env.register_inductive_group(vec![(n.clone(), Vec::new(), Vec::new(), *m)]);
+                }
+            }
+        }
+    }
     env
 }
 

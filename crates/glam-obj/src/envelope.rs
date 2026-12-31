@@ -122,23 +122,34 @@ fn validate_wire_global(s: &str) -> Result<(), ObjError> {
         }
     }
     if let Some(rest) = s.strip_prefix("@bundle:") {
-        let Some((t_sym, i_full)) = rest.split_once('|') else {
+        let Some((t_sym, i_sym)) = rest.split_once('|') else {
             return Err(ObjError::EnvelopeDecode(format!(
                 "malformed @bundle sentinel in wire envelope: '{s}'"
             )));
         };
-        let i_sym = i_full.split_once('#').map_or(i_full, |(b, _)| b);
-        if !matches!(
-            crate::path::parse_slot_symbol(t_sym),
-            Some(crate::path::GlobalSlotRef::Final { .. })
-        ) || !matches!(
-            crate::path::parse_slot_symbol(i_sym),
-            Some(crate::path::GlobalSlotRef::Final { .. })
-        ) {
+        if i_sym.contains('#')
+            || !matches!(
+                crate::path::parse_slot_symbol(t_sym),
+                Some(crate::path::GlobalSlotRef::Final { .. })
+            )
+            || !matches!(
+                crate::path::parse_slot_symbol(i_sym),
+                Some(crate::path::GlobalSlotRef::Final { .. })
+            )
+        {
             return Err(ObjError::EnvelopeDecode(format!(
                 "malformed or empty @bundle target in wire envelope: '{s}'"
             )));
         }
+        return Ok(());
+    }
+    if s == "@infer" || s == "@auto" {
+        return Ok(());
+    }
+    if crate::path::parse_slot_symbol(s).is_none() {
+        return Err(ObjError::EnvelopeDecode(format!(
+            "invalid or malformed Global symbol in wire envelope: '{s}'"
+        )));
     }
     Ok(())
 }
