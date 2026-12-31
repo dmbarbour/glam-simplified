@@ -2926,7 +2926,7 @@ fn infer_match_scrut_data(
                 } else {
                     name.trim_start_matches('^')
                 };
-                if lookup.data.contains_key(key) {
+                if key.starts_with('{') || lookup.data.contains_key(key) {
                     return Some((key.to_string(), args.clone(), is_borrowed));
                 }
                 return None;
@@ -2944,11 +2944,17 @@ fn build_print_env_and_data(
     for (p, slot) in &obj.slots {
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
+                crate::infer::register_used_synthetic_records(&mut env, contract);
                 env.insert_opaque(GlobalKey::slot(p.env_symbol()), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
             } => {
+                crate::infer::register_used_synthetic_records(&mut env, contract);
+                for l in layers {
+                    crate::infer::register_used_synthetic_records(&mut env, &l.contract);
+                    crate::infer::register_used_synthetic_records(&mut env, &l.term);
+                }
                 if crate::infer::is_type_alias_contract(contract) {
                     let body = crate::resolve::elaborate_layers(p, layers);
                     env.insert_transparent(
@@ -2972,7 +2978,21 @@ fn build_print_env_and_data(
                     }
                 }
             }
-            _ => {}
+            ResolvedSlot::DataDecl { params, ctors, .. } => {
+                for (_, pty) in params {
+                    crate::infer::register_used_synthetic_records(&mut env, pty);
+                }
+                for c in ctors {
+                    for (_, fty) in &c.fields {
+                        crate::infer::register_used_synthetic_records(&mut env, fty);
+                    }
+                }
+            }
+            ResolvedSlot::StructDecl { fields, .. } => {
+                for (_, fty) in fields {
+                    crate::infer::register_used_synthetic_records(&mut env, fty);
+                }
+            }
         }
     }
     let has_nominal_struct = obj.slots.values().any(|s| {
@@ -3398,53 +3418,6 @@ fn fmt_term(
                 );
             }
             out.push(')');
-        }
-        Term::RecordTy(fields) => {
-            out.push_str("(:Record");
-            for (k, v) in fields {
-                out.push_str(&format!(" ({k} "));
-                fmt_term(
-                    v,
-                    locals,
-                    impl_deps,
-                    prior_impl_deps,
-                    known_slots,
-                    known_data,
-                    out,
-                );
-                out.push(')');
-            }
-            out.push(')');
-        }
-        Term::RecordVal(fields) => {
-            out.push_str("(:record");
-            for (k, v) in fields {
-                out.push_str(&format!(" ({k} "));
-                fmt_term(
-                    v,
-                    locals,
-                    impl_deps,
-                    prior_impl_deps,
-                    known_slots,
-                    known_data,
-                    out,
-                );
-                out.push(')');
-            }
-            out.push(')');
-        }
-        Term::Proj { expr, field } => {
-            out.push_str("(:proj ");
-            fmt_term(
-                expr,
-                locals,
-                impl_deps,
-                prior_impl_deps,
-                known_slots,
-                known_data,
-                out,
-            );
-            out.push_str(&format!(" {field})"));
         }
         Term::ArrayTy { len, elem_ty } => {
             out.push_str("(:Array ");
@@ -4055,6 +4028,26 @@ fn fmt_data_ty(
     known_data: &PrintLookup<'_>,
     out: &mut String,
 ) {
+    if let Some(parsed) = crate::infer::parse_canonical_record_data_name(name)
+        && parsed.len() == args.len()
+    {
+        out.push_str("(:Record");
+        for ((k, _), a) in parsed.iter().zip(args.iter()) {
+            out.push_str(&format!(" ({k} "));
+            fmt_term(
+                a,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push(')');
+        }
+        out.push(')');
+        return;
+    }
     let sp = SlotPath::from_dotted(name);
     let disp = format_schema_name(name, known_slots, known_data);
     let unfold = impl_deps.contains(&sp);
@@ -4098,6 +4091,27 @@ fn fmt_ctor(
     known_data: &PrintLookup<'_>,
     out: &mut String,
 ) {
+    if ctor_idx == 0
+        && let Some(parsed) = crate::infer::parse_canonical_record_data_name(data_name)
+        && parsed.len() == fields.len()
+    {
+        out.push_str("(:record");
+        for ((k, _), f) in parsed.iter().zip(fields.iter()) {
+            out.push_str(&format!(" ({k} "));
+            fmt_term(
+                f,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push(')');
+        }
+        out.push(')');
+        return;
+    }
     let lookup_key = if data_name == "." {
         known_data.own_schema.unwrap_or(".")
     } else {
@@ -4176,7 +4190,7 @@ fn fmt_match(
                 } else {
                     data_name.trim_start_matches('^')
                 };
-                known_data.data.contains_key(key).then(|| key.to_string())
+                (key.starts_with('{') || known_data.data.contains_key(key)).then(|| key.to_string())
             }
             Term::Var(idx) => locals
                 .len()
@@ -4195,12 +4209,35 @@ fn fmt_match(
                         } else {
                             name.trim_start_matches('^')
                         };
-                        known_data.data.contains_key(key).then(|| key.to_string())
+                        (key.starts_with('{') || known_data.data.contains_key(key))
+                            .then(|| key.to_string())
                     }
                     _ => None,
                 }),
             _ => None,
         });
+    if let Some(ref rec_name) = scrut_data_hint
+        && let Some(parsed) = crate::infer::parse_canonical_record_data_name(rec_name)
+        && arms.len() == 1
+        && arms[0].ctor_idx == 0
+        && arms[0].field_count == parsed.len()
+        && let Term::Var(v) = arms[0].body
+        && v < arms[0].field_count
+    {
+        let idx = arms[0].field_count - 1 - v;
+        out.push_str("(:proj ");
+        fmt_term(
+            scrutinee,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        out.push_str(&format!(" {})", parsed[idx].0));
+        return;
+    }
     let inferred_data: String = scrut_data_hint
         .or_else(|| {
             known_data

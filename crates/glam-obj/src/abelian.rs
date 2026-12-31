@@ -1127,10 +1127,10 @@ pub fn prove_int_abelian_eq(
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    RecordField(usize),
     CtorTypeArg(usize),
     CtorField(usize),
     DataArg(usize),
+    MatchScrut,
     ArrayLen,
     ArrayElem,
     PairFst,
@@ -1141,7 +1141,6 @@ enum Step {
     AppFun,
     AppArg,
     PrimArg(usize),
-    ProjExpr,
     LazyInner,
     ForceInner,
     IfCond,
@@ -1249,52 +1248,6 @@ fn collect_int_rewrites(
         return Some(wa);
     }
     match (&wa, &wb) {
-        (Term::RecordVal(f1), Term::RecordVal(f2)) if f1.len() == f2.len() => {
-            let mut new_fs = Vec::with_capacity(f1.len());
-            for (i, ((k1, v1), (k2, v2))) in f1.iter().zip(f2.iter()).enumerate() {
-                if k1 != k2 {
-                    return None;
-                }
-                path.push(Step::RecordField(i));
-                let nv = collect_int_rewrites(
-                    env,
-                    outer_locals,
-                    cur_locals,
-                    v1,
-                    v2,
-                    path,
-                    binder_depth,
-                    depth - 1,
-                    out,
-                );
-                path.pop();
-                new_fs.push((k1.clone(), nv?));
-            }
-            Some(Term::RecordVal(new_fs))
-        }
-        (Term::RecordTy(f1), Term::RecordTy(f2)) if f1.len() == f2.len() => {
-            let mut new_fs = Vec::with_capacity(f1.len());
-            for (i, ((k1, v1), (k2, v2))) in f1.iter().zip(f2.iter()).enumerate() {
-                if k1 != k2 {
-                    return None;
-                }
-                path.push(Step::RecordField(i));
-                let nv = collect_int_rewrites(
-                    env,
-                    outer_locals,
-                    cur_locals,
-                    v1,
-                    v2,
-                    path,
-                    binder_depth,
-                    depth - 1,
-                    out,
-                );
-                path.pop();
-                new_fs.push((k1.clone(), nv?));
-            }
-            Some(Term::RecordTy(new_fs))
-        }
         (
             Term::Ctor {
                 data_name: n1,
@@ -1567,29 +1520,35 @@ fn collect_int_rewrites(
             Some(Term::prim(*o1, na))
         }
         (
-            Term::Proj {
-                expr: e1,
-                field: f1,
+            Term::Match {
+                scrutinee: s1,
+                ret_ty: r1,
+                arms: a1,
             },
-            Term::Proj {
-                expr: e2,
-                field: f2,
+            Term::Match {
+                scrutinee: s2,
+                ret_ty: r2,
+                arms: a2,
             },
-        ) if f1 == f2 => {
-            path.push(Step::ProjExpr);
-            let ne = collect_int_rewrites(
+        ) if r1 == r2 && a1 == a2 => {
+            path.push(Step::MatchScrut);
+            let ns = collect_int_rewrites(
                 env,
                 outer_locals,
                 cur_locals,
-                e1,
-                e2,
+                s1,
+                s2,
                 path,
                 binder_depth,
                 depth - 1,
                 out,
             );
             path.pop();
-            Some(Term::proj(ne?, f1.clone()))
+            Some(Term::Match {
+                scrutinee: Box::new(ns?),
+                ret_ty: r1.clone(),
+                arms: a1.clone(),
+            })
         }
         (Term::LazyVal(x), Term::LazyVal(y)) => {
             path.push(Step::LazyInner);
@@ -1779,9 +1738,6 @@ fn replace_at_path(term: &Term, path: &[Step], replacement: Term) -> Term {
     };
     let mut out = term.clone();
     match (first, &mut out) {
-        (Step::RecordField(i), Term::RecordVal(fs) | Term::RecordTy(fs)) => {
-            fs[*i].1 = replace_at_path(&fs[*i].1, rest, replacement);
-        }
         (Step::CtorTypeArg(i), Term::Ctor { type_args, .. }) => {
             type_args[*i] = replace_at_path(&type_args[*i], rest, replacement);
         }
@@ -1821,8 +1777,8 @@ fn replace_at_path(term: &Term, path: &[Step], replacement: Term) -> Term {
         (Step::PrimArg(i), Term::PrimOp { args, .. }) => {
             args[*i] = replace_at_path(&args[*i], rest, replacement);
         }
-        (Step::ProjExpr, Term::Proj { expr, .. }) => {
-            **expr = replace_at_path(expr, rest, replacement);
+        (Step::MatchScrut, Term::Match { scrutinee, .. }) => {
+            **scrutinee = replace_at_path(scrutinee, rest, replacement);
         }
         (Step::LazyInner, Term::LazyVal(x) | Term::LazyTy(x)) => {
             **x = replace_at_path(x, rest, replacement);

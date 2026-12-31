@@ -758,36 +758,6 @@ fn fmt_term_brief_inner(
                 let _ = push_capped(out, ")", max_len, truncated);
             }
         }
-        Term::RecordTy(fields) => {
-            if push_capped(out, "{ ", max_len, truncated) {
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 && !push_capped(out, ", ", max_len, truncated) {
-                        return;
-                    }
-                    if push_capped(out, &format!("{k}: "), max_len, truncated) {
-                        fmt_term_brief_inner(v, next, max_depth, max_len, out, truncated);
-                    }
-                }
-                let _ = push_capped(out, " }", max_len, truncated);
-            }
-        }
-        Term::RecordVal(fields) => {
-            if push_capped(out, "{ ", max_len, truncated) {
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 && !push_capped(out, ", ", max_len, truncated) {
-                        return;
-                    }
-                    if push_capped(out, &format!("{k} = "), max_len, truncated) {
-                        fmt_term_brief_inner(v, next, max_depth, max_len, out, truncated);
-                    }
-                }
-                let _ = push_capped(out, " }", max_len, truncated);
-            }
-        }
-        Term::Proj { expr, field } => {
-            fmt_term_brief_inner(expr, next, max_depth, max_len, out, truncated);
-            let _ = push_capped(out, &format!(".{field}"), max_len, truncated);
-        }
         Term::ArrayTy { len, elem_ty } => {
             if push_capped(out, "Array ", max_len, truncated) {
                 fmt_term_brief_inner(len, next, max_depth, max_len, out, truncated);

@@ -225,12 +225,6 @@ pub enum Term {
         op: PrimOp,
         args: Vec<Term>,
     },
-    RecordTy(Vec<(String, Term)>),
-    RecordVal(Vec<(String, Term)>),
-    Proj {
-        expr: Box<Term>,
-        field: String,
-    },
     ArrayTy {
         len: Box<Term>,
         elem_ty: Box<Term>,
@@ -400,9 +394,6 @@ impl core::fmt::Debug for Term {
                                 LetPair { .. } => f.write_str("LetPair(")?,
                                 If { .. } => f.write_str("If(")?,
                                 PrimOp { op, .. } => write!(f, "PrimOp({op:?}, ")?,
-                                RecordTy(_) => f.write_str("RecordTy(")?,
-                                RecordVal(_) => f.write_str("RecordVal(")?,
-                                Proj { field, .. } => write!(f, "Proj({field:?}, ")?,
                                 ArrayTy { .. } => f.write_str("ArrayTy(")?,
                                 LazyTy(_) => f.write_str("LazyTy(")?,
                                 LazyVal(_) => f.write_str("LazyVal(")?,
@@ -588,12 +579,6 @@ impl Term {
     pub fn prim(op: PrimOp, args: Vec<Term>) -> Term {
         Term::PrimOp { op, args }
     }
-    pub fn proj(e: Term, f: impl Into<String>) -> Term {
-        Term::Proj {
-            expr: e.into(),
-            field: f.into(),
-        }
-    }
     pub fn array_ty(l: Term, e: Term) -> Term {
         Term::ArrayTy {
             len: l.into(),
@@ -654,12 +639,6 @@ impl Term {
         fn mv<'a>(f: &mut impl FnMut(usize, &'a Term) -> Term, ts: &'a [Term]) -> Vec<Term> {
             ts.iter().map(|a| f(0, a)).collect()
         }
-        fn mf<'a>(
-            f: &mut impl FnMut(usize, &'a Term) -> Term,
-            fs: &'a [(String, Term)],
-        ) -> Vec<(String, Term)> {
-            fs.iter().map(|(k, v)| (k.clone(), f(0, v))).collect()
-        }
         match self {
             Pi {
                 mult: m,
@@ -700,9 +679,6 @@ impl Term {
                 else_br: f(0, e).into(),
             },
             PrimOp { op, args } => Self::prim(*op, mv(f, args)),
-            RecordTy(fs) => RecordTy(mf(f, fs)),
-            RecordVal(fs) => RecordVal(mf(f, fs)),
-            Proj { expr, field } => Self::proj(f(0, expr), field.clone()),
             ArrayTy { len, elem_ty } => Self::array_ty(f(0, len), f(0, elem_ty)),
             LazyTy(t) => Self::lazy_ty(f(0, t)),
             LazyVal(t) => Self::lazy_val(f(0, t)),
@@ -828,15 +804,8 @@ impl Term {
                 f(0, a)?;
                 f(2, b)
             }
-            Proj { expr: a, .. }
-            | LazyTy(a)
-            | LazyVal(a)
-            | Force(a)
-            | IsFlat(a)
-            | FlatProof(a)
-            | BorrowTy(a) => f(0, a),
+            LazyTy(a) | LazyVal(a) | Force(a) | IsFlat(a) | FlatProof(a) | BorrowTy(a) => f(0, a),
             PrimOp { args, .. } | DataTy { args, .. } => args.iter().try_for_each(|a| f(0, a)),
-            RecordTy(fs) | RecordVal(fs) => fs.iter().try_for_each(|(_, v)| f(0, v)),
             Ctor {
                 type_args, fields, ..
             } => type_args.iter().chain(fields).try_for_each(|a| f(0, a)),
@@ -892,10 +861,6 @@ impl Term {
             (PrimOp { op: o1, args: a1 }, PrimOp { op: o2, args: a2 }) => {
                 o1 == o2 && a1.len() == a2.len()
             }
-            (RecordTy(a), RecordTy(b)) | (RecordVal(a), RecordVal(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|((k1, _), (k2, _))| k1 == k2)
-            }
-            (Proj { field: a, .. }, Proj { field: b, .. }) => a == b,
             (DataTy { name: n1, args: a1 }, DataTy { name: n2, args: a2 }) => {
                 n1 == n2 && a1.len() == a2.len()
             }
@@ -990,15 +955,8 @@ impl Term {
                 take(b);
                 take(c);
             }
-            Proj { expr: a, .. }
-            | LazyTy(a)
-            | LazyVal(a)
-            | Force(a)
-            | IsFlat(a)
-            | FlatProof(a)
-            | BorrowTy(a) => take(a),
+            LazyTy(a) | LazyVal(a) | Force(a) | IsFlat(a) | FlatProof(a) | BorrowTy(a) => take(a),
             PrimOp { args, .. } | DataTy { args, .. } => out.append(args),
-            RecordTy(fs) | RecordVal(fs) => out.extend(fs.drain(..).map(|(_, v)| v)),
             Ctor {
                 type_args, fields, ..
             } => {
@@ -1072,14 +1030,12 @@ impl Term {
         use Term::*;
         enum Enc<'a> {
             T(&'a Term),
-            S(&'a str),
             U(usize),
         }
         let mut stack: Vec<Enc<'_>> = vec![Enc::T(self)];
         let mut tmp: Vec<&Term> = Vec::new();
         while let Some(item) = stack.pop() {
             match item {
-                Enc::S(s) => _ = h.write_str(s),
                 Enc::U(n) => _ = h.write_usize(n),
                 Enc::T(cur) => match cur {
                     Sort(s) => match s {
@@ -1113,17 +1069,6 @@ impl Term {
                         op.encode(h);
                         h.write_usize(args.len());
                         stack.extend(args.iter().rev().map(Enc::T));
-                    }
-                    RecordTy(fs) | RecordVal(fs) => {
-                        h.write_u8(if matches!(cur, RecordTy(_)) { 25 } else { 26 })
-                            .write_usize(fs.len());
-                        for (k, v) in fs.iter().rev() {
-                            stack.extend([Enc::T(v), Enc::S(k)]);
-                        }
-                    }
-                    Proj { expr, field } => {
-                        h.write_u8(27);
-                        stack.extend([Enc::S(field), Enc::T(expr)]);
                     }
                     DataTy { name, args } => {
                         h.write_u8(34).write_str(name).write_usize(args.len());

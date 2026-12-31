@@ -1630,6 +1630,9 @@ pub fn obj_term_to_kernel(root: &ObjTerm, caller: &SlotPath) -> Result<Term, Obj
                 ObjTerm::NewStruct { .. }
                 | ObjTerm::WithStruct { .. }
                 | ObjTerm::MatchData { .. }
+                | ObjTerm::RecordTy(_)
+                | ObjTerm::RecordVal(_)
+                | ObjTerm::Proj { .. }
                 | ObjTerm::UsingPi { .. }
                 | ObjTerm::UsingLam { .. }
                 | ObjTerm::Bundle { .. }
@@ -1683,19 +1686,6 @@ pub fn obj_term_to_kernel(root: &ObjTerm, caller: &SlotPath) -> Result<Term, Obj
                             else_br: it.next().unwrap().into(),
                         },
                         ObjTerm::PrimOp { op, .. } => Term::prim(*op, it.collect()),
-                        ObjTerm::RecordTy(fs) => Term::RecordTy(
-                            fs.iter()
-                                .map(|(k, _)| (k.clone(), it.next().unwrap()))
-                                .collect(),
-                        ),
-                        ObjTerm::RecordVal(fs) => Term::RecordVal(
-                            fs.iter()
-                                .map(|(k, _)| (k.clone(), it.next().unwrap()))
-                                .collect(),
-                        ),
-                        ObjTerm::Proj { field, .. } => {
-                            Term::proj(it.next().unwrap(), field.clone())
-                        }
                         ObjTerm::ArrayTy { .. } => {
                             Term::array_ty(it.next().unwrap(), it.next().unwrap())
                         }
@@ -1865,19 +1855,6 @@ pub fn kernel_term_to_obj(root: &Term) -> ObjTerm {
                             else_br: it.next().unwrap().into(),
                         },
                         Term::PrimOp { op, .. } => ObjTerm::prim(*op, it.collect()),
-                        Term::RecordTy(fs) => ObjTerm::RecordTy(
-                            fs.iter()
-                                .map(|(k, _)| (k.clone(), it.next().unwrap()))
-                                .collect(),
-                        ),
-                        Term::RecordVal(fs) => ObjTerm::RecordVal(
-                            fs.iter()
-                                .map(|(k, _)| (k.clone(), it.next().unwrap()))
-                                .collect(),
-                        ),
-                        Term::Proj { field, .. } => {
-                            ObjTerm::proj(it.next().unwrap(), field.clone())
-                        }
                         Term::ArrayTy { .. } => {
                             ObjTerm::array_ty(it.next().unwrap(), it.next().unwrap())
                         }
@@ -1886,23 +1863,54 @@ pub fn kernel_term_to_obj(root: &Term) -> ObjTerm {
                         Term::Force(_) => ObjTerm::force(it.next().unwrap()),
                         Term::IsFlat(_) => ObjTerm::is_flat(it.next().unwrap()),
                         Term::FlatProof(_) => ObjTerm::flat_proof(it.next().unwrap()),
-                        Term::DataTy { name, .. } => ObjTerm::DataTy {
-                            data: SchemaRef::from_dotted(name),
-                            args: it.collect(),
-                        },
+                        Term::DataTy { name, .. } => {
+                            let args: Vec<ObjTerm> = it.collect();
+                            if let Some(parsed) =
+                                crate::infer::parse_canonical_record_data_name(name)
+                                && parsed.len() == args.len()
+                            {
+                                ObjTerm::RecordTy(
+                                    parsed
+                                        .into_iter()
+                                        .zip(args)
+                                        .map(|((k, _), a)| (k, a))
+                                        .collect(),
+                                )
+                            } else {
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::from_dotted(name),
+                                    args,
+                                }
+                            }
+                        }
                         Term::Ctor {
                             data_name,
                             ctor_idx,
                             type_args,
                             ..
                         } => {
-                            let ta = (0..type_args.len()).map(|_| it.next().unwrap()).collect();
-                            let fs = it.collect();
-                            ObjTerm::Ctor {
-                                data: SchemaRef::from_dotted(data_name),
-                                ctor: ObjCtorRef::ByIdx(*ctor_idx),
-                                type_args: ta,
-                                fields: fs,
+                            let ta: Vec<ObjTerm> =
+                                (0..type_args.len()).map(|_| it.next().unwrap()).collect();
+                            let fs: Vec<ObjTerm> = it.collect();
+                            if *ctor_idx == 0
+                                && let Some(parsed) =
+                                    crate::infer::parse_canonical_record_data_name(data_name)
+                                && parsed.len() == fs.len()
+                            {
+                                ObjTerm::RecordVal(
+                                    parsed
+                                        .into_iter()
+                                        .zip(fs)
+                                        .map(|((k, _), f)| (k, f))
+                                        .collect(),
+                                )
+                            } else {
+                                ObjTerm::Ctor {
+                                    data: SchemaRef::from_dotted(data_name),
+                                    ctor: ObjCtorRef::ByIdx(*ctor_idx),
+                                    type_args: ta,
+                                    fields: fs,
+                                }
                             }
                         }
                         Term::Match { arms, .. } => {

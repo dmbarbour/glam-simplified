@@ -748,13 +748,6 @@ pub(crate) fn drop_values_and_dirs(
     loop {
         if let Some(mut v) = vals.pop() {
             match &mut v {
-                Value::Record(arc) => {
-                    if let Some(fs) = Arc::get_mut(arc) {
-                        for (_, child) in fs.drain(..) {
-                            vals.push(child);
-                        }
-                    }
-                }
                 Value::Pair(arc) => {
                     if let Some((a, b)) = Arc::get_mut(arc) {
                         vals.push(std::mem::replace(a, Value::Erased));
