@@ -22,6 +22,8 @@ use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDel
 
 /// Hard recursion cap on untrusted wire AST decoding to prevent stack-overflow DoS (AUD-037).
 pub const MAX_WIRE_DEPTH: usize = 256;
+/// Hard cap on flat `Term::Let` continuation spines (supporting large `:let*` / `:seq` blocks, `R4-S2-10`).
+pub const MAX_LET_CHAIN: usize = 8192;
 /// Hard nesting cap on recursive `ClauseKind::Extend(SpecDelta)` decoding.
 pub const MAX_DELTA_DEPTH: usize = 32;
 
@@ -83,8 +85,12 @@ pub fn write_slot_path(w: &mut WireWriter, p: &SlotPath) {
 fn reject_root_sentinel(s: &str) -> Result<(), ObjError> {
     if s == "@root"
         || s.starts_with("@root.")
+        || s.starts_with("@root::")
         || s.contains(":@root.")
         || s.contains("|@root.")
+        || s.contains(":@root::")
+        || s.contains("|@root::")
+        || s.contains(":@root|")
         || s.ends_with(":@root")
         || s.ends_with("|@root")
     {
@@ -105,10 +111,10 @@ pub fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, ObjError> {
                 "SlotPath segment must be non-empty".into(),
             ));
         }
-        if seg == "@root" {
-            return Err(ObjError::EnvelopeDecode(
-                "reserved @root segment forbidden in wire SlotPath".into(),
-            ));
+        if seg.starts_with('@') {
+            return Err(ObjError::EnvelopeDecode(format!(
+                "reserved '@'-prefixed segment forbidden in wire SlotPath: '{seg}'"
+            )));
         }
         segs.push(seg);
     }
@@ -150,8 +156,17 @@ fn write_path_map(w: &mut WireWriter, pm: &PathMap) {
 fn read_path_map(r: &mut WireReader<'_>) -> Result<PathMap, ObjError> {
     let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
     let mut rules = BTreeMap::new();
+    let mut prev_lhs: Option<Vec<String>> = None;
     for _ in 0..len {
         let lhs = read_str_vec(r)?;
+        if let Some(prev) = &prev_lhs
+            && lhs <= *prev
+        {
+            return Err(ObjError::EnvelopeDecode(
+                "non-canonical PathMap: rules must be strictly sorted with unique keys".into(),
+            ));
+        }
+        prev_lhs = Some(lhs.clone());
         let rhs = match r.read_u8().map_err(ObjError::WireDecode)? {
             0 => None,
             1 => Some(read_str_vec(r)?),
@@ -164,7 +179,14 @@ fn read_path_map(r: &mut WireReader<'_>) -> Result<PathMap, ObjError> {
         };
         rules.insert(lhs, rhs);
     }
-    PathMap::from_rules(rules).map_err(|s| ObjError::EnvelopeDecode(s.to_string()))
+    let raw_rules = rules.clone();
+    let pm = PathMap::from_rules(rules).map_err(|s| ObjError::EnvelopeDecode(s.to_string()))?;
+    if pm.rules != raw_rules {
+        return Err(ObjError::EnvelopeDecode(
+            "non-canonical PathMap: contains redundant/unpruned rules".into(),
+        ));
+    }
+    Ok(pm)
 }
 
 fn write_edge_map(w: &mut WireWriter, em: &EdgeMap) {
@@ -187,6 +209,11 @@ fn read_edge_map(r: &mut WireReader<'_>) -> Result<EdgeMap, ObjError> {
         1 => {
             let defs = read_path_map(r)?;
             let refs = read_path_map(r)?;
+            if defs == refs {
+                return Err(ObjError::EnvelopeDecode(
+                    "non-canonical EdgeMap: Split with defs == refs must encode as Unified".into(),
+                ));
+            }
             Ok(EdgeMap::split(defs, refs))
         }
         b => Err(ObjError::WireDecode(HashError::InvalidWireTag(
@@ -384,256 +411,279 @@ fn read_prim_op(r: &mut WireReader<'_>) -> Result<PrimOp, ObjError> {
     })
 }
 
-pub fn write_term(w: &mut WireWriter, t: &Term) {
-    match t {
-        Term::Type(u) => {
-            w.write_u8(0).write_u32(*u);
-        }
-        Term::Prop => {
-            w.write_u8(1);
-        }
-        Term::Var(i) => {
-            w.write_u8(2).write_u32(*i as u32);
-        }
-        Term::Global(s) => {
-            w.write_u8(3).write_str(s);
-        }
-        Term::Pi {
-            mult,
-            param_ty,
-            body_ty,
-        } => {
-            w.write_u8(4);
-            write_usage(w, *mult);
-            write_term(w, param_ty);
-            write_term(w, body_ty);
-        }
-        Term::Lam {
-            mult,
-            param_ty,
-            body,
-        } => {
-            w.write_u8(5);
-            write_usage(w, *mult);
-            write_term(w, param_ty);
-            write_term(w, body);
-        }
-        Term::App { fun, arg } => {
-            w.write_u8(6);
-            write_term(w, fun);
-            write_term(w, arg);
-        }
-        Term::Let {
-            mult,
-            ty,
-            val,
-            body,
-        } => {
-            w.write_u8(7);
-            write_usage(w, *mult);
-            write_term(w, ty);
-            write_term(w, val);
-            write_term(w, body);
-        }
-        Term::Sigma {
-            fst_mult,
-            fst_ty,
-            snd_ty,
-        } => {
-            w.write_u8(8);
-            write_usage(w, *fst_mult);
-            write_term(w, fst_ty);
-            write_term(w, snd_ty);
-        }
-        Term::Pair {
-            fst_mult,
-            fst,
-            snd,
-            sigma_ty,
-        } => {
-            w.write_u8(9);
-            write_usage(w, *fst_mult);
-            write_term(w, fst);
-            write_term(w, snd);
-            write_term(w, sigma_ty);
-        }
-        Term::LetPair { pair, body } => {
-            w.write_u8(10);
-            write_term(w, pair);
-            write_term(w, body);
-        }
-        Term::UnitTy => {
-            w.write_u8(11);
-        }
-        Term::UnitVal => {
-            w.write_u8(12);
-        }
-        Term::BoolTy => {
-            w.write_u8(13);
-        }
-        Term::BoolVal(b) => {
-            w.write_u8(14).write_bool(*b);
-        }
-        Term::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            w.write_u8(15);
-            write_term(w, cond);
-            write_term(w, then_br);
-            write_term(w, else_br);
-        }
-        Term::IntTy(k) => {
-            w.write_u8(16);
-            write_int_kind(w, *k);
-        }
-        Term::IntVal(k, n) => {
-            w.write_u8(17);
-            write_int_kind(w, *k);
-            w.write_u64(*n);
-        }
-        Term::Eq { ty, lhs, rhs } => {
-            w.write_u8(18);
-            write_term(w, ty);
-            write_term(w, lhs);
-            write_term(w, rhs);
-        }
-        Term::Refl { ty, val } => {
-            w.write_u8(19);
-            write_term(w, ty);
-            write_term(w, val);
-        }
-        Term::StrTy => {
-            w.write_u8(20);
-        }
-        Term::StrVal(s) => {
-            w.write_u8(21).write_str(s);
-        }
-        Term::BytesTy => {
-            w.write_u8(22);
-        }
-        Term::BytesVal(b) => {
-            w.write_u8(23).write_u32(b.len() as u32);
-            w.write_raw(b);
-        }
-        Term::PrimOp { op, args } => {
-            w.write_u8(24);
-            write_prim_op(w, *op);
-            w.write_u32(args.len() as u32);
-            for a in args {
-                write_term(w, a);
+/// Iteratively encode a `Term` into `WireWriter` (`O(1)` Rust call stack for arbitrarily
+/// deep `:let*` / `:seq` spines, `R4-S2-10`).
+pub fn write_term(w: &mut WireWriter, root: &Term) {
+    enum WriteItem<'a> {
+        Term(&'a Term),
+        Str(&'a str),
+        U32(u32),
+        MatchArm(&'a MatchArm),
+    }
+
+    let mut stack = vec![WriteItem::Term(root)];
+    while let Some(item) = stack.pop() {
+        match item {
+            WriteItem::Str(s) => {
+                w.write_str(s);
             }
-        }
-        Term::RecordTy(fields) => {
-            w.write_u8(25).write_u32(fields.len() as u32);
-            for (k, v) in fields {
-                w.write_str(k);
-                write_term(w, v);
+            WriteItem::U32(n) => {
+                w.write_u32(n);
             }
-        }
-        Term::RecordVal(fields) => {
-            w.write_u8(26).write_u32(fields.len() as u32);
-            for (k, v) in fields {
-                w.write_str(k);
-                write_term(w, v);
-            }
-        }
-        Term::Proj { expr, field } => {
-            w.write_u8(27);
-            write_term(w, expr);
-            w.write_str(field);
-        }
-        Term::ArrayTy { len, elem_ty } => {
-            w.write_u8(28);
-            write_term(w, len);
-            write_term(w, elem_ty);
-        }
-        Term::LazyTy(inner) => {
-            w.write_u8(29);
-            write_term(w, inner);
-        }
-        Term::LazyVal(inner) => {
-            w.write_u8(30);
-            write_term(w, inner);
-        }
-        Term::Force(expr) => {
-            w.write_u8(31);
-            write_term(w, expr);
-        }
-        Term::IsFlat(ty) => {
-            w.write_u8(32);
-            write_term(w, ty);
-        }
-        Term::FlatProof(ty) => {
-            w.write_u8(33);
-            write_term(w, ty);
-        }
-        Term::DataTy { name, args } => {
-            w.write_u8(34).write_str(name).write_u32(args.len() as u32);
-            for a in args {
-                write_term(w, a);
-            }
-        }
-        Term::Ctor {
-            data_name,
-            ctor_idx,
-            type_args,
-            fields,
-        } => {
-            w.write_u8(35)
-                .write_str(data_name)
-                .write_u32(encode_ctor_idx(*ctor_idx))
-                .write_u32(type_args.len() as u32);
-            for a in type_args {
-                write_term(w, a);
-            }
-            w.write_u32(fields.len() as u32);
-            for f in fields {
-                write_term(w, f);
-            }
-        }
-        Term::Match {
-            scrutinee,
-            ret_ty,
-            arms,
-        } => {
-            w.write_u8(36);
-            write_term(w, scrutinee);
-            write_term(w, ret_ty);
-            w.write_u32(arms.len() as u32);
-            for arm in arms {
+            WriteItem::MatchArm(arm) => {
                 w.write_u32(encode_ctor_idx(arm.ctor_idx))
                     .write_u32(arm.field_count as u32);
-                write_term(w, &arm.body);
+                stack.push(WriteItem::Term(&arm.body));
             }
-        }
-        Term::Rec {
-            mult,
-            arg_ty,
-            ret_ty,
-            body,
-        } => {
-            w.write_u8(37);
-            write_usage(w, *mult);
-            write_term(w, arg_ty);
-            write_term(w, ret_ty);
-            write_term(w, body);
-        }
-        Term::BorrowTy(inner) => {
-            w.write_u8(38);
-            write_term(w, inner);
-        }
-        Term::Borrow { target, obs, cont } => {
-            w.write_u8(39);
-            write_term(w, target);
-            write_term(w, obs);
-            write_term(w, cont);
-        }
-        Term::TryAlt { primary, fallback } => {
-            w.write_u8(40);
-            write_term(w, primary);
-            write_term(w, fallback);
+            WriteItem::Term(t) => match t {
+                Term::Type(u) => {
+                    w.write_u8(0).write_u32(*u);
+                }
+                Term::Prop => {
+                    w.write_u8(1);
+                }
+                Term::Var(i) => {
+                    w.write_u8(2).write_u32(*i as u32);
+                }
+                Term::Global(s) => {
+                    w.write_u8(3).write_str(s);
+                }
+                Term::Pi {
+                    mult,
+                    param_ty,
+                    body_ty,
+                } => {
+                    w.write_u8(4);
+                    write_usage(w, *mult);
+                    stack.push(WriteItem::Term(body_ty));
+                    stack.push(WriteItem::Term(param_ty));
+                }
+                Term::Lam {
+                    mult,
+                    param_ty,
+                    body,
+                } => {
+                    w.write_u8(5);
+                    write_usage(w, *mult);
+                    stack.push(WriteItem::Term(body));
+                    stack.push(WriteItem::Term(param_ty));
+                }
+                Term::App { fun, arg } => {
+                    w.write_u8(6);
+                    stack.push(WriteItem::Term(arg));
+                    stack.push(WriteItem::Term(fun));
+                }
+                Term::Let {
+                    mult,
+                    ty,
+                    val,
+                    body,
+                } => {
+                    w.write_u8(7);
+                    write_usage(w, *mult);
+                    stack.push(WriteItem::Term(body));
+                    stack.push(WriteItem::Term(val));
+                    stack.push(WriteItem::Term(ty));
+                }
+                Term::Sigma {
+                    fst_mult,
+                    fst_ty,
+                    snd_ty,
+                } => {
+                    w.write_u8(8);
+                    write_usage(w, *fst_mult);
+                    stack.push(WriteItem::Term(snd_ty));
+                    stack.push(WriteItem::Term(fst_ty));
+                }
+                Term::Pair {
+                    fst_mult,
+                    fst,
+                    snd,
+                    sigma_ty,
+                } => {
+                    w.write_u8(9);
+                    write_usage(w, *fst_mult);
+                    stack.push(WriteItem::Term(sigma_ty));
+                    stack.push(WriteItem::Term(snd));
+                    stack.push(WriteItem::Term(fst));
+                }
+                Term::LetPair { pair, body } => {
+                    w.write_u8(10);
+                    stack.push(WriteItem::Term(body));
+                    stack.push(WriteItem::Term(pair));
+                }
+                Term::UnitTy => {
+                    w.write_u8(11);
+                }
+                Term::UnitVal => {
+                    w.write_u8(12);
+                }
+                Term::BoolTy => {
+                    w.write_u8(13);
+                }
+                Term::BoolVal(b) => {
+                    w.write_u8(14).write_bool(*b);
+                }
+                Term::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    w.write_u8(15);
+                    stack.push(WriteItem::Term(else_br));
+                    stack.push(WriteItem::Term(then_br));
+                    stack.push(WriteItem::Term(cond));
+                }
+                Term::IntTy(k) => {
+                    w.write_u8(16);
+                    write_int_kind(w, *k);
+                }
+                Term::IntVal(k, n) => {
+                    w.write_u8(17);
+                    write_int_kind(w, *k);
+                    w.write_u64(k.normalize(*n));
+                }
+                Term::Eq { ty, lhs, rhs } => {
+                    w.write_u8(18);
+                    stack.push(WriteItem::Term(rhs));
+                    stack.push(WriteItem::Term(lhs));
+                    stack.push(WriteItem::Term(ty));
+                }
+                Term::Refl { ty, val } => {
+                    w.write_u8(19);
+                    stack.push(WriteItem::Term(val));
+                    stack.push(WriteItem::Term(ty));
+                }
+                Term::StrTy => {
+                    w.write_u8(20);
+                }
+                Term::StrVal(s) => {
+                    w.write_u8(21).write_str(s);
+                }
+                Term::BytesTy => {
+                    w.write_u8(22);
+                }
+                Term::BytesVal(b) => {
+                    w.write_u8(23).write_u32(b.len() as u32);
+                    w.write_raw(b);
+                }
+                Term::PrimOp { op, args } => {
+                    w.write_u8(24);
+                    write_prim_op(w, *op);
+                    w.write_u32(args.len() as u32);
+                    for a in args.iter().rev() {
+                        stack.push(WriteItem::Term(a));
+                    }
+                }
+                Term::RecordTy(fields) => {
+                    w.write_u8(25).write_u32(fields.len() as u32);
+                    for (k, v) in fields.iter().rev() {
+                        stack.push(WriteItem::Term(v));
+                        stack.push(WriteItem::Str(k));
+                    }
+                }
+                Term::RecordVal(fields) => {
+                    w.write_u8(26).write_u32(fields.len() as u32);
+                    for (k, v) in fields.iter().rev() {
+                        stack.push(WriteItem::Term(v));
+                        stack.push(WriteItem::Str(k));
+                    }
+                }
+                Term::Proj { expr, field } => {
+                    w.write_u8(27);
+                    stack.push(WriteItem::Str(field));
+                    stack.push(WriteItem::Term(expr));
+                }
+                Term::ArrayTy { len, elem_ty } => {
+                    w.write_u8(28);
+                    stack.push(WriteItem::Term(elem_ty));
+                    stack.push(WriteItem::Term(len));
+                }
+                Term::LazyTy(inner) => {
+                    w.write_u8(29);
+                    stack.push(WriteItem::Term(inner));
+                }
+                Term::LazyVal(inner) => {
+                    w.write_u8(30);
+                    stack.push(WriteItem::Term(inner));
+                }
+                Term::Force(expr) => {
+                    w.write_u8(31);
+                    stack.push(WriteItem::Term(expr));
+                }
+                Term::IsFlat(ty) => {
+                    w.write_u8(32);
+                    stack.push(WriteItem::Term(ty));
+                }
+                Term::FlatProof(ty) => {
+                    w.write_u8(33);
+                    stack.push(WriteItem::Term(ty));
+                }
+                Term::DataTy { name, args } => {
+                    w.write_u8(34).write_str(name).write_u32(args.len() as u32);
+                    for a in args.iter().rev() {
+                        stack.push(WriteItem::Term(a));
+                    }
+                }
+                Term::Ctor {
+                    data_name,
+                    ctor_idx,
+                    type_args,
+                    fields,
+                } => {
+                    w.write_u8(35)
+                        .write_str(data_name)
+                        .write_u32(encode_ctor_idx(*ctor_idx))
+                        .write_u32(type_args.len() as u32);
+                    for f in fields.iter().rev() {
+                        stack.push(WriteItem::Term(f));
+                    }
+                    stack.push(WriteItem::U32(fields.len() as u32));
+                    for a in type_args.iter().rev() {
+                        stack.push(WriteItem::Term(a));
+                    }
+                }
+                Term::Match {
+                    scrutinee,
+                    ret_ty,
+                    arms,
+                } => {
+                    w.write_u8(36);
+                    for arm in arms.iter().rev() {
+                        stack.push(WriteItem::MatchArm(arm));
+                    }
+                    stack.push(WriteItem::U32(arms.len() as u32));
+                    stack.push(WriteItem::Term(ret_ty));
+                    stack.push(WriteItem::Term(scrutinee));
+                }
+                Term::Rec {
+                    mult,
+                    arg_ty,
+                    ret_ty,
+                    body,
+                } => {
+                    w.write_u8(37);
+                    write_usage(w, *mult);
+                    stack.push(WriteItem::Term(body));
+                    stack.push(WriteItem::Term(ret_ty));
+                    stack.push(WriteItem::Term(arg_ty));
+                }
+                Term::BorrowTy(inner) => {
+                    w.write_u8(38);
+                    stack.push(WriteItem::Term(inner));
+                }
+                Term::Borrow { target, obs, cont } => {
+                    w.write_u8(39);
+                    stack.push(WriteItem::Term(cont));
+                    stack.push(WriteItem::Term(obs));
+                    stack.push(WriteItem::Term(target));
+                }
+                Term::TryAlt { primary, fallback } => {
+                    w.write_u8(40);
+                    stack.push(WriteItem::Term(fallback));
+                    stack.push(WriteItem::Term(primary));
+                }
+            },
         }
     }
 }
@@ -685,13 +735,21 @@ enum TermFrame {
 }
 
 /// Iteratively decode a `Term` from `WireReader` using an explicit heap frame stack
-/// (`O(1)` call stack regardless of nesting, hard depth cap `MAX_WIRE_DEPTH`).
+/// (`O(1)` call stack regardless of nesting, hard depth cap `MAX_WIRE_DEPTH` for
+/// non-tail nesting and `MAX_LET_CHAIN` for flat `Term::Let` continuation spines).
 pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
     let mut frames: Vec<TermFrame> = Vec::new();
+    let mut let_tail_depth: usize = 0;
     'decode: loop {
-        if frames.len() >= MAX_WIRE_DEPTH {
+        let non_let_depth = frames.len() - let_tail_depth;
+        if non_let_depth >= MAX_WIRE_DEPTH {
             return Err(ObjError::WireDecode(HashError::MaxDepthExceeded(
                 MAX_WIRE_DEPTH,
+            )));
+        }
+        if let_tail_depth >= MAX_LET_CHAIN {
+            return Err(ObjError::WireDecode(HashError::MaxDepthExceeded(
+                MAX_LET_CHAIN,
             )));
         }
         let tag = r.read_u8().map_err(ObjError::WireDecode)?;
@@ -743,10 +801,16 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
                 continue 'decode;
             }
             16 => Term::IntTy(read_int_kind(r)?),
-            17 => Term::IntVal(
-                read_int_kind(r)?,
-                r.read_u64().map_err(ObjError::WireDecode)?,
-            ),
+            17 => {
+                let k = read_int_kind(r)?;
+                let raw = r.read_u64().map_err(ObjError::WireDecode)?;
+                if raw != k.normalize(raw) {
+                    return Err(ObjError::EnvelopeDecode(format!(
+                        "non-canonical IntVal({k}, {raw:#x}): high bits outside width must be zero"
+                    )));
+                }
+                Term::IntVal(k, raw)
+            }
             20 => Term::StrTy,
             21 => Term::StrVal(r.read_str().map_err(ObjError::WireDecode)?),
             22 => Term::BytesTy,
@@ -946,8 +1010,14 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
                     usage,
                     mut args,
                 } => {
+                    if tag == 7 && args.len() == 2 {
+                        let_tail_depth -= 1;
+                    }
                     args.push(completed);
                     if args.len() < 3 {
+                        if tag == 7 && args.len() == 2 {
+                            let_tail_depth += 1;
+                        }
                         frames.push(TermFrame::Ternary { tag, usage, args });
                         continue 'decode;
                     }

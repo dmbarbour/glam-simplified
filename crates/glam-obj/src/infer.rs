@@ -205,12 +205,58 @@ pub(crate) fn synthesize_object_implicits(
         }
     }
 
-    // Pass 2: Synthesize `:alias` bodies first (refreshing `base_env` so downstream slots see
-    // synthesized alias bodies, R3-S2-08), then synthesize non-alias term bodies with transparent
-    // `ReadDep::Impl` / `ReadDep::PriorImpl` unfolding!
-    let mut ordered_paths: Vec<SlotPath> = Vec::with_capacity(paths.len());
+    // Pass 2: Topologically sort `:alias` bodies first (alphabetical tie-breaking, `R4-S2-06`)
+    // refreshing `base_env` so downstream aliases and slots see synthesized alias bodies (`R3-S2-08`),
+    // then synthesize non-alias term bodies with transparent `ReadDep::Impl` / `ReadDep::PriorImpl` unfolding!
+    let mut alias_indeg: BTreeMap<SlotPath, usize> = BTreeMap::new();
+    let mut alias_rdeps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
     for p in &paths {
         if type_aliases.contains(p) {
+            alias_indeg.insert(p.clone(), 0);
+        }
+    }
+    for a in alias_indeg.keys().cloned().collect::<Vec<_>>() {
+        let mut refs = BTreeSet::new();
+        if let Some(pt) = lowered_terms.get(&a) {
+            collect_term_globals(&pt.contract, &mut refs);
+            for l in &pt.layers {
+                collect_term_globals(&l.contract, &mut refs);
+                collect_term_globals(&l.term, &mut refs);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for g in refs {
+            let dp = SlotPath::from_dotted(&g);
+            if dp != a && alias_indeg.contains_key(&dp) && seen.insert(dp.clone()) {
+                *alias_indeg.get_mut(&a).unwrap() += 1;
+                alias_rdeps.entry(dp).or_default().push(a.clone());
+            }
+        }
+    }
+    let mut ready_aliases: BTreeSet<SlotPath> = alias_indeg
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mut ordered_paths: Vec<SlotPath> = Vec::with_capacity(paths.len());
+    let mut emitted_aliases: BTreeSet<SlotPath> = BTreeSet::new();
+    while let Some(next) = ready_aliases.pop_first() {
+        emitted_aliases.insert(next.clone());
+        ordered_paths.push(next.clone());
+        if let Some(dependents) = alias_rdeps.get(&next) {
+            for dep in dependents {
+                if let Some(deg) = alias_indeg.get_mut(dep) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready_aliases.insert(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Append any remaining (cyclic) aliases alphabetically so Phase 6 rejects the cycle cleanly.
+    for p in &paths {
+        if type_aliases.contains(p) && !emitted_aliases.contains(p) {
             ordered_paths.push(p.clone());
         }
     }
@@ -411,17 +457,28 @@ fn build_synth_env(
             env.insert_opaque(p.to_dotted(), pt.contract.clone());
         }
     }
-    let mut pre_env = env.clone();
-    let mut pre_group = Vec::new();
-    for (p, info) in lowered_data {
-        pre_group.push((p.to_dotted(), info.params.clone(), Vec::new(), info.mode));
-    }
-    for (p, info) in lowered_structs {
-        if info.is_nominal() {
-            pre_group.push((p.to_dotted(), Vec::new(), Vec::new(), info.mode));
+    let has_nominal_struct = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
+    let pre_env = if has_nominal_struct {
+        let mut pe = env.clone();
+        let mut pre_group = Vec::new();
+        for (p, info) in lowered_data {
+            pre_group.push((
+                p.to_dotted(),
+                info.params.clone(),
+                info.ctors.clone(),
+                info.mode,
+            ));
         }
-    }
-    let _ = pre_env.register_inductive_group(pre_group);
+        for (p, info) in lowered_structs {
+            if info.is_nominal() {
+                pre_group.push((p.to_dotted(), Vec::new(), Vec::new(), info.mode));
+            }
+        }
+        let _ = pe.register_inductive_group(pre_group);
+        Some(pe)
+    } else {
+        None
+    };
 
     let mut group = Vec::new();
     for (p, info) in lowered_data {
@@ -434,11 +491,12 @@ fn build_synth_env(
     }
     for (p, info) in lowered_structs {
         if info.is_nominal() {
+            let pe = pre_env.as_ref().expect("has_nominal_struct");
             let cfields: Vec<(Usage, Term)> = info
                 .fields
                 .iter()
                 .map(|(_, fty)| {
-                    let u = if type_resource_mode(&pre_env, fty).is_substructural() {
+                    let u = if type_resource_mode(pe, fty).is_substructural() {
                         Usage::One
                     } else {
                         Usage::Many

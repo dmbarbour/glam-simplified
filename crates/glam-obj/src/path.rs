@@ -253,7 +253,8 @@ impl PathMap {
         pm
     }
 
-    /// Build from raw rules, validating the terminal-`""` well-formedness invariant and pruning.
+    /// Build from raw rules, validating the terminal-`""` well-formedness invariant,
+    /// forbidding reserved `@`-prefixed segments (`R4-S2-02`), and pruning.
     pub fn from_rules(
         rules: BTreeMap<Vec<String>, Option<Vec<String>>>,
     ) -> Result<Self, &'static str> {
@@ -261,11 +262,17 @@ impl PathMap {
             if !is_valid_key(lhs) {
                 return Err("PathMap LHS may contain empty segment only as terminal leaf marker");
             }
+            if has_reserved_segment(lhs) {
+                return Err("PathMap LHS may not contain reserved '@'-prefixed segments");
+            }
             if let Some(target) = rhs {
                 if !is_valid_key(target) {
                     return Err(
                         "PathMap RHS may contain empty segment only as terminal leaf marker",
                     );
+                }
+                if has_reserved_segment(target) {
+                    return Err("PathMap RHS may not contain reserved '@'-prefixed segments");
                 }
                 if is_leaf_key(lhs) != is_leaf_key(target) {
                     return Err(
@@ -284,10 +291,10 @@ impl PathMap {
         rhs: Option<impl IntoIterator<Item = impl Into<String>>>,
     ) -> Self {
         let l: Vec<String> = lhs.into_iter().map(Into::into).collect();
-        debug_assert!(is_valid_key(&l) && !is_leaf_key(&l));
+        debug_assert!(is_valid_key(&l) && !is_leaf_key(&l) && !has_reserved_segment(&l));
         let r = rhs.map(|it| {
             let v: Vec<String> = it.into_iter().map(Into::into).collect();
-            debug_assert!(is_valid_key(&v) && !is_leaf_key(&v));
+            debug_assert!(is_valid_key(&v) && !is_leaf_key(&v) && !has_reserved_segment(&v));
             v
         });
         self.rules.insert(l, r);
@@ -298,6 +305,10 @@ impl PathMap {
     pub fn with_leaf_rule(mut self, lhs: &SlotPath, rhs: Option<&SlotPath>) -> Self {
         let l = lhs.to_leaf_key();
         let r = rhs.map(SlotPath::to_leaf_key);
+        debug_assert!(!has_reserved_segment(&l));
+        if let Some(rv) = &r {
+            debug_assert!(!has_reserved_segment(rv));
+        }
         self.rules.insert(l, r);
         prune_rules(self.rules)
     }
@@ -465,6 +476,10 @@ fn is_valid_key(key: &[String]) -> bool {
         return true;
     }
     key[..key.len() - 1].iter().all(|s| !s.is_empty())
+}
+
+pub(crate) fn has_reserved_segment(key: &[String]) -> bool {
+    key.iter().any(|s| s.starts_with('@'))
 }
 
 /// Prune redundant rules (shortest-to-longest) so equivalent `PathMap`s hash identically!

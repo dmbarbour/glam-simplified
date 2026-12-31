@@ -10,7 +10,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash, WireWriter};
-use glam_kernel::{CtorDecl, Env, Term, Usage, check, infer_with_locals, type_resource_mode, whnf};
+use glam_kernel::{
+    CtorDecl, Env, Term, Usage, check, infer_with_locals, is_copyable_type, type_resource_mode,
+    whnf,
+};
 
 use crate::ObjError;
 use crate::envelope::write_term;
@@ -182,24 +185,42 @@ fn check_resolved(
     }
 
     // Collect all `DataDecl`s and nominal `StructDecl`s for one atomic group registration.
-    // Pre-populate declared modes so nominal struct field multiplicities see later-alphabetical
-    // substructural types (AUD-033).
-    let mut pre_mode_env = schema_env.clone();
-    let mut pre_group = Vec::new();
-    for (path, slot) in &obj.slots {
-        match slot {
-            ResolvedSlot::DataDecl { params, mode, .. } => {
-                pre_group.push((path.to_dotted(), params.clone(), Vec::new(), *mode));
-            }
+    // Pre-populate real `DataDecl` ctors alongside nominal struct modes ONLY when the object
+    // actually declares a nominal `StructDecl` (avoiding redundant double inductive checking!).
+    let has_nominal_struct = obj.slots.values().any(|s| {
+        matches!(
+            s,
             ResolvedSlot::StructDecl {
                 is_opaque, mode, ..
-            } if *is_opaque || mode.is_substructural() => {
-                pre_group.push((path.to_dotted(), Vec::new(), Vec::new(), *mode));
+            } if *is_opaque || mode.is_substructural()
+        )
+    });
+    let pre_mode_env = if has_nominal_struct {
+        let mut pe = schema_env.clone();
+        let mut pre_group = Vec::new();
+        for (path, slot) in &obj.slots {
+            match slot {
+                ResolvedSlot::DataDecl {
+                    params,
+                    ctors,
+                    mode,
+                    ..
+                } => {
+                    pre_group.push((path.to_dotted(), params.clone(), ctors.clone(), *mode));
+                }
+                ResolvedSlot::StructDecl {
+                    is_opaque, mode, ..
+                } if *is_opaque || mode.is_substructural() => {
+                    pre_group.push((path.to_dotted(), Vec::new(), Vec::new(), *mode));
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    let _ = pre_mode_env.register_inductive_group(pre_group);
+        let _ = pe.register_inductive_group(pre_group);
+        Some(pe)
+    } else {
+        None
+    };
 
     let mut ind_group = Vec::new();
     let mut schema_worklist: Vec<String> = Vec::new();
@@ -240,11 +261,12 @@ fn check_resolved(
                     .write_path(&path.0)
                     .write_digest(interface_hash.digest());
                 let mut refs = BTreeSet::new();
+                let pe = pre_mode_env.as_ref().expect("has_nominal_struct");
                 let ctor_fields: Vec<(Usage, _)> = fields
                     .iter()
                     .map(|(_, fty)| {
                         crate::infer::collect_term_globals(fty, &mut refs);
-                        let u = if type_resource_mode(&pre_mode_env, fty).is_substructural() {
+                        let u = if type_resource_mode(pe, fty).is_substructural() {
                             Usage::One
                         } else {
                             Usage::Many
@@ -348,9 +370,58 @@ fn check_resolved(
 
     for (path, slot) in &obj.slots {
         match slot {
-            ResolvedSlot::Abstract { .. }
-            | ResolvedSlot::DataDecl { .. }
-            | ResolvedSlot::StructDecl { .. } => {}
+            ResolvedSlot::Abstract { contract, .. } => {
+                // Enforce `:opaque` schema access control on raw `Term::Match` inside `Abstract` contracts (`R4-S2-03`).
+                if has_opaque_schema && term_has_match(contract) {
+                    verify_match_opacity(obj, path, &schema_env, contract, &BTreeSet::new())?;
+                }
+            }
+            ResolvedSlot::DataDecl { params, ctors, .. } => {
+                // Enforce `:opaque` schema access control on raw `Term::Match` inside `DataDecl` params/ctors (`R4-S2-03`).
+                if has_opaque_schema {
+                    let mut locals = Vec::new();
+                    for (pm, pty) in params {
+                        if term_has_match(pty) {
+                            verify_match_opacity_with_locals(
+                                obj,
+                                path,
+                                &schema_env,
+                                &mut locals,
+                                pty,
+                                &BTreeSet::new(),
+                            )?;
+                        }
+                        locals.push((*pm, pty.clone()));
+                    }
+                    for c in ctors {
+                        let base_len = locals.len();
+                        for (fm, fty) in &c.fields {
+                            if term_has_match(fty) {
+                                verify_match_opacity_with_locals(
+                                    obj,
+                                    path,
+                                    &schema_env,
+                                    &mut locals,
+                                    fty,
+                                    &BTreeSet::new(),
+                                )?;
+                            }
+                            locals.push((*fm, fty.clone()));
+                        }
+                        locals.truncate(base_len);
+                    }
+                }
+            }
+            ResolvedSlot::StructDecl { fields, .. } => {
+                // Enforce `:opaque` schema access control on raw `Term::Match` inside `StructDecl` fields (`R4-S2-03`).
+                if has_opaque_schema {
+                    for (_, fty) in fields {
+                        if term_has_match(fty) {
+                            verify_match_opacity(obj, path, &schema_env, fty, &BTreeSet::new())?;
+                        }
+                    }
+                }
+            }
             ResolvedSlot::Term { layers, .. } => {
                 for (idx, layer) in layers.iter().enumerate() {
                     let mut fh = FactHash::hasher();
@@ -552,7 +623,7 @@ fn term_has_match(term: &Term) -> bool {
 }
 
 /// Enforce `:opaque` schema access control on every `Term::Match` (including raw `Term::Match`
-/// inside untrusted wire `CasEnvelope`s) against the exact kernel `local_env` (`R3-S2-04`).
+/// inside untrusted wire `CasEnvelope`s) against the exact kernel `local_env` (`R3-S2-04`, `R4-S2-03`).
 fn verify_match_opacity(
     obj: &ResolvedObject,
     caller: &SlotPath,
@@ -560,6 +631,20 @@ fn verify_match_opacity(
     term: &Term,
     impl_deps: &BTreeSet<SlotPath>,
 ) -> Result<(), ObjError> {
+    let mut locals = Vec::new();
+    verify_match_opacity_with_locals(obj, caller, local_env, &mut locals, term, impl_deps)
+}
+
+fn verify_match_opacity_with_locals(
+    obj: &ResolvedObject,
+    caller: &SlotPath,
+    local_env: &Env,
+    locals: &mut Vec<(Usage, Term)>,
+    term: &Term,
+    impl_deps: &BTreeSet<SlotPath>,
+) -> Result<(), ObjError> {
+    const OPACITY_WHNF_FUEL: usize = 4096;
+
     fn subst_params(ty: &Term, args: &[Term]) -> Term {
         let k = args.len();
         args.iter()
@@ -569,20 +654,23 @@ fn verify_match_opacity(
                 cur.subst_top(&arg.shift((k - 1 - i) as isize, 0))
             })
     }
-    fn unwrap_data_ty(env: &Env, mut sty: Term) -> Option<(bool, String, Vec<Term>)> {
+    fn unwrap_data_ty(
+        env: &Env,
+        mut sty: Term,
+    ) -> Result<Option<(bool, String, Vec<Term>)>, glam_kernel::KernelError> {
         let mut is_b = false;
         for _ in 0..16 {
-            sty = whnf(env, &sty, 512).ok()?;
+            sty = whnf(env, &sty, OPACITY_WHNF_FUEL)?;
             match sty {
                 Term::BorrowTy(inner) => {
                     is_b = true;
                     sty = *inner;
                 }
-                Term::DataTy { name, args } => return Some((is_b, name, args)),
-                _ => return None,
+                Term::DataTy { name, args } => return Ok(Some((is_b, name, args))),
+                _ => return Ok(None),
             }
         }
-        None
+        Ok(None)
     }
     fn walk(
         obj: &ResolvedObject,
@@ -600,50 +688,70 @@ fn verify_match_opacity(
             } => {
                 walk(obj, caller, env, locals, scrutinee, impl_deps)?;
                 walk(obj, caller, env, locals, ret_ty, impl_deps)?;
-                let mut scrut_info = None;
-                if let Ok(sty) = infer_with_locals(env, locals, scrutinee)
-                    && let Some((is_b, name, args)) = unwrap_data_ty(env, sty)
-                {
-                    let dpath = SlotPath::from_dotted(&name);
-                    let is_opaque = matches!(
-                        obj.slots.get(&dpath),
-                        Some(
-                            ResolvedSlot::DataDecl {
-                                is_opaque: true,
-                                ..
-                            } | ResolvedSlot::StructDecl {
-                                is_opaque: true,
-                                ..
-                            }
-                        )
-                    );
-                    if is_opaque && !caller.starts_with(&dpath) && !impl_deps.contains(&dpath) {
-                        return Err(ObjError::OpaqueTypeViolation {
-                            slot: caller.clone(),
-                            opaque_type: dpath,
-                        });
+                // Fail closed: a well-typed `Term::Match` must always infer an inductive scrutinee (`R4-S2-03`).
+                let sty = infer_with_locals(env, locals, scrutinee).map_err(|err| {
+                    ObjError::KernelCheckFailed {
+                        slot: caller.clone(),
+                        err,
                     }
-                    scrut_info = Some((is_b, name, args));
+                })?;
+                let (is_b, name, args) = unwrap_data_ty(env, sty.clone())
+                    .map_err(|err| ObjError::KernelCheckFailed {
+                        slot: caller.clone(),
+                        err,
+                    })?
+                    .ok_or_else(|| ObjError::KernelCheckFailed {
+                        slot: caller.clone(),
+                        err: glam_kernel::KernelError::ExpectedInductive(Box::new(sty)),
+                    })?;
+                let dpath = SlotPath::from_dotted(&name);
+                let is_opaque = matches!(
+                    obj.slots.get(&dpath),
+                    Some(
+                        ResolvedSlot::DataDecl {
+                            is_opaque: true,
+                            ..
+                        } | ResolvedSlot::StructDecl {
+                            is_opaque: true,
+                            ..
+                        }
+                    )
+                );
+                if is_opaque && !caller.starts_with(&dpath) && !impl_deps.contains(&dpath) {
+                    return Err(ObjError::OpaqueTypeViolation {
+                        slot: caller.clone(),
+                        opaque_type: dpath,
+                    });
                 }
                 for arm in arms {
                     let n0 = locals.len();
-                    if let Some((is_b, ref name, ref args)) = scrut_info
-                        && let Some(decl) = env.get_inductive(name)
-                        && let Some(c) = decl.ctors.get(arm.ctor_idx)
-                    {
-                        for (fi, (fm, ft)) in c.fields.iter().enumerate() {
-                            let inst = subst_params(ft, args).shift(fi as isize, 0);
-                            let ty = if is_b && *fm != Usage::Zero {
-                                Term::borrow_ty(inst)
-                            } else {
+                    let decl =
+                        env.get_inductive(&name)
+                            .ok_or_else(|| ObjError::KernelCheckFailed {
+                                slot: caller.clone(),
+                                err: glam_kernel::KernelError::UnknownInductive(name.clone()),
+                            })?;
+                    let c = decl.ctors.get(arm.ctor_idx).ok_or_else(|| {
+                        ObjError::KernelCheckFailed {
+                            slot: caller.clone(),
+                            err: glam_kernel::KernelError::UnknownCtor(name.clone(), arm.ctor_idx),
+                        }
+                    })?;
+                    for (fi, (fm, ft)) in c.fields.iter().enumerate() {
+                        let inst = subst_params(ft, &args).shift(fi as isize, 0);
+                        // Mirror `glam-kernel`'s `push_match_arm_fields` / `borrow_field_ty` exactly (`R4-S2-03`):
+                        // copyable fields stay unborrowed, substructural fields borrow with `Usage::Many`!
+                        let (u, ty) = if is_b && *fm != Usage::Zero {
+                            let bt = if is_copyable_type(env, &inst) {
                                 inst
+                            } else {
+                                Term::borrow_ty(inst)
                             };
-                            locals.push((*fm, ty));
-                        }
-                    } else {
-                        for _ in 0..arm.field_count {
-                            locals.push((Usage::Many, Term::UnitTy));
-                        }
+                            (Usage::Many, bt)
+                        } else {
+                            (*fm, inst)
+                        };
+                        locals.push((u, ty));
                     }
                     let res = walk(obj, caller, env, locals, &arm.body, impl_deps);
                     locals.truncate(n0);
@@ -693,13 +801,30 @@ fn verify_match_opacity(
             }
             Term::LetPair { pair, body } => {
                 walk(obj, caller, env, locals, pair, impl_deps)?;
-                let (fm, ft, st) = if let Ok(pt) = infer_with_locals(env, locals, pair)
-                    && let Ok(Term::Sigma {
+                let (fm, ft, st) = if term_has_match(body) {
+                    let pt = infer_with_locals(env, locals, pair).map_err(|err| {
+                        ObjError::KernelCheckFailed {
+                            slot: caller.clone(),
+                            err,
+                        }
+                    })?;
+                    let w = whnf(env, &pt, OPACITY_WHNF_FUEL).map_err(|err| {
+                        ObjError::KernelCheckFailed {
+                            slot: caller.clone(),
+                            err,
+                        }
+                    })?;
+                    let Term::Sigma {
                         fst_mult,
                         fst_ty,
                         snd_ty,
-                    }) = whnf(env, &pt, 512)
-                {
+                    } = w
+                    else {
+                        return Err(ObjError::KernelCheckFailed {
+                            slot: caller.clone(),
+                            err: glam_kernel::KernelError::ExpectedSigma(Box::new(w)),
+                        });
+                    };
                     (fst_mult, *fst_ty, *snd_ty)
                 } else {
                     (Usage::Many, Term::UnitTy, Term::UnitTy)
@@ -734,28 +859,68 @@ fn verify_match_opacity(
             }
             Term::Borrow { target, obs, cont } => {
                 walk(obj, caller, env, locals, target, impl_deps)?;
-                let tty = infer_with_locals(env, locals, target).unwrap_or(Term::UnitTy);
-                locals.push((Usage::Many, Term::borrow_ty(tty.clone())));
+                if !term_has_match(obs) && !term_has_match(cont) {
+                    return Ok(());
+                }
+                let tty = infer_with_locals(env, locals, target).map_err(|err| {
+                    ObjError::KernelCheckFailed {
+                        slot: caller.clone(),
+                        err,
+                    }
+                })?;
+                // Match `glam-kernel`'s idempotent re-borrow rule (`BorrowTy(T) -> BorrowTy(T)`, `R4-S2-03`)!
+                let borrow_ty = match whnf(env, &tty, OPACITY_WHNF_FUEL).map_err(|err| {
+                    ObjError::KernelCheckFailed {
+                        slot: caller.clone(),
+                        err,
+                    }
+                })? {
+                    b @ Term::BorrowTy(_) => b,
+                    other => Term::borrow_ty(other),
+                };
+                locals.push((Usage::Many, borrow_ty));
                 let r1 = walk(obj, caller, env, locals, obs, impl_deps);
-                let obs_ty = infer_with_locals(env, locals, obs)
-                    .map(|t| t.shift(-1, 0))
-                    .unwrap_or(Term::UnitTy);
+                let obs_ty_res = if r1.is_ok() && term_has_match(cont) {
+                    Some(
+                        infer_with_locals(env, locals, obs)
+                            .map(|t| t.shift(-1, 0))
+                            .map_err(|err| ObjError::KernelCheckFailed {
+                                slot: caller.clone(),
+                                err,
+                            }),
+                    )
+                } else {
+                    None
+                };
                 locals.pop();
                 r1?;
-                locals.push((Usage::One, tty));
-                locals.push((Usage::Many, obs_ty.shift(1, 0)));
-                let r2 = walk(obj, caller, env, locals, cont, impl_deps);
-                locals.pop();
-                locals.pop();
-                r2
+                if let Some(obs_ty_r) = obs_ty_res {
+                    let obs_ty = obs_ty_r?;
+                    let target_u = if is_copyable_type(env, &tty) {
+                        Usage::Many
+                    } else {
+                        Usage::One
+                    };
+                    let res_u = if is_copyable_type(env, &obs_ty) {
+                        Usage::Many
+                    } else {
+                        Usage::One
+                    };
+                    locals.push((target_u, tty));
+                    locals.push((res_u, obs_ty.shift(1, 0)));
+                    let r2 = walk(obj, caller, env, locals, cont, impl_deps);
+                    locals.pop();
+                    locals.pop();
+                    r2?;
+                }
+                Ok(())
             }
             other => {
                 other.try_visit_children(&mut |_, c| walk(obj, caller, env, locals, c, impl_deps))
             }
         }
     }
-    let mut locals = Vec::new();
-    walk(obj, caller, local_env, &mut locals, term, impl_deps)
+    walk(obj, caller, local_env, locals, term, impl_deps)
 }
 
 /// Inspect a single slot's exact blast radius: all slots in `obj` whose footprint

@@ -1617,10 +1617,47 @@ mod tests {
                 );
             }
 
-            // R2-S3-10c: Cyclic slot `loop_a = 1 + loop_a` must hit StepBudgetExhausted, not stack overflow!
+            // R2-S3-10c: Cyclic `ResolvedObject` (`loop_a = 1 + loop_a`, constructed directly
+            // since `glam-obj` rejects cyclic `ReadDep::Interface` slots per `R4-S2-01`) must hit
+            // `StepBudgetExhausted` in the evaluator, not stack overflow!
             {
-                let (ev_cyc, _) = eval_src(
-                    "(:tx (:introduce loop_a : :U64 = (:u64.add.wrap 1 loop_a)))",
+                use glam_hash::{Digest, ImplHash, InterfaceHash};
+                use glam_obj::{ReadDep, ResolvedObject, ResolvedSlot, SlotLayer};
+
+                let loop_p = SlotPath::single("loop_a");
+                let loop_term = Term::prim(
+                    glam_kernel::PrimOp::IntAddWrap(IntKind::U64),
+                    vec![Term::u64_val(1), Term::Global("loop_a".into())],
+                );
+                let zero_sh = SpecNode::new().spec_hash();
+                let zero_d = Digest::from_bytes([0u8; 32]);
+                let mut slots = std::collections::BTreeMap::new();
+                slots.insert(
+                    loop_p.clone(),
+                    ResolvedSlot::Term {
+                        contract: Term::u64_ty(),
+                        layers: vec![SlotLayer {
+                            source_spec: zero_sh.clone(),
+                            contract: Term::u64_ty(),
+                            term: loop_term,
+                            deps: vec![ReadDep::interface(loop_p.clone())],
+                            uses_prior: false,
+                            interface_hash: InterfaceHash::from_digest(zero_d),
+                            impl_hash: ImplHash::from_digest(zero_d),
+                        }],
+                        interface_hash: InterfaceHash::from_digest(zero_d),
+                        impl_hash: ImplHash::from_digest(zero_d),
+                        contract_replaced: false,
+                    },
+                );
+                let cyc_obj = ResolvedObject {
+                    root_spec: zero_sh,
+                    mro: vec![],
+                    slots,
+                    unfulfilled_abstracts: vec![],
+                };
+                let ev_cyc = ObjectEvaluator::new(
+                    cyc_obj,
                     EvalConfig {
                         max_steps: 100_000,
                         threads: 1,
@@ -1629,7 +1666,7 @@ mod tests {
                 );
                 assert!(
                     matches!(
-                        ev_cyc.eval_slot(&SlotPath::single("loop_a")),
+                        ev_cyc.eval_slot(&loop_p),
                         Err(EvalError::StepBudgetExhausted(_))
                     ),
                     "R2-S3-10c: cyclic slot must cleanly return StepBudgetExhausted instead of stack overflow"
