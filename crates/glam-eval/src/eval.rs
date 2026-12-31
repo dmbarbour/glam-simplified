@@ -29,7 +29,7 @@ use glam_kernel::{
 };
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
-use crate::arena::{ArenaStats, ArenaTracker, symbolic_node_count};
+use crate::arena::{ArenaStats, ArenaTracker, symbolic_node_count_with_work};
 use crate::artifact::{Artifact, BlobRope, Dir, LazyArtifact};
 use crate::value::{ArrayBuf, LazyHandle, Value};
 
@@ -467,14 +467,14 @@ fn db_pos(env_len: usize, idx: usize) -> Result<usize, EvalError> {
 #[derive(Clone, Debug)]
 enum EnvSlot {
     Val { val: Value, linear: bool },
-    SecondClass { term: Term, env: Vec<EnvSlot> },
+    SecondClass { term: Term, env: Arc<[EnvSlot]> },
     PartialBuiltin { name: String, args: Vec<PendingArg> },
 }
 
 /// Queued argument for unified second-class callable dispatch (`R2-S3-04` lazy `0`-erasure).
 #[derive(Clone, Debug)]
 enum PendingArg {
-    Uneval { term: Term, env: Vec<EnvSlot> },
+    Uneval { term: Term, env: Arc<[EnvSlot]> },
     Slot(EnvSlot),
 }
 
@@ -674,34 +674,134 @@ impl ObjectEvaluator {
         Ok(val)
     }
 
-    /// Unfold type-alias globals and bounded β-reductions (`App(Lam, arg)`, `Let`, `If`)
-    /// through `self.object.slots` to inspect underlying `Pi`/`Sigma`/`Prop` (`R3-S3-06`).
+    /// Metered bounded substitution for `unfold_type_head` (`R5-S3-01`, `R5-S3-03`):
+    /// caps AST nodes (65,536), depth (128), and charges evaluator steps.
+    fn subst_top_bounded_eval(&self, body: &Term, val: &Term, val_shift: isize) -> Option<Term> {
+        const MAX_NODES: usize = 65_536;
+        const MAX_DEPTH: usize = 128;
+        fn count(term: &Term, target: Option<usize>) -> Option<(usize, usize, usize)> {
+            let mut stack = vec![(term, 0usize, 0usize)];
+            let mut nodes = 0usize;
+            let mut hits = 0usize;
+            let mut max_d = 0usize;
+            while let Some((cur, d, ast_d)) = stack.pop() {
+                let w = match cur {
+                    Term::StrVal(s) => 1 + s.len() / 64,
+                    Term::BytesVal(b) => 1 + b.len() / 64,
+                    _ => 1,
+                };
+                nodes = nodes.saturating_add(w);
+                if nodes > MAX_NODES || ast_d > MAX_DEPTH {
+                    return None;
+                }
+                if target.is_none() {
+                    max_d = max_d.max(ast_d);
+                } else if let (Some(t), Term::Var(v)) = (target, cur)
+                    && *v == t.saturating_add(d)
+                {
+                    hits += 1;
+                    max_d = max_d.max(ast_d);
+                }
+                let _ = cur.try_visit_children(&mut |delta, c| {
+                    stack.push((c, d.saturating_add(delta), ast_d + 1));
+                    Ok::<(), ()>(())
+                });
+            }
+            Some((nodes, hits, max_d))
+        }
+        let (bn, hits, max_hit_d) = count(body, Some(0))?;
+        let out_nodes = if hits > 0 {
+            let (vn, _, val_d) = count(val, None)?;
+            if max_hit_d.saturating_add(val_d) > MAX_DEPTH {
+                return None;
+            }
+            bn.saturating_add(hits.saturating_mul(vn))
+        } else {
+            bn
+        };
+        if out_nodes > MAX_NODES {
+            return None;
+        }
+        if self.charge_steps((out_nodes / 128).max(1)).is_err() {
+            return None;
+        }
+        if hits == 0 {
+            return Some(body.shift(-1, 0));
+        }
+        if val_shift == 0 {
+            Some(body.subst_top(val))
+        } else {
+            Some(body.subst_top(&val.shift(val_shift, 0)))
+        }
+    }
+
+    /// Capture-avoiding simultaneous substitution of `args` (outermost-first) into `body` (`R5-S3-01`).
+    fn subst_params_bounded_eval(&self, body: &Term, args: &[Term]) -> Option<Term> {
+        let k = args.len();
+        let mut cur = body.clone();
+        for (i, arg) in args.iter().rev().enumerate() {
+            cur = self.subst_top_bounded_eval(&cur, arg, (k - 1 - i) as isize)?;
+        }
+        Some(cur)
+    }
+
+    /// Snapshot `env` into an `O(1)`-clonable `Arc<[EnvSlot]>` with metered step charge (`R5-S3-02`).
+    fn snapshot_env(&self, env: &[EnvSlot]) -> Result<Arc<[EnvSlot]>, EvalError> {
+        if env.len() >= 16 {
+            self.charge_steps(env.len() / 16)?;
+        }
+        Ok(Arc::from(env))
+    }
+
+    /// Unfold type-alias globals (including `@prior` override layers via `resolve_global_eval_term`)
+    /// and bounded β-reductions without unfolding opaque `Prop` terms or overflowing AST/step budgets
+    /// (`R3-S3-06`, `R5-S3-01`, `R5-S3-03`, `R5-S3-07`).
     fn unfold_type_head<'a>(&'a self, ty: &'a Term, mut depth: usize) -> Cow<'a, Term> {
+        const MAX_FOLD_BYTES: usize = 1_048_576;
         let mut cur: Cow<'a, Term> = Cow::Borrowed(ty);
         while depth > 0 {
             depth -= 1;
+            if self.charge_steps(1).is_err() {
+                break;
+            }
             match cur.as_ref() {
                 Term::Global(name) => {
+                    if name.starts_with("@layer.") {
+                        if let Ok(resolved) = self.resolve_global_eval_term(name) {
+                            cur = Cow::Owned(resolved);
+                            continue;
+                        }
+                        break;
+                    }
                     let sp = SlotPath::from_dotted(name);
-                    if let Some(ResolvedSlot::Term { layers, .. }) = self.object.slots.get(&sp)
-                        && let Some(top) = layers.last()
-                    {
-                        cur = Cow::Borrowed(&top.term);
-                        continue;
+                    if let Some(ResolvedSlot::Term { contract, .. }) = self.object.slots.get(&sp) {
+                        // Never unfold `Prop`-contracted slots (opaque in `glam-obj` and already erased, `R5-S3-03`)!
+                        if matches!(contract, Term::Prop | Term::Eq { .. } | Term::IsFlat(_)) {
+                            break;
+                        }
+                        if let Ok(resolved) = self.resolve_global_eval_term(name) {
+                            cur = Cow::Owned(resolved);
+                            continue;
+                        }
                     }
                     break;
                 }
                 Term::App { fun, arg } => {
                     let head = self.unfold_type_head(fun, depth);
-                    if let Term::Lam { body, .. } = head.as_ref() {
-                        cur = Cow::Owned(body.subst_top(arg));
+                    if let Term::Lam { body, .. } = head.as_ref()
+                        && let Some(next) = self.subst_top_bounded_eval(body, arg, 0)
+                    {
+                        cur = Cow::Owned(next);
                         continue;
                     }
                     break;
                 }
                 Term::Let { val, body, .. } => {
-                    cur = Cow::Owned(body.subst_top(val));
-                    continue;
+                    if let Some(next) = self.subst_top_bounded_eval(body, val, 0) {
+                        cur = Cow::Owned(next);
+                        continue;
+                    }
+                    break;
                 }
                 Term::If {
                     cond,
@@ -726,6 +826,17 @@ impl ObjectEvaluator {
                         .iter()
                         .map(|a| self.unfold_type_head(a, depth).into_owned())
                         .collect();
+                    let arg_bytes: usize = unfolded_args
+                        .iter()
+                        .map(|a| match a {
+                            Term::StrVal(s) => s.len(),
+                            Term::BytesVal(b) => b.len(),
+                            _ => 0,
+                        })
+                        .sum();
+                    if arg_bytes > MAX_FOLD_BYTES || self.charge_steps(arg_bytes / 64).is_err() {
+                        break;
+                    }
                     if let Some(folded) = op.eval_const(&unfolded_args) {
                         cur = Cow::Owned(folded);
                         continue;
@@ -752,8 +863,11 @@ impl ObjectEvaluator {
                 }
                 Term::LetPair { pair, body } => {
                     let p = self.unfold_type_head(pair, depth);
-                    if let Term::Pair { fst, snd, .. } = p.as_ref() {
-                        cur = Cow::Owned(body.subst_top(snd).subst_top(fst));
+                    if let Term::Pair { fst, snd, .. } = p.as_ref()
+                        && let Some(next) = self
+                            .subst_params_bounded_eval(body, &[(**fst).clone(), (**snd).clone()])
+                    {
+                        cur = Cow::Owned(next);
                         continue;
                     }
                     break;
@@ -766,20 +880,22 @@ impl ObjectEvaluator {
                         ctor_idx, fields, ..
                     } = s.as_ref()
                         && let Some(arm) = arms.iter().find(|a| a.ctor_idx == *ctor_idx)
+                        && let Some(next) = self.subst_params_bounded_eval(&arm.body, fields)
                     {
-                        let mut b = arm.body.clone();
-                        for f in fields.iter().rev() {
-                            b = b.subst_top(f);
-                        }
-                        cur = Cow::Owned(b);
+                        cur = Cow::Owned(next);
                         continue;
                     }
                     break;
                 }
                 Term::Borrow { target, obs, cont } => {
-                    let obs_val = obs.subst_top(target);
-                    cur = Cow::Owned(cont.subst_top(&obs_val).subst_top(target));
-                    continue;
+                    if let Some(obs_val) = self.subst_top_bounded_eval(obs, target, 0)
+                        && let Some(next) =
+                            self.subst_params_bounded_eval(cont, &[(**target).clone(), obs_val])
+                    {
+                        cur = Cow::Owned(next);
+                        continue;
+                    }
+                    break;
                 }
                 _ => break,
             }
@@ -788,10 +904,23 @@ impl ObjectEvaluator {
     }
 
     /// True iff `ty` is a `0`-erased proposition or type sort (unfolding parameterized type aliases
-    /// and checking `Prop`-valued abstract/term contracts and predicate applications, `R2-S3-09`, `R3-S3-06`).
+    /// and checking `Prop`-valued abstract/term contracts BEFORE unfolding opaque `Prop` bodies,
+    /// `R2-S3-09`, `R3-S3-06`, `R5-S3-03`).
     fn is_erased_type(&self, ty: &Term, depth: usize) -> bool {
         if depth == 0 {
             return false;
+        }
+        // Fast check on `Global` contract BEFORE calling `unfold_type_head` so opaque `Prop`
+        // slots with large/exponential bodies are recognized as erased in O(1) (`R5-S3-03`)!
+        if let Term::Global(name) = ty {
+            let sp = SlotPath::from_dotted(name);
+            if let Some(
+                ResolvedSlot::Abstract { contract, .. } | ResolvedSlot::Term { contract, .. },
+            ) = self.object.slots.get(&sp)
+                && matches!(self.unfold_type_head(contract, 8).as_ref(), Term::Prop)
+            {
+                return true;
+            }
         }
         let unfolded = self.unfold_type_head(ty, 16);
         match unfolded.as_ref() {
@@ -850,7 +979,8 @@ impl ObjectEvaluator {
     }
 
     /// True iff `term` is a purely erased proof/type term (including `Prop`-returning proof lambdas
-    /// legally stored in `RecordVal`, `R3-S3-06`) — never returns `true` for runtime closures!
+    /// and proof-producing branches/matches legally stored in `RecordVal`, `R3-S3-06`, `R5-S3-07`) —
+    /// never returns `true` for runtime closures!
     fn is_erased_proof_term(&self, term: &Term, depth: usize) -> bool {
         if depth == 0 {
             return false;
@@ -872,6 +1002,12 @@ impl ObjectEvaluator {
                 self.is_erased_proof_term(then_br, depth - 1)
                     && self.is_erased_proof_term(else_br, depth - 1)
             }
+            Term::Match { arms, .. } => {
+                !arms.is_empty()
+                    && arms
+                        .iter()
+                        .all(|a| self.is_erased_proof_term(&a.body, depth - 1))
+            }
             Term::Global(name) => {
                 let sp = SlotPath::from_dotted(name);
                 match self.object.slots.get(&sp) {
@@ -888,17 +1024,7 @@ impl ObjectEvaluator {
                 while let Term::App { fun: f, .. } = h {
                     h = f;
                 }
-                if let Term::Global(name) = h {
-                    let sp = SlotPath::from_dotted(name);
-                    if let Some(
-                        ResolvedSlot::Abstract { contract, .. }
-                        | ResolvedSlot::Term { contract, .. },
-                    ) = self.object.slots.get(&sp)
-                    {
-                        return self.is_erased_type(contract, 8);
-                    }
-                }
-                false
+                self.is_erased_proof_term(h, depth - 1)
             }
             _ => false,
         }
@@ -1032,7 +1158,14 @@ impl ObjectEvaluator {
                 let sp = SlotPath::from_dotted(name);
                 self.eval_slot_depth(&sp, depth + 1, task_live)
             }
-            Term::Lam { .. } | Term::Rec { .. } => Err(EvalError::FirstClassFunctionEscaped),
+            Term::Lam { .. } => {
+                if self.is_erased_proof_term(term, 8) {
+                    Ok(Value::Erased)
+                } else {
+                    Err(EvalError::FirstClassFunctionEscaped)
+                }
+            }
+            Term::Rec { .. } => Err(EvalError::FirstClassFunctionEscaped),
             Term::Let {
                 mult,
                 ty,
@@ -1071,7 +1204,8 @@ impl ObjectEvaluator {
                 } else {
                     self.eval_inner(fst, env, depth + 1, task_live)?
                 };
-                let snd_erased = matches!(unfolded_sig.as_ref(), Term::Sigma { snd_ty, .. } if self.is_erased_type(&snd_ty.subst_top(fst), 16))
+                let snd_erased = matches!(unfolded_sig.as_ref(), Term::Sigma { snd_ty, .. }
+                    if self.subst_top_bounded_eval(snd_ty, fst, 0).is_some_and(|st| self.is_erased_type(&st, 16)))
                     || self.is_erased_proof_term(snd, 8);
                 let v2 = if snd_erased {
                     Value::Erased
@@ -1223,12 +1357,13 @@ impl ObjectEvaluator {
                 }))
             }
             Term::Force(expr) => {
-                let Some(handle) = self
-                    .eval_inner(expr, env, depth + 1, task_live)?
-                    .into_lazy()
-                else {
+                let lv = self.eval_inner(expr, env, depth + 1, task_live)?;
+                let Value::Lazy(ref handle) = lv else {
                     return Err(EvalError::TypeError("Force expected Lazy".into()));
                 };
+                if self.is_erased_proof_term(&handle.expr, 8) {
+                    return Ok(Value::Erased);
+                }
                 let mut slots: Vec<EnvSlot> =
                     handle.env_data.iter().cloned().map(EnvSlot::val).collect();
                 self.eval_inner(&handle.expr, &mut slots, depth + 1, task_live)
@@ -1347,9 +1482,18 @@ impl ObjectEvaluator {
             return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
         }
         match term {
-            Term::Lam { .. } | Term::Rec { .. } => Ok(EnvSlot::SecondClass {
+            Term::Lam { .. } => {
+                if self.is_erased_proof_term(term, 8) {
+                    return Ok(EnvSlot::val(Value::Erased));
+                }
+                Ok(EnvSlot::SecondClass {
+                    term: term.clone(),
+                    env: self.snapshot_env(env)?,
+                })
+            }
+            Term::Rec { .. } => Ok(EnvSlot::SecondClass {
                 term: term.clone(),
-                env: env.to_vec(),
+                env: self.snapshot_env(env)?,
             }),
             Term::Var(idx) => {
                 let pos = db_pos(env.len(), *idx)?;
@@ -1383,7 +1527,7 @@ impl ObjectEvaluator {
                 if self.is_function_global(name) {
                     return Ok(EnvSlot::SecondClass {
                         term: term.clone(),
-                        env: Vec::new(),
+                        env: Arc::from([]),
                     });
                 }
                 Ok(EnvSlot::with_mult(
@@ -1500,8 +1644,9 @@ impl ObjectEvaluator {
             return Ok(EnvSlot::val(Value::Erased));
         }
         match arg {
-            PendingArg::Uneval { term, mut env } => {
-                self.eval_to_slot(&term, &mut env, mult, depth + 1, task_live)
+            PendingArg::Uneval { term, env } => {
+                let mut owned = env.to_vec();
+                self.eval_to_slot(&term, &mut owned, mult, depth + 1, task_live)
             }
             PendingArg::Slot(slot) => Ok(match slot {
                 EnvSlot::Val { val, .. } => EnvSlot::with_mult(mult, val),
@@ -1574,13 +1719,18 @@ impl ObjectEvaluator {
             }
             if spine.len() < arity {
                 let mut saved = Vec::with_capacity(spine.len());
+                let env_snap = if name == "par_pair" {
+                    Some(self.snapshot_env(env)?)
+                } else {
+                    None
+                };
                 for (i, a) in spine.iter().enumerate() {
                     if i < 32 && (erased_mask & (1u32 << i)) != 0 {
                         saved.push(PendingArg::Slot(EnvSlot::val(Value::Erased)));
-                    } else if name == "par_pair" {
+                    } else if let Some(ref snap) = env_snap {
                         saved.push(PendingArg::Uneval {
                             term: (*a).clone(),
-                            env: env.to_vec(),
+                            env: Arc::clone(snap),
                         });
                     } else {
                         saved.push(PendingArg::Slot(self.eval_to_slot(
@@ -1598,11 +1748,12 @@ impl ObjectEvaluator {
                 });
             }
             // Over-applied builtin: dispatch via `eval_builtin_pending_to_slot`.
+            let snap = self.snapshot_env(env)?;
             let mut pargs: VecDeque<PendingArg> = VecDeque::with_capacity(spine.len());
             for a in spine {
                 pargs.push_back(PendingArg::Uneval {
                     term: a.clone(),
-                    env: env.to_vec(),
+                    env: Arc::clone(&snap),
                 });
             }
             return self.eval_builtin_pending_to_slot(name, pargs, res_mult, depth + 1, task_live);
@@ -1618,12 +1769,13 @@ impl ObjectEvaluator {
                     EnvSlot::SecondClass {
                         term: sc_t,
                         env: sc_e,
-                    } => (sc_t, sc_e),
+                    } => (sc_t, sc_e.to_vec()),
                     EnvSlot::PartialBuiltin { name, mut args } => {
+                        let snap = self.snapshot_env(env)?;
                         for a in spine {
                             args.push(PendingArg::Uneval {
                                 term: a.clone(),
-                                env: env.to_vec(),
+                                env: Arc::clone(&snap),
                             });
                         }
                         return self.eval_builtin_pending_to_slot(
@@ -1633,6 +1785,12 @@ impl ObjectEvaluator {
                             depth + 1,
                             task_live,
                         );
+                    }
+                    EnvSlot::Val {
+                        val: Value::Erased, ..
+                    } => {
+                        // Applying an erased `Prop`/proof function yields `Value::Erased` (`R5-S3-07`)!
+                        return Ok(EnvSlot::val(Value::Erased));
                     }
                     EnvSlot::Val { .. } => {
                         return Err(EvalError::TypeError(
@@ -1689,23 +1847,33 @@ impl ObjectEvaluator {
                     slots_out[i] = Some(PendingArg::Slot(s));
                 }
             }
+            let mut env_snap: Option<Arc<[EnvSlot]>> = None;
             for (i, (a, m_opt)) in spine.into_iter().zip(mults).enumerate() {
                 if let Some(pa) = slots_out[i].take() {
                     args.push_back(pa);
                 } else if m_opt == Some(Usage::Zero) {
                     args.push_back(PendingArg::Slot(EnvSlot::val(Value::Erased)));
                 } else {
+                    let snap = match env_snap {
+                        Some(ref s) => Arc::clone(s),
+                        None => {
+                            let s = self.snapshot_env(env)?;
+                            env_snap = Some(Arc::clone(&s));
+                            s
+                        }
+                    };
                     args.push_back(PendingArg::Uneval {
                         term: a.clone(),
-                        env: env.to_vec(),
+                        env: snap,
                     });
                 }
             }
         } else {
+            let snap = self.snapshot_env(env)?;
             for a in spine {
                 args.push_back(PendingArg::Uneval {
                     term: a.clone(),
-                    env: env.to_vec(),
+                    env: Arc::clone(&snap),
                 });
             }
         }
@@ -1773,7 +1941,7 @@ impl ObjectEvaluator {
                     let slot = self.force_pending_arg(arg, eff_mult, depth + 1, task_live)?;
                     let rec_self = EnvSlot::SecondClass {
                         term: cur_term.clone(),
-                        env: cur_env.clone(),
+                        env: self.snapshot_env(&cur_env)?,
                     };
                     let next_body = (**body).clone();
                     cur_env.push(rec_self);
@@ -1862,7 +2030,7 @@ impl ObjectEvaluator {
                     match cur_env[pos].clone() {
                         EnvSlot::SecondClass { term, env } => {
                             cur_term = term;
-                            cur_env = env;
+                            cur_env = env.to_vec();
                         }
                         EnvSlot::PartialBuiltin { name, args: prev } => {
                             let mut combined: VecDeque<PendingArg> = prev.into();
@@ -1874,6 +2042,11 @@ impl ObjectEvaluator {
                                 depth + 1,
                                 task_live,
                             );
+                        }
+                        EnvSlot::Val {
+                            val: Value::Erased, ..
+                        } => {
+                            return Ok(EnvSlot::val(Value::Erased));
                         }
                         EnvSlot::Val { .. } => {
                             return Err(EvalError::TypeError(
@@ -1892,6 +2065,9 @@ impl ObjectEvaluator {
                             task_live,
                         );
                     }
+                    if self.is_erased_proof_term(&Term::Global(name.clone()), 8) {
+                        return Ok(EnvSlot::val(Value::Erased));
+                    }
                     cur_term = self.resolve_global_eval_term(&name)?;
                     cur_env.clear();
                 }
@@ -1904,10 +2080,11 @@ impl ObjectEvaluator {
                         inner_args.push(*arg);
                         inner_head = *fun;
                     }
+                    let snap = self.snapshot_env(&cur_env)?;
                     for ia in inner_args {
                         args.push_front(PendingArg::Uneval {
                             term: ia,
-                            env: cur_env.clone(),
+                            env: Arc::clone(&snap),
                         });
                     }
                     cur_term = inner_head;
@@ -2182,9 +2359,9 @@ impl ObjectEvaluator {
                     allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
                     // Cheney 2-space amortized ping-pong swap: O(1) amortized even on growing lists (`R4-S3-03`)!
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
-                        let live_now = symbolic_node_count(&state);
+                        let (live_now, scanned) = symbolic_node_count_with_work(&state);
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
-                        last_live_nodes = live_now;
+                        last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
                     }
                 }
@@ -2223,9 +2400,9 @@ impl ObjectEvaluator {
                     let delta = task_live.saturating_sub(live_before);
                     allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
-                        let live_now = symbolic_node_count(&state);
+                        let (live_now, scanned) = symbolic_node_count_with_work(&state);
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
-                        last_live_nodes = live_now;
+                        last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
                     }
                     if matches!(done, Value::Bool(true)) {
@@ -2304,13 +2481,17 @@ impl ObjectEvaluator {
                     self.force_pending_val(it.next().unwrap(), depth, task_live)?,
                     "dir_insert_dir expected Str",
                 )?;
-                let sub = self.take_dir_metered(
-                    self.force_pending_val(it.next().unwrap(), depth, task_live)?,
-                    "dir_insert_dir expected sub Dir",
-                )?;
+                let Some(sub_arc) = self
+                    .force_pending_val(it.next().unwrap(), depth, task_live)?
+                    .into_dir_arc()
+                else {
+                    return Err(EvalError::TypeError(
+                        "dir_insert_dir expected sub Dir".into(),
+                    ));
+                };
                 self.charge_dir_cow(&dir_arc)?;
                 Arc::make_mut(&mut dir_arc)
-                    .try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
+                    .try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub_arc)))
                     .map_err(EvalError::PrimOpError)?;
                 Value::Dir(dir_arc)
             }
@@ -2414,7 +2595,7 @@ impl ObjectEvaluator {
         match &sc.slot {
             EnvSlot::SecondClass { term, env } => match self.apply_callable_to_slot(
                 term,
-                env.clone(),
+                env.to_vec(),
                 pending,
                 Usage::Many,
                 depth,
@@ -2648,9 +2829,9 @@ impl ObjectEvaluator {
                     let delta = task_live.saturating_sub(live_before);
                     allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
-                        let live_now = symbolic_node_count(&state);
+                        let (live_now, scanned) = symbolic_node_count_with_work(&state);
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
-                        last_live_nodes = live_now;
+                        last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
                     }
                 }
@@ -2683,9 +2864,9 @@ impl ObjectEvaluator {
                     let delta = task_live.saturating_sub(live_before);
                     allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
-                        let live_now = symbolic_node_count(&state);
+                        let (live_now, scanned) = symbolic_node_count_with_work(&state);
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
-                        last_live_nodes = live_now;
+                        last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
                     }
                     if matches!(done, Value::Bool(true)) {
@@ -2765,13 +2946,17 @@ impl ObjectEvaluator {
                     self.eval_inner(spine[1], env, depth + 1, task_live)?,
                     "dir_insert_dir expected Str",
                 )?;
-                let sub = self.take_dir_metered(
-                    self.eval_inner(spine[2], env, depth + 1, task_live)?,
-                    "dir_insert_dir expected sub Dir",
-                )?;
+                let Some(sub_arc) = self
+                    .eval_inner(spine[2], env, depth + 1, task_live)?
+                    .into_dir_arc()
+                else {
+                    return Err(EvalError::TypeError(
+                        "dir_insert_dir expected sub Dir".into(),
+                    ));
+                };
                 self.charge_dir_cow(&dir_arc)?;
                 Arc::make_mut(&mut dir_arc)
-                    .try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
+                    .try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub_arc)))
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir_arc)))
             }
@@ -2844,7 +3029,8 @@ impl ObjectEvaluator {
 
     fn charge_dir_cow(&self, dir_arc: &Arc<Dir>) -> Result<(), EvalError> {
         if Arc::strong_count(dir_arc) > 1 {
-            self.charge_steps(dir_arc.len() / 8)?;
+            let cost = (dir_arc.len() / 8).saturating_add(dir_arc.key_bytes() / 64);
+            self.charge_steps(cost.max(1))?;
         }
         Ok(())
     }
@@ -2855,16 +3041,6 @@ impl ObjectEvaluator {
         };
         if Arc::strong_count(&arc) > 1 {
             self.charge_steps(arc.len() / 64)?;
-        }
-        Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
-    }
-
-    fn take_dir_metered(&self, v: Value, err_msg: &str) -> Result<Dir, EvalError> {
-        let Some(arc) = v.into_dir_arc() else {
-            return Err(EvalError::TypeError(err_msg.into()));
-        };
-        if Arc::strong_count(&arc) > 1 {
-            self.charge_steps(arc.len() / 8)?;
         }
         Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
     }
@@ -2997,7 +3173,8 @@ impl ObjectEvaluator {
                 let u = self.unfold_type_head(sigma_ty, 16);
                 let fst_erased = *fst_mult == Usage::Zero
                     || matches!(u.as_ref(), Term::Sigma { fst_ty, .. } if self.is_erased_type(fst_ty, 16));
-                let snd_erased = matches!(u.as_ref(), Term::Sigma { snd_ty, .. } if self.is_erased_type(&snd_ty.subst_top(fst), 16));
+                let snd_erased = matches!(u.as_ref(), Term::Sigma { snd_ty, .. }
+                    if self.subst_top_bounded_eval(snd_ty, fst, 0).is_some_and(|st| self.is_erased_type(&st, 16)));
                 (!fst_erased && self.term_mentions_runtime_free_var(fst, target_idx, cutoff))
                     || (!snd_erased && self.term_mentions_runtime_free_var(snd, target_idx, cutoff))
             }
@@ -3030,9 +3207,38 @@ impl ObjectEvaluator {
             Term::Proj { expr, .. } | Term::LazyVal(expr) | Term::Force(expr) => {
                 self.term_mentions_runtime_free_var(expr, target_idx, cutoff)
             }
-            Term::Ctor { fields, .. } => fields
-                .iter()
-                .any(|f| self.term_mentions_runtime_free_var(f, target_idx, cutoff)),
+            Term::Ctor {
+                data_name,
+                ctor_idx,
+                type_args,
+                fields,
+            } => {
+                let slot_opt = self.object.slots.get(&SlotPath::from_dotted(data_name));
+                fields.iter().enumerate().any(|(i, f)| {
+                    let erased_field = match slot_opt {
+                        Some(ResolvedSlot::DataDecl { ctors, .. }) => ctors
+                            .get(*ctor_idx)
+                            .and_then(|c| c.fields.get(i))
+                            .is_some_and(|(u, fty)| {
+                                if *u == Usage::Zero {
+                                    return true;
+                                }
+                                let inst = if !type_args.is_empty() {
+                                    self.subst_params_bounded_eval(fty, type_args)
+                                        .unwrap_or_else(|| fty.clone())
+                                } else {
+                                    fty.clone()
+                                };
+                                self.is_erased_type(&inst, 16)
+                            }),
+                        Some(ResolvedSlot::StructDecl { fields: sfs, .. }) => sfs
+                            .get(i)
+                            .is_some_and(|(_, fty)| self.is_erased_type(fty, 16)),
+                        _ => false,
+                    };
+                    !erased_field && self.term_mentions_runtime_free_var(f, target_idx, cutoff)
+                })
+            }
             Term::Match {
                 scrutinee, arms, ..
             } => {

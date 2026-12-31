@@ -188,16 +188,16 @@ pub(crate) fn symbolic_count_if_no_generic_array_bounded(
     symbolic_count_bounded_shared(v, &mut visited, &mut budget)
 }
 
-/// Iteratively count unique retained symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`)
-/// reachable from `v`, memoizing all `Arc`-shared DAG nodes so depth-N binary DAGs
-/// stay `O(unique nodes)` and never overflow the call stack (`R2-S3-07`, `R2-S3-10`, `R3-S3-05`).
-/// Uses cached `sym_nodes` on non-nested `ArrayBuf::Generic` so `for_range_lin` stays `O(1)`
-/// per iteration even over generic arrays (`R2-S3-11`).
-pub fn symbolic_node_count(v: &Value) -> usize {
+/// Iteratively count `(live_symbolic_nodes, scanned_values)` reachable from `v`, memoizing
+/// all `Arc`-shared DAG nodes so depth-N binary DAGs stay `O(unique nodes)` and never overflow
+/// the call stack (`R2-S3-07`, `R2-S3-10`, `R3-S3-05`, `R5-S3-05`).
+pub fn symbolic_node_count_with_work(v: &Value) -> (usize, usize) {
     let mut visited: HashSet<(u8, usize)> = HashSet::new();
     let mut stack: Vec<&Value> = vec![v];
     let mut count = 0usize;
+    let mut scanned = 0usize;
     while let Some(cur) = stack.pop() {
+        scanned = scanned.saturating_add(1);
         match cur {
             Value::Erased
             | Value::Unit
@@ -258,5 +258,11 @@ pub fn symbolic_node_count(v: &Value) -> usize {
             },
         }
     }
-    count
+    (count, scanned)
+}
+
+/// Iteratively count unique retained symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`)
+/// reachable from `v`.
+pub fn symbolic_node_count(v: &Value) -> usize {
+    symbolic_node_count_with_work(v).0
 }

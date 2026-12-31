@@ -2344,4 +2344,273 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r5_s3_capture_env_oom_dir_cheney_erasure_and_debug() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let run_slot = |src: &str, slot: &str, cfg: EvalConfig| -> Result<Value, EvalError> {
+            let tx = parse_tx_sexpr(src).expect("parse");
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), sh)
+                .expect("kernel check must pass");
+            let ev = ObjectEvaluator::new(rep.resolved, cfg);
+            ev.eval_slot(&SlotPath::from_dotted(slot))
+        };
+
+        // ------------------------------------------------------------------
+        // R5-S3-01: `unfold_type_head` MUST NOT suffer variable capture in
+        //           `LetPair` / `Match` / `Borrow` (silently erasing live args)!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce bad_id : (:pi ((~T : (:Type 0))
+                                           ($x : (:let-pair (~A $B)
+                                                   (:pair (~ :Prop) ~T : (:sigma (~_ : (:Type 0)) (:Type 0)))
+                                                   $B)))
+                                          ~T) =
+                  (:lam ((~T : (:Type 0))
+                         ($x : (:let-pair (~A $B)
+                                 (:pair (~ :Prop) ~T : (:sigma (~_ : (:Type 0)) (:Type 0)))
+                                 $B)))
+                    $x))
+                (:introduce out : :U64 = (bad_id :U64 42)))"#;
+            let v = run_slot(src, "out", EvalConfig::default()).expect("R5-S3-01 eval");
+            assert_eq!(
+                v,
+                Value::Int(IntKind::U64, 42),
+                "R5-S3-01: live arg 42 MUST NOT be erased to Value::Erased by LetPair capture"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S3-02: 28 nested second-class lambda `let`s MUST use O(1) Arc-shared
+        //           env snapshots (NOT 2^28 deep clones)!
+        // ------------------------------------------------------------------
+        {
+            let mut src = String::from("(:tx (:introduce oom_sc : :U64 = ");
+            for i in 0..28 {
+                src.push_str(&format!(
+                    "(:let ($f{i} : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x) "
+                ));
+            }
+            src.push_str("42");
+            for _ in 0..28 {
+                src.push(')');
+            }
+            src.push_str("))");
+            let v = run_slot(
+                &src,
+                "oom_sc",
+                EvalConfig {
+                    max_steps: 2_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .expect("R5-S3-02: 28 nested second-class lets must succeed without OOM");
+            assert_eq!(v, Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S3-03: `is_erased_type` MUST NOT unfold opaque `Prop`-contracted
+        //           globals into a 5^14 exponential AST OOM!
+        // ------------------------------------------------------------------
+        {
+            let mut src =
+                String::from("(:tx (:introduce P : :Prop = (:let ($t0 : :Prop) (:Eq :U64 0 0) ");
+            for i in 1..=14 {
+                let p = i - 1;
+                src.push_str(&format!(
+                    "(:let ($t{i} : :Prop) (:pi (($a : $t{p}) ($b : $t{p}) ($c : $t{p}) ($d : $t{p})) $t{p}) "
+                ));
+            }
+            src.push_str("$t14");
+            for _ in 0..=14 {
+                src.push(')');
+            }
+            src.push_str(
+                ") (:introduce id_P : (:-> ($ P) P) = (:lam ($x : P) $x)) \
+                 (:introduce boom : :U64 = (:let ($f : (:-> ($ P) P)) id_P 42)))",
+            );
+            let v = run_slot(
+                &src,
+                "boom",
+                EvalConfig {
+                    max_steps: 100,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .expect("R5-S3-03: opaque Prop global must not expand 5^14 AST nodes");
+            assert_eq!(v, Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S3-04 & R5-S3-06: `Dir` entry-name cap, key-byte COW metering,
+        //           and `try_collect_blobs_bounded` path-bytes & depth caps!
+        // ------------------------------------------------------------------
+        {
+            let long_name = "a".repeat(8192);
+            assert!(
+                validate_dir_entry_name(&long_name).is_err(),
+                "R5-S3-04a: Dir entry name > 4096 B must be rejected"
+            );
+
+            // R5-S3-06: Path-prefix DAG bomb (16-level binary Dir DAG under a 2 KiB segment
+            // would materialize 65,536 * 2 KiB = 128 MiB of paths > 32 MiB cap)!
+            let mut d = Dir::new();
+            d.insert(
+                "f",
+                LazyArtifact::eager(Artifact::Blob(BlobRope::from_bytes(vec![0u8]))),
+            );
+            for _ in 0..16 {
+                let mut parent = Dir::new();
+                let arc_d = Arc::new(d);
+                parent.insert("a", LazyArtifact::eager(Artifact::Dir(Arc::clone(&arc_d))));
+                parent.insert("b", LazyArtifact::eager(Artifact::Dir(arc_d)));
+                d = parent;
+            }
+            let mut root = Dir::new();
+            root.insert(
+                "x".repeat(2048),
+                LazyArtifact::eager(Artifact::Dir(Arc::new(d))),
+            );
+            assert!(
+                root.try_collect_blobs().is_err(),
+                "R5-S3-06: 128 MiB path-prefix DAG bomb must fail closed under MAX_COLLECT_PATH_BYTES"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S3-05: Cheney ping-pong MUST amortize over `scanned` work on
+        //           nested `ArrayBuf::Generic` (`Array N (Array 1 Bool)`)!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce fast_nested : (:Array 10000 (:Array 1 :Bool)) =
+                  (:let ($init : (:Array 10000 (:Array 1 :Bool)))
+                    (:array-tabulate (:Array 1 :Bool) 10000
+                      (:lam ($i : :U64) (:array-tabulate :Bool 1 (:lam ($j : :U64) :true))))
+                    (:for-range (:Array 10000 (:Array 1 :Bool)) 5000 $init
+                      (:lam (($i : :U64) ($s : (:Array 10000 (:Array 1 :Bool)))) $s)))))"#;
+            let t0 = std::time::Instant::now();
+            let v = run_slot(src, "fast_nested", EvalConfig::default())
+                .expect("R5-S3-05 nested generic array loop");
+            assert!(matches!(v, Value::Array(_)));
+            assert!(
+                t0.elapsed().as_millis() < 2000,
+                "R5-S3-05: nested ArrayBuf::Generic loop must be amortized O(N), took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S3-07: Remaining `Prop`/erasure and `@prior` type-alias gaps!
+        // ------------------------------------------------------------------
+        {
+            // (a) Applying an erased local proof-function inside RecordVal
+            let src_a = r#"(:tx
+                (:introduce mk : (:-> ($ (:pi (($n : :U64)) (:Eq :U64 $n $n)))
+                                      (:Record (x :U64) (q (:Eq :U64 1 1)))) =
+                  (:lam ($pf : (:pi (($n : :U64)) (:Eq :U64 $n $n)))
+                    (:record (x 42) (q ($pf 1)))))
+                (:introduce out : :U64 =
+                  (:proj (mk (:lam ($n : :U64) (:refl :U64 $n))) x)))"#;
+            assert_eq!(
+                run_slot(src_a, "out", EvalConfig::default()).expect("R5-S3-07a"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            // (b) LazyVal containing runtime Let returning Refl forced inside RecordVal
+            let src_b = r#"(:tx
+                (:introduce out : :U64 =
+                  (:let ($y : :U64) 1
+                    (:let ($lp : (:Lazy (:Eq :U64 2 2)))
+                      (:lazy (:let ($x : :U64) (:u64.add.wrap $y 1) (:refl :U64 2)))
+                      (:proj (:record (a 42) (q (:force $lp))) a)))))"#;
+            assert_eq!(
+                run_slot(src_b, "out", EvalConfig::default()).expect("R5-S3-07b"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            // (c) LazyVal Ctor with Usage::Zero field referencing a second-class lambda
+            let src_c = r#"(:tx
+                (:data Box () (Mk ($ :U64) (~ :U64)))
+                (:introduce out : :U64 =
+                  (:let ($f : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                    (:match (:force (:lazy (:ctor Box.Mk 42 ($f 1)))) Box :U64
+                      (:arm Mk ($v ~n) $v)))))"#;
+            assert_eq!(
+                run_slot(src_c, "out", EvalConfig::default()).expect("R5-S3-07c"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            // (d) Overridden `@prior` type alias for function type
+            let src_d = r#"(:tx
+                (:introduce FnTy : (:Type 0) = (:-> ($ :U64) :U64))
+                (:override FnTy = _FnTy)
+                (:introduce inc : (:-> ($ :U64) :U64) = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
+                (:introduce inc2 : FnTy = (:if :true inc inc))
+                (:introduce out : :U64 = (:let ($f : FnTy) inc2 ($f 41))))"#;
+            assert_eq!(
+                run_slot(src_d, "out", EvalConfig::default()).expect("R5-S3-07d"),
+                Value::Int(IntKind::U64, 42)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S3-08: `Value::Display` (4^15 Record DAG) and `Value::Debug`
+        //           (2^40 Data DAG & 12,000-deep chain) must stay O(1) bounded!
+        // ------------------------------------------------------------------
+        {
+            let mut rec = Value::record(vec![
+                ("a".into(), Value::Int(IntKind::U64, 0)),
+                ("b".into(), Value::Int(IntKind::U64, 0)),
+                ("c".into(), Value::Int(IntKind::U64, 0)),
+                ("d".into(), Value::Int(IntKind::U64, 0)),
+            ]);
+            for _ in 0..15 {
+                rec = Value::record(vec![
+                    ("a".into(), rec.clone()),
+                    ("b".into(), rec.clone()),
+                    ("c".into(), rec.clone()),
+                    ("d".into(), rec),
+                ]);
+            }
+            let t0 = std::time::Instant::now();
+            let disp = format!("{rec}");
+            let dbg = format!("{rec:?}");
+            assert!(
+                disp.len() < 100_000 && dbg.len() < 100_000 && t0.elapsed().as_millis() < 500,
+                "R5-S3-08a: 4^15 Record DAG Display/Debug must be bounded and fast"
+            );
+
+            let mut dag = Value::data("T", 0, vec![]);
+            for _ in 0..40 {
+                dag = Value::data("T", 1, vec![dag.clone(), dag]);
+            }
+            let dbg_dag = format!("{dag:?}");
+            assert!(
+                dbg_dag.len() < 100_000,
+                "R5-S3-08b: 2^40 Data DAG Debug must be bounded"
+            );
+
+            let mut chain = Value::data("List", 0, vec![]);
+            for _ in 0..12_000 {
+                chain = Value::data("List", 1, vec![chain]);
+            }
+            let dbg_chain = format!("{chain:?}");
+            assert!(
+                dbg_chain.len() < 100_000,
+                "R5-S3-08c: 12,000-deep Data chain Debug must not overflow stack"
+            );
+        }
+    }
 }
