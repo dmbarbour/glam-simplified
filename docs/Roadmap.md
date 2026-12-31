@@ -12,12 +12,13 @@ This file is a concise living index of **active reviews**, **active/queued plans
 
 ## Active Reviews
 
-- **[Pre-Phase-5 Comprehensive Audit](reviews/PrePhase5Audit-2026-12-30.md)** *(Planned / Next Up)* — 9-track top-down + bottom-up verification audit (reachability census, 5-slice line-by-line review, lexer/parser/cache-poisoning torture, adversarial `glam-kernel` QTT probing, 3-way arithmetic parity + LRAT forgery, fuzzing & differential oracles, `readelf`/disasm audit of emitted `x86-64`/`RV64I` ELF64s, concentric `O(n log n)` scaling + profiling, and 15-module `stdlib/*.glam` audit) before opening Phase 5.
+- **[Pre-Phase-5 Comprehensive Audit](reviews/PrePhase5Audit-2026-12-30.md)** *(Paused post-Round 14 — 452/452 C/H/M closed across R1–R14)* — 9-track top-down + bottom-up verification audit + 14 adversarial convergence rounds. Paused after Round 14 to eliminate the ambient built-ins namespace collision and execute the kernel simplification & Lean 4 plan before final convergence certification and opening Phase 5.
 
 ---
 
 ## Active & Queued Plans
 
+- **[`glam-kernel` Simplification & Lean 4 Formalization / Verification Export](plans/KernelSimplificationAndLean-2026-12-31.md)** *(Next Up)* — Trim `glam-kernel` (`5,477` -> target `<= 3,000`–`3,500` LOC) by moving Abelian normalization out of `def_eq`, demoting non-core `Term` constructors (`TryAlt`, etc.), and collapsing iterative AST boilerplate; elevate Lean 4 core metatheory formalization (`formal/lean/`) and independent `.lean` VC/proof export (`glam verify --export-lean`) ahead of Phase 5.
 - **[Safe Packed Little-Endian `FlatSlab` Byte-Codec for `ArrayBuf`](plans/FlatSlabArrayBuf-2026-12-30.md)** *(Queued)* — Collapse `ArrayBuf::{U8, U32, I32, U64, Generic}` into `ArrayBuf::{Flat(FlatSlab), Generic(Vec<Value>)}` using `#![forbid(unsafe_code)]` little-endian codecs covering all `IsFlat` scalars, flat structs (`AoS`), flat enums, and nested fixed arrays (`0` kernel LOC).
 
 ---

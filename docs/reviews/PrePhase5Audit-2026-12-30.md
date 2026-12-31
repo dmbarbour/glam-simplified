@@ -348,26 +348,32 @@ The following items from the generic ZedPL checklist do not apply to `glam`'s cu
 
 ---
 
-### Multi-Round Convergence Trajectory (Rounds 1–6)
+### Multi-Round Convergence Trajectory (Rounds 1–14 — Paused Post-Round 14 for Ambient-Builtin Cleanup & Kernel Simplification)
 
 Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`, `S2`: `glam-obj`, `S3`: `glam-eval`, `S4`: `glam-verify`+`glam-solver`, `S5`: `glam-db`+`glam-cli`) with mandatory Red-Then-Green (RTG) regression tests for every fix. Convergence criterion: **0 Critical, 0 High, 0 Medium** across all 5 slices.
 
 | Round | Base Commit | Critical | High | Medium | Actionable Total | Status | Merge / Fix Commits |
 |---|---|---:|---:|---:|---:|---|---|
 | **Round 1** (+ Tracks 3–9) | `f1063a6` | 21 | 38 | 20 | **79** (+4L = 83) | **100% FIXED** | `f03667d`..`9d6a2ba`, `55abe95` |
-| **Round 2** | `548bb30` | 11 | 18 | 22 | **51** (+Lows) | **100% FIXED** | `36e9ec6`, `a4d80d6`, `2e356cb`, `e299a59`, `a1dc2c1` |
-| **Round 3** | `8556978` | 5 | 16 | 16 | **37** (+Lows) | **100% FIXED** | `71851c4`, `c7d6aca`, `252ead8`, `11803f1`, `851d8a1` |
+| **Round 2** | `548bb30` | 11 | 18 | 22 | **51** (+Lows fixed) | **100% FIXED** | `36e9ec6`, `a4d80d6`, `2e356cb`, `e299a59`, `a1dc2c1` |
+| **Round 3** | `8556978` | 5 | 16 | 16 | **37** (+4L deferred) | **100% FIXED** | `71851c4`, `c7d6aca`, `252ead8`, `11803f1`, `851d8a1` |
 | **Round 4** | `13185a5` | 6 | 15 | 15 | **36** (+Lows) | **100% FIXED** | `9badb7d`, `bb4e3b4`, `c203caa`, `148f097`, `09aec06` |
-| **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
-| **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **100% FIXED** (`S1`–`S5` all done) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
-| **Round 7** | `273e177` | 2 | 14 | 10 | **26** (+6L) | **100% FIXED** (`S1`–`S5` all done) | `aa9c6ca` (`S4`), `953fa70` (`S5`), `7f1d39d` (`S2`), `3a21a1f` (`S1`), `4de8f8a` (`S3`) |
-| **Round 8** *(in progress)* | `0e2d733` | 2 | 17 | 6 | **25** | **15/25 FIXED** (`S1`/`S3`/`S4`/`S5` done; `S2` queued) | `bf669cc` (`S4`), `e3b3a5e` (`S1`), `194930a` (`S3`), `ee67c43` (`S5`) |
+| **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+6L deferred) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
+| **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+17L: 10 fixed, 7 deferred) | **100% FIXED** | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
+| **Round 7** | `273e177` | 2 | 14 | 10 | **26** (+6L fixed) | **100% FIXED** | `aa9c6ca` (`S4`), `953fa70` (`S5`), `7f1d39d` (`S2`), `3a21a1f` (`S1`), `4de8f8a` (`S3`) |
+| **Round 8** | `0e2d733` | 2 | 17 | 6 | **25** | **100% FIXED** | `bf669cc` (`S4`), `e3b3a5e` (`S1`), `194930a` (`S3`), `ee67c43` (`S5`), `8c090b1` (`S2`) |
+| **Round 9** | `864f74a` | 2 | 18 | 4 | **24** | **100% FIXED** | `61364e6` (`S1`), `b97dbe0` (`S2`), `20f8e77` (`S3`), `45d0dc3` (`S4`), `04c4d5a` (`S5`) |
+| **Round 10** | `edd90b8` | 2 | 20 | 5 | **27** (+2L deferred) | **100% FIXED** | `079e43a` (`S1`), `0959739` (`S2`), `f3818af` (`S3`), `82a413c` (`S4`), `d60b3b7` (`S5`) |
+| **Round 11** | `6df1068` | 3 | 19 | 3 | **25** (+1L fixed) | **100% FIXED** | `2615a94` (`S1`), `7173ff4` (`S2`), `930702d` (`S3`), `2640e4c` (`S4`), `3651f22` (`S5`) |
+| **Round 12** | `b4dc5c9` | 4 | 13 | 4 | **21** (+14L: 2 fixed, 12 deferred) | **100% FIXED** | `4770de8` (`S1`), `29db9f9` (`S2`), `aef36c7` (`S3`), `506226c` (`S4`), `6d95592` (`S5`) |
+| **Round 13** | `464fdb6` | 0 | 15 | 7 | **22** (+1L fixed) | **100% FIXED** | `ad6f7f5` (`S1`), `b1d345b` (`S2`), `13ea154` (`S3`), `9dc3dcf` (`S4`), `93289e1` (`S5`) |
+| **Round 14** | `7ebb2a6` | 1 | 14 | 7 | **22** | **100% FIXED** | `6c6160f` (`S1`), `de63f43` (`S2`), `559b6f6` (`S3`), `15e8651` (`S4`), `cb4b2e4` (`S5`) |
+| **Total (R1–R14)** | — | **64** | **243** | **145** | **452** (+29 open Lows tracked below) | **452/452 C/H/M FIXED** | *(Paused pre-R15 for ambient-builtin elimination + [KernelSimplificationAndLean-2026-12-31.md](../plans/KernelSimplificationAndLean-2026-12-31.md))* |
 
-*Workspace telemetry after Round 7 (`4de8f8a`):*
-- **Coverage (`cargo llvm-cov --workspace --summary-only` at `273e177`)**: **85.94%** line coverage (`50,308` lines, `7,071` missed; `82.46%` regions; `79.16%` functions) — up from `82.06%` baseline (`+3.88%`).
-- **Test gates (`4de8f8a`)**: `131/131` fast tests + `10/10` due stress tests + `9/9` guardrails GREEN; warm fast gate `11.55 s` (`<= 30.0 s` cap); `glam-kernel` non-test LOC `4,248` (`745` stmts / `404` arms, `kernel_max_loc = 4300` after replacing recursive derived `PartialEq`/`Drop` on 41-variant `Term` with O(1)-stack iterative impls + zero-clone `whnf_cow`).
-- **Kernel TCB Simplification Review (`4524109`)**: Audited all 5 non-test files (`check.rs`, `term.rs`, `prim.rs`, `usage.rs`, `lib.rs`). Measured true complexity at **677 statements (`;`) and 388 match arms (`=>`)** across 41 AST nodes, 30 total `PrimOp`s, QTT `{0,1,ω}`, substructural `{LINEAR,UNIQUE}`, second-class borrows/functions, mutual inductives with SCC strict positivity, structural `Rec`, `IsFlat`, `Prop` irrelevance, and abelian integer-ring conversion (physical LOC is ~3.6–4.7× statement count due to `rustfmt` wrapping). Simplified and trimmed non-test LOC from **`4,028` -> `3,968` LOC** (`-60` LOC; tightened `guardrails.toml` `kernel_max_loc = 4000`) by unifying `TypeWalk` (4 cycle-breaking walkers + zero `InductiveDecl` clones), `map_let_spine` (3 iterative `Let` loops), `check_inductive_field` (eliminating duplicate `type_props` traversals), `check_val_type_level`, `is_ground_value_ty`, `Term::is_leaf`, `with_ctx_rollback`/`with_two_locals`/`with_rec_locals`, stack-allocated zero-alloc `as_subterms`, and removing dead rollback state and repeated `ctors.clone()` in `register_inductive_group`.
-- **Already converged sub-areas at Round 6**: `glam-hash` (`0C/0H/0M`), 11/12 files in `glam-verify` + `glam-solver` (`0C/0H/0M`), and `glam-db` OCC / symlink-safe extraction / bundle atomicity / HTTP server / proof trust boundary (`0C/0H`).
+*Workspace telemetry after Round 14 (`cb4b2e4`):*
+- **Test gates (`cb4b2e4`)**: `166/166` fast tests (`21.87 s <= 30.0 s` cap) + `8/8` due stress tests + `9/9` guardrails GREEN; `glam-kernel` non-test LOC `5,477` (`kernel_max_loc = 5500` — targeted for structural reduction in [KernelSimplificationAndLean-2026-12-31.md](../plans/KernelSimplificationAndLean-2026-12-31.md)).
+- **Coverage (`cargo llvm-cov --workspace --summary-only` at `273e177`)**: **85.94%** line coverage (`50,308` lines, `7,071` missed; `82.46%` regions; `79.16%` functions) — final rerun scheduled upon certification.
+- **Already converged sub-areas at Round 14**: `glam-hash` (`0C/0H/0M`), `glam-eval/{value,artifact,arena,algebra,asm,builder}.rs` (`0C/0H/0M`), `glam-verify/{hoare,bitblast,vc_value,mutate}.rs` & `glam-solver` (`0C/0H/0M`), and `glam-cli` / `land_draft` / extraction / bundle sync / `glam serve` (`0C/0H/0M`).
 
 ---
 
@@ -662,14 +668,14 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R14-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:2380,2639,2777-2790,3358-3375` | `Prop`-sorted `Sigma` + `LetPair` large/value elimination breaks `def_eq` congruence, Closed-Term Subject Reduction, and Type Regularity | **FIXED** | `6c6160f` |
 | **R14-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:3710-3734,3844-3857` | One-sided syntactic Record-eta (and `Pi`-into-eta-record) violates `def_eq` transitivity, Closed-Term Subject Reduction, and Type Regularity | **FIXED** | `6c6160f` |
 | **R14-S1-04** | S1 | **Medium** | `glam-kernel/src/check.rs:1277-1422` | `TypeWalk::validate_nested_data_tys` omits type-level/substructural checks on `App`, `Pair`, `RecordVal`, `LazyVal`, `Ctor`, and `Borrow` | **FIXED** | `6c6160f` |
-| **R14-S2-01** | S2 | **High** | `glam-obj/src/sexpr.rs:864-928,1639-1700,1918-1934,2386-2398` | `sexpr.rs` `ast_depth` metering bypassed by `push_binder_telescope` / `:alias` and nested `(:let* ...)` `:borrow` chains | **OPEN** | *(queued: R14-2)* |
-| **R14-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:7126,7541-7572,7785-7814` | Unmetered Phase-5 AST/RAM amplification in nominal `lower_with_sentinel` and unweighted `StrVal`/`BytesVal` cloning in `expand_using_binder_body` | **OPEN** | *(queued: R14-2)* |
-| **R14-S2-03** | S2 | **High** | `glam-obj/src/path.rs:482-487`, `resolve.rs:3388-3491,4249` | `PathMap::try_compose_metered` identity fast-path charges zero work & Phase-2 `seed_proto_lineage` runs unmetered exponential `try_compose` | **OPEN** | *(queued: R14-2)* |
-| **R14-S2-04** | S2 | **High** | `glam-obj/src/infer.rs:527-542` | `partition_inductives_by_scc` omits `def.ty` of opaque/non-alias slots (alphabetical `UnknownInductive` rejection & wrong `ResourceMode`) | **OPEN** | *(queued: R14-2)* |
-| **R14-S2-05** | S2 | **High** | `glam-obj/src/resolve.rs:5566,6022,6120-6160,6513-6523` | Contract `ReadDep::Impl` (`:unfold`) dropped across `Introduce`/`Default`/`Replace` -> `Override(None)` and C3 order-dependence in `Abstract`-vs-`Introduce` | **OPEN** | *(queued: R14-2)* |
-| **R14-S2-06** | S2 | **Medium** | `glam-obj/src/resolve.rs:5238-5244` | `remount_local_sym` omits `R13-S2-03` malformed-`Global` rejection in Phase-2 static sub-parents | **OPEN** | *(queued: R14-2)* |
-| **R14-S2-07** | S2 | **Medium** | `glam-obj/src/resolve.rs:5968-6016` | Conflict-lattice C3 order-dependence in `Introduce` vs `Remove + Introduce` diamond (`AmbiguousIntroduction` vs `DiamondConflict`) | **OPEN** | *(queued: R14-2)* |
-| **R14-S2-08** | S2 | **Medium** | `glam-obj/src/resolve.rs:6858,6924,6946` | `build_trait_infos` drops `impl_deps` and `bundle_guards` when lowering trait member contracts and type aliases | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-01** | S2 | **High** | `glam-obj/src/sexpr.rs:864-928,1639-1700,1918-1934,2386-2398` | `sexpr.rs` `ast_depth` metering bypassed by `push_binder_telescope` / `:alias` and nested `(:let* ...)` `:borrow` chains | **FIXED** | `de63f43` |
+| **R14-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:7126,7541-7572,7785-7814` | Unmetered Phase-5 AST/RAM amplification in nominal `lower_with_sentinel` and unweighted `StrVal`/`BytesVal` cloning in `expand_using_binder_body` | **FIXED** | `de63f43` |
+| **R14-S2-03** | S2 | **High** | `glam-obj/src/path.rs:482-487`, `resolve.rs:3388-3491,4249` | `PathMap::try_compose_metered` identity fast-path charges zero work & Phase-2 `seed_proto_lineage` runs unmetered exponential `try_compose` | **FIXED** | `de63f43` |
+| **R14-S2-04** | S2 | **High** | `glam-obj/src/infer.rs:527-542` | `partition_inductives_by_scc` omits `def.ty` of opaque/non-alias slots (alphabetical `UnknownInductive` rejection & wrong `ResourceMode`) | **FIXED** | `de63f43` |
+| **R14-S2-05** | S2 | **High** | `glam-obj/src/resolve.rs:5566,6022,6120-6160,6513-6523` | Contract `ReadDep::Impl` (`:unfold`) dropped across `Introduce`/`Default`/`Replace` -> `Override(None)` and C3 order-dependence in `Abstract`-vs-`Introduce` | **FIXED** | `de63f43` |
+| **R14-S2-06** | S2 | **Medium** | `glam-obj/src/resolve.rs:5238-5244` | `remount_local_sym` omits `R13-S2-03` malformed-`Global` rejection in Phase-2 static sub-parents | **FIXED** | `de63f43` |
+| **R14-S2-07** | S2 | **Medium** | `glam-obj/src/resolve.rs:5968-6016` | Conflict-lattice C3 order-dependence in `Introduce` vs `Remove + Introduce` diamond (`AmbiguousIntroduction` vs `DiamondConflict`) | **FIXED** | `de63f43` |
+| **R14-S2-08** | S2 | **Medium** | `glam-obj/src/resolve.rs:6858,6924,6946` | `build_trait_infos` drops `impl_deps` and `bundle_guards` when lowering trait member contracts and type aliases | **FIXED** | `de63f43` |
 | **R14-S3-01** | S3 | **Critical** | `glam-eval/src/eval.rs:2707-2721` | Cross-scope De Bruijn capture in `infer_erasure_type_hint_ref` (`EnvSlot::SecondClass` fallback) silently erases live runtime values to `Value::Erased` | **FIXED** | `559b6f6` |
 | **R14-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:3333-3334,3860,6794` | Over-broad `Term::LazyVal(_) => false` breaks erasure of `Prop`-sorted `LazyVal`s (`FirstClassFunctionEscaped` & β-equivalence violation) | **FIXED** | `559b6f6` |
 | **R14-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:240-245,3090-3111,4724-4726,4836-4882` | Missing `ty_hint` on `Usage::One` args in `eval_app_spine_to_slot` & dependent `RecordTy`s with open sibling fields crashes proof lambdas | **FIXED** | `559b6f6` |
@@ -678,8 +684,46 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R14-S4-01** | S4 | **High** | `glam-verify/src/vc.rs:1713-1734,1765-1780` | Remaining `O(D * M * \|goal\|)` and `O(K * M)` CPU DoS in `BuiltInSymbolicSolver::discharge_goal_indexed` (`sym_substs` & sibling `Implies`) | **FIXED** | `15e8651` |
 | **R14-S4-02** | S4 | **High** | `glam-verify/src/vc_sexpr.rs:138-145,268-347` | Unmetered `st.get_reg` in `eval_hoare_prog` `ops` loop allows ~8,000x `MAX_HOARE_PROG_NODES` bypass via cancelling `sub`/`add` | **FIXED** | `15e8651` |
 | **R14-S4-03** | S4 | **Medium** | `glam-verify/src/lrat.rs:429-431,476-488,556,801-817` | `ClauseDb::lit_occ` lazy pruning breaks RAT completeness and amplifies work on reused deleted LRAT clause IDs | **FIXED** | `15e8651` |
-| **R14-S5-01** | S5 | **High** | `glam-obj/src/resolve.rs:946-1112,7650-7937`, `glam-db/src/vcs.rs:1162-1174,3395-3455,4633-4784` | Phase-5 lowering erases non-nominal `:struct`/`@new:`/`@with:`/`@match:` schema refs from `Abstract`/`StructDecl`/`DataDecl`, causing stale mutant cache hits | **OPEN** | *(queued: R14-5)* |
-| **R14-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:3219-3251,1162-1174`, `glam-obj/src/resolve.rs:102-109` | `collect_slot_raw_refs` omits `impl_deps` on `Abstract`/`DataDecl`/`StructDecl`, causing stale `Killed`/`Survived` mutant cache hits | **OPEN** | *(queued: R14-5)* |
+| **R14-S5-01** | S5 | **High** | `glam-obj/src/resolve.rs:946-1112,7650-7937`, `glam-db/src/vcs.rs:1162-1174,3395-3455,4633-4784` | Phase-5 lowering erases non-nominal `:struct`/`@new:`/`@with:`/`@match:` schema refs from `Abstract`/`StructDecl`/`DataDecl`, causing stale mutant cache hits | **FIXED** | `de63f43`, `cb4b2e4` |
+| **R14-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:3219-3251,1162-1174`, `glam-obj/src/resolve.rs:102-109` | `collect_slot_raw_refs` omits `impl_deps` on `Abstract`/`DataDecl`/`StructDecl`, causing stale `Killed`/`Survived` mutant cache hits | **FIXED** | `cb4b2e4` |
+
+---
+
+### Deferred Low-Priority Findings Backlog (Rounds 1–14 — 29 Open at `cb4b2e4`, Merged from `results/deferred-lows-r1-r6.md` + R8–R14 Transcripts)
+
+Every unfixed Low finding across Rounds 1–14 is tracked below so none are silently dropped across pauses or Phase 5. *(Already fixed inline: all R1/R2 Lows, 10/17 R6 Lows, all 6 R7 Lows, `R11-S2-L1` `(:ctor ^.Name)`, `R12-S1-L1` `def_eq_structural` fuel propagation, `R13-S1-L1` `TypeWalk` fuel propagation, `R10-S3-05` which superseded `R3-S3-L3`, and `R9-S3-06` which fixed the `@layer.<k>` memoization half of `R6-S3-L2`.)*
+
+| ID | Round / Slice | Crate | Location | Summary | Suggested Disposition |
+|---|---|---|---|---|---|
+| **R3-S3-L5** | R3 / S3 | `glam-eval` | `crates/glam-eval/src/artifact.rs` (`Dir::content_hash`) | Infallible `Dir::content_hash()` fallback on errored `Dir`s hashes entry names + error message only (`try_content_hash()` is unaffected). | Defer (`try_content_hash()` is canonical) |
+| **R3-S5-L5** *(also R12-S5-L4)* | R3, R12 / S5 | `glam-cli` | `crates/glam-cli/src/layers.rs` (`resolve_user_config_readonly`) | Delegates to `parse_single_layer`, so `glam serve -u http://...` can still trigger outbound HTTP fetches + DB writes (local/inline `-u` profiles are strictly read-only). | **Cleanup candidate** (reject remote `-u` in readonly mode) |
+| **R3-S5-L6** | R3 / S5 | `glam-cli` | `crates/glam-cli/src/commands.rs` | Secondary CLI subcommands (`project list\|refs`, `draft list\|drop`, `view`/`diff` >2 args, `query` extra args, `remote`, `cache stats`) silently ignore extra trailing positional arguments. | **Cleanup candidate** (CLI honesty polish) |
+| **R5-S1-L3** | R5 / S1 | `glam-hash` | `crates/glam-hash/src/envelope.rs` (`CasEnvelope::rehash`) | Does not verify remapped `refs` match `new_alg` / `digest_len()` (moot while only `Blake3_256` exists). | Defer (revisit when adding 2nd hash alg) |
+| **R5-S1-L4** | R5 / S1 | `glam-hash` | `crates/glam-hash/src/lib.rs` | Test `track6_cas_envelope_wire_fuzzer_zero_panics_or_hangs` writes `b"GLAM"` at `bytes[0..4]` instead of version byte `1` at `bytes[0]`, biasing 1/3 fuzz inputs to reject on byte 0. | **Cleanup candidate** (trivial test fix) |
+| **R5-S2-L2** | R5 / S2 | `glam-obj` | `crates/glam-obj/src/path.rs` (`from_dotted`) | `SlotPath::from_dotted(".")` returns `SlotPath(["", ""])` instead of `SlotPath([])`, causing root `.` lookup misses in some sentinel paths. | **Cleanup candidate** |
+| **R5-S2-L3a** | R5 / S2 | `glam-obj` | `crates/glam-obj/src/sexpr.rs` (`parse_local_sigil`) | Does not forbid `.` in local binder names (e.g. `($x.a : :U64)` binds an unreachable local because `$x.a` parses as `Proj($x, "a")`). | **Cleanup candidate** |
+| **R5-S2-L3b** | R5 / S2 | `glam-obj` | `crates/glam-obj/src/infer.rs` | Pass 2 omits lower layers' `ReadDep::Impl` dependencies when unfolding a transparent `PriorImpl` during implicit synthesis. | **Cleanup candidate** |
+| **R5-S3-L2** | R5 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs`, `artifact.rs` | `Term::StrVal`/`BytesVal` clone literals into fresh `Arc` without byte-length step metering; `BlobRope::concat` uses `.expect` on `usize::MAX` overflow. | **Cleanup candidate** (trivial metering) |
+| **R6-S1-L2** *(also R12-S1-L5)* | R6, R12 / S1 | `glam-hash` | `crates/glam-hash/src/envelope.rs` | `ContentHash::encode_wire` / `content_hash` `assert_eq!(bytes.len(), alg.digest_len())` on `pub` fields (unreachable from wire/hex/storage decoders). | Defer (Rust-API hardening) |
+| **R6-S2-L2** | R6 / S2 | `glam-obj` | `crates/glam-obj/src/resolve.rs` (`Override` under `currently_removed`) | Early `continue` under sibling `Remove` can defer `OverrideContractMismatch` on an ill-formed parent if a downstream `Replace` resolves the diamond. | **Cleanup candidate** |
+| **R6-S3-L2b** | R6 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs` | `term_mentions_runtime_free_var` does not strip `@layer.<k>.` prefix when inspecting `0`-erased parameter contracts (`@layer.<k>` memoization itself was fixed in `R9-S3-06`). | **Cleanup candidate** |
+| **R6-S3-L4** | R6 / S3 | `glam-eval` | `crates/glam-eval/src/asm.rs` | `emit_auipc_addi` omits signed 32-bit reach check on `delta`; fixpoint comment says `<= 3` passes vs theoretical `2*N + 1` (always terminates; not exposed to untrusted terms). | **Cleanup candidate** |
+| **R6-S3-L5** | R6 / S3 | `glam-eval` | `crates/glam-eval/src/value.rs` (`ArrayBuf::set_in_place`) | Cached `sym_nodes` diagnostic doesn't account for cross-element `Arc` sharing. | Defer (revisit with `FlatSlab`) |
+| **R6-S4-L1** *(also R12-S4-L3)* | R6, R12 / S4 | `glam-solver` | `crates/glam-solver/src/cadical.rs` (`trim_rup_lrat`) | `has_rat` misses positive-hint-only zero-negative-hint RAT steps (fail-closed completeness nit only; `verify_lrat` always checks). | Defer (fail-closed completeness nit) |
+| **R6-S4-L3** | R6 / S4 | `glam-verify` | `crates/glam-verify/src/hoare.rs` (`emit_ret`) | Intentionally keeps `reachable = true` so callers can attach post-`ret` VCs. | Defer (by design) |
+| **R10-S3-L1** | R10 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs:7693` (`parallel_scan`) | Calls `Vec::with_capacity(n)` without `.min(4096)` cap used in `parallel_tabulate`/`parallel_map`. | **Cleanup candidate** |
+| **R10-S3-L2** | R10 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs:1672` | `unfold_type_head` / `is_erased_proof_term_in_scope` `Term::Proj` scans `RecordVal(fs)` without `fs.len() / 16` step charge. | **Cleanup candidate** |
+| **R12-S1-L2** | R12 / S1 | `glam-kernel` | `crates/glam-kernel/src/check.rs:136` (`register_inductive_group`) | `check_params` permits `BorrowTy(...)` in inductive parameter types (cannot escape `Borrow.obs` or enter fields). | **Cleanup candidate** (with kernel trim) |
+| **R12-S1-L3** | R12 / S1 | `glam-kernel` | `crates/glam-kernel/src/check.rs:498` (`is_flat_in_ctx`) | `Term::Sigma` arm unnecessarily clones `fst_ty` into unused `ctx`. | **Cleanup candidate** (with kernel trim) |
+| **R12-S1-L4** | R12 / S1 | `glam-kernel` | `crates/glam-kernel/src/check.rs` (`def_eq_structural`, `Borrow`) | Uses `shift_bounded(&t, -1, 0)` instead of `pop_type(&t, 1)` (safe on well-typed `Borrow`, minor nit on raw ill-typed `def_eq_with_locals` calls). | **Cleanup candidate** (with kernel trim) |
+| **R12-S3-L1** | R12 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs:3069` (`infer_erasure_type_hint`) | Check `Term::Var` `shift_bounded_eval` fallback never returns unshifted `raw` on bound overflow. | **Cleanup candidate** |
+| **R12-S3-L2** | R12 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs:3704,4130` (`Term::Pair`) | Direct `eval_term(Term::Pair { sigma_ty: Sigma(Many, Prop, Prop), .. })` returns `Pair(Erased, Erased)` vs `Erased` in `Let`/`eval_slot`. | **Cleanup candidate** |
+| **R12-S3-L3** | R12 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs` (`project_arg_for_param_ty`) | Projects higher-order `Prop`-family var (`U64 -> Prop`) to ground `Eq(Unit, (), ())`, missing pre-scan erasure on dependent `Usage::One` args. | Defer (narrow edge case) |
+| **R12-S3-L4** | R12 / S3 | `glam-eval` | `crates/glam-eval/src/eval.rs` (`rewrite_global_name`) | Iterates flat `Term::Let` spines only (non-`Let` ASTs > ~5k deep only reachable via synthetic `ResolvedObject`s). | Defer (unreachable from kernel/wire) |
+| **R12-S4-L1** | R12 / S4 | `glam-verify` | `crates/glam-verify/src/hoare.rs:82`, `vc_sexpr.rs` | Redundant second `.simplify()` pass in `SymState::load_stack` and `ProgState::set_reg`. | **Cleanup candidate** |
+| **R12-S4-L2** | R12 / S4 | `glam-verify` | `crates/glam-verify/src/hoare.rs:553` (`emit_ld`) | When `rd == reg::ZERO`, `bind_fresh_load_param` still appends an unused `Pred::Eq` assumption before `set_reg(0, _)` discards it. | **Cleanup candidate** |
+| **R12-S4-L4** | R12 / S4 | `glam-verify` | `crates/glam-verify/src/hoare.rs:479-536` | Unreachable (`!self.reachable`) `emit_*` paths emit into `self.buf` without asserting `r < 32`. | **Cleanup candidate** |
+| **R12-S5-L1..L3,L5** | R12 / S5 | `glam-db` | `crates/glam-db/src/vcs.rs:690,2074,4232` | (L1) `for _ in 0..32` nested `LateBound` loop doesn't set `overflow = true` on iteration 32; (L2) narrow `create_project` TOCTOU (`get_ref`+`upsert_ref` vs `cas_swap_ref`); (L3) `land_draft` clears `base_commit` when landing into another draft; (L5) `replace_discovery_records` updates derived `cache.sqlite` outside `durable.sqlite` ref CAS. | **Cleanup candidates** (L1–L3 easy; L5 revisit at Phase 5 scale) |
 
 ---
 
