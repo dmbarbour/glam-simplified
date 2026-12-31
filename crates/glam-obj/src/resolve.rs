@@ -244,6 +244,11 @@ pub struct ResolvedObject {
     /// header yet) mapped to their referenced dependency paths, so mutant cache cones descend into
     /// orphans and their transitive type dependencies when a mutant adds the owning header (`R12-S5-01`).
     pub orphan_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>>,
+    /// Direct pre-lowering schema/reference dependencies per slot (e.g. non-nominal `:struct` refs
+    /// erased into `RecordTy`/`RecordVal` during Phase 5, plus pre-lowering `Abstract`/`DataDecl`/
+    /// `StructDecl` references) so downstream mutant impact cones and cache keys retain exact
+    /// schema dependencies even when lowered kernel terms inline them (`R14-S5-01`).
+    pub schema_ref_deps: BTreeMap<SlotPath, BTreeSet<SlotPath>>,
 }
 
 /// Guard pairing a Phase-1/2 rewritten `@bundle:` instance path (`mapped_inst`) with its
@@ -643,6 +648,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     let mut clauses_by_path: BTreeMap<SlotPath, Vec<FlatClause>> = BTreeMap::new();
     let mut sub_parents: BTreeMap<SlotPath, Vec<SubParentOp>> = BTreeMap::new();
     let mut remove_trees: Vec<RemoveTreeOp> = Vec::new();
+    let mut phase1_compose_work = crate::c3::MAX_C3_COMPOSE_WORK * 4;
 
     for (mro_rev_idx, ms) in mro.iter().rev().enumerate() {
         let node = store
@@ -656,6 +662,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             ms,
             mro_rev_idx + 1,
             &mut seq,
+            &mut phase1_compose_work,
             &mut clauses_by_path,
             &mut sub_parents,
             &mut remove_trees,
@@ -886,6 +893,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     // then lower nominal `:struct`s and `:data` schemas.
     let mut lowered_structs: BTreeMap<SlotPath, ResolvedStructInfo> = BTreeMap::new();
     let mut struct_node_counts: BTreeMap<SlotPath, usize> = BTreeMap::new();
+    let mut schema_ref_deps: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
     let mut total_object_lowered_nodes: usize = 0;
     {
         let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
@@ -893,86 +901,101 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         let mut total_struct_nodes: usize = 0;
 
         // Iterative post-order DFS over non-nominal structs (`O(1)` Rust stack, `R9-S2-04`).
-        let mut lower_non_nominal_iter = |root_sp: &SlotPath,
-                                          visited: &mut BTreeSet<SlotPath>,
-                                          visiting: &mut BTreeSet<SlotPath>,
-                                          out: &mut BTreeMap<SlotPath, ResolvedStructInfo>,
-                                          struct_node_counts: &mut BTreeMap<SlotPath, usize>,
-                                          object_lowered_nodes: &mut usize|
-         -> Result<(), ObjError> {
-            enum Step {
-                Enter(SlotPath),
-                Finish(SlotPath),
-            }
-            let mut stack = vec![Step::Enter(root_sp.clone())];
-            while let Some(step) = stack.pop() {
-                match step {
-                    Step::Enter(sp) => {
-                        if visited.contains(&sp) {
-                            continue;
-                        }
-                        if !visiting.insert(sp.clone()) {
-                            return Err(ObjError::SlotDependencyCycle(sp));
-                        }
-                        stack.push(Step::Finish(sp.clone()));
-                        let raw = &raw_struct_schemas[&sp];
-                        let mut refs = BTreeSet::new();
-                        for (_, fty) in &raw.fields {
-                            crate::infer::collect_term_globals(fty, &mut refs);
-                        }
-                        for g in refs.into_iter().rev() {
-                            let raw_name = g
-                                .strip_prefix("@with:")
-                                .or_else(|| g.strip_prefix("@new:"))
-                                .unwrap_or(&g);
-                            let dep = SlotPath::from_dotted(raw_name);
-                            if let Some(ds) = raw_struct_schemas.get(&dep)
-                                && !ds.is_nominal()
-                            {
-                                if visiting.contains(&dep) {
-                                    return Err(ObjError::SlotDependencyCycle(dep));
-                                }
-                                if !visited.contains(&dep) {
-                                    stack.push(Step::Enter(dep));
+        let mut lower_non_nominal_iter =
+            |root_sp: &SlotPath,
+             visited: &mut BTreeSet<SlotPath>,
+             visiting: &mut BTreeSet<SlotPath>,
+             out: &mut BTreeMap<SlotPath, ResolvedStructInfo>,
+             struct_node_counts: &mut BTreeMap<SlotPath, usize>,
+             schema_ref_deps: &mut BTreeMap<SlotPath, BTreeSet<SlotPath>>,
+             object_lowered_nodes: &mut usize|
+             -> Result<(), ObjError> {
+                enum Step {
+                    Enter(SlotPath),
+                    Finish(SlotPath),
+                }
+                let mut stack = vec![Step::Enter(root_sp.clone())];
+                while let Some(step) = stack.pop() {
+                    match step {
+                        Step::Enter(sp) => {
+                            if visited.contains(&sp) {
+                                continue;
+                            }
+                            if !visiting.insert(sp.clone()) {
+                                return Err(ObjError::SlotDependencyCycle(sp));
+                            }
+                            stack.push(Step::Finish(sp.clone()));
+                            let raw = &raw_struct_schemas[&sp];
+                            let mut refs = BTreeSet::new();
+                            for (_, fty) in &raw.fields {
+                                crate::infer::collect_term_globals(fty, &mut refs);
+                            }
+                            for g in refs.into_iter().rev() {
+                                let raw_name = g
+                                    .strip_prefix("@with:")
+                                    .or_else(|| g.strip_prefix("@new:"))
+                                    .unwrap_or(&g);
+                                let dep = SlotPath::from_dotted(raw_name);
+                                if let Some(ds) = raw_struct_schemas.get(&dep)
+                                    && !ds.is_nominal()
+                                {
+                                    if visiting.contains(&dep) {
+                                        return Err(ObjError::SlotDependencyCycle(dep));
+                                    }
+                                    if !visited.contains(&dep) {
+                                        stack.push(Step::Enter(dep));
+                                    }
                                 }
                             }
                         }
-                    }
-                    Step::Finish(sp) => {
-                        if visited.contains(&sp) {
-                            continue;
+                        Step::Finish(sp) => {
+                            if visited.contains(&sp) {
+                                continue;
+                            }
+                            let mut info = raw_struct_schemas[&sp].clone();
+                            let mut bdeps = Vec::new();
+                            let before_nodes = total_struct_nodes;
+                            let mut ctx = LowerCtx {
+                                caller: &sp,
+                                impl_deps: &info.impl_deps,
+                                data_schemas: &raw_data_schemas,
+                                struct_schemas: out,
+                                struct_node_counts,
+                                traits: &empty_traits,
+                                known_slots: &all_known_slots,
+                                bundle_guards: &[],
+                                bundle_deps: &mut bdeps,
+                                lowered_nodes: &mut total_struct_nodes,
+                                object_lowered_nodes,
+                            };
+                            for (_, fty) in &mut info.fields {
+                                *fty = lower_term(fty, &mut ctx)?;
+                            }
+                            if !bdeps.is_empty() || !info.impl_deps.is_empty() {
+                                let entry = schema_ref_deps.entry(sp.clone()).or_default();
+                                for d in bdeps {
+                                    if d != sp {
+                                        entry.insert(d);
+                                    }
+                                }
+                                for d in &info.impl_deps {
+                                    if d != &sp {
+                                        entry.insert(d.clone());
+                                    }
+                                }
+                            }
+                            let own_cost = total_struct_nodes
+                                .saturating_sub(before_nodes)
+                                .saturating_add(1);
+                            struct_node_counts.insert(sp.clone(), own_cost);
+                            visiting.remove(&sp);
+                            visited.insert(sp.clone());
+                            out.insert(sp, info);
                         }
-                        let mut info = raw_struct_schemas[&sp].clone();
-                        let mut bdeps = Vec::new();
-                        let before_nodes = total_struct_nodes;
-                        let mut ctx = LowerCtx {
-                            caller: &sp,
-                            impl_deps: &info.impl_deps,
-                            data_schemas: &raw_data_schemas,
-                            struct_schemas: out,
-                            struct_node_counts,
-                            traits: &empty_traits,
-                            known_slots: &all_known_slots,
-                            bundle_guards: &[],
-                            bundle_deps: &mut bdeps,
-                            lowered_nodes: &mut total_struct_nodes,
-                            object_lowered_nodes,
-                        };
-                        for (_, fty) in &mut info.fields {
-                            *fty = lower_term(fty, &mut ctx)?;
-                        }
-                        let own_cost = total_struct_nodes
-                            .saturating_sub(before_nodes)
-                            .saturating_add(1);
-                        struct_node_counts.insert(sp.clone(), own_cost);
-                        visiting.remove(&sp);
-                        visited.insert(sp.clone());
-                        out.insert(sp, info);
                     }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         // Pre-seed all nominal structs so non-nominal structs referencing nominal structs
         // AND nominal structs referencing later-alphabetical nominal structs lower cleanly (`R3-S2-05`).
@@ -989,6 +1012,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     &mut visiting,
                     &mut lowered_structs,
                     &mut struct_node_counts,
+                    &mut schema_ref_deps,
                     &mut total_object_lowered_nodes,
                 )?;
             }
@@ -1013,6 +1037,19 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 };
                 for (_, fty) in &mut lowered.fields {
                     *fty = lower_term(fty, &mut ctx)?;
+                }
+                if !bdeps.is_empty() || !info.impl_deps.is_empty() {
+                    let entry = schema_ref_deps.entry(sp.clone()).or_default();
+                    for d in bdeps {
+                        if &d != sp {
+                            entry.insert(d);
+                        }
+                    }
+                    for d in &info.impl_deps {
+                        if d != sp {
+                            entry.insert(d.clone());
+                        }
+                    }
                 }
                 lowered_structs.insert(sp.clone(), lowered);
             }
@@ -1044,6 +1081,19 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 *fty = lower_term(fty, &mut ctx)?;
             }
         }
+        if !bdeps.is_empty() || !info.impl_deps.is_empty() {
+            let entry = schema_ref_deps.entry(dp.clone()).or_default();
+            for d in bdeps {
+                if &d != dp {
+                    entry.insert(d);
+                }
+            }
+            for d in &info.impl_deps {
+                if d != dp {
+                    entry.insert(d.clone());
+                }
+            }
+        }
     }
 
     // 5.2: Discover all second-class trait prefixes referenced by `@using:` / `@bundle:` / `@bundle-var:`
@@ -1062,6 +1112,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     let traits = build_trait_infos(
         &trait_refs,
         &resolved_abstracts,
+        &abstract_bundle_guards,
         &resolved_terms,
         &lowered_data,
         &lowered_structs,
@@ -1101,6 +1152,19 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             object_lowered_nodes: &mut total_object_lowered_nodes,
         };
         lowered_abstracts.insert(p.clone(), lower_term(&ct, &mut ctx)?);
+        if !bdeps.is_empty() || !deps.is_empty() {
+            let entry = schema_ref_deps.entry(p.clone()).or_default();
+            for d in bdeps {
+                if d != p {
+                    entry.insert(d);
+                }
+            }
+            for d in &deps {
+                if d.path() != &p {
+                    entry.insert(d.path().clone());
+                }
+            }
+        }
         abstract_impl_deps.insert(p, impl_deps);
     }
 
@@ -1142,6 +1206,14 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             object_lowered_nodes: &mut total_object_lowered_nodes,
         };
         lowered_contracts.insert(p.clone(), lower_term(&pt.contract, &mut ctx)?);
+        if !bdeps.is_empty() {
+            let entry = schema_ref_deps.entry(p.clone()).or_default();
+            for d in bdeps {
+                if &d != p {
+                    entry.insert(d);
+                }
+            }
+        }
     }
 
     let mut lowered_terms: BTreeMap<SlotPath, PendingTermSlot> = BTreeMap::new();
@@ -1218,6 +1290,12 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 }
             }
             for bp in bundle_deps {
+                if bp != p {
+                    schema_ref_deps
+                        .entry(p.clone())
+                        .or_default()
+                        .insert(bp.clone());
+                }
                 if type_aliases.contains(&bp) {
                     norm_deps.push(ReadDep::Impl { depth: 0, path: bp });
                 } else {
@@ -1479,6 +1557,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         slot_provenance,
         firewall_digest,
         orphan_schema_deps,
+        schema_ref_deps,
     })
 }
 
@@ -1723,6 +1802,7 @@ fn flatten_clauses(
     ms: &MappedSpec,
     mro_rev_idx: usize,
     seq: &mut usize,
+    compose_work: &mut usize,
     out_clauses: &mut BTreeMap<SlotPath, Vec<FlatClause>>,
     out_parents: &mut BTreeMap<SlotPath, Vec<SubParentOp>>,
     out_remove_trees: &mut Vec<RemoveTreeOp>,
@@ -1760,6 +1840,7 @@ fn flatten_clauses(
                             &raw_full,
                             &mapped_prefix,
                             &ms.edge_map,
+                            compose_work,
                         )?);
                     }
                     let repl_mapped = match &delta.replace_parents {
@@ -1771,6 +1852,7 @@ fn flatten_clauses(
                                     &raw_full,
                                     &mapped_prefix,
                                     &ms.edge_map,
+                                    compose_work,
                                 )?);
                             }
                             Some(v)
@@ -1781,7 +1863,7 @@ fn flatten_clauses(
                     *seq += 1;
                     let outer_map = ms
                         .edge_map
-                        .try_compose(&EdgeMap::mount(raw_full.0.clone()))
+                        .try_compose_metered(&EdgeMap::mount(raw_full.0.clone()), compose_work)
                         .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
                     let add_late_origins = vec![None; add_mapped.len()];
                     out_parents
@@ -1807,6 +1889,7 @@ fn flatten_clauses(
                     ms,
                     mro_rev_idx,
                     seq,
+                    compose_work,
                     out_clauses,
                     out_parents,
                     out_remove_trees,
@@ -2219,6 +2302,7 @@ fn map_parent_edge(
     raw_prefix: &SlotPath,
     _mapped_defs_prefix: &SlotPath,
     outer_edge_map: &EdgeMap,
+    compose_work: &mut usize,
 ) -> Result<ParentEdge, ObjError> {
     match edge {
         // Keep `edge_map` relative to `raw_prefix`; `SubParentOp::outer_map` carries the exact
@@ -2257,7 +2341,7 @@ fn map_parent_edge(
                 .restrict_overlay_under(&abs_in_spec, &mapped);
             let eff_edge_map = if !restrict_overlay.is_identity() {
                 edge_map
-                    .try_compose(&EdgeMap::unified(restrict_overlay))
+                    .try_compose_metered(&EdgeMap::unified(restrict_overlay), compose_work)
                     .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?
             } else {
                 edge_map.clone()
@@ -3385,40 +3469,48 @@ fn resolve_sub_prefix_inheritance(
             let mut prefix_sub_records: Vec<NestedSubEdgeRec> = Vec::new();
             let mount_of_prefix = EdgeMap::mount(prefix.0.clone());
 
-            let seed_proto_lineage =
-                |seed_ms: MappedSpec,
-                 seed_pfx: SlotPath,
-                 prefix_late_edges: &HashMap<SlotPath, Vec<(SpecHash, EdgeMap, SlotPath)>>,
-                 out: &mut HashMap<MappedSpec, Vec<SlotPath>>|
-                 -> Result<(), ObjError> {
-                    let mut work = vec![(seed_ms, seed_pfx)];
-                    let mut seen: HashSet<(MappedSpec, SlotPath)> = HashSet::new();
-                    while let Some((cur_ms, cur_pfx)) = work.pop() {
-                        if !seen.insert((cur_ms.clone(), cur_pfx.clone())) {
-                            continue;
-                        }
-                        let list = out.entry(cur_ms.clone()).or_default();
-                        if !list.contains(&cur_pfx) {
-                            list.push(cur_pfx.clone());
-                        }
-                        if let Some(child_edges) = prefix_late_edges.get(&cur_pfx) {
-                            for (child_sh, child_em, child_pfx) in child_edges {
-                                let next_em = cur_ms
-                                    .edge_map
-                                    .try_compose(child_em)
-                                    .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
-                                work.push((
-                                    MappedSpec {
-                                        spec: child_sh.clone(),
-                                        edge_map: next_em,
-                                    },
-                                    child_pfx.clone(),
-                                ));
-                            }
+            let seed_proto_lineage = |seed_ms: MappedSpec,
+                                      seed_pfx: SlotPath,
+                                      prefix_late_edges: &HashMap<
+                SlotPath,
+                Vec<(SpecHash, EdgeMap, SlotPath)>,
+            >,
+                                      compose_work: &mut usize,
+                                      out: &mut HashMap<MappedSpec, Vec<SlotPath>>|
+             -> Result<(), ObjError> {
+                let mut work = vec![(seed_ms, seed_pfx)];
+                let mut seen: HashSet<(MappedSpec, SlotPath)> = HashSet::new();
+                while let Some((cur_ms, cur_pfx)) = work.pop() {
+                    if !seen.insert((cur_ms.clone(), cur_pfx.clone())) {
+                        continue;
+                    }
+                    if seen.len() > MAX_PHASE2_C3_NODES || out.len() > MAX_PHASE2_C3_NODES {
+                        return Err(ObjError::ResourceLimitExceeded(format!(
+                            "Phase-2 prototype lineage exceeded node limit ({MAX_PHASE2_C3_NODES})"
+                        )));
+                    }
+                    let list = out.entry(cur_ms.clone()).or_default();
+                    if !list.contains(&cur_pfx) {
+                        list.push(cur_pfx.clone());
+                    }
+                    if let Some(child_edges) = prefix_late_edges.get(&cur_pfx) {
+                        for (child_sh, child_em, child_pfx) in child_edges {
+                            let next_em = cur_ms
+                                .edge_map
+                                .try_compose_metered(child_em, compose_work)
+                                .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
+                            work.push((
+                                MappedSpec {
+                                    spec: child_sh.clone(),
+                                    edge_map: next_em,
+                                },
+                                child_pfx.clone(),
+                            ));
                         }
                     }
-                    Ok(())
-                };
+                }
+                Ok(())
+            };
 
             let record_edge_origin_and_author =
                 |ms: MappedSpec,
@@ -3426,7 +3518,8 @@ fn resolve_sub_prefix_inheritance(
                  op_src: &MappedSpec,
                  edge_origins: &mut HashMap<MappedSpec, (MappedSpec, (usize, usize))>,
                  by_author: &mut HashMap<MappedSpec, HashSet<MappedSpec>>,
-                 src_auths: &mut HashMap<MappedSpec, Vec<MappedSpec>>| {
+                 src_auths: &mut HashMap<MappedSpec, Vec<MappedSpec>>|
+                 -> Result<(), ObjError> {
                     // Keep the EARLIEST causal origin across shared ancestors so a later sibling
                     // edge never overwrites an earlier common ancestor's order (`R7-S2-03`)!
                     edge_origins
@@ -3437,6 +3530,11 @@ fn resolve_sub_prefix_inheritance(
                             }
                         })
                         .or_insert_with(|| orig.clone());
+                    if edge_origins.len() > MAX_PHASE2_C3_NODES {
+                        return Err(ObjError::ResourceLimitExceeded(format!(
+                            "Phase-2 edge origin table exceeded node limit ({MAX_PHASE2_C3_NODES})"
+                        )));
+                    }
                     by_author
                         .entry(orig.0.clone())
                         .or_default()
@@ -3451,6 +3549,7 @@ fn resolve_sub_prefix_inheritance(
                             auth_list.push(op_src.clone());
                         }
                     }
+                    Ok(())
                 };
 
             for (edge, outer_map, origin, op_source, explicit_late_origin) in raw_edges {
@@ -3460,7 +3559,7 @@ fn resolve_sub_prefix_inheritance(
                 let (resolved_spec, rel_em, mounted_em, p2_target, proto_seed_opt) = match edge {
                     ParentEdge::Static { spec, edge_map } => {
                         let mounted_em = outer_map
-                            .try_compose(&edge_map)
+                            .try_compose_metered(&edge_map, &mut phase2_compose_work)
                             .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
                         (
                             spec.clone(),
@@ -3488,7 +3587,7 @@ fn resolve_sub_prefix_inheritance(
                             return Err(ObjError::UnresolvedLateBoundParent(target_slot));
                         }
                         let mounted_em = outer_map
-                            .try_compose(&edge_map)
+                            .try_compose_metered(&edge_map, &mut phase2_compose_work)
                             .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
                         (
                             target_sh,
@@ -3511,6 +3610,7 @@ fn resolve_sub_prefix_inheritance(
                         mounted_ms.clone(),
                         seed_pfx.clone(),
                         &prefix_late_edges,
+                        &mut phase2_compose_work,
                         &mut mapped_proto_prefixes,
                     )?;
                 }
@@ -3534,7 +3634,7 @@ fn resolve_sub_prefix_inheritance(
                     &mut edge_origins,
                     &mut edge_sources_by_author,
                     &mut source_authors,
-                );
+                )?;
                 if needs_sanitize {
                     // `outer_map` applied non-mount `defs`/`refs` remaps or `None` firewalls:
                     // mark `mounted_ms` + its ancestors as `sanitized_sources` so their ALREADY-mounted,
@@ -3580,7 +3680,7 @@ fn resolve_sub_prefix_inheritance(
                         &mut edge_origins,
                         &mut edge_sources_by_author,
                         &mut source_authors,
-                    );
+                    )?;
                 }
                 mount_edges.push(ParentEdge::Static {
                     spec: resolved_spec,
@@ -3654,6 +3754,7 @@ fn resolve_sub_prefix_inheritance(
                         proto_pfxs,
                         &local_clause_guards,
                         &local_extend_late_targets,
+                        &mut phase2_compose_work,
                         &mut inherited_by_path,
                         &mut local_remove_trees,
                         &mut newly_discovered_here,
@@ -4184,6 +4285,7 @@ fn flatten_local_clauses(
     proto_prefixes: &[SlotPath],
     local_clause_guards: &LocalClauseGuardsMap,
     local_extend_late_targets: &LocalExtendLateTargetsMap,
+    compose_work: &mut usize,
     out: &mut BTreeMap<SlotPath, Vec<FlatClause>>,
     out_remove_trees: &mut Vec<RemoveTreeOp>,
     out_nested_parents: &mut BTreeMap<SlotPath, Vec<SubParentOp>>,
@@ -4211,7 +4313,13 @@ fn flatten_local_clauses(
                     let mut add_mapped = Vec::with_capacity(delta.add_parents.len());
                     let mut add_late_origins = Vec::with_capacity(delta.add_parents.len());
                     for (ei, pe) in delta.add_parents.iter().enumerate() {
-                        add_mapped.push(map_parent_edge(pe, &raw_full, &mounted_prefix, edge_map)?);
+                        add_mapped.push(map_parent_edge(
+                            pe,
+                            &raw_full,
+                            &mounted_prefix,
+                            edge_map,
+                            compose_work,
+                        )?);
                         let lo = if raw_sub_prefix.is_empty() {
                             proto_prefixes.iter().find_map(|ppfx| {
                                 local_extend_late_targets
@@ -4229,7 +4337,13 @@ fn flatten_local_clauses(
                             let mut v = Vec::with_capacity(ps.len());
                             replace_late_origins.reserve(ps.len());
                             for (ei, pe) in ps.iter().enumerate() {
-                                v.push(map_parent_edge(pe, &raw_full, &mounted_prefix, edge_map)?);
+                                v.push(map_parent_edge(
+                                    pe,
+                                    &raw_full,
+                                    &mounted_prefix,
+                                    edge_map,
+                                    compose_work,
+                                )?);
                                 let lo = if raw_sub_prefix.is_empty() {
                                     proto_prefixes.iter().find_map(|ppfx| {
                                         local_extend_late_targets
@@ -4246,8 +4360,13 @@ fn flatten_local_clauses(
                         None => None,
                     };
                     let nested_outer = EdgeMap::mount(target_prefix.0.clone())
-                        .try_compose(edge_map)
-                        .and_then(|em| em.try_compose(&EdgeMap::mount(raw_full.0.clone())))
+                        .try_compose_metered(edge_map, compose_work)
+                        .and_then(|em| {
+                            em.try_compose_metered(
+                                &EdgeMap::mount(raw_full.0.clone()),
+                                compose_work,
+                            )
+                        })
                         .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
                     let op_order = (sub_mro_rev_idx, *seq);
                     *seq += 1;
@@ -4279,6 +4398,7 @@ fn flatten_local_clauses(
                     &[],
                     local_clause_guards,
                     local_extend_late_targets,
+                    compose_work,
                     out,
                     out_remove_trees,
                     out_nested_parents,
@@ -5235,12 +5355,12 @@ fn remount_local_sym(
             full.final_symbol(0)
         });
     }
-    if skip_ambient || sym.is_empty() {
-        return Err(ObjError::EnvelopeDecode(format!(
-            "invalid or empty sentinel/data symbol: '{sym}'"
-        )));
+    if !skip_ambient && (sym == "@infer" || sym == "@auto") {
+        return Ok(sym.to_string());
     }
-    Ok(sym.to_string())
+    Err(ObjError::EnvelopeDecode(format!(
+        "invalid or empty sentinel/data symbol: '{sym}'"
+    )))
 }
 
 fn remount_local_term(
@@ -5556,6 +5676,43 @@ fn find_max_ancs_contract_mismatch(
     None
 }
 
+/// Extract only `ReadDep::Impl` entries from `body` whose target slot path is explicitly
+/// referenced by `contract` so contract-level `:unfold` authorizations survive across
+/// `Introduce`/`Default`/`Replace` -> `Override(None)` without leaking body-only `:unfold`s (`R14-S2-05`).
+fn extract_contract_deps(contract: &Term, body: &SlotBody) -> Vec<ReadDep> {
+    let deps = body_deps(body);
+    if deps.is_empty() {
+        return Vec::new();
+    }
+    let mut ct_globals = BTreeSet::new();
+    crate::infer::collect_term_globals(contract, &mut ct_globals);
+    if ct_globals.is_empty() {
+        return Vec::new();
+    }
+    let mut ct_paths: BTreeSet<SlotPath> = BTreeSet::new();
+    for g in &ct_globals {
+        if let Some(rest) = g
+            .strip_prefix("@new:")
+            .or_else(|| g.strip_prefix("@with:"))
+            .or_else(|| g.strip_prefix("@match:"))
+        {
+            if !rest.is_empty() {
+                ct_paths.insert(SlotPath::from_dotted(rest));
+            }
+        } else if let Some((dpart, _)) = g.split_once("::") {
+            if !dpart.is_empty() {
+                ct_paths.insert(SlotPath::from_dotted(dpart));
+            }
+        } else if !g.starts_with('@') && !g.starts_with('^') && !g.is_empty() {
+            ct_paths.insert(SlotPath::from_dotted(g));
+        }
+    }
+    deps.iter()
+        .filter(|d| matches!(d, ReadDep::Impl { path, .. } if ct_paths.contains(path)))
+        .cloned()
+        .collect()
+}
+
 fn resolve_single_slot_clauses(
     path: &SlotPath,
     clauses: &[FlatClause],
@@ -5567,7 +5724,7 @@ fn resolve_single_slot_clauses(
     let mut contract: Option<Term> = None;
     let mut contract_bundle_guards: Vec<BundleGuard> = Vec::new();
     let mut contract_ambient_guards: Vec<AmbientGuard> = Vec::new();
-    let mut abstract_deps: Vec<ReadDep> = Vec::new();
+    let mut contract_deps: Vec<ReadDep> = Vec::new();
     let mut active_layers: Vec<PendingLayer> = Vec::new();
     let mut active_data_schema: Option<DataHeaderWithDeps> = None;
     let mut active_ctor_field: Option<TypedFieldsWithDeps> = None;
@@ -5680,7 +5837,7 @@ fn resolve_single_slot_clauses(
                         contract = Some(c.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
                         contract_ambient_guards = cl.ambient_guards.clone();
-                        abstract_deps = deps.clone();
+                        contract_deps = deps.clone();
                     }
                     active_branches.push((
                         cl.source.clone(),
@@ -5698,8 +5855,8 @@ fn resolve_single_slot_clauses(
                     }
                     if has_incomp_removed_conflict.is_none() {
                         for d in deps {
-                            if !abstract_deps.contains(d) {
-                                abstract_deps.push(d.clone());
+                            if !contract_deps.contains(d) {
+                                contract_deps.push(d.clone());
                             }
                         }
                     }
@@ -5713,7 +5870,7 @@ fn resolve_single_slot_clauses(
                     contract = Some(c.clone());
                     contract_bundle_guards = cl.bundle_guards.clone();
                     contract_ambient_guards = cl.ambient_guards.clone();
-                    abstract_deps = deps.clone();
+                    contract_deps = deps.clone();
                     backfill_untyped_layers(&mut active_layers, c, &contract_bundle_guards);
                     active_branches.push((
                         cl.source.clone(),
@@ -5800,6 +5957,7 @@ fn resolve_single_slot_clauses(
                         contract = Some(ct.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
                         contract_ambient_guards = cl.ambient_guards.clone();
+                        contract_deps = extract_contract_deps(ct, body);
                         active_branches.push((
                             cl.source.clone(),
                             BranchAction::Abstract,
@@ -5858,6 +6016,7 @@ fn resolve_single_slot_clauses(
                     continue;
                 }
                 if let Some(ct) = c {
+                    let cdeps = extract_contract_deps(ct, body);
                     if let Some(existing_c) = &contract {
                         if existing_c != ct && !has_incomparable {
                             return Err(ObjError::OverrideContractMismatch {
@@ -5866,10 +6025,18 @@ fn resolve_single_slot_clauses(
                                 found: Box::new(ct.clone()),
                             });
                         }
+                        if has_incomp_conflict.is_none() {
+                            for d in cdeps {
+                                if !contract_deps.contains(&d) {
+                                    contract_deps.push(d);
+                                }
+                            }
+                        }
                     } else {
                         contract = Some(ct.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
                         contract_ambient_guards = cl.ambient_guards.clone();
+                        contract_deps = cdeps;
                         backfill_untyped_layers(&mut active_layers, ct, &contract_bundle_guards);
                     }
                 }
@@ -5965,10 +6132,11 @@ fn resolve_single_slot_clauses(
                 {
                     latched_contract_mismatches.push((cl.source.clone(), a, b));
                 }
-                if !currently_removed && !strong_introducers.is_empty() {
+                if !strong_introducers.is_empty() {
                     // Direct ancestor/same-spec duplicate Introduce is always an immediate error;
                     // incomparable sibling diamond Introduce is deferred so a join `Replace`/`Remove`
-                    // can resolve it cleanly (AUD-042c).
+                    // can resolve it cleanly (AUD-042c, `R14-S2-07`: check symmetrically even when
+                    // `currently_removed` was set by an earlier `Remove` on this branch!).
                     if strong_introducers
                         .iter()
                         .any(|si| is_ancestor_or_same(si, &cl.source, ancestors))
@@ -5996,6 +6164,7 @@ fn resolve_single_slot_clauses(
                         found: Box::new(c.clone()),
                     });
                 }
+                let intro_cdeps = extract_contract_deps(c, body);
                 if currently_removed {
                     if let Some((prev, _, _, _)) = active_branches
                         .iter()
@@ -6005,21 +6174,28 @@ fn resolve_single_slot_clauses(
                     } else if !had_concrete_branch {
                         pending_conflict = None;
                     }
-                    strong_introducers.clear();
+                    strong_introducers.retain(|si| !is_ancestor_or_same(si, &cl.source, ancestors));
+                    contract_deps = intro_cdeps;
                     currently_removed = false;
-                } else if let Some((prev, _, _, _)) = active_branches
-                    .iter()
-                    .find(|(_, act, _, _)| branches_conflict(*act, BranchAction::Exclusive))
-                    && pending_ambiguous.is_none()
-                {
-                    pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
+                } else {
+                    if let Some((prev, _, _, _)) = active_branches
+                        .iter()
+                        .find(|(_, act, _, _)| branches_conflict(*act, BranchAction::Exclusive))
+                        && pending_ambiguous.is_none()
+                    {
+                        pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
+                    }
+                    for d in intro_cdeps {
+                        if !contract_deps.contains(&d) {
+                            contract_deps.push(d);
+                        }
+                    }
                 }
                 strong_introducers.push(cl.source.clone());
                 ever_declared = true;
                 contract = Some(c.clone());
                 contract_bundle_guards = cl.bundle_guards.clone();
                 contract_ambient_guards = cl.ambient_guards.clone();
-                abstract_deps.clear();
                 is_default_only = false;
                 active_branches.push((
                     cl.source.clone(),
@@ -6156,6 +6332,11 @@ fn resolve_single_slot_clauses(
                     if contract.is_none() {
                         backfill_untyped_layers(&mut active_layers, new_c, &cl.bundle_guards);
                     }
+                    for d in extract_contract_deps(new_c, body) {
+                        if !contract_deps.contains(&d) {
+                            contract_deps.push(d);
+                        }
+                    }
                     contract = Some(new_c.clone());
                     contract_bundle_guards = cl.bundle_guards.clone();
                     contract_ambient_guards = cl.ambient_guards.clone();
@@ -6275,7 +6456,7 @@ fn resolve_single_slot_clauses(
                 contract = Some(c.clone());
                 contract_bundle_guards = cl.bundle_guards.clone();
                 contract_ambient_guards = cl.ambient_guards.clone();
-                abstract_deps.clear();
+                contract_deps = extract_contract_deps(c, body);
                 clear_concrete(
                     &mut active_layers,
                     &mut active_data_schema,
@@ -6346,7 +6527,7 @@ fn resolve_single_slot_clauses(
                 contract = None;
                 contract_bundle_guards.clear();
                 contract_ambient_guards.clear();
-                abstract_deps.clear();
+                contract_deps.clear();
                 is_default_only = false;
                 clear_concrete(
                     &mut active_layers,
@@ -6508,11 +6689,12 @@ fn resolve_single_slot_clauses(
         return Ok((SlotOutcome::StructField(fty, deps), prov, surviving_amb));
     }
     if !active_layers.is_empty() {
-        // Merge `Abstract` contract deps (e.g. `ReadDep::Impl` from `:unfold` in an `Abstract`
-        // contract) into realized layers so `Default(None)`/`Override(None)` never drops them (`R13-S2-08`).
-        if !abstract_deps.is_empty() {
+        // Merge contract-level deps (e.g. `ReadDep::Impl` from `:unfold` in an `Abstract`,
+        // `Default(Some)`, `Introduce`, `Override(Some)`, or `Replace` contract) into realized
+        // layers so contract-less `Default(None)`/`Override(None)` never drops them (`R13-S2-08`, `R14-S2-05`).
+        if !contract_deps.is_empty() {
             for l in &mut active_layers {
-                for d in &abstract_deps {
+                for d in &contract_deps {
                     if !l.deps.contains(d) {
                         l.deps.push(d.clone());
                     }
@@ -6533,7 +6715,7 @@ fn resolve_single_slot_clauses(
     }
     let ct = contract.ok_or_else(|| ObjError::OverrideUndefined(path.clone()))?;
     Ok((
-        SlotOutcome::Abstract(ct, abstract_deps, contract_bundle_guards),
+        SlotOutcome::Abstract(ct, contract_deps, contract_bundle_guards),
         prov,
         surviving_amb,
     ))
@@ -6831,6 +7013,7 @@ fn build_mode_env<'a>(
 fn build_trait_infos(
     trait_refs: &BTreeSet<SlotPath>,
     resolved_abstracts: &BTreeMap<SlotPath, (Term, Vec<ReadDep>)>,
+    abstract_bundle_guards: &BTreeMap<SlotPath, Vec<BundleGuard>>,
     resolved_terms: &BTreeMap<SlotPath, PendingTermSlot>,
     lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
@@ -6839,7 +7022,6 @@ fn build_trait_infos(
     object_lowered_nodes: &mut usize,
 ) -> Result<BTreeMap<SlotPath, TraitInfo>, ObjError> {
     let empty_traits = BTreeMap::new();
-    let empty_impls = BTreeSet::new();
     let mut out = BTreeMap::new();
     if trait_refs.is_empty() {
         return Ok(out);
@@ -6847,33 +7029,82 @@ fn build_trait_infos(
 
     // Build exact kernel `mode_env` (lowering acyclic type aliases, including multi-layer
     // cooperative `@prior` aliases, without trait bundles) so `TraitMember.usage` matches
-    // `glam_kernel::type_resource_mode` identically (`R12-S2-06`, `R13-S2-07`).
+    // `glam_kernel::type_resource_mode` identically (`R12-S2-06`, `R13-S2-07`, `R14-S2-08`).
     let mut lowered_alias_bodies: BTreeMap<SlotPath, (Term, Term)> = BTreeMap::new();
     for (p, pt) in resolved_terms {
         if crate::infer::is_type_alias_contract(&pt.contract) && !pt.layers.is_empty() {
+            let ct_impls: BTreeSet<SlotPath> = pt
+                .layers
+                .iter()
+                .flat_map(|l| l.deps.iter())
+                .filter_map(|d| match d {
+                    ReadDep::Impl { path, .. } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
             let mut bdeps = Vec::new();
             let mut nodes = 0usize;
-            let mut ctx = LowerCtx {
-                caller: p,
-                impl_deps: &empty_impls,
-                data_schemas: lowered_data,
-                struct_schemas: lowered_structs,
-                struct_node_counts,
-                traits: &empty_traits,
-                known_slots,
-                bundle_guards: &[],
-                bundle_deps: &mut bdeps,
-                lowered_nodes: &mut nodes,
-                object_lowered_nodes,
+            let lct_res = {
+                let mut ctx = LowerCtx {
+                    caller: p,
+                    impl_deps: &ct_impls,
+                    data_schemas: lowered_data,
+                    struct_schemas: lowered_structs,
+                    struct_node_counts,
+                    traits: &empty_traits,
+                    known_slots,
+                    bundle_guards: &pt.contract_bundle_guards,
+                    bundle_deps: &mut bdeps,
+                    lowered_nodes: &mut nodes,
+                    object_lowered_nodes,
+                };
+                lower_term(&pt.contract, &mut ctx)
             };
-            if let Ok(lct) = lower_term(&pt.contract, &mut ctx) {
+            if let Ok(lct) = lct_res {
                 let mut lowered_layers = Vec::with_capacity(pt.layers.len());
                 let mut all_ok = true;
                 for l in &pt.layers {
-                    if let (Ok(lc), Ok(lt)) = (
-                        lower_term(&l.contract, &mut ctx),
-                        lower_term(&l.term, &mut ctx),
-                    ) {
+                    let l_impls: BTreeSet<SlotPath> = l
+                        .deps
+                        .iter()
+                        .filter_map(|d| match d {
+                            ReadDep::Impl { path, .. } => Some(path.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let lc_res = {
+                        let mut ctx = LowerCtx {
+                            caller: p,
+                            impl_deps: &l_impls,
+                            data_schemas: lowered_data,
+                            struct_schemas: lowered_structs,
+                            struct_node_counts,
+                            traits: &empty_traits,
+                            known_slots,
+                            bundle_guards: &l.contract_bundle_guards,
+                            bundle_deps: &mut bdeps,
+                            lowered_nodes: &mut nodes,
+                            object_lowered_nodes,
+                        };
+                        lower_term(&l.contract, &mut ctx)
+                    };
+                    let lt_res = {
+                        let mut ctx = LowerCtx {
+                            caller: p,
+                            impl_deps: &l_impls,
+                            data_schemas: lowered_data,
+                            struct_schemas: lowered_structs,
+                            struct_node_counts,
+                            traits: &empty_traits,
+                            known_slots,
+                            bundle_guards: &l.bundle_guards,
+                            bundle_deps: &mut bdeps,
+                            lowered_nodes: &mut nodes,
+                            object_lowered_nodes,
+                        };
+                        lower_term(&l.term, &mut ctx)
+                    };
+                    if let (Ok(lc), Ok(lt)) = (lc_res, lt_res) {
                         lowered_layers.push(PendingLayer {
                             source_spec: l.source_spec.clone(),
                             contract: lc,
@@ -6913,21 +7144,32 @@ fn build_trait_infos(
         // Collect all direct child slots of `tpath` (excluding `META`) under ONE cumulative node cap (`R12-S2-05`).
         let mut raw_members: BTreeMap<String, Term> = BTreeMap::new();
         let mut total_trait_nodes = 0usize;
-        for (p, (ct, _)) in resolved_abstracts {
+        for (p, (ct, deps)) in resolved_abstracts {
             if p.parent().as_ref() == Some(tpath)
                 && let Some(leaf) = p.leaf_name()
                 && leaf != "META"
             {
+                let impl_deps: BTreeSet<SlotPath> = deps
+                    .iter()
+                    .filter_map(|d| match d {
+                        ReadDep::Impl { path, .. } => Some(path.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let bguards = abstract_bundle_guards
+                    .get(p)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let mut bdeps = Vec::new();
                 let mut ctx = LowerCtx {
                     caller: p,
-                    impl_deps: &empty_impls,
+                    impl_deps: &impl_deps,
                     data_schemas: lowered_data,
                     struct_schemas: lowered_structs,
                     struct_node_counts,
                     traits: &empty_traits,
                     known_slots,
-                    bundle_guards: &[],
+                    bundle_guards: bguards,
                     bundle_deps: &mut bdeps,
                     lowered_nodes: &mut total_trait_nodes,
                     object_lowered_nodes,
@@ -6940,16 +7182,25 @@ fn build_trait_infos(
                 && let Some(leaf) = p.leaf_name()
                 && leaf != "META"
             {
+                let ct_impls: BTreeSet<SlotPath> = pt
+                    .layers
+                    .iter()
+                    .flat_map(|l| l.deps.iter())
+                    .filter_map(|d| match d {
+                        ReadDep::Impl { path, .. } => Some(path.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 let mut bdeps = Vec::new();
                 let mut ctx = LowerCtx {
                     caller: p,
-                    impl_deps: &empty_impls,
+                    impl_deps: &ct_impls,
                     data_schemas: lowered_data,
                     struct_schemas: lowered_structs,
                     struct_node_counts,
                     traits: &empty_traits,
                     known_slots,
-                    bundle_guards: &[],
+                    bundle_guards: &pt.contract_bundle_guards,
                     bundle_deps: &mut bdeps,
                     lowered_nodes: &mut total_trait_nodes,
                     object_lowered_nodes,
@@ -7123,7 +7374,7 @@ fn expand_using_binder_body(
     ctx: &mut LowerCtx<'_>,
     depth: usize,
 ) -> Result<Term, ObjError> {
-    ctx.charge(1)?;
+    ctx.charge(crate::infer::term_node_weight(term))?;
     if matches!(term, Term::Let { .. }) {
         let mut frames = Vec::new();
         let mut cur = term;
@@ -7674,6 +7925,7 @@ fn lower_match_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Resul
             return Err(ObjError::NotADataSchema(dpath));
         };
     check_opaque_access(ctx.caller, &dpath, is_opaque, ctx.impl_deps)?;
+    ctx.bundle_deps.push(dpath.clone());
     let mut scrut: Option<Term> = None;
     let mut motive: Option<Term> = None;
     let mut arms: Vec<MatchArm> = Vec::new();
@@ -7714,6 +7966,7 @@ fn lower_new_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<
         return Err(ObjError::NotAStructSchema(spath));
     };
     check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
+    ctx.bundle_deps.push(spath.clone());
     let Term::RecordVal(raw_fields) = arg else {
         return Err(ObjError::NotAStructSchema(spath));
     };
@@ -7767,6 +8020,7 @@ fn lower_with_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result
         return Err(ObjError::NotAStructSchema(spath));
     };
     check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
+    ctx.bundle_deps.push(spath.clone());
     let Term::RecordVal(raw_updates) = arg else {
         return Err(ObjError::NotAStructSchema(spath));
     };
@@ -7784,6 +8038,7 @@ fn lower_with_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result
     let scrut = lower_term(scrut_raw, ctx)?;
     if sinfo.is_nominal() {
         let m = sinfo.fields.len();
+        ctx.charge(m.saturating_add(3))?;
         let mut ctor_fields = Vec::with_capacity(m);
         for (i, (fname, _)) in sinfo.fields.iter().enumerate() {
             if let Some(uval) = updates.get(fname) {
@@ -7858,6 +8113,7 @@ fn lower_ctor(
         let dpath = parse_nonempty_sentinel_path(dpart, "Ctor", ctx.caller)?;
         if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
             check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
+            ctx.bundle_deps.push(dpath.clone());
             let Some(&resolved_idx) = dinfo.ctor_index.get(cname) else {
                 return Err(ObjError::UnknownCtor {
                     data: dpath,
@@ -7875,6 +8131,7 @@ fn lower_ctor(
             && cname == "Mk"
         {
             check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
+            ctx.bundle_deps.push(dpath.clone());
             Ok(Term::Ctor {
                 data_name: dpath.env_symbol(),
                 ctor_idx: 0,
@@ -7888,10 +8145,12 @@ fn lower_ctor(
         let dpath = parse_nonempty_sentinel_path(data_name, "Ctor", ctx.caller)?;
         if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
             check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
+            ctx.bundle_deps.push(dpath.clone());
         } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
             && sinfo.is_nominal()
         {
             check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
+            ctx.bundle_deps.push(dpath.clone());
         }
         Ok(Term::Ctor {
             data_name: dpath.env_symbol(),
@@ -7921,12 +8180,14 @@ fn lower_global(name: &str, term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term,
     if !name.starts_with('@') && !name.starts_with('^') {
         let sp = SlotPath::from_dotted(name);
         if ctx.data_schemas.contains_key(&sp) {
+            ctx.bundle_deps.push(sp.clone());
             return Ok(Term::DataTy {
                 name: sp.env_symbol(),
                 args: Vec::new(),
             });
         }
         if let Some(sinfo) = ctx.struct_schemas.get(&sp) {
+            ctx.bundle_deps.push(sp.clone());
             if sinfo.is_nominal() {
                 return Ok(Term::DataTy {
                     name: sp.env_symbol(),

@@ -473,19 +473,20 @@ impl PathMap {
         Ok(key.to_vec())
     }
 
-    /// Exact associative composition with bounded rule/depth AND cumulative work limits (`R6-S2-04`, `R13-S2-02`).
+    fn clone_work_cost(&self) -> usize {
+        self.rules
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len) + 1)
+            .sum::<usize>()
+            .max(1)
+    }
+
+    /// Exact associative composition with bounded rule/depth AND cumulative work limits (`R6-S2-04`, `R13-S2-02`, `R14-S2-03`).
     pub fn try_compose_metered(
         &self,
         inner: &PathMap,
         work_budget: &mut usize,
     ) -> Result<PathMap, &'static str> {
-        if self.is_identity() {
-            return Ok(inner.clone());
-        }
-        if inner.is_identity() {
-            return Ok(self.clone());
-        }
-
         let mut charge = |cost: usize| -> Result<(), &'static str> {
             let c = cost.max(1);
             if c > *work_budget {
@@ -495,8 +496,21 @@ impl PathMap {
             Ok(())
         };
 
+        if self.is_identity() {
+            charge(inner.clone_work_cost())?;
+            return Ok(inner.clone());
+        }
+        if inner.is_identity() {
+            charge(self.clone_work_cost())?;
+            return Ok(self.clone());
+        }
+
         // Materialize implicit `[] -> Some([])` in effective copies.
-        charge(self.rules.len() + inner.rules.len() + 2)?;
+        charge(
+            self.clone_work_cost()
+                .saturating_add(inner.clone_work_cost())
+                .saturating_add(2),
+        )?;
         let mut inner_eff = inner.rules.clone();
         inner_eff
             .entry(Vec::new())

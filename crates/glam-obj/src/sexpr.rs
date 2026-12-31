@@ -537,6 +537,8 @@ struct ElabCtx {
     ast_depth: usize,
 }
 
+const MAX_NON_LET_DEPTH: usize = 128;
+
 impl ElabCtx {
     fn push_local(&mut self, mult: Usage, name: String) -> Result<(), SexprError> {
         self.push_local_inner(mult, name, false)
@@ -631,7 +633,6 @@ impl ElabCtx {
     }
 
     fn check_flat_chain(&self, kind: &str, added: usize) -> Result<(), SexprError> {
-        const MAX_NON_LET_DEPTH: usize = 128;
         if self.ast_depth.saturating_add(added.saturating_sub(1)) > MAX_NON_LET_DEPTH {
             return Err(SexprError::elab(format!(
                 "`{kind}` chain depth ({} + {added}) exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})",
@@ -643,7 +644,6 @@ impl ElabCtx {
 
     fn elab_term(&mut self, s: &Sexpr) -> Result<Term, SexprError> {
         const MAX_ELAB_DEPTH: usize = 64;
-        const MAX_NON_LET_DEPTH: usize = 128;
         if self.elab_depth == 0 {
             // Iterative O(1)-stack pre-check so hostilely deep S-exprs never enter recursive elaboration.
             let mut stack: Vec<(&Sexpr, usize)> = vec![(s, 0)];
@@ -1638,86 +1638,123 @@ impl ElabCtx {
         let mut steps = Vec::with_capacity(bindings.len());
         let mut borrow_steps = 0usize;
         let max_borrow_steps = crate::envelope::MAX_WIRE_DEPTH / 2;
-        for b in bindings {
-            let Sexpr::List(parts) = b else {
-                return Err(SexprError::elab("`:let*` binding must be a list"));
-            };
-            let (mult, name, ty, val_sexpr) = if parts.len() == 2 {
-                let (m, n, t) = self.parse_typed_binder(&parts[0])?;
-                (m, n, t, &parts[1])
-            } else if parts.len() == 4 && matches!(&parts[1], Sexpr::Atom(s) if s == ":") {
-                let raw_n = expect_atom(&parts[0], "binder name")?;
-                let (m, n) = parse_local_sigil(raw_n)?;
-                let t = self.elab_term(&parts[2])?;
-                (m, n, t, &parts[3])
-            } else {
-                return Err(SexprError::elab(
-                    "`:let*` binding must be `(($x : Ty) val)` or `($x : Ty val)`",
-                ));
-            };
-
-            if let Sexpr::List(vp) = val_sexpr
-                && matches!(vp.first(), Some(Sexpr::Atom(a)) if a == ":borrow")
-                && vp.len() == 6
-                && matches!(&vp[2], Sexpr::Atom(a) if a == "as" || a == ":as")
-                && matches!(&vp[4], Sexpr::Atom(a) if a == "in" || a == ":in")
-            {
-                borrow_steps += 1;
-                if borrow_steps > max_borrow_steps {
-                    return Err(SexprError::elab(format!(
-                        "`:let*` exceeds maximum nested `:borrow` steps ({max_borrow_steps})"
-                    )));
-                }
-                let (tm, tname) = parse_local_sigil(expect_atom(&vp[1], ":borrow target")?)?;
-                let target = self.elab_term(&vp[1])?;
-                let (bm, bname) = parse_local_sigil(expect_atom(&vp[3], ":borrow alias")?)?;
-                self.push_local(bm, bname)?;
-                let obs = self.elab_term(&vp[5])?;
-                self.pop_local();
-                self.push_borrow_restored(tm, tname)?;
-                self.push_anon(Usage::Many);
-                self.push_local(mult, name)?;
-                steps.push(LetStarStep::Borrow {
-                    target,
-                    obs,
-                    mult,
-                    ty,
-                });
-            } else if let Some((borrows, rewritten_obs)) =
-                extract_inline_borrows(val_sexpr, self.locals.len())
-            {
-                borrow_steps += 1;
-                if borrow_steps > max_borrow_steps {
-                    return Err(SexprError::elab(format!(
-                        "`:let*` exceeds maximum nested `:borrow` steps ({max_borrow_steps})"
-                    )));
-                }
-                if borrows.len() > 1 {
+        let saved_ast = self.ast_depth;
+        let mut pushed_locals = 0usize;
+        let inner_res: Result<Term, SexprError> = (|| {
+            for b in bindings {
+                let Sexpr::List(parts) = b else {
+                    return Err(SexprError::elab("`:let*` binding must be a list"));
+                };
+                let (mult, name, ty, val_sexpr) = if parts.len() == 2 {
+                    let (m, n, t) = self.parse_typed_binder(&parts[0])?;
+                    (m, n, t, &parts[1])
+                } else if parts.len() == 4 && matches!(&parts[1], Sexpr::Atom(s) if s == ":") {
+                    let raw_n = expect_atom(&parts[0], "binder name")?;
+                    let (m, n) = parse_local_sigil(raw_n)?;
+                    let t = self.elab_term(&parts[2])?;
+                    (m, n, t, &parts[3])
+                } else {
                     return Err(SexprError::elab(
-                        "single-call `&!var` sugar supports borrowing one linear variable per call (it may appear multiple times); nest explicit `(:borrow ...)` to borrow multiple distinct variables",
+                        "`:let*` binding must be `(($x : Ty) val)` or `($x : Ty val)`",
                     ));
+                };
+
+                if let Sexpr::List(vp) = val_sexpr
+                    && matches!(vp.first(), Some(Sexpr::Atom(a)) if a == ":borrow")
+                    && vp.len() == 6
+                    && matches!(&vp[2], Sexpr::Atom(a) if a == "as" || a == ":as")
+                    && matches!(&vp[4], Sexpr::Atom(a) if a == "in" || a == ":in")
+                {
+                    borrow_steps += 1;
+                    if borrow_steps > max_borrow_steps {
+                        return Err(SexprError::elab(format!(
+                            "`:let*` exceeds maximum nested `:borrow` steps ({max_borrow_steps})"
+                        )));
+                    }
+                    if self.ast_depth >= MAX_NON_LET_DEPTH {
+                        return Err(SexprError::elab(format!(
+                            "`:let*` `:borrow` chain depth ({}) exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})",
+                            self.ast_depth
+                        )));
+                    }
+                    let (tm, tname) = parse_local_sigil(expect_atom(&vp[1], ":borrow target")?)?;
+                    let target = self.elab_term(&vp[1])?;
+                    let (bm, bname) = parse_local_sigil(expect_atom(&vp[3], ":borrow alias")?)?;
+                    self.push_local(bm, bname)?;
+                    let obs_res = self.elab_term(&vp[5]);
+                    self.pop_local();
+                    let obs = obs_res?;
+                    self.ast_depth += 1;
+                    self.push_borrow_restored(tm, tname)?;
+                    pushed_locals += 1;
+                    self.push_anon(Usage::Many);
+                    pushed_locals += 1;
+                    self.push_local(mult, name)?;
+                    pushed_locals += 1;
+                    steps.push(LetStarStep::Borrow {
+                        target,
+                        obs,
+                        mult,
+                        ty,
+                    });
+                } else if let Some((borrows, rewritten_obs)) =
+                    extract_inline_borrows(val_sexpr, self.locals.len())
+                {
+                    borrow_steps += 1;
+                    if borrow_steps > max_borrow_steps {
+                        return Err(SexprError::elab(format!(
+                            "`:let*` exceeds maximum nested `:borrow` steps ({max_borrow_steps})"
+                        )));
+                    }
+                    if self.ast_depth >= MAX_NON_LET_DEPTH {
+                        return Err(SexprError::elab(format!(
+                            "`:let*` `:borrow` chain depth ({}) exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})",
+                            self.ast_depth
+                        )));
+                    }
+                    if borrows.len() > 1 {
+                        return Err(SexprError::elab(
+                            "single-call `&!var` sugar supports borrowing one linear variable per call (it may appear multiple times); nest explicit `(:borrow ...)` to borrow multiple distinct variables",
+                        ));
+                    }
+                    let (tname, bname) = &borrows[0];
+                    let target = self.elab_atom(tname)?;
+                    self.push_local(Usage::Many, bname.clone())?;
+                    let obs_res = self.elab_term(&rewritten_obs);
+                    self.pop_local();
+                    let obs = obs_res?;
+                    self.ast_depth += 1;
+                    self.push_local(Usage::One, tname.clone())?;
+                    pushed_locals += 1;
+                    self.push_anon(Usage::Many);
+                    pushed_locals += 1;
+                    self.push_local(mult, name)?;
+                    pushed_locals += 1;
+                    steps.push(LetStarStep::Borrow {
+                        target,
+                        obs,
+                        mult,
+                        ty,
+                    });
+                } else {
+                    let val = self.elab_term(val_sexpr)?;
+                    self.push_local(mult, name)?;
+                    pushed_locals += 1;
+                    steps.push(LetStarStep::Let { mult, ty, val });
                 }
-                let (tname, bname) = &borrows[0];
-                let target = self.elab_atom(tname)?;
-                self.push_local(Usage::Many, bname.clone())?;
-                let obs = self.elab_term(&rewritten_obs)?;
-                self.pop_local();
-                self.push_local(Usage::One, tname.clone())?;
-                self.push_anon(Usage::Many);
-                self.push_local(mult, name)?;
-                steps.push(LetStarStep::Borrow {
-                    target,
-                    obs,
-                    mult,
-                    ty,
-                });
-            } else {
-                let val = self.elab_term(val_sexpr)?;
-                self.push_local(mult, name)?;
-                steps.push(LetStarStep::Let { mult, ty, val });
             }
-        }
-        let mut body = self.elab_term(body_sexpr)?;
+            self.elab_term(body_sexpr)
+        })();
+        self.ast_depth = saved_ast;
+        let mut body = match inner_res {
+            Ok(b) => b,
+            Err(e) => {
+                for _ in 0..pushed_locals {
+                    self.pop_local();
+                }
+                return Err(e);
+            }
+        };
         for step in steps.into_iter().rev() {
             match step {
                 LetStarStep::Let { mult, ty, val } => {
@@ -1917,10 +1954,30 @@ impl ElabCtx {
         };
         if parts.first().is_some_and(|p| matches!(p, Sexpr::List(_))) {
             let mut out = Vec::with_capacity(parts.len());
-            for b in parts {
-                let (m, n, ty) = self.parse_typed_binder(b)?;
-                self.push_local(m, n)?;
-                out.push((m, ty));
+            let saved_ast = self.ast_depth;
+            let res: Result<(), SexprError> = (|| {
+                for (i, b) in parts.iter().enumerate() {
+                    if i > 0 {
+                        if self.ast_depth >= MAX_NON_LET_DEPTH {
+                            return Err(SexprError::elab(format!(
+                                "binder telescope depth ({}) exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})",
+                                self.ast_depth
+                            )));
+                        }
+                        self.ast_depth += 1;
+                    }
+                    let (m, n, ty) = self.parse_typed_binder(b)?;
+                    self.push_local(m, n)?;
+                    out.push((m, ty));
+                }
+                Ok(())
+            })();
+            self.ast_depth = saved_ast;
+            if let Err(e) = res {
+                for _ in 0..out.len() {
+                    self.pop_local();
+                }
+                return Err(e);
             }
             Ok(out)
         } else {
@@ -2386,16 +2443,38 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                 let raw_path = expect_atom(&sig[0], "alias name")?;
                 let path = validate_decl_slot_path(raw_path, true)?;
                 ctx.check_flat_chain(":alias", sig.len() - 1)?;
+                let saved_ast = ctx.ast_depth;
                 let mut binders = Vec::with_capacity(sig.len() - 1);
-                for b in &sig[1..] {
-                    let (mult, name, pty) = ctx.parse_typed_binder(b)?;
-                    ctx.push_local(mult, name)?;
+                for (i, b) in sig[1..].iter().enumerate() {
+                    if i > 0 {
+                        if ctx.ast_depth >= MAX_NON_LET_DEPTH {
+                            ctx.ast_depth = saved_ast;
+                            return Err(SexprError::elab(format!(
+                                "`:alias` binder telescope depth ({}) exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})",
+                                ctx.ast_depth
+                            )));
+                        }
+                        ctx.ast_depth += 1;
+                    }
+                    let (mult, name, pty) = match ctx.parse_typed_binder(b) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            ctx.ast_depth = saved_ast;
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = ctx.push_local(mult, name) {
+                        ctx.ast_depth = saved_ast;
+                        return Err(e);
+                    }
                     binders.push((mult, pty));
                 }
+                ctx.ast_depth = saved_ast;
                 let extra = binders.len().saturating_sub(1);
                 ctx.ast_depth += extra;
-                let mut body = ctx.elab_term(&parts[3])?;
+                let body_res = ctx.elab_term(&parts[3]);
                 ctx.ast_depth -= extra;
+                let mut body = body_res?;
                 let mut contract = Term::Type(0);
                 for (mult, pty) in binders.into_iter().rev() {
                     ctx.pop_local();

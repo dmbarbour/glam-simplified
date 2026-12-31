@@ -527,11 +527,14 @@ pub(crate) fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> 
                 if j != i {
                     deps.insert(j);
                 }
-            } else if let Some(def) = env.get(&name)
-                && let Some(body) = &def.body
-            {
+            } else if let Some(def) = env.get(&name) {
+                // Walk BOTH `def.ty` and `def.body` so an inductive depending on an opaque/non-alias
+                // slot whose type mentions another inductive is ordered AFTER that inductive (`R14-S2-04`).
                 let mut more = BTreeSet::new();
-                collect_term_globals(body, &mut more);
+                collect_term_globals(&def.ty, &mut more);
+                if let Some(body) = &def.body {
+                    collect_term_globals(body, &mut more);
+                }
                 for m in more {
                     if !seen_names.contains(&m) {
                         queue.push(m);
