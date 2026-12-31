@@ -914,12 +914,14 @@ mod tests {
             slot: Some(SlotPath::single("a")),
             expr: Term::UnitVal,
             env_data: vec![],
+            env_type_flags: vec![],
         });
         let lh2 = Value::lazy(LazyHandle {
             root_spec: None,
             slot: Some(SlotPath::single("b")),
             expr: Term::UnitVal,
             env_data: vec![],
+            env_type_flags: vec![],
         });
         assert_ne!(
             lh1.content_hash(),
@@ -4493,6 +4495,339 @@ mod tests {
                              : (:sigma ($p : (:Eq :U64 0 0)) (:Eq :U64 1 1))))))
                     k)))"#;
             assert_eq!(eval_checked(src_b, "main"), Value::Int(IntKind::U64, 29));
+        }
+    }
+
+    #[test]
+    fn audit_r11_s3_rec_shift_prop_family_dep_pi_if_and_unfold() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let eval_checked = |src: &str, slot: &str| -> Value {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            let root = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), root)
+                .unwrap_or_else(|e| panic!("check_object failed: {e:?}\n{src}"));
+            ObjectEvaluator::new(
+                rep.resolved,
+                EvalConfig {
+                    max_steps: 100_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .eval_slot(&SlotPath::from_dotted(slot))
+            .unwrap_or_else(|e| panic!("eval_slot({slot}) failed: {e}\n{src}"))
+        };
+
+        // ------------------------------------------------------------------
+        // R11-S3-01 (CRITICAL): Off-by-1 De Bruijn binder shift on `Term::Rec.ret_ty`
+        // ------------------------------------------------------------------
+        {
+            let src_a = r#"(:tx
+                (:data Nat () (Z) (S ($ .)))
+                (:introduce main : :U64 =
+                  ((:lam ((~P : :Prop) (~A : (:Type 0)) ($x : ~A))
+                     ((:rec ($go $n : Nat) -> ~A
+                        (:match $n Nat ~A
+                          (:arm Z () $x)
+                          (:arm S ($m) ($go $m))))
+                      (:ctor Nat.S (:ctor Nat.Z))))
+                   (:Eq :U64 0 0)
+                   :U64
+                   42)))"#;
+            assert_eq!(eval_checked(src_a, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_b = r#"(:tx
+                (:data Nat () (Z) (S ($ .)))
+                (:introduce main : :U64 =
+                  ((:lam ((~P : :Prop) ($pf : ~P))
+                     (:proj
+                       (:record
+                         (k 42)
+                         (q (:rec ($go $n : Nat) -> ~P $pf)))
+                       k))
+                   (:Eq :U64 0 0)
+                   (:refl :U64 0))))"#;
+            assert_eq!(eval_checked(src_b, "main"), Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S3-02 (HIGH): Missing `+fi`/`+1` De Bruijn shifts on `LocalTy` in
+        // `collect_runtime_free_vars` (`Match` fields & `Rec.arg_ty`)
+        // ------------------------------------------------------------------
+        {
+            let src_a = r#"(:tx
+                (:data Box3 ((~T : (:Type 0))) (Mk ($ :Prop) ($ :Prop) ($ (:Record (v ~T)))))
+                (:introduce main : :U64 =
+                  (:let ($flag : :Bool) :true
+                    (:let ($out : (:Lazy :U64))
+                      (:lazy
+                        ((:lam ((~T : (:Type 0)) ($box : (:Data Box3 ~T)))
+                           (:match $box Box3 ~T
+                             (:arm Mk ($P0 $P1 $rec)
+                               (:proj
+                                 (:record
+                                   (k (:if $flag (:proj $rec v) (:proj $rec v))))
+                                 k))))
+                         :U64
+                         (:ctor Box3.Mk (:type-args :U64)
+                           (:Eq :U64 0 0) (:Eq :U64 0 0) (:record (v 99)))))
+                      (:force $out)))))"#;
+            assert_eq!(eval_checked(src_a, "main"), Value::Int(IntKind::U64, 99));
+
+            // `Rec.arg_ty` mentions outer `~T`: missing `+1` shift after `rec_self`
+            let src_b = r#"(:tx
+                (:data Wrap ((~T : (:Type 0))) (W ($ (:Record (v ~T)))))
+                (:introduce main : :U64 =
+                  (:let ($flag : :Bool) :true
+                    (:let ($out : (:Lazy :U64))
+                      (:lazy
+                        ((:lam ((~P : :Prop) (~T : (:Type 0)) ($w : (:Data Wrap ~T)))
+                           ((:rec ($go $x : (:Data Wrap ~T)) -> :U64
+                              (:match $x Wrap :U64
+                                (:arm W ($rec)
+                                  (:proj
+                                    (:record (k (:if $flag 77 88)))
+                                    k))))
+                            $w))
+                         (:Eq :U64 0 0)
+                         :U64
+                         (:ctor Wrap.W (:type-args :U64) (:record (v 77)))))
+                      (:force $out)))))"#;
+            assert_eq!(eval_checked(src_b, "main"), Value::Int(IntKind::U64, 77));
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S3-03 (HIGH): `prop_family` dropped across `LazyHandle`/`Force`,
+        // `LetPair`, `Match`, and `Borrow`
+        // ------------------------------------------------------------------
+        {
+            let src_lazy = r#"(:tx
+                (:introduce main : :U64 =
+                  ((:lam (~P : :Prop)
+                     (:let ($l : (:Lazy (:Record (k :U64) (q (:-> ($ ~P) ~P)))))
+                       (:lazy (:record (k 42) (q (:lam ($x : ~P) $x))))
+                       (:proj (:force $l) k)))
+                   (:Eq :U64 0 0))))"#;
+            assert_eq!(eval_checked(src_lazy, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_pair = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($p : (:sigma ($P : :Prop) :U64))
+                    (:pair ($ (:Eq :U64 0 0)) 42 : (:sigma ($P : :Prop) :U64))
+                    (:let-pair ($P $n) $p
+                      (:proj (:record (k $n) (q (:lam ($x : $P) $x))) k)))))"#;
+            assert_eq!(eval_checked(src_pair, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_match = r#"(:tx
+                (:data BoxProp () (Mk ($ :Prop)))
+                (:introduce main : :U64 =
+                  (:match (:ctor BoxProp.Mk (:Eq :U64 0 0)) BoxProp :U64
+                    (:arm Mk ($P)
+                      (:proj (:record (k 42) (q (:lam ($x : $P) $x))) k)))))"#;
+            assert_eq!(
+                eval_checked(src_match, "main"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            let src_match_param = r#"(:tx
+                (:data BoxT ((~T : (:Type 0))) (Mk ($ ~T)))
+                (:introduce main : :U64 =
+                  (:let ($b : (:Data BoxT :Prop))
+                    (:ctor BoxT.Mk (:type-args :Prop) (:Eq :U64 0 0))
+                    (:match $b BoxT :U64
+                      (:arm Mk ($P)
+                        (:proj (:record (k 42) (q (:lam ($x : $P) $x))) k))))))"#;
+            assert_eq!(
+                eval_checked(src_match_param, "main"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            let src_borrow = r#"(:tx
+                (:introduce main : :U64 =
+                  (:borrow (:Eq :U64 0 0) &b ($P $r)
+                    0
+                    (:proj (:record (k 42) (q (:lam ($x : $P) $x))) k))))"#;
+            assert_eq!(
+                eval_checked(src_borrow, "main"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            let src_borrow_var = r#"(:tx
+                (:introduce main : :U64 =
+                  ((:lam ($P : :Prop)
+                     (:borrow $P &b ($P2 $r)
+                       (:Eq :U64 1 1)
+                       (:proj
+                         (:record
+                           (k 42)
+                           (q1 (:lam ($x : $P2) $x))
+                           (q2 (:lam ($y : $r) $y)))
+                         k)))
+                   (:Eq :U64 0 0))))"#;
+            assert_eq!(
+                eval_checked(src_borrow_var, "main"),
+                Value::Int(IntKind::U64, 42)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S3-04 (HIGH): Dependent `App` in `app_head_returns_prop` &
+        // multi-stage dependent `Pi` spines
+        // ------------------------------------------------------------------
+        {
+            let src_a = r#"(:tx
+                (:abstract dep_ty : (:pi (($b : :Bool)) (:if $b :U64 :Prop)))
+                (:abstract abs_pf : (dep_ty :false))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 42) (p abs_pf)) k)))"#;
+            assert_eq!(eval_checked(src_a, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_b = r#"(:tx
+                (:abstract dep_fn2 :
+                  (:pi (($b : :Bool))
+                    (:if $b
+                      (:-> ($ :U64) :U64)
+                      (:-> ($ :U64) :Prop))))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 42) (p (dep_fn2 :false 0))) k)))"#;
+            assert_eq!(eval_checked(src_b, "main"), Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S3-05 (HIGH): Missing `0`-erasure for `Term::If`, polymorphic/
+        // dependent `Lam` args, & stuck `Proj`/`Force`/`LetPair` in type position
+        // ------------------------------------------------------------------
+        {
+            let src_a = r#"(:tx
+                (:abstract abs_b : :Bool)
+                (:introduce f : (:pi ((~T : (:Type 0)) ($x : ~T)) :U64) =
+                  (:lam ((~T : (:Type 0)) ($x : ~T)) 42))
+                (:introduce main : :U64 =
+                  (f :Prop (:if abs_b (:Eq :U64 0 0) (:Eq :U64 1 1)))))"#;
+            assert_eq!(eval_checked(src_a, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_a2 = r#"(:tx
+                (:abstract abs_b : :Bool)
+                (:introduce main : :U64 =
+                  (:borrow (:if abs_b (:refl :U64 0) (:refl :U64 0)) &p ($p $r) 0 42)))"#;
+            assert_eq!(eval_checked(src_a2, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_a3 = r#"(:tx
+                (:abstract abs_p : :Prop)
+                (:introduce g : (:pi (($flag : :Bool) ($x : (:if $flag :U64 :Prop))) :U64) =
+                  (:lam (($flag : :Bool) ($x : (:if $flag :U64 :Prop))) 42))
+                (:introduce main : :U64 = (g :false abs_p)))"#;
+            assert_eq!(eval_checked(src_a3, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_b1 = r#"(:tx
+                (:abstract abs_r : (:Record (P :Prop)))
+                (:abstract abs_pf : (:proj abs_r P))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 42) (p abs_pf)) k)))"#;
+            assert_eq!(eval_checked(src_b1, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_b2 = r#"(:tx
+                (:abstract abs_p : (:sigma ($x : :U64) :U64))
+                (:abstract abs_pf : (:let-pair ($x $y) abs_p (:Eq :U64 $x $x)))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 42) (p abs_pf)) k)))"#;
+            assert_eq!(eval_checked(src_b2, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_b3 = r#"(:tx
+                (:abstract abs_lz : (:Lazy :Prop))
+                (:abstract abs_pf : (:force abs_lz))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 42) (p abs_pf)) k)))"#;
+            assert_eq!(eval_checked(src_b3, "main"), Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S3-06 (HIGH): `unfold_type_head` omits `Rec` on `Ctor` & `TryAlt`
+        // ------------------------------------------------------------------
+        {
+            let src_a = r#"(:tx
+                (:data Nat () (Z) (S ($ .)))
+                (:introduce choose_ty : (:-> ($ Nat) (:Type 0)) =
+                  (:rec ($go $n : Nat) -> (:Type 0)
+                    (:match $n Nat (:Type 0)
+                      (:arm Z () :U64)
+                      (:arm S ($m) :Prop))))
+                (:abstract abs_p : (choose_ty (:ctor Nat.S (:ctor Nat.Z))))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 42) (q abs_p)) k)))"#;
+            assert_eq!(eval_checked(src_a, "main"), Value::Int(IntKind::U64, 42));
+
+            let src_b = r#"(:tx
+                (:data Nat () (Z) (S ($ .)))
+                (:introduce fn_ty : (:-> ($ Nat) (:Type 0)) =
+                  (:rec ($go $n : Nat) -> (:Type 0)
+                    (:match $n Nat (:Type 0)
+                      (:arm Z () :U64)
+                      (:arm S ($m) (:-> ($ :U64) :U64)))))
+                (:introduce fn_slot : (fn_ty (:ctor Nat.S (:ctor Nat.Z))) =
+                  (:let ($k : :U64) 1 (:lam ($x : :U64) (:u64.add.wrap $x $k))))
+                (:introduce main : :U64 =
+                  (:array-get :U64 4 (:array-tabulate :U64 4 fn_slot) 3)))"#;
+            assert_eq!(eval_checked(src_b, "main"), Value::Int(IntKind::U64, 4));
+
+            let src_c = r#"(:tx
+                (:abstract abs_p :
+                  (:let-pair ($ok $T)
+                    (:try-alt
+                      (:pair ($ :false) :U64 : (:sigma ($ok : :Bool) (:Type 0)))
+                      (:pair ($ :true) :Prop : (:sigma ($ok : :Bool) (:Type 0))))
+                    $T))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 42) (q abs_p)) k)))"#;
+            assert_eq!(eval_checked(src_c, "main"), Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S3-07 (MEDIUM): `Proj` of outer-`env` record via `If`, `Force`,
+        // or `array_get` inside `RecordVal` proof lambda
+        // ------------------------------------------------------------------
+        {
+            let src_if = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($r : (:Record (x :U64) (p (:Eq :U64 1 1))))
+                    (:record (x 1) (p (:refl :U64 1)))
+                    (:proj
+                      (:record
+                        (k 7)
+                        (q (:lam ($z : :U64) (:proj (:if :true $r $r) p))))
+                      k))))"#;
+            assert_eq!(eval_checked(src_if, "main"), Value::Int(IntKind::U64, 7));
+
+            let src_force = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($lz : (:Lazy (:Record (x :U64) (p (:Eq :U64 1 1)))))
+                    (:lazy (:record (x 1) (p (:refl :U64 1))))
+                    (:proj
+                      (:record
+                        (k 8)
+                        (q (:lam ($z : :U64) (:proj (:force $lz) p))))
+                      k))))"#;
+            assert_eq!(eval_checked(src_force, "main"), Value::Int(IntKind::U64, 8));
+
+            let src_arr = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($arr : (:Array 2 (:Record (x :U64) (p (:Eq :U64 1 1)))))
+                    (:array-tabulate (:Record (x :U64) (p (:Eq :U64 1 1))) 2
+                      (:lam ($i : :U64) (:record (x $i) (p (:refl :U64 1)))))
+                    (:proj
+                      (:record
+                        (k 9)
+                        (q (:lam ($z : :U64)
+                             (:proj (:array-get (:Record (x :U64) (p (:Eq :U64 1 1))) 2 $arr 0) p))))
+                      k))))"#;
+            assert_eq!(eval_checked(src_arr, "main"), Value::Int(IntKind::U64, 9));
         }
     }
 }

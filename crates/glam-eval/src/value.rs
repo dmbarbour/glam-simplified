@@ -232,6 +232,10 @@ impl ArrayBuf {
     }
 }
 
+/// Per-slot bitflags preserved inside `LazyHandle::env_type_flags` (`R11-S3-03`, `R11-S3-05`).
+pub const ENV_FLAG_PROP_FAMILY: u8 = 1;
+pub const ENV_FLAG_ERASED_TYPE_VAL: u8 = 2;
+
 /// First-order latent data demand handle (`Lazy A` — NEVER represents a function closure).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LazyHandle {
@@ -240,6 +244,9 @@ pub struct LazyHandle {
     pub expr: Term,
     /// First-order captured data values only (guaranteed closure-free!).
     pub env_data: Vec<Value>,
+    /// Optional per-slot type flags aligned with `env_data` (bit 0 = `prop_family`,
+    /// bit 1 = `erased_type_val`; empty when all captured slots are zero).
+    pub env_type_flags: Vec<u8>,
 }
 
 /// Pure first-order runtime value produced by `glam-eval`.
@@ -408,6 +415,7 @@ impl PartialEq for Value {
                         || a.slot != b.slot
                         || a.expr != b.expr
                         || a.env_data.len() != b.env_data.len()
+                        || a.env_type_flags != b.env_type_flags
                     {
                         return false;
                     }
@@ -839,6 +847,10 @@ impl Value {
                                 }
                                 lh.expr.encode(&mut sh);
                                 sh.write_usize(lh.env_data.len());
+                                sh.write_usize(lh.env_type_flags.len());
+                                for &f in &lh.env_type_flags {
+                                    sh.write_u8(f);
+                                }
                                 hashers.push(sh);
                                 stack.push(Frame::FinishSub(key));
                                 for v in lh.env_data.iter().rev() {
