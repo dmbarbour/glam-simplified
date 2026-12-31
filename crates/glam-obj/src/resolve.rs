@@ -221,6 +221,11 @@ pub struct ResolvedObject {
     pub mro: Vec<MappedSpec>,
     pub slots: BTreeMap<SlotPath, ResolvedSlot>,
     pub unfulfilled_abstracts: Vec<SlotPath>,
+    /// Compact Phase-3 lattice provenance bitmask per declared path (bit 0 = `default_only`,
+    /// bit 1 = `currently_removed`, bit 2 = `has_explicit_contract`) so mutant caches distinguish
+    /// `:default` vs `:introduce`, removed vs absent, and contract-less vs contracted `:default`
+    /// without perturbing `InterfaceHash`/`ImplHash` (`R8-S5-03`).
+    pub slot_provenance: BTreeMap<SlotPath, u8>,
 }
 
 /// Guard pairing a Phase-1/2 rewritten `@bundle:` instance path (`mapped_inst`) with its
@@ -405,9 +410,12 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     let mut ctor_fields: BTreeMap<SlotPath, TypedFieldsWithDeps> = BTreeMap::new();
     let mut struct_headers: BTreeMap<SlotPath, (bool, ResourceMode)> = BTreeMap::new();
     let mut struct_fields: BTreeMap<SlotPath, (Term, Vec<ReadDep>)> = BTreeMap::new();
+    let mut slot_provenance: BTreeMap<SlotPath, u8> = BTreeMap::new();
 
     for (path, stream) in &clauses_by_path {
-        match resolve_single_slot_clauses(path, stream, &ancestors)? {
+        let (outcome, prov) = resolve_single_slot_clauses(path, stream, &ancestors)?;
+        slot_provenance.insert(path.clone(), prov);
+        match outcome {
             SlotOutcome::Removed => {}
             SlotOutcome::Abstract(contract, deps, guards) => {
                 resolved_abstracts.insert(path.clone(), (contract, deps));
@@ -1027,6 +1035,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         mro,
         slots,
         unfulfilled_abstracts,
+        slot_provenance,
     })
 }
 
@@ -2783,7 +2792,7 @@ fn resolve_sub_prefix_inheritance(
                 let has_parent_def = effective_inherited.get(full_p).is_some_and(|inh_stream| {
                     !matches!(
                         resolve_single_slot_clauses(full_p, inh_stream, ancestors),
-                        Ok(SlotOutcome::Removed)
+                        Ok((SlotOutcome::Removed, _))
                     )
                 });
 
@@ -2872,7 +2881,7 @@ fn resolve_sub_prefix_inheritance(
                 }
                 if matches!(
                     resolve_single_slot_clauses(inh_p, inh_stream, ancestors),
-                    Ok(SlotOutcome::Removed)
+                    Ok((SlotOutcome::Removed, _))
                 ) {
                     continue;
                 }
@@ -4101,7 +4110,7 @@ fn resolve_single_slot_clauses(
     path: &SlotPath,
     clauses: &[FlatClause],
     ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
-) -> Result<SlotOutcome, ObjError> {
+) -> Result<(SlotOutcome, u8), ObjError> {
     let mut ever_declared = false;
     let mut currently_removed = false;
     let mut strong_introducers: Vec<MappedSpec> = Vec::new();
@@ -4747,35 +4756,41 @@ fn resolve_single_slot_clauses(
         });
     }
 
+    let prov: u8 = u8::from(!currently_removed && is_default_only)
+        | (u8::from(currently_removed) << 1)
+        | (u8::from(contract.is_some()) << 2);
+
     if currently_removed {
-        return Ok(SlotOutcome::Removed);
+        return Ok((SlotOutcome::Removed, prov));
     }
     if let Some((params, is_opaque, mode, deps)) = active_data_schema {
-        return Ok(SlotOutcome::DataSchema(params, is_opaque, mode, deps));
+        return Ok((SlotOutcome::DataSchema(params, is_opaque, mode, deps), prov));
     }
     if let Some((fields, deps)) = active_ctor_field {
-        return Ok(SlotOutcome::CtorField(fields, deps));
+        return Ok((SlotOutcome::CtorField(fields, deps), prov));
     }
     if let Some((is_opaque, mode)) = active_struct_schema {
-        return Ok(SlotOutcome::StructSchema(is_opaque, mode));
+        return Ok((SlotOutcome::StructSchema(is_opaque, mode), prov));
     }
     if let Some((fty, deps)) = active_struct_field {
-        return Ok(SlotOutcome::StructField(fty, deps));
+        return Ok((SlotOutcome::StructField(fty, deps), prov));
     }
     if !active_layers.is_empty() {
         let ct = contract.unwrap_or(Term::Type(0));
-        return Ok(SlotOutcome::Term(PendingTermSlot {
-            contract: ct,
-            layers: active_layers,
-            contract_replaced,
-            contract_bundle_guards,
-        }));
+        return Ok((
+            SlotOutcome::Term(PendingTermSlot {
+                contract: ct,
+                layers: active_layers,
+                contract_replaced,
+                contract_bundle_guards,
+            }),
+            prov,
+        ));
     }
     let ct = contract.ok_or_else(|| ObjError::OverrideUndefined(path.clone()))?;
-    Ok(SlotOutcome::Abstract(
-        ct,
-        abstract_deps,
-        contract_bundle_guards,
+    Ok((
+        SlotOutcome::Abstract(ct, abstract_deps, contract_bundle_guards),
+        prov,
     ))
 }
 

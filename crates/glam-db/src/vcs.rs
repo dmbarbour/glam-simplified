@@ -549,11 +549,14 @@ impl GlamDb {
                 });
             }
             for r in &env.refs {
-                if !visited.contains(r)
-                    && let Some(child_env) = self.backend.get_envelope(r)?
-                    && child_env.kind == NodeKind::Spec
-                {
-                    stack.push(r.clone());
+                if !visited.contains(r) {
+                    let child_env = self
+                        .backend
+                        .get_envelope(r)?
+                        .ok_or_else(|| DbError::UnknownCasNode(r.clone()))?;
+                    if child_env.kind == NodeKind::Spec {
+                        stack.push(r.clone());
+                    }
                 }
             }
             let spec = SpecNode::from_envelope(&env)?;
@@ -1131,10 +1134,10 @@ impl GlamDb {
                     .push(sp.clone());
             }
         }
-        let (late_bound_rev, base_trait_prefixes) =
+        let (late_bound_rev, base_trait_prefixes, late_bound_overflow) =
             collect_store_late_bound_and_trait_deps(&base_store, &obj);
         // Bind `root_sh` (committing to BOTH `root_node.parents` AND `root_node.clauses`) plus
-        // `obj.mro` for destructive parent-edit mutants (`R7-S5-02`).
+        // `obj.mro` for ALL parent-edit mutants (both destructive & `add_parents`, `R7-S5-02`, `R8-S5-04`).
         let root_parent_digest: Digest = {
             let mut ph = glam_hash::CanonicalHasher::new(b"glam:root-parents:v2");
             let rch = root_sh.as_content_hash();
@@ -1191,6 +1194,7 @@ impl GlamDb {
                 &rev_deps,
                 &late_bound_rev,
                 &base_trait_prefixes,
+                late_bound_overflow,
                 &delta,
                 &delta_writes,
                 &delta_reads,
@@ -1244,7 +1248,8 @@ impl GlamDb {
             };
 
             // Hydrate any external static parent specs referenced by this mutant delta BEFORE
-            // hashing `local_law_hash` so parent availability participates in the cache key (`R6-S5-02`, `R7-S5-L1`).
+            // hashing `local_law_hash` so COMPLETE transitive parent closure availability
+            // participates in the cache key (`R6-S5-02`, `R7-S5-L1`, `R8-S5-05`).
             let mut store_clone = base_store.clone();
             let mut extra_static_parents = Vec::new();
             collect_delta_static_parents(&delta, &mut extra_static_parents);
@@ -1253,15 +1258,21 @@ impl GlamDb {
             let mut ext_parent_states: Vec<(SpecHash, bool)> =
                 Vec::with_capacity(extra_static_parents.len());
             for ext_sh in extra_static_parents {
-                if store_clone.get(&ext_sh).is_none()
-                    && self
-                        .backend
-                        .get_envelope(ext_sh.as_content_hash())?
-                        .is_some()
-                {
-                    let _ = self.hydrate_spec_into(ext_sh.as_content_hash(), &mut store_clone);
-                }
-                let present = store_clone.get(&ext_sh).is_some();
+                let present = if is_spec_closure_complete(&store_clone, &ext_sh) {
+                    true
+                } else {
+                    let mut scratch = store_clone.clone();
+                    if self
+                        .hydrate_spec_into(ext_sh.as_content_hash(), &mut scratch)
+                        .is_ok()
+                        && is_spec_closure_complete(&scratch, &ext_sh)
+                    {
+                        store_clone = scratch;
+                        true
+                    } else {
+                        false
+                    }
+                };
                 ext_parent_states.push((ext_sh, present));
             }
             let local_law_hash = compute_local_mutant_law_hash(
@@ -1272,7 +1283,7 @@ impl GlamDb {
                 &base_cone_hashes,
                 has_fn_log_add,
                 align,
-                delta_has_destructive_parent_mut(&delta).then_some(root_parent_digest),
+                delta_has_parent_mut(&delta).then_some(root_parent_digest),
                 &ext_parent_states,
             );
             let mutant_id = format!("meta:{}:{spec_src}", path.to_dotted());
@@ -3317,7 +3328,9 @@ fn collect_clause_writes(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Ve
     }
 }
 
-/// Collect every `SlotPath` referenced via `ReadDep` inside a `SpecDelta`'s clauses.
+/// Collect every `SlotPath` referenced via `ReadDep` OR raw term global/data/ctor
+/// references (including ambient builtins like `:dir-empty`/`:Dir`/`:wrap-cycles` that carry
+/// empty `deps` until shadowed in the host object, `R8-S5-02`) inside a `SpecDelta`'s clauses.
 fn collect_delta_reads(delta: &SpecDelta) -> Vec<SlotPath> {
     let mut out = Vec::new();
     collect_clause_reads(&SlotPath(vec![]), &delta.clauses, &mut out);
@@ -3335,12 +3348,83 @@ fn push_resolved_deps(prefix: &SlotPath, deps: &[ReadDep], out: &mut Vec<SlotPat
     }
 }
 
+fn push_term_reads(prefix: &SlotPath, root: &Term, out: &mut Vec<SlotPath>) {
+    use glam_obj::{GlobalSlotRef, parse_slot_symbol};
+
+    let mut stack = vec![root];
+    while let Some(t) = stack.pop() {
+        let sym_opt: Option<&str> = match t {
+            Term::Global(name)
+                if !name.starts_with("@layer.")
+                    && !name.starts_with("@using:")
+                    && !name.starts_with("@bundle:")
+                    && !name.starts_with("@bundle-var:")
+                    && !name.starts_with("@meta:") =>
+            {
+                Some(
+                    name.strip_prefix("@ctor:")
+                        .or_else(|| name.strip_prefix("@match:"))
+                        .or_else(|| name.strip_prefix("@new:"))
+                        .or_else(|| name.strip_prefix("@with:"))
+                        .unwrap_or(name),
+                )
+            }
+            Term::DataTy { name, .. }
+            | Term::Ctor {
+                data_name: name, ..
+            } => Some(name.as_str()),
+            _ => None,
+        };
+        if let Some(sym) = sym_opt {
+            if let Some(
+                GlobalSlotRef::Final { depth, path } | GlobalSlotRef::Prior { depth, path },
+            ) = parse_slot_symbol(sym)
+            {
+                match SlotPath::resolve_relative(prefix, depth, &path) {
+                    Ok(p) => out.push(p),
+                    Err((_, rel)) => out.push(rel),
+                }
+                // Bare ambient-builtin names (e.g. `dir_empty`, `Dir`, `wrap_cycles`) inside a
+                // nested `:extend` can ALSO resolve to root-level shadowing slots!
+                if depth == 0 && !prefix.is_empty() {
+                    out.push(path);
+                }
+            } else {
+                let p = SlotPath::from_dotted(sym);
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+        }
+        let _ = t.try_visit_children(&mut |_, child| -> Result<(), ()> {
+            stack.push(child);
+            Ok(())
+        });
+    }
+}
+
 fn collect_body_reads(prefix: &SlotPath, body: &SlotBody, out: &mut Vec<SlotPath>) {
     match body {
-        SlotBody::Term { deps, .. }
-        | SlotBody::DataSchema { deps, .. }
-        | SlotBody::CtorField { deps, .. }
-        | SlotBody::StructField { deps, .. } => push_resolved_deps(prefix, deps, out),
+        SlotBody::Term { term, deps } => {
+            push_resolved_deps(prefix, deps, out);
+            push_term_reads(prefix, term, out);
+        }
+        SlotBody::DataSchema { params, deps, .. } => {
+            push_resolved_deps(prefix, deps, out);
+            for (_, ty) in params {
+                push_term_reads(prefix, ty, out);
+            }
+        }
+        SlotBody::CtorField { fields, deps } => {
+            push_resolved_deps(prefix, deps, out);
+            for (_, ty) in fields {
+                push_term_reads(prefix, ty, out);
+            }
+        }
+        SlotBody::StructField { field_ty, deps } => {
+            push_resolved_deps(prefix, deps, out);
+            push_term_reads(prefix, field_ty, out);
+        }
         SlotBody::StructSchema { .. } => {}
     }
 }
@@ -3348,11 +3432,21 @@ fn collect_body_reads(prefix: &SlotPath, body: &SlotBody, out: &mut Vec<SlotPath
 fn collect_clause_reads(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Vec<SlotPath>) {
     for c in clauses {
         match &c.kind {
-            ClauseKind::Abstract { deps, .. } => push_resolved_deps(prefix, deps, out),
-            ClauseKind::Default { body, .. }
-            | ClauseKind::Introduce { body, .. }
-            | ClauseKind::Override { body, .. }
-            | ClauseKind::Replace { body, .. } => collect_body_reads(prefix, body, out),
+            ClauseKind::Abstract { contract, deps } => {
+                push_resolved_deps(prefix, deps, out);
+                push_term_reads(prefix, contract, out);
+            }
+            ClauseKind::Default { contract, body }
+            | ClauseKind::Override { contract, body, .. } => {
+                if let Some(ct) = contract {
+                    push_term_reads(prefix, ct, out);
+                }
+                collect_body_reads(prefix, body, out);
+            }
+            ClauseKind::Introduce { contract, body } | ClauseKind::Replace { contract, body } => {
+                push_term_reads(prefix, contract, out);
+                collect_body_reads(prefix, body, out);
+            }
             ClauseKind::Extend(sub) => {
                 let next_prefix = if prefix.is_empty() {
                     c.path.clone()
@@ -3655,30 +3749,55 @@ fn full_eval_cone_hash(obj: &ResolvedObject, root: &SlotPath) -> Digest {
     h.finish()
 }
 
+/// Return `true` iff `root` AND every transitive `ParentEdge::Static` spec it references
+/// are hydrated in `store` (`R8-S5-05`).
+fn is_spec_closure_complete(store: &SpecStore, root: &SpecHash) -> bool {
+    let mut visited: HashSet<SpecHash> = HashSet::new();
+    let mut stack = vec![root.clone()];
+    while let Some(sh) = stack.pop() {
+        if !visited.insert(sh.clone()) {
+            continue;
+        }
+        let Some(node) = store.get(&sh) else {
+            return false;
+        };
+        let mut refs = Vec::new();
+        collect_static_spec_refs(node, &mut refs);
+        for r in refs {
+            if !visited.contains(&r) {
+                stack.push(r);
+            }
+        }
+    }
+    true
+}
+
 /// Scan all hydrated `SpecNode`s reachable from `obj.mro` for:
-/// 1. `ParentEdge::LateBound` edges (`target_prefix -> {inheriting_prefixes...}`), and
+/// 1. `ParentEdge::LateBound` edges (`target_prefix -> {(inheriting_prefix, composed_edge_map)...}`), and
 /// 2. Second-class trait/instance prefixes referenced by `@using:`/`@bundle:`/`@bundle-var:` sentinels,
 ///
-/// then iteratively project nested late-bound edges & trait prefixes across outer late-bound
-/// inheritance (`Proto -> Copy`) so mutant cones never miss composed late-bound graphs (`R6-S5-01`, `R7-S5-01`).
+/// preserving `EdgeMap` remaps across nested late-bound & trait projections (`R6-S5-01`, `R7-S5-01`,
+/// `R8-S5-01`). Returns `(late_rev, trait_pfxs, conservative_full_cone)`.
+type LateBoundRevMap = BTreeMap<SlotPath, BTreeSet<(SlotPath, glam_obj::EdgeMap)>>;
+
 fn collect_store_late_bound_and_trait_deps(
     store: &SpecStore,
     obj: &ResolvedObject,
-) -> (BTreeMap<SlotPath, BTreeSet<SlotPath>>, BTreeSet<SlotPath>) {
-    use glam_obj::{EdgeMap, GlobalSlotRef, parse_slot_symbol};
+) -> (LateBoundRevMap, BTreeSet<SlotPath>, bool) {
+    use glam_obj::{EdgeMap, GlobalSlotRef, PathMap, parse_slot_symbol};
 
-    fn rewrite_prefix(path: &SlotPath, from: &SlotPath, to: &SlotPath) -> Option<SlotPath> {
+    fn project_dir_via_em(
+        path: &SlotPath,
+        from: &SlotPath,
+        em: &EdgeMap,
+        use_refs: bool,
+    ) -> Option<SlotPath> {
         if !path.starts_with(from) {
             return None;
         }
-        let rem = &path.0[from.0.len()..];
-        if to.0.len().saturating_add(rem.len()) > 256 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(to.0.len() + rem.len());
-        out.extend_from_slice(&to.0);
-        out.extend_from_slice(rem);
-        Some(SlotPath(out))
+        let rel = SlotPath(path.0[from.0.len()..].to_vec());
+        let pm = if use_refs { em.refs() } else { em.defs() };
+        pm.apply_dir_prefix(&rel).ok()
     }
 
     fn collect_term_trait_pfxs(
@@ -3722,9 +3841,10 @@ fn collect_store_late_bound_and_trait_deps(
         clauses: &[SlotClause],
         raw_prefix: &SlotPath,
         edge_map: &EdgeMap,
-        late_rev: &mut BTreeMap<SlotPath, BTreeSet<SlotPath>>,
+        late_rev: &mut BTreeMap<SlotPath, BTreeSet<(SlotPath, EdgeMap)>>,
         trait_pfxs: &mut BTreeSet<SlotPath>,
         extra_static: &mut Vec<(SpecHash, EdgeMap)>,
+        overflow: &mut bool,
     ) {
         for c in clauses {
             let full = if raw_prefix.is_empty() {
@@ -3745,27 +3865,41 @@ fn collect_store_late_bound_and_trait_deps(
                     for pe in all_edges {
                         match pe {
                             ParentEdge::LateBound {
-                                depth, target_slot, ..
+                                depth,
+                                target_slot,
+                                edge_map: lb_em,
                             } => {
                                 if let Ok(abs) =
                                     SlotPath::resolve_relative(&full, *depth, target_slot)
                                     && let Ok(tgt_mapped) = edge_map.refs().apply_dir_prefix(&abs)
                                 {
-                                    late_rev
-                                        .entry(tgt_mapped)
-                                        .or_default()
-                                        .insert(inh_mapped.clone());
+                                    // Preserve full `edge_map ∘ mount(full) ∘ lb_em` mapping (`R8-S5-01`)!
+                                    match edge_map
+                                        .try_compose(&EdgeMap::mount(full.0.clone()))
+                                        .and_then(|m1| m1.try_compose(lb_em))
+                                    {
+                                        Ok(eff_em) => {
+                                            late_rev
+                                                .entry(tgt_mapped)
+                                                .or_default()
+                                                .insert((inh_mapped.clone(), eff_em));
+                                        }
+                                        Err(_) => {
+                                            *overflow = true;
+                                        }
+                                    }
                                 }
                             }
                             ParentEdge::Static {
                                 spec,
                                 edge_map: sub_em,
                             } => {
-                                if let Ok(m1) =
-                                    edge_map.try_compose(&EdgeMap::mount(full.0.clone()))
-                                    && let Ok(composed) = m1.try_compose(sub_em)
+                                match edge_map
+                                    .try_compose(&EdgeMap::mount(full.0.clone()))
+                                    .and_then(|m1| m1.try_compose(sub_em))
                                 {
-                                    extra_static.push((spec.clone(), composed));
+                                    Ok(composed) => extra_static.push((spec.clone(), composed)),
+                                    Err(_) => *overflow = true,
                                 }
                             }
                         }
@@ -3777,6 +3911,7 @@ fn collect_store_late_bound_and_trait_deps(
                         late_rev,
                         trait_pfxs,
                         extra_static,
+                        overflow,
                     );
                 }
                 ClauseKind::Abstract { contract, .. } => {
@@ -3826,8 +3961,9 @@ fn collect_store_late_bound_and_trait_deps(
         }
     }
 
-    let mut late_rev: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
+    let mut late_rev: BTreeMap<SlotPath, BTreeSet<(SlotPath, EdgeMap)>> = BTreeMap::new();
     let mut trait_pfxs: BTreeSet<SlotPath> = BTreeSet::new();
+    let mut overflow = false;
     let mut work: Vec<(SpecHash, EdgeMap)> = obj
         .mro
         .iter()
@@ -3840,10 +3976,11 @@ fn collect_store_late_bound_and_trait_deps(
         }
         if let Some(node) = store.get(&sh) {
             for pe in &node.parents {
-                if let ParentEdge::Static { spec, edge_map } = pe
-                    && let Ok(composed) = em.try_compose(edge_map)
-                {
-                    work.push((spec.clone(), composed));
+                if let ParentEdge::Static { spec, edge_map } = pe {
+                    match em.try_compose(edge_map) {
+                        Ok(composed) => work.push((spec.clone(), composed)),
+                        Err(_) => overflow = true,
+                    }
                 }
             }
             let mut extra = Vec::new();
@@ -3854,18 +3991,19 @@ fn collect_store_late_bound_and_trait_deps(
                 &mut late_rev,
                 &mut trait_pfxs,
                 &mut extra,
+                &mut overflow,
             );
             work.extend(extra);
         }
     }
 
     // Project nested late-bound edges (`Proto.A -> Proto.B`) & trait prefixes (`Proto.Tr`)
-    // into every outer late-bound inheritor (`Copy -> ^Proto` => `Copy.A -> Copy.B`, `Copy.Tr`) (`R7-S5-01`).
+    // through EVERY outer late-bound edge's exact `EdgeMap` (`R7-S5-01`, `R8-S5-01`).
     const MAX_PROJECTED_ENTRIES: usize = 8_192;
     let mut total_edges: usize = late_rev.values().map(BTreeSet::len).sum();
     for _ in 0..32 {
         let mut changed = false;
-        let edges_snap: Vec<(SlotPath, Vec<SlotPath>)> = late_rev
+        let edges_snap: Vec<(SlotPath, Vec<(SlotPath, EdgeMap)>)> = late_rev
             .iter()
             .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
             .collect();
@@ -3873,55 +4011,78 @@ fn collect_store_late_bound_and_trait_deps(
         for (outer_tgt, outer_inhs) in &edges_snap {
             for tp in &traits_snap {
                 if tp.starts_with(outer_tgt) {
-                    for outer_inh in outer_inhs {
-                        if trait_pfxs.len() < MAX_PROJECTED_ENTRIES
-                            && let Some(proj_tp) = rewrite_prefix(tp, outer_tgt, outer_inh)
-                            && trait_pfxs.insert(proj_tp)
-                        {
-                            changed = true;
+                    for (_, outer_em) in outer_inhs {
+                        for use_refs in [false, true] {
+                            if let Some(proj_tp) =
+                                project_dir_via_em(tp, outer_tgt, outer_em, use_refs)
+                            {
+                                if trait_pfxs.len() >= MAX_PROJECTED_ENTRIES {
+                                    overflow = true;
+                                } else if trait_pfxs.insert(proj_tp) {
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
             }
+            let strip_outer = EdgeMap::unified(PathMap::strip_prefix(outer_tgt.0.clone()));
             for (inner_tgt, inner_inhs) in &edges_snap {
-                for inner_inh in inner_inhs {
+                for (inner_inh, inner_em) in inner_inhs {
                     if !inner_inh.starts_with(outer_tgt) || inner_inh == outer_tgt {
                         continue;
                     }
-                    for outer_inh in outer_inhs {
+                    for (_, outer_em) in outer_inhs {
                         if total_edges >= MAX_PROJECTED_ENTRIES {
+                            overflow = true;
                             break;
                         }
-                        if let Some(proj_inh) = rewrite_prefix(inner_inh, outer_tgt, outer_inh) {
-                            let proj_tgt = rewrite_prefix(inner_tgt, outer_tgt, outer_inh)
+                        if let Some(proj_inh) =
+                            project_dir_via_em(inner_inh, outer_tgt, outer_em, false)
+                        {
+                            let proj_tgt = project_dir_via_em(inner_tgt, outer_tgt, outer_em, true)
                                 .unwrap_or_else(|| inner_tgt.clone());
-                            if late_rev.entry(proj_tgt).or_default().insert(proj_inh) {
-                                total_edges += 1;
-                                changed = true;
+                            match outer_em
+                                .try_compose(&strip_outer)
+                                .and_then(|m1| m1.try_compose(inner_em))
+                            {
+                                Ok(proj_em) => {
+                                    if late_rev
+                                        .entry(proj_tgt)
+                                        .or_default()
+                                        .insert((proj_inh, proj_em))
+                                    {
+                                        total_edges += 1;
+                                        changed = true;
+                                    }
+                                }
+                                Err(_) => overflow = true,
                             }
                         }
                     }
                 }
             }
         }
-        if !changed || total_edges >= MAX_PROJECTED_ENTRIES {
+        if !changed || overflow {
             break;
         }
     }
 
-    (late_rev, trait_pfxs)
+    (late_rev, trait_pfxs, overflow)
 }
 
 /// Compute the complete localized QTT / evaluation blast-radius cone of a mutant `delta`
 /// covering `RemoveTree` subtrees, open `:data`/`:struct` child mutations, `DataDecl`/`StructDecl`/
-/// `Abstract` reverse dependents, ambient-builtin shadowing, composed/multi-hop late-bound prefix
+/// `Abstract` reverse dependents, ambient-builtin shadowing, composed/multi-hop/remapped late-bound
 /// inheritance, base-spec trait-bundle members, transitive schema `delta_reads`, and parent
-/// mutations (`R5-S5-02`, `R6-S5-01`, `R7-S5-01`).
+/// mutations (`R5-S5-02`, `R6-S5-01`, `R7-S5-01`, `R8-S5-01`, `R8-S5-02`).
+#[allow(clippy::too_many_arguments)]
 fn compute_mutant_qtt_cone(
     obj: &ResolvedObject,
     rev_deps: &BTreeMap<SlotPath, Vec<SlotPath>>,
-    late_bound_rev: &BTreeMap<SlotPath, BTreeSet<SlotPath>>,
+    late_bound_rev: &LateBoundRevMap,
     base_trait_prefixes: &BTreeSet<SlotPath>,
+    late_bound_overflow: bool,
     delta: &SpecDelta,
     delta_writes: &[SlotPath],
     delta_reads: &[SlotPath],
@@ -3936,7 +4097,11 @@ fn compute_mutant_qtt_cone(
     let touches_base_trait = !base_trait_prefixes.is_empty()
         && (delta_writes.iter().any(overlaps_base_trait)
             || remove_trees.iter().any(overlaps_base_trait));
-    if delta_has_parent_mut(delta) || delta_uses_trait_bundles(delta) || touches_base_trait {
+    if late_bound_overflow
+        || delta_has_parent_mut(delta)
+        || delta_uses_trait_bundles(delta)
+        || touches_base_trait
+    {
         seeds.extend(obj.slots.keys().cloned());
     } else {
         // Expand `RemoveTree` prefixes to every existing slot beneath them.
@@ -3961,6 +4126,14 @@ fn compute_mutant_qtt_cone(
             }
         }
     }
+
+    let strip_leaf_marker = |v: &[String]| -> SlotPath {
+        if v.last().is_some_and(String::is_empty) {
+            SlotPath(v[..v.len() - 1].to_vec())
+        } else {
+            SlotPath(v.to_vec())
+        }
+    };
 
     let mut qtt_cone: BTreeSet<SlotPath> = BTreeSet::new();
     let mut worklist: Vec<SlotPath> = seeds.into_iter().collect();
@@ -3990,28 +4163,65 @@ fn compute_mutant_qtt_cone(
                 }
             }
         }
-        // Propagate across late-bound prefix inheritance on BOTH prefixes (supporting 0-live-slot
-        // intermediate hops `ProtoA -> ProtoB(0 slots) -> Child`) AND live slots (`R6-S5-01`, `R7-S5-01`).
-        for (tgt_pfx, inh_pfxs) in late_bound_rev {
+        // Propagate across late-bound inheritance through each edge's exact `EdgeMap` on BOTH
+        // prefixes (supporting 0-live-slot remapped hops `ProtoA -> ProtoB(remap x->y) -> Child`)
+        // AND live slots (`R6-S5-01`, `R7-S5-01`, `R8-S5-01`).
+        for (tgt_pfx, inh_entries) in late_bound_rev {
             if cur.starts_with(tgt_pfx) || tgt_pfx.starts_with(&cur) {
-                for inh in inh_pfxs {
+                let rem = if cur.starts_with(tgt_pfx) {
+                    Some(SlotPath(cur.0[tgt_pfx.0.len()..].to_vec()))
+                } else {
+                    None
+                };
+                for (inh, em) in inh_entries {
                     if !qtt_cone.contains(inh) {
                         worklist.push(inh.clone());
                     }
-                    if cur.starts_with(tgt_pfx) && cur.0.len() > tgt_pfx.0.len() {
-                        let rem = &cur.0[tgt_pfx.0.len()..];
-                        if inh.0.len().saturating_add(rem.len()) <= 256 {
-                            let mut proj = Vec::with_capacity(inh.0.len() + rem.len());
-                            proj.extend_from_slice(&inh.0);
-                            proj.extend_from_slice(rem);
-                            let proj_path = SlotPath(proj);
-                            if !qtt_cone.contains(&proj_path) {
-                                worklist.push(proj_path);
+                    let mut dest_prefixes: Vec<SlotPath> = vec![inh.clone()];
+                    for pm in [em.defs(), em.refs()] {
+                        if let Some(rel) = &rem {
+                            if !rel.is_empty() {
+                                if let Ok(p) = pm.apply_leaf(rel)
+                                    && !qtt_cone.contains(&p)
+                                {
+                                    worklist.push(p);
+                                }
+                                if let Ok(p) = pm.apply_dir_prefix(rel) {
+                                    if !qtt_cone.contains(&p) {
+                                        worklist.push(p.clone());
+                                    }
+                                    dest_prefixes.push(p);
+                                }
+                            }
+                            // Any descendant rule in `pm` whose LHS sits under `rel` (or any rule when `rel` is empty):
+                            for (lhs, rhs_opt) in &pm.rules {
+                                let Some(rhs) = rhs_opt else {
+                                    continue;
+                                };
+                                let lhs_sp = strip_leaf_marker(lhs);
+                                if rel.is_empty() || lhs_sp.starts_with(rel) {
+                                    let rhs_sp = strip_leaf_marker(rhs);
+                                    if !qtt_cone.contains(&rhs_sp) {
+                                        worklist.push(rhs_sp.clone());
+                                    }
+                                    dest_prefixes.push(rhs_sp);
+                                }
+                            }
+                        } else {
+                            // `tgt_pfx` is strictly under `cur` (e.g. `RemoveTree` on an ancestor of `tgt_pfx`):
+                            for rhs in pm.rules.values().flatten() {
+                                let rhs_sp = strip_leaf_marker(rhs);
+                                if !qtt_cone.contains(&rhs_sp) {
+                                    worklist.push(rhs_sp.clone());
+                                }
+                                dest_prefixes.push(rhs_sp);
                             }
                         }
                     }
                     for sp in obj.slots.keys() {
-                        if sp.starts_with(inh) && !qtt_cone.contains(sp) {
+                        if dest_prefixes.iter().any(|dp| sp.starts_with(dp))
+                            && !qtt_cone.contains(sp)
+                        {
                             worklist.push(sp.clone());
                         }
                     }
@@ -4020,7 +4230,7 @@ fn compute_mutant_qtt_cone(
         }
     }
     // Use `slot_transitive_deps` (not just `eval_cone`) so `DataDecl`/`StructDecl`/`Abstract`
-    // dependencies of `delta_reads` enter `qtt_cone` (`R6-S5-01`).
+    // dependencies of `delta_reads` enter `qtt_cone` (`R6-S5-01`, `R8-S5-02`).
     for rp in delta_reads {
         qtt_cone.extend(slot_transitive_deps(obj, rp));
     }
@@ -4040,7 +4250,7 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v4");
+    h.write_str("scoped_mutant_law_v5");
 
     // 1. Expectation tag & targets
     match expect {
@@ -4064,16 +4274,37 @@ fn compute_local_mutant_law_hash(
         }
     }
 
-    // 2. Local QTT footprint (`compute_mutant_qtt_cone`, `R5-S5-02`, `R6-S5-01`, `R7-S5-01`).
+    // 2. Local QTT footprint + Phase-3 slot provenance (`Default` vs `Introduce`, `Removed` vs
+    //    absent, explicit vs omitted `Default` contract, `R5-S5-02`, `R6-S5-01`, `R7-S5-01`, `R8-S5-03`).
     h.write_usize(qtt_cone.len());
     for sp in qtt_cone {
         h.write_path(&sp.0);
+        h.write_u8(obj.slot_provenance.get(sp).copied().unwrap_or(0));
         if let Some(slot) = obj.slots.get(sp) {
             h.write_u8(1).write_digest(slot.interface_hash().digest());
             if let Some(ih) = slot.impl_hash() {
                 h.write_u8(1).write_digest(ih.digest());
             } else {
                 h.write_u8(0);
+            }
+            match slot {
+                ResolvedSlot::DataDecl { ctors, .. } => {
+                    h.write_usize(ctors.len());
+                    for c in ctors {
+                        let cp = sp.join(&SlotPath::single(&c.name));
+                        h.write_str(&c.name)
+                            .write_u8(obj.slot_provenance.get(&cp).copied().unwrap_or(0));
+                    }
+                }
+                ResolvedSlot::StructDecl { fields, .. } => {
+                    h.write_usize(fields.len());
+                    for (fname, _) in fields {
+                        let fp = sp.join(&SlotPath::single(fname));
+                        h.write_str(fname)
+                            .write_u8(obj.slot_provenance.get(&fp).copied().unwrap_or(0));
+                    }
+                }
+                _ => {}
             }
         } else {
             h.write_u8(0);

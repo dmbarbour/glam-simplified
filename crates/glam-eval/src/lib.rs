@@ -1655,6 +1655,7 @@ mod tests {
                     mro: vec![],
                     slots,
                     unfulfilled_abstracts: vec![],
+                    slot_provenance: std::collections::BTreeMap::new(),
                 };
                 let ev_cyc = ObjectEvaluator::new(
                     cyc_obj,
