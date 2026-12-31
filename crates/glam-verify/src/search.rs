@@ -407,9 +407,11 @@ fn enum_rec(
     for &op in ops {
         for (li, &lhs) in opnds.iter().enumerate() {
             for (ri, &rhs) in opnds.iter().enumerate() {
-                // Only prune `(Imm, Imm)` constant folding when the folded constant is already
-                // directly present in `imms` (`R2-S4-08`: preserves constant synthesis like `sub(0, 1)`).
-                if let (SsaOpnd::Imm(a), SsaOpnd::Imm(b)) = (lhs, rhs)
+                // Only prune `(Imm, Imm)` constant folding when `target_len > 1` AND the folded
+                // constant is already directly present in `imms` (`R2-S4-08`, `R3-S4-06`: preserves
+                // 1-instruction constant synthesis since `StraightLineProg` has no `MoveImm`).
+                if target_len > 1
+                    && let (SsaOpnd::Imm(a), SsaOpnd::Imm(b)) = (lhs, rhs)
                     && imms.contains(&op.eval_u64(a, b))
                 {
                     continue;
@@ -420,7 +422,9 @@ fn enum_rec(
                 if let SsaOpnd::Imm(k) = rhs {
                     match op {
                         SsaOp::Shl | SsaOp::LShr => {
-                            if (k == 0 && target_len > 1) || (k >= 64 && imms.contains(&0)) {
+                            if (k == 0 && target_len > 1)
+                                || (k >= 64 && target_len > 1 && imms.contains(&0))
+                            {
                                 continue;
                             }
                         }
@@ -434,10 +438,11 @@ fn enum_rec(
                         _ => {}
                     }
                 }
-                // `x - x == 0` / `x ^ x == 0`: only prune if `0` is in `imms` (otherwise canonicalize to `li == 0`).
+                // `x - x == 0` / `x ^ x == 0`: keep at `target_len == 1` so 1-op constant 0 is
+                // synthesizable even when `0 ∈ imms` (`R3-S4-06`).
                 if matches!(op, SsaOp::Sub | SsaOp::Xor)
                     && lhs == rhs
-                    && (imms.contains(&0) || li > 0)
+                    && ((target_len > 1 && imms.contains(&0)) || li > 0)
                 {
                     continue;
                 }
@@ -599,9 +604,10 @@ pub fn superopt_bv64<S: SolverBackend + Sync>(
     let empty_mem = BTreeMap::new();
 
     // Pick a fresh output symbol name guaranteed disjoint from BOTH `spec.input_names` AND all
-    // free `Sym` variables referenced inside `spec.spec_goal` (`R2-S4-08`).
+    // free `Sym` variables referenced inside `spec.spec_goal` (`R2-S4-08`). Probe with a symbolic
+    // `Param` (not `Const(0)`) so `Mul`/`And` simplifiers cannot annihilate sibling `Sym`s (`R3-S4-Low1`).
     let mut used_syms: BTreeSet<String> = spec.input_names.iter().cloned().collect();
-    let probe_goal = (spec.spec_goal)(SymExpr::Const(0));
+    let probe_goal = (spec.spec_goal)(SymExpr::Param("__glam_probe__".into()));
     collect_free_syms_pred(&probe_goal, &mut used_syms);
     let mut cand_out = "__cand_out__".to_string();
     while used_syms.contains(&cand_out) {

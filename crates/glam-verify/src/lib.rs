@@ -1435,4 +1435,320 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r3_s4_hoare_mem_label_call_lrat_search_and_sexpr() {
+        use crate::hoare::reg;
+        use glam_eval::LabelId;
+        use std::collections::BTreeMap;
+
+        let solver = BuiltInSymbolicSolver;
+        let mut cache = VerifyCache::new();
+
+        // ------------------------------------------------------------------
+        // R3-S4-01: `concat_verified` MUST reject uncontracted `pro` stack writes
+        //           and havoced `pro` memory bases!
+        // ------------------------------------------------------------------
+        {
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            pro.emit_sd(reg::ZERO, reg::SP, 0); // corrupts caller's [sp+0] = 0!
+            let pro_frag = pro.finish();
+
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            body.emit_ld(reg::A0, reg::SP, 0);
+            body.add_vc(
+                "caller_slot_preserved",
+                Pred::eq(
+                    body.state().reg(reg::A0),
+                    SymExpr::select(SymMem::Init("stack".into()), SymExpr::InitReg(reg::SP)),
+                ),
+            );
+            let body_frag = body.finish();
+
+            let spliced = concat_verified(pro_frag, body_frag, &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R3-S4-01a: concat_verified must catch uncontracted pro store corrupting [sp+0]"
+            );
+
+            // Havoced memory base in `pro` (via define_label) must also fail splice!
+            let (r_l, d_l) = split_typed_label_with_contract(
+                LabelId::new(9, 1),
+                LabelContract {
+                    expected_regs: (1..32u8).map(|r| (r, SymExpr::InitReg(r))).collect(),
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::aligned(SymExpr::InitReg(reg::SP), 16)],
+                },
+            );
+            let mut pro2 = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            pro2.emit_relax_j(&r_l);
+            pro2.define_label(d_l);
+            let pro2_frag = pro2.finish();
+
+            let body2 = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]))
+            .finish();
+            let spliced2 = concat_verified(pro2_frag, body2, &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced2.vcs).is_err(),
+                "R3-S4-01b: concat_verified must reject havoced pro stack_mem base != 'stack'"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S4-02: `define_label` must NOT inject `self.pre_assumptions`
+        //           (prevents cross-fragment ex_falso forgery of `Pred::False`)!
+        // ------------------------------------------------------------------
+        {
+            let (ref_target, def_target) = split_typed_label_with_contract(
+                LabelId::new(10, 1),
+                LabelContract {
+                    expected_regs: BTreeMap::new(),
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::eq(SymExpr::InitReg(reg::A0), SymExpr::Const(0))],
+                },
+            );
+            let (ref_exit, def_exit) = split_typed_label(LabelId::new(10, 2), None, vec![]);
+
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            pro.emit_relax_beqz(reg::A0, &ref_target);
+            let pro_frag = pro.finish();
+
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![Pred::ne(
+                SymExpr::InitReg(reg::A0),
+                SymExpr::Const(0),
+            )]));
+            body.emit_relax_j(&ref_exit);
+            body.define_label(def_target);
+            body.add_vc("reachable_false", Pred::False);
+            body.define_label(def_exit);
+            body.emit_ret();
+            let body_frag = body.finish();
+
+            let spliced = concat_verified(pro_frag, body_frag, &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R3-S4-02: cross-fragment jump into body label must NOT prove reachable Pred::False"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S4-03: `emit_opaque_call` MUST havoc memory below `sp` (no RV64I
+        //           red zone!) and non-`sp` heap/global pointers!
+        // ------------------------------------------------------------------
+        {
+            let mut b1 = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b1.emit_sd(reg::S0, reg::SP, -8);
+            b1.emit_opaque_call("fn_report", 16);
+            b1.emit_ld(reg::T0, reg::SP, -8);
+            b1.add_vc(
+                "red_zone_survives",
+                Pred::eq(b1.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let f1 = b1.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &f1.vcs).is_err(),
+                "R3-S4-03a: RV64I has no red zone; [sp - 8] must be havoced by emit_opaque_call"
+            );
+
+            let mut b2 = VerifiedFragBuilder::new(SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(SymExpr::InitReg(9), 8), // s1
+            ]));
+            b2.emit_sd(reg::S0, 9, 0);
+            b2.emit_opaque_call("fn_mutate_heap", 16);
+            b2.emit_ld(reg::T0, 9, 0);
+            b2.add_vc(
+                "heap_survives",
+                Pred::eq(b2.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let f2 = b2.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &f2.vcs).is_err(),
+                "R3-S4-03b: non-sp memory [s1 + 0] must be havoced by emit_opaque_call"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S4-04: `define_raw_label_and_publish` MUST NOT succeed mid-fragment!
+        // ------------------------------------------------------------------
+        {
+            let mid_result = std::panic::catch_unwind(|| {
+                let mut b = VerifiedFragBuilder::new(SymState::entry(vec![]));
+                let (ref_l, _def_l) = split_typed_label(LabelId::new(11, 9), None, vec![]);
+                b.emit_li(reg::A0, 99);
+                b.emit_relax_beqz(reg::A1, &ref_l);
+                b.emit_li(reg::A0, 42);
+                b.define_raw_label_and_publish(ref_l.id, "bypass");
+            });
+            assert!(
+                mid_result.is_err(),
+                "R3-S4-04: define_raw_label_and_publish must reject mid-fragment calls"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S4-05: LRAT `ClauseDb::insert` & RAT `iter_active` MUST be O(proof size)
+        //           (no O(N^2) sparse->dense scan, no 2M empty-slot RAT scan)!
+        // ------------------------------------------------------------------
+        {
+            let cnf = CnfFormula {
+                num_vars: 3,
+                clauses: vec![vec![1], vec![-1]],
+            };
+            let mut steps = Vec::new();
+            // 15,000 high-ID clauses stay in `sparse`
+            for i in 0..15_000u64 {
+                steps.push(LratStep::Add {
+                    id: 3_000_000 + i,
+                    lits: vec![1, -1],
+                    hints: vec![],
+                });
+            }
+            // 15,000 contiguous low-ID clauses grow `dense` 1-by-1
+            for i in 0..15_000u64 {
+                steps.push(LratStep::Add {
+                    id: 3 + i,
+                    lits: vec![1, -1],
+                    hints: vec![],
+                });
+            }
+            steps.push(LratStep::Add {
+                id: 20_000,
+                lits: vec![],
+                hints: vec![1, 2],
+            });
+            let t0 = std::time::Instant::now();
+            verify_lrat(&cnf, &LratProof { steps }).expect("R3-S4-05a valid proof");
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R3-S4-05a: sparse+dense LRAT verification must be O(N), took {:?}",
+                t0.elapsed()
+            );
+
+            // Strided IDs + 1,000 pure-literal RAT steps must NOT scan 2M None slots!
+            let mut rat_steps = Vec::new();
+            for k in 1..=480u64 {
+                rat_steps.push(LratStep::Add {
+                    id: k * 4096,
+                    lits: vec![1, -1],
+                    hints: vec![],
+                });
+            }
+            for i in 0..1_000u64 {
+                let cid = 2_500_000 + i;
+                rat_steps.push(LratStep::Add {
+                    id: cid,
+                    lits: vec![3],
+                    hints: vec![],
+                });
+                rat_steps.push(LratStep::Delete { ids: vec![cid] });
+            }
+            rat_steps.push(LratStep::Add {
+                id: 3_000_000,
+                lits: vec![],
+                hints: vec![1, 2],
+            });
+            let t1 = std::time::Instant::now();
+            verify_lrat(&cnf, &LratProof { steps: rat_steps }).expect("R3-S4-05b valid RAT proof");
+            assert!(
+                t1.elapsed().as_millis() < 500,
+                "R3-S4-05b: strided RAT verification must not scan empty dense gaps, took {:?}",
+                t1.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S4-06 + Low #1: `search::enum_rec` must synthesize 1-op constants
+        //                    even when in `imms`, and `cand_out` probe must not annihilate!
+        // ------------------------------------------------------------------
+        {
+            let spec_c5 = SuperoptSpec {
+                name: "const_5".into(),
+                input_names: vec!["x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::Or],
+                imms: vec![5],
+                max_len: 3,
+                spec_goal: Box::new(|res| Pred::eq(res, SymExpr::Const(5))),
+            };
+            let out_c5 = superopt_bv64(&spec_c5, &solver, 1)
+                .expect("R3-S4-06a: 1-op constant synthesis `or(5, 5)` must succeed");
+            assert_eq!(
+                out_c5.program.insts.len(),
+                1,
+                "R3-S4-06a: must find 1-op optimal"
+            );
+
+            let spec_z = SuperoptSpec {
+                name: "const_0_xor".into(),
+                input_names: vec!["x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::Xor],
+                imms: vec![0],
+                max_len: 2,
+                spec_goal: Box::new(|res| Pred::eq(res, SymExpr::Const(0))),
+            };
+            let out_z = superopt_bv64(&spec_z, &solver, 1)
+                .expect("R3-S4-06b: 1-op constant 0 via xor must succeed");
+            assert_eq!(
+                out_z.program.insts.len(),
+                1,
+                "R3-S4-06b: must find 1-op optimal xor(x, x) or xor(0, 0), not 2-op"
+            );
+
+            // Low #1: `res * Sym("__cand_out__") == 0` where probing with Const(0) would hide `__cand_out__`!
+            let spec_probe = SuperoptSpec {
+                name: "probe_annihilation".into(),
+                input_names: vec!["x".into()],
+                preconditions: vec![],
+                ops: vec![SsaOp::Xor],
+                imms: vec![0],
+                max_len: 1,
+                spec_goal: Box::new(|res| {
+                    Pred::eq(
+                        SymExpr::Mul(Box::new(res), Box::new(SymExpr::Sym("__cand_out__".into())))
+                            .simplify(),
+                        SymExpr::Const(0),
+                    )
+                }),
+            };
+            let out_probe = superopt_bv64(&spec_probe, &solver, 1)
+                .expect("R3-S4-Low1: Mul(res, Sym(__cand_out__)) == 0 must synthesize 0");
+            assert_eq!(out_probe.program.insts.len(), 1);
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S4-07: `vc_sexpr::parse_vc_spec` MUST enforce MAX_SEXPR_DEPTH!
+        // ------------------------------------------------------------------
+        for depth in [400usize, 20_000] {
+            let mut src = String::from("(vc \"deep\" (goal (= ");
+            for _ in 0..depth {
+                src.push_str("(+ 1 ");
+            }
+            src.push('0');
+            for _ in 0..depth {
+                src.push(')');
+            }
+            src.push_str(" 0)))");
+            assert!(
+                parse_vc_spec(&src).is_err(),
+                "R3-S4-07: deeply nested vc_sexpr (depth={depth}) must fail closed without stack overflow"
+            );
+        }
+    }
 }
