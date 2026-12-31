@@ -20,14 +20,13 @@
     (Some ($ ~T)))
 
   (:extend opt
-    (:introduce from_pair :
+    (:introduce from_bool_val :
       (:pi ((~T : (:Type 0)))
-        (:-> ($ (:prod :Bool ~T)) (:Data ^Option ~T))) =
-      (:lam ((~T : (:Type 0)) ($p : (:prod :Bool ~T)))
-        (:let-pair ($ok $v) $p
-          (:if $ok
-            (:ctor ^Option.Some (:type-args ~T) $v)
-            (:ctor ^Option.None (:type-args ~T))))))
+        (:-> ($ :Bool) ($ ~T) (:Data ^Option ~T))) =
+      (:lam ((~T : (:Type 0)) ($ok : :Bool) ($v : ~T))
+        (:if $ok
+          (:ctor ^Option.Some (:type-args ~T) $v)
+          (:ctor ^Option.None (:type-args ~T)))))
 
     (:introduce unwrap_or :
       (:pi ((~T : (:Type 0)))
@@ -39,15 +38,18 @@
 
     (:introduce u64_add : (:-> ($ :U64) ($ :U64) (:Data ^Option :U64)) =
       (:lam (($a : :U64) ($b : :U64))
-        (:auto from_pair (:u64.add.opt $a $b))))
+        (:let-pair ($ok $v) (:u64.add.opt $a $b)
+          (:auto from_bool_val $ok $v))))
 
     (:introduce u64_div : (:-> ($ :U64) ($ :U64) (:Data ^Option :U64)) =
       (:lam (($a : :U64) ($b : :U64))
-        (:auto from_pair (:u64.div.opt $a $b))))
+        (:let-pair ($ok $v) (:u64.div.opt $a $b)
+          (:auto from_bool_val $ok $v))))
 
     (:introduce i8_div : (:-> ($ :I8) ($ :I8) (:Data ^Option :I8)) =
       (:lam (($a : :I8) ($b : :I8))
-        (:auto from_pair (:i8.div.opt $a $b)))))
+        (:let-pair ($ok $v) (:i8.div.opt $a $b)
+          (:auto from_bool_val $ok $v)))))
 
   ; =========================================================================
   ; 2. Exact 128-bit unsigned arithmetic (`U128`, `IsFlat`) via `.add.carry`,
