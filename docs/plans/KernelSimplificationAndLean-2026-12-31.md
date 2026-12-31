@@ -1,7 +1,7 @@
 # Plan: `glam-kernel` Simplification & Lean 4 Formalization / Verification Export
 
 - **Date:** 2026-12-31
-- **Status:** In Progress — A1 DONE (`1a6b60e`, `5,425` LOC); A2 Stratified Sorts DONE (`caff4e7`, `4,524` LOC); A3a Record Desugaring + Structure Eta DONE (`de79269`, `4,391` LOC); Arena DAG moved to Tentative; B1–B2 (Lean 4.37.1 Core Metatheory & Verification Export) Active Now
+- **Status:** Core Workstreams Complete (A1 DONE `1a6b60e`, A2 Stratified Sorts DONE `caff4e7`, A3a Record Desugaring + Structure Eta DONE `de79269` [`4,391` LOC], Arena DAG deferred to Tentative, B1 Lean 4.37.1 Core Metatheory DONE `b3ee0cc` [`5,766` LOC], B2 `glam verify --export-lean` DONE `75b853a`) — Ready for Step 5 Final Pre-Phase-5 Convergence Audit & Deferred-Lows Sweep
 - **Owner:** Pre-Phase-5 TCB Hardening Track
 - **Current Measurement (`de79269`, post-Record-Desugaring):** `4,391` non-test LOC across `crates/glam-kernel/src/` (`check.rs`: `2,727` [`-1,280` cumulative from `4,007`], `term.rs`: `1,085`, `prim.rs`: `396`, `usage.rs`: `169`, `lib.rs`: `14`; `-1,158` cumulative from `5,549`; `guardrails.toml` `kernel_max_loc = 4420`).
 
@@ -54,20 +54,21 @@ Execute in small, independently verified slices (each preserving `#![forbid(unsa
 
 Promoted from tentative Phase 6 into an **early Phase-5 / post-trim milestone** with two complementary tracks:
 
-### B1. Track 1 — Core Metatheory Formalization in Lean 4 (`formal/lean/`)
-- Formalize the **trimmed core calculus** (QTT `{0, 1, ω}`, substructural `{Unrestricted, Linear, Unique}`, structural borrows `&T`, `Prop` irrelevance, inductive positivity) as a compact (~400–600 line) Lean 4 specification (`--trust=0`, zero `sorry`, zero custom axioms).
-- Target theorems:
-  1. **Context & Substitution Admissibility** (weakening, exchange, QTT usage scaling/addition, De Bruijn shift lemmas),
-  2. **Type Regularity** (`Γ ⊢ e : T ⇒ Γ ⊢ T : s`),
-  3. **Subject Reduction / Preservation** (`Γ ⊢ e : T ∧ e ⟶ e' ⇒ Γ ⊢ e' : T`),
-  4. **Borrow Non-Escape & Resource Preservation** (`BorrowTy` never escapes `Borrow.obs`; `:unique`/`:linear` values never duplicate or drop silently).
-- **Value:** Catches cross-feature soundness bugs (`R7-S1-01`, `R11-S1-01`, `R14-S1-02`, `Prop` vs `BorrowTy`) *by machine-checked proof* before implementation, permanently ending the manual kernel whack-a-mole cycle.
+### B1. Track 1 — Core Metatheory Formalization in Lean 4 (`formal/lean/`) *(DONE — `b3ee0cc`)*
+- Formalized the trimmed core calculus (`formal/lean/GlamKernel/`, `5,766` LOC across 7 files, Lean `4.37.1`, zero external dependencies / no Mathlib, zero `sorry`, zero custom axioms verified via `#print axioms`):
+  - `Usage.lean` (QTT `{0, 1, ω}` semiring, `ResourceMode` 2-bit lattice, `UsageVec` algebra & `joinBranch`),
+  - `Sort.lean` (`GlamSort::{prop, val u m, comp u, borrow u}` subsorting lattice, `prop`/`borrow` isolation, `piSort`/`sigmaSort`),
+  - `Syntax.lean` (22-constructor de Bruijn `Term` AST + Autosubst parallel `ren`/`subst` composition laws),
+  - `Reduction.lean` (small-step `Step` with 8 redexes & 33 congruences, Takahashi `ParStep`, **Church-Rosser Confluence `steps_confluent`**, `Conv` head injectivity/disjointness, depth-indexed stratified `SubTy` + transitivity `SubTy.trans`),
+  - `Typing.lean` (`HasType Γ mode e T u` mirroring `check.rs`, usage length/zero-mode laws, inversion lemmas),
+  - `Metatheory.lean` (`weaken`, `subst_zero`, contravariant `narrow_zero`, `type_regularity`, `borrowTy_forbidden_in_{pi_return,sigma_snd,lazyTy}`, `second_class_function_not_first_order`, `speculation_unique_isolation`, `prop_sigma_no_large_elim`, full 41-rule `subject_reduction_zero` / `subject_reduction_zero_steps`, and quantitative CBV `subject_reduction_quant` with exact linear conservation `UsageCompat`),
+  - `GlamKernel.lean` (root re-export + `#print axioms` check across all 16 flagship theorems: standard core axioms `[propext, Classical.choice, Quot.sound]` only).
 
-### B2. Track 2 — Independent Verification & Proof Export to Lean 4 (`glam verify --export-lean`)
-- Honor `glam`'s **Absolute Control / Don't Trust One TCB** principle by exporting checkable `.lean` verification artifacts:
-  1. **Artifact / Hoare VC Export:** Translate `glam-verify` `VerificationCondition`s (`SymExpr`/`Pred` over `BitVec 64` + functional memory `BitVec 64 → BitVec 8`) and LRAT/bit-blast/symbolic obligations into standalone `.lean` theorems checkable by `lean` (using `bv_decide` / `omega` / exported LRAT witnesses).
-  2. **Dependent-Type Term Export:** Translate the erased dependent-type fragment of `glam` slots (`Pi`, `Lam`, `Sigma`, `DataTy`, `Match`, `Rec`, `Eq`, `Refl`, `PrimOp`) into Lean 4 declarations so users can independently type-check logical/mathematical proofs in Lean's kernel.
-  3. **Substructurality Boundary (Explicit & Honest):** Because Lean 4's native type system does not enforce QTT `{0,1,ω}` or uniqueness/borrows, substructural checking stays either in (a) a tiny (~300–400 LOC) standalone Rust QTT/resource checker audited 1-to-1 against the Lean B1 spec, or (b) an explicit Lean typing-derivation witness (`HasType Γ Δ e T`) exported alongside the term for maximum assurance.
+### B2. Track 2 — Independent Verification & Proof Export to Lean 4 (`glam verify --export-lean`) *(DONE — `75b853a`)*
+- Added zero-dependency `crates/glam-verify/src/lean_export.rs`, `GlamDb::export_spec_lean_package`, and CLI flag `glam verify [<ref>] --export-lean <dir> [--json]` (also wired into `glam shell`), emitting a self-contained, Mathlib-free Lean 4.37.1 package (`lean-toolchain`, `HoareVCs.lean`, `ObjectTerms.lean`, `README.md`):
+  1. **Artifact / Hoare VC Export (`HoareVCs.lean`):** Iterative `O(1)`-stack translation of `VerificationCondition`s (`SymExpr`/`SymMem`/`Pred` over `BitVec 64` + functional `Mem64 := BitVec 64 → BitVec 64`) into standalone Lean 4 theorems discharged by `glam_vc_prove` (`trivial`/`rfl`/`grind`/`bv_decide` + `memStore` splitting) with `#print axioms` verification. Live-checked in Lean 4.37.1 with zero warnings: `20/20` VCs on `main/head`, `22/22` VCs on `main/align-32`, plus `QF_ABV` memory aliasing, non-power-of-two `Aligned`, `Aligned(_, 0) = False`, shifts, and comparisons.
+  2. **Erased Dependent-Type Export (`ObjectTerms.lean`):** Exports canonical synthetic record inductives, `:data` (including mutual SCCs), `:struct`, `:abstract` (honestly marked `axiom` for open objects), and pure `Term` definitions/`Prop` theorems (all 30 `PrimOp`s + proved `Glam.*` Abelian/exact builtins) in deterministic Tarjan topological order, cleanly skipping and listing host staged runtime slots (`:Dir`, `:Blob`, `:Array*`, `TryAlt`, `Rec`). Live-checked in Lean 4.37.1 with zero errors, zero warnings, and zero custom axioms on `main/head`, `stdlib/arith.glam`, `stdlib/units_stress.glam`, `stdlib/logic.glam`, `stdlib/ranged_int_stress.glam`, and `stdlib/substructural_stress.glam`.
+  3. **Substructurality Boundary (Explicit & Honest):** Documented in every exported file header & `README.md` — Lean 4 checks dependent types, definitional equality, inductive positivity, propositional `Eq` proofs, and `QF_ABV` Hoare VCs, while QTT `{0, 1, ω}`, `:linear`/`:unique` modes, and structural `&T` borrow non-escape are checked by `glam-kernel` (formalized in `formal/lean/GlamKernel/`).
 
 ---
 
@@ -78,5 +79,5 @@ Promoted from tentative Phase 6 into an **early Phase-5 / post-trim milestone** 
 3. **Step 1 (A1 — DONE `1a6b60e`):** Deleted `abelian_op`/`abelian_collect`/`abelian_eq`/`try_fold_abelian_const` (`-193` LOC in `check.rs`, net `5,549 -> 5,425`, tightened `kernel_max_loc = 5450`); added `BuiltinId::{EqSubst, EqSubstProp, IntAddComm, IntAddAssoc, IntAddZero, IntSubEqAddNeg, IntAddNegCancel, IntExactEqWrap}` and untrusted kernel-checked propositional synthesizer in `glam-obj/src/abelian.rs`; `167/167` fast (`18.895s`), `11/11` stress (`15.152s`), `9/9` guardrails `[OK]`.
 4. **Step 2 (A2 Stratified Sorts — DONE `caff4e7`):** Replaced unstratified `Type(u)`/`Prop` with `Term::Sort(Sort::{Prop, Val(u, ResourceMode), Comp(u), Borrow(u)})`, deleting `TypeWalk`, `validate_nested_data_tys`, `check_type_level_term`, `type_has`, `type_props_scoped`, and `linear_type_params_mask` (`-1,009` LOC in `check.rs`, net `5,425 -> 4,524`, tightened `kernel_max_loc = 4550`); `169/169` fast, `11/11` stress (`14.653s`), `9/9` guardrails `[OK]`.
 5. **Step 3 (A3a Record Desugaring — DONE `de79269`):** Deleted `RecordTy`/`RecordVal`/`Proj` and `Value::Record`, lowered structural records to canonical zero-dependency single-constructor inductives in `glam-obj` Phase 5.5, and added Lean 4-style `def_eq_struct_eta` (`4,524 -> 4,391` LOC, `kernel_max_loc = 4420`; `170/170` fast + `11/11` stress + `9/9` guardrails green). Moved Arena `TermId(u32)` DAG (A3b) to Tentative.
-6. **Step 4 (B1–B2 — Active Next):** Bootstrap `formal/lean/` Lean 4.37.1 (`--trust=0`, zero `sorry`, zero custom axioms, zero external deps) core metatheory formalization + `glam verify --export-lean` independent VC/proof export smoke gate.
-7. **Step 5:** Run final Pre-Phase-5 adversarial convergence check (combining vertical slices + horizontal cross-cutting architectural passes) on the simplified codebase + sweep the Deferred Low-Priority Backlog in [PrePhase5Audit-2026-12-30.md](../reviews/PrePhase5Audit-2026-12-30.md).
+6. **Step 4 (B1–B2 — DONE `b3ee0cc`, `75b853a`):** Completed `formal/lean/` Lean 4.37.1 (`5,766` LOC, 17/17 Lake build jobs, zero `sorry`, zero custom axioms, zero external deps) core metatheory formalization + `glam verify --export-lean` independent Hoare VC & erased dependent-type export (`174/174` fast + `11/11` stress + `9/9` guardrails green, and live `lean` 4.37.1 verification green across `main/head`, `main/align-32`, and 5 `stdlib/*.glam` modules).
+7. **Step 5 (Next Up):** Run final Pre-Phase-5 adversarial convergence check (combining vertical slices + horizontal cross-cutting architectural passes) on the simplified codebase + sweep the Deferred Low-Priority Backlog in [PrePhase5Audit-2026-12-30.md](../reviews/PrePhase5Audit-2026-12-30.md).

@@ -66,7 +66,18 @@ To verify that our logic IR, cursor model, solver, and certificate checker handl
 
 ---
 
-## 5. Extension Seam for Phase 5/6 Logics (Parametric `BV<N>`, Algebraic Rings & Grand Challenges)
+## 5. Independent Lean 4.37.1 Metatheory & Verification Export (`Don't Trust One TCB`)
+
+To avoid relying on a single Rust TCB (`glam-kernel` + `glam-verify`), `glam` maintains two zero-dependency Lean 4.37.1 artifacts (no Mathlib, zero `sorry`, zero custom axioms):
+
+1. **Machine-Checked Core Metatheory (`formal/lean/GlamKernel/`):** Formalizes QTT `{0, 1, ω}`, `ResourceMode` (`:linear`/`:unique`), stratified sorts (`Prop`/`Val`/`Comp`/`Borrow`), parallel reduction + Church-Rosser confluence, stratified subtyping transitivity, type regularity, borrow non-escape, second-class function isolation, speculation `:unique` isolation, `Prop`-`Sigma` no-large-elim, zero-mode Subject Reduction across all 41 rules, and quantitative CBV Subject Reduction with exact linear conservation (`lake -d formal/lean build`).
+2. **Independent Verification Export (`glam verify [<ref>] --export-lean <dir>`):** Emits a standalone Lean 4.37.1 bundle (`lean-toolchain`, `HoareVCs.lean`, `ObjectTerms.lean`, `README.md`) checkable directly via `lean HoareVCs.lean` and `lean ObjectTerms.lean`:
+   - `HoareVCs.lean` translates every `QF_ABV` `VerificationCondition` (`BitVec 64` + functional `Mem64 := BitVec 64 → BitVec 64`) into Lean theorems discharged by Lean's built-in `rfl`/`grind`/`bv_decide` tactics with `#print axioms` checks.
+   - `ObjectTerms.lean` exports the pure erased dependent-type fragment (`:data`, `:struct`, canonical desugared records, `:abstract`, `Term` defs/`Prop` theorems, all 30 `PrimOp`s, and proved `Glam.*` Abelian/exact lemmas) while explicitly documenting the substructurality boundary (QTT/linearity/uniqueness/borrows checked by `glam-kernel` against `formal/lean/GlamKernel/`) and cleanly listing any skipped host staged-runtime slots.
+
+---
+
+## 6. Extension Seam for Phase 5/6 Logics (Parametric `BV<N>`, Algebraic Rings & Grand Challenges)
 
 Our current `QF_ABV` stack hardcodes 64-bit bitvectors solely inside `glam-verify` (`vc.rs`, `bitblast.rs`, `vc_value.rs`), while `stdlib/logic.glam` is already an open extensible `:data` object and `NodeKind::Witness` is versioned—leaving a clean future extension seam (no `glam-kernel` or `glam-db` rework required):
 - **Parametric bit-widths (`BV<N>`) & `popcount`**: Extends `Expr` to `(:data Expr ((~w : :U32)) ...)` with width-indexed `Concat`/`Extract`/`Popcount` for 128/256-bit cryptography, ECC/radiation-hardened Hamming-distance bounds, and FHE rings.
