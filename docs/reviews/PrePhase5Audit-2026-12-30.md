@@ -531,6 +531,40 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 ---
 
+### Round 10 Active Findings Ledger (`edd90b8` — 27 Actionable: 2 Critical, 20 High, 5 Medium)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R10-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:650-662,1236-1244,1311-1315,1328-1330` | Closed-term Subject Reduction violation from `check_type_level_term` (`Pi` `is_prop` carve-out, `Eq`/`IsFlat`, `Sigma`) vs `TypeWalk::type_has` mismatch | **OPEN** | *(queued: R10-1)* |
+| **R10-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:750-815,1229-1343` | R9-S1-01 regression: neutral `Term::Borrow` skips `obs`/`cont` in `check_type_level_term` & hits `fail_closed` in `TypeWalk::type_props` | **OPEN** | *(queued: R10-1)* |
+| **R10-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:2482-2501` | Closed-term Subject Reduction violation in `sigma_snd_usage` `Term::Var(_)` carve-out (`Type(0)` / opaque `Cursor`) | **OPEN** | *(queued: R10-1)* |
+| **R10-S1-04** | S1 | **High** | `glam-kernel/src/check.rs:623,629,3315,3333-3336` | R9-S1-04 metering bypass: unmetered multi-GiB heap-churn DoS in `TypeWalk::with_visit` & `abelian_eq` | **OPEN** | *(queued: R10-1)* |
+| **R10-S1-05** | S1 | **High** | `glam-kernel/src/check.rs:2970-3016,1798-1834` | 2 MiB debug stack overflow via `def_eq_inner` -> `try_infer_zero` -> `infer` -> `def_eq` `MAX_WHNF_DEPTH` reset amplification | **OPEN** | *(queued: R10-1)* |
+| **R10-S2-01** | S2 | **Critical** | `glam-obj/src/resolve.rs:3265-3272,3708-3715,3869-3902` | 2-hop `LateBound` `spec_hash_to_prefix` collision drops/swaps `BundleGuard`s & `AmbientGuard`s (`R9-S2-01` bypass) | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-02** | S2 | **Critical** | `glam-obj/src/resolve.rs:3112-3115,3177-3180,3533-3536` | Phase-2 `rel_edges` & `resolved_sub_edges` drop `SubParentOp::outer_map`, bypassing `EdgeMap` virtualization & `defs` isolation | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:6553-6558,1443-1474,2705-2720` | `lower_bundle` overwrites `mpath` on colliding `mapped_inst` `BundleGuard`s within one slot, bypassing virtualization | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-04** | S2 | **High** | `glam-obj/src/infer.rs:1656-1662,1809-1827,2021-2029` | Exponential `2^N` OOM/CPU DoS bypassing `R9-S2-03` `subst_budget` via `(:lazy :_)` in `synth_app_plain` & `synth_ctor_explicit` | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-05** | S2 | **High** | `glam-obj/src/resolve.rs:5816-5895` | Exponential `2^N` CPU hang & debug stack-overflow DoS in `is_substructural_term_ty` via backtracking `visited.remove(&sp)` | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-06** | S2 | **High** | `glam-obj/src/resolve.rs:4980-4994,5106-5119,5365-5375,5559-5561` | Two conflict-lattice C3 order-independence violations (`Remove+Default(None)+Override\|Remove` vs `Remove`; `Remove+Abstract+Override` vs `Override` + `Replace`) | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-07** | S2 | **High** | `glam-obj/src/resolve.rs:2903-2930` | Phase-2 prefix ordering freezes stale `local_spec` when `outer` has only `LateBound` parents and is a `late_target` | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-08** | S2 | **Medium** | `glam-obj/src/resolve.rs:6445,6669,6724,6794,6851`, `sexpr.rs:4365` | Top-level `.` `:data` and nominal `:struct` lower with `""` instead of `"."` (`R9-S2-08` incomplete) | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-09** | S2 | **Medium** | `glam-obj/src/sexpr.rs:677-689,1346-1352` | `$var.member` and `(:ctor .<name>)` skip `is_valid_slot_segment`, failing `unpack_spec_envelope` (`R9-S2-07` incomplete) | **OPEN** | *(queued: R10-2)* |
+| **R10-S2-10** | S2 | **Medium** | `glam-obj/src/cache.rs:198-221`, `infer.rs:506-526`, `sexpr.rs:2761-2785` | `pre_mode_env` registers `DataDecl` ctors against empty nominal `StructDecl`s, rolling back substructural modes | **OPEN** | *(queued: R10-2)* |
+| **R10-S3-01** | S3 | **High** | `glam-eval/src/eval.rs:1456-1492,1674-1688,2354-2369` | `R9-S3-03` + `LazyVal`/`Force` regression: `eval_lazy_val` strips outer `Record` referenced only in erased `Proj` to `Value::Erased`, failing at `Force` | **OPEN** | *(queued: R10-3)* |
+| **R10-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:1521,1537-1560,4169-4176,4255` | `infer_erasure_type_hint` returns bare `ret_ty` instead of `Pi` for `Term::Rec` & `collect_runtime_free_vars` pushes `LocalTy::None` for `rec_self` | **OPEN** | *(queued: R10-3)* |
+| **R10-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:1625,1666,1802-1813,2214,2544,2775,2879` | Missing local `Prop`-binder (`prop_vars`) tracking, missing `infer_erasure_type_hint` in `App` erasure, & missing `Match` `ret_ty` erasure | **OPEN** | *(queued: R10-3)* |
+| **R10-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:1497-1600,4290-4338` | `R9-S3-04` bypass: `collect_runtime_free_vars` + `infer_erasure_type_hint` miss `If`/`Let`/`LetPair`/`Borrow`/`Lam` application heads in `LazyVal` | **OPEN** | *(queued: R10-3)* |
+| **R10-S3-05** | S3 | **Medium** | `glam-eval/src/eval.rs:2238,2514,2973` | `Term::Borrow` evaluates `target` via `eval_inner` instead of `eval_to_slot`, crashing on kernel-valid borrows of second-class functions | **OPEN** | *(queued: R10-3)* |
+| **R10-S3-06** | S3 | **Medium** | `glam-eval/src/eval.rs:1285-1324,1410-1452,1630-1815` | Missing stuck `Term::Match` handling in `is_prop_type_in_scope`/`is_erased_type_in_scope` & missing `Term::Pair` (`Sigma(Prop, Prop)`) in `is_erased_proof_term_in_scope` | **OPEN** | *(queued: R10-3)* |
+| **R10-S4-01** | S4 | **High** | `glam-verify/src/vc.rs:312-391,558-637` | `SymExpr::simplify()`/`collect_linear` treats its own `Mul(Const(k), x)` output as opaque -> `O(1.38^N)` AST/stack-overflow blowup on 70 `add` ops | **OPEN** | *(queued: R10-4)* |
+| **R10-S4-02** | S4 | **High** | `glam-verify/src/vc_sexpr.rs:241-271`, `hoare.rs:75-81,527-572`, `vc.rs:11-38` | Alternating `ld`/`sd` with unknown aliasing causes `O(2^N)` `SymMem::Store` tree-cloning OOM on 51 flat ops (`vc_sexpr` & `VerifiedFragBuilder`) | **OPEN** | *(queued: R10-4)* |
+| **R10-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:2109-2320,3127-3197` | `land_draft` Tier 1 commutation commits unresolvable `ObjError::DiamondConflict` onto `head` across diamond `LateBound` prototypes | **OPEN** | *(queued: R10-5)* |
+| **R10-S5-02** | S5 | **High** | `glam-obj/src/resolve.rs:1137-1141,3078,3142`, `glam-db/src/vcs.rs:4310-4425` | `R9-S5-01` bypass: `phase2_firewall_edges` in `firewall_digest` omits `target_slot`/`spec`, yielding stale `Killed` mutant cache hits | **OPEN** | *(queued: R10-2/R10-5)* |
+| **R10-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:4176-4254,4363-4390` | `mutate_commit_laws` stale `Survived`/`Killed` cache hit across diamond `LateBound` sibling prototypes (`qtt_cone` omits sibling parents) | **OPEN** | *(queued: R10-5)* |
+| **R10-S5-04** | S5 | **High** | `glam-db/src/vcs.rs:4363-4390`, `glam-obj/src/resolve.rs:7156-7206` | `compute_local_mutant_law_hash` omits `impl_deps` on `Abstract`/`DataDecl`/`StructDecl` -> single-project stale cache hits on `:opaque`/`:unfold` | **OPEN** | *(queued: R10-5)* |
+
+---
+
 ## 12. Pre-Phase-5 Certification Scorecard
 
 Before retiring this review and opening Phase 5 implementation branches, every row below must record concrete, reproducible evidence:
