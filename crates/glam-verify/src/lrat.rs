@@ -363,14 +363,15 @@ impl ClauseDb {
 
     #[inline]
     fn insert(&mut self, id: u64, cl: Vec<i32>) {
-        // Bound dense growth by `2 * active_dense.len() + 4096` so strided sparse IDs cannot
-        // inflate `dense` memory with millions of empty `None` slots (`R3-S4-05`).
+        // Always route in-bounds IDs (`idx < self.dense.len()`) into `dense` (zero allocation,
+        // preserving strict dense/sparse disjointness after deletions, `R4-S4-03`), while bounding
+        // new `dense` growth by `2 * active_dense.len() + 4096` (`R3-S4-05`).
         let max_dense_grow = (self.active_dense.len() as u64)
             .saturating_mul(2)
             .saturating_add(4096);
         if id < DENSE_LIMIT
-            && id <= max_dense_grow
             && let Ok(idx) = usize::try_from(id)
+            && (idx < self.dense.len() || id <= max_dense_grow)
         {
             if idx >= self.dense.len() {
                 let old_len = self.dense.len();

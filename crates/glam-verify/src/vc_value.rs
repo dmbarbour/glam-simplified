@@ -40,6 +40,20 @@ pub fn is_vc_data_type(data_name: &str) -> bool {
 
 /// Maximum nesting depth when recursively decoding `Pred` / `Expr` / `Mem` `Value::Data` trees.
 const MAX_DECODE_DEPTH: usize = 256;
+/// Maximum total AST nodes decoded across a single `VC` / `VCList` / `Pred` / `Expr` / `Mem`
+/// call, preventing `O(2^N)` `Arc`-DAG expansion DoS (`R4-S4-08`).
+const MAX_DECODE_NODES: usize = 65_536;
+
+#[inline]
+fn charge_decode_node(budget: &mut usize) -> Result<(), String> {
+    if *budget == 0 {
+        return Err(format!(
+            "VC value decoding exceeded maximum node budget ({MAX_DECODE_NODES})"
+        ));
+    }
+    *budget -= 1;
+    Ok(())
+}
 
 /// Resolve a `(data_name, ctor_idx)` pair to its canonical constructor name.
 /// When a live `ResolvedObject` is supplied, lookup MUST succeed in `resolved.slots`
@@ -98,13 +112,14 @@ pub fn vc_set_from_value(val: &Value) -> Result<VCSet, String> {
 
 fn vc_set_from_value_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<VCSet, String> {
     let mut out = VCSet::new();
+    let mut budget = MAX_DECODE_NODES;
     match val {
         Value::Data { data_name, .. } if leaf_name(data_name) == "VC" => {
-            out.push(decode_vc_inner(obj, val)?);
+            out.push(decode_vc_inner(obj, val, &mut budget)?);
             Ok(out)
         }
         Value::Data { data_name, .. } if leaf_name(data_name) == "VCList" => {
-            decode_vc_list_inner(obj, val, &mut out)?;
+            decode_vc_list_inner(obj, val, &mut out, &mut budget)?;
             Ok(out)
         }
         other => Err(format!(
@@ -117,9 +132,11 @@ fn decode_vc_list_inner(
     obj: Option<&ResolvedObject>,
     val: &Value,
     out: &mut VCSet,
+    budget: &mut usize,
 ) -> Result<(), String> {
     let mut cur = val;
     for _ in 0..65_536 {
+        charge_decode_node(budget)?;
         let Value::Data {
             data_name,
             ctor_idx,
@@ -135,7 +152,7 @@ fn decode_vc_list_inner(
         match (ctor_name, fields.as_slice()) {
             ("VNil", []) => return Ok(()),
             ("VCons", [head, tail]) => {
-                out.push(decode_vc_inner(obj, head)?);
+                out.push(decode_vc_inner(obj, head, budget)?);
                 cur = tail;
             }
             _ => {
@@ -152,7 +169,9 @@ fn decode_vc_list_inner(
 fn decode_vc_inner(
     obj: Option<&ResolvedObject>,
     val: &Value,
+    budget: &mut usize,
 ) -> Result<VerificationCondition, String> {
+    charge_decode_node(budget)?;
     let Value::Data {
         data_name,
         ctor_idx,
@@ -174,15 +193,20 @@ fn decode_vc_inner(
     let Value::Str(name) = &fields[0] else {
         return Err(format!("VC name must be Str, got {}", fields[0]));
     };
-    let assumptions = decode_pred_list_inner(obj, &fields[1])?;
-    let goal = decode_pred_inner(obj, &fields[2], 0)?;
+    let assumptions = decode_pred_list_inner(obj, &fields[1], budget)?;
+    let goal = decode_pred_inner(obj, &fields[2], 0, budget)?;
     Ok(VerificationCondition::new(name.as_str(), assumptions, goal))
 }
 
-fn decode_pred_list_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<Vec<Pred>, String> {
+fn decode_pred_list_inner(
+    obj: Option<&ResolvedObject>,
+    val: &Value,
+    budget: &mut usize,
+) -> Result<Vec<Pred>, String> {
     let mut out = Vec::new();
     let mut cur = val;
     for _ in 0..65_536 {
+        charge_decode_node(budget)?;
         let Value::Data {
             data_name,
             ctor_idx,
@@ -198,7 +222,7 @@ fn decode_pred_list_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<V
         match (ctor_name, fields.as_slice()) {
             ("PNil", []) => return Ok(out),
             ("PCons", [head, tail]) => {
-                out.push(decode_pred_inner(obj, head, 0)?);
+                out.push(decode_pred_inner(obj, head, 0, budget)?);
                 cur = tail;
             }
             _ => {
@@ -214,22 +238,26 @@ fn decode_pred_list_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<V
 
 /// Decode `stdlib/logic.glam`'s `Pred` inductive type by constructor name.
 pub fn decode_pred(val: &Value) -> Result<Pred, String> {
-    decode_pred_inner(None, val, 0)
+    let mut budget = MAX_DECODE_NODES;
+    decode_pred_inner(None, val, 0, &mut budget)
 }
 
 /// Decode `Pred` using the live `ResolvedObject`'s constructor table.
 pub fn decode_pred_with_obj(obj: &ResolvedObject, val: &Value) -> Result<Pred, String> {
-    decode_pred_inner(Some(obj), val, 0)
+    let mut budget = MAX_DECODE_NODES;
+    decode_pred_inner(Some(obj), val, 0, &mut budget)
 }
 
 fn decode_pred_inner(
     obj: Option<&ResolvedObject>,
     val: &Value,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<Pred, String> {
     if depth >= MAX_DECODE_DEPTH {
         return Err(format!("Pred nesting exceeded limit ({MAX_DECODE_DEPTH})"));
     }
+    charge_decode_node(budget)?;
     let Value::Data {
         data_name,
         ctor_idx,
@@ -247,44 +275,44 @@ fn decode_pred_inner(
         ("True", []) => Ok(Pred::True),
         ("False", []) => Ok(Pred::False),
         ("Eq", [a, b]) => Ok(Pred::eq(
-            decode_expr_inner(obj, a, d)?,
-            decode_expr_inner(obj, b, d)?,
+            decode_expr_inner(obj, a, d, budget)?,
+            decode_expr_inner(obj, b, d, budget)?,
         )),
         ("Ne", [a, b]) => Ok(Pred::ne(
-            decode_expr_inner(obj, a, d)?,
-            decode_expr_inner(obj, b, d)?,
+            decode_expr_inner(obj, a, d, budget)?,
+            decode_expr_inner(obj, b, d, budget)?,
         )),
         ("ULt", [a, b]) => Ok(Pred::ULt(
-            decode_expr_inner(obj, a, d)?.simplify(),
-            decode_expr_inner(obj, b, d)?.simplify(),
+            decode_expr_inner(obj, a, d, budget)?.simplify(),
+            decode_expr_inner(obj, b, d, budget)?.simplify(),
         )),
         ("ULe", [a, b]) => Ok(Pred::ULe(
-            decode_expr_inner(obj, a, d)?.simplify(),
-            decode_expr_inner(obj, b, d)?.simplify(),
+            decode_expr_inner(obj, a, d, budget)?.simplify(),
+            decode_expr_inner(obj, b, d, budget)?.simplify(),
         )),
         ("SLt", [a, b]) => Ok(Pred::SLt(
-            decode_expr_inner(obj, a, d)?.simplify(),
-            decode_expr_inner(obj, b, d)?.simplify(),
+            decode_expr_inner(obj, a, d, budget)?.simplify(),
+            decode_expr_inner(obj, b, d, budget)?.simplify(),
         )),
         ("SLe", [a, b]) => Ok(Pred::SLe(
-            decode_expr_inner(obj, a, d)?.simplify(),
-            decode_expr_inner(obj, b, d)?.simplify(),
+            decode_expr_inner(obj, a, d, budget)?.simplify(),
+            decode_expr_inner(obj, b, d, budget)?.simplify(),
         )),
         ("Aligned", [e, Value::Int(IntKind::U64, align)]) => {
-            Ok(Pred::aligned(decode_expr_inner(obj, e, d)?, *align))
+            Ok(Pred::aligned(decode_expr_inner(obj, e, d, budget)?, *align))
         }
-        ("Not", [p]) => Ok(Pred::Not(Box::new(decode_pred_inner(obj, p, d)?))),
+        ("Not", [p]) => Ok(Pred::Not(Box::new(decode_pred_inner(obj, p, d, budget)?))),
         ("And", [a, b]) => Ok(Pred::and(vec![
-            decode_pred_inner(obj, a, d)?,
-            decode_pred_inner(obj, b, d)?,
+            decode_pred_inner(obj, a, d, budget)?,
+            decode_pred_inner(obj, b, d, budget)?,
         ])),
         ("Or", [a, b]) => Ok(Pred::Or(vec![
-            decode_pred_inner(obj, a, d)?,
-            decode_pred_inner(obj, b, d)?,
+            decode_pred_inner(obj, a, d, budget)?,
+            decode_pred_inner(obj, b, d, budget)?,
         ])),
         ("Implies", [a, b]) => Ok(Pred::Implies(
-            Box::new(decode_pred_inner(obj, a, d)?),
-            Box::new(decode_pred_inner(obj, b, d)?),
+            Box::new(decode_pred_inner(obj, a, d, budget)?),
+            Box::new(decode_pred_inner(obj, b, d, budget)?),
         )),
         _ => Err(format!(
             "unknown `Pred` ctor `{ctor_name}` (#{ctor_idx}) with {} fields",
@@ -295,22 +323,26 @@ fn decode_pred_inner(
 
 /// Decode `stdlib/logic.glam`'s `Expr` inductive type by constructor name.
 pub fn decode_expr(val: &Value) -> Result<SymExpr, String> {
-    decode_expr_inner(None, val, 0)
+    let mut budget = MAX_DECODE_NODES;
+    decode_expr_inner(None, val, 0, &mut budget)
 }
 
 /// Decode `Expr` using the live `ResolvedObject`'s constructor table.
 pub fn decode_expr_with_obj(obj: &ResolvedObject, val: &Value) -> Result<SymExpr, String> {
-    decode_expr_inner(Some(obj), val, 0)
+    let mut budget = MAX_DECODE_NODES;
+    decode_expr_inner(Some(obj), val, 0, &mut budget)
 }
 
 fn decode_expr_inner(
     obj: Option<&ResolvedObject>,
     val: &Value,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<SymExpr, String> {
     if depth >= MAX_DECODE_DEPTH {
         return Err(format!("Expr nesting exceeded limit ({MAX_DECODE_DEPTH})"));
     }
+    charge_decode_node(budget)?;
     let Value::Data {
         data_name,
         ctor_idx,
@@ -328,51 +360,51 @@ fn decode_expr_inner(
         ("Const", [Value::Int(IntKind::U64, n)]) => Ok(SymExpr::Const(*n)),
         ("Sym", [Value::Str(s)]) => Ok(SymExpr::Sym((**s).clone())),
         ("Add", [a, b]) => Ok(SymExpr::bv_add(
-            decode_expr_inner(obj, a, d)?,
-            decode_expr_inner(obj, b, d)?,
+            decode_expr_inner(obj, a, d, budget)?,
+            decode_expr_inner(obj, b, d, budget)?,
         )),
         ("Sub", [a, b]) => Ok(SymExpr::bv_sub(
-            decode_expr_inner(obj, a, d)?,
-            decode_expr_inner(obj, b, d)?,
+            decode_expr_inner(obj, a, d, budget)?,
+            decode_expr_inner(obj, b, d, budget)?,
         )),
         ("And", [a, b]) => Ok(SymExpr::And(
-            Box::new(decode_expr_inner(obj, a, d)?),
-            Box::new(decode_expr_inner(obj, b, d)?),
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )
         .simplify()),
         ("Or", [a, b]) => Ok(SymExpr::Or(
-            Box::new(decode_expr_inner(obj, a, d)?),
-            Box::new(decode_expr_inner(obj, b, d)?),
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )
         .simplify()),
         ("Xor", [a, b]) => Ok(SymExpr::Xor(
-            Box::new(decode_expr_inner(obj, a, d)?),
-            Box::new(decode_expr_inner(obj, b, d)?),
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )
         .simplify()),
         ("Shl", [a, b]) => Ok(SymExpr::Shl(
-            Box::new(decode_expr_inner(obj, a, d)?),
-            Box::new(decode_expr_inner(obj, b, d)?),
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )
         .simplify()),
         ("LShr", [a, b]) => Ok(SymExpr::LShr(
-            Box::new(decode_expr_inner(obj, a, d)?),
-            Box::new(decode_expr_inner(obj, b, d)?),
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )
         .simplify()),
         ("AShr", [a, b]) => Ok(SymExpr::AShr(
-            Box::new(decode_expr_inner(obj, a, d)?),
-            Box::new(decode_expr_inner(obj, b, d)?),
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )
         .simplify()),
         ("Mul", [a, b]) => Ok(SymExpr::Mul(
-            Box::new(decode_expr_inner(obj, a, d)?),
-            Box::new(decode_expr_inner(obj, b, d)?),
+            Box::new(decode_expr_inner(obj, a, d, budget)?),
+            Box::new(decode_expr_inner(obj, b, d, budget)?),
         )
         .simplify()),
         ("Select", [m, addr]) => Ok(SymExpr::select(
-            decode_mem_inner(obj, m, d)?,
-            decode_expr_inner(obj, addr, d)?,
+            decode_mem_inner(obj, m, d, budget)?,
+            decode_expr_inner(obj, addr, d, budget)?,
         )),
         _ => Err(format!(
             "unknown `Expr` ctor `{ctor_name}` (#{ctor_idx}) with {} fields",
@@ -383,22 +415,26 @@ fn decode_expr_inner(
 
 /// Decode `stdlib/logic.glam`'s `Mem` inductive type by constructor name.
 pub fn decode_mem(val: &Value) -> Result<SymMem, String> {
-    decode_mem_inner(None, val, 0)
+    let mut budget = MAX_DECODE_NODES;
+    decode_mem_inner(None, val, 0, &mut budget)
 }
 
 /// Decode `Mem` using the live `ResolvedObject`'s constructor table.
 pub fn decode_mem_with_obj(obj: &ResolvedObject, val: &Value) -> Result<SymMem, String> {
-    decode_mem_inner(Some(obj), val, 0)
+    let mut budget = MAX_DECODE_NODES;
+    decode_mem_inner(Some(obj), val, 0, &mut budget)
 }
 
 fn decode_mem_inner(
     obj: Option<&ResolvedObject>,
     val: &Value,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<SymMem, String> {
     if depth >= MAX_DECODE_DEPTH {
         return Err(format!("Mem nesting exceeded limit ({MAX_DECODE_DEPTH})"));
     }
+    charge_decode_node(budget)?;
     let Value::Data {
         data_name,
         ctor_idx,
@@ -415,9 +451,9 @@ fn decode_mem_inner(
     match (ctor_name, fields.as_slice()) {
         ("InitMem", [Value::Str(s)]) => Ok(SymMem::Init((**s).clone())),
         ("Store", [m, addr, v]) => Ok(SymMem::store(
-            decode_mem_inner(obj, m, d)?,
-            decode_expr_inner(obj, addr, d)?,
-            decode_expr_inner(obj, v, d)?,
+            decode_mem_inner(obj, m, d, budget)?,
+            decode_expr_inner(obj, addr, d, budget)?,
+            decode_expr_inner(obj, v, d, budget)?,
         )),
         _ => Err(format!(
             "unknown `Mem` ctor `{ctor_name}` (#{ctor_idx}) with {} fields",

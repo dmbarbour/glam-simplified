@@ -1041,11 +1041,7 @@ pub fn eval_expr_concrete(
 ) -> u64 {
     match expr {
         SymExpr::Const(c) => *c,
-        SymExpr::Sym(s) => env
-            .get(&format!("sym:{s}"))
-            .or_else(|| env.get(s))
-            .copied()
-            .unwrap_or(0),
+        SymExpr::Sym(s) => env.get(&format!("sym:{s}")).copied().unwrap_or(0),
         SymExpr::InitReg(r) => env.get(&format!("reg:r{r}")).copied().unwrap_or(0),
         SymExpr::Param(p) => env.get(&format!("param:{p}")).copied().unwrap_or(0),
         SymExpr::PoolAddr(id) => env.get(&format!("pool:{id}")).copied().unwrap_or(0),

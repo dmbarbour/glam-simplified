@@ -103,7 +103,7 @@ impl SymState {
 /// is verified against `expected_regs`, `expected_stack`, and `extra_pre`. At `define_label`,
 /// ALL unspecified registers and stack memory are havoced to fresh symbolic parameters so
 /// neither conflicting branches nor dead paths can ever leak into post-join states!
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LabelContract {
     /// Required exact symbolic values for specified registers on entry to this label.
     pub expected_regs: BTreeMap<u8, SymExpr>,
@@ -113,18 +113,69 @@ pub struct LabelContract {
     pub extra_pre: Vec<Pred>,
 }
 
+impl LabelContract {
+    fn instantiate(&self, bindings: &BTreeMap<String, SymExpr>) -> Self {
+        let expected_regs = self
+            .expected_regs
+            .iter()
+            .map(|(&r, e)| (r, e.instantiate(bindings)))
+            .collect();
+        let expected_stack = self
+            .expected_stack
+            .iter()
+            .map(|(a, v)| (a.instantiate(bindings), v.instantiate(bindings)))
+            .collect();
+        let extra_pre = self
+            .extra_pre
+            .iter()
+            .map(|p| p.instantiate(bindings))
+            .collect();
+        Self {
+            expected_regs,
+            expected_stack,
+            extra_pre,
+        }
+    }
+}
+
 /// Copyable (`ω`) jump reference to a typed label carrying its explicit join contract.
+/// Fields are private so callers cannot mutate contracts after splitting (`R4-S4-06`).
 #[derive(Clone, Debug)]
 pub struct TypedLabelRef {
-    pub id: LabelId,
-    pub contract: LabelContract,
+    id: LabelId,
+    contract: LabelContract,
+}
+
+impl TypedLabelRef {
+    #[inline]
+    pub fn id(&self) -> LabelId {
+        self.id
+    }
+
+    #[inline]
+    pub fn contract(&self) -> &LabelContract {
+        &self.contract
+    }
 }
 
 /// Move-only linear (`1`) label definition token — must be consumed by `define_label` once.
+/// Fields are private so callers cannot mutate contracts after splitting (`R4-S4-06`).
 #[derive(Debug)]
 pub struct TypedLabelDef {
-    pub id: LabelId,
-    pub contract: LabelContract,
+    id: LabelId,
+    contract: LabelContract,
+}
+
+impl TypedLabelDef {
+    #[inline]
+    pub fn id(&self) -> LabelId {
+        self.id
+    }
+
+    #[inline]
+    pub fn contract(&self) -> &LabelContract {
+        &self.contract
+    }
 }
 
 /// Allocate a linear-split typed label `(ω ref, 1 def)` with an explicit `LabelContract`.
@@ -170,11 +221,21 @@ pub struct VerifiedFrag {
     pub pre_assumptions: Vec<Pred>,
     pub pre_required_sp: Option<SymExpr>,
     pub pre_required_stack: BTreeMap<SymExpr, SymExpr>,
+    /// Exact entry symbolic registers (updated by `require_entry_sp`, `R4-S4-04`).
+    pub pre_entry_regs: [SymExpr; 32],
     /// Exact entry symbolic memory (`SymMem::Init("stack")` overlaid with `require_entry_stack_slot`
     /// calls in declaration order) used by `concat_verified` for extensional memory splice checks (`R3-S4-01`).
     pub pre_entry_mem: SymMem,
     pub post_state: SymState,
     pub vcs: VCSet,
+    /// Raw offset-0 published entry labels that cannot be targeted by typed jumps (`R4-S4-02`).
+    published_entry_ids: BTreeSet<LabelId>,
+    /// Every `LabelId -> LabelContract` observed on jumps or `define_label`s (`R4-S4-06`).
+    label_contracts: BTreeMap<LabelId, LabelContract>,
+    /// Fresh `Param` names minted by `emit_opaque_call` / `define_label` (`R4-S4-05`).
+    builder_params: BTreeSet<String>,
+    /// Fresh `SymMem::Init` names minted by `emit_opaque_call` / `define_label` (`R4-S4-05`).
+    builder_mems: BTreeSet<String>,
 }
 
 /// RV64I ABI caller-saved registers clobbered by any opaque call (`R2-S4-03`).
@@ -191,6 +252,7 @@ pub struct VerifiedFragBuilder {
     pre_assumptions: Vec<Pred>,
     pre_required_sp: Option<SymExpr>,
     pre_required_stack: BTreeMap<SymExpr, SymExpr>,
+    pre_entry_regs: [SymExpr; 32],
     pre_entry_mem: SymMem,
     state: SymState,
     vcs: VCSet,
@@ -202,17 +264,37 @@ pub struct VerifiedFragBuilder {
     call_seq: u64,
     /// Monotonic counter minting fresh havoc `Param`/stack names on every `define_label` (`R2-S4-01`).
     label_seq: u64,
+    published_entry_ids: BTreeSet<LabelId>,
+    label_contracts: BTreeMap<LabelId, LabelContract>,
+    used_params: BTreeSet<String>,
+    used_mems: BTreeSet<String>,
+    builder_params: BTreeSet<String>,
+    builder_mems: BTreeSet<String>,
 }
 
 impl VerifiedFragBuilder {
     pub fn new(entry_state: SymState) -> Self {
         let pre_assumptions = entry_state.assumptions.clone();
+        let pre_entry_regs = entry_state.regs.clone();
         let pre_entry_mem = entry_state.stack_mem.clone();
+        let mut used_params = BTreeSet::new();
+        let mut used_mems = BTreeSet::new();
+        for p in &pre_assumptions {
+            collect_free_params_pred(p, &mut used_params);
+            collect_free_mems_pred(p, &mut used_mems);
+        }
+        for r in pre_entry_regs.iter().skip(1) {
+            collect_free_params_expr(r, &mut used_params);
+            collect_free_mems_expr(r, &mut used_mems);
+        }
+        collect_free_params_mem(&pre_entry_mem, &mut used_params);
+        collect_free_mems_mem(&pre_entry_mem, &mut used_mems);
         Self {
             buf: FragmentBuf::new(),
             pre_assumptions,
             pre_required_sp: None,
             pre_required_stack: BTreeMap::new(),
+            pre_entry_regs,
             pre_entry_mem,
             state: entry_state,
             vcs: VCSet::new(),
@@ -220,18 +302,41 @@ impl VerifiedFragBuilder {
             emitted: false,
             call_seq: 0,
             label_seq: 0,
+            published_entry_ids: BTreeSet::new(),
+            label_contracts: BTreeMap::new(),
+            used_params,
+            used_mems,
+            builder_params: BTreeSet::new(),
+            builder_mems: BTreeSet::new(),
         }
     }
 
     /// Declare parametric entry expectations (used when building `body` BEFORE `prologue`!).
+    /// Must be called before any instruction or label emission (`R4-S4-04`).
     pub fn require_entry_sp(&mut self, sp_expr: SymExpr) {
-        self.state.set_reg(reg::SP, sp_expr.clone());
-        self.pre_required_sp = Some(sp_expr.simplify());
+        assert!(
+            !self.emitted,
+            "require_entry_sp must be called at fragment entry before any emission or label"
+        );
+        let sp = sp_expr.simplify();
+        collect_free_params_expr(&sp, &mut self.used_params);
+        collect_free_mems_expr(&sp, &mut self.used_mems);
+        self.state.set_reg(reg::SP, sp.clone());
+        self.pre_entry_regs[reg::SP as usize] = sp.clone();
+        self.pre_required_sp = Some(sp);
     }
 
     pub fn require_entry_stack_slot(&mut self, addr: SymExpr, val: SymExpr) {
+        assert!(
+            !self.emitted,
+            "require_entry_stack_slot must be called at fragment entry before any emission or label"
+        );
         let sa = addr.simplify();
         let sv = val.simplify();
+        collect_free_params_expr(&sa, &mut self.used_params);
+        collect_free_mems_expr(&sa, &mut self.used_mems);
+        collect_free_params_expr(&sv, &mut self.used_params);
+        collect_free_mems_expr(&sv, &mut self.used_mems);
         self.state.store_stack(sa.clone(), sv.clone());
         self.pre_entry_mem = SymMem::store(self.pre_entry_mem.clone(), sa.clone(), sv.clone());
         self.pre_required_stack.insert(sa, sv);
@@ -242,6 +347,8 @@ impl VerifiedFragBuilder {
     }
 
     pub fn add_vc(&mut self, name: impl Into<String>, goal: Pred) {
+        collect_free_params_pred(&goal, &mut self.used_params);
+        collect_free_mems_pred(&goal, &mut self.used_mems);
         if self.reachable {
             self.vcs.push(VerificationCondition::new(
                 name,
@@ -368,69 +475,105 @@ impl VerifiedFragBuilder {
             format!("call_{callee_name}_sp_aligned"),
             Pred::aligned(cur_sp.clone(), stack_align),
         );
-        self.call_seq += 1;
-        let seq = self.call_seq;
+        // Check whether a caller stack pointer escapes to the callee via `a0..=a7` or any
+        // prior memory store value BEFORE clobbering registers (`R4-S4-07`)!
+        let mut sp_escaped = (10u8..=17u8).any(|r| expr_mentions_init_sp(&self.state.reg(r)));
+        if !sp_escaped {
+            let mut cm = &self.state.stack_mem;
+            while let SymMem::Store(inner, _, val) = cm {
+                if expr_mentions_init_sp(val) {
+                    sp_escaped = true;
+                    break;
+                }
+                cm = inner;
+            }
+        }
+        // Mint strictly fresh per-call `Param` and `SymMem` names disjoint from all in-scope names (`R4-S4-05`).
+        let seq = loop {
+            self.call_seq += 1;
+            let cand = self.call_seq;
+            let mem_cand = format!("{callee_name}#{cand}_mem");
+            let fresh_mem = !self.used_mems.contains(&mem_cand);
+            let fresh_params = RV64I_CALLER_SAVED.iter().all(|&r| {
+                let pname = if r == reg::A0 {
+                    format!("{callee_name}#{cand}_ret")
+                } else {
+                    format!("{callee_name}#{cand}_clobber_x{r}")
+                };
+                !self.used_params.contains(&pname)
+            });
+            if fresh_mem && fresh_params {
+                break cand;
+            }
+        };
         for &r in RV64I_CALLER_SAVED {
             let pname = if r == reg::A0 {
                 format!("{callee_name}#{seq}_ret")
             } else {
                 format!("{callee_name}#{seq}_clobber_x{r}")
             };
+            self.used_params.insert(pname.clone());
+            self.builder_params.insert(pname.clone());
             self.state.set_reg(r, SymExpr::Param(pname));
         }
 
-        // Havoc memory, preserving ONLY caller-private spill slots in `[cur_sp, InitReg(SP))`!
+        // Havoc memory, preserving ONLY non-escaping caller-private spill slots in `[cur_sp, InitReg(SP))`!
         let frame_sz = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), cur_sp.clone()).simplify();
-        let mut store_addrs: Vec<SymExpr> = Vec::new();
-        let mut cur_m = &self.state.stack_mem;
-        while let SymMem::Store(inner, addr, _) = cur_m {
-            store_addrs.push(addr.as_ref().clone());
-            cur_m = inner;
-        }
-        // Preserve oldest-to-newest deduplicated addresses, capturing exact pre-call `load_stack`
-        // (which retains any pre-call aliasing with non-frame stores!).
-        store_addrs.reverse();
-        let mut seen_addrs: BTreeSet<SymExpr> = BTreeSet::new();
         let mut retained: Vec<(SymExpr, SymExpr)> = Vec::new();
-        let mut emitted_frame_bound = false;
-        for (slot_idx, addr) in store_addrs.into_iter().enumerate() {
-            let sa = addr.simplify();
-            if !seen_addrs.insert(sa.clone()) {
-                continue;
+        if !sp_escaped {
+            let mut store_addrs: Vec<SymExpr> = Vec::new();
+            let mut cur_m = &self.state.stack_mem;
+            while let SymMem::Store(inner, addr, _) = cur_m {
+                store_addrs.push(addr.as_ref().clone());
+                cur_m = inner;
             }
-            let diff = SymExpr::bv_sub(sa.clone(), cur_sp.clone()).simplify();
-            let SymExpr::Const(off) = diff else {
-                continue;
-            };
-            if off > 2040 {
-                continue;
-            }
-            match &frame_sz {
-                SymExpr::Const(f) => {
-                    if *f <= 65536 && off.checked_add(8).is_some_and(|end| end <= *f) {
+            // Preserve oldest-to-newest deduplicated addresses, capturing exact pre-call `load_stack`
+            // (which retains any pre-call aliasing with non-frame stores!).
+            store_addrs.reverse();
+            let mut seen_addrs: BTreeSet<SymExpr> = BTreeSet::new();
+            let mut emitted_frame_bound = false;
+            for (slot_idx, addr) in store_addrs.into_iter().enumerate() {
+                let sa = addr.simplify();
+                if !seen_addrs.insert(sa.clone()) {
+                    continue;
+                }
+                let diff = SymExpr::bv_sub(sa.clone(), cur_sp.clone()).simplify();
+                let SymExpr::Const(off) = diff else {
+                    continue;
+                };
+                if off > 2040 {
+                    continue;
+                }
+                match &frame_sz {
+                    SymExpr::Const(f) => {
+                        if *f <= 65536 && off.checked_add(8).is_some_and(|end| end <= *f) {
+                            let pre_val = self.state.load_stack(&sa);
+                            retained.push((sa, pre_val));
+                        }
+                    }
+                    SymExpr::Param(_) => {
+                        if !emitted_frame_bound {
+                            self.add_vc(
+                                format!("call_{callee_name}#{seq}_frame_no_wrap"),
+                                Pred::ULe(frame_sz.clone(), SymExpr::Const(65536)),
+                            );
+                            emitted_frame_bound = true;
+                        }
+                        self.add_vc(
+                            format!("call_{callee_name}#{seq}_spill_{slot_idx}_in_frame"),
+                            Pred::ULe(SymExpr::Const(off + 8), frame_sz.clone()),
+                        );
                         let pre_val = self.state.load_stack(&sa);
                         retained.push((sa, pre_val));
                     }
+                    _ => {}
                 }
-                SymExpr::Param(_) => {
-                    if !emitted_frame_bound {
-                        self.add_vc(
-                            format!("call_{callee_name}#{seq}_frame_no_wrap"),
-                            Pred::ULe(frame_sz.clone(), SymExpr::Const(65536)),
-                        );
-                        emitted_frame_bound = true;
-                    }
-                    self.add_vc(
-                        format!("call_{callee_name}#{seq}_spill_{slot_idx}_in_frame"),
-                        Pred::ULe(SymExpr::Const(off + 8), frame_sz.clone()),
-                    );
-                    let pre_val = self.state.load_stack(&sa);
-                    retained.push((sa, pre_val));
-                }
-                _ => {}
             }
         }
-        self.state.stack_mem = SymMem::Init(format!("{callee_name}#{seq}_mem"));
+        let mem_name = format!("{callee_name}#{seq}_mem");
+        self.used_mems.insert(mem_name.clone());
+        self.builder_mems.insert(mem_name.clone());
+        self.state.stack_mem = SymMem::Init(mem_name);
         for (sa, val) in retained {
             self.state.store_stack(sa, val);
         }
@@ -472,10 +615,35 @@ impl VerifiedFragBuilder {
         }
     }
 
+    /// Record `(id, contract)` and reject duplicate-ID contract spoofing or jumps to raw
+    /// published entry labels unconditionally (`R4-S4-02`, `R4-S4-06`).
+    fn register_label_contract(&mut self, id: LabelId, contract: &LabelContract) {
+        collect_contract_symbols(contract, &mut self.used_params, &mut self.used_mems);
+        if self.published_entry_ids.contains(&id) {
+            self.vcs.push(VerificationCondition::new(
+                format!("hoare_forbidden_jump_to_raw_entry_{id:?}"),
+                Vec::new(),
+                Pred::False,
+            ));
+        }
+        if let Some(prev) = self.label_contracts.get(&id) {
+            if prev != contract {
+                self.vcs.push(VerificationCondition::new(
+                    format!("hoare_label_contract_mismatch_{id:?}"),
+                    Vec::new(),
+                    Pred::False,
+                ));
+            }
+        } else {
+            self.label_contracts.insert(id, contract.clone());
+        }
+    }
+
     /// Conditional branch `beqz rs1, target`:
     /// - Spawns VCs for taken branch `(assumptions ∧ reg(rs1) == 0) ==> target.contract`.
     /// - Narrows fall-through assumptions with `reg(rs1) != 0`.
     pub fn emit_relax_beqz(&mut self, rs1: u8, target: &TypedLabelRef) {
+        self.register_label_contract(target.id, &target.contract);
         self.emitted = true;
         self.buf.emit_relax_beqz(rs1, target.id);
         if !self.reachable {
@@ -492,6 +660,7 @@ impl VerifiedFragBuilder {
 
     /// Unconditional jump `j target`: checks `target`'s contract and marks fall-through unreachable.
     pub fn emit_relax_j(&mut self, target: &TypedLabelRef) {
+        self.register_label_contract(target.id, &target.contract);
         self.emitted = true;
         self.buf.emit_relax_j(target.id);
         if self.reachable {
@@ -505,6 +674,7 @@ impl VerifiedFragBuilder {
     /// strictly from `def.contract` (havocing all unspecified registers, stack memory, and
     /// fragment-local entry assumptions so cross-fragment jumps are 100% sound, `R2-S4-01`, `R3-S4-02`).
     pub fn define_label(&mut self, def: TypedLabelDef) {
+        self.register_label_contract(def.id, &def.contract);
         if self.reachable {
             let assumps = self.state.assumptions.clone();
             self.check_label_contract("fallthrough", def.id, &def.contract, &assumps);
@@ -512,21 +682,40 @@ impl VerifiedFragBuilder {
         self.emitted = true;
         self.buf.define_label(def.id);
         self.reachable = true;
-        self.label_seq += 1;
-        let lseq = self.label_seq;
+        let lseq = loop {
+            self.label_seq += 1;
+            let cand = self.label_seq;
+            let mem_cand = format!("label#{cand}_stack");
+            let fresh_mem = !self.used_mems.contains(&mem_cand);
+            let fresh_params = (1..32u8).all(|r| {
+                def.contract.expected_regs.contains_key(&r)
+                    || !self
+                        .used_params
+                        .contains(&format!("label#{cand}_havoc_x{r}"))
+            });
+            if fresh_mem && fresh_params {
+                break cand;
+            }
+        };
 
         // Reset registers strictly from `def.contract.expected_regs`; havoc all others (`x0` stays 0).
         for r in 1..32u8 {
             if let Some(expr) = def.contract.expected_regs.get(&r) {
                 self.state.regs[r as usize] = expr.clone().simplify();
             } else {
-                self.state.regs[r as usize] = SymExpr::Param(format!("label#{lseq}_havoc_x{r}"));
+                let pname = format!("label#{lseq}_havoc_x{r}");
+                self.used_params.insert(pname.clone());
+                self.builder_params.insert(pname.clone());
+                self.state.regs[r as usize] = SymExpr::Param(pname);
             }
         }
         self.state.regs[0] = SymExpr::Const(0);
 
         // Reset stack memory to a fresh symbolic base plus only the contract's proven slots.
-        self.state.stack_mem = SymMem::Init(format!("label#{lseq}_stack"));
+        let mem_name = format!("label#{lseq}_stack");
+        self.used_mems.insert(mem_name.clone());
+        self.builder_mems.insert(mem_name.clone());
+        self.state.stack_mem = SymMem::Init(mem_name);
         for (addr, val) in &def.contract.expected_stack {
             self.state.store_stack(addr.clone(), val.clone());
         }
@@ -538,14 +727,15 @@ impl VerifiedFragBuilder {
 
     /// Define and publish an external entry symbol at offset 0 of this fragment.
     ///
-    /// Rejects mid-fragment calls so `TypedLabelDef` linearity and `define_label` havocing
-    /// cannot be bypassed (`R3-S4-04`).
+    /// Rejects mid-fragment calls (`R3-S4-04`) and marks `id` as a raw published entry
+    /// so any backward or cross-fragment typed jump targeting `id` fails verification (`R4-S4-02`).
     pub fn define_raw_label_and_publish(&mut self, id: LabelId, sym: &str) {
         assert!(
             !self.emitted,
             "define_raw_label_and_publish('{sym}') may only be called at fragment entry before any emission or label"
         );
         self.emitted = true;
+        self.published_entry_ids.insert(id);
         self.buf.define_label(id);
         self.buf.publish(sym, id);
     }
@@ -556,10 +746,123 @@ impl VerifiedFragBuilder {
             pre_assumptions: self.pre_assumptions,
             pre_required_sp: self.pre_required_sp,
             pre_required_stack: self.pre_required_stack,
+            pre_entry_regs: self.pre_entry_regs,
             pre_entry_mem: self.pre_entry_mem,
             post_state: self.state,
             vcs: self.vcs,
+            published_entry_ids: self.published_entry_ids,
+            label_contracts: self.label_contracts,
+            builder_params: self.builder_params,
+            builder_mems: self.builder_mems,
         }
+    }
+}
+
+fn expr_mentions_init_sp(e: &SymExpr) -> bool {
+    match e {
+        SymExpr::InitReg(r) => *r == reg::SP,
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => expr_mentions_init_sp(a) || expr_mentions_init_sp(b),
+        SymExpr::Select(m, a) => mem_mentions_init_sp(m) || expr_mentions_init_sp(a),
+        _ => false,
+    }
+}
+
+fn mem_mentions_init_sp(m: &SymMem) -> bool {
+    match m {
+        SymMem::Init(_) => false,
+        SymMem::Store(inner, a, v) => {
+            mem_mentions_init_sp(inner) || expr_mentions_init_sp(a) || expr_mentions_init_sp(v)
+        }
+    }
+}
+
+fn collect_free_mems_expr(e: &SymExpr, out: &mut BTreeSet<String>) {
+    match e {
+        SymExpr::Add(a, b)
+        | SymExpr::Sub(a, b)
+        | SymExpr::And(a, b)
+        | SymExpr::Or(a, b)
+        | SymExpr::Xor(a, b)
+        | SymExpr::Shl(a, b)
+        | SymExpr::LShr(a, b)
+        | SymExpr::AShr(a, b)
+        | SymExpr::Mul(a, b) => {
+            collect_free_mems_expr(a, out);
+            collect_free_mems_expr(b, out);
+        }
+        SymExpr::Select(m, a) => {
+            collect_free_mems_mem(m, out);
+            collect_free_mems_expr(a, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_free_mems_mem(m: &SymMem, out: &mut BTreeSet<String>) {
+    match m {
+        SymMem::Init(name) => {
+            out.insert(name.clone());
+        }
+        SymMem::Store(inner, a, v) => {
+            collect_free_mems_mem(inner, out);
+            collect_free_mems_expr(a, out);
+            collect_free_mems_expr(v, out);
+        }
+    }
+}
+
+fn collect_free_mems_pred(p: &Pred, out: &mut BTreeSet<String>) {
+    match p {
+        Pred::True | Pred::False => {}
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => {
+            collect_free_mems_expr(a, out);
+            collect_free_mems_expr(b, out);
+        }
+        Pred::Aligned(a, _) => collect_free_mems_expr(a, out),
+        Pred::Not(sub) => collect_free_mems_pred(sub, out),
+        Pred::Implies(a, b) => {
+            collect_free_mems_pred(a, out);
+            collect_free_mems_pred(b, out);
+        }
+        Pred::And(ps) | Pred::Or(ps) => {
+            for sub in ps {
+                collect_free_mems_pred(sub, out);
+            }
+        }
+    }
+}
+
+fn collect_contract_symbols(
+    c: &LabelContract,
+    params: &mut BTreeSet<String>,
+    mems: &mut BTreeSet<String>,
+) {
+    for e in c.expected_regs.values() {
+        collect_free_params_expr(e, params);
+        collect_free_mems_expr(e, mems);
+    }
+    for (a, v) in &c.expected_stack {
+        collect_free_params_expr(a, params);
+        collect_free_mems_expr(a, mems);
+        collect_free_params_expr(v, params);
+        collect_free_mems_expr(v, mems);
+    }
+    for p in &c.extra_pre {
+        collect_free_params_pred(p, params);
+        collect_free_mems_pred(p, mems);
     }
 }
 
@@ -625,59 +928,145 @@ fn collect_free_params_pred(p: &Pred, out: &mut BTreeSet<String>) {
 /// Propositional Hoare splice (`concat_verified`):
 /// Instantiates `body`'s symbolic parameters (e.g., `frame_sz := 16`), spawns VCs proving
 /// `Post(pro) ==> Pre(body)` across ALL registers `x1..=x31`, assumptions, and extensional
-/// stack memory (`pro.post_state.stack_mem == body.pre_entry_mem`), and merges both fragments!
+/// stack memory (`pro.post_state.stack_mem == body.pre_entry_mem`), verifies label contract
+/// coherence and builder-symbol freshness, and merges both fragments!
 pub fn concat_verified(
     pro: VerifiedFrag,
     body: VerifiedFrag,
     bindings: &BTreeMap<String, SymExpr>,
 ) -> VerifiedFrag {
-    // 0. Ensure `bindings` does not capture any `Param` occurring free in `pro` (`R3-S4-02`).
-    let mut param_capture_vcs = Vec::new();
-    if !bindings.is_empty() {
-        let mut pro_params = BTreeSet::new();
-        for p in &pro.pre_assumptions {
+    // 0. Whole-fragment hygiene checks — ALWAYS unconditional (`assumptions = vec![]`),
+    //    never contingent on dead-fallthrough reachability (`R4-S4-01`, `02`, `05`, `06`)!
+    let mut unconditional_vcs = Vec::new();
+
+    let mut pro_params = pro.builder_params.clone();
+    let mut pro_mems = pro.builder_mems.clone();
+    for p in &pro.pre_assumptions {
+        collect_free_params_pred(p, &mut pro_params);
+        collect_free_mems_pred(p, &mut pro_mems);
+    }
+    for reg_expr in pro.pre_entry_regs.iter().skip(1) {
+        collect_free_params_expr(reg_expr, &mut pro_params);
+        collect_free_mems_expr(reg_expr, &mut pro_mems);
+    }
+    for reg_expr in pro.post_state.regs.iter().skip(1) {
+        collect_free_params_expr(reg_expr, &mut pro_params);
+        collect_free_mems_expr(reg_expr, &mut pro_mems);
+    }
+    collect_free_params_mem(&pro.post_state.stack_mem, &mut pro_params);
+    collect_free_mems_mem(&pro.post_state.stack_mem, &mut pro_mems);
+    for p in &pro.post_state.assumptions {
+        collect_free_params_pred(p, &mut pro_params);
+        collect_free_mems_pred(p, &mut pro_mems);
+    }
+    for c in pro.label_contracts.values() {
+        collect_contract_symbols(c, &mut pro_params, &mut pro_mems);
+    }
+    for (_, vc) in pro.vcs.iter() {
+        for p in &vc.assumptions {
             collect_free_params_pred(p, &mut pro_params);
+            collect_free_mems_pred(p, &mut pro_mems);
         }
-        for reg_expr in pro.post_state.regs.iter().skip(1) {
-            collect_free_params_expr(reg_expr, &mut pro_params);
+        collect_free_params_pred(&vc.goal, &mut pro_params);
+        collect_free_mems_pred(&vc.goal, &mut pro_mems);
+    }
+
+    // 0a. Forbid `bindings` from capturing any `Param` occurring free in `pro` (`R4-S4-01`).
+    for k in bindings.keys() {
+        if pro_params.contains(k) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_param_capture_{k}"),
+                Vec::new(),
+                Pred::False,
+            ));
         }
-        collect_free_params_mem(&pro.post_state.stack_mem, &mut pro_params);
-        for p in &pro.post_state.assumptions {
-            collect_free_params_pred(p, &mut pro_params);
+    }
+
+    // 0b. Check builder-minted fresh `Param` and `SymMem` disjointness across `pro` and `body` (`R4-S4-05`).
+    let mut body_params = body.builder_params.clone();
+    let mut body_mems = body.builder_mems.clone();
+    for p in &body.pre_assumptions {
+        collect_free_params_pred(p, &mut body_params);
+        collect_free_mems_pred(p, &mut body_mems);
+    }
+    for r in body.pre_entry_regs.iter().skip(1) {
+        collect_free_params_expr(r, &mut body_params);
+        collect_free_mems_expr(r, &mut body_mems);
+    }
+    for c in body.label_contracts.values() {
+        collect_contract_symbols(c, &mut body_params, &mut body_mems);
+    }
+    for (_, vc) in body.vcs.iter() {
+        for p in &vc.assumptions {
+            collect_free_params_pred(p, &mut body_params);
+            collect_free_mems_pred(p, &mut body_mems);
         }
-        for (_, vc) in pro.vcs.iter() {
-            for p in &vc.assumptions {
-                collect_free_params_pred(p, &mut pro_params);
-            }
-            collect_free_params_pred(&vc.goal, &mut pro_params);
+        collect_free_params_pred(&vc.goal, &mut body_params);
+        collect_free_mems_pred(&vc.goal, &mut body_mems);
+    }
+    for bp in &body.builder_params {
+        if pro_params.contains(bp) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_param_collision_{bp}"),
+                Vec::new(),
+                Pred::False,
+            ));
         }
-        for k in bindings.keys() {
-            if pro_params.contains(k) {
-                param_capture_vcs.push(VerificationCondition::new(
-                    format!("hoare_splice_param_capture_{k}"),
-                    pro.post_state.assumptions.clone(),
+    }
+    for bm in &body.builder_mems {
+        if pro_mems.contains(bm) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_mem_collision_{bm}"),
+                Vec::new(),
+                Pred::False,
+            ));
+        }
+    }
+
+    // 0c. Verify label contract agreement and forbid cross-fragment jumps to raw published entries (`R4-S4-02`, `R4-S4-06`).
+    let mut merged_published = pro.published_entry_ids.clone();
+    merged_published.extend(body.published_entry_ids.iter().copied());
+    let mut merged_contracts = pro.label_contracts.clone();
+    for (&lid, b_contract) in &body.label_contracts {
+        let inst_c = b_contract.instantiate(bindings);
+        if merged_published.contains(&lid) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_forbidden_jump_to_raw_entry_{lid:?}"),
+                Vec::new(),
+                Pred::False,
+            ));
+        }
+        if let Some(p_contract) = merged_contracts.get(&lid) {
+            if p_contract != &inst_c {
+                unconditional_vcs.push(VerificationCondition::new(
+                    format!("hoare_splice_label_contract_mismatch_{lid:?}"),
+                    Vec::new(),
                     Pred::False,
                 ));
             }
+        } else {
+            merged_contracts.insert(lid, inst_c);
+        }
+    }
+    for &lid in pro.label_contracts.keys() {
+        if body.published_entry_ids.contains(&lid) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_forbidden_jump_to_raw_entry_{lid:?}"),
+                Vec::new(),
+                Pred::False,
+            ));
         }
     }
 
     let mut vcs = pro.vcs.combine(instantiate_vcset(&body.vcs, bindings));
-    for vc in param_capture_vcs {
+    for vc in unconditional_vcs {
         vcs.push(vc);
     }
 
-    // 1. Check `pro`'s exit registers satisfy `body`'s entry register expectations across ALL 31
-    //    writable registers (`x1..=x31`, defaulting to `InitReg(r)`, or `pre_required_sp` for SP, `R2-S4-02`).
+    // 1. Check `pro`'s exit registers satisfy `body`'s exact entry register expectations across ALL 31
+    //    writable registers (`x1..=x31`, honoring custom `body.pre_entry_regs`, `R2-S4-02`, `R4-S4-04`).
     for r in 1..32u8 {
-        let expected = if r == reg::SP {
-            match &body.pre_required_sp {
-                Some(req_sp) => req_sp.instantiate(bindings),
-                None => SymExpr::InitReg(reg::SP),
-            }
-        } else {
-            SymExpr::InitReg(r)
-        };
+        let expected = body.pre_entry_regs[r as usize].instantiate(bindings);
         let actual = pro.post_state.reg(r);
         if r == reg::SP && body.pre_required_sp.is_some() {
             vcs.push(VerificationCondition::new(
@@ -717,16 +1106,15 @@ pub fn concat_verified(
     }
 
     // 4. Enforce exact extensional memory equality `pro.post_state.stack_mem == body.pre_entry_mem`
-    //    so uncontracted stores or havoced memory bases in `pro` cannot silently corrupt memory
-    //    read by `body` (`R3-S4-01`)!
+    //    across the UNION of store addresses in BOTH `pro` AND `body` (`R3-S4-01`, `R4-S4-04`)!
     let body_entry_mem = body.pre_entry_mem.instantiate(bindings);
-    let mut pro_store_addrs: Vec<SymExpr> = Vec::new();
+    let mut store_addrs: Vec<SymExpr> = Vec::new();
     let mut cur_mem = &pro.post_state.stack_mem;
     let pro_base = loop {
         match cur_mem {
             SymMem::Init(name) => break name.as_str(),
             SymMem::Store(inner, addr, _) => {
-                pro_store_addrs.push(addr.as_ref().clone());
+                store_addrs.push(addr.as_ref().clone());
                 cur_mem = inner;
             }
         }
@@ -735,7 +1123,10 @@ pub fn concat_verified(
     let body_base = loop {
         match body_cur {
             SymMem::Init(name) => break name.as_str(),
-            SymMem::Store(inner, _, _) => body_cur = inner,
+            SymMem::Store(inner, addr, _) => {
+                store_addrs.push(addr.as_ref().clone());
+                body_cur = inner;
+            }
         }
     };
     if pro_base != body_base {
@@ -746,7 +1137,7 @@ pub fn concat_verified(
         ));
     }
     let mut checked_addrs = BTreeSet::new();
-    for (i, sa) in pro_store_addrs.iter().enumerate() {
+    for (i, sa) in store_addrs.iter().enumerate() {
         let norm_sa = sa.simplify();
         if !checked_addrs.insert(norm_sa.clone()) {
             continue;
@@ -762,15 +1153,24 @@ pub fn concat_verified(
 
     let combined_buf = pro.buf.combine(body.buf);
     let inst_post = body.post_state.instantiate(bindings);
+    let mut merged_bparams = pro.builder_params;
+    merged_bparams.extend(body.builder_params);
+    let mut merged_bmems = pro.builder_mems;
+    merged_bmems.extend(body.builder_mems);
 
     VerifiedFrag {
         buf: combined_buf,
         pre_assumptions: pro.pre_assumptions,
         pre_required_sp: pro.pre_required_sp,
         pre_required_stack: pro.pre_required_stack,
+        pre_entry_regs: pro.pre_entry_regs,
         pre_entry_mem: pro.pre_entry_mem,
         post_state: inst_post,
         vcs,
+        published_entry_ids: merged_published,
+        label_contracts: merged_contracts,
+        builder_params: merged_bparams,
+        builder_mems: merged_bmems,
     }
 }
 
@@ -962,7 +1362,13 @@ pub fn package_pcc_dir(
             .replace('\\', "\\\\")
             .replace('\n', "\\n")
             .replace('\r', "\\r");
-        let escaped_backend = c.backend.replace(['\n', '\r'], " ");
+        let escaped_backend = c
+            .backend
+            .replace('\\', "\\\\")
+            .replace(' ', "\\s")
+            .replace('\t', "\\t")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
         cert_text.push_str(&format!(
             "goal={} backend={} trace={}\n",
             c.goal_hash, escaped_backend, escaped_trace
