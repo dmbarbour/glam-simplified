@@ -683,7 +683,20 @@ impl Dir {
                                 "Dir exceeds maximum collectable directory traversal limit ({max_dirs})"
                             ));
                         }
-                        prefix_bytes = prefix_bytes.saturating_add(name.len());
+                        // Enforce `MAX_COLLECT_PATH_BYTES` during `Dir` descent as well so
+                        // empty-Dir trees with huge names cannot OOM `prefix` (`R7-S3-L2`).
+                        let next_prefix_bytes = prefix_bytes.saturating_add(name.len());
+                        total_path_bytes = total_path_bytes
+                            .saturating_add(name.len())
+                            .saturating_add(24);
+                        if next_prefix_bytes > MAX_COLLECT_PATH_BYTES
+                            || total_path_bytes > MAX_COLLECT_PATH_BYTES
+                        {
+                            return Err(format!(
+                                "Dir exceeds maximum collectable path byte limit ({MAX_COLLECT_PATH_BYTES})"
+                            ));
+                        }
+                        prefix_bytes = next_prefix_bytes;
                         prefix.push(name.to_string());
                         stack.push(CollectFrame {
                             entries: sub.entries.iter().map(|(k, v)| (k.as_str(), v)).collect(),

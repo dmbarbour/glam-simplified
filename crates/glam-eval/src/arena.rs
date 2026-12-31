@@ -115,11 +115,21 @@ impl ArenaTracker {
 }
 
 /// Count unique symbolic nodes in `v` using a caller-supplied `visited` set and step `budget`
-/// (`R4-S3-03`), returning `None` if `v` contains any `ArrayBuf::Generic` or exceeds `budget`.
+/// (`R4-S3-03`), returning `None` if `v` contains any `ArrayBuf::Generic`, exceeds `budget`,
+/// or (when `reject_shared_arc`) encounters a shared `Arc` (`strong_count > 1`, `R7-S3-L1`).
 pub(crate) fn symbolic_count_bounded_shared(
     v: &Value,
     visited: &mut HashSet<(u8, usize)>,
     budget: &mut usize,
+) -> Option<usize> {
+    symbolic_count_bounded_inner(v, visited, budget, false)
+}
+
+fn symbolic_count_bounded_inner(
+    v: &Value,
+    visited: &mut HashSet<(u8, usize)>,
+    budget: &mut usize,
+    reject_shared_arc: bool,
 ) -> Option<usize> {
     let mut stack: Vec<&Value> = vec![v];
     let mut count = 0usize;
@@ -138,6 +148,9 @@ pub(crate) fn symbolic_count_bounded_shared(
             | Value::Blob(_)
             | Value::Dir(_) => {}
             Value::Pair(ab) => {
+                if reject_shared_arc && Arc::strong_count(ab) > 1 {
+                    return None;
+                }
                 if visited.insert((7, Arc::as_ptr(ab) as usize)) {
                     count = count.saturating_add(1);
                     stack.push(&ab.0);
@@ -145,6 +158,9 @@ pub(crate) fn symbolic_count_bounded_shared(
                 }
             }
             Value::Record(fs) => {
+                if reject_shared_arc && Arc::strong_count(fs) > 1 {
+                    return None;
+                }
                 if visited.insert((6, Arc::as_ptr(fs) as usize)) {
                     count = count.saturating_add(1);
                     for (_, x) in fs.iter() {
@@ -153,6 +169,9 @@ pub(crate) fn symbolic_count_bounded_shared(
                 }
             }
             Value::Data { fields, .. } => {
+                if reject_shared_arc && Arc::strong_count(fields) > 1 {
+                    return None;
+                }
                 if visited.insert((8, Arc::as_ptr(fields) as usize)) {
                     count = count.saturating_add(1);
                     for f in fields.iter() {
@@ -161,6 +180,9 @@ pub(crate) fn symbolic_count_bounded_shared(
                 }
             }
             Value::Lazy(lh) => {
+                if reject_shared_arc && Arc::strong_count(lh) > 1 {
+                    return None;
+                }
                 if visited.insert((10, Arc::as_ptr(lh) as usize)) {
                     count = count.saturating_add(1);
                     for x in &lh.env_data {
@@ -178,14 +200,14 @@ pub(crate) fn symbolic_count_bounded_shared(
 }
 
 /// Count unique symbolic nodes in `v` up to `max_steps` iff `v` contains NO nested
-/// `ArrayBuf::Generic` (`R4-S3-03`). Returns `None` on nested generic array or budget exhaustion.
+/// `ArrayBuf::Generic` and NO shared `Arc` (`strong_count > 1`, `R4-S3-03`, `R7-S3-L1`).
 pub(crate) fn symbolic_count_if_no_generic_array_bounded(
     v: &Value,
     max_steps: usize,
 ) -> Option<usize> {
     let mut visited = HashSet::new();
     let mut budget = max_steps;
-    symbolic_count_bounded_shared(v, &mut visited, &mut budget)
+    symbolic_count_bounded_inner(v, &mut visited, &mut budget, true)
 }
 
 /// Iteratively count `(live_symbolic_nodes, scanned_values)` reachable from `v`, memoizing
