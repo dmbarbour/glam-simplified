@@ -506,12 +506,17 @@ impl Dir {
     pub fn try_content_hash(&self) -> Result<ArtifactHash, String> {
         use std::collections::HashMap;
         struct Frame<'a> {
-            key: Option<usize>,
+            entry_key: Option<(u8, usize)>,
+            dir_key: Option<(u8, usize)>,
             hasher: glam_hash::blake3::Blake3Hasher,
             entries: Vec<(&'a str, &'a LazyArtifact)>,
             next_idx: usize,
         }
-        fn new_frame<'a>(key: Option<usize>, dir: &'a Dir) -> Frame<'a> {
+        fn new_frame<'a>(
+            entry_key: Option<(u8, usize)>,
+            dir_key: Option<(u8, usize)>,
+            dir: &'a Dir,
+        ) -> Frame<'a> {
             let mut hasher = glam_hash::blake3::Blake3Hasher::new();
             hasher.update(ArtifactHash::DOMAIN_TAG);
             hasher.update(&[1u8]); // Dir discriminator
@@ -519,14 +524,16 @@ impl Dir {
             let entries: Vec<(&'a str, &'a LazyArtifact)> =
                 dir.entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
             Frame {
-                key,
+                entry_key,
+                dir_key,
                 hasher,
                 entries,
                 next_idx: 0,
             }
         }
-        let mut memo: HashMap<usize, ArtifactHash> = HashMap::new();
-        let mut stack: Vec<Frame<'_>> = vec![new_frame(None, self)];
+        // Memoize by `(kind, ptr)` across LazyArtifact (0), Arc<Dir> (1), and BlobRope::SharedLeaf (2) (`R6-S3-05`)!
+        let mut memo: HashMap<(u8, usize), ArtifactHash> = HashMap::new();
+        let mut stack: Vec<Frame<'_>> = vec![new_frame(None, None, self)];
         loop {
             let next_action = {
                 let top = stack.last_mut().unwrap();
@@ -535,20 +542,23 @@ impl Dir {
                     top.next_idx += 1;
                     top.hasher.update(&(name.len() as u64).to_le_bytes());
                     top.hasher.update(name.as_bytes());
-                    let key = Arc::as_ptr(&entry.inner) as usize;
-                    if let Some(&cached) = memo.get(&key) {
+                    let entry_key = (0u8, Arc::as_ptr(&entry.inner) as usize);
+                    if let Some(&cached) = memo.get(&entry_key) {
                         top.hasher.update(cached.digest().as_bytes());
                         None
                     } else {
-                        Some((key, entry))
+                        Some((entry_key, entry))
                     }
                 } else {
                     let finished = stack.pop().unwrap();
                     let h = ArtifactHash::from_digest(glam_hash::Digest::from_bytes(
                         finished.hasher.finalize(),
                     ));
-                    if let Some(k) = finished.key {
+                    if let Some(k) = finished.entry_key {
                         memo.insert(k, h);
+                    }
+                    if let Some(dk) = finished.dir_key {
+                        memo.insert(dk, h);
                     }
                     if let Some(parent) = stack.last_mut() {
                         parent.hasher.update(h.digest().as_bytes());
@@ -558,11 +568,23 @@ impl Dir {
                     }
                 }
             };
-            if let Some((key, entry)) = next_action {
+            if let Some((entry_key, entry)) = next_action {
                 match entry.try_get()? {
                     Artifact::Blob(b) => {
-                        let h = b.content_hash();
-                        memo.insert(key, h);
+                        let h = match b {
+                            BlobRope::SharedLeaf { bytes } => {
+                                let blob_key = (2u8, Arc::as_ptr(bytes) as usize);
+                                if let Some(&cached) = memo.get(&blob_key) {
+                                    cached
+                                } else {
+                                    let computed = b.content_hash();
+                                    memo.insert(blob_key, computed);
+                                    computed
+                                }
+                            }
+                            _ => b.content_hash(),
+                        };
+                        memo.insert(entry_key, h);
                         stack
                             .last_mut()
                             .unwrap()
@@ -570,7 +592,17 @@ impl Dir {
                             .update(h.digest().as_bytes());
                     }
                     Artifact::Dir(sub) => {
-                        stack.push(new_frame(Some(key), sub));
+                        let dir_key = (1u8, Arc::as_ptr(sub) as usize);
+                        if let Some(&cached) = memo.get(&dir_key) {
+                            memo.insert(entry_key, cached);
+                            stack
+                                .last_mut()
+                                .unwrap()
+                                .hasher
+                                .update(cached.digest().as_bytes());
+                        } else {
+                            stack.push(new_frame(Some(entry_key), Some(dir_key), sub));
+                        }
                     }
                 }
             }
@@ -821,7 +853,31 @@ impl fmt::Debug for LazyArtifact {
 
 impl fmt::Debug for Dir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names: Vec<&str> = self.entries.keys().map(String::as_str).collect();
-        f.debug_struct("Dir").field("entries", &names).finish()
+        const MAX_SHOWN: usize = 32;
+        const MAX_NAME_BYTES: usize = 64;
+        let total = self.entries.len();
+        let mut names: Vec<String> = self
+            .entries
+            .keys()
+            .take(MAX_SHOWN)
+            .map(|k| {
+                if k.len() > MAX_NAME_BYTES {
+                    let mut end = MAX_NAME_BYTES;
+                    while !k.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &k[..end])
+                } else {
+                    k.clone()
+                }
+            })
+            .collect();
+        if total > MAX_SHOWN {
+            names.push(format!("... (+{} more)", total - MAX_SHOWN));
+        }
+        f.debug_struct("Dir")
+            .field("len", &total)
+            .field("entries", &names)
+            .finish()
     }
 }

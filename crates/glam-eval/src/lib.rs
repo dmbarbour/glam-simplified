@@ -2613,4 +2613,341 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r6_s3_metering_let_ctor_hash_display_and_erasure() {
+        use glam_kernel::{IntKind, Term, Usage};
+        use glam_obj::{
+            CheckCache, ClauseKind, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+            check_object, parse_tx_sexpr,
+        };
+        use std::sync::Arc;
+
+        let run_slot = |src: &str, slot: &str, cfg: EvalConfig| -> Result<Value, EvalError> {
+            let mut store = SpecStore::new();
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+                .unwrap_or_else(|e| panic!("check_object failed: {e}\n{src}"));
+            let ev = ObjectEvaluator::new(rep.resolved, cfg);
+            ev.eval_slot(&SlotPath::from_dotted(slot))
+        };
+
+        // ------------------------------------------------------------------
+        // R6-S3-07: Complete `0`/proof erasure (`LetPair` on erased Sigma,
+        //           `Term::Rec` returning Prop, proof-id Lam, applied Proj/Force)!
+        // ------------------------------------------------------------------
+        {
+            // (a) LetPair destructuring an erased Sigma proof slot
+            let src_a = r#"(:tx
+                (:introduce pf_pair : (:sigma (~x : :U64) (:Eq :U64 ~x ~x)) =
+                  (:pair (~ 0) (:refl :U64 0) : (:sigma (~x : :U64) (:Eq :U64 ~x ~x))))
+                (:introduce out : :U64 =
+                  (:let-pair (~a ~b) pf_pair 42)))"#;
+            assert_eq!(
+                run_slot(src_a, "out", EvalConfig::default()).expect("R6-S3-07a LetPair erased"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            // (b) `Term::Rec` returning `Prop` + proof-identity lambda inside RecordVal
+            let src_b = r#"(:tx
+                (:data Nat () (Z) (S ($ .)))
+                (:introduce id_pf : (:pi (($p : (:Eq :U64 1 1))) (:Eq :U64 1 1)) =
+                  (:lam ($p : (:Eq :U64 1 1)) $p))
+                (:introduce rec_pf : (:pi (($n : Nat)) (:Eq :U64 1 1)) =
+                  (:rec ($self $n : Nat) -> (:Eq :U64 1 1)
+                    (:match $n Nat (:Eq :U64 1 1)
+                      (:arm Z () (:refl :U64 1))
+                      (:arm S ($m) ($self $m)))))
+                (:introduce out : :U64 =
+                  (:let ($r : (:Record
+                                (v :U64)
+                                (f (:pi (($p : (:Eq :U64 1 1))) (:Eq :U64 1 1)))
+                                (g (:pi (($n : Nat)) (:Eq :U64 1 1)))))
+                    (:record
+                      (v 42)
+                      (f (:lam ($p : (:Eq :U64 1 1)) $p))
+                      (g (:rec ($self $n : Nat) -> (:Eq :U64 1 1)
+                           (:match $n Nat (:Eq :U64 1 1)
+                             (:arm Z () (:refl :U64 1))
+                             (:arm S ($m) ($self $m))))))
+                    (:let (~p1 : (:Eq :U64 1 1)) ((:proj $r f) (:refl :U64 1))
+                      (:let (~p2 : (:Eq :U64 1 1)) ((:proj $r g) (:ctor Nat.Z))
+                        (:proj $r v))))))"#;
+            assert_eq!(
+                run_slot(src_b, "out", EvalConfig::default())
+                    .expect("R6-S3-07b Rec/proof-id Lam + applied Proj"),
+                Value::Int(IntKind::U64, 42)
+            );
+
+            // (c) Applied `(:proj $r f)` and `(:force $lp)` in runtime position returning erased proof
+            let src_c = r#"(:tx
+                (:introduce out : :U64 =
+                  (:let ($r : (:Record (v :U64) (f (:pi (($n : :U64)) (:Eq :U64 $n $n)))))
+                    (:record (v 42) (f (:lam ($n : :U64) (:refl :U64 $n))))
+                    (:let ($lp : (:Lazy (:pi (($n : :U64)) (:Eq :U64 $n $n))))
+                      (:lazy (:lam ($n : :U64) (:refl :U64 $n)))
+                      (:let ($q : (:Record (x :U64) (e1 (:Eq :U64 7 7)) (e2 (:Eq :U64 9 9))))
+                        (:record (x (:proj $r v)) (e1 ((:proj $r f) 7)) (e2 ((:force $lp) 9)))
+                        (:proj $q x))))))"#;
+            assert_eq!(
+                run_slot(src_c, "out", EvalConfig::default())
+                    .expect("R6-S3-07c applied Proj/Force proof heads"),
+                Value::Int(IntKind::U64, 42)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S3-06: `Value::Display`, `Value::Debug`, and `Dir::Debug` MUST enforce
+        //           cumulative output-byte caps (no 32 GiB OOM via Pair-of-Str DAG)!
+        // ------------------------------------------------------------------
+        {
+            let big = Value::str("A".repeat(128 * 1024));
+            let mut dag = big;
+            for _ in 0..9 {
+                dag = Value::pair(dag.clone(), dag);
+            }
+            let disp = format!("{dag}");
+            let dbg = format!("{dag:?}");
+            assert!(
+                disp.len() <= 20_000 && dbg.len() <= 20_000,
+                "R6-S3-06a: Pair-of-Str DAG Display/Debug must enforce byte cap (disp={}, dbg={})",
+                disp.len(),
+                dbg.len()
+            );
+
+            let mut dir = Dir::new();
+            for i in 0..2000 {
+                dir.try_insert(
+                    format!("file_{i:04}"),
+                    LazyArtifact::eager(Artifact::Blob(BlobRope::from_bytes(vec![1]))),
+                )
+                .unwrap();
+            }
+            let ddbg = format!("{dir:?}");
+            assert!(
+                ddbg.len() <= 4096,
+                "R6-S3-06b: Dir::Debug must cap displayed entry count (got {} bytes)",
+                ddbg.len()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S3-05: `Dir::try_content_hash` MUST memoize shared `Arc<Dir>` AND
+        //           shared `BlobRope::SharedLeaf` (`Arc<Vec<u8>>`)!
+        // ------------------------------------------------------------------
+        {
+            let shared_bytes = Arc::new(vec![0x5Au8; 64 * 1024]);
+            let mut cur = Arc::new(Dir::new());
+            Arc::make_mut(&mut cur)
+                .try_insert(
+                    "blob_a",
+                    LazyArtifact::eager(Artifact::Blob(BlobRope::from_arc_bytes(Arc::clone(
+                        &shared_bytes,
+                    )))),
+                )
+                .unwrap();
+            Arc::make_mut(&mut cur)
+                .try_insert(
+                    "blob_b",
+                    LazyArtifact::eager(Artifact::Blob(BlobRope::from_arc_bytes(shared_bytes))),
+                )
+                .unwrap();
+            // 30-level binary DAG via fresh LazyArtifact::eager(Artifact::Dir(Arc::clone(&cur)))!
+            for _ in 0..30 {
+                let mut next = Dir::new();
+                next.try_insert("l", LazyArtifact::eager(Artifact::Dir(Arc::clone(&cur))))
+                    .unwrap();
+                next.try_insert("r", LazyArtifact::eager(Artifact::Dir(cur)))
+                    .unwrap();
+                cur = Arc::new(next);
+            }
+            let t0 = std::time::Instant::now();
+            let h = cur.try_content_hash().expect("R6-S3-05 DAG hash");
+            assert_ne!(h.digest().as_bytes(), &[0u8; 32]);
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R6-S3-05: 30-level shared Arc<Dir> DAG hash must memoize in <500ms, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S3-01: `LazyVal` env capture & `Arc<[EnvSlot]>::to_vec()` MUST be
+        //           metered against `max_steps` (no OOM/CPU amplification)!
+        // ------------------------------------------------------------------
+        {
+            let mut src =
+                String::from("(:tx (:introduce bomb : (:Array 5000 (:Lazy :U64)) = (:let* (");
+            for i in 0..1000 {
+                src.push_str(&format!(" ($x{i} : :U64 {i})"));
+            }
+            src.push_str(") (:array-tabulate (:Lazy :U64) 5000 (:lam ($i : :U64) (:lazy (:u64.add.wrap $i $x0)))))))");
+            let res = run_slot(
+                &src,
+                "bomb",
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert!(
+                matches!(res, Err(EvalError::StepBudgetExhausted(_))),
+                "R6-S3-01: LazyVal env capture + closure env clone in array_tabulate must hit StepBudgetExhausted, got {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S3-02 + L3: 4,000-step `:let*` chain + `@prior` override + `LazyVal`
+        //                must run on a 2 MiB stack without stack overflow!
+        // ------------------------------------------------------------------
+        {
+            let handle = std::thread::Builder::new()
+                .name("r6-s3-02-let-4000".into())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let mut src = String::from(
+                        "(:tx (:introduce base : :U64 = 1) (:override base = (:let* (",
+                    );
+                    for i in 0..4000 {
+                        if i == 0 {
+                            src.push_str("($x0 : :U64 _base)");
+                        } else {
+                            src.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
+                        }
+                    }
+                    src.push_str(") (:force (:lazy $x3999)))))");
+                    let mut store = SpecStore::new();
+                    let tx = parse_tx_sexpr(&src).expect("parse 4000-let");
+                    let sh = store.insert(SpecNode {
+                        parents: tx.delta.add_parents,
+                        clauses: tx.delta.clauses,
+                    });
+                    let obj = glam_obj::resolve_object(&mut store, sh).expect("resolve 4000-let");
+                    let ev = ObjectEvaluator::new(
+                        obj,
+                        EvalConfig {
+                            max_steps: 2_000_000,
+                            threads: 1,
+                            par_threshold: usize::MAX,
+                        },
+                    );
+                    let v = ev
+                        .eval_slot(&SlotPath::single("base"))
+                        .expect("R6-S3-02 eval 4000-let");
+                    assert_eq!(v, Value::Int(IntKind::U64, 4000));
+                })
+                .expect("spawn");
+            handle.join().expect(
+                "R6-S3-02: 4000-step Let chain with @prior & LazyVal must not overflow 2 MiB stack",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S3-03: `Term::Ctor` type_args substitution MUST use bounded subst!
+        // ------------------------------------------------------------------
+        {
+            // Build a DataDecl whose ctor field mentions `Var(0)` twice and pass a large type_arg chain.
+            let mut store = SpecStore::new();
+            let src = r#"(:tx
+                (:data Dup ((~A : (:Type 0)) (~B : (:Type 0)))
+                  (Mk ($ (:Record (a ~A) (b ~A) (c ~B) (d ~B)))))
+                (:introduce ok : :U64 =
+                  (:let ($d : (:Data Dup :U64 :U64))
+                    (:ctor Dup.Mk (:type-args :U64 :U64) (:record (a 1) (b 2) (c 3) (d 4)))
+                    42)))"#;
+            assert_eq!(
+                run_slot(src, "ok", EvalConfig::default()).expect("R6-S3-03 sanity"),
+                Value::Int(IntKind::U64, 42)
+            );
+            // Direct adversarial `Term::Ctor` with multi-param doubling `type_args` must stay bounded!
+            let mut ty_bomb = Term::Var(0);
+            for _ in 0..16 {
+                ty_bomb = Term::sigma(Usage::Many, ty_bomb.clone(), ty_bomb);
+            }
+            let d_node = SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::single("Bomb"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::data_schema(vec![(Usage::Zero, Term::Type(0))], vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["Bomb", "Mk"]),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::ctor_field(vec![(Usage::Many, ty_bomb)], vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("go"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(
+                            Term::Ctor {
+                                data_name: "Bomb".into(),
+                                ctor_idx: 0,
+                                type_args: vec![Term::RecordTy(vec![
+                                    ("a".into(), Term::u64_ty()),
+                                    ("b".into(), Term::u64_ty()),
+                                ])],
+                                fields: vec![Term::u64_val(1)],
+                            },
+                            vec![],
+                        ),
+                    },
+                ));
+            let sh = store.insert(d_node);
+            let obj = glam_obj::resolve_object(&mut store, sh).expect("resolve bomb");
+            let ev = ObjectEvaluator::new(
+                obj,
+                EvalConfig {
+                    max_steps: 50_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            let t0 = std::time::Instant::now();
+            let _ = ev.eval_slot(&SlotPath::single("go"));
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R6-S3-03: adversarial Ctor type_args subst must stay bounded (<500ms), took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S3-04: Nested 1-iter `for_range` Cheney scans over a big generic array
+        //           MUST be metered against `max_steps`!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce nested_scan : (:Array 4000 (:Array 1 :Bool)) =
+                  (:let ($init : (:Array 4000 (:Array 1 :Bool)))
+                    (:array-tabulate (:Array 1 :Bool) 4000
+                      (:lam ($i : :U64) (:array-tabulate :Bool 1 (:lam ($j : :U64) :true))))
+                    (:for-range (:Array 4000 (:Array 1 :Bool)) 2000 $init
+                      (:lam (($i : :U64) ($s : (:Array 4000 (:Array 1 :Bool))))
+                        (:for-range (:Array 4000 (:Array 1 :Bool)) 1 $s
+                          (:lam (($j : :U64) ($inner : (:Array 4000 (:Array 1 :Bool)))) $inner)))))))"#;
+            let res = run_slot(
+                src,
+                "nested_scan",
+                EvalConfig {
+                    max_steps: 100_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert!(
+                matches!(res, Err(EvalError::StepBudgetExhausted(_))),
+                "R6-S3-04: nested 1-iter Cheney scans must charge steps and hit StepBudgetExhausted, got {res:?}"
+            );
+        }
+    }
 }

@@ -868,136 +868,208 @@ impl Value {
     }
 }
 
+/// Hard cumulative byte limit for `Value::Display` and `Value::Debug` to prevent
+/// exponential string amplification OOMs on shared `Pair`/`Record`/`Data` DAGs (`R6-S3-06`).
+const MAX_VALUE_FMT_BYTES: usize = 16_384;
+
+struct BoundedFmt<'a, 'b> {
+    f: &'a mut fmt::Formatter<'b>,
+    rem_bytes: usize,
+    truncated: bool,
+}
+
+impl<'a, 'b> BoundedFmt<'a, 'b> {
+    fn new(f: &'a mut fmt::Formatter<'b>, limit: usize) -> Self {
+        Self {
+            f,
+            rem_bytes: limit,
+            truncated: false,
+        }
+    }
+}
+
+impl fmt::Write for BoundedFmt<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.truncated {
+            return Ok(());
+        }
+        if s.len() <= self.rem_bytes {
+            self.rem_bytes -= s.len();
+            self.f.write_str(s)
+        } else {
+            let mut end = self.rem_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                self.f.write_str(&s[..end])?;
+            }
+            self.rem_bytes = 0;
+            self.truncated = true;
+            self.f.write_str("...")
+        }
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
         fn fmt_bounded(
             v: &Value,
-            f: &mut fmt::Formatter<'_>,
+            w: &mut BoundedFmt<'_, '_>,
             depth: usize,
             rem: &mut usize,
         ) -> fmt::Result {
+            if w.truncated {
+                return Ok(());
+            }
             if depth >= 16 || *rem == 0 {
-                return write!(f, "...");
+                return w.write_str("...");
             }
             *rem -= 1;
             match v {
-                Value::Erased => write!(f, "<erased>"),
-                Value::Unit => write!(f, "()"),
-                Value::Bool(b) => write!(f, "{b}"),
+                Value::Erased => w.write_str("<erased>"),
+                Value::Unit => w.write_str("()"),
+                Value::Bool(b) => write!(w, "{b}"),
                 Value::Int(k, v) => {
                     if k.is_signed() {
-                        write!(f, "{}", k.as_i64(*v))
+                        write!(w, "{}", k.as_i64(*v))
                     } else {
-                        write!(f, "{}", k.normalize(*v))
+                        write!(w, "{}", k.normalize(*v))
                     }
                 }
-                Value::Str(s) => write!(f, "{s}"),
-                Value::Bytes(b) => write!(f, "Bytes({} B)", b.len()),
+                Value::Str(s) => w.write_str(s),
+                Value::Bytes(b) => write!(w, "Bytes({} B)", b.len()),
                 Value::Record(fields) => {
-                    write!(f, "{{ ")?;
+                    w.write_str("{ ")?;
                     for (i, (k, v)) in fields.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, ", ")?;
-                        }
-                        if *rem == 0 {
-                            write!(f, "...")?;
+                        if w.truncated {
                             break;
                         }
-                        write!(f, "{k}: ")?;
-                        fmt_bounded(v, f, depth + 1, rem)?;
+                        if i > 0 {
+                            w.write_str(", ")?;
+                        }
+                        if *rem == 0 {
+                            w.write_str("...")?;
+                            break;
+                        }
+                        write!(w, "{k}: ")?;
+                        fmt_bounded(v, w, depth + 1, rem)?;
                     }
-                    write!(f, " }}")
+                    w.write_str(" }")
                 }
                 Value::Pair(ab) => {
-                    write!(f, "(")?;
-                    fmt_bounded(&ab.0, f, depth + 1, rem)?;
-                    write!(f, ", ")?;
-                    fmt_bounded(&ab.1, f, depth + 1, rem)?;
-                    write!(f, ")")
+                    w.write_str("(")?;
+                    fmt_bounded(&ab.0, w, depth + 1, rem)?;
+                    w.write_str(", ")?;
+                    fmt_bounded(&ab.1, w, depth + 1, rem)?;
+                    w.write_str(")")
                 }
                 Value::Data {
                     data_name,
                     ctor_idx,
                     fields,
-                } => write!(f, "{data_name}#{ctor_idx}({} fields)", fields.len()),
-                Value::Array(buf) => write!(f, "Array[{}]", buf.len()),
-                Value::Lazy(_) => write!(f, "<lazy>"),
-                Value::Blob(b) => write!(f, "Blob({} B)", b.len()),
-                Value::Dir(d) => write!(f, "Dir({} entries)", d.len()),
+                } => write!(w, "{data_name}#{ctor_idx}({} fields)", fields.len()),
+                Value::Array(buf) => write!(w, "Array[{}]", buf.len()),
+                Value::Lazy(_) => w.write_str("<lazy>"),
+                Value::Blob(b) => write!(w, "Blob({} B)", b.len()),
+                Value::Dir(d) => write!(w, "Dir({} entries)", d.len()),
             }
         }
+        let mut w = BoundedFmt::new(f, MAX_VALUE_FMT_BYTES);
         let mut rem = 1024usize;
-        fmt_bounded(self, f, 0, &mut rem)
+        fmt_bounded(self, &mut w, 0, &mut rem)
     }
 }
 
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
         fn dbg_bounded(
             v: &Value,
-            f: &mut fmt::Formatter<'_>,
+            w: &mut BoundedFmt<'_, '_>,
             depth: usize,
             rem: &mut usize,
         ) -> fmt::Result {
+            if w.truncated {
+                return Ok(());
+            }
             if depth >= 16 || *rem == 0 {
-                return write!(f, "...");
+                return w.write_str("...");
             }
             *rem -= 1;
             match v {
-                Value::Erased => write!(f, "Erased"),
-                Value::Unit => write!(f, "Unit"),
-                Value::Bool(b) => write!(f, "Bool({b})"),
-                Value::Int(k, n) => write!(f, "Int({k:?}, {n})"),
-                Value::Str(s) => write!(f, "Str({s:?})"),
-                Value::Bytes(b) => write!(f, "Bytes({} B)", b.len()),
-                Value::Record(fields) => {
-                    write!(f, "Record([")?;
-                    for (i, (k, val)) in fields.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, ", ")?;
+                Value::Erased => w.write_str("Erased"),
+                Value::Unit => w.write_str("Unit"),
+                Value::Bool(b) => write!(w, "Bool({b})"),
+                Value::Int(k, n) => write!(w, "Int({k:?}, {n})"),
+                Value::Str(s) => {
+                    if s.len() > w.rem_bytes.saturating_add(64) {
+                        let mut end = w.rem_bytes.min(s.len());
+                        while end > 0 && !s.is_char_boundary(end) {
+                            end -= 1;
                         }
-                        if *rem == 0 {
-                            write!(f, "...")?;
+                        write!(w, "Str({:?}...)", &s[..end])
+                    } else {
+                        write!(w, "Str({s:?})")
+                    }
+                }
+                Value::Bytes(b) => write!(w, "Bytes({} B)", b.len()),
+                Value::Record(fields) => {
+                    w.write_str("Record([")?;
+                    for (i, (k, val)) in fields.iter().enumerate() {
+                        if w.truncated {
                             break;
                         }
-                        write!(f, "({k:?}, ")?;
-                        dbg_bounded(val, f, depth + 1, rem)?;
-                        write!(f, ")")?;
+                        if i > 0 {
+                            w.write_str(", ")?;
+                        }
+                        if *rem == 0 {
+                            w.write_str("...")?;
+                            break;
+                        }
+                        write!(w, "({k:?}, ")?;
+                        dbg_bounded(val, w, depth + 1, rem)?;
+                        w.write_str(")")?;
                     }
-                    write!(f, "])")
+                    w.write_str("])")
                 }
                 Value::Pair(ab) => {
-                    write!(f, "Pair(")?;
-                    dbg_bounded(&ab.0, f, depth + 1, rem)?;
-                    write!(f, ", ")?;
-                    dbg_bounded(&ab.1, f, depth + 1, rem)?;
-                    write!(f, ")")
+                    w.write_str("Pair(")?;
+                    dbg_bounded(&ab.0, w, depth + 1, rem)?;
+                    w.write_str(", ")?;
+                    dbg_bounded(&ab.1, w, depth + 1, rem)?;
+                    w.write_str(")")
                 }
                 Value::Data {
                     data_name,
                     ctor_idx,
                     fields,
                 } => {
-                    write!(f, "Data({data_name}#{ctor_idx}, [")?;
+                    write!(w, "Data({data_name}#{ctor_idx}, [")?;
                     for (i, fld) in fields.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, ", ")?;
-                        }
-                        if *rem == 0 {
-                            write!(f, "...")?;
+                        if w.truncated {
                             break;
                         }
-                        dbg_bounded(fld, f, depth + 1, rem)?;
+                        if i > 0 {
+                            w.write_str(", ")?;
+                        }
+                        if *rem == 0 {
+                            w.write_str("...")?;
+                            break;
+                        }
+                        dbg_bounded(fld, w, depth + 1, rem)?;
                     }
-                    write!(f, "])")
+                    w.write_str("])")
                 }
-                Value::Array(buf) => write!(f, "Array(len={})", buf.len()),
-                Value::Lazy(_) => write!(f, "Lazy(<thunk>)"),
-                Value::Blob(b) => write!(f, "Blob({b:?})"),
-                Value::Dir(d) => write!(f, "Dir({d:?})"),
+                Value::Array(buf) => write!(w, "Array(len={})", buf.len()),
+                Value::Lazy(_) => w.write_str("Lazy(<thunk>)"),
+                Value::Blob(b) => write!(w, "Blob({b:?})"),
+                Value::Dir(d) => write!(w, "Dir({d:?})"),
             }
         }
+        let mut w = BoundedFmt::new(f, MAX_VALUE_FMT_BYTES);
         let mut rem = 1024usize;
-        dbg_bounded(self, f, 0, &mut rem)
+        dbg_bounded(self, &mut w, 0, &mut rem)
     }
 }
