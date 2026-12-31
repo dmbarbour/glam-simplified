@@ -469,13 +469,18 @@ fn rebuild_linear(mut coeffs: BTreeMap<SymAtom, u64>, const_acc: u64) -> SymExpr
     let mut pos: Vec<SymExpr> = Vec::new();
     let mut neg: Vec<SymExpr> = Vec::new();
     for (atom, c) in coeffs {
+        let is_opaque = matches!(atom, SymAtom::Opaque(_));
         let expr = atom.into_expr();
         let neg_c = c.wrapping_neg();
-        if c <= 4 {
+        if c == 1 {
+            pos.push(expr);
+        } else if neg_c == 1 {
+            neg.push(expr);
+        } else if !is_opaque && c <= 4 {
             for _ in 0..c {
                 pos.push(expr.clone());
             }
-        } else if neg_c <= 4 {
+        } else if !is_opaque && neg_c <= 4 {
             for _ in 0..neg_c {
                 neg.push(expr.clone());
             }
@@ -513,6 +518,43 @@ fn rebuild_linear(mut coeffs: BTreeMap<SymAtom, u64>, const_acc: u64) -> SymExpr
                 SymExpr::Add(Box::new(e), Box::new(SymExpr::Const(c)))
             }
         }
+    }
+}
+
+/// Iterative `O(1)`-stack check for whether `root` contains any `SymExpr::Select` (`R11-S4-03`).
+pub(crate) fn expr_contains_select(root: &SymExpr) -> bool {
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        match e {
+            SymExpr::Select(_, _) => return true,
+            SymExpr::Add(a, b)
+            | SymExpr::Sub(a, b)
+            | SymExpr::Mul(a, b)
+            | SymExpr::And(a, b)
+            | SymExpr::Or(a, b)
+            | SymExpr::Xor(a, b)
+            | SymExpr::Shl(a, b)
+            | SymExpr::LShr(a, b)
+            | SymExpr::AShr(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            SymExpr::Const(_)
+            | SymExpr::InitReg(_)
+            | SymExpr::Param(_)
+            | SymExpr::PoolAddr(_)
+            | SymExpr::Sym(_) => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` when an unresolved memory load should be bound to a fresh symbolic `Param`
+/// + exact equality assumption to prevent `O(2^N)` / `O(M^N)` AST cloning (`R10-S4-02`, `R11-S4-02`, `R11-S4-03`).
+pub(crate) fn needs_load_binding(expr: &SymExpr) -> bool {
+    match expr {
+        SymExpr::Select(m, addr) => matches!(**m, SymMem::Store(..)) || expr_contains_select(addr),
+        _ => false,
     }
 }
 

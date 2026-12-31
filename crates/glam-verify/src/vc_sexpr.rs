@@ -316,10 +316,9 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                     align_pred,
                 ));
                 let loaded = SymExpr::select(st.mem.clone(), addr);
-                // Bind unresolved `Select(Store(..), ..)` to a fresh symbolic `Param` + exact
-                // equality assumption so alternating `ld`/`sd` stays `O(N)` instead of `O(2^N)` (`R10-S4-02`)!
-                let reg_val = if matches!(&loaded, SymExpr::Select(m, _) if matches!(**m, SymMem::Store(..)))
-                {
+                // Bind unresolved `Select(Store(..), ..)` and pointer-chasing `Select(Init(..), ..)`
+                // to a fresh symbolic `Param` + exact equality assumption (`R10-S4-02`, `R11-S4-03`)!
+                let reg_val = if crate::vc::needs_load_binding(&loaded) {
                     let pname = loop {
                         ld_seq += 1;
                         let cand = format!("__ld#{ld_seq}");
