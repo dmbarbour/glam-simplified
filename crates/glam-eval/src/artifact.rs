@@ -394,6 +394,7 @@ impl LazyArtifact {
                             &lh.expr,
                             &lh.env_data,
                             &lh.env_type_flags,
+                            &lh.env_ty_hints,
                         ) {
                             Ok(v) if matches!(v, Value::Bytes(_)) => Ok(Artifact::Blob(
                                 BlobRope::from_arc_bytes(v.into_bytes_arc().unwrap()),

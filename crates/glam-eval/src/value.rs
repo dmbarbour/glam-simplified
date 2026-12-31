@@ -247,6 +247,9 @@ pub struct LazyHandle {
     /// Optional per-slot type flags aligned with `env_data` (bit 0 = `prop_family`,
     /// bit 1 = `erased_type_val`; empty when all captured slots are zero).
     pub env_type_flags: Vec<u8>,
+    /// Optional per-slot small closed type hints aligned with `env_data`
+    /// (empty when all captured slots are `None`, `R12-S3-04`).
+    pub env_ty_hints: Vec<Option<Arc<Term>>>,
 }
 
 /// Pure first-order runtime value produced by `glam-eval`.
@@ -416,6 +419,7 @@ impl PartialEq for Value {
                         || a.expr != b.expr
                         || a.env_data.len() != b.env_data.len()
                         || a.env_type_flags != b.env_type_flags
+                        || a.env_ty_hints != b.env_ty_hints
                     {
                         return false;
                     }
@@ -850,6 +854,15 @@ impl Value {
                                 sh.write_usize(lh.env_type_flags.len());
                                 for &f in &lh.env_type_flags {
                                     sh.write_u8(f);
+                                }
+                                sh.write_usize(lh.env_ty_hints.len());
+                                for hopt in &lh.env_ty_hints {
+                                    if let Some(t) = hopt {
+                                        sh.write_u8(1);
+                                        t.encode(&mut sh);
+                                    } else {
+                                        sh.write_u8(0);
+                                    }
                                 }
                                 hashers.push(sh);
                                 stack.push(Frame::FinishSub(key));

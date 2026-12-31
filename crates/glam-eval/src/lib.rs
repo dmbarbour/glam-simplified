@@ -915,6 +915,7 @@ mod tests {
             expr: Term::UnitVal,
             env_data: vec![],
             env_type_flags: vec![],
+            env_ty_hints: vec![],
         });
         let lh2 = Value::lazy(LazyHandle {
             root_spec: None,
@@ -922,6 +923,7 @@ mod tests {
             expr: Term::UnitVal,
             env_data: vec![],
             env_type_flags: vec![],
+            env_ty_hints: vec![],
         });
         assert_ne!(
             lh1.content_hash(),
@@ -4829,6 +4831,373 @@ mod tests {
                              (:proj (:array-get (:Record (x :U64) (p (:Eq :U64 1 1))) 2 $arr 0) p))))
                       k))))"#;
             assert_eq!(eval_checked(src_arr, "main"), Value::Int(IntKind::U64, 9));
+        }
+    }
+
+    #[test]
+    fn audit_r12_s3_stuck_elim_etv_scope_shift_ty_hint_and_builtins() {
+        use glam_kernel::{IntKind, PrimOp, Term, Usage};
+        use glam_obj::{
+            CheckCache, ClauseKind, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+            check_object, resolve_object,
+        };
+        let eval_checked = |src: &str, slot: &str| -> Value {
+            let tx = glam_obj::parse_tx_sexpr(src).expect("parse tx");
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), root)
+                .unwrap_or_else(|e| panic!("check_object failed: {e}\nsrc:\n{src}"));
+            let ev = ObjectEvaluator::new(
+                rep.resolved,
+                EvalConfig {
+                    max_steps: 2_000_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            ev.eval_slot(&SlotPath::single(slot))
+                .unwrap_or_else(|e| panic!("eval_slot({slot}) failed: {e}\nsrc:\n{src}"))
+        };
+
+        // ------------------------------------------------------------------
+        // R12-S3-01 (CRITICAL): `stuck_elim_has_sort` MUST NOT treat `Type(_)`
+        // as an erased type (must preserve live `U64` values typed by `Proj`/`Force`).
+        // ------------------------------------------------------------------
+        {
+            let src_proj = r#"(:tx
+                (:introduce f : (:pi (($r : (:Record (T (:Type 0)))) (!x : (:proj $r T))) (:proj $r T)) =
+                  (:lam (($r : (:Record (T (:Type 0)))) (!x : (:proj $r T))) !x))
+                (:introduce main : :U64 =
+                  (f (:record (T :U64)) 42)))"#;
+            assert_eq!(
+                eval_checked(src_proj, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-01a: live U64 typed by Proj(r, T : Type 0) must NOT be erased"
+            );
+
+            let src_force = r#"(:tx
+                (:introduce f : (:pi (($lz : (:Lazy (:Type 0))) (!x : (:force $lz))) (:force $lz)) =
+                  (:lam (($lz : (:Lazy (:Type 0))) (!x : (:force $lz))) !x))
+                (:introduce main : :U64 =
+                  (f (:lazy :U64) 42)))"#;
+            assert_eq!(
+                eval_checked(src_force, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-01b: live U64 typed by Force(lz : Lazy (Type 0)) must NOT be erased"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S3-02 (CRITICAL): `let_pair_slots` & `eval_to_slot(Term::Match)`
+        // MUST NOT set `erased_type_val = true` for `Term::Type(_)` binders.
+        // ------------------------------------------------------------------
+        {
+            let src_lp = r#"(:tx
+                (:introduce id_ex : (:-> (! (:sigma (~T : (:Type 0)) ~T)) (:sigma (~U : (:Type 0)) ~U)) =
+                  (:lam ((!p : (:sigma (~T : (:Type 0)) ~T)))
+                    (:let-pair (~T !x) !p
+                      (:pair (~ ~T) !x : (:sigma (~U : (:Type 0)) ~U))))))"#;
+            let tx_lp = glam_obj::parse_tx_sexpr(src_lp).expect("parse src_lp");
+            let mut st_lp = SpecStore::new();
+            let root_lp = st_lp.insert(SpecNode {
+                parents: tx_lp.delta.add_parents,
+                clauses: tx_lp.delta.clauses,
+            });
+            let mut cache_lp = CheckCache::new();
+            let rep_lp = check_object(&mut st_lp, &mut cache_lp, &std_eval_env(), root_lp)
+                .expect("R12-S3-02a check");
+            let ev_lp = ObjectEvaluator::new(
+                rep_lp.resolved,
+                EvalConfig {
+                    max_steps: 2_000_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            let ex_sig = Term::sigma(Usage::Zero, Term::Type(0), Term::Var(0));
+            let call_lp = Term::app(
+                Term::Global("id_ex".into()),
+                Term::pair(Usage::Zero, Term::u64_ty(), Term::u64_val(42), ex_sig),
+            );
+            assert_eq!(
+                ev_lp.eval_term(&call_lp, &[]).unwrap(),
+                Value::pair(Value::Erased, Value::Int(IntKind::U64, 42)),
+                "R12-S3-02a: LetPair existential ~T : Type 0 must NOT erase live U64"
+            );
+
+            let src_match = r#"(:tx
+                (:data Flag () (Yes) (No))
+                (:introduce main : :U64 =
+                  ((:lam ((~T : (:Type 0)) ($x : ~T)) $x)
+                    (:match (:ctor Flag.Yes) Flag (:Type 0)
+                      (:arm Yes () :U64)
+                      (:arm No () :U64))
+                    42)))"#;
+            assert_eq!(
+                eval_checked(src_match, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-02b: Match returning Type 0 must NOT set erased_type_val = true"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S3-03 (CRITICAL): Off-by-k De Bruijn scope-shift mismatch after
+        // `subst_params_bounded_eval` (and unshifted `&spine[idx..]`).
+        // ------------------------------------------------------------------
+        {
+            // Trace A: `eval_app_spine_to_slot`
+            let src_a = r#"(:tx
+                (:introduce main : :U64 =
+                  ((:lam ((~T : (:Type 0)) ($y : ~T))
+                     ((:lam ((~p1 : :Prop) (~p2 : :Prop) ($x : ~T)) $x)
+                      (:Eq :U64 0 0) (:Eq :U64 1 1) $y))
+                   :U64 42)))"#;
+            assert_eq!(
+                eval_checked(src_a, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-03a: eval_app_spine_to_slot must check inst_param_ty in outer scope"
+            );
+
+            // Trace B: `peel_pi_erased_args`
+            let src_b = r#"(:tx
+                (:introduce poly_id : (:pi ((~A : (:Type 0)) ($x : ~A)) ~A) =
+                  (:lam ((~A : (:Type 0)) ($x : ~A)) $x))
+                (:introduce main : :U64 =
+                  ((:lam ((~T : (:Type 0)) (~p : :Prop) ($y : ~T))
+                     (:force (:lazy (poly_id ~T $y))))
+                   :U64 (:Eq :U64 0 0) 42)))"#;
+            assert_eq!(
+                eval_checked(src_b, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-03b: peel_pi_erased_args must check inst_param in pre-binder scope"
+            );
+
+            // Trace C1: `collect_runtime_free_vars` `Term::Lam`
+            let src_c1 = r#"(:tx
+                (:introduce main : :U64 =
+                  ((:lam ((~T : (:Type 0)) ($y : ~T))
+                     (:force (:lazy
+                       ((:lam ((~p1 : :Prop) (~p2 : :Prop) ($x : ~T)) $x)
+                        (:Eq :U64 0 0) (:Eq :U64 1 1) $y))))
+                   :U64 42)))"#;
+            assert_eq!(
+                eval_checked(src_c1, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-03c1: collect_runtime_free_vars Term::Lam must check inst_param in saved scope"
+            );
+
+            // Trace C2: `collect_runtime_free_vars` `Term::Lam` -> `peel_pi_erased_args` with unshifted `&spine[idx..]`
+            let src_c2 = r#"(:tx
+                (:introduce poly_id : (:pi ((~A : (:Type 0)) ($x : ~A)) ~A) =
+                  (:lam ((~A : (:Type 0)) ($x : ~A)) $x))
+                (:introduce main : :U64 =
+                  ((:lam ((~T : (:Type 0)) ($y : ~T))
+                     (:force (:lazy
+                       (((:lam (~p : :Prop) poly_id) (:Eq :U64 0 0)) ~T $y))))
+                   :U64 42)))"#;
+            assert_eq!(
+                eval_checked(src_c2, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-03c2: collect_runtime_free_vars Lam->peel_pi must not capture caller spine under inner binders"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S3-04 (HIGH): `ty_hint` preserved across `LazyHandle`/`Force`,
+        // `Term::Rec`, `Term::Borrow`, `eval_to_slot` fallback, and `Term::TryAlt`.
+        // ------------------------------------------------------------------
+        {
+            let src_lazy = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($p : (:sigma ($n : :U64) :Prop))
+                    (:pair ($ 42) (:Eq :U64 0 0) : (:sigma ($n : :U64) :Prop))
+                    (:force (:lazy
+                      (:let-pair ($n $P) $p
+                        (:proj (:record (k $n) (q (:lam ($h : $P) $h))) k)))))))"#;
+            assert_eq!(
+                eval_checked(src_lazy, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-04a: LazyHandle/Force must preserve env_ty_hints"
+            );
+
+            let src_rec = r#"(:tx
+                (:data BoxT ((~T : (:Type 0))) (Mk ($ ~T)))
+                (:introduce main : :U64 =
+                  ((:rec ($go $b : (:Data BoxT :Prop)) -> :U64
+                     (:match $b BoxT :U64
+                       (:arm Mk ($P) (:proj (:record (k 42) (q (:lam ($h : $P) $h))) k))))
+                   (:ctor BoxT.Mk (:type-args :Prop) (:Eq :U64 0 0)))))"#;
+            assert_eq!(
+                eval_checked(src_rec, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-04b: Term::Rec must attach arg_ty ty_hint"
+            );
+
+            let src_bor_obs = r#"(:tx
+                (:introduce main : :U64 =
+                  (:borrow 0 &b ($t $p)
+                    (:pair ($ 42) (:Eq :U64 0 0) : (:sigma ($n : :U64) :Prop))
+                    (:let-pair ($n $P) $p
+                      (:proj (:record (k $n) (q (:lam ($h : $P) $h))) k)))))"#;
+            assert_eq!(
+                eval_checked(src_bor_obs, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-04c: Borrow obs_slot must preserve ty_hint"
+            );
+
+            let src_bor_tgt = r#"(:tx
+                (:introduce main : :U64 =
+                  (:borrow
+                    (:pair ($ 42) (:Eq :U64 0 0) : (:sigma ($n : :U64) :Prop))
+                    &b ($p $v) 0
+                    (:let-pair ($n $P) $p
+                      (:proj (:record (k $n) (q (:lam ($h : $P) $h))) k)))))"#;
+            assert_eq!(
+                eval_checked(src_bor_tgt, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-04d: eval_to_slot fallback (Borrow target Pair) must preserve ty_hint"
+            );
+
+            let src_try = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let-pair ($ok $p)
+                    (:try-alt
+                      (:pair ($ :true)
+                        (:pair ($ 42) (:Eq :U64 0 0) : (:sigma ($n : :U64) :Prop))
+                        : (:sigma ($ok : :Bool) (:sigma ($n : :U64) :Prop)))
+                      (:pair ($ :true)
+                        (:pair ($ 0) (:Eq :U64 0 0) : (:sigma ($n : :U64) :Prop))
+                        : (:sigma ($ok : :Bool) (:sigma ($n : :U64) :Prop))))
+                    (:let-pair ($n $P) $p
+                      (:proj (:record (k $n) (q (:lam ($h : $P) $h))) k)))))"#;
+            assert_eq!(
+                eval_checked(src_try, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-04e: TryAlt in infer_erasure_type_hint must preserve nested Prop ty_hint"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S3-05 (HIGH): Builtin type-hint fixes (`array_ty(len, elem_ty)`,
+        // `array_scan` Sigma return type, exact arity checks, builtin App erasure).
+        // ------------------------------------------------------------------
+        {
+            let src_scan = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($arr : (:Array 1 :Prop))
+                    (:array-tabulate :Prop 1 (:lam ($i : :U64) (:Eq :U64 0 0)))
+                    (:let-pair ($pref $P)
+                      (:array-scan :Prop 1 (:Eq :U64 0 0) (:lam (($a : :Prop) ($b : :Prop)) $a) $arr)
+                      (:proj (:record (k 42) (q (:lam ($h : $P) $h))) k)))))"#;
+            assert_eq!(
+                eval_checked(src_scan, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-05a: array_scan return type hint must be Sigma(Array(len, T), T)"
+            );
+
+            let src_for = r#"(:tx
+                (:abstract abs_n : :U64)
+                (:introduce main : :U64 =
+                  (:proj
+                    (:record
+                      (k 42)
+                      (p (:for-range :Prop abs_n (:Eq :U64 0 0) (:lam (($i : :U64) ($p : :Prop)) $p))))
+                    k)))"#;
+            assert_eq!(
+                eval_checked(src_for, "main"),
+                Value::Int(IntKind::U64, 42),
+                "R12-S3-05b: saturated Prop-returning builtin App must erase without evaluating abs_n"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S3-06 (MEDIUM): `proj_is_erased_in_scope` must NOT deep-clone
+        // `lh.expr` on every `Proj(Force($lz), field)` check.
+        // ------------------------------------------------------------------
+        {
+            // Build a 1,023-node balanced binary tree (depth 10, kernel-legal!) lazy record body
+            // and probe it 1,500 times inside `for_range`:
+            let mut big_val = Term::u64_val(1);
+            for _ in 0..10 {
+                big_val = Term::prim(
+                    PrimOp::IntAddWrap(IntKind::U64),
+                    vec![big_val.clone(), big_val],
+                );
+            }
+            let rec_expr = Term::RecordVal(vec![
+                ("x".into(), big_val),
+                ("p".into(), Term::refl(Term::u64_ty(), Term::u64_val(1))),
+            ]);
+            let rec_ty = Term::RecordTy(vec![
+                ("x".into(), Term::u64_ty()),
+                (
+                    "p".into(),
+                    Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1)),
+                ),
+            ]);
+            // `let lz = lazy rec_expr in for_range U64 2000 0 (\i acc -> (record (a (proj (force lz) x))).a)`
+            // Note: we evaluate `proj (force lz) p` (erased) inside `record` 1,500 times so `lz` is NOT forced
+            // every iteration — `proj_is_erased_in_scope` runs 1,500 times over the 1,500-node `lh.expr`!
+            let main_term = Term::let_in(
+                Usage::Many,
+                Term::lazy_ty(rec_ty),
+                Term::lazy_val(rec_expr),
+                Term::app(
+                    Term::app(
+                        Term::app(
+                            Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                            Term::u64_val(1500),
+                        ),
+                        Term::u64_val(0),
+                    ),
+                    Term::lam(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::lam(
+                            Usage::Many,
+                            Term::u64_ty(),
+                            Term::proj(
+                                Term::RecordVal(vec![
+                                    ("a".into(), Term::Var(0)),
+                                    ("q".into(), Term::proj(Term::force(Term::Var(2)), "p")),
+                                ]),
+                                "a",
+                            ),
+                        ),
+                    ),
+                ),
+            );
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("main"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(main_term, vec![]),
+                },
+            )));
+            let obj = resolve_object(&mut store, root).unwrap();
+            let ev = ObjectEvaluator::new(
+                obj,
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            let t0 = std::time::Instant::now();
+            let v = ev
+                .eval_slot(&SlotPath::single("main"))
+                .expect("R12-S3-06: proj_is_erased_in_scope must not blow up cloning lh.expr");
+            assert_eq!(v, Value::Int(IntKind::U64, 0));
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R12-S3-06: 1500 iterations over 1500-node lh.expr took {:?}",
+                t0.elapsed()
+            );
         }
     }
 }
