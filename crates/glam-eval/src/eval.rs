@@ -645,7 +645,12 @@ impl ObjectEvaluator {
         depth: usize,
         task_live: &mut usize,
     ) -> Result<Value, EvalError> {
-        if let Some(cached) = self.memo.read().unwrap().get(path) {
+        if let Some(cached) = self
+            .memo
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+        {
             return Ok(cached.clone());
         }
         if depth >= MAX_EVAL_DEPTH {
@@ -668,8 +673,15 @@ impl ObjectEvaluator {
         }
         let elab = self.resolve_global_eval_term(&path.to_dotted())?;
         let val = self.eval_inner(&elab, &mut [], depth + 1, task_live)?;
-        if !value_contains_dir(&val) {
-            self.memo.write().unwrap().insert(path.clone(), val.clone());
+        let (has_dir, scanned) = value_contains_dir_with_work(&val);
+        if scanned >= 16 {
+            self.charge_steps(scanned / 16)?;
+        }
+        if !has_dir {
+            self.memo
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.clone(), val.clone());
         }
         Ok(val)
     }
@@ -751,6 +763,26 @@ impl ObjectEvaluator {
             self.charge_steps(env.len() / 16)?;
         }
         Ok(Arc::from(env))
+    }
+
+    /// Materialize a mutable `Vec<EnvSlot>` copy with metered step charge (`R6-S3-01`).
+    #[inline]
+    fn clone_env_metered(&self, env: &[EnvSlot]) -> Result<Vec<EnvSlot>, EvalError> {
+        if env.len() >= 16 {
+            self.charge_steps(env.len() / 16)?;
+        }
+        Ok(env.to_vec())
+    }
+
+    /// Materialize a mutable `Vec<EnvSlot>` copy with `extra` spare capacity and metered step charge (`R6-S3-01`).
+    #[inline]
+    fn extend_env_metered(&self, env: &[EnvSlot], extra: usize) -> Result<Vec<EnvSlot>, EvalError> {
+        if env.len() >= 16 {
+            self.charge_steps(env.len() / 16)?;
+        }
+        let mut out = Vec::with_capacity(env.len() + extra);
+        out.extend_from_slice(env);
+        Ok(out)
     }
 
     /// Unfold type-alias globals (including `@prior` override layers via `resolve_global_eval_term`)
@@ -978,12 +1010,28 @@ impl ObjectEvaluator {
         }
     }
 
-    /// True iff `term` is a purely erased proof/type term (including `Prop`-returning proof lambdas
-    /// and proof-producing branches/matches legally stored in `RecordVal`, `R3-S3-06`, `R5-S3-07`) —
-    /// never returns `true` for runtime closures!
+    /// True iff `term` is a purely erased proof/type term (including `Prop`-returning proof lambdas,
+    /// proof-identity lambdas, `Term::Rec` returning `Prop`, and proof-producing branches/matches
+    /// legally stored in `RecordVal`, `R3-S3-06`, `R5-S3-07`, `R6-S3-07`) — never returns `true`
+    /// for runtime closures!
     fn is_erased_proof_term(&self, term: &Term, depth: usize) -> bool {
+        self.is_erased_proof_term_in_scope(term, depth, 0)
+    }
+
+    fn is_erased_proof_term_in_scope(&self, term: &Term, depth: usize, erased_mask: u64) -> bool {
         if depth == 0 {
             return false;
+        }
+        // Peel flat `Term::Let` spines iteratively so 8,192-step `:let*` chains never overflow (`R6-S3-02`).
+        if matches!(term, Term::Let { .. }) {
+            let mut cur = term;
+            let mut mask = erased_mask;
+            while let Term::Let { mult, ty, body, .. } = cur {
+                let is_e = *mult == Usage::Zero || self.is_erased_type(ty, 8);
+                mask = (mask << 1) | u64::from(is_e);
+                cur = body;
+            }
+            return self.is_erased_proof_term_in_scope(cur, depth - 1, mask);
         }
         match term {
             Term::Type(_)
@@ -992,21 +1040,36 @@ impl ObjectEvaluator {
             | Term::Refl { .. }
             | Term::IsFlat(_)
             | Term::FlatProof(_) => true,
-            Term::Lam { body, .. }
-            | Term::Let { body, .. }
-            | Term::LetPair { body, .. }
-            | Term::Borrow { cont: body, .. } => self.is_erased_proof_term(body, depth - 1),
+            Term::Var(idx) => *idx < 64 && ((erased_mask >> *idx) & 1) != 0,
+            Term::Lam {
+                mult,
+                param_ty,
+                body,
+            } => {
+                let is_e = *mult == Usage::Zero || self.is_erased_type(param_ty, 8);
+                let next_mask = (erased_mask << 1) | u64::from(is_e);
+                self.is_erased_proof_term_in_scope(body, depth - 1, next_mask)
+            }
+            Term::Rec { ret_ty, .. } => self.is_erased_type(ret_ty, 8),
+            Term::LetPair { body, .. } | Term::Borrow { cont: body, .. } => {
+                self.is_erased_proof_term_in_scope(body, depth - 1, erased_mask << 2)
+            }
             Term::If {
                 then_br, else_br, ..
             } => {
-                self.is_erased_proof_term(then_br, depth - 1)
-                    && self.is_erased_proof_term(else_br, depth - 1)
+                self.is_erased_proof_term_in_scope(then_br, depth - 1, erased_mask)
+                    && self.is_erased_proof_term_in_scope(else_br, depth - 1, erased_mask)
             }
             Term::Match { arms, .. } => {
                 !arms.is_empty()
-                    && arms
-                        .iter()
-                        .all(|a| self.is_erased_proof_term(&a.body, depth - 1))
+                    && arms.iter().all(|a| {
+                        let next_mask = if a.field_count >= 64 {
+                            0
+                        } else {
+                            erased_mask << a.field_count
+                        };
+                        self.is_erased_proof_term_in_scope(&a.body, depth - 1, next_mask)
+                    })
             }
             Term::Global(name) => {
                 let sp = SlotPath::from_dotted(name);
@@ -1024,7 +1087,7 @@ impl ObjectEvaluator {
                 while let Term::App { fun: f, .. } = h {
                     h = f;
                 }
-                self.is_erased_proof_term(h, depth - 1)
+                self.is_erased_proof_term_in_scope(h, depth - 1, erased_mask)
             }
             _ => false,
         }
@@ -1165,29 +1228,14 @@ impl ObjectEvaluator {
                     Err(EvalError::FirstClassFunctionEscaped)
                 }
             }
-            Term::Rec { .. } => Err(EvalError::FirstClassFunctionEscaped),
-            Term::Let {
-                mult,
-                ty,
-                val,
-                body,
-            } => {
-                let slot = if *mult == Usage::Zero || self.is_erased_type(ty, 16) {
-                    EnvSlot::val(Value::Erased)
+            Term::Rec { ret_ty, .. } => {
+                if self.is_erased_type(ret_ty, 16) {
+                    Ok(Value::Erased)
                 } else {
-                    let eff_mult =
-                        if *mult == Usage::One && runtime_var_uses_at_most_one(body, 0, 0) {
-                            Usage::One
-                        } else {
-                            Usage::Many
-                        };
-                    self.eval_to_slot(val, env, eff_mult, depth + 1, task_live)?
-                };
-                let mut next_env = Vec::with_capacity(env.len() + 1);
-                next_env.extend_from_slice(env);
-                next_env.push(slot);
-                self.eval_inner(body, &mut next_env, depth + 1, task_live)
+                    Err(EvalError::FirstClassFunctionEscaped)
+                }
             }
+            Term::Let { .. } => self.eval_let_chain(term, env, depth, task_live),
             Term::Pair {
                 fst_mult,
                 fst,
@@ -1216,14 +1264,15 @@ impl ObjectEvaluator {
                 Ok(Value::pair(v1, v2))
             }
             Term::LetPair { pair, body } => {
-                let Some((v1, v2)) = self
-                    .eval_inner(pair, env, depth + 1, task_live)?
-                    .into_pair()
-                else {
+                let pv = self.eval_inner(pair, env, depth + 1, task_live)?;
+                let (v1, v2) = if matches!(pv, Value::Erased) {
+                    (Value::Erased, Value::Erased)
+                } else if let Some(p) = pv.into_pair() {
+                    p
+                } else {
                     return Err(EvalError::TypeError("LetPair expected Pair".into()));
                 };
-                let mut next_env = Vec::with_capacity(env.len() + 2);
-                next_env.extend_from_slice(env);
+                let mut next_env = self.extend_env_metered(env, 2)?;
                 next_env.push(EnvSlot::val(v1));
                 next_env.push(EnvSlot::val(v2));
                 self.eval_inner(body, &mut next_env, depth + 1, task_live)
@@ -1324,38 +1373,7 @@ impl ObjectEvaluator {
                     .map(|(_, v)| v.clone())
                     .ok_or_else(|| EvalError::TypeError(format!("unknown record field '{field}'")))
             }
-            Term::LazyVal(inner) => {
-                // Prune unreferenced `EnvSlot::Val`s to `Value::Erased` (avoiding spurious O(N^2)
-                // Dir/value retention, `R4-S3-02`) and fail closed if `inner` references any captured
-                // second-class callable in a runtime (non-`0`-erased) position (`AUD-063`, `R4-S3-04`).
-                let mut env_data = Vec::with_capacity(env.len());
-                for (pos, s) in env.iter().enumerate() {
-                    let db_idx = env.len() - 1 - pos;
-                    let used = self.term_mentions_runtime_free_var(inner, db_idx, 0);
-                    match s {
-                        EnvSlot::Val { val, .. } => {
-                            if used {
-                                env_data.push(val.clone());
-                            } else {
-                                env_data.push(Value::Erased);
-                            }
-                        }
-                        EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
-                            if used {
-                                return Err(EvalError::FirstClassFunctionEscaped);
-                            }
-                            env_data.push(Value::Erased);
-                        }
-                    }
-                }
-                self.arena.alloc_symbolic(task_live, 1);
-                Ok(Value::lazy(LazyHandle {
-                    root_spec: Some(self.object.root_spec.clone()),
-                    slot: None,
-                    expr: (**inner).clone(),
-                    env_data,
-                }))
-            }
+            Term::LazyVal(inner) => self.eval_lazy_val(inner, env, task_live),
             Term::Force(expr) => {
                 let lv = self.eval_inner(expr, env, depth + 1, task_live)?;
                 let Value::Lazy(ref handle) = lv else {
@@ -1363,6 +1381,9 @@ impl ObjectEvaluator {
                 };
                 if self.is_erased_proof_term(&handle.expr, 8) {
                     return Ok(Value::Erased);
+                }
+                if handle.env_data.len() >= 16 {
+                    self.charge_steps(handle.env_data.len() / 16)?;
                 }
                 let mut slots: Vec<EnvSlot> =
                     handle.env_data.iter().cloned().map(EnvSlot::val).collect();
@@ -1385,14 +1406,9 @@ impl ObjectEvaluator {
                                 if *u == Usage::Zero {
                                     return true;
                                 }
-                                let k = type_args.len();
-                                let inst = if k > 0 {
-                                    type_args.iter().rev().enumerate().fold(
-                                        fty.clone(),
-                                        |cur, (ti, arg)| {
-                                            cur.subst_top(&arg.shift((k - 1 - ti) as isize, 0))
-                                        },
-                                    )
+                                let inst = if !type_args.is_empty() {
+                                    self.subst_params_bounded_eval(fty, type_args)
+                                        .unwrap_or_else(|| fty.clone())
                                 } else {
                                     fty.clone()
                                 };
@@ -1403,6 +1419,9 @@ impl ObjectEvaluator {
                             .is_some_and(|(_, fty)| self.is_erased_type(fty, 16)),
                         _ => false,
                     };
+                    if self.steps.load(Ordering::Relaxed) > self.config.max_steps {
+                        return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
+                    }
                     if erased_field || self.is_erased_proof_term(f, 8) {
                         vals.push(Value::Erased);
                     } else {
@@ -1427,8 +1446,7 @@ impl ObjectEvaluator {
                     .ok_or_else(|| {
                         EvalError::TypeError(format!("missing arm for ctor {ctor_idx}"))
                     })?;
-                let mut next_env = Vec::with_capacity(env.len() + fields.len());
-                next_env.extend_from_slice(env);
+                let mut next_env = self.extend_env_metered(env, fields.len())?;
                 next_env.extend(fields.into_iter().map(EnvSlot::val));
                 self.eval_inner(&arm.body, &mut next_env, depth + 1, task_live)
             }
@@ -1437,15 +1455,13 @@ impl ObjectEvaluator {
                 let obs_val = if self.is_erased_proof_term(obs, 8) {
                     Value::Erased
                 } else {
-                    let mut obs_env = Vec::with_capacity(env.len() + 1);
-                    obs_env.extend_from_slice(env);
+                    let mut obs_env = self.extend_env_metered(env, 1)?;
                     obs_env.push(EnvSlot::val(target_val.clone()));
                     self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?
                 };
                 // Push restored `target_val` as non-linear (`linear: false`) so copyable borrowed
                 // Arrays legally reused multiple times in `cont` are never wiped (`R2-S3-02`)!
-                let mut cont_env = Vec::with_capacity(env.len() + 2);
-                cont_env.extend_from_slice(env);
+                let mut cont_env = self.extend_env_metered(env, 2)?;
                 cont_env.push(EnvSlot::val(target_val));
                 cont_env.push(EnvSlot::val(obs_val));
                 self.eval_inner(cont, &mut cont_env, depth + 1, task_live)
@@ -1454,7 +1470,7 @@ impl ObjectEvaluator {
                 let mark = *task_live;
                 // Clone `env` for `primary` so linear `take_array_arg` moves NEVER wipe caller `env`
                 // before `fallback` runs and `Arc::make_mut` stays copy-on-write (`R2-S3-01`)!
-                let mut primary_env = env.to_vec();
+                let mut primary_env = self.clone_env_metered(env)?;
                 let p = self.eval_inner(primary, &mut primary_env, depth + 1, task_live)?;
                 if let Value::Pair(ref ab) = p
                     && matches!(ab.0, Value::Bool(true))
@@ -1466,6 +1482,125 @@ impl ObjectEvaluator {
             }
             Term::App { .. } => self.eval_app_spine(term, env, depth, task_live),
         }
+    }
+
+    #[inline(never)]
+    fn eval_let_chain(
+        self: &Arc<Self>,
+        term: &Term,
+        env: &mut [EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        // Iterate flat `Term::Let` spines in `O(1)` stack and `O(1)` amortized env push
+        // (fixes stack overflow & `O(N^2)` env copying on `MAX_LET_CHAIN`, `R6-S3-01/02/L3`)!
+        let mut next_env = self.extend_env_metered(env, 8)?;
+        let mut cur = term;
+        while let Term::Let {
+            mult,
+            ty,
+            val,
+            body,
+        } = cur
+        {
+            self.charge_steps(1)?;
+            let slot = if *mult == Usage::Zero || self.is_erased_type(ty, 16) {
+                EnvSlot::val(Value::Erased)
+            } else {
+                let eff_mult = if *mult == Usage::One && runtime_var_uses_at_most_one(body, 0, 0) {
+                    Usage::One
+                } else {
+                    Usage::Many
+                };
+                self.eval_to_slot(val, &mut next_env, eff_mult, depth + 1, task_live)?
+            };
+            next_env.push(slot);
+            cur = body;
+        }
+        self.eval_inner(cur, &mut next_env, depth + 1, task_live)
+    }
+
+    #[inline(never)]
+    fn eval_lazy_val(
+        self: &Arc<Self>,
+        inner: &Term,
+        env: &[EnvSlot],
+        task_live: &mut usize,
+    ) -> Result<Value, EvalError> {
+        if env.len() >= 16 {
+            self.charge_steps(env.len() / 16)?;
+        }
+        let mut any_used = false;
+        let mut used_flags = Vec::with_capacity(env.len());
+        for (pos, s) in env.iter().enumerate() {
+            let db_idx = env.len() - 1 - pos;
+            let used = self.term_mentions_runtime_free_var(inner, db_idx, 0);
+            if used {
+                if matches!(
+                    s,
+                    EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. }
+                ) {
+                    return Err(EvalError::FirstClassFunctionEscaped);
+                }
+                any_used = true;
+            }
+            used_flags.push(used);
+        }
+        let env_data = if any_used {
+            self.charge_steps((env.len() / 4).max(1))?;
+            let mut out = Vec::with_capacity(env.len());
+            for (s, used) in env.iter().zip(used_flags) {
+                match s {
+                    EnvSlot::Val { val, .. } if used => out.push(val.clone()),
+                    _ => out.push(Value::Erased),
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        self.arena.alloc_symbolic(task_live, 1);
+        Ok(Value::lazy(LazyHandle {
+            root_spec: Some(self.object.root_spec.clone()),
+            slot: None,
+            expr: inner.clone(),
+            env_data,
+        }))
+    }
+
+    #[inline(never)]
+    fn eval_to_slot_let_chain(
+        self: &Arc<Self>,
+        term: &Term,
+        env: &mut [EnvSlot],
+        mult: Usage,
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<EnvSlot, EvalError> {
+        let mut next_env = self.extend_env_metered(env, 8)?;
+        let mut cur = term;
+        while let Term::Let {
+            mult: lm,
+            ty,
+            val,
+            body,
+        } = cur
+        {
+            self.charge_steps(1)?;
+            let slot = if *lm == Usage::Zero || self.is_erased_type(ty, 16) {
+                EnvSlot::val(Value::Erased)
+            } else {
+                let eff_lm = if *lm == Usage::One && runtime_var_uses_at_most_one(body, 0, 0) {
+                    Usage::One
+                } else {
+                    Usage::Many
+                };
+                self.eval_to_slot(val, &mut next_env, eff_lm, depth + 1, task_live)?
+            };
+            next_env.push(slot);
+            cur = body;
+        }
+        self.eval_to_slot(cur, &mut next_env, mult, depth + 1, task_live)
     }
 
     /// Non-speculative reducer turning any `Term` into an `EnvSlot` (`Val`, `SecondClass`, or
@@ -1491,10 +1626,15 @@ impl ObjectEvaluator {
                     env: self.snapshot_env(env)?,
                 })
             }
-            Term::Rec { .. } => Ok(EnvSlot::SecondClass {
-                term: term.clone(),
-                env: self.snapshot_env(env)?,
-            }),
+            Term::Rec { ret_ty, .. } => {
+                if self.is_erased_type(ret_ty, 16) {
+                    return Ok(EnvSlot::val(Value::Erased));
+                }
+                Ok(EnvSlot::SecondClass {
+                    term: term.clone(),
+                    env: self.snapshot_env(env)?,
+                })
+            }
             Term::Var(idx) => {
                 let pos = db_pos(env.len(), *idx)?;
                 match &mut env[pos] {
@@ -1535,38 +1675,18 @@ impl ObjectEvaluator {
                     self.eval_inner(term, env, depth + 1, task_live)?,
                 ))
             }
-            Term::Let {
-                mult: lm,
-                ty,
-                val,
-                body,
-            } => {
-                self.charge_steps(1)?;
-                let slot = if *lm == Usage::Zero || self.is_erased_type(ty, 16) {
-                    EnvSlot::val(Value::Erased)
-                } else {
-                    let eff_lm = if *lm == Usage::One && runtime_var_uses_at_most_one(body, 0, 0) {
-                        Usage::One
-                    } else {
-                        Usage::Many
-                    };
-                    self.eval_to_slot(val, env, eff_lm, depth + 1, task_live)?
-                };
-                let mut next_env = Vec::with_capacity(env.len() + 1);
-                next_env.extend_from_slice(env);
-                next_env.push(slot);
-                self.eval_to_slot(body, &mut next_env, mult, depth + 1, task_live)
-            }
+            Term::Let { .. } => self.eval_to_slot_let_chain(term, env, mult, depth, task_live),
             Term::LetPair { pair, body } => {
                 self.charge_steps(1)?;
-                let Some((v1, v2)) = self
-                    .eval_inner(pair, env, depth + 1, task_live)?
-                    .into_pair()
-                else {
+                let pv = self.eval_inner(pair, env, depth + 1, task_live)?;
+                let (v1, v2) = if matches!(pv, Value::Erased) {
+                    (Value::Erased, Value::Erased)
+                } else if let Some(p) = pv.into_pair() {
+                    p
+                } else {
                     return Err(EvalError::TypeError("LetPair expected Pair".into()));
                 };
-                let mut next_env = Vec::with_capacity(env.len() + 2);
-                next_env.extend_from_slice(env);
+                let mut next_env = self.extend_env_metered(env, 2)?;
                 next_env.push(EnvSlot::val(v1));
                 next_env.push(EnvSlot::val(v2));
                 self.eval_to_slot(body, &mut next_env, mult, depth + 1, task_live)
@@ -1577,13 +1697,11 @@ impl ObjectEvaluator {
                 let obs_val = if self.is_erased_proof_term(obs, 8) {
                     Value::Erased
                 } else {
-                    let mut obs_env = Vec::with_capacity(env.len() + 1);
-                    obs_env.extend_from_slice(env);
+                    let mut obs_env = self.extend_env_metered(env, 1)?;
                     obs_env.push(EnvSlot::val(target_val.clone()));
                     self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?
                 };
-                let mut cont_env = Vec::with_capacity(env.len() + 2);
-                cont_env.extend_from_slice(env);
+                let mut cont_env = self.extend_env_metered(env, 2)?;
                 cont_env.push(EnvSlot::val(target_val));
                 cont_env.push(EnvSlot::val(obs_val));
                 self.eval_to_slot(cont, &mut cont_env, mult, depth + 1, task_live)
@@ -1619,8 +1737,7 @@ impl ObjectEvaluator {
                     .ok_or_else(|| {
                         EvalError::TypeError(format!("missing arm for ctor {ctor_idx}"))
                     })?;
-                let mut next_env = Vec::with_capacity(env.len() + fields.len());
-                next_env.extend_from_slice(env);
+                let mut next_env = self.extend_env_metered(env, fields.len())?;
                 next_env.extend(fields.into_iter().map(EnvSlot::val));
                 self.eval_to_slot(&arm.body, &mut next_env, mult, depth + 1, task_live)
             }
@@ -1645,7 +1762,7 @@ impl ObjectEvaluator {
         }
         match arg {
             PendingArg::Uneval { term, env } => {
-                let mut owned = env.to_vec();
+                let mut owned = self.clone_env_metered(&env)?;
                 self.eval_to_slot(&term, &mut owned, mult, depth + 1, task_live)
             }
             PendingArg::Slot(slot) => Ok(match slot {
@@ -1769,7 +1886,7 @@ impl ObjectEvaluator {
                     EnvSlot::SecondClass {
                         term: sc_t,
                         env: sc_e,
-                    } => (sc_t, sc_e.to_vec()),
+                    } => (sc_t, self.clone_env_metered(&sc_e)?),
                     EnvSlot::PartialBuiltin { name, mut args } => {
                         let snap = self.snapshot_env(env)?;
                         for a in spine {
@@ -1799,7 +1916,7 @@ impl ObjectEvaluator {
                     }
                 }
             }
-            _ => (head.clone(), env.to_vec()),
+            _ => (head.clone(), self.clone_env_metered(env)?),
         };
 
         let resolved_direct = if let Term::Global(ref name) = callee_head {
@@ -1970,10 +2087,12 @@ impl ObjectEvaluator {
                     cur_term = *body;
                 }
                 Term::LetPair { pair, body } => {
-                    let Some((v1, v2)) = self
-                        .eval_inner(&pair, &mut cur_env, depth + 1, task_live)?
-                        .into_pair()
-                    else {
+                    let pv = self.eval_inner(&pair, &mut cur_env, depth + 1, task_live)?;
+                    let (v1, v2) = if matches!(pv, Value::Erased) {
+                        (Value::Erased, Value::Erased)
+                    } else if let Some(p) = pv.into_pair() {
+                        p
+                    } else {
                         return Err(EvalError::TypeError("LetPair expected Pair".into()));
                     };
                     cur_env.push(EnvSlot::val(v1));
@@ -1986,8 +2105,7 @@ impl ObjectEvaluator {
                     let obs_val = if self.is_erased_proof_term(&obs, 8) {
                         Value::Erased
                     } else {
-                        let mut obs_env = Vec::with_capacity(cur_env.len() + 1);
-                        obs_env.extend_from_slice(&cur_env);
+                        let mut obs_env = self.extend_env_metered(&cur_env, 1)?;
                         obs_env.push(EnvSlot::val(target_val.clone()));
                         self.eval_inner(&obs, &mut obs_env, depth + 1, task_live)?
                     };
@@ -2030,7 +2148,7 @@ impl ObjectEvaluator {
                     match cur_env[pos].clone() {
                         EnvSlot::SecondClass { term, env } => {
                             cur_term = term;
-                            cur_env = env.to_vec();
+                            cur_env = self.clone_env_metered(&env)?;
                         }
                         EnvSlot::PartialBuiltin { name, args: prev } => {
                             let mut combined: VecDeque<PendingArg> = prev.into();
@@ -2088,6 +2206,17 @@ impl ObjectEvaluator {
                         });
                     }
                     cur_term = inner_head;
+                }
+                Term::Proj { .. } | Term::Force(_) => {
+                    // Applied erased proof-function stored in a Record or LazyVal (`R6-S3-07`)!
+                    let head_val =
+                        self.eval_inner(&cur_term, &mut cur_env, depth + 1, task_live)?;
+                    if matches!(head_val, Value::Erased) {
+                        return Ok(EnvSlot::val(Value::Erased));
+                    }
+                    return Err(EvalError::TypeError(format!(
+                        "cannot apply non-callable value from {cur_term:?}"
+                    )));
                 }
                 other => {
                     return Err(EvalError::TypeError(format!(
@@ -2360,6 +2489,7 @@ impl ObjectEvaluator {
                     // Cheney 2-space amortized ping-pong swap: O(1) amortized even on growing lists (`R4-S3-03`)!
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
                         let (live_now, scanned) = symbolic_node_count_with_work(&state);
+                        self.charge_steps((scanned / 16).max(1))?;
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
                         last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
@@ -2401,6 +2531,7 @@ impl ObjectEvaluator {
                     allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
                         let (live_now, scanned) = symbolic_node_count_with_work(&state);
+                        self.charge_steps((scanned / 16).max(1))?;
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
                         last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
@@ -2595,7 +2726,7 @@ impl ObjectEvaluator {
         match &sc.slot {
             EnvSlot::SecondClass { term, env } => match self.apply_callable_to_slot(
                 term,
-                env.to_vec(),
+                self.clone_env_metered(env)?,
                 pending,
                 Usage::Many,
                 depth,
@@ -2830,6 +2961,7 @@ impl ObjectEvaluator {
                     allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
                         let (live_now, scanned) = symbolic_node_count_with_work(&state);
+                        self.charge_steps((scanned / 16).max(1))?;
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
                         last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
@@ -2865,6 +2997,7 @@ impl ObjectEvaluator {
                     allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
                     if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
                         let (live_now, scanned) = symbolic_node_count_with_work(&state);
+                        self.charge_steps((scanned / 16).max(1))?;
                         self.arena.ping_pong_swap(task_live, base_mark, live_now);
                         last_live_nodes = scanned.max(live_now);
                         allocs_since_swap = 0;
@@ -2882,8 +3015,8 @@ impl ObjectEvaluator {
                     let me_b = Arc::clone(self);
                     let ta = spine[2];
                     let tb = spine[3];
-                    let mut env_a = env.to_vec();
-                    let mut env_b = env.to_vec();
+                    let mut env_a = self.clone_env_metered(env)?;
+                    let mut env_b = self.clone_env_metered(env)?;
                     let (ra, w_live, rb) = thread::scope(|s| {
                         let ha = s.spawn(move || {
                             let mut wl = 0usize;
@@ -3154,15 +3287,27 @@ impl ObjectEvaluator {
                 }
                 false
             }
-            Term::Let {
-                mult,
-                ty,
-                val,
-                body,
-            } => {
-                let val_erased = *mult == Usage::Zero || self.is_erased_type(ty, 16);
-                (!val_erased && self.term_mentions_runtime_free_var(val, target_idx, cutoff))
-                    || self.term_mentions_runtime_free_var(body, target_idx, cutoff + 1)
+            Term::Let { .. } => {
+                // Iterate flat `Term::Let` spines without consuming Rust stack (`R6-S3-02`)!
+                let mut cur = term;
+                let mut cur_cutoff = cutoff;
+                while let Term::Let {
+                    mult,
+                    ty,
+                    val,
+                    body,
+                } = cur
+                {
+                    let val_erased = *mult == Usage::Zero || self.is_erased_type(ty, 16);
+                    if !val_erased
+                        && self.term_mentions_runtime_free_var(val, target_idx, cur_cutoff)
+                    {
+                        return true;
+                    }
+                    cur_cutoff = cur_cutoff.saturating_add(1);
+                    cur = body;
+                }
+                self.term_mentions_runtime_free_var(cur, target_idx, cur_cutoff)
             }
             Term::Pair {
                 fst_mult,
@@ -3740,21 +3885,30 @@ fn runtime_var_uses_at_most_one(term: &Term, target: usize, saturated_lams: usiz
                 }
                 total
             }
-            Term::Let {
-                mult, val, body, ..
-            } => {
-                let v = if *mult == Usage::Zero {
-                    0
-                } else {
-                    count_uses(val, target, 0)
-                };
-                if v >= 2 {
-                    return 2;
+            Term::Let { .. } => {
+                // Iterate flat `Term::Let` spines without consuming Rust stack (`R6-S3-02`)!
+                let mut cur = term;
+                let mut cur_target = target;
+                let mut total = 0usize;
+                while let Term::Let {
+                    mult, val, body, ..
+                } = cur
+                {
+                    if *mult != Usage::Zero {
+                        total = total.saturating_add(count_uses(val, cur_target, 0)).min(2);
+                        if total >= 2 {
+                            return 2;
+                        }
+                    }
+                    let Some(next_t) = cur_target.checked_add(1) else {
+                        return 2;
+                    };
+                    cur_target = next_t;
+                    cur = body;
                 }
-                let b = target
-                    .checked_add(1)
-                    .map_or(2, |t| count_uses(body, t, sat_lams));
-                v.saturating_add(b).min(2)
+                total
+                    .saturating_add(count_uses(cur, cur_target, sat_lams))
+                    .min(2)
             }
             Term::Pair {
                 fst_mult, fst, snd, ..
@@ -3879,13 +4033,15 @@ fn runtime_var_uses_at_most_one(term: &Term, target: usize, saturated_lams: usiz
 }
 
 /// Iteratively check if `val` transitively holds a `Value::Dir`, memoizing all `Arc`-shared
-/// DAG nodes so shared DAGs run in `O(unique nodes)` without stack overflow (`R2-S3-07`, `R3-S3-05`).
-fn value_contains_dir(val: &Value) -> bool {
+/// DAG nodes and returning `(has_dir, scanned_nodes)` for step metering (`R2-S3-07`, `R3-S3-05`, `R6-S3-04`).
+fn value_contains_dir_with_work(val: &Value) -> (bool, usize) {
     let mut visited: HashSet<(u8, usize)> = HashSet::new();
     let mut stack: Vec<&Value> = vec![val];
+    let mut scanned = 0usize;
     while let Some(cur) = stack.pop() {
+        scanned = scanned.saturating_add(1);
         match cur {
-            Value::Dir(_) => return true,
+            Value::Dir(_) => return (true, scanned),
             Value::Pair(ab) => {
                 if visited.insert((7, Arc::as_ptr(ab) as usize)) {
                     stack.push(&ab.0);
@@ -3925,7 +4081,7 @@ fn value_contains_dir(val: &Value) -> bool {
             _ => {}
         }
     }
-    false
+    (false, scanned)
 }
 
 /// Evaluate a pure `PrimOp` directly on runtime `Value`s (fast path matching `PrimOp::eval_const`).
@@ -4079,6 +4235,29 @@ pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
 }
 
 fn rewrite_global_name(term: &Term, old: &str, new: &str) -> Term {
+    if matches!(term, Term::Let { .. }) {
+        let mut frames = Vec::new();
+        let mut cur = term;
+        while let Term::Let {
+            mult,
+            ty,
+            val,
+            body,
+        } = cur
+        {
+            frames.push((
+                *mult,
+                rewrite_global_name(ty, old, new),
+                rewrite_global_name(val, old, new),
+            ));
+            cur = body;
+        }
+        let mut acc = rewrite_global_name(cur, old, new);
+        for (mult, ty, val) in frames.into_iter().rev() {
+            acc = Term::let_in(mult, ty, val, acc);
+        }
+        return acc;
+    }
     match term {
         Term::Global(name) if name == old => Term::Global(new.to_string()),
         _ => term.map_children(&mut |_, child| rewrite_global_name(child, old, new)),
