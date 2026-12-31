@@ -677,9 +677,9 @@ impl ElabCtx {
         if a.starts_with('$')
             && let Some((base, field)) = a.split_once('.')
         {
-            if field.is_empty() || field.contains('.') {
+            if !crate::path::is_valid_slot_segment(field) {
                 return Err(SexprError::elab(format!(
-                    "malformed local member access '{a}' (expected `$var.member`)"
+                    "malformed local member access '{a}' (expected `$var.<valid_segment>`)"
                 )));
             }
             let Some(idx) = self.lookup_local(base) else {
@@ -1344,9 +1344,9 @@ impl ElabCtx {
                     other => (expect_atom(other, ":ctor target")?, false),
                 };
                 let (depth, dpath, cname) = if let Some(after_dot) = raw_target.strip_prefix('.') {
-                    if after_dot.is_empty() || after_dot.contains('.') {
+                    if !crate::path::is_valid_slot_segment(after_dot) {
                         return Err(SexprError::elab(format!(
-                            "`:ctor` self-target must be `.<CtorName>`, got '{raw_target}'"
+                            "`:ctor` self-target must be `.<CtorName>` with a valid segment, got '{raw_target}'"
                         )));
                     }
                     (0usize, SlotPath(Vec::new()), after_dot.to_string())
@@ -2763,13 +2763,8 @@ fn build_print_env_and_data(
         let mut pre_group = Vec::new();
         for (p, slot) in &obj.slots {
             match slot {
-                ResolvedSlot::DataDecl {
-                    params,
-                    ctors,
-                    mode,
-                    ..
-                } => {
-                    pre_group.push((p.env_symbol(), params.clone(), ctors.clone(), *mode));
+                ResolvedSlot::DataDecl { params, mode, .. } => {
+                    pre_group.push((p.env_symbol(), params.clone(), Vec::new(), *mode));
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
@@ -4362,7 +4357,7 @@ fn fmt_term_shifted(
     depth_carets: &str,
     out: &mut String,
 ) {
-    let own_dotted = own_path.to_dotted();
+    let own_dotted = own_path.env_symbol();
     let shifted_lookup = PrintLookup {
         data: known_data.data,
         env: known_data.env,
@@ -5128,22 +5123,6 @@ mod tests {
         parse_sexprs(&deep_sexpr)
             .expect("4000-deep iterative S-expr parses without stack overflow");
 
-        // Use best-of-3 timing so parallel test-binary CPU contention does not produce false spikes,
-        // while true O(N^2) regressions (~4.0x) still fail reliably.
-        let min_parse_s = |src: &str, expect_clauses: usize| -> f64 {
-            let mut best = f64::INFINITY;
-            for _ in 0..3 {
-                let t = Instant::now();
-                let doc = parse_tx_sexpr(src).expect("parse ok");
-                let dt = t.elapsed().as_secs_f64();
-                assert_eq!(doc.delta.clauses.len(), expect_clauses);
-                if dt < best {
-                    best = dt;
-                }
-            }
-            best
-        };
-
         // Verify linear scaling on deep `:let*` chains (previously O(N^2) in ElabCtx!) using
         // interleaved pairs so parallel workspace CPU bursts cannot skew 1k vs 2k independently.
         let d_small = build_deep_let_star(1_000);
@@ -5224,11 +5203,32 @@ mod tests {
             s.push_str("\")");
             s
         };
+        let min_interleaved_ratio = |small: &str, large: &str| -> (f64, f64, f64) {
+            let mut best_r = f64::INFINITY;
+            let mut best_s = 0.0;
+            let mut best_l = 0.0;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let d1 = parse_tx_sexpr(small).expect("parse ok");
+                let s_dt = t0.elapsed().as_secs_f64();
+                assert_eq!(d1.delta.clauses.len(), 1);
+                let t1 = Instant::now();
+                let d2 = parse_tx_sexpr(large).expect("parse ok");
+                let l_dt = t1.elapsed().as_secs_f64();
+                assert_eq!(d2.delta.clauses.len(), 1);
+                let r = l_dt / s_dt.max(1e-6);
+                if r < best_r {
+                    best_r = r;
+                    best_s = s_dt;
+                    best_l = l_dt;
+                }
+            }
+            (best_s, best_l, best_r)
+        };
+
         let h1 = mk_hex_tx(100_000);
         let h2 = mk_hex_tx(200_000);
-        let dh1 = min_parse_s(&h1, 1);
-        let dh2 = min_parse_s(&h2, 1);
-        let hex_ratio = dh2 / dh1.max(1e-6);
+        let (dh1, dh2, hex_ratio) = min_interleaved_ratio(&h1, &h2);
         assert!(
             hex_ratio < 3.4,
             "tokenizer hex blob scaling appears superlinear: 100KB={dh1:.4}s 200KB={dh2:.4}s ratio={hex_ratio:.2}x"
@@ -5236,9 +5236,7 @@ mod tests {
 
         let s1 = mk_str_tx(100_000);
         let s2 = mk_str_tx(200_000);
-        let ds1 = min_parse_s(&s1, 1);
-        let ds2 = min_parse_s(&s2, 1);
-        let str_ratio = ds2 / ds1.max(1e-6);
+        let (ds1, ds2, str_ratio) = min_interleaved_ratio(&s1, &s2);
         assert!(
             str_ratio < 3.4,
             "tokenizer string literal scaling appears superlinear: 100KB={ds1:.4}s 200KB={ds2:.4}s ratio={str_ratio:.2}x"

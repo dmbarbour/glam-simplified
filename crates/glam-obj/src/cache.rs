@@ -200,13 +200,10 @@ fn check_resolved(
         let mut pre_group = Vec::new();
         for (path, slot) in &obj.slots {
             match slot {
-                ResolvedSlot::DataDecl {
-                    params,
-                    ctors,
-                    mode,
-                    ..
-                } => {
-                    pre_group.push((path.env_symbol(), params.clone(), ctors.clone(), *mode));
+                ResolvedSlot::DataDecl { params, mode, .. } => {
+                    // Register empty-ctor headers so `DataDecl`s referencing a nominal struct's
+                    // `.Mk` constructor never fail `UnknownCtor` and roll back modes (`R10-S2-10`).
+                    pre_group.push((path.env_symbol(), params.clone(), Vec::new(), *mode));
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
