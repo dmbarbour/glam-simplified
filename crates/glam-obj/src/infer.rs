@@ -929,8 +929,8 @@ impl<'a> SynthCtx<'a> {
                 body,
             } => {
                 let sp = self.synth_term(locals, param_ty, None)?;
-                let exp_body = expected.and_then(|e| match whnf(self.env, e, WHNF_FUEL).ok()? {
-                    Term::Pi { body_ty, .. } => Some(*body_ty),
+                let exp_body = expected.and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
+                    Term::Pi { body_ty, .. } => Some((**body_ty).clone()),
                     _ => None,
                 });
                 locals.push((*mult, sp.clone()));
@@ -982,8 +982,10 @@ impl<'a> SynthCtx<'a> {
                 sigma_ty,
             } => {
                 let sst = self.synth_term(locals, sigma_ty, None)?;
-                let (exp_fst, exp_snd_tmpl) = match whnf(self.env, &sst, WHNF_FUEL).ok() {
-                    Some(Term::Sigma { fst_ty, snd_ty, .. }) => (Some(*fst_ty), Some(*snd_ty)),
+                let (exp_fst, exp_snd_tmpl) = match whnf(self.env, &sst, WHNF_FUEL).ok().as_ref() {
+                    Some(Term::Sigma { fst_ty, snd_ty, .. }) => {
+                        (Some((**fst_ty).clone()), Some((**snd_ty).clone()))
+                    }
                     _ => (None, None),
                 };
                 let sf = self.synth_term(locals, fst, exp_fst.as_ref())?;
@@ -1000,10 +1002,10 @@ impl<'a> SynthCtx<'a> {
                     fst_mult,
                     fst_ty,
                     snd_ty,
-                }) = pair_ty
+                }) = pair_ty.as_ref()
                 {
-                    locals.push((fst_mult, *fst_ty));
-                    locals.push((Usage::Many, *snd_ty));
+                    locals.push((*fst_mult, (**fst_ty).clone()));
+                    locals.push((Usage::Many, (**snd_ty).clone()));
                     let exp_b = expected.map(|e| e.shift(2, 0));
                     let sb = self.synth_term(locals, body, exp_b.as_ref());
                     locals.pop();
@@ -1045,8 +1047,8 @@ impl<'a> SynthCtx<'a> {
             }
             Term::RecordVal(fields) => {
                 let exp_fields: BTreeMap<String, Term> = expected
-                    .and_then(|e| match whnf(self.env, e, WHNF_FUEL).ok()? {
-                        Term::RecordTy(fs) => Some(fs.into_iter().collect()),
+                    .and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
+                        Term::RecordTy(fs) => Some(fs.iter().cloned().collect()),
                         _ => None,
                     })
                     .unwrap_or_default();
@@ -1061,15 +1063,15 @@ impl<'a> SynthCtx<'a> {
                 if let Ok(ety) = infer_with_locals(self.env, locals, &s_expr)
                     && let Ok(w) = whnf(self.env, &ety, WHNF_FUEL)
                 {
-                    let (is_borrowed, inner) = match w {
+                    let (is_borrowed, inner) = match &w {
                         Term::BorrowTy(b) => (
                             true,
-                            whnf(self.env, &b, WHNF_FUEL).unwrap_or_else(|_| (*b).clone()),
+                            whnf(self.env, b, WHNF_FUEL).unwrap_or_else(|_| (**b).clone()),
                         ),
-                        other => (false, other),
+                        _ => (false, w),
                     };
-                    if let Term::DataTy { name, .. } = inner {
-                        let sp = SlotPath::from_dotted(&name);
+                    if let Term::DataTy { name, .. } = &inner {
+                        let sp = SlotPath::from_dotted(name);
                         if let Some(sinfo) = self.structs.get(&sp)
                             && sinfo.is_nominal()
                         {
@@ -1139,8 +1141,8 @@ impl<'a> SynthCtx<'a> {
                 self.synth_term(locals, fallback, expected)?,
             )),
             Term::LazyVal(inner) => {
-                let exp_in = expected.and_then(|e| match whnf(self.env, e, WHNF_FUEL).ok()? {
-                    Term::LazyTy(t) => Some(*t),
+                let exp_in = expected.and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
+                    Term::LazyTy(t) => Some((**t).clone()),
                     _ => None,
                 });
                 Ok(Term::lazy_val(self.synth_term(
@@ -1262,14 +1264,14 @@ impl<'a> SynthCtx<'a> {
             .ok()
             .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok())
             .and_then(|w| {
-                let (is_borrowed, inner) = match w {
-                    Term::BorrowTy(b) => (true, whnf(self.env, &b, WHNF_FUEL).ok()?),
-                    other => (false, other),
+                let (is_borrowed, inner) = match &w {
+                    Term::BorrowTy(b) => (true, whnf(self.env, b, WHNF_FUEL).ok()?),
+                    _ => (false, w),
                 };
-                match inner {
+                match &inner {
                     Term::DataTy { name, args } => {
-                        let decl = self.env.get_inductive(&name)?.clone();
-                        Some((is_borrowed, decl.ctors, args))
+                        let decl = self.env.get_inductive(name)?.clone();
+                        Some((is_borrowed, decl.ctors, args.clone()))
                     }
                     _ => None,
                 }
@@ -1486,12 +1488,12 @@ impl<'a> SynthCtx<'a> {
                 let param_exp =
                     cur_ty
                         .as_ref()
-                        .and_then(|t| match whnf(self.env, t, WHNF_FUEL).ok()? {
-                            Term::Pi { param_ty, .. } => Some(*param_ty),
+                        .and_then(|t| match &whnf(self.env, t, WHNF_FUEL).ok()? {
+                            Term::Pi { param_ty, .. } => Some((**param_ty).clone()),
                             _ => None,
                         });
                 let sa = self.synth_term(locals, a, param_exp.as_ref())?;
-                cur_ty = cur_ty.and_then(|t| match whnf(self.env, &t, WHNF_FUEL).ok()? {
+                cur_ty = cur_ty.and_then(|t| match &whnf(self.env, &t, WHNF_FUEL).ok()? {
                     Term::Pi { body_ty, .. } => Some(body_ty.subst_top(&sa)),
                     _ => None,
                 });
@@ -1515,13 +1517,13 @@ impl<'a> SynthCtx<'a> {
             while exp_idx < raw_args.len() {
                 let w = whnf(self.env, &probe_ty, WHNF_FUEL)
                     .map_err(|e| self.err(format!("whnf failed during `:auto`: {e}")))?;
-                let Term::Pi { mult, body_ty, .. } = w else {
+                let Term::Pi { mult, body_ty, .. } = &w else {
                     return Err(self.err(format!(
                         "`:auto` callee expects fewer arguments (got {} explicit)",
                         raw_args.len()
                     )));
                 };
-                if mult == Usage::Zero {
+                if *mult == Usage::Zero {
                     inserted_implicits += 1;
                     if inserted_implicits > MAX_AUTO_IMPLICITS {
                         return Err(self.err(format!(
@@ -1551,12 +1553,15 @@ impl<'a> SynthCtx<'a> {
                     )
                 });
             if !exp_wants_zero_pi {
-                while let Ok(Term::Pi {
-                    mult: Usage::Zero,
-                    body_ty,
-                    ..
-                }) = whnf(self.env, &probe_ty, WHNF_FUEL)
-                {
+                while let Ok(w) = whnf(self.env, &probe_ty, WHNF_FUEL) {
+                    let Term::Pi {
+                        mult: Usage::Zero,
+                        body_ty,
+                        ..
+                    } = &w
+                    else {
+                        break;
+                    };
                     inserted_implicits += 1;
                     if inserted_implicits > MAX_AUTO_IMPLICITS {
                         return Err(self.err(format!(
@@ -1586,24 +1591,24 @@ impl<'a> SynthCtx<'a> {
                 mult,
                 param_ty,
                 body_ty,
-            } = w
+            } = &w
             else {
                 return Err(self.err(format!(
                     "expected Pi while synthesizing implicit args, got {w:?}"
                 )));
             };
             if matches!(arg, Term::Global(g) if g == "@infer") {
-                if mult != Usage::Zero {
+                if *mult != Usage::Zero {
                     return Err(
                         self.err("`:_` / `:auto` can only synthesize `0`-erased (`~`) parameters")
                     );
                 }
                 let (id, m) = self.fresh_meta();
-                metas.push((id, (*param_ty).clone()));
+                metas.push((id, (**param_ty).clone()));
                 built_args.push((None, m.clone()));
                 cur_ty = body_ty.subst_top(&m);
             } else {
-                let p_sub = subst_metas(&param_ty, &sols);
+                let p_sub = subst_metas(param_ty, &sols);
                 let p_has_meta = contains_meta(&p_sub);
                 let exp_arg = (!p_has_meta).then_some(&p_sub);
                 match self.synth_term(locals, arg, exp_arg) {
@@ -1618,7 +1623,7 @@ impl<'a> SynthCtx<'a> {
                         // Defer synthesis until later arguments / expected return type solve metas!
                         let (_, placeholder) = self.fresh_meta();
                         built_args.push((
-                            Some((arg.clone(), (*param_ty).clone())),
+                            Some((arg.clone(), (**param_ty).clone())),
                             placeholder.clone(),
                         ));
                         cur_ty = body_ty.subst_top(&placeholder);
@@ -1684,17 +1689,17 @@ impl<'a> SynthCtx<'a> {
     ) -> Result<Option<Term>, ObjError> {
         let w = whnf(self.env, expected_ty, WHNF_FUEL)
             .map_err(|e| self.err(format!("whnf failed during proof synthesis: {e}")))?;
-        match w {
+        match &w {
             Term::Eq { ty, lhs, rhs } => {
-                if def_eq_with_locals(self.env, locals, &lhs, &rhs).unwrap_or(false) {
-                    Ok(Some(Term::refl(*ty, *lhs)))
+                if def_eq_with_locals(self.env, locals, lhs, rhs).unwrap_or(false) {
+                    Ok(Some(Term::refl((**ty).clone(), (**lhs).clone())))
                 } else {
                     Ok(None)
                 }
             }
             Term::IsFlat(inner) => {
-                if is_flat_type(self.env, &inner) {
-                    Ok(Some(Term::flat_proof(*inner)))
+                if is_flat_type(self.env, inner) {
+                    Ok(Some(Term::flat_proof((**inner).clone())))
                 } else {
                     Ok(None)
                 }

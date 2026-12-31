@@ -74,6 +74,14 @@ impl UsageVec {
         Self(self.0.iter().zip(&other.0).map(|(&a, &b)| a + b).collect())
     }
 
+    pub fn scale(&self, factor: Usage) -> Self {
+        if factor == Usage::One {
+            self.clone()
+        } else {
+            Self(self.0.iter().map(|&u| factor * u).collect())
+        }
+    }
+
     pub fn pop_last(&mut self) -> Usage {
         self.0.pop().unwrap_or(Usage::Zero)
     }

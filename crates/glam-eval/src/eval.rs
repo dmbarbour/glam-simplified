@@ -2012,14 +2012,14 @@ impl ObjectEvaluator {
         if depth >= MAX_EVAL_DEPTH {
             return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
         }
-        let mut cur_term = callee.clone();
+        let mut cur_term: Cow<'_, Term> = Cow::Borrowed(callee);
 
         loop {
             if args.is_empty() {
                 return self.eval_to_slot(&cur_term, &mut cur_env, res_mult, depth + 1, task_live);
             }
             self.charge_steps(1)?;
-            match cur_term {
+            let next_term: Term = match &*cur_term {
                 Term::Lam {
                     mult,
                     param_ty,
@@ -2027,9 +2027,9 @@ impl ObjectEvaluator {
                 } => {
                     let arg = args.pop_front().unwrap();
                     let rem_lams = args.len();
-                    let eff_mult = if mult == Usage::Zero || self.is_erased_type(&param_ty, 16) {
+                    let eff_mult = if *mult == Usage::Zero || self.is_erased_type(param_ty, 16) {
                         Usage::Zero
-                    } else if mult == Usage::One && runtime_var_uses_at_most_one(&body, 0, rem_lams)
+                    } else if *mult == Usage::One && runtime_var_uses_at_most_one(body, 0, rem_lams)
                     {
                         Usage::One
                     } else {
@@ -2037,19 +2037,23 @@ impl ObjectEvaluator {
                     };
                     let slot = self.force_pending_arg(arg, eff_mult, depth + 1, task_live)?;
                     cur_env.push(slot);
-                    cur_term = *body;
+                    match cur_term {
+                        Cow::Borrowed(Term::Lam { body, .. }) => {
+                            cur_term = Cow::Borrowed(body);
+                            continue;
+                        }
+                        Cow::Owned(_) => (**body).clone(),
+                        _ => unreachable!(),
+                    }
                 }
                 Term::Rec {
-                    mult,
-                    ref arg_ty,
-                    ref body,
-                    ..
+                    mult, arg_ty, body, ..
                 } => {
                     let arg = args.pop_front().unwrap();
                     let rem_lams = args.len();
-                    let eff_mult = if mult == Usage::Zero || self.is_erased_type(arg_ty, 16) {
+                    let eff_mult = if *mult == Usage::Zero || self.is_erased_type(arg_ty, 16) {
                         Usage::Zero
-                    } else if mult == Usage::One && runtime_var_uses_at_most_one(body, 0, rem_lams)
+                    } else if *mult == Usage::One && runtime_var_uses_at_most_one(body, 0, rem_lams)
                     {
                         Usage::One
                     } else {
@@ -2057,13 +2061,19 @@ impl ObjectEvaluator {
                     };
                     let slot = self.force_pending_arg(arg, eff_mult, depth + 1, task_live)?;
                     let rec_self = EnvSlot::SecondClass {
-                        term: cur_term.clone(),
+                        term: cur_term.as_ref().clone(),
                         env: self.snapshot_env(&cur_env)?,
                     };
-                    let next_body = (**body).clone();
                     cur_env.push(rec_self);
                     cur_env.push(slot);
-                    cur_term = next_body;
+                    match cur_term {
+                        Cow::Borrowed(Term::Rec { body, .. }) => {
+                            cur_term = Cow::Borrowed(body);
+                            continue;
+                        }
+                        Cow::Owned(_) => (**body).clone(),
+                        _ => unreachable!(),
+                    }
                 }
                 Term::Let {
                     mult,
@@ -2071,23 +2081,30 @@ impl ObjectEvaluator {
                     val,
                     body,
                 } => {
-                    let slot = if mult == Usage::Zero || self.is_erased_type(&ty, 16) {
+                    let slot = if *mult == Usage::Zero || self.is_erased_type(ty, 16) {
                         EnvSlot::val(Value::Erased)
                     } else {
-                        let eff_mult = if mult == Usage::One
-                            && runtime_var_uses_at_most_one(&body, 0, args.len())
+                        let eff_mult = if *mult == Usage::One
+                            && runtime_var_uses_at_most_one(body, 0, args.len())
                         {
                             Usage::One
                         } else {
                             Usage::Many
                         };
-                        self.eval_to_slot(&val, &mut cur_env, eff_mult, depth + 1, task_live)?
+                        self.eval_to_slot(val, &mut cur_env, eff_mult, depth + 1, task_live)?
                     };
                     cur_env.push(slot);
-                    cur_term = *body;
+                    match cur_term {
+                        Cow::Borrowed(Term::Let { body, .. }) => {
+                            cur_term = Cow::Borrowed(body);
+                            continue;
+                        }
+                        Cow::Owned(_) => (**body).clone(),
+                        _ => unreachable!(),
+                    }
                 }
                 Term::LetPair { pair, body } => {
-                    let pv = self.eval_inner(&pair, &mut cur_env, depth + 1, task_live)?;
+                    let pv = self.eval_inner(pair, &mut cur_env, depth + 1, task_live)?;
                     let (v1, v2) = if matches!(pv, Value::Erased) {
                         (Value::Erased, Value::Erased)
                     } else if let Some(p) = pv.into_pair() {
@@ -2097,21 +2114,34 @@ impl ObjectEvaluator {
                     };
                     cur_env.push(EnvSlot::val(v1));
                     cur_env.push(EnvSlot::val(v2));
-                    cur_term = *body;
+                    match cur_term {
+                        Cow::Borrowed(Term::LetPair { body, .. }) => {
+                            cur_term = Cow::Borrowed(body);
+                            continue;
+                        }
+                        Cow::Owned(_) => (**body).clone(),
+                        _ => unreachable!(),
+                    }
                 }
                 Term::Borrow { target, obs, cont } => {
-                    let target_val =
-                        self.eval_inner(&target, &mut cur_env, depth + 1, task_live)?;
-                    let obs_val = if self.is_erased_proof_term(&obs, 8) {
+                    let target_val = self.eval_inner(target, &mut cur_env, depth + 1, task_live)?;
+                    let obs_val = if self.is_erased_proof_term(obs, 8) {
                         Value::Erased
                     } else {
                         let mut obs_env = self.extend_env_metered(&cur_env, 1)?;
                         obs_env.push(EnvSlot::val(target_val.clone()));
-                        self.eval_inner(&obs, &mut obs_env, depth + 1, task_live)?
+                        self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?
                     };
                     cur_env.push(EnvSlot::val(target_val));
                     cur_env.push(EnvSlot::val(obs_val));
-                    cur_term = *cont;
+                    match cur_term {
+                        Cow::Borrowed(Term::Borrow { cont, .. }) => {
+                            cur_term = Cow::Borrowed(cont);
+                            continue;
+                        }
+                        Cow::Owned(_) => (**cont).clone(),
+                        _ => unreachable!(),
+                    }
                 }
                 Term::If {
                     cond,
@@ -2119,36 +2149,52 @@ impl ObjectEvaluator {
                     else_br,
                 } => {
                     let Value::Bool(b) =
-                        self.eval_inner(&cond, &mut cur_env, depth + 1, task_live)?
+                        self.eval_inner(cond, &mut cur_env, depth + 1, task_live)?
                     else {
                         return Err(EvalError::TypeError("If expected Bool".into()));
                     };
-                    cur_term = if b { *then_br } else { *else_br };
+                    match cur_term {
+                        Cow::Borrowed(Term::If {
+                            then_br, else_br, ..
+                        }) => {
+                            cur_term = Cow::Borrowed(if b { then_br } else { else_br });
+                            continue;
+                        }
+                        Cow::Owned(_) => if b { &**then_br } else { &**else_br }.clone(),
+                        _ => unreachable!(),
+                    }
                 }
                 Term::Match {
                     scrutinee, arms, ..
                 } => {
                     let Some((_, ctor_idx, fields)) = self
-                        .eval_inner(&scrutinee, &mut cur_env, depth + 1, task_live)?
+                        .eval_inner(scrutinee, &mut cur_env, depth + 1, task_live)?
                         .into_data()
                     else {
                         return Err(EvalError::TypeError("Match expected inductive Data".into()));
                     };
-                    let arm = arms
-                        .into_iter()
-                        .find(|a| a.ctor_idx == ctor_idx)
+                    let arm_idx = arms
+                        .iter()
+                        .position(|a| a.ctor_idx == ctor_idx)
                         .ok_or_else(|| {
                             EvalError::TypeError(format!("missing arm for ctor {ctor_idx}"))
                         })?;
                     cur_env.extend(fields.into_iter().map(EnvSlot::val));
-                    cur_term = arm.body;
+                    match cur_term {
+                        Cow::Borrowed(Term::Match { arms, .. }) => {
+                            cur_term = Cow::Borrowed(&arms[arm_idx].body);
+                            continue;
+                        }
+                        Cow::Owned(_) => arms[arm_idx].body.clone(),
+                        _ => unreachable!(),
+                    }
                 }
                 Term::Var(vidx) => {
-                    let pos = db_pos(cur_env.len(), vidx)?;
+                    let pos = db_pos(cur_env.len(), *vidx)?;
                     match cur_env[pos].clone() {
                         EnvSlot::SecondClass { term, env } => {
-                            cur_term = term;
                             cur_env = self.clone_env_metered(&env)?;
+                            term
                         }
                         EnvSlot::PartialBuiltin { name, args: prev } => {
                             let mut combined: VecDeque<PendingArg> = prev.into();
@@ -2174,29 +2220,30 @@ impl ObjectEvaluator {
                     }
                 }
                 Term::Global(name) => {
-                    if builtin_spec(&name).is_some() {
+                    if builtin_spec(name).is_some() {
                         return self.eval_builtin_pending_to_slot(
-                            &name,
+                            name,
                             args,
                             res_mult,
                             depth + 1,
                             task_live,
                         );
                     }
-                    if self.is_erased_proof_term(&Term::Global(name.clone()), 8) {
+                    if self.is_erased_proof_term(&cur_term, 8) {
                         return Ok(EnvSlot::val(Value::Erased));
                     }
-                    cur_term = self.resolve_global_eval_term(&name)?;
+                    let resolved = self.resolve_global_eval_term(name)?;
                     cur_env.clear();
+                    resolved
                 }
                 Term::App { .. } => {
                     // Prepend inner args unevaluated onto the front of `args` — ZERO eager eval
                     // of `0`-erased arguments (`R2-S3-04`)!
                     let mut inner_args: Vec<Term> = Vec::new();
-                    let mut inner_head = cur_term;
+                    let mut inner_head: &Term = &cur_term;
                     while let Term::App { fun, arg } = inner_head {
-                        inner_args.push(*arg);
-                        inner_head = *fun;
+                        inner_args.push((**arg).clone());
+                        inner_head = fun;
                     }
                     let snap = self.snapshot_env(&cur_env)?;
                     for ia in inner_args {
@@ -2205,7 +2252,7 @@ impl ObjectEvaluator {
                             env: Arc::clone(&snap),
                         });
                     }
-                    cur_term = inner_head;
+                    inner_head.clone()
                 }
                 Term::Proj { .. } | Term::Force(_) => {
                     // Applied erased proof-function stored in a Record or LazyVal (`R6-S3-07`)!
@@ -2224,7 +2271,8 @@ impl ObjectEvaluator {
                         other
                     )));
                 }
-            }
+            };
+            cur_term = Cow::Owned(next_term);
         }
     }
 
@@ -3251,11 +3299,11 @@ impl ObjectEvaluator {
                                     mult,
                                     param_ty,
                                     body_ty,
-                                } = cur
+                                } = &cur
                                 {
                                     *slot =
-                                        mult == Usage::Zero || self.is_erased_type(&param_ty, 16);
-                                    cur = self.unfold_type_head(&body_ty, 16).into_owned();
+                                        *mult == Usage::Zero || self.is_erased_type(param_ty, 16);
+                                    cur = self.unfold_type_head(body_ty, 16).into_owned();
                                 } else {
                                     break;
                                 }

@@ -4340,4 +4340,496 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r7_s1_qtt_mode_prop_tryalt_borrow_flat_stack_and_whnf_dos() {
+        let mut env = Env::new();
+        env.register_inductive_with_mode(
+            "UniqBuf",
+            vec![],
+            vec![CtorDecl {
+                name: "MkBuf".into(),
+                fields: vec![],
+            }],
+            ResourceMode::UNIQUE,
+        )
+        .unwrap();
+        env.register_inductive_with_mode(
+            "LinOb",
+            vec![],
+            vec![CtorDecl {
+                name: "MkOb".into(),
+                fields: vec![],
+            }],
+            ResourceMode::LINEAR,
+        )
+        .unwrap();
+        let uniq_ty = Term::DataTy {
+            name: "UniqBuf".into(),
+            args: vec![],
+        };
+        let lin_ty = Term::DataTy {
+            name: "LinOb".into(),
+            args: vec![],
+        };
+        let mk_buf = Term::Ctor {
+            data_name: "UniqBuf".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![],
+        };
+        env.insert_opaque(
+            "discharge_ob",
+            Term::arrow(Usage::One, lin_ty.clone(), Term::u64_ty()),
+        );
+        let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+        let refl_tt = Term::refl(Term::BoolTy, Term::BoolVal(true));
+        let prop_fn_ty = Term::arrow(Usage::Many, Term::UnitTy, eq_tt.clone());
+
+        // ------------------------------------------------------------------
+        // R7-S1-01: `let (ω f = ...)` / `App` MUST check `val` at `Usage::One`
+        //           and scale outer usage vector by `Usage::Many` — NEVER collapse
+        //           internal `Usage::One` binders to `Usage::Many`!
+        // ------------------------------------------------------------------
+        {
+            // (a) Silent drop of :unique inside `let (ω f = λ(1 x) => ())`
+            let drop_uniq = Term::let_in(
+                Usage::Many,
+                Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
+                Term::lam(Usage::One, uniq_ty.clone(), Term::UnitVal),
+                Term::Var(0),
+            );
+            assert!(
+                check(
+                    &env,
+                    &drop_uniq,
+                    &Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy)
+                )
+                .is_err(),
+                "R7-S1-01a: let (ω f = λ(1 x : UniqBuf) => ()) MUST NOT silently drop UniqBuf"
+            );
+
+            // (b) Duplication/aliasing of :unique inside `let (ω dup = λ(1 x) => (x, x))`
+            let pair_ty = Term::sigma(Usage::One, uniq_ty.clone(), uniq_ty.shift(1, 0));
+            let dup_uniq = Term::let_in(
+                Usage::Many,
+                Term::arrow(Usage::One, uniq_ty.clone(), pair_ty.clone()),
+                Term::lam(
+                    Usage::One,
+                    uniq_ty.clone(),
+                    Term::pair(Usage::One, Term::Var(0), Term::Var(0), pair_ty.shift(1, 0)),
+                ),
+                Term::Var(0),
+            );
+            assert!(
+                check(
+                    &env,
+                    &dup_uniq,
+                    &Term::arrow(Usage::One, uniq_ty.clone(), pair_ty)
+                )
+                .is_err(),
+                "R7-S1-01b: let (ω dup = λ(1 x : UniqBuf) => (x, x)) MUST NOT clone UniqBuf"
+            );
+
+            // (c) Capturing an outer `1`-linear var inside an `ω`-bound closure MUST still fail!
+            let capture_outer_lin = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::let_in(
+                    Usage::Many,
+                    Term::arrow(Usage::Many, Term::UnitTy, Term::u64_ty()),
+                    Term::lam(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("discharge_ob".into()), Term::Var(1)),
+                    ),
+                    Term::app(Term::Var(0), Term::UnitVal),
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &capture_outer_lin,
+                    &Term::arrow(Usage::One, lin_ty.clone(), Term::u64_ty())
+                )
+                .is_err(),
+                "R7-S1-01c: ω-bound closure capturing outer Usage::One LinOb must fail outer scaling"
+            );
+
+            // (d) Valid `let (ω id = λ(1 x : UniqBuf) => x) in id` MUST STILL PASS!
+            let valid_id = Term::let_in(
+                Usage::Many,
+                Term::arrow(Usage::One, uniq_ty.clone(), uniq_ty.clone()),
+                Term::lam(Usage::One, uniq_ty.clone(), Term::Var(0)),
+                Term::Var(0),
+            );
+            check(
+                &env,
+                &valid_id,
+                &Term::arrow(Usage::One, uniq_ty.clone(), uniq_ty.clone()),
+            )
+            .expect("R7-S1-01d: valid ω-bound linear identity function must pass");
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S1-02: Missing `forbid_prop_runtime_capture` in `App`, `Borrow.target`,
+        //           and `LetPair.pair` MUST reject discharging `LinOb` inside `Prop`!
+        // ------------------------------------------------------------------
+        {
+            let discharge_into_refl = Term::let_in(
+                Usage::Many,
+                Term::u64_ty(),
+                Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                refl_tt.clone(),
+            );
+            let fn_ty = Term::arrow(Usage::One, lin_ty.clone(), Term::UnitTy);
+
+            // (a) Via Term::App
+            let via_app = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::app(
+                    Term::lam(Usage::Many, eq_tt.clone(), Term::UnitVal),
+                    discharge_into_refl.clone(),
+                ),
+            );
+            assert!(
+                check(&env, &via_app, &fn_ty).is_err(),
+                "R7-S1-02a: App with Prop-sorted arg discharging LinOb must be rejected"
+            );
+
+            // (b) Via Term::Borrow (target)
+            let via_borrow = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::borrow(discharge_into_refl, Term::UnitVal, Term::UnitVal),
+            );
+            assert!(
+                check(&env, &via_borrow, &fn_ty).is_err(),
+                "R7-S1-02b: Borrow with Prop-sorted target discharging LinOb must be rejected"
+            );
+
+            // (c) Via Term::LetPair (pair of sort Prop: Sigma(Many, eq_tt, eq_tt))
+            let sig_pp = Term::sigma(Usage::Many, eq_tt.clone(), eq_tt.clone());
+            let via_letpair = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::let_pair(
+                    Term::let_in(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                        Term::pair(
+                            Usage::Many,
+                            refl_tt.clone(),
+                            refl_tt.clone(),
+                            sig_pp.clone(),
+                        ),
+                    ),
+                    Term::UnitVal,
+                ),
+            );
+            assert!(
+                check(&env, &via_letpair, &fn_ty).is_err(),
+                "R7-S1-02c: LetPair on Prop-sorted Sigma discharging LinOb must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S1-03: `Term::TryAlt` MUST verify `snd_ty[false/0]` is droppable
+        //           (rejecting `(false, UniqBuf)` while allowing dependent `(false, ())`)!
+        // ------------------------------------------------------------------
+        {
+            let sig_uniq = Term::sigma(Usage::Many, Term::BoolTy, uniq_ty.clone());
+            let leak_uniq = Term::try_alt(
+                Term::pair(
+                    Usage::Many,
+                    Term::BoolVal(false),
+                    mk_buf.clone(),
+                    sig_uniq.clone(),
+                ),
+                Term::pair(Usage::Many, Term::BoolVal(true), mk_buf.clone(), sig_uniq),
+            );
+            assert!(
+                infer_closed(&env, &leak_uniq).is_err(),
+                "R7-S1-03a: TryAlt with non-droppable UniqBuf failure payload must be rejected"
+            );
+
+            // Dependent `Σ(ω ok : Bool, If(ok, UniqBuf, Unit))`: failure payload is `Unit` (droppable!) -> OK!
+            let dep_sig = Term::sigma(
+                Usage::Many,
+                Term::BoolTy,
+                Term::If {
+                    cond: Term::Var(0).into(),
+                    then_br: uniq_ty.clone().into(),
+                    else_br: Term::UnitTy.into(),
+                },
+            );
+            let ok_dep = Term::try_alt(
+                Term::pair(
+                    Usage::Many,
+                    Term::BoolVal(false),
+                    Term::UnitVal,
+                    dep_sig.clone(),
+                ),
+                Term::pair(Usage::Many, Term::BoolVal(true), mk_buf, dep_sig),
+            );
+            assert!(
+                infer_closed(&env, &ok_dep).is_ok(),
+                "R7-S1-03b: dependent TryAlt whose failure payload reduces to Unit must pass"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S1-04: `app_allows_substructural_arg` MUST NOT run `whnf` on
+        //           value-level curried `Term::App` (regression from 4524109)!
+        // ------------------------------------------------------------------
+        {
+            let mut nenv = Env::new();
+            let nat = Term::DataTy {
+                name: "Nat".into(),
+                args: vec![],
+            };
+            nenv.register_inductive(
+                "Nat",
+                vec![],
+                vec![
+                    CtorDecl {
+                        name: "Z".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "S".into(),
+                        fields: vec![(Usage::Many, nat.clone())],
+                    },
+                ],
+            )
+            .unwrap();
+            let z = Term::Ctor {
+                data_name: "Nat".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            };
+            let s = |x: Term| Term::Ctor {
+                data_name: "Nat".into(),
+                ctor_idx: 1,
+                type_args: vec![],
+                fields: vec![x],
+            };
+            let double_body = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: nat.clone().into(),
+                ret_ty: nat.clone().into(),
+                body: Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: nat.clone().into(),
+                    arms: vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 0,
+                            body: z.clone(),
+                        },
+                        MatchArm {
+                            ctor_idx: 1,
+                            field_count: 1,
+                            body: s(s(Term::app(Term::Var(2), Term::Var(0)))),
+                        },
+                    ],
+                }
+                .into(),
+            };
+            nenv.insert_transparent(
+                "double",
+                Term::arrow(Usage::Many, nat.clone(), nat.clone()),
+                double_body,
+            );
+            let add_body = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: nat.clone().into(),
+                ret_ty: Term::arrow(Usage::Many, nat.clone(), nat.clone()).into(),
+                body: Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: Term::arrow(Usage::Many, nat.clone(), nat.clone()).into(),
+                    arms: vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 0,
+                            body: Term::lam(Usage::Many, nat.clone(), Term::Var(0)),
+                        },
+                        MatchArm {
+                            ctor_idx: 1,
+                            field_count: 1,
+                            body: Term::lam(
+                                Usage::Many,
+                                nat.clone(),
+                                s(Term::app(
+                                    Term::app(Term::Var(3), Term::Var(1)),
+                                    Term::Var(0),
+                                )),
+                            ),
+                        },
+                    ],
+                }
+                .into(),
+            };
+            nenv.insert_transparent(
+                "add",
+                Term::arrow(
+                    Usage::Many,
+                    nat.clone(),
+                    Term::arrow(Usage::Many, nat.clone(), nat.clone()),
+                ),
+                add_body,
+            );
+            let mut pow2_13 = s(z.clone());
+            for _ in 0..13 {
+                pow2_13 = Term::app(Term::Global("double".into()), pow2_13);
+            }
+            let curried_add = Term::app(Term::app(Term::Global("add".into()), pow2_13), z);
+            assert_eq!(
+                infer_closed(&nenv, &curried_add).expect(
+                    "R7-S1-04: value-level curried App(App(add, double^13(1)), 0) must NOT unfold in typechecker"
+                ),
+                nat
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S1-05: `Term::Borrow` (`target` & `obs`) MUST run `check_val_type_level`
+        //           so `BorrowTy`/`Pi`/substructural types cannot be smuggled into records!
+        // ------------------------------------------------------------------
+        {
+            let smuggle_target = Term::borrow(
+                Term::borrow_ty(uniq_ty.clone()),
+                Term::UnitVal,
+                Term::RecordVal(vec![("t".into(), Term::Var(1))]),
+            );
+            assert!(
+                infer_closed(&env, &smuggle_target).is_err(),
+                "R7-S1-05a: Borrow target smuggling BorrowTy into RecordVal must be rejected"
+            );
+            let smuggle_obs = Term::borrow(
+                Term::UnitVal,
+                Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty()),
+                Term::RecordVal(vec![("t".into(), Term::Var(0))]),
+            );
+            assert!(
+                infer_closed(&env, &smuggle_obs).is_err(),
+                "R7-S1-05b: Borrow obs smuggling Pi type into RecordVal must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S1-06: `is_flat_in_ctx` MUST reject `Prop`-sorted `Sigma`/`LazyTy`/
+        //           `ArrayTy`/existential `Var` containing `Pi`!
+        // ------------------------------------------------------------------
+        {
+            let s1 = Term::RecordTy(vec![(
+                "p".into(),
+                Term::sigma(Usage::Many, eq_tt.clone(), prop_fn_ty.clone()),
+            )]);
+            let s2 = Term::RecordTy(vec![("p".into(), Term::lazy_ty(prop_fn_ty.clone()))]);
+            let s3 = Term::RecordTy(vec![(
+                "p".into(),
+                Term::array_ty(Term::u64_val(1), prop_fn_ty),
+            )]);
+            let s4 = Term::sigma(Usage::Zero, Term::Prop, Term::Var(0));
+            for (lbl, bad) in [("Sigma", s1), ("LazyTy", s2), ("ArrayTy", s3), ("Var", s4)] {
+                assert!(
+                    infer_closed(&env, &Term::flat_proof(bad)).is_err(),
+                    "R7-S1-06 ({lbl}): Prop-wrapped closure/thunk/abstract Var must NOT pass FlatProof"
+                );
+            }
+            // Genuine flat `Eq` refinement (e.g. `RangeU8`) MUST still pass `FlatProof`!
+            let ok_flat = Term::sigma(Usage::Many, Term::u8_ty(), eq_tt);
+            assert!(
+                infer_closed(&env, &Term::flat_proof(ok_flat)).is_ok(),
+                "R7-S1-06 (ok): Sigma(U8, Eq) must remain IsFlat"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S1-07: Deep `Term::Let` spines (7,000) & deep `Term::Force` (25,000)
+        //           MUST NOT stack-overflow `PartialEq`, `Drop`, `def_eq`, or `whnf`!
+        // ------------------------------------------------------------------
+        {
+            let h = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut e = Term::UnitVal;
+                    for _ in 0..7_000 {
+                        e = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, e);
+                    }
+                    assert!(def_eq_with_locals(&Env::new(), &[], &e, &e).unwrap());
+                    drop(e);
+
+                    let mut f = Term::UnitVal;
+                    for _ in 0..25_000 {
+                        f = Term::force(f);
+                    }
+                    assert_eq!(f, f);
+                    assert!(matches!(
+                        whnf(&Env::new(), &f, 4096),
+                        Err(KernelError::ReductionFuelExhausted)
+                    ));
+                    drop(f);
+                })
+                .unwrap();
+            h.join()
+                .expect("R7-S1-07: deep Let/Force PartialEq, Drop, def_eq, and whnf must not overflow 2 MiB stack");
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S1-08: Repeated `whnf` on a 1 MiB `BytesConcat` alias inside a
+        //           `Let` chain MUST charge `INFER_STEPS` and fail closed quickly!
+        // ------------------------------------------------------------------
+        {
+            let mut senv = Env::new();
+            let mut slow = Term::If {
+                cond: Term::prim(
+                    PrimOp::IntEq(IntKind::U64),
+                    vec![
+                        Term::prim(PrimOp::BytesLen, vec![Term::Var(0)]),
+                        Term::u64_val(0),
+                    ],
+                )
+                .into(),
+                then_br: Term::UnitTy.into(),
+                else_br: Term::UnitTy.into(),
+            };
+            for _ in 0..20 {
+                slow = Term::let_in(
+                    Usage::Many,
+                    Term::BytesTy,
+                    Term::prim(PrimOp::BytesConcat, vec![Term::Var(0), Term::Var(0)]),
+                    slow,
+                );
+            }
+            slow = Term::let_in(Usage::Many, Term::BytesTy, Term::BytesVal(vec![0u8]), slow);
+            check(&senv, &slow, &Term::Type(0)).expect("slow alias itself checks cleanly");
+            senv.insert_transparent("slow", Term::Type(0), slow);
+
+            let mut chain = Term::UnitVal;
+            for _ in 0..200 {
+                chain = Term::let_in(
+                    Usage::Many,
+                    Term::Global("slow".into()),
+                    Term::UnitVal,
+                    chain,
+                );
+            }
+            let t0 = std::time::Instant::now();
+            let res = infer_closed(&senv, &chain);
+            assert!(
+                matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                "R7-S1-08: repeated 1 MiB whnf in Let chain must exhaust INFER_STEPS, got {res:?}"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 2_000,
+                "R7-S1-08: whnf DoS should abort rapidly, took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }

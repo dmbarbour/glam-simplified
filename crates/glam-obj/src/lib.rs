@@ -259,22 +259,22 @@ mod tests {
         let Term::App {
             fun: outer_f,
             arg: outer_arg,
-        } = reduced
+        } = &reduced
         else {
             panic!("expected wrap_taint application, got {reduced:?}");
         };
-        assert_eq!(*outer_f, Term::Global("wrap_taint".into()));
-        let inner_reduced = whnf(&env, &outer_arg, 256).expect("inner whnf");
+        assert_eq!(**outer_f, Term::Global("wrap_taint".into()));
+        let inner_reduced = whnf(&env, outer_arg, 256).expect("inner whnf");
         let Term::App {
             fun: inner_f,
             arg: inner_arg,
-        } = inner_reduced
+        } = &inner_reduced
         else {
             panic!("expected wrap_cycles application, got {inner_reduced:?}");
         };
-        assert_eq!(*inner_f, Term::Global("wrap_cycles".into()));
+        assert_eq!(**inner_f, Term::Global("wrap_cycles".into()));
         assert_eq!(
-            whnf(&env, &inner_arg, 256).expect("leaf whnf"),
+            whnf(&env, inner_arg, 256).expect("leaf whnf"),
             Term::u64_val(7)
         );
 
