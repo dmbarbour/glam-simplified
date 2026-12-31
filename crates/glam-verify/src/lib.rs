@@ -1593,7 +1593,7 @@ mod tests {
                 b.emit_li(reg::A0, 99);
                 b.emit_relax_beqz(reg::A1, &ref_l);
                 b.emit_li(reg::A0, 42);
-                b.define_raw_label_and_publish(ref_l.id, "bypass");
+                b.define_raw_label_and_publish(ref_l.id(), "bypass");
             });
             assert!(
                 mid_result.is_err(),
@@ -1748,6 +1748,319 @@ mod tests {
             assert!(
                 parse_vc_spec(&src).is_err(),
                 "R3-S4-07: deeply nested vc_sexpr (depth={depth}) must fail closed without stack overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_r4_s4_hoare_splice_rawlabel_lrat_and_vcvalue_dag() {
+        use crate::hoare::reg;
+        use glam_eval::{LabelId, Value};
+        use std::collections::BTreeMap;
+
+        let solver = BuiltInSymbolicSolver;
+
+        // ------------------------------------------------------------------
+        // R4-S4-01: `concat_verified` param_capture VC MUST be unconditional
+        // (`assumptions = vec![]`), immune to dead-fallthrough `ex_falso`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let (ref_target, def_target) = split_typed_label_with_contract(
+                LabelId::new(42, 1),
+                LabelContract {
+                    expected_regs: BTreeMap::new(),
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::eq(
+                        SymExpr::Param("f#1_ret".into()),
+                        SymExpr::Const(0),
+                    )],
+                },
+            );
+            let (ref_exit, def_exit) = split_typed_label(LabelId::new(42, 2), None, vec![]);
+
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            pro.emit_opaque_call("f", 16);
+            pro.emit_relax_beqz(reg::A0, &ref_target);
+            pro.emit_li(reg::T0, 0);
+            pro.emit_relax_beqz(reg::T0, &ref_exit); // dead fallthrough (`0 != 0`)
+            let pro_frag = pro.finish();
+
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            body.emit_ret();
+            body.define_label(def_target);
+            body.add_vc("forged_false", Pred::False);
+            body.define_label(def_exit);
+            body.emit_ret();
+            let body_frag = body.finish();
+
+            let mut bindings = BTreeMap::new();
+            bindings.insert("f#1_ret".into(), SymExpr::Const(1));
+            let spliced = concat_verified(pro_frag, body_frag, &bindings);
+            let cap_vc = spliced
+                .vcs
+                .iter()
+                .map(|(_, vc)| vc)
+                .find(|vc| vc.name == "hoare_splice_param_capture_f#1_ret")
+                .expect("R4-S4-01: param_capture VC must be emitted");
+            assert!(
+                cap_vc.assumptions.is_empty(),
+                "R4-S4-01: param_capture VC must be unconditional (empty assumptions)"
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R4-S4-01: dead-fallthrough ex_falso MUST NOT discharge param_capture VC"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-02: Jumping to a `define_raw_label_and_publish` entry label
+        // (backward or cross-fragment) MUST fail verification!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let entry_id = LabelId::new(101, 0);
+            let (ref_entry, _def_entry) = split_typed_label(entry_id, None, vec![]);
+            let (ref_loop, def_loop) = split_typed_label(LabelId::new(101, 1), None, vec![]);
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::eq(
+                SymExpr::InitReg(reg::A0),
+                SymExpr::Const(0),
+            )]));
+            b.define_raw_label_and_publish(entry_id, "entry");
+            b.emit_relax_beqz(reg::A0, &ref_loop);
+            let a0 = b.state().reg(reg::A0);
+            b.add_vc(
+                "reachable_absurd",
+                Pred::eq(a0.clone(), SymExpr::bv_add(a0, SymExpr::Const(1))),
+            );
+            b.define_label(def_loop);
+            b.emit_li(reg::A0, 1);
+            b.emit_relax_j(&ref_entry);
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R4-S4-02: backward jump to raw published entry label must fail verification"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-03: LRAT `ClauseDb::insert` MUST preserve dense/sparse disjointness
+        // after deletions when `max_dense_grow < id < dense.len()`!
+        // ------------------------------------------------------------------
+        {
+            let cnf = CnfFormula {
+                num_vars: 1,
+                clauses: vec![vec![1], vec![-1]],
+            };
+            let proof_txt = "\
+4098 1 -1 0 0
+4102 1 -1 0 0
+4102 d 4098 4102 0
+4101 1 0 1 0
+4103 0 4101 2 0
+";
+            let lrat = LratProof::parse_ascii(proof_txt).expect("parse R4-S4-03 proof");
+            verify_lrat(&cnf, &lrat)
+                .expect("R4-S4-03: valid LRAT proof inserting id in (max_dense_grow, dense.len()) must verify");
+
+            // Duplicate active clause ID at 4101 MUST be rejected!
+            let dup_txt = "\
+4098 1 -1 0 0
+4102 1 -1 0 0
+4102 d 4098 4102 0
+4101 1 0 1 0
+4101 1 0 1 0
+4103 0 4101 2 0
+";
+            let dup_lrat = LratProof::parse_ascii(dup_txt).expect("parse dup proof");
+            assert!(
+                verify_lrat(&cnf, &dup_lrat).is_err(),
+                "R4-S4-03: duplicate active clause ID 4101 must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-04: Mid-fragment `require_entry_*` panics (`!self.emitted`), AND
+        // `concat_verified` checks custom `entry_state.regs` & `body_entry_mem` stores!
+        // ------------------------------------------------------------------
+        {
+            let mid_req = std::panic::catch_unwind(|| {
+                let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                    SymExpr::InitReg(reg::SP),
+                    16,
+                )]));
+                b.emit_sd(reg::ZERO, reg::SP, 0);
+                b.require_entry_stack_slot(SymExpr::InitReg(reg::SP), SymExpr::Const(1));
+            });
+            assert!(
+                mid_req.is_err(),
+                "R4-S4-04a: mid-fragment require_entry_stack_slot must panic"
+            );
+
+            let mut cache = VerifyCache::new();
+            let mut body_entry = SymState::entry(vec![]);
+            body_entry.set_reg(reg::A0, SymExpr::Const(0));
+            let mut body = VerifiedFragBuilder::new(body_entry);
+            let (ref_skip, def_skip) = split_typed_label(LabelId::new(102, 1), None, vec![]);
+            body.emit_relax_beqz(reg::A0, &ref_skip);
+            body.add_vc("forged_false", Pred::False);
+            body.define_label(def_skip);
+            body.emit_ret();
+            let spliced = concat_verified(
+                VerifiedFragBuilder::new(SymState::entry(vec![])).finish(),
+                body.finish(),
+                &BTreeMap::new(),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R4-S4-04b: concat_verified must check custom body entry_state.regs"
+            );
+
+            // Custom body entry_state.stack_mem store must also be checked!
+            let mut body_mem_entry = SymState::entry(vec![]);
+            body_mem_entry.store_stack(SymExpr::InitReg(reg::SP), SymExpr::Const(0));
+            let mut body_m = VerifiedFragBuilder::new(body_mem_entry);
+            body_m.emit_ret();
+            let spliced_m = concat_verified(
+                VerifiedFragBuilder::new(SymState::entry(vec![])).finish(),
+                body_m.finish(),
+                &BTreeMap::new(),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced_m.vcs).is_err(),
+                "R4-S4-04c: concat_verified must check body entry_state.stack_mem stores"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-05: Distinct `emit_opaque_call("f")` across `concat_verified`
+        // MUST NOT collide on `f#1_ret` to prove `f()_1 == f()_2`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut contract_regs = BTreeMap::new();
+            contract_regs.insert(reg::S0, SymExpr::Param("f#1_ret".into()));
+            contract_regs.insert(reg::SP, SymExpr::InitReg(reg::SP));
+            let (ref_l, def_l) = split_typed_label_with_contract(
+                LabelId::new(103, 1),
+                LabelContract {
+                    expected_regs: contract_regs,
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::aligned(SymExpr::InitReg(reg::SP), 16)],
+                },
+            );
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            pro.emit_opaque_call("f", 16);
+            pro.emit_mv(reg::S0, reg::A0);
+            pro.emit_li(reg::T0, 0);
+            pro.emit_relax_beqz(reg::T0, &ref_l);
+            let pro_frag = pro.finish();
+
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            body.emit_ret();
+            body.define_label(def_l);
+            body.emit_opaque_call("f", 16);
+            body.add_vc(
+                "two_calls_equal",
+                Pred::eq(body.state().reg(reg::A0), body.state().reg(reg::S0)),
+            );
+            body.emit_ret();
+            let spliced = concat_verified(pro_frag, body.finish(), &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R4-S4-05: two distinct opaque calls to f() MUST NOT equate via colliding f#1_ret"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-06: Duplicate `LabelId` with mismatching `LabelContract` MUST fail!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let lid = LabelId::new(107, 1);
+            let (ref_empty, _) = split_typed_label_with_contract(lid, LabelContract::default());
+            let (_, def_false) = split_typed_label_with_contract(
+                lid,
+                LabelContract {
+                    expected_regs: BTreeMap::new(),
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::False],
+                },
+            );
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            b.emit_relax_j(&ref_empty);
+            b.define_label(def_false);
+            b.add_vc("forged_false", Pred::False);
+            b.emit_ret();
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R4-S4-06: spoofing LabelId with mismatched LabelContract must fail verification"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-07: `emit_opaque_call` MUST NOT retain caller-frame spill slots
+        // when `InitReg(SP)` escapes via argument registers `a0..=a7` or memory!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_mv(reg::A0, reg::SP); // passes pointer to [sp+0] to callee!
+            b.emit_opaque_call("fn_zero_ptr", 16);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R4-S4-07: escaping stack pointer in a0 must havoc caller spill slots"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-08: `vc_value::decode_expr` MUST reject O(2^N) Arc-DAG bomb!
+        // ------------------------------------------------------------------
+        {
+            let mut e = Value::data("Expr", 10, vec![Value::str("x")]); // Sym("x")
+            for _ in 0..32 {
+                e = Value::data("Expr", 5, vec![e.clone(), e]); // Mul(e, e), depth=32, 2^33-1 nodes
+            }
+            let t0 = std::time::Instant::now();
+            assert!(
+                decode_expr(&e).is_err(),
+                "R4-S4-08: depth-32 2^33-node Arc-DAG must fail closed under MAX_DECODE_NODES"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R4-S4-08: DAG budget check should reject quickly, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S4-Low3: `eval_expr_concrete` must NOT collide `Sym("sym:x")` with `sym:x`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = BTreeMap::new();
+            env.insert("sym:x".to_string(), 999u64);
+            assert_eq!(
+                eval_expr_concrete(&SymExpr::Sym("sym:x".into()), &env, &BTreeMap::new()),
+                0,
+                "R4-S4-Low3: Sym(\"sym:x\") must look up only \"sym:sym:x\", not fallback to \"sym:x\""
             );
         }
     }

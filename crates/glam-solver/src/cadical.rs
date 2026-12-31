@@ -236,9 +236,18 @@ impl SatDiscoveryBackend for CaDiCaLSatBackend {
 /// typically shrinking proof certificates by 5x-20x and speeding up offline LRAT verification.
 /// If any RAT step (negative hint) is present, returns the proof unmodified to preserve RAT coverage.
 fn trim_rup_lrat(num_orig: u64, steps: Vec<LratStep>) -> LratProof {
-    let has_rat = steps
-        .iter()
-        .any(|s| matches!(s, LratStep::Add { hints, .. } if hints.iter().any(|&h| h < 0)));
+    let is_tautology =
+        |lits: &[i32]| -> bool { lits.iter().any(|&l| l != i32::MIN && lits.contains(&-l)) };
+    // Preserve deletion steps when ANY RAT step is present (including zero-neg-hint pure-literal
+    // RAT steps with empty hints on a non-tautological clause, `R4-S4-Low1`).
+    let has_rat = steps.iter().any(|s| {
+        matches!(
+            s,
+            LratStep::Add { lits, hints, .. }
+                if hints.iter().any(|&h| h < 0)
+                    || (hints.is_empty() && !lits.is_empty() && !is_tautology(lits))
+        )
+    });
     if has_rat {
         return LratProof { steps };
     }
