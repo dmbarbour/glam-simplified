@@ -5566,4 +5566,392 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r11_s1_typehas_ctx_validate_borrow_metering_and_depth() {
+        // ------------------------------------------------------------------
+        // R11-S1-01 (CRITICAL): `TypeWalk::type_has` MUST shift `self.ctx`
+        // under `LetPair`, `Match`, `Rec`/`Lam`, and `Borrow` (failing closed
+        // if binder types cannot be inferred), rejecting first-class runtime
+        // function escapes into `RecordVal`!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let sig_ty = Term::sigma(Usage::Zero, Term::Type(0), Term::UnitTy);
+            let t_ty = Term::let_pair(
+                Term::Var(1),
+                Term::pi(Usage::Many, Term::UnitTy, Term::Var(2)),
+            );
+            let fn_term = Term::lam(
+                Usage::Many,
+                sig_ty.clone(),
+                Term::lam(
+                    Usage::Zero,
+                    Term::Prop,
+                    Term::lam(
+                        Usage::One,
+                        t_ty,
+                        Term::RecordVal(vec![("f".into(), Term::Var(0))]),
+                    ),
+                ),
+            );
+            let arg0 = Term::pair(Usage::Zero, Term::UnitTy, Term::UnitVal, sig_ty);
+            let arg1 = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            let arg2 = Term::lam(Usage::Many, Term::UnitTy, Term::UnitVal);
+            let exploit = Term::app(Term::app(Term::app(fn_term, arg0), arg1), arg2);
+            assert!(
+                infer_closed(&env, &exploit).is_err(),
+                "R11-S1-01: unshifted LetPair in type_has MUST NOT allow first-class runtime closure in RecordVal"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S1-02 (HIGH): `validate_data_ty` MUST preserve local `ctx` for
+        // `Prop`-sorted `Pi` under binders AND `validate_nested_data_tys` MUST
+        // traverse `Term::Borrow`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "BoxP",
+                vec![(Usage::Zero, Term::Prop)],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::One, Term::Var(0))],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let p_to_p = Term::pi(Usage::Zero, Term::Prop, Term::Prop);
+            let body_fn = Term::lam(
+                Usage::Zero,
+                p_to_p,
+                Term::pi(
+                    Usage::Zero,
+                    Term::Prop,
+                    Term::DataTy {
+                        name: "BoxP".into(),
+                        args: vec![Term::app(Term::Var(1), Term::Var(0))],
+                    },
+                ),
+            );
+            let arg_fn = Term::lam(
+                Usage::Zero,
+                Term::Prop,
+                Term::pi(Usage::Many, Term::UnitTy, Term::Var(1)),
+            );
+            let e = Term::app(body_fn, arg_fn);
+            let ty_pre = infer_closed(&env, &e).expect("R11-S1-02a pre-WHNF must typecheck");
+            let red = whnf(&env, &e, 4096).unwrap();
+            let ty_post = infer_closed(&env, &red)
+                .expect("R11-S1-02a post-WHNF must preserve Subject Reduction with ctx");
+            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+
+            // (b) `validate_nested_data_tys` must reject `Box(LinTok)` nested inside `Term::Borrow`!
+            env.register_inductive_with_mode(
+                "LinTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkTok".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            env.register_inductive(
+                "UnrBox",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkBox".into(),
+                    fields: vec![(Usage::Many, Term::Var(0))],
+                }],
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "WrapBor",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkW".into(),
+                    fields: vec![(
+                        Usage::One,
+                        Term::borrow(
+                            Term::UnitVal,
+                            Term::UnitVal,
+                            Term::DataTy {
+                                name: "UnrBox".into(),
+                                args: vec![Term::Var(2)],
+                            },
+                        ),
+                    )],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let bad = Term::DataTy {
+                name: "WrapBor".into(),
+                args: vec![Term::DataTy {
+                    name: "LinTok".into(),
+                    args: vec![],
+                }],
+            };
+            assert!(
+                infer_closed(&env, &bad).is_err(),
+                "R11-S1-02b: WrapBor(LinTok) hiding UnrBox(LinTok) inside Term::Borrow MUST be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S1-03 (HIGH): `TypeWalk::type_has` MUST NOT walk value-level
+        // terms and falsely reject valid non-escaping local `Lam(BorrowTy)`
+        // annotations inside `Eq`/`Let`/`If`/`Match`/`DataTy` after WHNF!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let val = Term::borrow(
+                Term::lam(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitVal),
+                Term::UnitVal,
+                Term::borrow(
+                    Term::UnitVal,
+                    Term::app(Term::Var(2), Term::Var(0)),
+                    Term::UnitVal,
+                ),
+            );
+            assert_eq!(infer_closed(&env, &val).unwrap(), Term::UnitTy);
+            let e = Term::let_in(
+                Usage::Many,
+                Term::UnitTy,
+                val,
+                Term::RecordTy(vec![(
+                    "p".into(),
+                    Term::eq(Term::UnitTy, Term::Var(0), Term::UnitVal),
+                )]),
+            );
+            let ty_pre = infer_closed(&env, &e).expect("R11-S1-03 pre-WHNF must pass");
+            let red = whnf(&env, &e, 4096).unwrap();
+            let ty_post = infer_closed(&env, &red).expect(
+                "R11-S1-03 post-WHNF must preserve Subject Reduction for local Lam(BorrowTy)",
+            );
+            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S1-04 (HIGH): Unmetered heap-churn DoS via `TypeWalk::with_ctx`
+        // (`ctx.to_vec()`), `Term::Global` (`d.ty.clone()`), and `type_props`
+        // (`target.clone()`) MUST be eliminated / metered against `INFER_STEPS`!
+        // ------------------------------------------------------------------
+        {
+            // Vector B (`Term::Global` cloning 4 MiB type 400 times -> must exhaust budget fast!)
+            let mut env = Env::new();
+            let big_ty = Term::let_in(
+                Usage::Many,
+                Term::BytesTy,
+                Term::BytesVal(vec![0u8; 4 * 1024 * 1024]),
+                Term::u64_ty(),
+            );
+            env.insert_opaque("g_big", big_ty);
+            let mut chain = Term::UnitVal;
+            for _ in 0..10 {
+                chain = Term::let_in(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::Global("g_big".into()),
+                    chain,
+                );
+            }
+            assert!(
+                matches!(
+                    infer_closed(&env, &chain),
+                    Err(KernelError::ReductionFuelExhausted)
+                ),
+                "R11-S1-04b: repeated Term::Global clone of 4 MiB type must exhaust metered fuel"
+            );
+
+            // Vector C (`type_props` cloning 4 MiB Borrow.target -> must exhaust metered fuel!)
+            let mut env2 = Env::new();
+            let big_bor = Term::borrow(
+                Term::BytesVal(vec![0u8; 4 * 1024 * 1024]),
+                Term::UnitTy,
+                Term::Var(0),
+            );
+            env2.insert_transparent("big_bor_ty", Term::Type(0), big_bor);
+            let rec = Term::RecordTy(
+                (0..10)
+                    .map(|i| {
+                        (
+                            format!("f{i}"),
+                            Term::sigma(
+                                Usage::Many,
+                                Term::Global("big_bor_ty".into()),
+                                Term::UnitTy,
+                            ),
+                        )
+                    })
+                    .collect(),
+            );
+            assert!(
+                matches!(
+                    infer_closed(&env2, &rec),
+                    Err(KernelError::ReductionFuelExhausted)
+                ),
+                "R11-S1-04c: repeated type_props Borrow.target clone of 4 MiB must exhaust metered fuel"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S1-05 (HIGH): Mutual `check_type_level_term` / `TypeWalk::type_has`
+        // depth amplification MUST fail closed via `DepthGuard` without overflowing
+        // a 2 MiB debug stack!
+        // ------------------------------------------------------------------
+        {
+            let h = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut env = Env::new();
+                    let mut pi_tys = vec![Term::Type(0)];
+                    for k in 1..=28 {
+                        pi_tys.push(Term::pi(Usage::Many, Term::UnitTy, pi_tys[k - 1].clone()));
+                    }
+                    let pi_28 = pi_tys[28].clone();
+                    for j in 0..=45 {
+                        let target_j = if j < 45 {
+                            Term::let_in(
+                                Usage::Zero,
+                                pi_28.clone(),
+                                Term::Global(format!("C_{}_28", j + 1)),
+                                Term::UnitVal,
+                            )
+                        } else {
+                            Term::UnitVal
+                        };
+                        env.insert_transparent(
+                            format!("L_{j}_0"),
+                            Term::Type(0),
+                            Term::borrow(target_j, Term::UnitVal, Term::UnitTy),
+                        );
+                        for k in 1..=28 {
+                            env.insert_transparent(
+                                format!("L_{j}_{k}"),
+                                Term::Type(0),
+                                Term::lazy_ty(Term::Global(format!("L_{j}_{}", k - 1))),
+                            );
+                        }
+                        env.insert_transparent(
+                            format!("C_{j}_0"),
+                            Term::Type(0),
+                            Term::RecordTy(vec![(
+                                "a".into(),
+                                Term::Global(format!("L_{j}_28")),
+                            )]),
+                        );
+                        for (k, pty) in pi_tys.iter().enumerate().skip(1) {
+                            env.insert_transparent(
+                                format!("C_{j}_{k}"),
+                                pty.clone(),
+                                Term::lam(
+                                    Usage::Many,
+                                    Term::UnitTy,
+                                    Term::Global(format!("C_{j}_{}", k - 1)),
+                                ),
+                            );
+                        }
+                    }
+                    let term = Term::let_in(
+                        Usage::Zero,
+                        pi_28,
+                        Term::Global("C_0_28".into()),
+                        Term::UnitVal,
+                    );
+                    let res = infer_closed(&env, &term);
+                    assert!(
+                        matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                        "R11-S1-05: mutual type_has/check_type_level_term amplification must fail closed via DepthGuard, got {res:?}"
+                    );
+                })
+                .unwrap();
+            h.join().expect(
+                "R11-S1-05: mutual type_has/check_type_level_term amplification must not overflow 2 MiB stack",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S1-06 (MEDIUM): Exhausting `INFER_STEPS` in a prior call MUST
+        // NOT poison subsequent `is_copyable_type`, `type_resource_mode`, or
+        // `def_eq_with_locals` calls on the same thread!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "Nat",
+                vec![],
+                vec![
+                    CtorDecl {
+                        name: "Z".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "S".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "Nat".into(),
+                                args: vec![],
+                            },
+                        )],
+                    },
+                ],
+            )
+            .unwrap();
+            // Exhaust `INFER_STEPS` on this thread first:
+            let big = Term::BytesVal(vec![0u8; 4 * 1024 * 1024]);
+            let mut env_ex = Env::new();
+            env_ex.insert_opaque(
+                "g",
+                Term::let_in(Usage::Many, Term::BytesTy, big.clone(), Term::u64_ty()),
+            );
+            let _ = whnf(
+                &env_ex,
+                &Term::let_in(
+                    Usage::Many,
+                    Term::BytesTy,
+                    big.clone(),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::BytesTy,
+                        big.clone(),
+                        Term::let_in(
+                            Usage::Many,
+                            Term::BytesTy,
+                            big.clone(),
+                            Term::let_in(
+                                Usage::Many,
+                                Term::BytesTy,
+                                big.clone(),
+                                Term::let_in(Usage::Many, Term::BytesTy, big.clone(), Term::Var(0)),
+                            ),
+                        ),
+                    ),
+                ),
+                usize::MAX,
+            );
+            let nat = Term::DataTy {
+                name: "Nat".into(),
+                args: vec![],
+            };
+            assert!(
+                is_copyable_type(&env, &nat),
+                "R11-S1-06a: is_copyable_type(Nat) must remain true after prior INFER_STEPS exhaustion"
+            );
+            assert_eq!(
+                type_resource_mode(&env, &nat),
+                ResourceMode::UNRESTRICTED,
+                "R11-S1-06b: type_resource_mode(Nat) must remain UNRESTRICTED after prior INFER_STEPS exhaustion"
+            );
+            let t = Term::BytesVal(vec![1u8; 256]);
+            assert_eq!(
+                def_eq_with_locals(&env, &[], &t, &t.clone()),
+                Ok(true),
+                "R11-S1-06c: def_eq_with_locals must reset INFER_STEPS before term_eq_metered"
+            );
+        }
+    }
 }

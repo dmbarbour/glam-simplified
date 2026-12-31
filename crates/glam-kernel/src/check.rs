@@ -203,13 +203,23 @@ impl Env {
                                     lvl = lvl.max(u);
                                 }
                                 if *mult == Usage::Zero {
-                                    check_borrow_escape(contains_borrow_ty(self, fty)?, &lbl, fty)?;
+                                    check_borrow_escape(
+                                        contains_borrow_ty(self, &mut ctxs[idx], fty)?,
+                                        &lbl,
+                                        fty,
+                                    )?;
                                 } else {
                                     let fm = check_inductive_field(
-                                        self, &ctxs[idx], *decl_mode, *mult, fty, &lbl,
+                                        self,
+                                        &mut ctxs[idx],
+                                        *decl_mode,
+                                        *mult,
+                                        fty,
+                                        &lbl,
                                     )?;
                                     if iter > 0 {
-                                        TypeWalk::new(self).validate_nested_data_tys(fty, 32)?;
+                                        TypeWalk::with_ctx(self, &mut ctxs[idx])
+                                            .validate_nested_data_tys(fty, 32)?;
                                     }
                                     eff_mode = eff_mode.join(fm);
                                 }
@@ -571,24 +581,22 @@ fn is_ground_value_ty(t: &Term) -> bool {
     )
 }
 
+type MatchScrutInfo<'a> = (&'a InductiveDecl, Vec<Term>, bool);
+
 /// Shared fuel-bounded, cycle-breaking structural type walker used for first-order/borrow
 /// checks, substructural `ResourceMode`/copyability analysis, and inductive `DataTy` validation.
-struct TypeWalk<'a> {
+struct TypeWalk<'a, 'c> {
     env: &'a Env,
-    ctx: Vec<LocalEntry>,
+    ctx: &'c mut Vec<LocalEntry>,
     visited: Vec<(String, Vec<Term>)>,
     fuel: usize,
 }
 
-impl<'a> TypeWalk<'a> {
-    fn new(env: &'a Env) -> Self {
-        Self::with_ctx(env, &[])
-    }
-
-    fn with_ctx(env: &'a Env, ctx: &[LocalEntry]) -> Self {
+impl<'a, 'c> TypeWalk<'a, 'c> {
+    fn with_ctx(env: &'a Env, ctx: &'c mut Vec<LocalEntry>) -> Self {
         Self {
             env,
-            ctx: ctx.to_vec(),
+            ctx,
             visited: Vec::new(),
             fuel: DEFAULT_FUEL,
         }
@@ -654,6 +662,110 @@ impl<'a> TypeWalk<'a> {
         res
     }
 
+    fn match_scrut_info(
+        &mut self,
+        scrutinee: &Term,
+    ) -> Result<Option<MatchScrutInfo<'a>>, KernelError> {
+        if let Some(st) = try_infer_zero(self.env, self.ctx, scrutinee)?
+            && let Ok((is_b, inner)) = unwrap_borrow(self.env, &st)
+            && let Term::DataTy { name, args } = &inner
+            && let Some(decl) = self.env.get_inductive(name)
+        {
+            let args_c = args
+                .iter()
+                .map(|a| clone_metered(a, &mut self.fuel))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(Some((decl, args_c, is_b)));
+        }
+        Ok(None)
+    }
+
+    fn with_match_arm<R>(
+        &mut self,
+        info: &MatchScrutInfo<'a>,
+        arm: &crate::MatchArm,
+        f: impl FnOnce(&mut Self) -> Result<R, KernelError>,
+    ) -> Result<Option<R>, KernelError> {
+        let Some(cdecl) = info.0.ctors.get(arm.ctor_idx) else {
+            return Ok(None);
+        };
+        if cdecl.fields.len() != arm.field_count {
+            return Ok(None);
+        }
+        let saved = self.ctx.len();
+        let res = (|| {
+            let _ = push_match_arm_fields(self.env, self.ctx, cdecl, &info.1, info.2, Usage::One)?;
+            f(self)
+        })();
+        self.ctx.truncate(saved);
+        res.map(Some)
+    }
+
+    fn with_cloned_local<R>(
+        &mut self,
+        mult: Usage,
+        ty: &Term,
+        f: impl FnOnce(&mut Self) -> Result<R, KernelError>,
+    ) -> Result<R, KernelError> {
+        let tc = clone_metered(ty, &mut self.fuel)?;
+        self.with_ctx_push([(mult, tc)], f)
+    }
+
+    fn with_let_pair<R>(
+        &mut self,
+        pair: &Term,
+        f: impl FnOnce(&mut Self) -> Result<R, KernelError>,
+    ) -> Result<Option<R>, KernelError> {
+        if let Some(pt) = try_infer_zero(self.env, self.ctx, pair)?
+            && let Ok((fm, ft, st)) = expect_sigma(self.env, &pt)
+        {
+            return self
+                .with_ctx_push([(fm, *ft), (Usage::Many, *st)], f)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn with_borrow_cont<R>(
+        &mut self,
+        target: &Term,
+        obs: &Term,
+        bor_depth: Option<usize>,
+        f: impl FnOnce(&mut Self) -> Result<R, KernelError>,
+    ) -> Result<Result<Option<R>, ()>, KernelError> {
+        if let Some(tty) = try_infer_zero(self.env, self.ctx, target)? {
+            if let Some(d) = bor_depth
+                && is_type_level(self.env, self.ctx, &tty)?
+                && self.type_has(target, false, true, d)?
+            {
+                return Ok(Err(()));
+            }
+            let wt_cow = self.whnf_cow(&tty)?;
+            let wt = cow_into_owned_metered(wt_cow, &mut self.fuel)?;
+            let oty = self.with_ctx_push([(Usage::Many, borrow_wrap(wt))], |w| {
+                let o = try_infer_zero(w.env, w.ctx, obs)?;
+                if let Some(d) = bor_depth
+                    && let Some(ref ot) = o
+                    && is_type_level(w.env, w.ctx, ot)?
+                    && w.type_has(obs, false, true, d)?
+                {
+                    return Ok(Err(()));
+                }
+                Ok(Ok(o))
+            })?;
+            let Ok(oty_opt) = oty else {
+                return Ok(Err(()));
+            };
+            if let Some(ot) = oty_opt.and_then(|t| pop_type(&t, 1).ok()) {
+                let oty_s = shift_bounded(&ot, 1, 0)?;
+                return self
+                    .with_ctx_push([(Usage::Many, tty), (Usage::Many, oty_s)], f)
+                    .map(|r| Ok(Some(r)));
+            }
+        }
+        Ok(Ok(None))
+    }
+
     fn type_has(
         &mut self,
         ty: &Term,
@@ -661,6 +773,7 @@ impl<'a> TypeWalk<'a> {
         bor: bool,
         depth: usize,
     ) -> Result<bool, KernelError> {
+        let _guard = DepthGuard::enter()?;
         if depth == 0 {
             return Err(KernelError::ReductionFuelExhausted);
         }
@@ -673,31 +786,41 @@ impl<'a> TypeWalk<'a> {
             t if is_base_closed(t) || matches!(t, Term::Var(_) | Term::Global(_)) => Ok(false),
             Term::Eq { ty, lhs, rhs } => Ok(bor
                 && (self.type_has(ty, false, true, depth - 1)?
-                    || self.type_has(lhs, false, true, depth - 1)?
-                    || self.type_has(rhs, false, true, depth - 1)?)),
+                    || (is_type_level(self.env, self.ctx, ty)?
+                        && (self.type_has(lhs, false, true, depth - 1)?
+                            || self.type_has(rhs, false, true, depth - 1)?)))),
+            Term::Refl { ty, val } => Ok(bor
+                && (self.type_has(ty, false, true, depth - 1)?
+                    || (is_type_level(self.env, self.ctx, ty)?
+                        && self.type_has(val, false, true, depth - 1)?))),
             Term::IsFlat(inner) | Term::FlatProof(inner) => {
                 Ok(bor && self.type_has(inner, false, true, depth - 1)?)
             }
             Term::Pi {
-                param_ty, body_ty, ..
-            } => Ok((pi && !is_prop(self.env, &mut self.ctx, &w)?)
-                || (bor
-                    && (self.type_has(param_ty, false, true, depth - 1)?
-                        || self.type_has(body_ty, false, true, depth - 1)?))),
+                mult,
+                param_ty,
+                body_ty,
+            } => {
+                if pi && !is_prop(self.env, self.ctx, &w)? {
+                    return Ok(true);
+                }
+                if !bor {
+                    return Ok(false);
+                }
+                Ok(self.type_has(param_ty, false, true, depth - 1)?
+                    || self.with_cloned_local(*mult, param_ty, |w| {
+                        w.type_has(body_ty, false, true, depth - 1)
+                    })?)
+            }
             Term::Sigma {
                 fst_mult,
                 fst_ty,
                 snd_ty,
-            } => {
-                if (bor || *fst_mult != Usage::Zero)
-                    && self.type_has(fst_ty, pi && *fst_mult != Usage::Zero, bor, depth - 1)?
-                {
-                    return Ok(true);
-                }
-                self.with_ctx_push([(*fst_mult, (**fst_ty).clone())], |w| {
+            } => Ok(((bor || *fst_mult != Usage::Zero)
+                && self.type_has(fst_ty, pi && *fst_mult != Usage::Zero, bor, depth - 1)?)
+                || self.with_cloned_local(*fst_mult, fst_ty, |w| {
                     w.type_has(snd_ty, pi, bor, depth - 1)
-                })
-            }
+                })?),
             Term::RecordTy(fs) => {
                 for (_, t) in fs {
                     if self.type_has(t, pi, bor, depth - 1)? {
@@ -713,16 +836,19 @@ impl<'a> TypeWalk<'a> {
                 if args.is_empty() {
                     return Ok(false);
                 }
+                let Some(decl) = self.env.get_inductive(name) else {
+                    return Ok(false);
+                };
                 if bor {
-                    for a in args {
-                        if self.type_has(a, false, true, depth - 1)? {
+                    for (i, (a, (_, pty))) in args.iter().zip(&decl.params).enumerate() {
+                        let exp_pty = self.subst_params(pty, &args[..i])?;
+                        if is_type_level(self.env, self.ctx, &exp_pty)?
+                            && self.type_has(a, false, true, depth - 1)?
+                        {
                             return Ok(true);
                         }
                     }
                 }
-                let Some(decl) = self.env.get_inductive(name) else {
-                    return Ok(false);
-                };
                 self.with_visit(name, args, false, |w| {
                     for (fm, ft) in decl.ctors.iter().flat_map(|c| &c.fields) {
                         let c_pi = pi && *fm != Usage::Zero;
@@ -738,20 +864,22 @@ impl<'a> TypeWalk<'a> {
                 })
             }
             Term::If {
-                cond,
-                then_br,
-                else_br,
-            } => Ok((bor && self.type_has(cond, false, true, depth - 1)?)
-                || self.type_has(then_br, pi, bor, depth - 1)?
+                then_br, else_br, ..
+            } => Ok(self.type_has(then_br, pi, bor, depth - 1)?
                 || self.type_has(else_br, pi, bor, depth - 1)?),
             Term::Match {
                 scrutinee, arms, ..
             } => {
-                if bor && self.type_has(scrutinee, false, true, depth - 1)? {
-                    return Ok(true);
-                }
+                let scrut_info = self.match_scrut_info(scrutinee)?;
                 for a in arms {
-                    if self.type_has(&a.body, pi, bor, depth - 1)? {
+                    let hit = if a.field_count == 0 {
+                        Some(self.type_has(&a.body, pi, bor, depth - 1)?)
+                    } else if let Some(info) = &scrut_info {
+                        self.with_match_arm(info, a, |w| w.type_has(&a.body, pi, bor, depth - 1))?
+                    } else {
+                        None
+                    };
+                    if hit.unwrap_or(pi || bor) {
                         return Ok(true);
                     }
                 }
@@ -762,46 +890,76 @@ impl<'a> TypeWalk<'a> {
                 ty,
                 val,
                 body,
-            } => {
-                if bor && self.type_has(val, false, true, depth - 1)? {
-                    return Ok(true);
-                }
-                self.with_ctx_push([(*mult, (**ty).clone())], |w| {
-                    w.type_has(body, pi, bor, depth - 1)
-                })
-            }
-            Term::LetPair { pair: val, body } => Ok((bor
+            } => Ok((bor
+                && is_type_level(self.env, self.ctx, ty)?
                 && self.type_has(val, false, true, depth - 1)?)
-                || self.type_has(body, pi, bor, depth - 1)?),
+                || self.with_cloned_local(*mult, ty, |w| w.type_has(body, pi, bor, depth - 1))?),
+            Term::LetPair { pair, body } => Ok(self
+                .with_let_pair(pair, |w| w.type_has(body, pi, bor, depth - 1))?
+                .unwrap_or(pi || bor)),
             Term::Borrow { target, obs, cont } => {
+                match self.with_borrow_cont(target, obs, bor.then_some(depth - 1), |w| {
+                    w.type_has(cont, pi, bor, depth - 1)
+                })? {
+                    Err(()) => Ok(true),
+                    Ok(Some(hit)) => Ok(hit),
+                    Ok(None) if !mentions_var(0, cont) && !mentions_var(1, cont) => {
+                        let cont_outer = shift_bounded(cont, -2, 0)?;
+                        self.type_has(&cont_outer, pi, bor, depth - 1)
+                    }
+                    Ok(None) => Ok(pi || bor),
+                }
+            }
+            Term::Lam {
+                mult,
+                param_ty,
+                body,
+            } => Ok((bor && self.type_has(param_ty, false, true, depth - 1)?)
+                || self.with_cloned_local(*mult, param_ty, |w| {
+                    w.type_has(body, pi, bor, depth - 1)
+                })?),
+            Term::Rec {
+                mult,
+                arg_ty,
+                ret_ty,
+                body,
+            } => {
                 if bor
-                    && (self.type_has(target, false, true, depth - 1)?
-                        || self.type_has(obs, false, true, depth - 1)?)
+                    && (self.type_has(arg_ty, false, true, depth - 1)?
+                        || self.with_cloned_local(*mult, arg_ty, |w| {
+                            w.type_has(ret_ty, false, true, depth - 1)
+                        })?)
                 {
                     return Ok(true);
                 }
-                if pi
-                    && let Some(tty) = try_infer_zero(self.env, &mut self.ctx, target)?
-                    && let Ok(wt) = self.whnf_cow(&tty).map(Cow::into_owned)
-                {
-                    let oty = self.with_ctx_push([(Usage::Many, borrow_wrap(wt))], |w| {
-                        try_infer_zero(w.env, &mut w.ctx, obs)
-                    })?;
-                    if let Some(oty) = oty.and_then(|t| pop_type(&t, 1).ok()) {
-                        let oty_s = shift_bounded(&oty, 1, 0)?;
-                        return self
-                            .with_ctx_push([(Usage::Many, tty), (Usage::Many, oty_s)], |w| {
-                                w.type_has(cont, pi, bor, depth - 1)
-                            });
-                    }
+                let at = clone_metered(arg_ty, &mut self.fuel)?;
+                let rt = clone_metered(ret_ty, &mut self.fuel)?;
+                let shifted_arg = shift_bounded(arg_ty, 1, 0)?;
+                self.with_ctx_push(
+                    [(Usage::Many, Term::pi(*mult, at, rt)), (*mult, shifted_arg)],
+                    |w| w.type_has(body, pi, bor, depth - 1),
+                )
+            }
+            Term::App { fun, arg } => {
+                if self.type_has(fun, pi, bor, depth - 1)? {
+                    return Ok(true);
                 }
-                self.type_has(cont, pi, bor, depth - 1)
+                if let Some(aty) = try_infer_zero(self.env, self.ctx, arg)?
+                    && !is_type_level(self.env, self.ctx, &aty)?
+                {
+                    return Ok(false);
+                }
+                self.type_has(arg, pi, bor, depth - 1)
             }
             other => {
                 let mut found = false;
-                other.try_visit_children(&mut |_, c| {
-                    if !found && self.type_has(c, pi, bor, depth - 1)? {
-                        found = true;
+                other.try_visit_children(&mut |d, c| {
+                    if !found {
+                        found = if d > 0 {
+                            pi || bor
+                        } else {
+                            self.type_has(c, pi, bor, depth - 1)?
+                        };
                     }
                     Ok(())
                 })?;
@@ -818,6 +976,7 @@ impl<'a> TypeWalk<'a> {
         ty: &Term,
         depth: usize,
     ) -> Result<(ResourceMode, bool, bool), KernelError> {
+        let _guard = DepthGuard::enter()?;
         let fail_closed = (ResourceMode::LINEAR_UNIQUE, false, true);
         if depth == 0 {
             return Ok(fail_closed);
@@ -891,12 +1050,13 @@ impl<'a> TypeWalk<'a> {
                 if !mentions_var(0, cont) && !mentions_var(1, cont) {
                     self.type_props(cont, depth - 1)
                 } else if !mentions_var(0, cont) {
-                    let inst =
-                        self.subst_params(cont, &[target.as_ref().clone(), Term::UnitVal])?;
+                    let tc = clone_metered(target, &mut self.fuel)?;
+                    let inst = self.subst_params(cont, &[tc, Term::UnitVal])?;
                     self.type_props(&inst, depth - 1)
                 } else if !mentions_var(0, obs) {
+                    let tc = clone_metered(target, &mut self.fuel)?;
                     let obs_outer = shift_bounded(obs, -1, 0)?;
-                    let inst = self.subst_params(cont, &[target.as_ref().clone(), obs_outer])?;
+                    let inst = self.subst_params(cont, &[tc, obs_outer])?;
                     self.type_props(&inst, depth - 1)
                 } else {
                     Ok(fail_closed)
@@ -912,6 +1072,7 @@ impl<'a> TypeWalk<'a> {
         args: &[Term],
         depth: usize,
     ) -> Result<(), KernelError> {
+        let _guard = DepthGuard::enter()?;
         if args.is_empty() {
             return Ok(());
         }
@@ -928,7 +1089,7 @@ impl<'a> TypeWalk<'a> {
                 .filter(|(m, _)| *m != Usage::Zero)
             {
                 let inst = w.subst_params(fty, args)?;
-                let _ = check_inductive_field(w.env, &[], decl.mode, *fmult, &inst, &lbl)?;
+                let _ = check_inductive_field(w.env, w.ctx, decl.mode, *fmult, &inst, &lbl)?;
                 w.validate_nested_data_tys(&inst, depth - 1)?;
             }
             Ok(())
@@ -936,6 +1097,7 @@ impl<'a> TypeWalk<'a> {
     }
 
     fn validate_nested_data_tys(&mut self, ty: &Term, depth: usize) -> Result<(), KernelError> {
+        let _guard = DepthGuard::enter()?;
         if depth == 0 {
             return Err(KernelError::ReductionFuelExhausted);
         }
@@ -954,7 +1116,9 @@ impl<'a> TypeWalk<'a> {
                 if *fst_mult != Usage::Zero {
                     self.validate_nested_data_tys(fst_ty, depth - 1)?;
                 }
-                self.validate_nested_data_tys(snd_ty, depth - 1)
+                self.with_cloned_local(*fst_mult, fst_ty, |w| {
+                    w.validate_nested_data_tys(snd_ty, depth - 1)
+                })
             }
             Term::Pi {
                 mult,
@@ -963,13 +1127,24 @@ impl<'a> TypeWalk<'a> {
             } => {
                 ensure_binding_mult(self.env, *mult, param_ty)?;
                 self.validate_nested_data_tys(param_ty, depth - 1)?;
-                self.validate_nested_data_tys(body_ty, depth - 1)
+                self.with_cloned_local(*mult, param_ty, |w| {
+                    w.validate_nested_data_tys(body_ty, depth - 1)
+                })
             }
-            Term::ArrayTy { elem_ty, .. }
-            | Term::LazyTy(elem_ty)
-            | Term::Let { body: elem_ty, .. }
-            | Term::LetPair { body: elem_ty, .. } => {
+            Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
                 self.validate_nested_data_tys(elem_ty, depth - 1)
+            }
+            Term::Let { mult, ty, body, .. } => {
+                self.with_cloned_local(*mult, ty, |w| w.validate_nested_data_tys(body, depth - 1))
+            }
+            Term::LetPair { pair, body } => {
+                if self
+                    .with_let_pair(pair, |w| w.validate_nested_data_tys(body, depth - 1))?
+                    .is_none()
+                {
+                    self.validate_nested_data_tys(body, depth - 1)?;
+                }
+                Ok(())
             }
             Term::If {
                 then_br, else_br, ..
@@ -977,20 +1152,46 @@ impl<'a> TypeWalk<'a> {
                 self.validate_nested_data_tys(then_br, depth - 1)?;
                 self.validate_nested_data_tys(else_br, depth - 1)
             }
-            Term::Match { arms, .. } => arms
-                .iter()
-                .try_for_each(|a| self.validate_nested_data_tys(&a.body, depth - 1)),
+            Term::Match {
+                scrutinee, arms, ..
+            } => {
+                let scrut_info = self.match_scrut_info(scrutinee)?;
+                for a in arms {
+                    if let Some(info) = &scrut_info
+                        && self
+                            .with_match_arm(info, a, |w| {
+                                w.validate_nested_data_tys(&a.body, depth - 1)
+                            })?
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    self.validate_nested_data_tys(&a.body, depth - 1)?;
+                }
+                Ok(())
+            }
+            Term::Borrow { target, obs, cont } => {
+                if matches!(
+                    self.with_borrow_cont(target, obs, None, |w| {
+                        w.validate_nested_data_tys(cont, depth - 1)
+                    })?,
+                    Ok(None)
+                ) {
+                    self.validate_nested_data_tys(cont, depth - 1)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
 }
 
-fn type_has(env: &Env, ty: &Term, pi: bool, bor: bool, depth: usize) -> Result<bool, KernelError> {
-    TypeWalk::new(env).type_has(ty, pi, bor, depth)
-}
-
-fn contains_borrow_ty(env: &Env, ty: &Term) -> Result<bool, KernelError> {
-    type_has(env, ty, false, true, 32)
+fn contains_borrow_ty(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+) -> Result<bool, KernelError> {
+    TypeWalk::with_ctx(env, ctx).type_has(ty, false, true, 32)
 }
 
 fn borrow_field_ty(env: &Env, is_borrowed: bool, ty: Term) -> Result<Term, KernelError> {
@@ -1063,7 +1264,8 @@ fn type_props(
     ty: &Term,
     depth: usize,
 ) -> Result<(ResourceMode, bool, bool), KernelError> {
-    TypeWalk::new(env).type_props(ty, depth)
+    let mut empty = Vec::new();
+    TypeWalk::with_ctx(env, &mut empty).type_props(ty, depth)
 }
 
 fn term_mentions_universe(env: &Env, ty: &Term, depth: usize) -> Result<bool, KernelError> {
@@ -1170,7 +1372,7 @@ fn ensure_binding_mult(env: &Env, mult: Usage, ty: &Term) -> Result<(), KernelEr
 
 fn check_inductive_field(
     env: &Env,
-    ctx: &[LocalEntry],
+    ctx: &mut Vec<LocalEntry>,
     decl_mode: ResourceMode,
     mult: Usage,
     fty: &Term,
@@ -1186,14 +1388,30 @@ fn check_inductive_field(
     Ok(fm)
 }
 
-fn has_escaping_borrow_return(env: &Env, ty: &Term, depth: usize) -> Result<bool, KernelError> {
+fn has_escaping_borrow_return(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    let _guard = DepthGuard::enter()?;
     if depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
     let w = whnf(env, ty, DEFAULT_FUEL)?;
     match &w {
-        Term::Pi { body_ty, .. } => has_escaping_borrow_return(env, body_ty, depth - 1),
-        _ => contains_borrow_ty(env, &w),
+        Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+        } => {
+            let mut fuel = DEFAULT_FUEL;
+            let pt = clone_metered(param_ty, &mut fuel)?;
+            with_local(ctx, *mult, pt, |ctx| {
+                has_escaping_borrow_return(env, ctx, body_ty, depth - 1)
+            })
+        }
+        _ => contains_borrow_ty(env, ctx, &w),
     }
 }
 
@@ -1219,6 +1437,7 @@ fn is_type_level_rec(
     ty: &Term,
     depth: usize,
 ) -> Result<bool, KernelError> {
+    let _guard = DepthGuard::enter()?;
     if depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
@@ -1229,9 +1448,13 @@ fn is_type_level_rec(
             mult,
             param_ty,
             body_ty,
-        } => with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
-            is_type_level_rec(env, ctx, body_ty, depth - 1)
-        }),
+        } => {
+            let mut fuel = DEFAULT_FUEL;
+            let pt = clone_metered(param_ty, &mut fuel)?;
+            with_local(ctx, *mult, pt, |ctx| {
+                is_type_level_rec(env, ctx, body_ty, depth - 1)
+            })
+        }
         t if is_ground_value_ty(t) => Ok(false),
         Term::BorrowTy(inner) => is_type_level_rec(env, ctx, inner, depth - 1),
         Term::DataTy { name, .. } => Ok(env.get_inductive(name).is_none_or(|d| d.level >= 1)),
@@ -1261,9 +1484,15 @@ fn check_val_ty(
     check_val_type_level(env, ctx, ty, val, || Ok(false), lbl)
 }
 
-fn check_prop_borrow(env: &Env, ty: &Term, val: &Term, lbl: &str) -> Result<(), KernelError> {
+fn check_prop_borrow(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+    val: &Term,
+    lbl: &str,
+) -> Result<(), KernelError> {
     if matches!(whnf(env, ty, DEFAULT_FUEL)?, Term::Prop) {
-        check_borrow_escape(contains_borrow_ty(env, val)?, lbl, val)?;
+        check_borrow_escape(contains_borrow_ty(env, ctx, val)?, lbl, val)?;
     }
     Ok(())
 }
@@ -1279,7 +1508,7 @@ fn check_val_type_level(
     if is_type_level(env, ctx, ty)? {
         check_type_level_term(env, ctx, val, allow_sub()?, label, 32)
     } else {
-        check_prop_borrow(env, ty, val, label)
+        check_prop_borrow(env, ctx, ty, val, label)
     }
 }
 
@@ -1333,6 +1562,7 @@ fn check_type_level_term(
     label: &str,
     depth: usize,
 ) -> Result<(), KernelError> {
+    let _guard = DepthGuard::enter()?;
     if depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
@@ -1343,7 +1573,7 @@ fn check_type_level_term(
             w.into(),
         )),
         Term::Pi { .. } => {
-            check_borrow_escape(contains_borrow_ty(env, &w)?, label, &w)?;
+            check_borrow_escape(contains_borrow_ty(env, ctx, &w)?, label, &w)?;
             if !is_prop(env, ctx, &w)? {
                 return Err(KernelError::FirstClassFunctionForbidden(
                     label.into(),
@@ -1357,7 +1587,7 @@ fn check_type_level_term(
             param_ty,
             body,
         } => {
-            check_borrow_escape(contains_borrow_ty(env, param_ty)?, label, param_ty)?;
+            check_borrow_escape(contains_borrow_ty(env, ctx, param_ty)?, label, param_ty)?;
             with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
                 check_type_level_term(env, ctx, body, allow_sub, label, depth - 1)
             })
@@ -1368,7 +1598,7 @@ fn check_type_level_term(
             ret_ty,
             body,
         } => {
-            check_borrow_escape(contains_borrow_ty(env, arg_ty)?, label, arg_ty)?;
+            check_borrow_escape(contains_borrow_ty(env, ctx, arg_ty)?, label, arg_ty)?;
             with_rec_locals(ctx, *mult, *mult, arg_ty, ret_ty, |ctx| {
                 check_type_level_term(env, ctx, body, allow_sub, label, depth - 1)
             })
@@ -1399,7 +1629,7 @@ fn check_type_level_term(
             ret_ty,
             arms,
         } => {
-            check_borrow_escape(contains_borrow_ty(env, ret_ty)?, label, ret_ty)?;
+            check_borrow_escape(contains_borrow_ty(env, ctx, ret_ty)?, label, ret_ty)?;
             check_type_level_sub(env, ctx, scrutinee, allow_sub, label, depth - 1)?;
             let (st, _) = infer(env, ctx, scrutinee, Usage::Zero)?;
             let (is_b, inner) = unwrap_borrow(env, &st)?;
@@ -1430,7 +1660,7 @@ fn check_type_level_term(
             if !is_prop(env, ctx, &w)? {
                 check_first_order_raw(env, ctx, &w, label)?;
             } else {
-                check_borrow_escape(contains_borrow_ty(env, &w)?, label, &w)?;
+                check_borrow_escape(contains_borrow_ty(env, ctx, &w)?, label, &w)?;
             }
             if !allow_sub && type_resource_mode_res(env, &w)?.is_substructural() {
                 return Err(KernelError::SubstructuralRequiresLinearUsage(w.into()));
@@ -1440,13 +1670,12 @@ fn check_type_level_term(
                     check_type_level_sub(env, ctx, a, allow_sub, label, depth - 1)?;
                 }
                 if !args.is_empty() {
-                    TypeWalk::new(env).validate_data_ty(name, args, 32)?;
+                    TypeWalk::with_ctx(env, ctx).validate_data_ty(name, args, 32)?;
                 }
             }
             Ok(())
         }
         Term::Borrow { target, obs, cont } => {
-            check_borrow_escape(contains_borrow_ty(env, target)?, label, target)?;
             check_type_level_sub(env, ctx, target, allow_sub, label, depth - 1)?;
             let (tty, _) = infer(env, ctx, target, Usage::Zero)?;
             let bty = borrow_wrap(whnf(env, &tty, DEFAULT_FUEL)?);
@@ -1467,10 +1696,10 @@ fn check_type_level_term(
             Ok(())
         }
         Term::Eq { .. } | Term::IsFlat(_) => {
-            check_borrow_escape(contains_borrow_ty(env, &w)?, label, &w)
+            check_borrow_escape(contains_borrow_ty(env, ctx, &w)?, label, &w)
         }
         other => {
-            check_borrow_escape(contains_borrow_ty(env, other)?, label, other)?;
+            check_borrow_escape(contains_borrow_ty(env, ctx, other)?, label, other)?;
             other.try_visit_children(&mut |d, c| {
                 if d == 0 {
                     check_type_level_sub(env, ctx, c, allow_sub, label, depth - 1)
@@ -1512,18 +1741,49 @@ fn check_borrow_escape(cond: bool, ctx: &str, ty: &Term) -> Result<(), KernelErr
 
 fn check_first_order_raw(
     env: &Env,
-    ctx: &[LocalEntry],
+    ctx: &mut Vec<LocalEntry>,
     ty: &Term,
     label: &str,
 ) -> Result<(), KernelError> {
     if is_base_closed(ty) || !TypeWalk::with_ctx(env, ctx).type_has(ty, true, true, 32)? {
         return Ok(());
     }
-    check_borrow_escape(contains_borrow_ty(env, ty)?, label, ty)?;
+    check_borrow_escape(contains_borrow_ty(env, ctx, ty)?, label, ty)?;
     Err(KernelError::FirstClassFunctionForbidden(
         label.into(),
         ty.clone().into(),
     ))
+}
+
+fn check_captured_ctx_entries(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    u: &UsageVec,
+    forbid_sub: bool,
+    label: &str,
+) -> Result<(), KernelError> {
+    for (i, &ui) in u.0.iter().enumerate().take(ctx.len()) {
+        if ui != Usage::Zero {
+            let tail = ctx.split_off(i);
+            let res = (|| {
+                let e = &tail[0];
+                check_first_order_raw(env, ctx, &e.ty, label)?;
+                if forbid_sub {
+                    if e.mult == Usage::One
+                        || type_resource_mode_res(env, &e.ty)?.is_substructural()
+                    {
+                        return check_mult(i, Usage::One, Usage::Zero);
+                    }
+                } else {
+                    check_mult(i, e.mult, Usage::Many)?;
+                }
+                Ok(())
+            })();
+            ctx.extend(tail);
+            res?;
+        }
+    }
+    Ok(())
 }
 
 fn forbid_prop_runtime_capture(
@@ -1537,16 +1797,7 @@ fn forbid_prop_runtime_capture(
     if mode == Usage::Zero || !is_prop(env, ctx, ty)? {
         return Ok(());
     }
-    for (i, e) in ctx.iter().enumerate() {
-        if u.0[i] != Usage::Zero {
-            check_borrow_escape(contains_borrow_ty(env, &e.ty)?, label, &e.ty)?;
-            check_first_order_raw(env, &ctx[..i], &e.ty, label)?;
-            if e.mult == Usage::One || type_resource_mode_res(env, &e.ty)?.is_substructural() {
-                return check_mult(i, Usage::One, Usage::Zero);
-            }
-        }
-    }
-    Ok(())
+    check_captured_ctx_entries(env, ctx, u, true, label)
 }
 
 fn shift_bounded(term: &Term, delta: isize, cutoff: usize) -> Result<Term, KernelError> {
@@ -2026,7 +2277,8 @@ fn infer(
             let d = env
                 .get(name)
                 .ok_or_else(|| KernelError::UnknownGlobal(name.clone()))?;
-            Ok((d.ty.clone(), z()))
+            let mut fuel = DEFAULT_FUEL;
+            Ok((clone_metered(&d.ty, &mut fuel)?, z()))
         }
 
         Term::Pi {
@@ -2037,13 +2289,14 @@ fn infer(
             let s1 = ensure_sort(env, ctx, param_ty)?;
             ensure_binding_mult(env, *mult, param_ty)?;
             let s2 = with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
-                ensure_sort(env, ctx, body_ty)
+                let s2 = ensure_sort(env, ctx, body_ty)?;
+                check_borrow_escape(
+                    has_escaping_borrow_return(env, ctx, body_ty, 32)?,
+                    "Pi.return",
+                    body_ty,
+                )?;
+                Ok(s2)
             })?;
-            check_borrow_escape(
-                has_escaping_borrow_return(env, body_ty, 32)?,
-                "Pi.return",
-                body_ty,
-            )?;
             Ok((dep_sort(&s1, &s2, true), z()))
         }
 
@@ -2056,15 +2309,16 @@ fn infer(
             ensure_binding_mult(env, *mult, param_ty)?;
             let exp = mode * *mult;
             let (body_ty, mut body_u) = with_local(ctx, exp, (**param_ty).clone(), |ctx| {
-                infer(env, ctx, body, mode)
+                let (bt, bu) = infer(env, ctx, body, mode)?;
+                check_borrow_escape(
+                    has_escaping_borrow_return(env, ctx, &bt, 32)?,
+                    "Lam.return",
+                    &bt,
+                )?;
+                check_prop_borrow(env, ctx, &bt, body, "Lam.Prop")?;
+                Ok((bt, bu))
             })?;
             check_mult(n, exp, body_u.pop_last())?;
-            check_borrow_escape(
-                has_escaping_borrow_return(env, &body_ty, 32)?,
-                "Lam.return",
-                &body_ty,
-            )?;
-            check_prop_borrow(env, &body_ty, body, "Lam.Prop")?;
             let fn_ty = Term::pi(*mult, (**param_ty).clone(), body_ty);
             forbid_prop_runtime_capture(env, ctx, mode, &fn_ty, &body_u, "Prop.Lam")?;
             Ok((fn_ty, body_u))
@@ -2106,7 +2360,7 @@ fn infer(
             if *fst_mult != Usage::Zero {
                 check_first_order_raw(env, ctx, fst_ty, "Sigma.fst")?;
             } else {
-                check_borrow_escape(contains_borrow_ty(env, fst_ty)?, "Sigma.fst", fst_ty)?;
+                check_borrow_escape(contains_borrow_ty(env, ctx, fst_ty)?, "Sigma.fst", fst_ty)?;
             }
             let s2 = with_local(ctx, *fst_mult, (**fst_ty).clone(), |ctx| {
                 let s2 = ensure_sort(env, ctx, snd_ty)?;
@@ -2118,7 +2372,7 @@ fn infer(
 
         Term::Eq { ty, lhs, rhs } => {
             ensure_sort(env, ctx, ty)?;
-            check_borrow_escape(contains_borrow_ty(env, ty)?, "Eq.ty", ty)?;
+            check_borrow_escape(contains_borrow_ty(env, ctx, ty)?, "Eq.ty", ty)?;
             check_expr(env, ctx, lhs, ty, Usage::Zero)?;
             check_expr(env, ctx, rhs, ty, Usage::Zero)?;
             Ok((Term::Prop, z()))
@@ -2126,7 +2380,7 @@ fn infer(
 
         Term::Refl { ty, val } => {
             ensure_sort(env, ctx, ty)?;
-            check_borrow_escape(contains_borrow_ty(env, ty)?, "Refl.ty", ty)?;
+            check_borrow_escape(contains_borrow_ty(env, ctx, ty)?, "Refl.ty", ty)?;
             check_expr(env, ctx, val, ty, Usage::Zero)?;
             Ok((
                 Term::eq((**ty).clone(), (**val).clone(), (**val).clone()),
@@ -2221,7 +2475,7 @@ fn infer_complex(
             if sig_mult != Usage::Zero {
                 check_first_order_raw(env, ctx, &fst_ty, "Pair.fst")?;
             } else {
-                check_borrow_escape(contains_borrow_ty(env, &fst_ty)?, "Pair.fst", &fst_ty)?;
+                check_borrow_escape(contains_borrow_ty(env, ctx, &fst_ty)?, "Pair.fst", &fst_ty)?;
             }
             let u1 = check_expr_cbv(env, ctx, fst, &fst_ty, mode, *fst_mult, "Pair.fst")?;
             check_val_ty(env, ctx, &fst_ty, fst, "Sigma.TypeArg")?;
@@ -2363,13 +2617,7 @@ fn infer_complex(
             check_first_order_raw(env, ctx, &ty, "LazyVal")?;
             forbid_prop_runtime_capture(env, ctx, mode, &ty, &u, "LazyVal.Prop")?;
             check_val_ty(env, ctx, &ty, expr, "LazyVal.TypeVal")?;
-            for (i, e) in ctx.iter().enumerate() {
-                if u.0[i] != Usage::Zero {
-                    check_borrow_escape(contains_borrow_ty(env, &e.ty)?, "LazyVal", &e.ty)?;
-                    check_first_order_raw(env, &ctx[..i], &e.ty, "LazyVal.capture")?;
-                    check_mult(i, e.mult, Usage::Many)?;
-                }
-            }
+            check_captured_ctx_entries(env, ctx, &u, false, "LazyVal.capture")?;
             Ok((Term::lazy_ty(ty), u))
         }
         Term::Force(expr) => {
@@ -2410,11 +2658,11 @@ fn infer_complex(
                 if is_type_level(env, ctx, &exp_pty)? {
                     check_type_level_term(env, ctx, arg, decl.mode.is_substructural(), &lbl, 32)?;
                 } else {
-                    check_borrow_escape(contains_borrow_ty(env, arg)?, &lbl, arg)?;
+                    check_prop_borrow(env, ctx, &exp_pty, arg, &lbl)?;
                 }
             }
             if !args.is_empty() {
-                TypeWalk::new(env).validate_data_ty(name, args, 32)?;
+                TypeWalk::with_ctx(env, ctx).validate_data_ty(name, args, 32)?;
             }
             Ok((Term::Type(decl.level), z()))
         }
@@ -2452,7 +2700,11 @@ fn infer_complex(
             arms,
         } => {
             let _ = ensure_sort(env, ctx, ret_ty)?;
-            check_borrow_escape(contains_borrow_ty(env, ret_ty)?, "Match.return", ret_ty)?;
+            check_borrow_escape(
+                contains_borrow_ty(env, ctx, ret_ty)?,
+                "Match.return",
+                ret_ty,
+            )?;
             let (scrut_ty, scrut_u) = infer(env, ctx, scrutinee, mode)?;
             let (is_borrowed, inner) = unwrap_borrow(env, &scrut_ty)?;
             let Term::DataTy {
@@ -2481,7 +2733,7 @@ fn infer_complex(
                     let field_uses =
                         push_match_arm_fields(env, ctx, ctor, type_args, is_borrowed, mode)?;
                     let (arm_ty, arm_u) = infer(env, ctx, &arm.body, mode)?;
-                    check_prop_borrow(env, &arm_ty, &arm.body, "Match.Prop")?;
+                    check_prop_borrow(env, ctx, &arm_ty, &arm.body, "Match.Prop")?;
                     let fk =
                         isize::try_from(arm.field_count).map_err(|_| KernelError::UnboundVar(0))?;
                     expect_eq(env, ctx, &arm_ty, &shift_bounded(ret_ty, fk, 0)?)?;
@@ -2526,7 +2778,7 @@ fn infer_complex(
                 check_mult(n + 1, arg_use, body_u.pop_last())?;
                 let _ = body_u.pop_last();
                 expect_eq(env, ctx, &body_ty, &shift_bounded(ret_ty, 1, 1)?)?;
-                check_prop_borrow(env, &body_ty, body, "Rec.Prop")?;
+                check_prop_borrow(env, ctx, &body_ty, body, "Rec.Prop")?;
                 Ok(body_u)
             })?;
             check_structural_rec(body, 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
@@ -2550,11 +2802,7 @@ fn infer_complex(
                 Ok((ty, u))
             })?;
             let _ = obs_u.pop_last();
-            check_borrow_escape(
-                mentions_var(0, &obs_ty) || contains_borrow_ty(env, &obs_ty)?,
-                "Borrow.obs",
-                &obs_ty,
-            )?;
+            check_borrow_escape(mentions_var(0, &obs_ty), "Borrow.obs", &obs_ty)?;
             let obs_ty_outer = shift_bounded(&obs_ty, -1, 0)?;
             check_first_order_raw(env, ctx, &obs_ty_outer, "Borrow.obs")?;
             forbid_prop_runtime_capture(env, ctx, mode, &obs_ty_outer, &obs_u, "Borrow.obs")?;
@@ -3104,10 +3352,10 @@ fn def_eq_inner(
     fuel: &mut usize,
     depth: usize,
 ) -> Result<bool, KernelError> {
+    let _guard = DepthGuard::enter()?;
     if term_eq_metered(a, b, fuel)? {
         return Ok(true);
     }
-    let _guard = DepthGuard::enter()?;
     if *fuel == 0 || depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
