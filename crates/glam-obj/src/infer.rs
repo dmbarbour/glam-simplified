@@ -507,12 +507,7 @@ fn build_synth_env(
         let mut pe = env.clone();
         let mut pre_group = Vec::new();
         for (p, info) in lowered_data {
-            pre_group.push((
-                p.env_symbol(),
-                info.params.clone(),
-                info.ctors.clone(),
-                info.mode,
-            ));
+            pre_group.push((p.env_symbol(), info.params.clone(), Vec::new(), info.mode));
         }
         for (p, info) in lowered_structs {
             if info.is_nominal() {
@@ -917,6 +912,14 @@ impl<'a> SynthCtx<'a> {
     ) -> Result<Term, ObjError> {
         try_subst_metas(t, sols, &mut self.subst_budget).map_err(ObjError::ResourceLimitExceeded)
     }
+
+    fn subst_top_bounded(&mut self, body: &Term, arg: &Term) -> Result<Term, ObjError> {
+        try_subst_top(body, arg, &mut self.subst_budget).map_err(ObjError::ResourceLimitExceeded)
+    }
+
+    fn subst_params_bounded(&mut self, ty: &Term, args: &[Term]) -> Result<Term, ObjError> {
+        try_subst_params(ty, args, &mut self.subst_budget).map_err(ObjError::ResourceLimitExceeded)
+    }
     fn fresh_meta(&mut self) -> (usize, Term) {
         let id = self.next_meta;
         self.next_meta += 1;
@@ -1212,12 +1215,14 @@ impl<'a> SynthCtx<'a> {
         loop {
             match cur {
                 Term::LazyVal(inner) => {
-                    cur_exp = cur_exp.as_ref().and_then(|e| {
-                        match &whnf(self.env, e, WHNF_FUEL).ok()? {
-                            Term::LazyTy(t) => Some((**t).clone()),
+                    cur_exp = match cur_exp.as_ref() {
+                        Some(Term::LazyTy(t)) => Some((**t).clone()),
+                        Some(e) => match whnf(self.env, e, WHNF_FUEL).ok() {
+                            Some(Term::LazyTy(ref t)) => Some((**t).clone()),
                             _ => None,
-                        }
-                    });
+                        },
+                        None => None,
+                    };
                     frames.push(Kind::LazyVal);
                     cur = inner;
                 }
@@ -1328,7 +1333,10 @@ impl<'a> SynthCtx<'a> {
             _ => (None, None),
         };
         let sf = self.synth_term(locals, fst, exp_fst.as_ref())?;
-        let exp_snd = exp_snd_tmpl.map(|s| s.subst_top(&sf));
+        let exp_snd = match exp_snd_tmpl {
+            Some(s) => Some(self.subst_top_bounded(&s, &sf)?),
+            None => None,
+        };
         let ss = self.synth_term(locals, snd, exp_snd.as_ref())?;
         Ok(Term::pair(*fst_mult, sf, ss, sst))
     }
@@ -1575,7 +1583,7 @@ impl<'a> SynthCtx<'a> {
                 // Each constructor field `fi` lives under `0..fi` earlier fields (shift by `fi`)
                 // and borrowed match binds substructural fields as `&FieldTy` at `Usage::Many` (AUD-046).
                 for (fi, (fm, fty)) in ctor.fields.iter().enumerate() {
-                    let inst = subst_params(fty, type_args);
+                    let inst = self.subst_params_bounded(fty, type_args)?;
                     let shifted = inst.shift(fi as isize, 0);
                     let (bind_u, bind_ty) = if is_borrowed && *fm != Usage::Zero {
                         if !is_copyable_type(self.env, &inst) {
@@ -1654,18 +1662,19 @@ impl<'a> SynthCtx<'a> {
         // Synthesize any nested `(:auto ...)` / `:_` / nominal `:proj` inside explicit `type_args` (`R3-S2-09`)!
         let mut s_ta = Vec::with_capacity(eff_ta.len());
         for (i, ta) in eff_ta.iter().enumerate() {
-            let exp_pta = info
-                .params
-                .get(i)
-                .map(|(_, pty)| subst_params(pty, &s_ta[..i]));
+            let exp_pta = match info.params.get(i) {
+                Some((_, pty)) => Some(self.subst_params_bounded(pty, &s_ta[..i])?),
+                None => None,
+            };
             s_ta.push(self.synth_term(locals, ta, exp_pta.as_ref())?);
         }
         let mut s_fields = Vec::with_capacity(fields.len());
         let ctor: Option<&CtorDecl> = info.ctors.get(ctor_idx);
         for (i, f) in fields.iter().enumerate() {
-            let exp_f = ctor
-                .and_then(|c| c.fields.get(i))
-                .map(|(_, fty)| subst_params(fty, &s_ta));
+            let exp_f = match ctor.and_then(|c| c.fields.get(i)) {
+                Some((_, fty)) => Some(self.subst_params_bounded(fty, &s_ta)?),
+                None => None,
+            };
             s_fields.push(self.synth_term(locals, f, exp_f.as_ref())?);
         }
         Ok(Term::Ctor {
@@ -1720,11 +1729,10 @@ impl<'a> SynthCtx<'a> {
         for (i, ta) in eff_ta.iter().enumerate() {
             if matches!(ta, Term::Global(g) if g == "@infer") {
                 let (id, m) = self.fresh_meta();
-                let pty = info
-                    .params
-                    .get(i)
-                    .map(|(_, t)| subst_params(t, &pat_ta[..i]))
-                    .unwrap_or(Term::Type(0));
+                let pty = match info.params.get(i) {
+                    Some((_, t)) => self.subst_params_bounded(t, &pat_ta[..i])?,
+                    None => Term::Type(0),
+                };
                 meta_ids.push((id, pty));
                 pat_ta.push(m);
             } else {
@@ -1744,11 +1752,11 @@ impl<'a> SynthCtx<'a> {
         let mut s_fields = Vec::with_capacity(fields.len());
         let ctor = info.ctors.get(ctor_idx);
         for (i, f) in fields.iter().enumerate() {
-            let exp_pat = match ctor
-                .and_then(|c| c.fields.get(i))
-                .map(|(_, fty)| subst_params(fty, &pat_ta))
-            {
-                Some(t) => Some(self.subst_metas_bounded(&t, &sols)?),
+            let exp_pat = match ctor.and_then(|c| c.fields.get(i)) {
+                Some((_, fty)) => {
+                    let t = self.subst_params_bounded(fty, &pat_ta)?;
+                    Some(self.subst_metas_bounded(&t, &sols)?)
+                }
                 None => None,
             };
             let exp_clean = exp_pat.as_ref().filter(|t| !contains_meta(t));
@@ -1810,18 +1818,25 @@ impl<'a> SynthCtx<'a> {
         let mut cur_ty = infer_with_locals(self.env, locals, &s_head).ok();
         let mut out = s_head;
         for a in raw_args {
-            let param_exp =
-                cur_ty
-                    .as_ref()
-                    .and_then(|t| match &whnf(self.env, t, WHNF_FUEL).ok()? {
-                        Term::Pi { param_ty, .. } => Some((**param_ty).clone()),
-                        _ => None,
-                    });
+            let param_exp = match cur_ty.as_ref() {
+                Some(Term::Pi { param_ty, .. }) => Some((**param_ty).clone()),
+                Some(t) => match whnf(self.env, t, WHNF_FUEL).ok() {
+                    Some(Term::Pi { ref param_ty, .. }) => Some((**param_ty).clone()),
+                    _ => None,
+                },
+                None => None,
+            };
             let sa = self.synth_term(locals, a, param_exp.as_ref())?;
-            cur_ty = cur_ty.and_then(|t| match &whnf(self.env, &t, WHNF_FUEL).ok()? {
-                Term::Pi { body_ty, .. } => Some(body_ty.subst_top(&sa)),
-                _ => None,
-            });
+            cur_ty = match cur_ty {
+                Some(Term::Pi { ref body_ty, .. }) => Some(self.subst_top_bounded(body_ty, &sa)?),
+                Some(t) => match whnf(self.env, &t, WHNF_FUEL).ok() {
+                    Some(Term::Pi { ref body_ty, .. }) => {
+                        Some(self.subst_top_bounded(body_ty, &sa)?)
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
             out = Term::app(out, sa);
         }
         Ok(out)
@@ -1856,10 +1871,10 @@ impl<'a> SynthCtx<'a> {
                 }
                 let (_, dummy_meta) = self.fresh_meta();
                 eff_args.push(Term::Global("@infer".into()));
-                probe_ty = body_ty.subst_top(&dummy_meta);
+                probe_ty = self.subst_top_bounded(body_ty, &dummy_meta)?;
             } else {
                 eff_args.push(raw_args[exp_idx].clone());
-                probe_ty = body_ty.subst_top(raw_args[exp_idx]);
+                probe_ty = self.subst_top_bounded(body_ty, raw_args[exp_idx])?;
                 exp_idx += 1;
             }
         }
@@ -1894,7 +1909,7 @@ impl<'a> SynthCtx<'a> {
                 }
                 let (_, dummy_meta) = self.fresh_meta();
                 eff_args.push(Term::Global("@infer".into()));
-                probe_ty = body_ty.subst_top(&dummy_meta);
+                probe_ty = self.subst_top_bounded(body_ty, &dummy_meta)?;
             }
         }
         Ok(eff_args)
@@ -2016,7 +2031,7 @@ impl<'a> SynthCtx<'a> {
                 let (id, m) = self.fresh_meta();
                 metas.push((id, param_ty));
                 built_args.push((None, m.clone()));
-                cur_ty = body_ty.subst_top(&m);
+                cur_ty = self.subst_top_bounded(&body_ty, &m)?;
             } else {
                 let p_sub = self.subst_metas_bounded(&param_ty, &sols)?;
                 let p_has_meta = contains_meta(&p_sub);
@@ -2027,12 +2042,12 @@ impl<'a> SynthCtx<'a> {
                             self.unify(locals, &p_sub, &got_ty, 0, &mut sols)?;
                         }
                         built_args.push((None, sa.clone()));
-                        cur_ty = body_ty.subst_top(&sa);
+                        cur_ty = self.subst_top_bounded(&body_ty, &sa)?;
                     }
                     Err(_) if p_has_meta => {
                         let (_, placeholder) = self.fresh_meta();
                         built_args.push((Some((arg.clone(), param_ty)), placeholder.clone()));
-                        cur_ty = body_ty.subst_top(&placeholder);
+                        cur_ty = self.subst_top_bounded(&body_ty, &placeholder)?;
                     }
                     Err(e) => return Err(e),
                 }
@@ -2417,6 +2432,80 @@ fn unshift_free(term: &Term, depth: usize) -> Option<Term> {
         }
     }
     Some(term.shift(-(depth as isize), 0))
+}
+
+/// Count total nodes in `term` (bounded by `limit`) and occurrences of `Var(0..target_k)` (`R10-S2-04`).
+fn count_term_nodes_and_vars(
+    term: &Term,
+    target_k: usize,
+    limit: usize,
+) -> Result<(usize, Vec<usize>), String> {
+    let mut nodes = 0usize;
+    let mut hits = vec![0usize; target_k];
+    let mut stack = vec![(term, 0usize)];
+    while let Some((cur, d)) = stack.pop() {
+        nodes += 1;
+        if nodes > limit {
+            return Err(format!(
+                "Phase 5.5 substitution exceeded node budget ({MAX_SYNTH_SUBST_NODES})"
+            ));
+        }
+        if target_k > 0
+            && let Term::Var(i) = cur
+            && *i >= d
+            && *i < d + target_k
+        {
+            hits[target_k - 1 - (*i - d)] += 1;
+        }
+        let _ = cur.try_visit_children(&mut |delta, c| {
+            stack.push((c, d.saturating_add(delta)));
+            Ok::<(), ()>(())
+        });
+    }
+    Ok((nodes, hits))
+}
+
+fn try_subst_top(body: &Term, arg: &Term, budget: &mut usize) -> Result<Term, String> {
+    let (bn, hits) = count_term_nodes_and_vars(body, 1, *budget)?;
+    let out_nodes = if hits[0] > 0 {
+        let (an, _) = count_term_nodes_and_vars(arg, 0, *budget)?;
+        bn.saturating_add(hits[0].saturating_mul(an))
+    } else {
+        bn
+    };
+    if out_nodes > *budget {
+        return Err(format!(
+            "Phase 5.5 subst_top exceeded node budget ({MAX_SYNTH_SUBST_NODES})"
+        ));
+    }
+    *budget -= out_nodes;
+    Ok(body.subst_top(arg))
+}
+
+fn try_subst_params(ty: &Term, args: &[Term], budget: &mut usize) -> Result<Term, String> {
+    if args.is_empty() {
+        return Ok(ty.clone());
+    }
+    let (tn, hits) = count_term_nodes_and_vars(ty, args.len(), *budget)?;
+    let mut out_nodes = tn;
+    for (arg, &h) in args.iter().zip(&hits) {
+        if h > 0 {
+            let (an, _) = count_term_nodes_and_vars(arg, 0, *budget)?;
+            out_nodes = out_nodes.saturating_add(h.saturating_mul(an));
+            if out_nodes > *budget {
+                return Err(format!(
+                    "Phase 5.5 subst_params exceeded node budget ({MAX_SYNTH_SUBST_NODES})"
+                ));
+            }
+        }
+    }
+    if out_nodes > *budget {
+        return Err(format!(
+            "Phase 5.5 subst_params exceeded node budget ({MAX_SYNTH_SUBST_NODES})"
+        ));
+    }
+    *budget -= out_nodes;
+    Ok(subst_params(ty, args))
 }
 
 /// Simultaneous parameter substitution (`args[0]` = outermost `Var(k - 1)`,
