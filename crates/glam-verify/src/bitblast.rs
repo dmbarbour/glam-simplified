@@ -252,12 +252,13 @@ impl BitBlaster {
         self.check_limit()
     }
 
-    fn fresh_bv64(&mut self) -> [i32; 64] {
+    fn fresh_bv64(&mut self) -> Result<[i32; 64], BitBlastError> {
         let mut bits = [0i32; 64];
         for b in &mut bits {
             *b = self.cnf.new_var();
         }
-        bits
+        self.check_limit()?;
+        Ok(bits)
     }
 
     fn const_bv64(c: u64) -> [i32; 64] {
@@ -588,13 +589,13 @@ impl BitBlaster {
         Ok(acc)
     }
 
-    fn get_or_alloc_sym(&mut self, key: String) -> [i32; 64] {
+    fn get_or_alloc_sym(&mut self, key: String) -> Result<[i32; 64], BitBlastError> {
         if let Some(&bits) = self.sym_bits.get(&key) {
-            return bits;
+            return Ok(bits);
         }
-        let bits = self.fresh_bv64();
+        let bits = self.fresh_bv64()?;
         self.sym_bits.insert(key, bits);
-        bits
+        Ok(bits)
     }
 
     fn encode_select(
@@ -617,7 +618,7 @@ impl BitBlaster {
                 self.mk_bv_ite(eq, &sv, &fallback)
             }
             SymMem::Init(name) => {
-                let val = self.fresh_bv64();
+                let val = self.fresh_bv64()?;
                 let entry = self.mem_reads.entry(name.clone()).or_default();
                 entry.push((*addr, val));
                 if entry.len() > self.limits.max_ack_reads_per_mem {
@@ -636,10 +637,10 @@ impl BitBlaster {
         let simp = expr.simplify();
         match &simp {
             SymExpr::Const(c) => Ok(Self::const_bv64(*c)),
-            SymExpr::Sym(s) => Ok(self.get_or_alloc_sym(format!("sym:{s}"))),
-            SymExpr::InitReg(r) => Ok(self.get_or_alloc_sym(format!("reg:r{r}"))),
-            SymExpr::Param(p) => Ok(self.get_or_alloc_sym(format!("param:{p}"))),
-            SymExpr::PoolAddr(id) => Ok(self.get_or_alloc_sym(format!("pool:{id}"))),
+            SymExpr::Sym(s) => self.get_or_alloc_sym(format!("sym:{s}")),
+            SymExpr::InitReg(r) => self.get_or_alloc_sym(format!("reg:r{r}")),
+            SymExpr::Param(p) => self.get_or_alloc_sym(format!("param:{p}")),
+            SymExpr::PoolAddr(id) => self.get_or_alloc_sym(format!("pool:{id}")),
             SymExpr::Add(a, b) => {
                 let ba = self.encode_expr(a)?;
                 let bb = self.encode_expr(b)?;

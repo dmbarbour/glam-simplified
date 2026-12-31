@@ -25,6 +25,9 @@ use glam_obj::sexpr::{Sexpr, parse_sexprs};
 
 use crate::vc::{Pred, SymExpr, SymMem, VCSet, VerificationCondition};
 
+/// Maximum recursive nesting depth in `vc_sexpr` forms, predicates, and expressions (`R3-S4-07`).
+const MAX_SEXPR_DEPTH: usize = 256;
+
 /// Parse one or more declarative S-expr VCs / Hoare programs into a `VCSet`.
 pub fn parse_vc_spec(src: &str) -> Result<VCSet, String> {
     let forms = parse_sexprs(src).map_err(|e| format!("vc_sexpr parse error: {e}"))?;
@@ -33,34 +36,39 @@ pub fn parse_vc_spec(src: &str) -> Result<VCSet, String> {
     }
     let mut set = VCSet::new();
     for form in &forms {
-        eval_vc_form(form, &mut set)?;
+        eval_vc_form(form, &mut set, 0)?;
     }
     Ok(set)
 }
 
-fn eval_vc_form(form: &Sexpr, out: &mut VCSet) -> Result<(), String> {
+fn eval_vc_form(form: &Sexpr, out: &mut VCSet, depth: usize) -> Result<(), String> {
+    if depth >= MAX_SEXPR_DEPTH {
+        return Err(format!(
+            "VC spec nesting exceeded limit ({MAX_SEXPR_DEPTH})"
+        ));
+    }
     let Sexpr::List(items) = form else {
         return Err("VC spec must be a list `(vc ...)` / `(vcs ...)` / `(hoare-prog ...)`".into());
     };
     let head = atom_of(items.first(), "VC form head")?;
     match head {
         "vc" => {
-            let vc = parse_single_vc(&items[1..])?;
+            let vc = parse_single_vc(&items[1..], depth + 1)?;
             out.push(vc);
             Ok(())
         }
         "vcs" => {
             for sub in &items[1..] {
-                eval_vc_form(sub, out)?;
+                eval_vc_form(sub, out, depth + 1)?;
             }
             Ok(())
         }
-        "hoare-prog" => eval_hoare_prog(&items[1..], out),
+        "hoare-prog" => eval_hoare_prog(&items[1..], out, depth + 1),
         other => Err(format!("unknown proof spec form '{other}'")),
     }
 }
 
-fn parse_single_vc(args: &[Sexpr]) -> Result<VerificationCondition, String> {
+fn parse_single_vc(args: &[Sexpr], depth: usize) -> Result<VerificationCondition, String> {
     if args.is_empty() {
         return Err("`vc` requires a name".into());
     }
@@ -74,7 +82,7 @@ fn parse_single_vc(args: &[Sexpr]) -> Result<VerificationCondition, String> {
         match atom_of(parts.first(), "vc clause")? {
             "assume" => {
                 for p in &parts[1..] {
-                    assumptions.push(parse_pred(p, None)?);
+                    assumptions.push(parse_pred(p, None, depth + 1)?);
                 }
             }
             "goal" => {
@@ -84,7 +92,7 @@ fn parse_single_vc(args: &[Sexpr]) -> Result<VerificationCondition, String> {
                 if goal.is_some() {
                     return Err(format!("duplicate `(goal ...)` clause in vc '{name}'"));
                 }
-                goal = Some(parse_pred(&parts[1], None)?);
+                goal = Some(parse_pred(&parts[1], None, depth + 1)?);
             }
             other => return Err(format!("unknown `vc` clause '{other}'")),
         }
@@ -125,7 +133,12 @@ impl ProgState {
     }
 }
 
-fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
+fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), String> {
+    if depth >= MAX_SEXPR_DEPTH {
+        return Err(format!(
+            "VC spec nesting exceeded limit ({MAX_SEXPR_DEPTH})"
+        ));
+    }
     if args.is_empty() {
         return Err("`hoare-prog` requires a name".into());
     }
@@ -157,7 +170,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
             }
             "pre" => {
                 for p in &parts[1..] {
-                    assumptions.push(parse_pred(p, None)?);
+                    assumptions.push(parse_pred(p, None, depth + 1)?);
                 }
             }
             "ops" => {
@@ -269,8 +282,8 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
             }
             "assert-eq" => {
                 expect_arity(mnem, parts, 2)?;
-                let lhs = parse_expr(&parts[1], Some(&st))?;
-                let rhs = parse_expr(&parts[2], Some(&st))?;
+                let lhs = parse_expr(&parts[1], Some(&st), depth + 1)?;
+                let rhs = parse_expr(&parts[2], Some(&st), depth + 1)?;
                 assert_idx += 1;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_eq"),
@@ -280,8 +293,8 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
             }
             "assert-ne" => {
                 expect_arity(mnem, parts, 2)?;
-                let lhs = parse_expr(&parts[1], Some(&st))?;
-                let rhs = parse_expr(&parts[2], Some(&st))?;
+                let lhs = parse_expr(&parts[1], Some(&st), depth + 1)?;
+                let rhs = parse_expr(&parts[2], Some(&st), depth + 1)?;
                 assert_idx += 1;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_ne"),
@@ -294,7 +307,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
     }
 
     for (idx, p) in post_list.iter().enumerate() {
-        let pred = parse_pred(p, Some(&st))?;
+        let pred = parse_pred(p, Some(&st), depth + 1)?;
         out.push(VerificationCondition::new(
             format!("{prog_name}::post_{idx}"),
             assumptions.clone(),
@@ -304,7 +317,12 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_pred(s: &Sexpr, st: Option<&ProgState>) -> Result<Pred, String> {
+fn parse_pred(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<Pred, String> {
+    if depth >= MAX_SEXPR_DEPTH {
+        return Err(format!(
+            "VC predicate nesting exceeded limit ({MAX_SEXPR_DEPTH})"
+        ));
+    }
     match s {
         Sexpr::Atom(a) if a == "true" => Ok(Pred::True),
         Sexpr::Atom(a) if a == "false" => Ok(Pred::False),
@@ -312,28 +330,28 @@ fn parse_pred(s: &Sexpr, st: Option<&ProgState>) -> Result<Pred, String> {
             "=" | "eq" => {
                 expect_arity("=", parts, 2)?;
                 Ok(Pred::eq(
-                    parse_expr(&parts[1], st)?,
-                    parse_expr(&parts[2], st)?,
+                    parse_expr(&parts[1], st, depth + 1)?,
+                    parse_expr(&parts[2], st, depth + 1)?,
                 ))
             }
             "!=" | "ne" => {
                 expect_arity("!=", parts, 2)?;
                 Ok(Pred::ne(
-                    parse_expr(&parts[1], st)?,
-                    parse_expr(&parts[2], st)?,
+                    parse_expr(&parts[1], st, depth + 1)?,
+                    parse_expr(&parts[2], st, depth + 1)?,
                 ))
             }
             "aligned" => {
                 expect_arity("aligned", parts, 2)?;
                 Ok(Pred::aligned(
-                    parse_expr(&parts[1], st)?,
+                    parse_expr(&parts[1], st, depth + 1)?,
                     parse_u64_sexpr(&parts[2])?,
                 ))
             }
             "and" => {
                 let mut subs = Vec::with_capacity(parts.len() - 1);
                 for p in &parts[1..] {
-                    subs.push(parse_pred(p, st)?);
+                    subs.push(parse_pred(p, st, depth + 1)?);
                 }
                 Ok(Pred::And(subs))
             }
@@ -343,7 +361,12 @@ fn parse_pred(s: &Sexpr, st: Option<&ProgState>) -> Result<Pred, String> {
     }
 }
 
-fn parse_expr(s: &Sexpr, st: Option<&ProgState>) -> Result<SymExpr, String> {
+fn parse_expr(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<SymExpr, String> {
+    if depth >= MAX_SEXPR_DEPTH {
+        return Err(format!(
+            "VC expression nesting exceeded limit ({MAX_SEXPR_DEPTH})"
+        ));
+    }
     match s {
         Sexpr::Atom(a) => {
             if let Ok(v) = parse_u64_str(a) {
@@ -406,15 +429,15 @@ fn parse_expr(s: &Sexpr, st: Option<&ProgState>) -> Result<SymExpr, String> {
             "+" => {
                 expect_arity("+", parts, 2)?;
                 Ok(SymExpr::bv_add(
-                    parse_expr(&parts[1], st)?,
-                    parse_expr(&parts[2], st)?,
+                    parse_expr(&parts[1], st, depth + 1)?,
+                    parse_expr(&parts[2], st, depth + 1)?,
                 ))
             }
             "-" => {
                 expect_arity("-", parts, 2)?;
                 Ok(SymExpr::bv_sub(
-                    parse_expr(&parts[1], st)?,
-                    parse_expr(&parts[2], st)?,
+                    parse_expr(&parts[1], st, depth + 1)?,
+                    parse_expr(&parts[2], st, depth + 1)?,
                 ))
             }
             other => Err(format!("unknown symbolic expr '{other}'")),

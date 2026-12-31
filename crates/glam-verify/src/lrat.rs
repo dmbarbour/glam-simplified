@@ -300,9 +300,17 @@ impl StampAssign {
     }
 }
 
-/// Fast `O(1)` dense clause database with automatic sparse fallback.
+/// Fast `O(1)` dense clause database with compact active-index tracking and sparse fallback.
+///
+/// Guarantees:
+/// - `dense` and `sparse` are strictly disjoint (`R2-S4-05`).
+/// - Sparse->dense migration probes only the smaller of `new_len - old_len` and `sparse.len()`,
+///   keeping worst-case migration strictly `O(N)` (`R3-S4-05`).
+/// - `active_dense` + swap-remove back-indices keep `insert`, `remove`, and `iter_active`
+///   strictly `O(active clauses)` with zero empty-slot scanning on RAT steps (`R3-S4-05`).
 struct ClauseDb {
-    dense: Vec<Option<Vec<i32>>>,
+    dense: Vec<Option<(Vec<i32>, usize)>>,
+    active_dense: Vec<usize>,
     sparse: HashMap<u64, Vec<i32>>,
 }
 
@@ -312,6 +320,7 @@ impl ClauseDb {
     fn with_capacity(cap: usize) -> Self {
         Self {
             dense: Vec::with_capacity(cap.min(DENSE_LIMIT as usize)),
+            active_dense: Vec::with_capacity(cap.min(DENSE_LIMIT as usize)),
             sparse: HashMap::new(),
         }
     }
@@ -335,18 +344,30 @@ impl ClauseDb {
     #[inline]
     fn get(&self, id: u64) -> Option<&[i32]> {
         if let Some(idx) = self.dense_idx(id) {
-            self.dense[idx].as_deref()
+            self.dense[idx].as_ref().map(|(cl, _)| cl.as_slice())
         } else {
             self.sparse.get(&id).map(Vec::as_slice)
         }
     }
 
     #[inline]
+    fn set_dense(&mut self, idx: usize, cl: Vec<i32>) {
+        if let Some((slot_cl, _)) = self.dense[idx].as_mut() {
+            *slot_cl = cl;
+        } else {
+            let pos = self.active_dense.len();
+            self.active_dense.push(idx);
+            self.dense[idx] = Some((cl, pos));
+        }
+    }
+
+    #[inline]
     fn insert(&mut self, id: u64, cl: Vec<i32>) {
-        // Avoid sparse-ID memory amplification: only grow `dense` contiguously up to DENSE_LIMIT.
-        // Whenever `dense` grows past keys already stored in `sparse`, eagerly migrate them into
-        // `dense` so `dense` and `sparse` stay strictly disjoint (`R2-S4-05`).
-        let max_dense_grow = (self.dense.len() as u64).saturating_add(4096).max(4096);
+        // Bound dense growth by `2 * active_dense.len() + 4096` so strided sparse IDs cannot
+        // inflate `dense` memory with millions of empty `None` slots (`R3-S4-05`).
+        let max_dense_grow = (self.active_dense.len() as u64)
+            .saturating_mul(2)
+            .saturating_add(4096);
         if id < DENSE_LIMIT
             && id <= max_dense_grow
             && let Ok(idx) = usize::try_from(id)
@@ -356,24 +377,32 @@ impl ClauseDb {
                 self.dense.resize(idx + 1, None);
                 if !self.sparse.is_empty() {
                     let new_len = self.dense.len();
-                    let to_migrate: Vec<u64> = self
-                        .sparse
-                        .keys()
-                        .copied()
-                        .filter(|&k| {
-                            usize::try_from(k)
-                                .ok()
-                                .is_some_and(|ki| ki >= old_len && ki < new_len)
-                        })
-                        .collect();
-                    for k in to_migrate {
-                        if let Some(moved) = self.sparse.remove(&k) {
-                            self.dense[k as usize] = Some(moved);
+                    if new_len - old_len <= self.sparse.len() {
+                        for ki in old_len..new_len {
+                            if let Some(moved) = self.sparse.remove(&(ki as u64)) {
+                                self.set_dense(ki, moved);
+                            }
+                        }
+                    } else {
+                        let to_migrate: Vec<u64> = self
+                            .sparse
+                            .keys()
+                            .copied()
+                            .filter(|&k| {
+                                usize::try_from(k)
+                                    .ok()
+                                    .is_some_and(|ki| ki >= old_len && ki < new_len)
+                            })
+                            .collect();
+                        for k in to_migrate {
+                            if let Some(moved) = self.sparse.remove(&k) {
+                                self.set_dense(k as usize, moved);
+                            }
                         }
                     }
                 }
             }
-            self.dense[idx] = Some(cl);
+            self.set_dense(idx, cl);
         } else {
             self.sparse.insert(id, cl);
         }
@@ -382,18 +411,25 @@ impl ClauseDb {
     #[inline]
     fn remove(&mut self, id: u64) {
         if let Some(idx) = self.dense_idx(id) {
-            self.dense[idx] = None;
+            if let Some((_, pos)) = self.dense[idx].take() {
+                self.active_dense.swap_remove(pos);
+                if let Some(&moved_idx) = self.active_dense.get(pos)
+                    && let Some((_, moved_pos)) = self.dense[moved_idx].as_mut()
+                {
+                    *moved_pos = pos;
+                }
+            }
         } else {
             self.sparse.remove(&id);
         }
     }
 
     fn iter_active(&self) -> impl Iterator<Item = (u64, &[i32])> {
-        let d = self
-            .dense
-            .iter()
-            .enumerate()
-            .filter_map(|(i, o)| o.as_deref().map(|cl| (i as u64, cl)));
+        let d = self.active_dense.iter().filter_map(|&idx| {
+            self.dense[idx]
+                .as_ref()
+                .map(|(cl, _)| (idx as u64, cl.as_slice()))
+        });
         let s = self.sparse.iter().map(|(&id, cl)| (id, cl.as_slice()));
         d.chain(s)
     }
