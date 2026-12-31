@@ -627,6 +627,17 @@ impl ElabCtx {
         Some(self.locals.len() - 1 - pos)
     }
 
+    fn check_flat_chain(&self, kind: &str, added: usize) -> Result<(), SexprError> {
+        const MAX_NON_LET_DEPTH: usize = 128;
+        if self.elab_depth.saturating_add(added) > MAX_NON_LET_DEPTH {
+            return Err(SexprError::elab(format!(
+                "`{kind}` chain depth ({} + {added}) exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})",
+                self.elab_depth
+            )));
+        }
+        Ok(())
+    }
+
     fn elab_term(&mut self, s: &Sexpr) -> Result<Term, SexprError> {
         const MAX_ELAB_DEPTH: usize = 64;
         if self.elab_depth == 0 {
@@ -756,12 +767,19 @@ impl ElabCtx {
                             "`:auto` requires a callee: `(:auto fn arg1 ...)`",
                         ));
                     }
-                    let mut acc =
-                        Term::app(Term::Global("@auto".into()), self.elab_term(&items[1])?);
-                    for a in &items[2..] {
-                        acc = Term::app(acc, self.elab_term(a)?);
-                    }
-                    return Ok(acc);
+                    let added = items.len() - 1;
+                    self.check_flat_chain(":auto", added)?;
+                    self.elab_depth += added;
+                    let res = (|| {
+                        let mut acc =
+                            Term::app(Term::Global("@auto".into()), self.elab_term(&items[1])?);
+                        for a in &items[2..] {
+                            acc = Term::app(acc, self.elab_term(a)?);
+                        }
+                        Ok(acc)
+                    })();
+                    self.elab_depth -= added;
+                    return res;
                 }
                 "unfold" => {
                     expect_len(":unfold", items, 2)?;
@@ -795,7 +813,25 @@ impl ElabCtx {
                 "pi" => {
                     expect_len(":pi", items, 3)?;
                     let binders = self.push_binder_telescope(&items[1])?;
-                    let mut body_ty = self.elab_term(&items[2])?;
+                    let added = binders.len();
+                    if let Err(e) = self.check_flat_chain(":pi", added) {
+                        for _ in 0..added {
+                            self.pop_local();
+                        }
+                        return Err(e);
+                    }
+                    self.elab_depth += added;
+                    let body_res = self.elab_term(&items[2]);
+                    self.elab_depth -= added;
+                    let mut body_ty = match body_res {
+                        Ok(b) => b,
+                        Err(e) => {
+                            for _ in 0..added {
+                                self.pop_local();
+                            }
+                            return Err(e);
+                        }
+                    };
                     for (mult, param_ty) in binders.into_iter().rev() {
                         self.pop_local();
                         body_ty = Term::pi(mult, param_ty, body_ty);
@@ -806,26 +842,51 @@ impl ElabCtx {
                     if items.len() < 3 {
                         return Err(SexprError::elab("`:->` requires at least 2 arguments"));
                     }
-                    let mut acc = self.elab_term(items.last().unwrap())?;
-                    for param in items[1..items.len() - 1].iter().rev() {
-                        let (mult, pty) = match param {
-                            Sexpr::List(pair) if pair.len() == 2 => {
-                                if let Ok(m) = parse_usage_marker(&pair[0]) {
-                                    (m, self.elab_term(&pair[1])?)
-                                } else {
-                                    (Usage::Many, self.elab_term(param)?)
+                    let added = items.len() - 2;
+                    self.check_flat_chain(":->", added)?;
+                    self.elab_depth += added;
+                    let res = (|| {
+                        let mut acc = self.elab_term(items.last().unwrap())?;
+                        for param in items[1..items.len() - 1].iter().rev() {
+                            let (mult, pty) = match param {
+                                Sexpr::List(pair) if pair.len() == 2 => {
+                                    if let Ok(m) = parse_usage_marker(&pair[0]) {
+                                        (m, self.elab_term(&pair[1])?)
+                                    } else {
+                                        (Usage::Many, self.elab_term(param)?)
+                                    }
                                 }
-                            }
-                            _ => (Usage::Many, self.elab_term(param)?),
-                        };
-                        acc = Term::arrow(mult, pty, acc);
-                    }
-                    return Ok(acc);
+                                _ => (Usage::Many, self.elab_term(param)?),
+                            };
+                            acc = Term::arrow(mult, pty, acc);
+                        }
+                        Ok(acc)
+                    })();
+                    self.elab_depth -= added;
+                    return res;
                 }
                 "lam" => {
                     expect_len(":lam", items, 3)?;
                     let binders = self.push_binder_telescope(&items[1])?;
-                    let mut body = self.elab_term(&items[2])?;
+                    let added = binders.len();
+                    if let Err(e) = self.check_flat_chain(":lam", added) {
+                        for _ in 0..added {
+                            self.pop_local();
+                        }
+                        return Err(e);
+                    }
+                    self.elab_depth += added;
+                    let body_res = self.elab_term(&items[2]);
+                    self.elab_depth -= added;
+                    let mut body = match body_res {
+                        Ok(b) => b,
+                        Err(e) => {
+                            for _ in 0..added {
+                                self.pop_local();
+                            }
+                            return Err(e);
+                        }
+                    };
                     for (mult, param_ty) in binders.into_iter().rev() {
                         self.pop_local();
                         body = Term::lam(mult, param_ty, body);
@@ -1263,13 +1324,26 @@ impl ElabCtx {
                         let Sexpr::List(vlist) = &ap[2] else {
                             return Err(SexprError::elab("`:arm` vars must be a list"));
                         };
-                        let mut arm_binders = Vec::with_capacity(vlist.len());
+                        let added = vlist.len();
+                        self.check_flat_chain(":arm", added)?;
+                        let mut arm_binders = Vec::with_capacity(added);
                         for v in vlist {
                             let (vm, vn) = parse_local_sigil(expect_atom(v, "match field var")?)?;
                             self.push_local(vm, vn.clone())?;
                             arm_binders.push(vm);
                         }
-                        let mut body = self.elab_term(&ap[3])?;
+                        self.elab_depth += added;
+                        let body_res = self.elab_term(&ap[3]);
+                        self.elab_depth -= added;
+                        let mut body = match body_res {
+                            Ok(b) => b,
+                            Err(e) => {
+                                for _ in 0..added {
+                                    self.pop_local();
+                                }
+                                return Err(e);
+                            }
+                        };
                         for vm in arm_binders.into_iter().rev() {
                             self.pop_local();
                             // Wrap in dummy `Lam` per field so de Bruijn indices stay 100% intact
@@ -1324,23 +1398,37 @@ impl ElabCtx {
                     if items.len() < 3 {
                         return Err(SexprError::elab("`:str.concat` requires >= 2 args"));
                     }
-                    let mut acc = self.elab_term(&items[1])?;
-                    for next in &items[2..] {
-                        let rhs = self.elab_term(next)?;
-                        acc = Term::prim(PrimOp::StrConcat, vec![acc, rhs]);
-                    }
-                    return Ok(acc);
+                    let added = items.len() - 2;
+                    self.check_flat_chain(":str.concat", added)?;
+                    self.elab_depth += added;
+                    let res = (|| {
+                        let mut acc = self.elab_term(&items[1])?;
+                        for next in &items[2..] {
+                            let rhs = self.elab_term(next)?;
+                            acc = Term::prim(PrimOp::StrConcat, vec![acc, rhs]);
+                        }
+                        Ok(acc)
+                    })();
+                    self.elab_depth -= added;
+                    return res;
                 }
                 "bytes.concat" => {
                     if items.len() < 3 {
                         return Err(SexprError::elab("`:bytes.concat` requires >= 2 args"));
                     }
-                    let mut acc = self.elab_term(&items[1])?;
-                    for next in &items[2..] {
-                        let rhs = self.elab_term(next)?;
-                        acc = Term::prim(PrimOp::BytesConcat, vec![acc, rhs]);
-                    }
-                    return Ok(acc);
+                    let added = items.len() - 2;
+                    self.check_flat_chain(":bytes.concat", added)?;
+                    self.elab_depth += added;
+                    let res = (|| {
+                        let mut acc = self.elab_term(&items[1])?;
+                        for next in &items[2..] {
+                            let rhs = self.elab_term(next)?;
+                            acc = Term::prim(PrimOp::BytesConcat, vec![acc, rhs]);
+                        }
+                        Ok(acc)
+                    })();
+                    self.elab_depth -= added;
+                    return res;
                 }
                 _ => {
                     if let Some(op) = try_parse_prim_op(kw) {
@@ -1355,12 +1443,19 @@ impl ElabCtx {
         }
 
         // General curried application `(f a1 a2 ...)`
-        let mut fun = self.elab_term(&items[0])?;
-        for arg in &items[1..] {
-            let a = self.elab_term(arg)?;
-            fun = Term::app(fun, a);
-        }
-        Ok(fun)
+        let added = items.len().saturating_sub(1);
+        self.check_flat_chain("app", added)?;
+        self.elab_depth += added;
+        let res = (|| {
+            let mut fun = self.elab_term(&items[0])?;
+            for arg in &items[1..] {
+                let a = self.elab_term(arg)?;
+                fun = Term::app(fun, a);
+            }
+            Ok(fun)
+        })();
+        self.elab_depth -= added;
+        res
     }
 
     fn elab_let_binding(
@@ -2223,13 +2318,16 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
             Sexpr::List(sig) if sig.len() >= 2 => {
                 let raw_path = expect_atom(&sig[0], "alias name")?;
                 let path = validate_decl_slot_path(raw_path, true)?;
+                ctx.check_flat_chain(":alias", sig.len() - 1)?;
                 let mut binders = Vec::with_capacity(sig.len() - 1);
                 for b in &sig[1..] {
                     let (mult, name, pty) = ctx.parse_typed_binder(b)?;
                     ctx.push_local(mult, name)?;
                     binders.push((mult, pty));
                 }
+                ctx.elab_depth += binders.len();
                 let mut body = ctx.elab_term(&parts[3])?;
+                ctx.elab_depth -= binders.len();
                 let mut contract = Term::Type(0);
                 for (mult, pty) in binders.into_iter().rev() {
                     ctx.pop_local();
@@ -2500,16 +2598,22 @@ struct PrintLookup<'a> {
     shift_carets: Option<&'a str>,
 }
 
-fn format_schema_name(name: &str, lookup: &PrintLookup<'_>) -> String {
+fn format_schema_name(
+    name: &str,
+    known_slots: &BTreeSet<SlotPath>,
+    lookup: &PrintLookup<'_>,
+) -> String {
     if let Some(own) = lookup.own_schema
         && name == own
     {
         return ".".to_string();
     }
+    let is_unshadowed_builtin =
+        is_ambient_builtin_global(name) && !known_slots.contains(&SlotPath::from_dotted(name));
     if let Some(carets) = lookup.shift_carets
         && !name.starts_with('^')
         && !name.starts_with('@')
-        && !is_ambient_builtin_global(name)
+        && !is_unshadowed_builtin
     {
         return format!("{carets}{name}");
     }
@@ -2788,7 +2892,7 @@ fn fmt_term(
                 out.push_str(&fmt_ambient_global(name));
             } else {
                 let sp = SlotPath::from_dotted(name);
-                let disp = format_schema_name(name, known_data);
+                let disp = format_schema_name(name, known_slots, known_data);
                 if impl_deps.contains(&sp) {
                     out.push_str(&format!("(:unfold {disp})"));
                 } else {
@@ -3291,7 +3395,7 @@ fn fmt_term(
         }
         Term::DataTy { name, args } => {
             let sp = SlotPath::from_dotted(name);
-            let disp = format_schema_name(name, known_data);
+            let disp = format_schema_name(name, known_slots, known_data);
             let unfold = impl_deps.contains(&sp);
             if args.is_empty() && unfold {
                 out.push_str(&format!("(:unfold {disp})"));
@@ -3335,7 +3439,7 @@ fn fmt_term(
                 .and_then(|cs| cs.get(*ctor_idx))
                 .map(|c| c.name.as_str())
                 .unwrap_or("Ctor");
-            let disp_dn = format_schema_name(data_name, known_data);
+            let disp_dn = format_schema_name(data_name, known_slots, known_data);
             let ctor_head = if disp_dn == "." {
                 format!(".{cname}")
             } else {
@@ -3441,7 +3545,7 @@ fn fmt_term(
                 })
                 .unwrap_or_else(|| "<Data>".to_string());
             let ctors_opt = known_data.data.get(inferred_data.as_str());
-            let disp_inferred = format_schema_name(&inferred_data, known_data);
+            let disp_inferred = format_schema_name(&inferred_data, known_slots, known_data);
             out.push_str("(:match ");
             fmt_term(
                 scrutinee,
@@ -3479,7 +3583,8 @@ fn fmt_term(
                     .unwrap_or("Arm");
                 out.push_str(&format!(" (:arm {cname} ("));
                 let base_n = locals.len();
-                for i in 0..arm.field_count {
+                let capped_fields = arm.field_count.min(256);
+                for i in 0..capped_fields {
                     if i > 0 {
                         out.push(' ');
                     }
@@ -3532,7 +3637,7 @@ fn fmt_term(
                     known_data,
                     out,
                 );
-                for _ in 0..arm.field_count {
+                for _ in 0..capped_fields {
                     locals.pop();
                 }
                 out.push(')');
@@ -3829,6 +3934,7 @@ fn print_resolved_slot_with_data(
             ctors,
             is_opaque,
             mode,
+            impl_deps,
             ..
         } => {
             let depth_carets = "^".repeat(path.0.len());
@@ -3844,7 +3950,7 @@ fn print_resolved_slot_with_data(
                 fmt_term_shifted(
                     ty,
                     &mut locals,
-                    &empty,
+                    impl_deps,
                     &empty,
                     known_slots,
                     known_data,
@@ -3863,7 +3969,7 @@ fn print_resolved_slot_with_data(
                     fmt_term_shifted(
                         fty,
                         &mut locals,
-                        &empty,
+                        impl_deps,
                         &empty,
                         known_slots,
                         known_data,
@@ -3882,6 +3988,7 @@ fn print_resolved_slot_with_data(
             fields,
             is_opaque,
             mode,
+            impl_deps,
             ..
         } => {
             let depth_carets = "^".repeat(path.0.len());
@@ -3893,7 +4000,7 @@ fn print_resolved_slot_with_data(
                 fmt_term_shifted(
                     fty,
                     &mut locals,
-                    &empty,
+                    impl_deps,
                     &empty,
                     known_slots,
                     known_data,
@@ -4662,12 +4769,29 @@ mod tests {
             "deep :let* elaboration appears superlinear: 1k={dt_s:.4}s 2k={dt_l:.4}s ratio={deep_ratio:.2}x"
         );
 
-        // Verify linear scaling on wide transactions (2k -> 4k clauses)
+        // Verify linear scaling on wide transactions (2k -> 4k clauses) using interleaved pairs
+        // so parallel workspace CPU bursts do not skew `small` vs `large` independently.
         let w_small = build_wide_tx(2_000);
         let w_large = build_wide_tx(4_000);
-        let wt_s = min_parse_s(&w_small, 2_000);
-        let wt_l = min_parse_s(&w_large, 4_000);
-        let wide_ratio = wt_l / wt_s.max(1e-6);
+        let mut wide_ratio = f64::INFINITY;
+        let mut wt_s = 0.0;
+        let mut wt_l = 0.0;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let d1 = parse_tx_sexpr(&w_small).expect("parse ok");
+            let s_dt = t0.elapsed().as_secs_f64();
+            assert_eq!(d1.delta.clauses.len(), 2_000);
+            let t1 = Instant::now();
+            let d2 = parse_tx_sexpr(&w_large).expect("parse ok");
+            let l_dt = t1.elapsed().as_secs_f64();
+            assert_eq!(d2.delta.clauses.len(), 4_000);
+            let r = l_dt / s_dt.max(1e-6);
+            if r < wide_ratio {
+                wide_ratio = r;
+                wt_s = s_dt;
+                wt_l = l_dt;
+            }
+        }
         assert!(
             wide_ratio < 3.4,
             "wide tx parsing appears superlinear: 2k={wt_s:.4}s 4k={wt_l:.4}s ratio={wide_ratio:.2}x"
