@@ -360,11 +360,11 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **Round 4** | `13185a5` | 6 | 15 | 15 | **36** (+Lows) | **100% FIXED** | `9badb7d`, `bb4e3b4`, `c203caa`, `148f097`, `09aec06` |
 | **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
 | **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **100% FIXED** (`S1`–`S5` all done) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
-| **Round 7** *(in progress)* | `273e177` | 2 | 14 | 10 | **26** (+6L) | **21/26 FIXED** (`S1`/`S2`/`S4`/`S5` done; `S3` in progress) | `aa9c6ca` (`S4`), `953fa70` (`S5`), `7f1d39d` (`S2`), `3a21a1f` (`S1`) |
+| **Round 7** | `273e177` | 2 | 14 | 10 | **26** (+6L) | **100% FIXED** (`S1`–`S5` all done) | `aa9c6ca` (`S4`), `953fa70` (`S5`), `7f1d39d` (`S2`), `3a21a1f` (`S1`), `4de8f8a` (`S3`) |
 
-*Workspace telemetry at Round 7 (`273e177` + Waves R7-1/2/4/5 `3a21a1f`):*
+*Workspace telemetry after Round 7 (`4de8f8a`):*
 - **Coverage (`cargo llvm-cov --workspace --summary-only` at `273e177`)**: **85.94%** line coverage (`50,308` lines, `7,071` missed; `82.46%` regions; `79.16%` functions) — up from `82.06%` baseline (`+3.88%`).
-- **Test gates (`3a21a1f`)**: `130/130` fast tests + `10/10` stress tests + `9/9` guardrails GREEN; fast gate `13.44 s` (`<= 30.0 s` cap); `glam-kernel` non-test LOC `4,248` (`745` stmts / `404` arms, `kernel_max_loc = 4300` after replacing recursive derived `PartialEq`/`Drop` on 41-variant `Term` with O(1)-stack iterative impls + zero-clone `whnf_cow`).
+- **Test gates (`4de8f8a`)**: `131/131` fast tests + `10/10` due stress tests + `9/9` guardrails GREEN; warm fast gate `11.55 s` (`<= 30.0 s` cap); `glam-kernel` non-test LOC `4,248` (`745` stmts / `404` arms, `kernel_max_loc = 4300` after replacing recursive derived `PartialEq`/`Drop` on 41-variant `Term` with O(1)-stack iterative impls + zero-clone `whnf_cow`).
 - **Kernel TCB Simplification Review (`4524109`)**: Audited all 5 non-test files (`check.rs`, `term.rs`, `prim.rs`, `usage.rs`, `lib.rs`). Measured true complexity at **677 statements (`;`) and 388 match arms (`=>`)** across 41 AST nodes, 30 total `PrimOp`s, QTT `{0,1,ω}`, substructural `{LINEAR,UNIQUE}`, second-class borrows/functions, mutual inductives with SCC strict positivity, structural `Rec`, `IsFlat`, `Prop` irrelevance, and abelian integer-ring conversion (physical LOC is ~3.6–4.7× statement count due to `rustfmt` wrapping). Simplified and trimmed non-test LOC from **`4,028` -> `3,968` LOC** (`-60` LOC; tightened `guardrails.toml` `kernel_max_loc = 4000`) by unifying `TypeWalk` (4 cycle-breaking walkers + zero `InductiveDecl` clones), `map_let_spine` (3 iterative `Let` loops), `check_inductive_field` (eliminating duplicate `type_props` traversals), `check_val_type_level`, `is_ground_value_ty`, `Term::is_leaf`, `with_ctx_rollback`/`with_two_locals`/`with_rec_locals`, stack-allocated zero-alloc `as_subterms`, and removing dead rollback state and repeated `ctors.clone()` in `register_inductive_group`.
 - **Already converged sub-areas at Round 6**: `glam-hash` (`0C/0H/0M`), 11/12 files in `glam-verify` + `glam-solver` (`0C/0H/0M`), and `glam-db` OCC / symlink-safe extraction / bundle atomicity / HTTP server / proof trust boundary (`0C/0H`).
 
@@ -454,16 +454,16 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R7-S2-08** | S2 | **Medium** | `glam-obj/src/resolve.rs:1595,2731,3108`, `infer.rs:170,308`, `sexpr.rs:2513` | Shadowing ambient builtin names (`Cursor`, `Dir`, `wrap_cycles`, ...) breaks mounting, late-bound inheritance, implicit synthesis, & firewalls | **FIXED** | `7f1d39d` |
 | **R7-S2-09** | S2 | **Medium** | `glam-obj/src/sexpr.rs:3827-3897` | `print_resolved_slot_with_data` drops `impl_deps` (`:unfold`) on `DataDecl` and `StructDecl` | **FIXED** | `7f1d39d` |
 | **R7-S2-10** | S2 | **Medium** | `glam-obj/src/envelope.rs:845,942,1091`, `sexpr.rs:3140-3173` | Unvalidated `RecordTy`/`RecordVal`/`Proj` field names in wire decode break roundtrip & allow S-expr syntax injection | **FIXED** | `7f1d39d` |
-| **R7-S3-01** | S3 | **High** | `glam-eval/src/eval.rs:1196,1352,1370,1399,1437,1566,2015` | Unmetered cloning/allocation in `StrVal`/`BytesVal`, `eval_lazy_val`, `RecordVal`/`Ctor`, `apply_callable_to_slot`, `Match`, & `Proj` | **OPEN** | *(queued: R7-3)* |
-| **R7-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:791-798,1530-1548` | `eval_lazy_val` unmetered `O(\|env\|*\|inner\|)` free-var rescans & `unfold_type_head` swallows `StepBudgetExhausted` | **OPEN** | *(queued: R7-3)* |
-| **R7-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:1510,1593,1946,3803-4027` | Unmetered `runtime_var_uses_at_most_one` causes `O(N^2)` on `Usage::One` `Let` chains & `O(K*\|body\|)` on loops | **OPEN** | *(queued: R7-3)* |
-| **R7-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:1017-1091` | `is_erased_proof_term_in_scope` ignores runtime `env` `Value::Erased` slots & truncates depth at 64 bits (`u64` mask) | **OPEN** | *(queued: R7-3)* |
-| **R7-S3-05** | S3 | **Medium** | `glam-eval/src/eval.rs:3243-3264` | `term_mentions_runtime_free_var` does not strip `@layer.<k>.` prefixes, rejecting valid `LazyVal` calls to `@prior` functions | **OPEN** | *(queued: R7-3)* |
+| **R7-S3-01** | S3 | **High** | `glam-eval/src/eval.rs:1196,1352,1370,1399,1437,1566,2015` | Unmetered cloning/allocation in `StrVal`/`BytesVal`, `eval_lazy_val`, `RecordVal`/`Ctor`, `apply_callable_to_slot`, `Match`, & `Proj` | **FIXED** | `4de8f8a` |
+| **R7-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:791-798,1530-1548` | `eval_lazy_val` unmetered `O(\|env\|*\|inner\|)` free-var rescans & `unfold_type_head` swallows `StepBudgetExhausted` | **FIXED** | `4de8f8a` |
+| **R7-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:1510,1593,1946,3803-4027` | Unmetered `runtime_var_uses_at_most_one` causes `O(N^2)` on `Usage::One` `Let` chains & `O(K*\|body\|)` on loops | **FIXED** | `4de8f8a` |
+| **R7-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:1017-1091` | `is_erased_proof_term_in_scope` ignores runtime `env` `Value::Erased` slots & truncates depth at 64 bits (`u64` mask) | **FIXED** | `4de8f8a` |
+| **R7-S3-05** | S3 | **Medium** | `glam-eval/src/eval.rs:3243-3264` | `term_mentions_runtime_free_var` does not strip `@layer.<k>.` prefixes, rejecting valid `LazyVal` calls to `@prior` functions | **FIXED** | `4de8f8a` |
 | **R7-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:659-662,411-421,1261-1425,1519` | `VerifiedFragBuilder::emit_ret()` leaves `reachable = true`, letting dead post-`ret` code/splices discharge VCs and rejecting valid early-return functions | **FIXED** | `aa9c6ca` |
 | **R7-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:3630-3905` | Mutant QTT cone / `scoped_mutant_law_v3` cache unsoundness under late-bound inheritance into traits, 0-slot mid-hops, & nested late-bound projections | **FIXED** | `953fa70` |
 | **R7-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1135-1146,1278-1300,3984` | Destructive parent-edit `root_parent_digest` omits `root_node.clauses` / `root_sh` | **FIXED** | `953fa70` |
 
-*(Also tracked & bundled with waves: `R7-S4-02` Low FIXED `aa9c6ca`, `R7-S5-L1..L2` Low FIXED `953fa70`, `R7-S2-11` Low FIXED `7f1d39d`, `R7-S3-L1..L2` Low queued in R7-3.)*
+*(Also tracked & bundled with waves: `R7-S4-02` Low FIXED `aa9c6ca`, `R7-S5-L1..L2` Low FIXED `953fa70`, `R7-S2-11` Low FIXED `7f1d39d`, `R7-S3-L1..L2` Low FIXED `4de8f8a`.)*
 
 ---
 
