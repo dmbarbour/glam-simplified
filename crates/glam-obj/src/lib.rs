@@ -7487,4 +7487,575 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r11_s2_sanitize_guards_lattice_c3_oom_and_linear_prior() {
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse_tx({src}): {e}"));
+            let mut node = SpecNode::new();
+            node.parents.extend(tx.delta.add_parents);
+            node.clauses.extend(tx.delta.clauses);
+            store.insert(node)
+        };
+        let uri = |sh: &SpecHash| format!("@{}", sh.to_uri_string());
+
+        // ------------------------------------------------------------------
+        // R11-S2-01 (CRITICAL): Sanitized edges under non-mount `outer_map`
+        // MUST preserve `BundleGuard` prefix stripping so downstream `LateBound`
+        // inheritors enforce `:forbid`, virtualization remaps, & late-bound dispatch!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sub = insert_tx(
+                &mut store,
+                "(:tx (:introduce run : :U64 = ((:lam ((:using $m : T)) ($m.m 1)) (:bundle T Inst))))",
+            );
+            let parent = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Child (:add-parent {})))", uri(&sub)),
+            );
+            let em_host = EdgeMap::split(
+                PathMap::mount(["Host"]),
+                PathMap::mount(["Host"]).with_prefix_rule(["Child", "T"], Some(["T"])),
+            );
+            let base_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend T (:abstract m : (:-> ($ :U64) :U64)))
+                  (:extend Host.Child.Inst (:introduce m : (:-> ($ :U64) :U64) = (:lam ($x : :U64) 100)))
+                  (:extend OtherVirt.Sandbox (:introduce m : (:-> ($ :U64) :U64) = (:lam ($x : :U64) 777))))"#,
+            )
+            .unwrap();
+
+            // (a) `OtherForbid` forbidding `Inst.m` MUST fail with `ForbiddenPath`!
+            let mut node_forbid = SpecNode::new().with_parent(ParentEdge::Static {
+                spec: parent.clone(),
+                edge_map: em_host.clone(),
+            });
+            node_forbid.clauses.extend(base_tx.delta.clauses.clone());
+            let forbid_inst_m = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity().with_prefix_rule(["Inst", "m"], None::<[&str; 0]>),
+            );
+            node_forbid.clauses.push(SlotClause::new(
+                SlotPath::single("OtherForbid"),
+                ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::LateBound {
+                        depth: 1,
+                        target_slot: SlotPath::from_dotted("Host.Child"),
+                        edge_map: forbid_inst_m,
+                    }],
+                    ..SpecDelta::default()
+                }),
+            ));
+            let r_forbid = store.insert(node_forbid);
+            assert!(
+                matches!(
+                    resolve_object(&mut store, r_forbid),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R11-S2-01a: LateBound OtherForbid over sanitized Host.Child MUST enforce Inst.m :forbid"
+            );
+
+            // (b) `OtherVirt` remapping `Inst.m -> Sandbox.m` AND `OtherLate` overriding `Inst.m = 999`:
+            let mut node_ok = SpecNode::new().with_parent(ParentEdge::Static {
+                spec: parent,
+                edge_map: em_host,
+            });
+            node_ok.clauses.extend(base_tx.delta.clauses);
+            let virt_em = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity().with_prefix_rule(["Inst", "m"], Some(["Sandbox", "m"])),
+            );
+            node_ok.clauses.push(SlotClause::new(
+                SlotPath::single("OtherVirt"),
+                ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::LateBound {
+                        depth: 1,
+                        target_slot: SlotPath::from_dotted("Host.Child"),
+                        edge_map: virt_em,
+                    }],
+                    ..SpecDelta::default()
+                }),
+            ));
+            let late_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend OtherLate
+                    (:add-parent ^Host.Child)
+                    (:extend Inst (:override m = (:lam ($x : :U64) 999)))))"#,
+            )
+            .unwrap();
+            node_ok.clauses.extend(late_tx.delta.clauses);
+            let r_ok = store.insert(node_ok);
+            let obj_ok = resolve_object(&mut store, r_ok).expect("R11-S2-01b resolve");
+            let virt_term = format!(
+                "{:?}",
+                obj_ok.slots[&SlotPath::from_dotted("OtherVirt.run")].top_term()
+            );
+            assert!(
+                virt_term.contains("OtherVirt.Sandbox.m") || virt_term.contains("Sandbox.m"),
+                "R11-S2-01b: OtherVirt.run must virtualize Inst.m -> Sandbox.m, got {virt_term}"
+            );
+            assert!(
+                !virt_term.contains("Host.Child.Inst.m"),
+                "R11-S2-01b: OtherVirt.run must NOT leak Host.Child.Inst.m, got {virt_term}"
+            );
+            let late_term = format!(
+                "{:?}",
+                obj_ok.slots[&SlotPath::from_dotted("OtherLate.run")].top_term()
+            );
+            assert!(
+                late_term.contains("OtherLate.Inst.m"),
+                "R11-S2-01c: OtherLate.run must late-dispatch to OtherLate.Inst.m, got {late_term}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S2-02 (HIGH): Sanitized edges MUST NOT resurrect `RemoveTree`/
+        // `Remove`-deleted slots, drop nested `Extend` sub-parents, or cause
+        // spurious `AmbiguousIntroduction` on `Replace`!
+        // ------------------------------------------------------------------
+        {
+            // (a) `RemoveTree` resurrection check
+            let mut store = SpecStore::new();
+            let base_spec = insert_tx(
+                &mut store,
+                "(:tx (:extend sub (:introduce secret : :U64 = 42)))",
+            );
+            let child_spec = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove-tree sub))", uri(&base_spec)),
+            );
+            let wrapper = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Box (:add-parent {})))", uri(&child_spec)),
+            );
+            let em_host = EdgeMap::split(
+                PathMap::mount(["Host"]),
+                PathMap::mount(["Host"]).with_prefix_rule(["Box", "dummy"], Some(["Other"])),
+            );
+            let mut root = SpecNode::new().with_parent(ParentEdge::Static {
+                spec: wrapper,
+                edge_map: em_host,
+            });
+            root.clauses.extend(
+                parse_tx_sexpr("(:tx (:extend Copy (:add-parent ^Host.Box)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let r_sh = store.insert(root);
+            let obj = resolve_object(&mut store, r_sh).expect("R11-S2-02a resolve");
+            assert!(
+                !obj.slots
+                    .contains_key(&SlotPath::from_dotted("Copy.sub.secret")),
+                "R11-S2-02a: RemoveTree-deleted secret MUST NOT be resurrected in Copy"
+            );
+
+            // (b) Nested `Extend` sub-parent under sanitized `defs` remap
+            let inner = insert_tx(&mut store, "(:tx (:introduce z : :U64 = 77))");
+            let sub = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Nested (:add-parent {})))", uri(&inner)),
+            );
+            let parent = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Child (:add-parent {})))", uri(&sub)),
+            );
+            let em_remap = EdgeMap::split(
+                PathMap::mount(["Host"]).with_prefix_rule(
+                    ["Child", "Nested", "z"],
+                    Some(["Host", "Child", "Nested", "w"]),
+                ),
+                PathMap::mount(["Host"]),
+            );
+            let mut root_b = SpecNode::new().with_parent(ParentEdge::Static {
+                spec: parent,
+                edge_map: em_remap,
+            });
+            root_b.clauses.extend(
+                parse_tx_sexpr("(:tx (:extend Other (:add-parent ^Host.Child)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let rb_sh = store.insert(root_b);
+            let obj_b = resolve_object(&mut store, rb_sh).expect("R11-S2-02b resolve");
+            assert_eq!(
+                obj_b
+                    .slots
+                    .get(&SlotPath::from_dotted("Other.Nested.w"))
+                    .and_then(|s| s.top_term()),
+                Some(&Term::u64_val(77)),
+                "R11-S2-02b: Other.Nested.w must inherit remapped nested Extend sub-parent (77)"
+            );
+
+            // (c) Sibling non-sanitized `Base` + sanitized `Stripper(Remove x)` AND `Fixer(Replace x : Bool = true)`
+            // sharing exact `(Base, mounted_em)` plus sanitized resolved diamond `Replace`!
+            let base_x = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let stripper = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove x))", uri(&base_x)),
+            );
+            let fixer = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:replace x : :Bool = :true))",
+                    uri(&base_x)
+                ),
+            );
+            let wrap_strip = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Box (:add-parent {})))", uri(&stripper)),
+            );
+            let wrap_fix = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Box (:add-parent {})))", uri(&fixer)),
+            );
+            let em_s = EdgeMap::split(
+                PathMap::mount(["Host"]),
+                PathMap::mount(["Host"])
+                    .with_prefix_rule(["Box", "dummy"], Some(["Host", "Box", "Other"])),
+            );
+            let rel_match = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity().with_prefix_rule(["dummy"], Some(["Other"])),
+            );
+            // Non-sanitized `Host.Box -> (base_x, rel_match)` shares identical `(base_x, mounted_em)`
+            // with sanitized `wrap_strip`/`wrap_fix` under `em_s`!
+            let base_host = store.insert(SpecNode {
+                parents: Vec::new(),
+                clauses: vec![SlotClause::new(
+                    SlotPath::from_dotted("Host.Box"),
+                    ClauseKind::Extend(SpecDelta {
+                        add_parents: vec![ParentEdge::Static {
+                            spec: base_x.clone(),
+                            edge_map: rel_match,
+                        }],
+                        ..SpecDelta::default()
+                    }),
+                )],
+            });
+            let mut root_strip = SpecNode::new()
+                .with_parent(ParentEdge::static_parent(base_host.clone()))
+                .with_parent(ParentEdge::Static {
+                    spec: wrap_strip,
+                    edge_map: em_s.clone(),
+                });
+            root_strip.clauses.extend(
+                parse_tx_sexpr("(:tx (:extend Copy (:add-parent ^Host.Box)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let rs_sh = store.insert(root_strip);
+            let obj_s = resolve_object(&mut store, rs_sh).expect("R11-S2-02c strip resolve");
+            assert!(
+                !obj_s.slots.contains_key(&SlotPath::from_dotted("Copy.x")),
+                "R11-S2-02c: sanitized sibling Remove MUST NOT resurrect Copy.x"
+            );
+
+            let mut root_fix = SpecNode::new()
+                .with_parent(ParentEdge::static_parent(base_host))
+                .with_parent(ParentEdge::Static {
+                    spec: wrap_fix,
+                    edge_map: em_s.clone(),
+                });
+            root_fix.clauses.extend(
+                parse_tx_sexpr("(:tx (:extend Copy (:add-parent ^Host.Box)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let rf_sh = store.insert(root_fix);
+            let obj_f = resolve_object(&mut store, rf_sh)
+                .expect("R11-S2-02c: sanitized sibling Replace must NOT cause AmbiguousIntroduction in Copy");
+            assert_eq!(
+                obj_f
+                    .slots
+                    .get(&SlotPath::from_dotted("Copy.x"))
+                    .and_then(|s| s.top_term()),
+                Some(&Term::BoolVal(true)),
+                "R11-S2-02c: Copy.x must resolve cleanly to BoolVal(true)"
+            );
+
+            // (d) Sanitized resolved diamond `[D1: Introduce x, D2: Introduce x, Join: Replace x]`
+            let d1 = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let d2 = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 2))");
+            let d_join = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 99))",
+                    uri(&d1),
+                    uri(&d2)
+                ),
+            );
+            let wrap_d = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Box (:add-parent {})))", uri(&d_join)),
+            );
+            let mut root_d = SpecNode::new().with_parent(ParentEdge::Static {
+                spec: wrap_d,
+                edge_map: em_s,
+            });
+            root_d.clauses.extend(
+                parse_tx_sexpr("(:tx (:extend Copy (:add-parent ^Host.Box)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let rd_sh = store.insert(root_d);
+            let obj_d = resolve_object(&mut store, rd_sh).expect(
+                "R11-S2-02d: sanitized diamond Replace must NOT cause AmbiguousIntroduction",
+            );
+            assert_eq!(
+                obj_d
+                    .slots
+                    .get(&SlotPath::from_dotted("Copy.x"))
+                    .and_then(|s| s.top_term()),
+                Some(&Term::u64_val(99)),
+                "R11-S2-02d: Copy.x must resolve cleanly to 99"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S2-03 (HIGH): Conflict-lattice C3 order-independence for
+        // `Remove -> Abstract|Default(Some) -> Override|Introduce` vs `Abstract|Default`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let l1 = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+            );
+            let l2 = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:abstract x : :U64))", uri(&l1)),
+            );
+            let l3_ov = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:override x = 3))", uri(&l2)),
+            );
+            let l3_in = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:introduce x : :U64 = 3))", uri(&l2)),
+            );
+            let r_abs = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:abstract x : :U64))", uri(&base)),
+            );
+
+            for (label, l3) in [("Override", l3_ov), ("Introduce", l3_in)] {
+                let j1 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&l3),
+                        uri(&r_abs)
+                    ),
+                );
+                let j2 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&r_abs),
+                        uri(&l3)
+                    ),
+                );
+                let o1 = resolve_object(&mut store, j1)
+                    .unwrap_or_else(|e| panic!("R11-S2-03 ({label}) Join1 failed: {e}"));
+                let o2 = resolve_object(&mut store, j2)
+                    .unwrap_or_else(|e| panic!("R11-S2-03 ({label}) Join2 failed: {e}"));
+                assert_eq!(
+                    o1.slots[&SlotPath::single("x")].top_term(),
+                    Some(&Term::u64_val(3))
+                );
+                assert_eq!(
+                    o2.slots[&SlotPath::single("x")].top_term(),
+                    Some(&Term::u64_val(3))
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S2-04 (HIGH): Multiplicative `EdgeMap` deep-cloning OOM bombs
+        // in `c3::linearize` and Phase 0 MUST fail fast cleanly without OOM!
+        // ------------------------------------------------------------------
+        {
+            // (a) Fan-in bomb: 500-deep chain under 100-rule EdgeMap, 600 fan-in parents
+            let mut store = SpecStore::new();
+            let mut cur = insert_tx(&mut store, "(:tx (:introduce k0 : :U64 = 0))");
+            for i in 1..=500 {
+                let mut n = SpecNode::new().with_parent(ParentEdge::static_parent(cur));
+                if i == 500 {
+                    n.clauses.extend(
+                        parse_tx_sexpr("(:tx (:introduce ktop : :U64 = 1))")
+                            .unwrap()
+                            .delta
+                            .clauses,
+                    );
+                }
+                cur = store.insert(n);
+            }
+            let mut pm = PathMap::identity();
+            for r in 0..100 {
+                pm = pm.with_prefix_rule([format!("r{r}")], Some([format!("q{r}")]));
+            }
+            let bridge = store.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                spec: cur,
+                edge_map: EdgeMap::unified(pm),
+            }));
+            let mut root = SpecNode::new();
+            for p in 0..600 {
+                let mut pn = SpecNode::new().with_parent(ParentEdge::static_parent(bridge.clone()));
+                pn.clauses.extend(
+                    parse_tx_sexpr(&format!("(:tx (:introduce p{p} : :U64 = {p}))"))
+                        .unwrap()
+                        .delta
+                        .clauses,
+                );
+                let psh = store.insert(pn);
+                root.parents.push(ParentEdge::static_parent(psh));
+            }
+            let root_sh = store.insert(root);
+            assert!(
+                matches!(
+                    c3::linearize(&store, root_sh),
+                    Err(ObjError::ResourceLimitExceeded(_))
+                ),
+                "R11-S2-04a: multiplicative fan-in C3 merge bomb must fail fast with ResourceLimitExceeded"
+            );
+
+            // (b) 1,000-node linear chain under 500-rule EdgeMap: must fail fast with ResourceLimitExceeded
+            // (exceeding cumulative rule budget instead of cloning 500M BTreeMap entries in Phase 0!)
+            let mut store2 = SpecStore::new();
+            let mut c2 = insert_tx(&mut store2, "(:tx (:introduce a0 : :U64 = 0))");
+            for i in 1..=1_000 {
+                let mut n = SpecNode::new().with_parent(ParentEdge::static_parent(c2));
+                n.clauses.extend(
+                    parse_tx_sexpr(&format!("(:tx (:introduce a{i} : :U64 = {i}))"))
+                        .unwrap()
+                        .delta
+                        .clauses,
+                );
+                c2 = store2.insert(n);
+            }
+            let mut pm500 = PathMap::identity();
+            for r in 0..500 {
+                pm500 = pm500.with_prefix_rule([format!("x{r}")], Some([format!("y{r}")]));
+            }
+            let r2 = store2.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                spec: c2,
+                edge_map: EdgeMap::unified(pm500),
+            }));
+            assert!(
+                matches!(
+                    resolve_object(&mut store2, r2),
+                    Err(ObjError::ResourceLimitExceeded(_))
+                ),
+                "R11-S2-04b: 1,000-node x 500-rule linear chain must fail fast with ResourceLimitExceeded"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S2-05 (MEDIUM): Cooperative `@prior` override on `:linear`/`:unique`
+        // slot MUST check linear usage of `@prior` AND `elaborate_term` MUST emit
+        // `Usage::One` `Term::Let` that passes `glam_kernel::check`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let ok_sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :linear Tok (v : :U64))
+                  (:introduce mk : Tok = (:new Tok (v 1)))
+                  (:override mk =
+                    (:match _mk Tok Tok (:arm Mk ($v) (:new Tok (v (:u64.add.wrap $v 1)))))))"#,
+            );
+            let mut cache = CheckCache::new();
+            let rep = check_object(&mut store, &mut cache, &Env::new(), ok_sh)
+                .expect("R11-S2-05a: valid linear @prior override must pass check_object");
+            let mk_p = SlotPath::single("mk");
+            let elab = rep.resolved.slots[&mk_p]
+                .elaborate_term(&mk_p)
+                .expect("R11-S2-05a: elaborate_term");
+            assert!(
+                matches!(
+                    elab,
+                    Term::Let {
+                        mult: Usage::One,
+                        ..
+                    }
+                ),
+                "R11-S2-05a: elaborate_term on :linear slot MUST emit Usage::One Let, got {elab:?}"
+            );
+            let mut kenv = Env::new();
+            kenv.register_inductive_with_mode(
+                "Tok",
+                vec![],
+                vec![glam_kernel::CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::Many, Term::u64_ty())],
+                }],
+                glam_kernel::ResourceMode::LINEAR,
+            )
+            .unwrap();
+            glam_kernel::check(
+                &kenv,
+                &elab,
+                &Term::DataTy {
+                    name: "Tok".into(),
+                    args: vec![],
+                },
+            )
+            .expect("R11-S2-05a: elaborated linear @prior term MUST pass glam_kernel::check");
+
+            // Dropping `_mk` in a cooperative `:linear` override MUST fail `check_object`!
+            let drop_sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :linear Tok (v : :U64))
+                  (:introduce mk : Tok = (:new Tok (v 1)))
+                  (:override mk = (:let ($u : :U64) 0 (:new Tok (v $u)))))"#,
+            );
+            // That one has `uses_prior = false` (exclusive override, allowed!).
+            // Now mention `_mk` twice in a cooperative `:linear` override -> MUST FAIL!
+            let _ = drop_sh;
+            let dup_sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :linear Tok (v : :U64))
+                  (:introduce mk : Tok = (:new Tok (v 1)))
+                  (:override mk =
+                    (:match _mk Tok Tok
+                      (:arm Mk ($v)
+                        (:match _mk Tok Tok
+                          (:arm Mk ($v2) (:new Tok (v (:u64.add.wrap $v $v2)))))))))"#,
+            );
+            assert!(
+                check_object(&mut store, &mut CheckCache::new(), &Env::new(), dup_sh).is_err(),
+                "R11-S2-05b: duplicating :linear _mk in cooperative override MUST fail check_object"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S2-L1 (LOW): `(:ctor ^.Name)` parses cleanly without double dots!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data . () (Mk :U64))
+                  (:extend Sub (:introduce make : ^. = (:ctor ^.Mk 7))))"#,
+            );
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh)
+                .expect("R11-S2-L1: (:ctor ^.Mk 7) must resolve and typecheck cleanly");
+            let printed = crate::sexpr::print_resolved_object(&rep.resolved);
+            assert!(
+                !printed.contains("^..Mk"),
+                "R11-S2-L1: printer must not emit double-dot ^..Mk, got:\n{printed}"
+            );
+        }
+    }
 }

@@ -606,12 +606,35 @@ fn check_resolved(
                     }
                 }
 
-                check(&local_env, &layer.term, &layer.contract).map_err(|err| {
-                    ObjError::KernelCheckFailed {
-                        slot: path.clone(),
-                        err,
-                    }
-                })?;
+                // For cooperative overrides on `:linear`/`:unique` slots, check `@prior.<path>`
+                // through a `Usage::One` `Let` binding so duplicating/dropping `@prior` fails
+                // QTT linearity and matches `ResolvedSlot::elaborate_term` (`R11-S2-05`)!
+                if layer.uses_prior
+                    && idx > 0
+                    && glam_kernel::type_resource_mode(&local_env, &layers[idx - 1].contract)
+                        .is_substructural()
+                {
+                    let prior_sym = path.prior_symbol(0);
+                    let wrapped = Term::let_in(
+                        Usage::One,
+                        layers[idx - 1].contract.clone(),
+                        Term::Global(prior_sym.clone()),
+                        crate::resolve::replace_global_with_var(&layer.term, &prior_sym, 0),
+                    );
+                    check(&local_env, &wrapped, &layer.contract).map_err(|err| {
+                        ObjError::KernelCheckFailed {
+                            slot: path.clone(),
+                            err,
+                        }
+                    })?;
+                } else {
+                    check(&local_env, &layer.term, &layer.contract).map_err(|err| {
+                        ObjError::KernelCheckFailed {
+                            slot: path.clone(),
+                            err,
+                        }
+                    })?;
+                }
 
                 cache.verified_facts.insert(fact_key);
                 *checked_slots += 1;

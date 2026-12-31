@@ -24,6 +24,9 @@ pub struct SlotLayer {
     pub term: Term,
     pub deps: Vec<ReadDep>,
     pub uses_prior: bool,
+    /// QTT multiplicity used when elaborating `@prior` `Let`-binders (`Usage::One` for
+    /// `:linear`/`:unique` slots so `elaborate_term` passes `glam_kernel::check`, `R11-S2-05`).
+    pub prior_mult: Usage,
     pub interface_hash: InterfaceHash,
     pub impl_hash: ImplHash,
 }
@@ -126,17 +129,22 @@ pub(crate) fn elaborate_layers(path: &SlotPath, layers: &[SlotLayer]) -> Term {
     let mut acc = replace_global_with_var(&layers[layers.len() - 1].term, &prior_sym, 0);
     for k in (1..layers.len() - 1).rev() {
         let layer_body = replace_global_with_var(&layers[k].term, &prior_sym, 0);
-        acc = Term::let_in(Usage::Many, layers[k].contract.clone(), layer_body, acc);
+        acc = Term::let_in(
+            layers[k].prior_mult,
+            layers[k].contract.clone(),
+            layer_body,
+            acc,
+        );
     }
     Term::let_in(
-        Usage::Many,
+        layers[0].prior_mult,
         layers[0].contract.clone(),
         layers[0].term.clone(),
         acc,
     )
 }
 
-fn replace_global_with_var(term: &Term, target: &str, depth: usize) -> Term {
+pub(crate) fn replace_global_with_var(term: &Term, target: &str, depth: usize) -> Term {
     if matches!(term, Term::Let { .. }) {
         let mut frames = Vec::new();
         let mut cur = term;
@@ -474,21 +482,98 @@ struct TraitInfo {
     member_index: BTreeMap<String, usize>,
 }
 
-/// Resolve an object (`root`) from `store`, returning its C3 MRO, unified resolved slots
-/// (including lowered open `:data`/`:struct` schemas), two-part hashes, and unfulfilled abstracts.
-pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedObject, ObjError> {
-    let mro = linearize(store, root.clone())?;
+/// Interned bitset ancestor index eliminating `O(N^2 * R)` owned-`EdgeMap` deep cloning in
+/// Phase 0 and Phase 2 (`R11-S2-04`). Every distinct `MappedSpec` is stored ONCE in `ids`.
+struct AncestorMap {
+    ids: HashMap<MappedSpec, u32>,
+    anc: Vec<Vec<u64>>,
+}
 
-    // Phase 0: Build exact `MappedSpec`-keyed non-empty ancestor map bottom-up over `mro.rev()`.
-    let mut ancestors: HashMap<MappedSpec, HashSet<MappedSpec>> = HashMap::new();
-    {
-        let mut all_anc: HashMap<MappedSpec, HashSet<MappedSpec>> =
-            HashMap::with_capacity(mro.len());
-        for ms in mro.iter().rev() {
-            let mut anc = HashSet::new();
-            let mut has_clauses = false;
+impl AncestorMap {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            ids: HashMap::with_capacity(cap),
+            anc: Vec::with_capacity(cap),
+        }
+    }
+
+    fn intern(&mut self, ms: &MappedSpec) -> u32 {
+        if let Some(&id) = self.ids.get(ms) {
+            return id;
+        }
+        let id = self.anc.len() as u32;
+        self.ids.insert(ms.clone(), id);
+        self.anc.push(Vec::new());
+        id
+    }
+
+    fn set_bit(&mut self, child_id: u32, anc_id: u32) {
+        let word = (anc_id / 64) as usize;
+        let bit = 1u64 << (anc_id % 64);
+        let row = &mut self.anc[child_id as usize];
+        if row.len() <= word {
+            row.resize(word + 1, 0);
+        }
+        row[word] |= bit;
+    }
+
+    fn has_bit(&self, child_id: u32, anc_id: u32) -> bool {
+        let word = (anc_id / 64) as usize;
+        self.anc
+            .get(child_id as usize)
+            .and_then(|row| row.get(word))
+            .is_some_and(|&w| (w & (1u64 << (anc_id % 64))) != 0)
+    }
+
+    fn union_from(&mut self, child_id: u32, parent_id: u32) {
+        let p_len = self.anc[parent_id as usize].len();
+        if p_len == 0 || child_id == parent_id {
+            return;
+        }
+        if self.anc[child_id as usize].len() < p_len {
+            self.anc[child_id as usize].resize(p_len, 0);
+        }
+        for w in 0..p_len {
+            let bits = self.anc[parent_id as usize][w];
+            self.anc[child_id as usize][w] |= bits;
+        }
+    }
+
+    fn is_ancestor(&self, prev: &MappedSpec, cur: &MappedSpec) -> bool {
+        let (Some(&pid), Some(&cid)) = (self.ids.get(prev), self.ids.get(cur)) else {
+            return false;
+        };
+        self.has_bit(cid, pid)
+    }
+
+    fn grant_to_author_and_descendants(&mut self, author: &MappedSpec, sources: &[MappedSpec]) {
+        if sources.is_empty() {
+            return;
+        }
+        let author_id = self.intern(author);
+        let src_ids: Vec<u32> = sources.iter().map(|s| self.intern(s)).collect();
+        for &sid in &src_ids {
+            self.set_bit(author_id, sid);
+        }
+        let n = self.anc.len();
+        for cid in 0..n {
+            if self.has_bit(cid as u32, author_id) {
+                for &sid in &src_ids {
+                    self.set_bit(cid as u32, sid);
+                }
+            }
+        }
+    }
+
+    fn populate_mro_bottom_up(
+        &mut self,
+        store: &SpecStore,
+        mro_slice: &[MappedSpec],
+    ) -> Result<(), ObjError> {
+        let mut seen_local: HashSet<u32> = HashSet::with_capacity(mro_slice.len());
+        for ms in mro_slice.iter().rev() {
+            let ms_id = self.intern(ms);
             if let Some(node) = store.get(&ms.spec) {
-                has_clauses = !node.clauses.is_empty();
                 for edge in &node.parents {
                     if let ParentEdge::Static { spec, edge_map } = edge {
                         let composed_em = ms
@@ -499,26 +584,40 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                             spec: spec.clone(),
                             edge_map: composed_em,
                         };
+                        let pid = self.intern(&parent_ms);
                         if store
                             .get(&parent_ms.spec)
                             .is_some_and(|n| !n.clauses.is_empty())
                         {
-                            anc.insert(parent_ms.clone());
+                            self.set_bit(ms_id, pid);
                         }
-                        if let Some(panc) = all_anc.get(&parent_ms) {
-                            anc.extend(panc.iter().cloned());
+                        if seen_local.contains(&pid) {
+                            self.union_from(ms_id, pid);
                         } else {
-                            collect_mapped_ancestors(store, &parent_ms, &mut anc)?;
+                            let mut raw = HashSet::new();
+                            collect_mapped_ancestors(store, &parent_ms, &mut raw)?;
+                            for anc in raw {
+                                let aid = self.intern(&anc);
+                                self.set_bit(ms_id, aid);
+                            }
                         }
                     }
                 }
             }
-            if has_clauses {
-                ancestors.insert(ms.clone(), anc.clone());
-            }
-            all_anc.insert(ms.clone(), anc);
+            seen_local.insert(ms_id);
         }
+        Ok(())
     }
+}
+
+/// Resolve an object (`root`) from `store`, returning its C3 MRO, unified resolved slots
+/// (including lowered open `:data`/`:struct` schemas), two-part hashes, and unfulfilled abstracts.
+pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedObject, ObjError> {
+    let mro = linearize(store, root.clone())?;
+
+    // Phase 0: Build interned bitset ancestor map bottom-up over `mro.rev()` (`R11-S2-04`).
+    let mut ancestors = AncestorMap::with_capacity(mro.len());
+    ancestors.populate_mro_bottom_up(store, &mro)?;
 
     // Phase 1: Flatten all clauses & `Extend` blocks in base-to-derived MRO order,
     // resolving relative lexical `depth` AND applying `ms.edge_map` to BOTH contracts and bodies!
@@ -1152,7 +1251,12 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         struct_hashes.insert(p.clone(), (ih, mh));
     }
 
-    let (term_layers, impl_hashes) = compute_layer_and_impl_hashes(&lowered_terms, &iface_hashes)?;
+    let (term_layers, impl_hashes) = compute_layer_and_impl_hashes(
+        &lowered_terms,
+        &iface_hashes,
+        &lowered_data,
+        &lowered_structs,
+    )?;
 
     let mut slots = BTreeMap::new();
     let mut unfulfilled_abstracts = Vec::new();
@@ -2812,7 +2916,7 @@ fn resolve_sub_prefix_inheritance(
     initial_sub_parents: &BTreeMap<SlotPath, Vec<SubParentOp>>,
     remove_trees: &mut Vec<RemoveTreeOp>,
     rts_retracted_sub_parent: &mut HashSet<usize>,
-    ancestors: &mut HashMap<MappedSpec, HashSet<MappedSpec>>,
+    ancestors: &mut AncestorMap,
     phase2_firewall_edges: &mut Vec<(SlotPath, Phase2EdgeTarget, EdgeMap)>,
 ) -> Result<(), ObjError> {
     // Filter out any `SubParentOp` causally superseded by a `RemoveTreeOp` covering its prefix (R2-S2-09),
@@ -2872,11 +2976,14 @@ fn resolve_sub_prefix_inheritance(
     // keyed by `(proto_prefix, clause_idx)` (`R9-S2-01b`, `R10-S2-01`).
     let mut local_clause_guards: LocalClauseGuardsMap = HashMap::new();
     let mut local_extend_late_targets: LocalExtendLateTargetsMap = HashMap::new();
-    let mut next_sanitized_id: usize = 0;
     let mut deferred_local_builds: BTreeMap<SlotPath, (Vec<ParentEdge>, Vec<LateEdgeRec>)> =
         BTreeMap::new();
     let mut mounted_inherited_by_path: BTreeMap<SlotPath, Vec<FlatClause>> = BTreeMap::new();
-    let mut mounted_inherited_sources: Vec<(SlotPath, MappedSpec, Vec<MappedSpec>)> = Vec::new();
+    // `(mounted_prefix, source_ms, authors, is_sanitized_outer_map)`
+    let mut mounted_inherited_sources: Vec<(SlotPath, MappedSpec, Vec<MappedSpec>, bool)> =
+        Vec::new();
+    let mut sanitized_sources: HashSet<MappedSpec> = HashSet::new();
+    let mut non_sanitized_sources: HashSet<MappedSpec> = HashSet::new();
     // Host-declared nested sub-parents recorded per resolved descendant prefix so enclosing
     // `local_spec`s preserve nested `(:extend Child (:add-parent ...))` clauses (`R7-S2-04`, `R10-S2-02`)!
     type NestedSubEdgeRec = (
@@ -3247,183 +3354,21 @@ fn resolve_sub_prefix_inheritance(
                     &mut edge_sources_by_author,
                     &mut source_authors,
                 );
-                for anc in edge_ancs {
-                    record_edge_origin_and_author(
-                        anc,
-                        &origin,
-                        &op_source,
-                        &mut edge_origins,
-                        &mut edge_sources_by_author,
-                        &mut source_authors,
-                    );
-                }
                 if needs_sanitize {
                     // `outer_map` applied non-mount `defs`/`refs` remaps or `None` firewalls:
-                    // materialize this edge's already-mounted, post-RemoveTree, relativized
-                    // clauses into a sanitized `SpecNode` so `LateBound` inheritors NEVER bypass
-                    // `outer_map` virtualization or `defs` isolation (`R10-S2-02`)!
-                    let single_mount_sh = store.insert(SpecNode {
-                        parents: vec![ParentEdge::Static {
-                            spec: resolved_spec.clone(),
-                            edge_map: mounted_em.clone(),
-                        }],
-                        clauses: Vec::new(),
-                    });
-                    let single_mro = linearize(store, single_mount_sh)?;
-                    phase2_c3_nodes = phase2_c3_nodes.saturating_add(single_mro.len());
-                    if phase2_c3_nodes > MAX_PHASE2_C3_NODES {
-                        return Err(ObjError::ResourceLimitExceeded(format!(
-                            "Phase-2 sub-parent inheritance exceeded cumulative MRO node limit ({MAX_PHASE2_C3_NODES})"
-                        )));
+                    // mark `mounted_ms` + its ancestors as `sanitized_sources` so their ALREADY-mounted,
+                    // post-`ancestors`, post-`RemoveTree` clauses materialize directly into `local_spec(prefix)`
+                    // (preserving real `prefix` for `BundleGuard` stripping, nested `Extend` sub-parents,
+                    // and sibling `Remove`/`Replace` semantics, `R10-S2-02`, `R11-S2-01`, `R11-S2-02`)!
+                    sanitized_sources.insert(mounted_ms.clone());
+                    for anc in &edge_ancs {
+                        sanitized_sources.insert(anc.clone());
                     }
-                    let mut edge_by_path: BTreeMap<SlotPath, Vec<FlatClause>> = BTreeMap::new();
-                    let mut edge_rts: Vec<RemoveTreeOp> = Vec::new();
-                    let mut edge_nested_ign: BTreeMap<SlotPath, Vec<SubParentOp>> = BTreeMap::new();
-                    let empty_t = SlotPath(Vec::new());
-                    let mut edge_proto_map: HashMap<MappedSpec, Vec<SlotPath>> = HashMap::new();
-                    if let Some(ref seed_pfx) = proto_seed_opt {
-                        seed_proto_lineage(
-                            mounted_ms.clone(),
-                            seed_pfx.clone(),
-                            &prefix_late_edges,
-                            &mut edge_proto_map,
-                        )?;
-                    }
-                    for (s_idx, sm) in single_mro.iter().skip(1).rev().enumerate() {
-                        let snode = store
-                            .get(&sm.spec)
-                            .ok_or_else(|| ObjError::UnknownSpec(sm.spec.clone()))?
-                            .clone();
-                        if snode.clauses.is_empty() {
-                            continue;
-                        }
-                        let allow_ra = synthesized_locals.contains(&sm.spec);
-                        let pfx_list = if allow_ra {
-                            edge_proto_map.get(sm).map(Vec::as_slice).unwrap_or(&[])
-                        } else {
-                            &[]
-                        };
-                        let mut s_seq = 0usize;
-                        flatten_local_clauses(
-                            &snode.clauses,
-                            &SlotPath(Vec::new()),
-                            &empty_t,
-                            &sm.edge_map,
-                            sm,
-                            s_idx + 1,
-                            &mut s_seq,
-                            Some(&origin),
-                            allow_ra,
-                            pfx_list,
-                            &local_clause_guards,
-                            &local_extend_late_targets,
-                            &mut edge_by_path,
-                            &mut edge_rts,
-                            &mut edge_nested_ign,
-                        )?;
-                    }
-                    if !edge_rts.is_empty() {
-                        let empty_ret = HashSet::new();
-                        apply_deferred_remove_trees(
-                            &edge_rts,
-                            &empty_ret,
-                            &mut edge_by_path,
-                            ancestors,
-                        );
-                    }
-                    let known_now: BTreeSet<SlotPath> = clauses_by_path
-                        .keys()
-                        .chain(edge_by_path.keys())
-                        .cloned()
-                        .collect();
-                    let mut sanitized_clauses = Vec::new();
-                    let mut sanitized_guards: Vec<(usize, Vec<BundleGuard>, Vec<AmbientGuard>)> =
-                        Vec::new();
-                    for (fp, stream) in &edge_by_path {
-                        let Some(rel_p) = fp.strip_prefix(&prefix) else {
-                            continue;
-                        };
-                        let mut reset_i = 0usize;
-                        for (i, fc) in stream.iter().enumerate() {
-                            if matches!(
-                                fc.kind,
-                                FlatClauseKind::Replace { .. } | FlatClauseKind::Remove
-                            ) && stream[..i].iter().all(|prev| {
-                                is_ancestor_or_same(&prev.source, &fc.source, ancestors)
-                            }) {
-                                reset_i = i;
-                            }
-                        }
-                        let eff = &stream[reset_i..];
-                        if eff.is_empty() {
-                            continue;
-                        }
-                        let start_idx = match &eff[0].kind {
-                            FlatClauseKind::Remove => {
-                                match eff
-                                    .iter()
-                                    .position(|fc| !matches!(fc.kind, FlatClauseKind::Remove))
-                                {
-                                    Some(i) => i,
-                                    None => continue,
-                                }
-                            }
-                            _ => 0,
-                        };
-                        for (k, fc) in eff[start_idx..].iter().enumerate() {
-                            if !fc.bundle_guards.is_empty() || !fc.ambient_guards.is_empty() {
-                                sanitized_guards.push((
-                                    sanitized_clauses.len(),
-                                    fc.bundle_guards.clone(),
-                                    fc.ambient_guards.clone(),
-                                ));
-                            }
-                            let local_k = match &fc.kind {
-                                FlatClauseKind::Replace { contract, body } if k == 0 => {
-                                    flat_clause_to_local_kind(
-                                        &FlatClauseKind::Introduce {
-                                            contract: contract.clone(),
-                                            body: body.clone(),
-                                        },
-                                        &prefix,
-                                        &known_now,
-                                    )
-                                }
-                                other => flat_clause_to_local_kind(other, &prefix, &known_now),
-                            };
-                            sanitized_clauses.push(SlotClause::new(rel_p.clone(), local_k));
-                        }
-                    }
-                    let sanitized_key = SlotPath(vec![format!("@sanitized#{next_sanitized_id}")]);
-                    next_sanitized_id += 1;
-                    let sanitized_sh = store.insert(SpecNode {
-                        parents: Vec::new(),
-                        clauses: sanitized_clauses,
-                    });
-                    synthesized_locals.insert(sanitized_sh.clone());
-                    for (cl_idx, bgs, ags) in sanitized_guards {
-                        local_clause_guards.insert((sanitized_key.clone(), cl_idx), (bgs, ags));
-                    }
-                    my_late_edges.push((
-                        sanitized_sh.clone(),
-                        EdgeMap::identity(),
-                        sanitized_key.clone(),
-                    ));
-                    prefix_sub_records.push((
-                        orig_edge_clone,
-                        sanitized_sh.clone(),
-                        EdgeMap::identity(),
-                        op_source,
-                        origin.1,
-                        op_origin_opt,
-                        true,
-                        Some(sanitized_key),
-                    ));
-                    rel_edges.push(ParentEdge::Static {
-                        spec: sanitized_sh,
-                        edge_map: EdgeMap::identity(),
-                    });
                 } else {
+                    non_sanitized_sources.insert(mounted_ms.clone());
+                    for anc in &edge_ancs {
+                        non_sanitized_sources.insert(anc.clone());
+                    }
                     if let Some(ref seed_pfx) = proto_seed_opt {
                         my_late_edges.push((
                             resolved_spec.clone(),
@@ -3435,7 +3380,7 @@ fn resolve_sub_prefix_inheritance(
                         orig_edge_clone,
                         resolved_spec.clone(),
                         rel_em.clone(),
-                        op_source,
+                        op_source.clone(),
                         origin.1,
                         op_origin_opt,
                         false,
@@ -3445,6 +3390,16 @@ fn resolve_sub_prefix_inheritance(
                         spec: resolved_spec.clone(),
                         edge_map: rel_em,
                     });
+                }
+                for anc in edge_ancs {
+                    record_edge_origin_and_author(
+                        anc,
+                        &origin,
+                        &op_source,
+                        &mut edge_origins,
+                        &mut edge_sources_by_author,
+                        &mut source_authors,
+                    );
                 }
                 mount_edges.push(ParentEdge::Static {
                     spec: resolved_spec,
@@ -3474,8 +3429,7 @@ fn resolve_sub_prefix_inheritance(
                     )));
                 }
 
-                let mut sub_anc_local: HashMap<MappedSpec, HashSet<MappedSpec>> =
-                    HashMap::with_capacity(p_mro.len());
+                ancestors.populate_mro_bottom_up(store, &p_mro[1..])?;
                 let mut local_remove_trees: Vec<RemoveTreeOp> = Vec::new();
                 let empty_target = SlotPath(Vec::new());
 
@@ -3484,49 +3438,12 @@ fn resolve_sub_prefix_inheritance(
                         .get(&sm.spec)
                         .ok_or_else(|| ObjError::UnknownSpec(sm.spec.clone()))?
                         .clone();
-
-                    // Build non-empty ancestor closure bottom-up from direct parents in `p_mro`
-                    // (eliminates O(N^3) blowup on deep `LateBound` chains!).
-                    let mut raw_ancs = HashSet::new();
-                    for edge in &snode.parents {
-                        if let ParentEdge::Static { spec, edge_map } = edge {
-                            let composed_em = sm
-                                .edge_map
-                                .try_compose(edge_map)
-                                .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
-                            let parent_ms = MappedSpec {
-                                spec: spec.clone(),
-                                edge_map: composed_em,
-                            };
-                            if store
-                                .get(&parent_ms.spec)
-                                .is_some_and(|n| !n.clauses.is_empty())
-                            {
-                                raw_ancs.insert(parent_ms.clone());
-                            }
-                            if let Some(panc) = sub_anc_local.get(&parent_ms) {
-                                raw_ancs.extend(panc.iter().cloned());
-                            } else {
-                                collect_mapped_ancestors(store, &parent_ms, &mut raw_ancs)?;
-                            }
-                        }
-                    }
-
                     if snode.clauses.is_empty() {
-                        sub_anc_local.insert(sm.clone(), raw_ancs);
                         continue;
                     }
 
                     let mounted_source = sm.clone();
                     inherited_sources.insert(mounted_source.clone());
-
-                    if !raw_ancs.is_empty() {
-                        ancestors
-                            .entry(mounted_source.clone())
-                            .or_default()
-                            .extend(raw_ancs.iter().cloned());
-                    }
-                    sub_anc_local.insert(sm.clone(), raw_ancs);
 
                     let allow_root_anchor = synthesized_locals.contains(&sm.spec);
                     let proto_pfxs: &[SlotPath] = if allow_root_anchor {
@@ -3598,28 +3515,13 @@ fn resolve_sub_prefix_inheritance(
                         .filter(|ms| inherited_sources.contains(*ms))
                         .cloned()
                         .collect();
-                    if live_sources.is_empty() {
-                        continue;
-                    }
-                    ancestors
-                        .entry(author.clone())
-                        .or_default()
-                        .extend(live_sources.iter().cloned());
-                    let descendants: Vec<MappedSpec> = ancestors
-                        .iter()
-                        .filter(|(_, ancs)| ancs.contains(author))
-                        .map(|(ms, _)| ms.clone())
-                        .collect();
-                    for desc in descendants {
-                        ancestors
-                            .entry(desc)
-                            .or_default()
-                            .extend(live_sources.iter().cloned());
-                    }
+                    ancestors.grant_to_author_and_descendants(author, &live_sources);
                 }
                 for ms in &inherited_sources {
                     let auths = source_authors.get(ms).cloned().unwrap_or_default();
-                    mounted_inherited_sources.push((prefix.clone(), ms.clone(), auths));
+                    let is_san =
+                        sanitized_sources.contains(ms) && !non_sanitized_sources.contains(ms);
+                    mounted_inherited_sources.push((prefix.clone(), ms.clone(), auths, is_san));
                 }
                 for (mp, mut inh_stream) in inherited_by_path {
                     mounted_inherited_by_path
@@ -3663,17 +3565,19 @@ fn resolve_sub_prefix_inheritance(
                 continue;
             }
 
-            // Build `effective_inherited` from ALL sub-parent clauses mounted at or under `prefix`
-            // (excluding clauses mounted by an enclosing ancestor prefix above `prefix`, `R4-S2-09`, `R5-S2-03`).
+            // Build `effective_inherited` from non-sanitized sub-parent clauses mounted at or under
+            // `prefix` (sanitized `outer_map` clauses are materialized directly into `proto_clauses`
+            // so `LateBound` inheritors preserve exact firewalls, guards, nested `Extend`s, and
+            // `Remove`/`Replace` semantics, `R4-S2-09`, `R5-S2-03`, `R11-S2-01`, `R11-S2-02`).
             let own_or_desc_sources: HashSet<&MappedSpec> = mounted_inherited_sources
                 .iter()
-                .filter(|(mp, _, _)| mp.starts_with(&prefix))
-                .map(|(_, ms, _)| ms)
+                .filter(|(mp, _, _, is_san)| mp.starts_with(&prefix) && !*is_san)
+                .map(|(_, ms, _, _)| ms)
                 .collect();
             let own_only_sources: HashSet<&MappedSpec> = mounted_inherited_sources
                 .iter()
-                .filter(|(mp, _, _)| mp == &prefix)
-                .map(|(_, ms, _)| ms)
+                .filter(|(mp, _, _, is_san)| mp == &prefix && !*is_san)
+                .map(|(_, ms, _, _)| ms)
                 .collect();
             let mut effective_inherited: BTreeMap<SlotPath, Vec<FlatClause>> = BTreeMap::new();
             for (mp, mstream) in &mounted_inherited_by_path {
@@ -3711,23 +3615,12 @@ fn resolve_sub_prefix_inheritance(
             // Propagate nested `mounted_inherited_sources` strictly per recorded author (`R7-S2-03`).
             let desc_source_authors: Vec<(MappedSpec, Vec<MappedSpec>)> = mounted_inherited_sources
                 .iter()
-                .filter(|(mp, _, _)| mp.starts_with(&prefix) && mp != &prefix)
-                .map(|(_, ms, auths)| (ms.clone(), auths.clone()))
+                .filter(|(mp, _, _, _)| mp.starts_with(&prefix) && mp != &prefix)
+                .map(|(_, ms, auths, _)| (ms.clone(), auths.clone()))
                 .collect();
             for (ms, auths) in &desc_source_authors {
                 for author in auths {
-                    ancestors
-                        .entry(author.clone())
-                        .or_default()
-                        .insert(ms.clone());
-                    let descendants: Vec<MappedSpec> = ancestors
-                        .iter()
-                        .filter(|(_, ancs)| ancs.contains(author))
-                        .map(|(d, _)| d.clone())
-                        .collect();
-                    for desc in descendants {
-                        ancestors.entry(desc).or_default().insert(ms.clone());
-                    }
+                    ancestors.grant_to_author_and_descendants(author, std::slice::from_ref(ms));
                 }
             }
 
@@ -3881,7 +3774,15 @@ fn resolve_sub_prefix_inheritance(
                             && effective_inherited.get(full_p).is_some_and(|inh_stream| {
                                 let rem0 = &eff[0];
                                 let rem_eff = effective_order(rem0);
-                                inh_stream.iter().any(|ic| effective_order(ic) < rem_eff)
+                                inh_stream.iter().any(|ic| {
+                                    effective_order(ic) < rem_eff
+                                        || (ic.source != rem0.source
+                                            && is_ancestor_or_same(
+                                                &ic.source,
+                                                &rem0.source,
+                                                ancestors,
+                                            ))
+                                })
                             });
                         if has_prior_parent_def {
                             local_clauses.push(SlotClause::new(rel_p.clone(), ClauseKind::Remove));
@@ -4346,7 +4247,7 @@ fn apply_deferred_remove_trees(
     remove_trees: &[RemoveTreeOp],
     rts_retracted_sub_parent: &HashSet<usize>,
     clauses_by_path: &mut BTreeMap<SlotPath, Vec<FlatClause>>,
-    ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
+    ancestors: &AncestorMap,
 ) {
     for (rt_idx, rt) in remove_trees.iter().enumerate() {
         // Use host attaching `origin_op` causal order for deferred sub-parent `RemoveTree`s (`R8-S2-08`).
@@ -5196,12 +5097,8 @@ fn branches_conflict(a: BranchAction, b: BranchAction) -> bool {
     }
 }
 
-fn is_ancestor_or_same(
-    prev: &MappedSpec,
-    cur: &MappedSpec,
-    ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
-) -> bool {
-    prev == cur || ancestors.get(cur).is_some_and(|a| a.contains(prev))
+fn is_ancestor_or_same(prev: &MappedSpec, cur: &MappedSpec, ancestors: &AncestorMap) -> bool {
+    prev == cur || ancestors.is_ancestor(prev, cur)
 }
 
 fn supersedes_branch(
@@ -5209,7 +5106,7 @@ fn supersedes_branch(
     prev_act: BranchAction,
     prev_ord: (usize, usize),
     cur_cl: &FlatClause,
-    ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
+    ancestors: &AncestorMap,
 ) -> bool {
     is_ancestor_or_same(prev_src, &cur_cl.source, ancestors)
         || (prev_act == BranchAction::Removed
@@ -5225,7 +5122,7 @@ fn maximal_causal_ancestors(
     history: &[(usize, BranchAction, Option<Term>, bool)],
     clauses: &[FlatClause],
     cl: &FlatClause,
-    ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
+    ancestors: &AncestorMap,
 ) -> Vec<usize> {
     let mut anc_indices: Vec<usize> = Vec::new();
     for (hi, &(ci, act, _, _)) in history.iter().enumerate() {
@@ -5250,10 +5147,58 @@ fn maximal_causal_ancestors(
         .collect()
 }
 
+type ActiveBranch = (MappedSpec, BranchAction, Option<Term>, (usize, usize));
+
+/// Symmetric live-frontier conflict check over `active_branches` (`R11-S2-03`): returns `Some`
+/// iff two incomparable currently live branches conflict (`branches_conflict == true`), ensuring
+/// pruning a previously conflicting `Removed` ancestor via `Override`/`Introduce` clears stale
+/// `pending_conflict` identically across all C3 orders!
+fn find_active_conflict(
+    active_branches: &[ActiveBranch],
+    ancestors: &AncestorMap,
+) -> Option<(SpecHash, SpecHash)> {
+    for (i, (src_i, act_i, _, _)) in active_branches.iter().enumerate() {
+        for (src_j, act_j, _, _) in &active_branches[i + 1..] {
+            if !is_ancestor_or_same(src_i, src_j, ancestors)
+                && !is_ancestor_or_same(src_j, src_i, ancestors)
+                && branches_conflict(*act_i, *act_j)
+            {
+                return Some((src_i.spec.clone(), src_j.spec.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Check whether `max_ancs` (the immutable causal ancestors in `history`) contains any pair of
+/// incomparable conflicting branches (`R11-S2-03`).
+fn find_max_ancs_conflict(
+    max_ancs: &[usize],
+    history: &[(usize, BranchAction, Option<Term>, bool)],
+    clauses: &[FlatClause],
+    ancestors: &AncestorMap,
+) -> Option<(SpecHash, SpecHash)> {
+    for (idx_a, &hi) in max_ancs.iter().enumerate() {
+        let (ci, act_i, _, _) = history[hi];
+        let src_i = &clauses[ci].source;
+        for &hj in &max_ancs[idx_a + 1..] {
+            let (cj, act_j, _, _) = history[hj];
+            let src_j = &clauses[cj].source;
+            if !is_ancestor_or_same(src_i, src_j, ancestors)
+                && !is_ancestor_or_same(src_j, src_i, ancestors)
+                && branches_conflict(act_i, act_j)
+            {
+                return Some((src_i.spec.clone(), src_j.spec.clone()));
+            }
+        }
+    }
+    None
+}
+
 fn resolve_single_slot_clauses(
     path: &SlotPath,
     clauses: &[FlatClause],
-    ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
+    ancestors: &AncestorMap,
 ) -> Result<(SlotOutcome, Digest, Vec<AmbientGuard>), ObjError> {
     let mut ever_declared = false;
     let mut currently_removed = false;
@@ -5269,12 +5214,14 @@ fn resolve_single_slot_clauses(
     let mut active_struct_field: Option<(Term, Vec<ReadDep>)> = None;
     let mut active_schema_ambient_guards: Vec<AmbientGuard> = Vec::new();
     let mut is_default_only = false;
-    type ActiveBranch = (MappedSpec, BranchAction, Option<Term>, (usize, usize));
     let mut active_branches: Vec<ActiveBranch> = Vec::new();
     // `(cl_idx, action, causal_contract, has_concrete_term_at_point)`
     let mut history: Vec<(usize, BranchAction, Option<Term>, bool)> =
         Vec::with_capacity(clauses.len());
     let mut pending_conflict: Option<(SpecHash, SpecHash)> = None;
+    // Unresolved ancestor conflicts swallowed by a non-`Replace`/non-`Remove` clause (`(owner, a, b)`):
+    // cleared ONLY when a descendant `Replace` or `Remove` supersedes `owner` (`R10-S5-03`, `R11-S2-03`).
+    let mut latched_conflicts: Vec<(MappedSpec, SpecHash, SpecHash)> = Vec::new();
     let mut pending_ambiguous: Option<(SpecHash, SpecHash)> = None;
     let mut pending_contract_mismatch: Option<(Term, Term)> = None;
     let mut contract_replaced = false;
@@ -5323,6 +5270,11 @@ fn resolve_single_slot_clauses(
                 // Direct causal-ancestor contract mismatch is ALWAYS an immediate error regardless
                 // of incomparable siblings (`R7-S2-07b`).
                 check_anc_contract(c, &max_ancs, &history)?;
+                if let Some((a, b)) =
+                    find_max_ancs_conflict(&max_ancs, &history, clauses, ancestors)
+                {
+                    latched_conflicts.push((cl.source.clone(), a, b));
+                }
                 ever_declared = true;
                 // Non-writing `Abstract` MUST NOT prune ancestor `Exclusive`, `Cooperative`, OR
                 // `Removed` branches, otherwise `Remove` + `Abstract` hides `DiamondConflict`
@@ -5409,6 +5361,11 @@ fn resolve_single_slot_clauses(
             FlatClauseKind::Default { contract: c, body } => {
                 if let Some(ct) = c {
                     check_anc_contract(ct, &max_ancs, &history)?;
+                }
+                if let Some((a, b)) =
+                    find_max_ancs_conflict(&max_ancs, &history, clauses, ancestors)
+                {
+                    latched_conflicts.push((cl.source.clone(), a, b));
                 }
                 ever_declared = true;
                 // Prune ONLY superseded `Abstract` branches whose contract is not strictly stronger
@@ -5611,10 +5568,19 @@ fn resolve_single_slot_clauses(
                 let had_concrete_branch = active_branches.iter().any(|(_, act, _, _)| {
                     matches!(act, BranchAction::Exclusive | BranchAction::Cooperative)
                 });
-                // Prune causally superseded ancestor/same-spec (and pre-mount same-spec `Removed`) branches.
-                active_branches.retain(|(prev, act, _, pord)| {
-                    !supersedes_branch(prev, *act, *pord, cl, ancestors)
-                });
+                // Prune causally superseded ancestor/same-spec (and pre-mount same-spec `Removed`) branches,
+                // latching any unresolved conflict AMONG the pruned causal ancestors (since `Introduce`
+                // cannot resolve a diamond conflict; only `Replace`/`Remove` can, `R3-S2-11`, `R11-S2-03`).
+                let (pruned, kept): (Vec<_>, Vec<_>) =
+                    active_branches.drain(..).partition(|(prev, act, _, pord)| {
+                        supersedes_branch(prev, *act, *pord, cl, ancestors)
+                    });
+                active_branches = kept;
+                if let Some((a, b)) = find_active_conflict(&pruned, ancestors)
+                    .or_else(|| find_max_ancs_conflict(&max_ancs, &history, clauses, ancestors))
+                {
+                    latched_conflicts.push((cl.source.clone(), a, b));
+                }
                 if !currently_removed && !strong_introducers.is_empty() {
                     // Direct ancestor/same-spec duplicate Introduce is always an immediate error;
                     // incomparable sibling diamond Introduce is deferred so a join `Replace`/`Remove`
@@ -5688,6 +5654,9 @@ fn resolve_single_slot_clauses(
                     Some(c.clone()),
                     cl.order,
                 ));
+                if pending_ambiguous.is_none() && !had_concrete_branch {
+                    pending_conflict = find_active_conflict(&active_branches, ancestors);
+                }
                 clear_concrete(
                     &mut active_layers,
                     &mut active_data_schema,
@@ -5748,10 +5717,19 @@ fn resolve_single_slot_clauses(
                 if let Some(new_c) = c {
                     check_anc_contract(new_c, &max_ancs, &history)?;
                 }
-                // Prune ancestor/same-spec branches (fixes same-spec sequential override bug!).
-                active_branches.retain(|(prev, act, _, pord)| {
-                    !supersedes_branch(prev, *act, *pord, cl, ancestors)
-                });
+                // Prune ancestor/same-spec branches (fixes same-spec sequential override bug!),
+                // latching any unresolved conflict AMONG the pruned causal ancestors (since `Override`
+                // cannot resolve a diamond conflict; only `Replace`/`Remove` can, `R10-S5-03`, `R11-S2-03`).
+                let (pruned, kept): (Vec<_>, Vec<_>) =
+                    active_branches.drain(..).partition(|(prev, act, _, pord)| {
+                        supersedes_branch(prev, *act, *pord, cl, ancestors)
+                    });
+                active_branches = kept;
+                if let Some((a, b)) = find_active_conflict(&pruned, ancestors)
+                    .or_else(|| find_max_ancs_conflict(&max_ancs, &history, clauses, ancestors))
+                {
+                    latched_conflicts.push((cl.source.clone(), a, b));
+                }
 
                 let cur_action = if *uses_prior {
                     BranchAction::Cooperative
@@ -5801,14 +5779,10 @@ fn resolve_single_slot_clauses(
                     contract_ambient_guards = cl.ambient_guards.clone();
                 }
 
-                // Check for competing incomparable branches symmetrically (AUD-042b)!
-                if let Some((prev, _, _, _)) = active_branches
-                    .iter()
-                    .find(|(_, act, _, _)| branches_conflict(*act, cur_action))
-                {
-                    pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
-                }
+                // Re-evaluate live-frontier conflicts symmetrically after pruning superseded
+                // ancestors so `Remove -> Abstract|Default -> Override` clears stale conflicts (`R11-S2-03`)!
                 active_branches.push((cl.source.clone(), cur_action, causal_c.clone(), cl.order));
+                pending_conflict = find_active_conflict(&active_branches, ancestors);
                 if strong_introducers.is_empty() {
                     strong_introducers.push(cl.source.clone());
                 }
@@ -5874,6 +5848,8 @@ fn resolve_single_slot_clauses(
                 active_branches.retain(|(prev, act, _, pord)| {
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
                 });
+                latched_conflicts
+                    .retain(|(owner, _, _)| !is_ancestor_or_same(owner, &cl.source, ancestors));
                 strong_introducers.retain(|si| !is_ancestor_or_same(si, &cl.source, ancestors));
 
                 let mismatch_branch = active_branches
@@ -5906,6 +5882,9 @@ fn resolve_single_slot_clauses(
                     Some(c.clone()),
                     cl.order,
                 ));
+                if pending_ambiguous.is_none() {
+                    pending_conflict = find_active_conflict(&active_branches, ancestors);
+                }
                 strong_introducers.push(cl.source.clone());
                 currently_removed = false;
                 is_default_only = false;
@@ -5959,24 +5938,24 @@ fn resolve_single_slot_clauses(
                 active_branches.retain(|(prev, act, _, pord)| {
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
                 });
+                latched_conflicts
+                    .retain(|(owner, _, _)| !is_ancestor_or_same(owner, &cl.source, ancestors));
                 strong_introducers.retain(|si| !is_ancestor_or_same(si, &cl.source, ancestors));
 
                 if currently_removed && pending_conflict.is_none() && active_branches.is_empty() {
                     return Err(ObjError::RemoveUndefined(path.clone()));
                 }
 
-                if let Some((prev, _, _, _)) = active_branches
+                if !active_branches
                     .iter()
-                    .find(|(_, act, _, _)| branches_conflict(*act, BranchAction::Removed))
+                    .any(|(_, act, _, _)| branches_conflict(*act, BranchAction::Removed))
                 {
-                    pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
-                } else {
-                    pending_conflict = None;
                     pending_ambiguous = None;
                     pending_contract_mismatch = None;
                 }
 
                 active_branches.push((cl.source.clone(), BranchAction::Removed, None, cl.order));
+                pending_conflict = find_active_conflict(&active_branches, ancestors);
                 currently_removed = true;
                 contract = None;
                 contract_bundle_guards.clear();
@@ -5998,6 +5977,14 @@ fn resolve_single_slot_clauses(
 
     if let Some((first, second)) = pending_ambiguous {
         return Err(ObjError::AmbiguousIntroduction {
+            path: path.clone(),
+            first,
+            second,
+        });
+    }
+
+    if let Some((_, first, second)) = latched_conflicts.into_iter().next() {
+        return Err(ObjError::DiamondConflict {
             path: path.clone(),
             first,
             second,
@@ -6278,7 +6265,7 @@ fn is_substructural_term_ty(
     let mut stack: Vec<&Term> = vec![root];
     while let Some(ty) = stack.pop() {
         match ty {
-            Term::DataTy { name, .. } => {
+            Term::DataTy { name, args } => {
                 let sp = SlotPath::from_dotted(name);
                 if data_schemas
                     .get(&sp)
@@ -6288,6 +6275,9 @@ fn is_substructural_term_ty(
                         .is_some_and(|s| s.mode.is_substructural())
                 {
                     return true;
+                }
+                for a in args {
+                    stack.push(a);
                 }
             }
             Term::Global(name) => {
@@ -7660,6 +7650,8 @@ type LayerMap = BTreeMap<SlotPath, Vec<SlotLayer>>;
 fn compute_layer_and_impl_hashes(
     terms: &BTreeMap<SlotPath, PendingTermSlot>,
     iface_hashes: &BTreeMap<SlotPath, InterfaceHash>,
+    data_schemas: &BTreeMap<SlotPath, ResolvedDataInfo>,
+    struct_schemas: &BTreeMap<SlotPath, ResolvedStructInfo>,
 ) -> Result<(LayerMap, BTreeMap<SlotPath, ImplHash>), ObjError> {
     enum HashFrame<'a> {
         Enter(&'a SlotPath),
@@ -7830,12 +7822,23 @@ fn compute_layer_and_impl_hashes(
                                 ImplHash::from_digest(ch.finish())
                             }
                         };
+                        let prior_mult = if is_substructural_term_ty(
+                            &layer.contract,
+                            data_schemas,
+                            struct_schemas,
+                            terms,
+                        ) {
+                            Usage::One
+                        } else {
+                            Usage::Many
+                        };
                         built_layers.push(SlotLayer {
                             source_spec: layer.source_spec.clone(),
                             contract: layer.contract.clone(),
                             term: layer.term.clone(),
                             deps: sorted_deps,
                             uses_prior: layer.uses_prior,
+                            prior_mult,
                             interface_hash: layer_iface,
                             impl_hash: layer_impl,
                         });

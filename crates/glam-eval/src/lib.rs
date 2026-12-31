@@ -1642,6 +1642,7 @@ mod tests {
                             term: loop_term,
                             deps: vec![ReadDep::interface(loop_p.clone())],
                             uses_prior: false,
+                            prior_mult: glam_kernel::Usage::Many,
                             interface_hash: InterfaceHash::from_digest(zero_d),
                             impl_hash: ImplHash::from_digest(zero_d),
                         }],
