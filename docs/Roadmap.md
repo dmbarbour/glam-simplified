@@ -12,7 +12,7 @@ This file is a concise living index of **active reviews**, **active/queued plans
 
 ## Active Reviews
 
-- **[Pre-Phase-5 Comprehensive Audit](reviews/PrePhase5Audit-2026-12-30.md)** *(Paused post-Round 14 — 452/452 C/H/M closed across R1–R14)* — 9-track top-down + bottom-up verification audit + 14 adversarial convergence rounds. Paused after Round 14 to eliminate the ambient built-ins namespace collision and execute the kernel simplification & Lean 4 plan before final convergence certification and opening Phase 5.
+- **[Pre-Phase-5 Comprehensive Audit](reviews/PrePhase5Audit-2026-12-30.md)** *(Paused post-Round 14 — 452/452 C/H/M closed across R1–R14; ambient built-ins eliminated in `e7a43ae`)* — 9-track top-down + bottom-up verification audit + 14 adversarial convergence rounds. Paused after Round 14 + ambient built-ins elimination to execute the kernel simplification & Lean 4 plan before final convergence certification and opening Phase 5.
 
 ---
 

@@ -1,7 +1,7 @@
 # Plan: `glam-kernel` Simplification & Lean 4 Formalization / Verification Export
 
 - **Date:** 2026-12-31
-- **Status:** Queued *(Scheduled immediately after ambient built-ins elimination and before opening Phase 5)*
+- **Status:** Ready to Start *(Prerequisite ambient built-ins elimination DONE in `e7a43ae`; scheduled before opening Phase 5)*
 - **Owner:** Pre-Phase-5 TCB Hardening Track
 - **Baseline Measurement (`cb4b2e4`, post-Round 14):** `5,477` non-test LOC across `crates/glam-kernel/src/` (`check.rs`: `4,007`, `term.rs`: `970`, `prim.rs`: `396`, `usage.rs`: `91`, `lib.rs`: `13`; `guardrails.toml` `kernel_max_loc = 5500`).
 
@@ -72,7 +72,7 @@ Promoted from tentative Phase 6 into an **early Phase-5 / post-trim milestone** 
 
 ## 4. Sequencing & Exit Criteria
 
-1. **Prerequisite (Now):** Complete ambient built-ins elimination (`:`-prefixed builtin namespace, delete `AmbientGuard`/`is_ambient_builtin_global` and test fixtures `wrap_cycles`/`wrap_taint`).
+1. **Prerequisite (DONE — `e7a43ae`):** Ambient built-ins eliminated — runtime builtins moved into the structurally disjoint `:`-prefixed global namespace (`:Dir`, `:dir_empty`, etc.), `AmbientGuard`/`is_ambient_builtin_global` and leaked test fixtures `wrap_cycles`/`wrap_taint` deleted (`-358` net LOC, `-450+` LOC in `resolve.rs`), `166/166` fast + `10/10` stress + `9/9` guardrails green.
 2. **Step 1 (A1):** Remove Abelian decision procedure from `glam-kernel::def_eq`; add propositional normalizer/synthesis for `stdlib/units.glam` and `stress_test_4`.
 3. **Step 2 (A2–A3):** Demote `TryAlt` (+ evaluate `Lazy*`/`IsFlat`/`Record*`) and collapse iterative AST boilerplate; tighten `guardrails.toml` `kernel_max_loc` to reflect the trimmed kernel.
 4. **Step 3 (B1–B2):** Bootstrap `formal/lean/` core metatheory proof + `glam verify --export-lean` VC/proof export smoke gate (with `lean` checked in CI/optional stress gate).
