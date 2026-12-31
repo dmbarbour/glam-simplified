@@ -4219,11 +4219,12 @@ fn compute_mutant_qtt_cone(
         || delta_uses_trait_bundles(delta)
         || touches_base_trait
     {
-        seeds.extend(obj.slots.keys().cloned());
+        seeds.extend(obj.slots.keys().chain(obj.slot_provenance.keys()).cloned());
     } else {
-        // Expand `RemoveTree` prefixes to every existing slot beneath them.
+        // Expand `RemoveTree` prefixes to every existing AND provenance-tracked (e.g.
+        // already-`Removed` or orphan) slot beneath them (`R11-S5-03`).
         if !remove_trees.is_empty() {
-            for sp in obj.slots.keys() {
+            for sp in obj.slots.keys().chain(obj.slot_provenance.keys()) {
                 if path_under_any_prefix(sp, &remove_trees) {
                     seeds.insert(sp.clone());
                 }
@@ -4276,11 +4277,24 @@ fn compute_mutant_qtt_cone(
         }
         if !reached_base_trait && !base_trait_prefixes.is_empty() && overlaps_base_trait(&cur) {
             reached_base_trait = true;
-            for sp in obj.slots.keys() {
+            for sp in obj.slots.keys().chain(obj.slot_provenance.keys()) {
                 if !qtt_cone.contains(sp) {
                     worklist.push(sp.clone());
                 }
             }
+        }
+        // Climb from any reached child slot (including `LateBound`-propagated ctor/field paths
+        // like `Child.Sub.B`) to its owning nested `:data`/`:struct` schema (`R11-S5-01`).
+        let mut parent_opt = cur.parent();
+        while let Some(par) = parent_opt {
+            if matches!(
+                obj.slots.get(&par),
+                Some(ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. })
+            ) && !qtt_cone.contains(&par)
+            {
+                worklist.push(par.clone());
+            }
+            parent_opt = par.parent();
         }
         let (if_deps, im_deps) = blast_radius(obj, &cur);
         for d in if_deps.into_iter().chain(im_deps) {
@@ -4441,14 +4455,56 @@ fn compute_mutant_qtt_cone(
         }
     }
     // Expand forward/contract transitive dependencies of:
-    //  1) `delta_reads` (`R6-S5-01`, `R8-S5-02`),
+    //  1) `delta_reads` AND their forward `LateBound` inheritor dispatches (`Proto.helper -> Sub.helper`,
+    //     without pulling `rev_deps` of `delta_reads`, `R6-S5-01`, `R8-S5-02`, `R11-S5-02`),
     //  2) `delta_writes` (contract deps of written `Term`s, plus full deps of written
     //     `Abstract`/`DataDecl`/`StructDecl`s, `R9-S5-02`), and
     //  3) any `Abstract`/`DataDecl`/`StructDecl` or `Term` contract already in `qtt_cone`
     //     (whose hashes are syntactic over alias names rather than unfolding transparent
     //     `:alias` bodies, `R9-S5-02`, `R10-S5-03`).
+    let mut expanded_reads: BTreeSet<SlotPath> = BTreeSet::new();
+    let mut read_wl: Vec<SlotPath> = delta_reads.to_vec();
+    while let Some(rp) = read_wl.pop() {
+        if !expanded_reads.insert(rp.clone()) {
+            continue;
+        }
+        for (tgt_pfx, inh_entries) in late_bound_rev {
+            if rp.starts_with(tgt_pfx) {
+                let rel = SlotPath(rp.0[tgt_pfx.0.len()..].to_vec());
+                for (_, em) in inh_entries {
+                    for pm in [em.defs(), em.refs()] {
+                        if !rel.is_empty() {
+                            if let Ok(p) = pm.apply_leaf(&rel)
+                                && !expanded_reads.contains(&p)
+                            {
+                                read_wl.push(p);
+                            }
+                            if let Ok(p) = pm.apply_dir_prefix(&rel)
+                                && !expanded_reads.contains(&p)
+                            {
+                                read_wl.push(p);
+                            }
+                        }
+                        for (lhs, rhs_opt) in &pm.rules {
+                            let Some(rhs) = rhs_opt else {
+                                continue;
+                            };
+                            let lhs_sp = strip_leaf_marker(lhs);
+                            if rel.is_empty() || lhs_sp.starts_with(&rel) {
+                                let rhs_sp = strip_leaf_marker(rhs);
+                                if !expanded_reads.contains(&rhs_sp) {
+                                    read_wl.push(rhs_sp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut forward_extra: BTreeSet<SlotPath> = BTreeSet::new();
-    for rp in delta_reads {
+    for rp in &expanded_reads {
+        forward_extra.insert(rp.clone());
         forward_extra.extend(slot_transitive_deps(obj, rp));
     }
     for sp in qtt_cone.iter().chain(delta_writes.iter()) {
@@ -4489,7 +4545,7 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v7");
+    h.write_str("scoped_mutant_law_v8");
 
     // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`, `R10-S5-02`).
     h.write_digest(obj.firewall_digest);
@@ -4581,12 +4637,18 @@ fn compute_local_mutant_law_hash(
         }
     }
 
-    // 3. Targeted/affected proof evaluation cones ONLY (zero unrelated slots!)
+    // 3. Targeted/affected proof evaluation cones ONLY (including non-`*.META.proof.*`
+    //    custom targets of `(:expect-proof ...)` / `(:expect-vc ...)`, `R11-S5-04`)!
     h.write_usize(scope_proofs.len());
     for p in scope_proofs {
         h.write_path(&p.0);
-        if let Some(ch) = base_cone_hashes.get(p) {
-            h.write_u8(1).write_digest(*ch);
+        let cone_h = base_cone_hashes.get(p).copied().or_else(|| {
+            obj.slots
+                .contains_key(p)
+                .then(|| full_eval_cone_hash(obj, p))
+        });
+        if let Some(ch) = cone_h {
+            h.write_u8(1).write_digest(ch);
         } else {
             h.write_u8(0);
         }
