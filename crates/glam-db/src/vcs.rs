@@ -14,9 +14,9 @@ use glam_hash::{
 };
 use glam_kernel::{Env, GlobalKey, Term};
 use glam_obj::{
-    CheckCache, CheckReport, ClauseKind, MutantExpect, ParentEdge, ReadDep, ResolvedObject,
-    ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, blast_radius,
-    check_object, eval_cone, parse_mutant_sexpr, resolve_object,
+    CheckCache, CheckReport, ClauseKind, MutantExpect, ObjTerm, ParentEdge, ReadDep,
+    ResolvedObject, ResolvedSlot, SchemaRef, SlotBody, SlotClause, SlotPath, SlotRef, SpecDelta,
+    SpecNode, SpecStore, blast_radius, check_object, eval_cone, parse_mutant_sexpr, resolve_object,
 };
 use glam_verify::{
     BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutantOutcome, MutationCache, MutationReport,
@@ -363,9 +363,9 @@ impl GlamDb {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["META", "doc", "summary"]),
                     ClauseKind::Default {
-                        contract: Some(Term::StrTy),
+                        contract: Some(ObjTerm::StrTy),
                         body: SlotBody::term(
-                            Term::StrVal(format!("Empty glam assembly project ({project})")),
+                            ObjTerm::StrVal(format!("Empty glam assembly project ({project})")),
                             vec![],
                         ),
                     },
@@ -373,8 +373,8 @@ impl GlamDb {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["META", "doc", "tags"]),
                     ClauseKind::Default {
-                        contract: Some(Term::StrTy),
-                        body: SlotBody::term(Term::StrVal("init,empty".into()), vec![]),
+                        contract: Some(ObjTerm::StrTy),
+                        body: SlotBody::term(ObjTerm::StrVal("init,empty".into()), vec![]),
                     },
                 ));
             let spec_cas = self.put_single_spec(&empty_spec)?;
@@ -406,9 +406,9 @@ impl GlamDb {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["META", "doc", "summary"]),
                     ClauseKind::Introduce {
-                        contract: Term::StrTy,
+                        contract: ObjTerm::StrTy,
                         body: SlotBody::term(
-                            Term::StrVal(format!(
+                            ObjTerm::StrVal(format!(
                                 "Personal glam CLI & viewer profile '{user_profile}' (never leaks into pure extraction)"
                             )),
                             vec![],
@@ -418,29 +418,29 @@ impl GlamDb {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["conf", "view", "theme"]),
                     ClauseKind::Introduce {
-                        contract: Term::StrTy,
-                        body: SlotBody::term(Term::StrVal("dark".into()), vec![]),
+                        contract: ObjTerm::StrTy,
+                        body: SlotBody::term(ObjTerm::StrVal("dark".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::new(["conf", "view", "asm_regs"]),
                     ClauseKind::Introduce {
-                        contract: Term::StrTy,
-                        body: SlotBody::term(Term::StrVal("abi".into()), vec![]),
+                        contract: ObjTerm::StrTy,
+                        body: SlotBody::term(ObjTerm::StrVal("abi".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::new(["conf", "cli", "smoke"]),
                     ClauseKind::Introduce {
-                        contract: Term::StrTy,
-                        body: SlotBody::term(Term::StrVal("check;verify;mutate".into()), vec![]),
+                        contract: ObjTerm::StrTy,
+                        body: SlotBody::term(ObjTerm::StrVal("check;verify;mutate".into()), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::new(["conf", "cli", "inspect"]),
                     ClauseKind::Introduce {
-                        contract: Term::StrTy,
-                        body: SlotBody::term(Term::StrVal("view;query slots".into()), vec![]),
+                        contract: ObjTerm::StrTy,
+                        body: SlotBody::term(ObjTerm::StrVal("view;query slots".into()), vec![]),
                     },
                 ));
             let spec_cas = self.put_single_spec(&user_spec)?;
@@ -717,9 +717,9 @@ impl GlamDb {
             let empty_spec = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::new(["META", "doc", "summary"]),
                 ClauseKind::Default {
-                    contract: Some(Term::StrTy),
+                    contract: Some(ObjTerm::StrTy),
                     body: SlotBody::term(
-                        Term::StrVal(format!("glam assembly project '{name}'")),
+                        ObjTerm::StrVal(format!("glam assembly project '{name}'")),
                         vec![],
                     ),
                 },
@@ -3171,16 +3171,18 @@ fn delta_has_destructive_parent_mut(delta: &SpecDelta) -> bool {
     )
 }
 
-/// Returns true iff `root` contains any second-class trait bundle sentinel
-/// (`@using:`, `@bundle:`, or `@bundle-var:`), which is erased during Phase 5 (`R4-S5-01`).
-fn term_uses_trait_bundle(root: &Term) -> bool {
+/// Returns true iff `root` contains any second-class trait bundle construct
+/// (`UsingPi`, `UsingLam`, `Bundle`, `BundleVar`), which is erased during Phase 5 (`R4-S5-01`).
+fn term_uses_trait_bundle(root: &ObjTerm) -> bool {
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
-        if let Term::Global(GlobalKey::Slot(name)) = t
-            && (name.starts_with("@using:")
-                || name.starts_with("@bundle:")
-                || name.starts_with("@bundle-var:"))
-        {
+        if matches!(
+            t,
+            ObjTerm::UsingPi { .. }
+                | ObjTerm::UsingLam { .. }
+                | ObjTerm::Bundle { .. }
+                | ObjTerm::BundleVar { .. }
+        ) {
             return true;
         }
         let _ = t.try_visit_children(&mut |_, child| -> Result<(), ()> {
@@ -3575,47 +3577,34 @@ fn push_resolved_deps(prefix: &SlotPath, deps: &[ReadDep], out: &mut Vec<SlotPat
     }
 }
 
-fn push_term_reads(prefix: &SlotPath, root: &Term, out: &mut Vec<SlotPath>) {
-    use glam_obj::{GlobalSlotRef, parse_slot_symbol};
-
+fn push_term_reads(prefix: &SlotPath, root: &ObjTerm, out: &mut Vec<SlotPath>) {
+    let push_rel =
+        |depth: usize, path: &SlotPath, out: &mut Vec<SlotPath>| match SlotPath::resolve_relative(
+            prefix, depth, path,
+        ) {
+            Ok(p) => out.push(p),
+            Err((_, rel)) => out.push(rel),
+        };
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
-        let sym_opt: Option<&str> = match t {
-            Term::Global(GlobalKey::Slot(name))
-                if !name.starts_with("@using:")
-                    && !name.starts_with("@bundle:")
-                    && !name.starts_with("@bundle-var:")
-                    && !name.starts_with("@meta:") =>
-            {
-                Some(
-                    name.strip_prefix("@ctor:")
-                        .or_else(|| name.strip_prefix("@match:"))
-                        .or_else(|| name.strip_prefix("@new:"))
-                        .or_else(|| name.strip_prefix("@with:"))
-                        .unwrap_or(name),
-                )
+        match t {
+            ObjTerm::Slot(SlotRef::Final { depth, path } | SlotRef::Prior { depth, path }) => {
+                push_rel(*depth, path, out);
             }
-            Term::DataTy { name, .. }
-            | Term::Ctor {
-                data_name: name, ..
-            } => Some(name.as_str()),
-            _ => None,
-        };
-        if let Some(sym) = sym_opt {
-            if let Some(
-                GlobalSlotRef::Final { depth, path } | GlobalSlotRef::Prior { depth, path },
-            ) = parse_slot_symbol(sym)
-            {
-                match SlotPath::resolve_relative(prefix, depth, &path) {
-                    Ok(p) => out.push(p),
-                    Err((_, rel)) => out.push(rel),
-                }
-            } else {
-                let p = SlotPath::from_dotted(sym);
-                if !p.is_empty() {
-                    out.push(p);
+            ObjTerm::Slot(SlotRef::RootAnchored { path, .. }) => out.push(path.clone()),
+            ObjTerm::DataTy { data, .. }
+            | ObjTerm::Ctor { data, .. }
+            | ObjTerm::MatchData { data, .. } => match data {
+                SchemaRef::Final { depth, path } => push_rel(*depth, path, out),
+                SchemaRef::RootAnchored(path) => out.push(path.clone()),
+            },
+            ObjTerm::NewStruct { schema, .. } | ObjTerm::WithStruct { schema, .. } => {
+                match schema {
+                    SchemaRef::Final { depth, path } => push_rel(*depth, path, out),
+                    SchemaRef::RootAnchored(path) => out.push(path.clone()),
                 }
             }
+            _ => {}
         }
         let _ = t.try_visit_children(&mut |_, child| -> Result<(), ()> {
             stack.push(child);
@@ -3749,6 +3738,7 @@ fn compute_edit_read_set(
                             }
                         }
                     }
+                    ReadDep::RootAnchored { .. } => {}
                 }
             }
             // For declarative proof slots, `fn_log_add`, and type schemas (`DataDecl`/`StructDecl`/
@@ -4005,7 +3995,7 @@ fn collect_store_late_bound_and_trait_deps(
     store: &SpecStore,
     obj: &ResolvedObject,
 ) -> (LateBoundRevMap, BTreeSet<SlotPath>, bool) {
-    use glam_obj::{EdgeMap, GlobalSlotRef, PathMap, parse_slot_symbol};
+    use glam_obj::{EdgeMap, PathMap};
 
     fn project_dir_via_em(
         path: &SlotPath,
@@ -4022,34 +4012,34 @@ fn collect_store_late_bound_and_trait_deps(
     }
 
     fn collect_term_trait_pfxs(
-        term: &Term,
+        term: &ObjTerm,
         raw_prefix: &SlotPath,
         edge_map: &EdgeMap,
         out: &mut BTreeSet<SlotPath>,
     ) {
+        let push_schema = |sr: &SchemaRef, out: &mut BTreeSet<SlotPath>| {
+            if let SchemaRef::Final { depth, path } = sr
+                && let Ok(abs) = SlotPath::resolve_relative(raw_prefix, *depth, path)
+                && let Ok(mapped) = edge_map.refs().apply_dir_prefix(&abs)
+            {
+                out.insert(mapped);
+            }
+        };
         let mut stack = vec![term];
         while let Some(cur) = stack.pop() {
-            if let Term::Global(GlobalKey::Slot(g)) = cur {
-                let mut syms: Vec<&str> = Vec::new();
-                if let Some(rest) = g
-                    .strip_prefix("@using:")
-                    .or_else(|| g.strip_prefix("@bundle-var:"))
-                {
-                    syms.push(rest);
-                } else if let Some(rest) = g.strip_prefix("@bundle:")
-                    && let Some((t_sym, i_sym)) = rest.split_once('|')
-                {
-                    syms.push(t_sym);
-                    syms.push(i_sym);
+            match cur {
+                ObjTerm::UsingPi { trait_ref, .. }
+                | ObjTerm::UsingLam { trait_ref, .. }
+                | ObjTerm::BundleVar { trait_ref, .. } => push_schema(trait_ref, out),
+                ObjTerm::Bundle {
+                    trait_ref,
+                    inst_ref,
+                    ..
+                } => {
+                    push_schema(trait_ref, out);
+                    push_schema(inst_ref, out);
                 }
-                for sym in syms {
-                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(sym)
-                        && let Ok(abs) = SlotPath::resolve_relative(raw_prefix, depth, &path)
-                        && let Ok(mapped) = edge_map.refs().apply_dir_prefix(&abs)
-                    {
-                        out.insert(mapped);
-                    }
-                }
+                _ => {}
             }
             let _ = cur.try_visit_children(&mut |_, child| -> Result<(), ()> {
                 stack.push(child);

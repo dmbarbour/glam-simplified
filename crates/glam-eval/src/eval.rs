@@ -46,10 +46,10 @@ fn term_node_weight(cur: &Term) -> usize {
         Term::Proj { field, .. } => 1usize.saturating_add(field.len() / 64),
         Term::PrimOp { args, .. } => 1usize.saturating_add(args.len()),
         Term::Global(key) => match key {
-            GlobalKey::Slot(name) | GlobalKey::Layer { slot: name, .. } => {
-                1usize.saturating_add(name.len() / 64)
-            }
-            GlobalKey::Builtin(_) => 1,
+            GlobalKey::Slot(name)
+            | GlobalKey::Prior(name)
+            | GlobalKey::Layer { slot: name, .. } => 1usize.saturating_add(name.len() / 64),
+            GlobalKey::Builtin(_) | GlobalKey::Meta(_) => 1,
         },
         _ => 1,
     }
@@ -1117,6 +1117,8 @@ impl ObjectEvaluator {
             GlobalKey::Slot(name) => (SlotPath::from_dotted(name), None),
             GlobalKey::Layer { idx, slot } => (SlotPath::from_dotted(slot), Some(*idx as usize)),
             GlobalKey::Builtin(b) => return Err(EvalError::UnknownSlot(format!("{b:?}"))),
+            GlobalKey::Prior(s) => return Err(EvalError::UnknownSlot(format!("prior:{s}"))),
+            GlobalKey::Meta(m) => return Err(EvalError::UnknownSlot(format!("meta:{m}"))),
         };
         let Some(slot) = self.object.slots.get(&sp) else {
             return Err(EvalError::UnknownSlot(format!("{key:?}")));
@@ -1137,7 +1139,7 @@ impl ObjectEvaluator {
         let resolved = if layer_idx == 0 {
             Arc::new(raw.clone())
         } else {
-            let prior_key = GlobalKey::Slot(sp.prior_symbol(0));
+            let prior_key = GlobalKey::Prior(sp.env_symbol());
             let prev_layer_key = GlobalKey::Layer {
                 idx: (layer_idx - 1) as u32,
                 slot: sp.to_dotted(),
@@ -1171,7 +1173,7 @@ impl ObjectEvaluator {
                     _ => None,
                 }
             }
-            GlobalKey::Builtin(_) => None,
+            GlobalKey::Builtin(_) | GlobalKey::Prior(_) | GlobalKey::Meta(_) => None,
         }
     }
 
@@ -3950,6 +3952,7 @@ impl ObjectEvaluator {
                     (SlotPath::from_dotted(slot), Some(*idx as usize))
                 }
                 GlobalKey::Slot(name) => (SlotPath::from_dotted(name), None),
+                GlobalKey::Prior(_) | GlobalKey::Meta(_) => return false,
             };
             let Some(ResolvedSlot::Term {
                 contract, layers, ..
@@ -4104,6 +4107,8 @@ impl ObjectEvaluator {
                     }
                     Ok(val)
                 }
+                GlobalKey::Prior(s) => Err(EvalError::UnknownSlot(format!("prior:{s}"))),
+                GlobalKey::Meta(m) => Err(EvalError::UnknownSlot(format!("meta:{m}"))),
                 GlobalKey::Slot(name) => {
                     let erased = self.is_erased_proof_term(term, env, 8);
                     self.check_step_budget()?;

@@ -14,9 +14,8 @@ use glam_db::{
 };
 use glam_eval::EvalConfig;
 use glam_hash::{ContentHash, NodeKind};
-use glam_kernel::Term;
 use glam_obj::{
-    ClauseKind, ResolvedObject, ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta,
+    ClauseKind, ObjTerm, ResolvedObject, ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta,
     blast_radius, parse_tx_sexpr, print_resolved_object, print_resolved_slot,
 };
 
@@ -360,8 +359,8 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 clauses.push(SlotClause::new(
                     slot,
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(val), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(val), vec![]),
                     },
                 ));
                 i += 3;
@@ -377,7 +376,7 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     slot,
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(val), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(val), vec![]),
                         uses_prior: false,
                     },
                 ));
@@ -393,8 +392,8 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 clauses.push(SlotClause::new(
                     slot,
                     ClauseKind::Replace {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(val), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(val), vec![]),
                     },
                 ));
                 i += 3;
@@ -405,8 +404,8 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 clauses.push(SlotClause::new(
                     slot,
                     ClauseKind::Introduce {
-                        contract: Term::StrTy,
-                        body: SlotBody::term(Term::StrVal(val), vec![]),
+                        contract: ObjTerm::StrTy,
+                        body: SlotBody::term(ObjTerm::StrVal(val), vec![]),
                     },
                 ));
                 i += 3;
@@ -418,7 +417,7 @@ fn cmd_edit(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     slot,
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::StrVal(val), vec![]),
+                        body: SlotBody::term(ObjTerm::StrVal(val), vec![]),
                         uses_prior: false,
                     },
                 ));

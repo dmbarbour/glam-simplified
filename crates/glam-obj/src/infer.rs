@@ -1,4 +1,4 @@
-//! Phase 5.5 erased implicit-argument synthesis (`:_`, `(:auto ...)`, and omitted
+//! Phase 5.5 erased implicit-argument synthesis (`ObjTerm::Infer`, `ObjTerm::Auto`, and omitted
 //! `:ctor` `(:type-args ...)`), running entirely inside `glam-obj` before `glam-kernel`
 //! so the kernel TCB stays 100% explicit and adds 0 LOC for implicit inference.
 
@@ -10,13 +10,14 @@ use glam_kernel::{
 };
 
 use crate::ObjError;
+use crate::ast::{ObjCtorRef, ObjMatchArm, ObjTerm, SchemaRef, obj_term_to_kernel};
 use crate::path::SlotPath;
 use crate::resolve::{
-    PendingLayer, PendingTermSlot, ResolvedDataInfo, ResolvedStructInfo, check_opaque_access,
+    PendingLayer, PendingObjTermSlot, PendingTermSlot, ResolvedDataInfo, ResolvedStructInfo,
+    check_opaque_access, collect_obj_final_slots,
 };
 use crate::spec::ReadDep;
 
-const META_PREFIX: &str = "@meta:";
 const WHNF_FUEL: usize = 512;
 const MAX_AUTO_IMPLICITS: usize = 128;
 const MAX_UNIFY_DEPTH: usize = 64;
@@ -32,34 +33,67 @@ pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
     }
 }
 
-/// Synthesize all `:_` (`@infer`), `(:auto ...)` (`@auto`), omitted `:ctor` `type_args`,
-/// and `:proj` projections on nominal `:opaque`/`:linear`/`:unique` `:struct`s before Phase 6 hashing.
+/// Finalized `(term_slots, abstract_contracts)` produced by Phase 5.5 synthesis over `ObjTerm`.
+pub(crate) type SynthesizedObjectSlots = (
+    BTreeMap<SlotPath, PendingTermSlot>,
+    BTreeMap<SlotPath, Term>,
+);
+
+/// Synthesize all `ObjTerm::Infer`, `ObjTerm::Auto`, omitted `:ctor` `type_args`,
+/// and `:proj` projections on nominal `:opaque`/`:linear`/`:unique` `:struct`s, converting
+/// every lowered `ObjTerm` into a finalized `glam_kernel::Term` before Phase 6 hashing.
 pub(crate) fn synthesize_object_implicits(
-    lowered_terms: &mut BTreeMap<SlotPath, PendingTermSlot>,
-    lowered_abstracts: &mut BTreeMap<SlotPath, Term>,
+    mut lowered_obj_terms: BTreeMap<SlotPath, PendingObjTermSlot>,
+    lowered_obj_abstracts: BTreeMap<SlotPath, ObjTerm>,
     abstract_impl_deps: &BTreeMap<SlotPath, BTreeSet<SlotPath>>,
     lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     type_aliases: &BTreeSet<SlotPath>,
-) -> Result<(), ObjError> {
+) -> Result<SynthesizedObjectSlots, ObjError> {
     let has_nominal_structs = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
     // Fast-path: check if ANY layer term, layer contract, or abstract contract needs synthesis (AUD-047b)!
-    let any_needed = lowered_terms.values().any(|pt| {
+    let any_needed = lowered_obj_terms.values().any(|pt| {
         needs_synthesis(&pt.contract, lowered_data, has_nominal_structs)
             || pt.layers.iter().any(|l| {
                 needs_synthesis(&l.term, lowered_data, has_nominal_structs)
                     || needs_synthesis(&l.contract, lowered_data, has_nominal_structs)
             })
-    }) || lowered_abstracts
+    }) || lowered_obj_abstracts
         .values()
         .any(|ct| needs_synthesis(ct, lowered_data, has_nominal_structs));
     if !any_needed {
-        return Ok(());
+        let mut out_abstracts = BTreeMap::new();
+        for (p, ct) in lowered_obj_abstracts {
+            out_abstracts.insert(p.clone(), obj_term_to_kernel(&ct, &p)?);
+        }
+        let mut out_terms = BTreeMap::new();
+        for (p, pt) in lowered_obj_terms {
+            let k_ct = obj_term_to_kernel(&pt.contract, &p)?;
+            let mut k_layers = Vec::with_capacity(pt.layers.len());
+            for l in pt.layers {
+                k_layers.push(PendingLayer {
+                    source_spec: l.source_spec,
+                    contract: obj_term_to_kernel(&l.contract, &p)?,
+                    term: obj_term_to_kernel(&l.term, &p)?,
+                    deps: l.deps,
+                    uses_prior: l.uses_prior,
+                });
+            }
+            out_terms.insert(
+                p,
+                PendingTermSlot {
+                    contract: k_ct,
+                    layers: k_layers,
+                    contract_replaced: pt.contract_replaced,
+                },
+            );
+        }
+        return Ok((out_terms, out_abstracts));
     }
 
     // Detect cyclic `:alias`es via Kahn's topological sort BEFORE building `base_env` so
     // cyclic aliases are NEVER inserted transparently into `whnf` during Phase 5.5 (`R7-S2-01`)!
-    let paths: Vec<SlotPath> = lowered_terms.keys().cloned().collect();
+    let paths: Vec<SlotPath> = lowered_obj_terms.keys().cloned().collect();
     let mut alias_indeg: BTreeMap<SlotPath, usize> = BTreeMap::new();
     let mut alias_rdeps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
     let mut self_cyclic_aliases: BTreeSet<SlotPath> = BTreeSet::new();
@@ -70,16 +104,15 @@ pub(crate) fn synthesize_object_implicits(
     }
     for a in alias_indeg.keys().cloned().collect::<Vec<_>>() {
         let mut refs = BTreeSet::new();
-        if let Some(pt) = lowered_terms.get(&a) {
-            collect_term_globals(&pt.contract, &mut refs);
+        if let Some(pt) = lowered_obj_terms.get(&a) {
+            collect_obj_final_slots(&pt.contract, &mut refs);
             for l in &pt.layers {
-                collect_term_globals(&l.contract, &mut refs);
-                collect_term_globals(&l.term, &mut refs);
+                collect_obj_final_slots(&l.contract, &mut refs);
+                collect_obj_final_slots(&l.term, &mut refs);
             }
         }
         let mut seen = BTreeSet::new();
-        for g in refs {
-            let dp = SlotPath::from_dotted(&g);
+        for dp in refs {
             if dp == a {
                 self_cyclic_aliases.insert(a.clone());
             } else if alias_indeg.contains_key(&dp) && seen.insert(dp.clone()) {
@@ -115,24 +148,140 @@ pub(crate) fn synthesize_object_implicits(
             ordered_paths.push(p.clone());
         }
     }
+    // Order non-alias slots topologically by `ReadDep::Impl` (alphabetical tie-breaking) so
+    // any unfolded callee (`(:unfold B)`) is finalized to `Term` before its caller!
+    let mut non_alias_indeg: BTreeMap<SlotPath, usize> = BTreeMap::new();
+    let mut non_alias_rdeps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
     for p in &paths {
         if !type_aliases.contains(p) {
+            non_alias_indeg.insert(p.clone(), 0);
+        }
+    }
+    for p in non_alias_indeg.keys().cloned().collect::<Vec<_>>() {
+        let mut seen = BTreeSet::new();
+        for l in &lowered_obj_terms[&p].layers {
+            for d in &l.deps {
+                if let ReadDep::Impl { path: dp, .. } = d
+                    && dp != &p
+                    && non_alias_indeg.contains_key(dp)
+                    && seen.insert(dp.clone())
+                {
+                    *non_alias_indeg.get_mut(&p).unwrap() += 1;
+                    non_alias_rdeps
+                        .entry(dp.clone())
+                        .or_default()
+                        .push(p.clone());
+                }
+            }
+        }
+    }
+    let mut ready_non_aliases: BTreeSet<SlotPath> = non_alias_indeg
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mut emitted_non_aliases: BTreeSet<SlotPath> = BTreeSet::new();
+    while let Some(next) = ready_non_aliases.pop_first() {
+        emitted_non_aliases.insert(next.clone());
+        ordered_paths.push(next.clone());
+        if let Some(dependents) = non_alias_rdeps.get(&next) {
+            for dep in dependents {
+                if let Some(deg) = non_alias_indeg.get_mut(dep) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready_non_aliases.insert(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+    for p in &paths {
+        if !type_aliases.contains(p) && !emitted_non_aliases.contains(p) {
             ordered_paths.push(p.clone());
         }
     }
 
-    // Build shared synthesis environment (runtime builtins + inductives + nominal structs + abstracts + terms,
-    // inserting ONLY acyclic type aliases transparently so cyclic aliases cannot diverge in Phase 5.5!).
+    // Pre-convert all terms/contracts that do NOT need synthesis directly into finalized `Term`s.
+    let mut done_abstracts: BTreeMap<SlotPath, Option<Term>> = BTreeMap::new();
+    for (p, ct) in &lowered_obj_abstracts {
+        let k = if !needs_synthesis(ct, lowered_data, has_nominal_structs) {
+            Some(obj_term_to_kernel(ct, p)?)
+        } else {
+            None
+        };
+        done_abstracts.insert(p.clone(), k);
+    }
+    let mut done_terms: BTreeMap<SlotPath, PartialTermSlot> = BTreeMap::new();
+    for (p, pt) in &lowered_obj_terms {
+        let contract = if !needs_synthesis(&pt.contract, lowered_data, has_nominal_structs) {
+            Some(obj_term_to_kernel(&pt.contract, p)?)
+        } else {
+            None
+        };
+        let mut layer_contracts = Vec::with_capacity(pt.layers.len());
+        let mut layer_terms = Vec::with_capacity(pt.layers.len());
+        for l in &pt.layers {
+            layer_contracts.push(
+                if !needs_synthesis(&l.contract, lowered_data, has_nominal_structs) {
+                    Some(obj_term_to_kernel(&l.contract, p)?)
+                } else {
+                    None
+                },
+            );
+            layer_terms.push(
+                if !needs_synthesis(&l.term, lowered_data, has_nominal_structs) {
+                    Some(obj_term_to_kernel(&l.term, p)?)
+                } else {
+                    None
+                },
+            );
+        }
+        done_terms.insert(
+            p.clone(),
+            PartialTermSlot {
+                contract,
+                layer_contracts,
+                layer_terms,
+            },
+        );
+    }
+
+    let elaborate_partial_layers = |path: &SlotPath,
+                                    pt: &PendingObjTermSlot,
+                                    done: &PartialTermSlot,
+                                    count: usize|
+     -> Option<Term> {
+        let mut layers = Vec::with_capacity(count);
+        for i in 0..count {
+            layers.push(PendingLayer {
+                source_spec: pt.layers[i].source_spec.clone(),
+                contract: done.layer_contracts[i].clone()?,
+                term: done.layer_terms[i].clone()?,
+                deps: Vec::new(),
+                uses_prior: pt.layers[i].uses_prior,
+            });
+        }
+        if layers.is_empty() {
+            None
+        } else {
+            Some(elaborate_pending_layers(path, &layers))
+        }
+    };
+
+    // Build shared synthesis environment (runtime builtins + inductives + nominal structs + ready
+    // abstracts + ready terms, inserting ONLY acyclic ready type aliases transparently!).
     let mut base_env = build_synth_env(
-        lowered_terms,
-        lowered_abstracts,
+        &lowered_obj_terms,
+        &done_terms,
+        &done_abstracts,
         lowered_data,
         lowered_structs,
         &acyclic_aliases,
+        &elaborate_partial_layers,
     );
-    let slot_names: BTreeSet<SlotPath> = lowered_terms
+    let slot_names: BTreeSet<SlotPath> = lowered_obj_terms
         .keys()
-        .chain(lowered_abstracts.keys())
+        .chain(lowered_obj_abstracts.keys())
         .chain(lowered_data.keys())
         .chain(lowered_structs.keys())
         .cloned()
@@ -141,8 +290,9 @@ pub(crate) fn synthesize_object_implicits(
     let insert_pending_impl_paths =
         |env: &mut Env,
          impl_paths: &BTreeSet<SlotPath>,
-         lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
-         lowered_abstracts: &BTreeMap<SlotPath, Term>| {
+         lowered_obj_terms: &BTreeMap<SlotPath, PendingObjTermSlot>,
+         done_terms: &BTreeMap<SlotPath, PartialTermSlot>,
+         done_abstracts: &BTreeMap<SlotPath, Option<Term>>| {
             enum Step {
                 Enter(SlotPath),
                 Emit(SlotPath),
@@ -158,13 +308,13 @@ pub(crate) fn synthesize_object_implicits(
                         if !visited.insert(dp.clone()) {
                             continue;
                         }
-                        if let Some(pt) = lowered_terms.get(&dp) {
+                        if let Some(pt) = lowered_obj_terms.get(&dp) {
+                            let dt = &done_terms[&dp];
                             // NEVER insert cyclic `:alias`es transparently into `whnf` (`R8-S2-05`)!
                             if type_aliases.contains(&dp) && !acyclic_aliases.contains(&dp) {
-                                env.insert_opaque(
-                                    GlobalKey::slot(dp.env_symbol()),
-                                    pt.contract.clone(),
-                                );
+                                if let Some(ct) = &dt.contract {
+                                    env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
+                                }
                                 continue;
                             }
                             stack.push(Step::Emit(dp));
@@ -177,18 +327,26 @@ pub(crate) fn synthesize_object_implicits(
                                     }
                                 }
                             }
-                        } else if let Some(ct) = lowered_abstracts.get(&dp) {
+                        } else if let Some(Some(ct)) = done_abstracts.get(&dp) {
                             env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
                         }
                     }
                     Step::Emit(dp) => {
-                        if let Some(pt) = lowered_terms.get(&dp) {
-                            let body = elaborate_pending_layers(&dp, &pt.layers);
-                            env.insert_transparent(
-                                GlobalKey::slot(dp.env_symbol()),
-                                pt.contract.clone(),
-                                body,
-                            );
+                        if let Some(pt) = lowered_obj_terms.get(&dp) {
+                            let dt = &done_terms[&dp];
+                            if let Some(ct) = &dt.contract {
+                                if let Some(body) =
+                                    elaborate_partial_layers(&dp, pt, dt, pt.layers.len())
+                                {
+                                    env.insert_transparent(
+                                        GlobalKey::slot(dp.env_symbol()),
+                                        ct.clone(),
+                                        body,
+                                    );
+                                } else {
+                                    env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -197,17 +355,23 @@ pub(crate) fn synthesize_object_implicits(
 
     // Pass 1a: Synthesize implicits inside abstract contracts (preserving `abstract_impl_deps`
     // so `(:unfold OpaqueStruct)` + `(:proj ...)` works in `:abstract`, `R8-S2-09`) and refresh `base_env`.
-    let abs_paths: Vec<SlotPath> = lowered_abstracts.keys().cloned().collect();
+    let abs_paths: Vec<SlotPath> = lowered_obj_abstracts.keys().cloned().collect();
     let empty_impls = BTreeSet::new();
     for ap in abs_paths {
-        let raw_ct = lowered_abstracts[&ap].clone();
-        if !needs_synthesis(&raw_ct, lowered_data, has_nominal_structs) {
+        if done_abstracts[&ap].is_some() {
             continue;
         }
+        let raw_ct = &lowered_obj_abstracts[&ap];
         let ideps = abstract_impl_deps.get(&ap).unwrap_or(&empty_impls);
         let mut env = base_env.clone();
         if !ideps.is_empty() {
-            insert_pending_impl_paths(&mut env, ideps, lowered_terms, lowered_abstracts);
+            insert_pending_impl_paths(
+                &mut env,
+                ideps,
+                &lowered_obj_terms,
+                &done_terms,
+                &done_abstracts,
+            );
         }
         let mut locals = Vec::new();
         let mut synth = SynthCtx {
@@ -219,26 +383,21 @@ pub(crate) fn synthesize_object_implicits(
             next_meta: 0,
             subst_budget: MAX_SYNTH_SUBST_NODES,
         };
-        let resolved_ct = synth.synth_term(&mut locals, &raw_ct, None)?;
+        let resolved_ct = synth.synth_term(&mut locals, raw_ct, None)?;
         base_env.insert_opaque(GlobalKey::slot(ap.env_symbol()), resolved_ct.clone());
-        lowered_abstracts.insert(ap, resolved_ct);
+        done_abstracts.insert(ap, Some(resolved_ct));
     }
 
     // Pass 1b: Synthesize all term contracts first and refresh `base_env` before Pass 2 bodies (R2-S2-07)!
     for path in &paths {
-        let layer_count = lowered_terms[path].layers.len();
+        let layer_count = lowered_obj_terms[path].layers.len();
         let mut updated_final_ct: Option<Term> = None;
         for idx in 0..layer_count {
-            let needs_ct = needs_synthesis(
-                &lowered_terms[path].layers[idx].contract,
-                lowered_data,
-                has_nominal_structs,
-            );
-            if !needs_ct {
+            if done_terms[path].layer_contracts[idx].is_some() {
                 continue;
             }
             let (raw_contract, impl_deps) = {
-                let l = &lowered_terms[path].layers[idx];
+                let l = &lowered_obj_terms[path].layers[idx];
                 let ideps: BTreeSet<SlotPath> = l
                     .deps
                     .iter()
@@ -250,7 +409,13 @@ pub(crate) fn synthesize_object_implicits(
                 (l.contract.clone(), ideps)
             };
             let mut env = base_env.clone();
-            insert_pending_impl_paths(&mut env, &impl_deps, lowered_terms, lowered_abstracts);
+            insert_pending_impl_paths(
+                &mut env,
+                &impl_deps,
+                &lowered_obj_terms,
+                &done_terms,
+                &done_abstracts,
+            );
             let mut locals = Vec::new();
             let mut synth = SynthCtx {
                 env: &env,
@@ -264,13 +429,9 @@ pub(crate) fn synthesize_object_implicits(
             let resolved_ct = synth.synth_term(&mut locals, &raw_contract, None)?;
             let mut extra_globals = BTreeSet::new();
             collect_term_globals(&resolved_ct, &mut extra_globals);
-            let pt = lowered_terms.get_mut(path).unwrap();
+            let pt = lowered_obj_terms.get_mut(path).unwrap();
             let layer = &mut pt.layers[idx];
-            layer.contract = resolved_ct.clone();
             for g in extra_globals {
-                if g.starts_with('@') {
-                    continue;
-                }
                 let sp = SlotPath::from_dotted(&g);
                 if slot_names.contains(&sp) {
                     let dep = if type_aliases.contains(&sp) {
@@ -285,14 +446,22 @@ pub(crate) fn synthesize_object_implicits(
             }
             layer.deps.sort();
             layer.deps.dedup();
+            let dt = done_terms.get_mut(path).unwrap();
+            dt.layer_contracts[idx] = Some(resolved_ct.clone());
             if idx + 1 == layer_count {
-                pt.contract = resolved_ct.clone();
+                dt.contract = Some(resolved_ct.clone());
                 updated_final_ct = Some(resolved_ct);
             }
         }
         if let Some(ct) = updated_final_ct {
-            if acyclic_aliases.contains(path) {
-                let body = elaborate_pending_layers(path, &lowered_terms[path].layers);
+            if acyclic_aliases.contains(path)
+                && let Some(body) = elaborate_partial_layers(
+                    path,
+                    &lowered_obj_terms[path],
+                    &done_terms[path],
+                    layer_count,
+                )
+            {
                 base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
             } else {
                 base_env.insert_opaque(GlobalKey::slot(path.env_symbol()), ct);
@@ -303,27 +472,26 @@ pub(crate) fn synthesize_object_implicits(
     // Pass 2: Synthesize topologically sorted acyclic `:alias` bodies first (alphabetical tie-breaking, `R4-S2-06`),
     // refreshing `base_env`, then synthesize remaining slots with transparent `ReadDep::Impl` / `ReadDep::PriorImpl`!
     for path in ordered_paths {
-        let layer_count = lowered_terms[&path].layers.len();
+        let layer_count = lowered_obj_terms[&path].layers.len();
         let mut updated_alias = false;
         for idx in 0..layer_count {
-            let needs_tm = needs_synthesis(
-                &lowered_terms[&path].layers[idx].term,
-                lowered_data,
-                has_nominal_structs,
-            );
-            if !needs_tm {
+            if done_terms[&path].layer_terms[idx].is_some() {
                 continue;
             }
             let (uses_prior, prev_contract, prev_body, resolved_contract, raw_term, impl_deps) = {
-                let pt = &lowered_terms[&path];
+                let pt = &lowered_obj_terms[&path];
+                let dt = &done_terms[&path];
                 let l = &pt.layers[idx];
-                let pc = (l.uses_prior && idx > 0).then(|| pt.layers[idx - 1].contract.clone());
+                let pc = (l.uses_prior && idx > 0)
+                    .then(|| dt.layer_contracts[idx - 1].clone())
+                    .flatten();
                 let pb = (l.uses_prior
                     && idx > 0
                     && l.deps
                         .iter()
                         .any(|d| matches!(d, ReadDep::PriorImpl { path: dp, .. } if dp == &path)))
-                .then(|| elaborate_pending_layers(&path, &pt.layers[..idx]));
+                .then(|| elaborate_partial_layers(&path, pt, dt, idx))
+                .flatten();
                 let ideps: BTreeSet<SlotPath> = l
                     .deps
                     .iter()
@@ -336,18 +504,26 @@ pub(crate) fn synthesize_object_implicits(
                     l.uses_prior,
                     pc,
                     pb,
-                    l.contract.clone(),
+                    dt.layer_contracts[idx]
+                        .clone()
+                        .expect("Pass 1b finalized contract"),
                     l.term.clone(),
                     ideps,
                 )
             };
             let mut env = base_env.clone();
-            insert_pending_impl_paths(&mut env, &impl_deps, lowered_terms, lowered_abstracts);
+            insert_pending_impl_paths(
+                &mut env,
+                &impl_deps,
+                &lowered_obj_terms,
+                &done_terms,
+                &done_abstracts,
+            );
             if uses_prior && let Some(pc) = prev_contract {
                 if let Some(pb) = prev_body {
-                    env.insert_transparent(GlobalKey::slot(path.prior_symbol(0)), pc, pb);
+                    env.insert_transparent(GlobalKey::Prior(path.env_symbol()), pc, pb);
                 } else {
-                    env.insert_opaque(GlobalKey::slot(path.prior_symbol(0)), pc);
+                    env.insert_opaque(GlobalKey::Prior(path.env_symbol()), pc);
                 }
             }
 
@@ -367,14 +543,10 @@ pub(crate) fn synthesize_object_implicits(
             // Ensure any globals introduced by synthesized implicit arguments are recorded in `deps`.
             let mut extra_globals = BTreeSet::new();
             collect_term_globals(&resolved_term, &mut extra_globals);
-            let pt = lowered_terms.get_mut(&path).unwrap();
+            let pt = lowered_obj_terms.get_mut(&path).unwrap();
             let layer = &mut pt.layers[idx];
-            layer.term = resolved_term;
             updated_alias = true;
             for g in extra_globals {
-                if g.starts_with('@') {
-                    continue;
-                }
                 let sp = SlotPath::from_dotted(&g);
                 if slot_names.contains(&sp) {
                     let dep = if type_aliases.contains(&sp) {
@@ -389,43 +561,81 @@ pub(crate) fn synthesize_object_implicits(
             }
             layer.deps.sort();
             layer.deps.dedup();
+            let dt = done_terms.get_mut(&path).unwrap();
+            dt.layer_terms[idx] = Some(resolved_term);
             if idx + 1 == layer_count {
-                pt.contract = resolved_contract;
+                dt.contract = Some(resolved_contract);
             }
         }
-        if updated_alias && acyclic_aliases.contains(&path) {
-            let pt = &lowered_terms[&path];
-            let body = elaborate_pending_layers(&path, &pt.layers);
-            base_env.insert_transparent(
-                GlobalKey::slot(path.env_symbol()),
-                pt.contract.clone(),
-                body,
-            );
+        if updated_alias
+            && acyclic_aliases.contains(&path)
+            && let Some(ct) = done_terms[&path].contract.clone()
+            && let Some(body) = elaborate_partial_layers(
+                &path,
+                &lowered_obj_terms[&path],
+                &done_terms[&path],
+                layer_count,
+            )
+        {
+            base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
         }
     }
-    Ok(())
+
+    let mut out_abstracts = BTreeMap::new();
+    for (p, ct_opt) in done_abstracts {
+        out_abstracts.insert(p, ct_opt.expect("Pass 1a finalized abstract"));
+    }
+    let mut out_terms = BTreeMap::new();
+    for (p, pt) in lowered_obj_terms {
+        let mut dt = done_terms.remove(&p).expect("slot present");
+        let contract = dt
+            .contract
+            .or_else(|| dt.layer_contracts.last().cloned().flatten())
+            .expect("Pass 1b finalized slot contract");
+        let mut k_layers = Vec::with_capacity(pt.layers.len());
+        for (i, l) in pt.layers.into_iter().enumerate() {
+            k_layers.push(PendingLayer {
+                source_spec: l.source_spec,
+                contract: dt.layer_contracts[i]
+                    .take()
+                    .expect("Pass 1b finalized layer contract"),
+                term: dt.layer_terms[i]
+                    .take()
+                    .expect("Pass 2 finalized layer term"),
+                deps: l.deps,
+                uses_prior: l.uses_prior,
+            });
+        }
+        out_terms.insert(
+            p,
+            PendingTermSlot {
+                contract,
+                layers: k_layers,
+                contract_replaced: pt.contract_replaced,
+            },
+        );
+    }
+    Ok((out_terms, out_abstracts))
 }
 
 fn needs_synthesis(
-    term: &Term,
+    term: &ObjTerm,
     data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     has_nominal_structs: bool,
 ) -> bool {
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {
         match cur {
-            Term::Global(GlobalKey::Slot(name)) if name == "@infer" || name == "@auto" => {
-                return true;
-            }
-            Term::Proj { .. } if has_nominal_structs => return true,
-            Term::Ctor {
-                data_name,
+            ObjTerm::Infer | ObjTerm::Auto { .. } => return true,
+            ObjTerm::Proj { .. } if has_nominal_structs => return true,
+            ObjTerm::Ctor {
+                data: SchemaRef::Final { depth: 0, path },
                 type_args,
                 fields,
                 ..
             } => {
-                let sp = SlotPath::from_dotted(data_name);
-                if type_args.is_empty() && data.get(&sp).is_some_and(|info| !info.params.is_empty())
+                if type_args.is_empty()
+                    && data.get(path).is_some_and(|info| !info.params.is_empty())
                 {
                     return true;
                 }
@@ -448,7 +658,7 @@ fn needs_synthesis(
 }
 
 pub(crate) fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer]) -> Term {
-    fn repl(term: &Term, target: &str, depth: usize) -> Term {
+    fn repl(term: &Term, target: &GlobalKey, depth: usize) -> Term {
         if matches!(term, Term::Let { .. }) {
             let mut frames = Vec::new();
             let mut cur = term;
@@ -472,17 +682,17 @@ pub(crate) fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer])
         }
         match term {
             Term::Var(i) => Term::Var(if *i >= depth { *i + 1 } else { *i }),
-            Term::Global(GlobalKey::Slot(n)) if n == target => Term::Var(depth),
+            Term::Global(k) if k == target => Term::Var(depth),
             _ => term.map_children(&mut |b, c| repl(c, target, depth + b)),
         }
     }
-    let prior_sym = path.prior_symbol(0);
+    let prior_key = GlobalKey::Prior(path.env_symbol());
     if layers.len() == 1 {
         return layers[0].term.clone();
     }
-    let mut acc = repl(&layers[layers.len() - 1].term, &prior_sym, 0);
+    let mut acc = repl(&layers[layers.len() - 1].term, &prior_key, 0);
     for k in (1..layers.len() - 1).rev() {
-        let body = repl(&layers[k].term, &prior_sym, 0);
+        let body = repl(&layers[k].term, &prior_key, 0);
         acc = Term::let_in(Usage::Many, layers[k].contract.clone(), body, acc);
     }
     Term::let_in(
@@ -668,26 +878,42 @@ pub(crate) fn build_pre_mode_env(
     pe
 }
 
-fn build_synth_env(
-    lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
-    lowered_abstracts: &BTreeMap<SlotPath, Term>,
+struct PartialTermSlot {
+    contract: Option<Term>,
+    layer_contracts: Vec<Option<Term>>,
+    layer_terms: Vec<Option<Term>>,
+}
+
+fn build_synth_env<F>(
+    lowered_obj_terms: &BTreeMap<SlotPath, PendingObjTermSlot>,
+    done_terms: &BTreeMap<SlotPath, PartialTermSlot>,
+    done_abstracts: &BTreeMap<SlotPath, Option<Term>>,
     lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     type_aliases: &BTreeSet<SlotPath>,
-) -> Env {
+    elaborate_partial_layers: &F,
+) -> Env
+where
+    F: Fn(&SlotPath, &PendingObjTermSlot, &PartialTermSlot, usize) -> Option<Term>,
+{
     let mut env = builtin_synth_env();
-    for (p, ct) in lowered_abstracts {
-        env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
+    for (p, ct_opt) in done_abstracts {
+        if let Some(ct) = ct_opt {
+            env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
+        }
     }
-    for (p, pt) in lowered_terms {
-        if type_aliases.contains(p) && !pt.layers.is_empty() {
-            env.insert_transparent(
-                GlobalKey::slot(p.env_symbol()),
-                pt.contract.clone(),
-                elaborate_pending_layers(p, &pt.layers),
-            );
+    for (p, pt) in lowered_obj_terms {
+        let dt = &done_terms[p];
+        let Some(ct) = &dt.contract else {
+            continue;
+        };
+        if type_aliases.contains(p)
+            && !pt.layers.is_empty()
+            && let Some(body) = elaborate_partial_layers(p, pt, dt, pt.layers.len())
+        {
+            env.insert_transparent(GlobalKey::slot(p.env_symbol()), ct.clone(), body);
         } else {
-            env.insert_opaque(GlobalKey::slot(p.env_symbol()), pt.contract.clone());
+            env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
         }
     }
     let has_nominal_struct = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
@@ -1125,7 +1351,7 @@ impl<'a> SynthCtx<'a> {
     fn fresh_meta(&mut self) -> (usize, Term) {
         let id = self.next_meta;
         self.next_meta += 1;
-        (id, Term::slot(format!("{META_PREFIX}{id}")))
+        (id, Term::Global(GlobalKey::Meta(id as u32)))
     }
 
     fn err(&self, reason: impl Into<String>) -> ObjError {
@@ -1138,11 +1364,11 @@ impl<'a> SynthCtx<'a> {
     fn synth_term(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
+        term: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         // Standalone `:_` hole guided by expected type (e.g. `(:refl ...)` or `(:flat-proof ...)`!)
-        if matches!(term, Term::Global(GlobalKey::Slot(g)) if g == "@infer") {
+        if matches!(term, ObjTerm::Infer) {
             let Some(exp) = expected else {
                 return Err(self.err("standalone `:_` has no expected type"));
             };
@@ -1153,60 +1379,61 @@ impl<'a> SynthCtx<'a> {
 
         // Dispatch heavy arms into `#[inline(never)]` helpers so debug stack frames stay `< 2 KiB` (`R8-S2-04`)!
         match term {
-            Term::Lam { .. } => self.synth_lam_spine(locals, term, expected),
-            Term::Pi { .. } => self.synth_pi_spine(locals, term),
-            Term::Let { .. } => self.synth_let_spine(locals, term, expected),
-            Term::LazyVal(_)
-            | Term::Force(_)
-            | Term::LazyTy(_)
-            | Term::BorrowTy(_)
-            | Term::IsFlat(_)
-            | Term::FlatProof(_) => self.synth_unary_spine(locals, term, expected),
-            Term::Pair { .. } => self.synth_pair(locals, term),
-            Term::LetPair { pair, body } => self.synth_let_pair(locals, pair, body, expected),
-            Term::If {
+            ObjTerm::Lam { .. } => self.synth_lam_spine(locals, term, expected),
+            ObjTerm::Pi { .. } => self.synth_pi_spine(locals, term),
+            ObjTerm::Let { .. } => self.synth_let_spine(locals, term, expected),
+            ObjTerm::LazyVal(_)
+            | ObjTerm::Force(_)
+            | ObjTerm::LazyTy(_)
+            | ObjTerm::BorrowTy(_)
+            | ObjTerm::IsFlat(_)
+            | ObjTerm::FlatProof(_) => self.synth_unary_spine(locals, term, expected),
+            ObjTerm::Pair { .. } => self.synth_pair(locals, term),
+            ObjTerm::LetPair { pair, body } => self.synth_let_pair(locals, pair, body, expected),
+            ObjTerm::If {
                 cond,
                 then_br,
                 else_br,
             } => self.synth_if(locals, cond, then_br, else_br, expected),
-            Term::PrimOp { op, args } => self.synth_primop(locals, *op, args),
-            Term::RecordVal(fields) => self.synth_record_val(locals, fields, expected),
-            Term::Proj { expr, field } => self.synth_proj(locals, expr, field),
-            Term::Borrow { target, obs, cont } => {
+            ObjTerm::PrimOp { op, args } => self.synth_primop(locals, *op, args),
+            ObjTerm::RecordVal(fields) => self.synth_record_val(locals, fields, expected),
+            ObjTerm::Proj { expr, field } => self.synth_proj(locals, expr, field),
+            ObjTerm::Borrow { target, obs, cont } => {
                 self.synth_borrow(locals, target, obs, cont, expected)
             }
-            Term::TryAlt { primary, fallback } => {
+            ObjTerm::TryAlt { primary, fallback } => {
                 self.synth_try_alt(locals, primary, fallback, expected)
             }
-            Term::Ctor {
-                data_name,
-                ctor_idx,
+            ObjTerm::Ctor {
+                data,
+                ctor,
                 type_args,
                 fields,
-            } => self.synth_ctor(locals, data_name, *ctor_idx, type_args, fields, expected),
-            Term::Match {
+            } => self.synth_ctor(locals, data, ctor, type_args, fields, expected),
+            ObjTerm::Match {
                 scrutinee,
                 ret_ty,
                 arms,
             } => self.synth_match(locals, scrutinee, ret_ty, arms),
-            Term::Rec {
+            ObjTerm::Rec {
                 mult,
                 arg_ty,
                 ret_ty,
                 body,
             } => self.synth_rec(locals, *mult, arg_ty, ret_ty, body),
-            Term::Sigma {
+            ObjTerm::Sigma {
                 fst_mult,
                 fst_ty,
                 snd_ty,
             } => self.synth_sigma(locals, *fst_mult, fst_ty, snd_ty),
-            Term::Eq { ty, lhs, rhs } => self.synth_eq(locals, ty, lhs, rhs),
-            Term::Refl { ty, val } => self.synth_refl(locals, ty, val),
-            Term::RecordTy(fields) => self.synth_record_ty(locals, fields),
-            Term::ArrayTy { len, elem_ty } => self.synth_array_ty(locals, len, elem_ty),
-            Term::DataTy { name, args } => self.synth_data_ty(locals, name, args),
-            Term::App { .. } => self.synth_app_spine(locals, term, expected),
-            _ => Ok(term.clone()),
+            ObjTerm::Eq { ty, lhs, rhs } => self.synth_eq(locals, ty, lhs, rhs),
+            ObjTerm::Refl { ty, val } => self.synth_refl(locals, ty, val),
+            ObjTerm::RecordTy(fields) => self.synth_record_ty(locals, fields),
+            ObjTerm::ArrayTy { len, elem_ty } => self.synth_array_ty(locals, len, elem_ty),
+            ObjTerm::DataTy { data, args } => self.synth_data_ty(locals, data, args),
+            ObjTerm::Auto { callee, args } => self.synth_auto(locals, callee, args, expected),
+            ObjTerm::App { .. } => self.synth_app_spine(locals, term, expected),
+            _ => obj_term_to_kernel(term, self.slot),
         }
     }
 
@@ -1214,9 +1441,9 @@ impl<'a> SynthCtx<'a> {
     fn synth_if(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        cond: &Term,
-        then_br: &Term,
-        else_br: &Term,
+        cond: &ObjTerm,
+        then_br: &ObjTerm,
+        else_br: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         Ok(Term::If {
@@ -1230,8 +1457,8 @@ impl<'a> SynthCtx<'a> {
     fn synth_try_alt(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        primary: &Term,
-        fallback: &Term,
+        primary: &ObjTerm,
+        fallback: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         Ok(Term::try_alt(
@@ -1245,8 +1472,8 @@ impl<'a> SynthCtx<'a> {
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
         fst_mult: Usage,
-        fst_ty: &Term,
-        snd_ty: &Term,
+        fst_ty: &ObjTerm,
+        snd_ty: &ObjTerm,
     ) -> Result<Term, ObjError> {
         let sf = self.synth_term(locals, fst_ty, None)?;
         locals.push((fst_mult, sf.clone()));
@@ -1259,9 +1486,9 @@ impl<'a> SynthCtx<'a> {
     fn synth_eq(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        ty: &Term,
-        lhs: &Term,
-        rhs: &Term,
+        ty: &ObjTerm,
+        lhs: &ObjTerm,
+        rhs: &ObjTerm,
     ) -> Result<Term, ObjError> {
         let st = self.synth_term(locals, ty, None)?;
         let sl = self.synth_term(locals, lhs, Some(&st))?;
@@ -1273,8 +1500,8 @@ impl<'a> SynthCtx<'a> {
     fn synth_refl(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        ty: &Term,
-        val: &Term,
+        ty: &ObjTerm,
+        val: &ObjTerm,
     ) -> Result<Term, ObjError> {
         let st = self.synth_term(locals, ty, None)?;
         let sv = self.synth_term(locals, val, Some(&st))?;
@@ -1285,7 +1512,7 @@ impl<'a> SynthCtx<'a> {
     fn synth_record_ty(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        fields: &[(String, Term)],
+        fields: &[(String, ObjTerm)],
     ) -> Result<Term, ObjError> {
         let mut out = Vec::with_capacity(fields.len());
         for (k, v) in fields {
@@ -1298,8 +1525,8 @@ impl<'a> SynthCtx<'a> {
     fn synth_array_ty(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        len: &Term,
-        elem_ty: &Term,
+        len: &ObjTerm,
+        elem_ty: &ObjTerm,
     ) -> Result<Term, ObjError> {
         Ok(Term::array_ty(
             self.synth_term(locals, len, Some(&Term::u64_ty()))?,
@@ -1311,15 +1538,20 @@ impl<'a> SynthCtx<'a> {
     fn synth_data_ty(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        name: &str,
-        args: &[Term],
+        data: &SchemaRef,
+        args: &[ObjTerm],
     ) -> Result<Term, ObjError> {
+        let SchemaRef::Final { depth: 0, path } = data else {
+            return Err(ObjError::EnvelopeDecode(format!(
+                "unlowered DataTy SchemaRef in Phase 5.5: {data:?}"
+            )));
+        };
         let mut out = Vec::with_capacity(args.len());
         for a in args {
             out.push(self.synth_term(locals, a, None)?);
         }
         Ok(Term::DataTy {
-            name: name.to_string(),
+            name: path.env_symbol(),
             args: out,
         })
     }
@@ -1328,7 +1560,7 @@ impl<'a> SynthCtx<'a> {
     fn synth_lam_spine(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
+        term: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let base_len = locals.len();
@@ -1336,7 +1568,7 @@ impl<'a> SynthCtx<'a> {
         let mut cur = term;
         let mut cur_exp = expected.cloned();
         let res = (|| -> Result<Term, ObjError> {
-            while let Term::Lam {
+            while let ObjTerm::Lam {
                 mult,
                 param_ty,
                 body,
@@ -1368,13 +1600,13 @@ impl<'a> SynthCtx<'a> {
     fn synth_pi_spine(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
+        term: &ObjTerm,
     ) -> Result<Term, ObjError> {
         let base_len = locals.len();
         let mut frames = Vec::new();
         let mut cur = term;
         let res = (|| -> Result<Term, ObjError> {
-            while let Term::Pi {
+            while let ObjTerm::Pi {
                 mult,
                 param_ty,
                 body_ty,
@@ -1399,7 +1631,7 @@ impl<'a> SynthCtx<'a> {
     fn synth_unary_spine(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
+        term: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         #[derive(Clone, Copy)]
@@ -1416,7 +1648,7 @@ impl<'a> SynthCtx<'a> {
         let mut cur_exp = expected.cloned();
         loop {
             match cur {
-                Term::LazyVal(inner) => {
+                ObjTerm::LazyVal(inner) => {
                     cur_exp = match cur_exp.as_ref() {
                         Some(Term::LazyTy(t)) => Some((**t).clone()),
                         Some(e) => match whnf(self.env, e, WHNF_FUEL).ok() {
@@ -1428,27 +1660,27 @@ impl<'a> SynthCtx<'a> {
                     frames.push(Kind::LazyVal);
                     cur = inner;
                 }
-                Term::Force(inner) => {
+                ObjTerm::Force(inner) => {
                     cur_exp = None;
                     frames.push(Kind::Force);
                     cur = inner;
                 }
-                Term::LazyTy(inner) => {
+                ObjTerm::LazyTy(inner) => {
                     cur_exp = None;
                     frames.push(Kind::LazyTy);
                     cur = inner;
                 }
-                Term::BorrowTy(inner) => {
+                ObjTerm::BorrowTy(inner) => {
                     cur_exp = None;
                     frames.push(Kind::BorrowTy);
                     cur = inner;
                 }
-                Term::IsFlat(inner) => {
+                ObjTerm::IsFlat(inner) => {
                     cur_exp = None;
                     frames.push(Kind::IsFlat);
                     cur = inner;
                 }
-                Term::FlatProof(inner) => {
+                ObjTerm::FlatProof(inner) => {
                     cur_exp = None;
                     frames.push(Kind::FlatProof);
                     cur = inner;
@@ -1474,14 +1706,14 @@ impl<'a> SynthCtx<'a> {
     fn synth_let_spine(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
+        term: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let base_len = locals.len();
         let mut frames = Vec::new();
         let mut cur = term;
         let res = (|| -> Result<Term, ObjError> {
-            while let Term::Let {
+            while let ObjTerm::Let {
                 mult,
                 ty,
                 val,
@@ -1516,9 +1748,9 @@ impl<'a> SynthCtx<'a> {
     fn synth_pair(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
+        term: &ObjTerm,
     ) -> Result<Term, ObjError> {
-        let Term::Pair {
+        let ObjTerm::Pair {
             fst_mult,
             fst,
             snd,
@@ -1547,8 +1779,8 @@ impl<'a> SynthCtx<'a> {
     fn synth_let_pair(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        pair: &Term,
-        body: &Term,
+        pair: &ObjTerm,
+        body: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let sp = self.synth_term(locals, pair, None)?;
@@ -1569,7 +1801,7 @@ impl<'a> SynthCtx<'a> {
             locals.pop();
             Ok(Term::let_pair(sp, sb?))
         } else {
-            Ok(Term::let_pair(sp, body.clone()))
+            Ok(Term::let_pair(sp, obj_term_to_kernel(body, self.slot)?))
         }
     }
 
@@ -1578,7 +1810,7 @@ impl<'a> SynthCtx<'a> {
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
         op: PrimOp,
-        args: &[Term],
+        args: &[ObjTerm],
     ) -> Result<Term, ObjError> {
         if let PrimOp::IntExact(k, aop) = op
             && args.len() == 3
@@ -1605,7 +1837,7 @@ impl<'a> SynthCtx<'a> {
     fn synth_record_val(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        fields: &[(String, Term)],
+        fields: &[(String, ObjTerm)],
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let exp_fields: BTreeMap<String, Term> = expected
@@ -1625,7 +1857,7 @@ impl<'a> SynthCtx<'a> {
     fn synth_proj(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        expr: &Term,
+        expr: &ObjTerm,
         field: &str,
     ) -> Result<Term, ObjError> {
         let s_expr = self.synth_term(locals, expr, None)?;
@@ -1683,9 +1915,9 @@ impl<'a> SynthCtx<'a> {
     fn synth_borrow(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        target: &Term,
-        obs: &Term,
-        cont: &Term,
+        target: &ObjTerm,
+        obs: &ObjTerm,
+        cont: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let s_target = self.synth_term(locals, target, None)?;
@@ -1719,9 +1951,9 @@ impl<'a> SynthCtx<'a> {
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
         mult: Usage,
-        arg_ty: &Term,
-        ret_ty: &Term,
-        body: &Term,
+        arg_ty: &ObjTerm,
+        ret_ty: &ObjTerm,
+        body: &ObjTerm,
     ) -> Result<Term, ObjError> {
         let sa = self.synth_term(locals, arg_ty, None)?;
         locals.push((mult, sa.clone()));
@@ -1768,9 +2000,9 @@ impl<'a> SynthCtx<'a> {
     fn synth_match(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        scrutinee: &Term,
-        ret_ty: &Term,
-        arms: &[MatchArm],
+        scrutinee: &ObjTerm,
+        ret_ty: &ObjTerm,
+        arms: &[ObjMatchArm],
     ) -> Result<Term, ObjError> {
         let s_scrut = self.synth_term(locals, scrutinee, None)?;
         let s_ret_ty = self.synth_term(locals, ret_ty, None)?;
@@ -1805,7 +2037,7 @@ impl<'a> SynthCtx<'a> {
             let sb = if pushed == arm.field_count {
                 self.synth_term(locals, &arm.body, Some(&exp_body))
             } else {
-                Ok(arm.body.clone())
+                obj_term_to_kernel(&arm.body, self.slot)
             };
             for _ in 0..pushed {
                 locals.pop();
@@ -1827,24 +2059,23 @@ impl<'a> SynthCtx<'a> {
     fn synth_ctor_no_data(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        data_name: &str,
+        sp: &SlotPath,
         ctor_idx: usize,
-        type_args: &[Term],
-        fields: &[Term],
+        type_args: &[ObjTerm],
+        fields: &[ObjTerm],
     ) -> Result<Term, ObjError> {
-        let sp = SlotPath::from_dotted(data_name);
         let mut s_ta = Vec::with_capacity(type_args.len());
         for ta in type_args {
             s_ta.push(self.synth_term(locals, ta, None)?);
         }
         let mut s_fields = Vec::with_capacity(fields.len());
-        let s_info = self.structs.get(&sp);
+        let s_info = self.structs.get(sp);
         for (i, f) in fields.iter().enumerate() {
             let exp_f = s_info.and_then(|si| si.fields.get(i)).map(|(_, ty)| ty);
             s_fields.push(self.synth_term(locals, f, exp_f)?);
         }
         Ok(Term::Ctor {
-            data_name: data_name.to_string(),
+            data_name: sp.env_symbol(),
             ctor_idx,
             type_args: s_ta,
             fields: s_fields,
@@ -1858,8 +2089,8 @@ impl<'a> SynthCtx<'a> {
         data_name: &str,
         ctor_idx: usize,
         info: &ResolvedDataInfo,
-        eff_ta: &[Term],
-        fields: &[Term],
+        eff_ta: &[ObjTerm],
+        fields: &[ObjTerm],
     ) -> Result<Term, ObjError> {
         // Synthesize any nested `(:auto ...)` / `:_` / nominal `:proj` inside explicit `type_args` (`R3-S2-09`)!
         let mut s_ta = Vec::with_capacity(eff_ta.len());
@@ -1922,14 +2153,14 @@ impl<'a> SynthCtx<'a> {
         data_name: &str,
         ctor_idx: usize,
         info: &ResolvedDataInfo,
-        eff_ta: &[Term],
-        fields: &[Term],
+        eff_ta: &[ObjTerm],
+        fields: &[ObjTerm],
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let mut meta_ids: Vec<(usize, Term)> = Vec::new();
         let mut pat_ta: Vec<Term> = Vec::with_capacity(eff_ta.len());
         for (i, ta) in eff_ta.iter().enumerate() {
-            if matches!(ta, Term::Global(GlobalKey::Slot(g)) if g == "@infer") {
+            if matches!(ta, ObjTerm::Infer) {
                 let (id, m) = self.fresh_meta();
                 let pty = match info.params.get(i) {
                     Some((_, t)) => self.subst_params_bounded(t, &pat_ta[..i])?,
@@ -1985,28 +2216,39 @@ impl<'a> SynthCtx<'a> {
     fn synth_ctor(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        data_name: &str,
-        ctor_idx: usize,
-        type_args: &[Term],
-        fields: &[Term],
+        data: &SchemaRef,
+        ctor: &ObjCtorRef,
+        type_args: &[ObjTerm],
+        fields: &[ObjTerm],
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
-        let sp = SlotPath::from_dotted(data_name);
-        let Some(info) = self.data.get(&sp) else {
-            return self.synth_ctor_no_data(locals, data_name, ctor_idx, type_args, fields);
+        let SchemaRef::Final { depth: 0, path } = data else {
+            return Err(ObjError::EnvelopeDecode(format!(
+                "unlowered Ctor SchemaRef in Phase 5.5: {data:?}"
+            )));
         };
-        let eff_ta: Vec<Term> = if type_args.is_empty() && !info.params.is_empty() {
-            vec![Term::slot("@infer"); info.params.len()]
+        let ObjCtorRef::ByIdx(ctor_idx) = *ctor else {
+            return Err(ObjError::UnknownCtor {
+                data: path.clone(),
+                ctor: format!("{ctor:?}"),
+            });
+        };
+        let Some(info) = self.data.get(path) else {
+            return self.synth_ctor_no_data(locals, path, ctor_idx, type_args, fields);
+        };
+        let data_name = path.env_symbol();
+        let eff_ta: Vec<ObjTerm> = if type_args.is_empty() && !info.params.is_empty() {
+            vec![ObjTerm::Infer; info.params.len()]
         } else {
             type_args.to_vec()
         };
-        let has_infer = eff_ta
-            .iter()
-            .any(|t| matches!(t, Term::Global(GlobalKey::Slot(g)) if g == "@infer"));
+        let has_infer = eff_ta.iter().any(|t| matches!(t, ObjTerm::Infer));
         if !has_infer {
-            self.synth_ctor_explicit(locals, data_name, ctor_idx, info, &eff_ta, fields)
+            self.synth_ctor_explicit(locals, &data_name, ctor_idx, info, &eff_ta, fields)
         } else {
-            self.synth_ctor_infer(locals, data_name, ctor_idx, info, &eff_ta, fields, expected)
+            self.synth_ctor_infer(
+                locals, &data_name, ctor_idx, info, &eff_ta, fields, expected,
+            )
         }
     }
 
@@ -2015,7 +2257,7 @@ impl<'a> SynthCtx<'a> {
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
         s_head: Term,
-        raw_args: &[&Term],
+        raw_args: &[&ObjTerm],
     ) -> Result<Term, ObjError> {
         let mut cur_ty = infer_with_locals(self.env, locals, &s_head).ok();
         let mut out = s_head;
@@ -2048,10 +2290,10 @@ impl<'a> SynthCtx<'a> {
     fn build_auto_eff_args(
         &mut self,
         head_ty: &Term,
-        raw_args: &[&Term],
+        raw_args: &[&ObjTerm],
         expected: Option<&Term>,
-    ) -> Result<Vec<Term>, ObjError> {
-        let mut eff_args: Vec<Term> = Vec::new();
+    ) -> Result<Vec<ObjTerm>, ObjError> {
+        let mut eff_args: Vec<ObjTerm> = Vec::new();
         let mut probe_ty = head_ty.clone();
         let mut exp_idx = 0usize;
         let mut inserted_implicits = 0usize;
@@ -2072,11 +2314,15 @@ impl<'a> SynthCtx<'a> {
                     )));
                 }
                 let (_, dummy_meta) = self.fresh_meta();
-                eff_args.push(Term::slot("@infer"));
+                eff_args.push(ObjTerm::Infer);
                 probe_ty = self.subst_top_bounded(body_ty, &dummy_meta)?;
             } else {
+                let probe_arg = match obj_term_to_kernel(raw_args[exp_idx], self.slot) {
+                    Ok(k) => k,
+                    Err(_) => self.fresh_meta().1,
+                };
                 eff_args.push(raw_args[exp_idx].clone());
-                probe_ty = self.subst_top_bounded(body_ty, raw_args[exp_idx])?;
+                probe_ty = self.subst_top_bounded(body_ty, &probe_arg)?;
                 exp_idx += 1;
             }
         }
@@ -2110,7 +2356,7 @@ impl<'a> SynthCtx<'a> {
                     )));
                 }
                 let (_, dummy_meta) = self.fresh_meta();
-                eff_args.push(Term::slot("@infer"));
+                eff_args.push(ObjTerm::Infer);
                 probe_ty = self.subst_top_bounded(body_ty, &dummy_meta)?;
             }
         }
@@ -2123,7 +2369,7 @@ impl<'a> SynthCtx<'a> {
         locals: &[(Usage, Term)],
         s_head: Term,
         metas: &[(usize, Term)],
-        built_args: Vec<(Option<(Term, Term)>, Term)>,
+        built_args: Vec<(Option<(ObjTerm, Term)>, Term)>,
         sols: &mut BTreeMap<usize, Term>,
     ) -> Result<Term, ObjError> {
         // Re-solve proof metas (`Eq` via `def_eq` -> `Refl`, `IsFlat` -> `FlatProof`) in order!
@@ -2155,7 +2401,7 @@ impl<'a> SynthCtx<'a> {
     fn synth_app_pass2(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        built_args: &mut [(Option<(Term, Term)>, Term)],
+        built_args: &mut [(Option<(ObjTerm, Term)>, Term)],
         sols: &mut BTreeMap<usize, Term>,
     ) -> Result<(), ObjError> {
         for (deferred, slot_arg) in built_args {
@@ -2203,7 +2449,7 @@ impl<'a> SynthCtx<'a> {
         locals: &mut Vec<(Usage, Term)>,
         s_head: Term,
         is_auto: bool,
-        raw_args: &[&Term],
+        raw_args: &[&ObjTerm],
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let head_ty = infer_with_locals(self.env, locals, &s_head).map_err(|e| {
@@ -2220,11 +2466,12 @@ impl<'a> SynthCtx<'a> {
         let mut cur_ty = head_ty;
         let mut sols: BTreeMap<usize, Term> = BTreeMap::new();
         let mut metas: Vec<(usize, Term)> = Vec::new();
-        let mut built_args: Vec<(Option<(Term, Term)>, Term)> = Vec::with_capacity(eff_args.len());
+        let mut built_args: Vec<(Option<(ObjTerm, Term)>, Term)> =
+            Vec::with_capacity(eff_args.len());
 
         for arg in &eff_args {
             let (mult, param_ty, body_ty) = self.synth_app_next_pi(&cur_ty, &sols)?;
-            if matches!(arg, Term::Global(GlobalKey::Slot(g)) if g == "@infer") {
+            if matches!(arg, ObjTerm::Infer) {
                 if mult != Usage::Zero {
                     return Err(
                         self.err("`:_` / `:auto` can only synthesize `0`-erased (`~`) parameters")
@@ -2266,39 +2513,39 @@ impl<'a> SynthCtx<'a> {
     }
 
     #[inline(never)]
+    fn synth_auto(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        callee: &ObjTerm,
+        args: &[ObjTerm],
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let s_head = self.synth_term(locals, callee, None)?;
+        let raw_args: Vec<&ObjTerm> = args.iter().collect();
+        self.synth_app_infer(locals, s_head, true, &raw_args, expected)
+    }
+
+    #[inline(never)]
     fn synth_app_spine(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
+        term: &ObjTerm,
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let mut spine = Vec::new();
         let mut head = term;
-        while let Term::App { fun, arg } = head {
+        while let ObjTerm::App { fun, arg } = head {
             spine.push(arg.as_ref());
             head = fun.as_ref();
         }
         spine.reverse();
 
-        let is_auto = matches!(head, Term::Global(GlobalKey::Slot(g)) if g == "@auto");
-        let (real_head, raw_args): (&Term, &[&Term]) = if is_auto {
-            if spine.is_empty() {
-                return Err(self.err("`:auto` requires a callee"));
-            }
-            (spine[0], &spine[1..])
-        } else {
-            (head, &spine)
-        };
-
-        let s_head = self.synth_term(locals, real_head, None)?;
-        let has_infer = is_auto
-            || raw_args
-                .iter()
-                .any(|a| matches!(a, Term::Global(GlobalKey::Slot(g)) if g == "@infer"));
+        let s_head = self.synth_term(locals, head, None)?;
+        let has_infer = spine.iter().any(|a| matches!(a, ObjTerm::Infer));
         if !has_infer {
-            self.synth_app_plain(locals, s_head, raw_args)
+            self.synth_app_plain(locals, s_head, &spine)
         } else {
-            self.synth_app_infer(locals, s_head, is_auto, raw_args, expected)
+            self.synth_app_infer(locals, s_head, false, &spine, expected)
         }
     }
 
@@ -2513,7 +2760,7 @@ impl<'a> SynthCtx<'a> {
 
 fn parse_meta(t: &Term) -> Option<usize> {
     match t {
-        Term::Global(GlobalKey::Slot(s)) => s.strip_prefix(META_PREFIX)?.parse().ok(),
+        Term::Global(GlobalKey::Meta(id)) => Some(*id as usize),
         _ => None,
     }
 }
@@ -2781,7 +3028,12 @@ pub(crate) fn collect_term_globals(term: &Term, out: &mut BTreeSet<String>) {
             Term::Global(GlobalKey::Slot(n)) => {
                 out.insert(n.clone());
             }
-            Term::Global(GlobalKey::Builtin(_) | GlobalKey::Layer { .. }) => {}
+            Term::Global(
+                GlobalKey::Prior(_)
+                | GlobalKey::Meta(_)
+                | GlobalKey::Builtin(_)
+                | GlobalKey::Layer { .. },
+            ) => {}
             Term::DataTy { name, args } => {
                 out.insert(name.clone());
                 for a in args {
@@ -2794,10 +3046,7 @@ pub(crate) fn collect_term_globals(term: &Term, out: &mut BTreeSet<String>) {
                 fields,
                 ..
             } => {
-                let base = data_name
-                    .split_once("::")
-                    .map_or(data_name.as_str(), |(d, _)| d);
-                out.insert(base.to_string());
+                out.insert(data_name.clone());
                 for a in type_args {
                     stack.push(a);
                 }

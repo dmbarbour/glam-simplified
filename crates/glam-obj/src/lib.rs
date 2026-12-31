@@ -4,6 +4,7 @@
 //! `Remove` / `RemoveTree`), cooperative `prior` chaining, open `:data` / `:struct` schemas
 //! with `:with`, and `InterfaceHash`/`ImplHash` incremental QTT verification caching.
 
+pub mod ast;
 pub mod c3;
 pub mod cache;
 pub mod envelope;
@@ -16,12 +17,16 @@ pub mod spec;
 use std::fmt;
 
 use glam_hash::{HashError, SpecHash};
-use glam_kernel::{KernelError, Term};
+use glam_kernel::KernelError;
 
+pub use ast::{
+    ObjCtorRef, ObjMatchArm, ObjNamedMatchArm, ObjTerm, SchemaRef, SlotRef, kernel_term_to_obj,
+    obj_term_to_kernel,
+};
 pub use c3::{MappedSpec, linearize};
 pub use cache::{CheckCache, CheckReport, blast_radius, check_object, eval_cone, eval_cone_hash};
 pub use envelope::{pack_spec_envelope, unpack_spec_envelope};
-pub use path::{EdgeMap, ForbiddenPath, GlobalSlotRef, PathMap, SlotPath, parse_slot_symbol};
+pub use path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
 pub use sexpr::{
     MutantExpect, MutantSpec, Sexpr, SexprError, TxDocument, parse_delta_sexpr, parse_mutant_sexpr,
@@ -62,8 +67,8 @@ pub enum ObjError {
     RemoveUndefined(SlotPath),
     OverrideContractMismatch {
         path: SlotPath,
-        expected: Box<Term>,
-        found: Box<Term>,
+        expected: Box<ObjTerm>,
+        found: Box<ObjTerm>,
     },
     DiamondConflict {
         path: SlotPath,
@@ -124,21 +129,24 @@ mod tests {
         let mut cache = CheckCache::new();
         let env = Env::new();
 
-        let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
+        let fn_ty = ObjTerm::arrow(Usage::Many, ObjTerm::u64_ty(), ObjTerm::u64_ty());
         let mut base = SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("fn_report"),
             ClauseKind::Introduce {
                 contract: fn_ty,
-                body: SlotBody::term(Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)), vec![]),
+                body: SlotBody::term(
+                    ObjTerm::lam(Usage::Many, ObjTerm::u64_ty(), ObjTerm::Var(0)),
+                    vec![],
+                ),
             },
         ));
         for i in 0..1000u64 {
             base = base.with_clause(SlotClause::new(
                 SlotPath::single(format!("caller_{i}")),
                 ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
+                    contract: ObjTerm::u64_ty(),
                     body: SlotBody::term(
-                        Term::app(Term::slot("fn_report"), Term::u64_val(i)),
+                        ObjTerm::app(ObjTerm::slot("fn_report"), ObjTerm::u64_val(i)),
                         vec![ReadDep::interface(SlotPath::single("fn_report"))],
                     ),
                 },
@@ -157,7 +165,7 @@ mod tests {
                 ClauseKind::Override {
                     contract: None,
                     body: SlotBody::term(
-                        Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(42)),
+                        ObjTerm::lam(Usage::Many, ObjTerm::u64_ty(), ObjTerm::u64_val(42)),
                         vec![],
                     ),
                     uses_prior: false,
@@ -176,6 +184,7 @@ mod tests {
         let mut cache = CheckCache::new();
         let mut env = Env::new();
         let u64_fn = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
+        let u64_fn_obj = ObjTerm::arrow(Usage::Many, ObjTerm::u64_ty(), ObjTerm::u64_ty());
         env.insert_opaque(glam_kernel::GlobalKey::slot("wrap_cycles"), u64_fn.clone());
         env.insert_opaque(glam_kernel::GlobalKey::slot("wrap_taint"), u64_fn.clone());
 
@@ -185,8 +194,11 @@ mod tests {
         let rv64_base = store.insert(SpecNode::new().with_clause(SlotClause::new(
             step.clone(),
             ClauseKind::Introduce {
-                contract: u64_fn.clone(),
-                body: SlotBody::term(Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)), vec![]),
+                contract: u64_fn_obj,
+                body: SlotBody::term(
+                    ObjTerm::lam(Usage::Many, ObjTerm::u64_ty(), ObjTerm::Var(0)),
+                    vec![],
+                ),
             },
         )));
 
@@ -199,12 +211,12 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(
-                            Term::lam(
+                            ObjTerm::lam(
                                 Usage::Many,
-                                Term::u64_ty(),
-                                Term::app(
-                                    Term::slot("wrap_cycles"),
-                                    Term::app(prior_ref(&step), Term::Var(0)),
+                                ObjTerm::u64_ty(),
+                                ObjTerm::app(
+                                    ObjTerm::slot("wrap_cycles"),
+                                    ObjTerm::app(prior_ref(&step), ObjTerm::Var(0)),
                                 ),
                             ),
                             vec![ReadDep::prior_interface(step.clone())],
@@ -223,12 +235,12 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(
-                            Term::lam(
+                            ObjTerm::lam(
                                 Usage::Many,
-                                Term::u64_ty(),
-                                Term::app(
-                                    Term::slot("wrap_taint"),
-                                    Term::app(prior_ref(&step), Term::Var(0)),
+                                ObjTerm::u64_ty(),
+                                ObjTerm::app(
+                                    ObjTerm::slot("wrap_taint"),
+                                    ObjTerm::app(prior_ref(&step), ObjTerm::Var(0)),
                                 ),
                             ),
                             vec![ReadDep::prior_interface(step.clone())],
@@ -287,14 +299,14 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(
-                            Term::lam(
+                            ObjTerm::lam(
                                 Usage::Many,
-                                Term::u64_ty(),
-                                Term::app(
-                                    Term::slot("wrap_taint"),
-                                    Term::app(
-                                        Term::slot("wrap_taint"),
-                                        Term::app(prior_ref(&step), Term::Var(0)),
+                                ObjTerm::u64_ty(),
+                                ObjTerm::app(
+                                    ObjTerm::slot("wrap_taint"),
+                                    ObjTerm::app(
+                                        ObjTerm::slot("wrap_taint"),
+                                        ObjTerm::app(prior_ref(&step), ObjTerm::Var(0)),
                                     ),
                                 ),
                             ),
@@ -340,8 +352,8 @@ mod tests {
         let comm_mixin = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("is_commutative"),
             ClauseKind::Introduce {
-                contract: Term::BoolTy,
-                body: SlotBody::term(Term::BoolVal(true), vec![]),
+                contract: ObjTerm::BoolTy,
+                body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
             },
         )));
 
@@ -352,7 +364,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["OpProto", "encode"]),
                     ClauseKind::Abstract {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         deps: vec![],
                     },
                 ))
@@ -367,7 +379,7 @@ mod tests {
                             SlotPath::single("encode"),
                             ClauseKind::Override {
                                 contract: None,
-                                body: SlotBody::term(Term::u64_val(0x33), vec![]),
+                                body: SlotBody::term(ObjTerm::u64_val(0x33), vec![]),
                                 uses_prior: false,
                             },
                         )],
@@ -383,7 +395,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["OpProto", "cycle_cost"]),
                     ClauseKind::Abstract {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         deps: vec![],
                     },
                 ))
@@ -391,7 +403,7 @@ mod tests {
                     SlotPath::new(["Op", "ADD", "cycle_cost"]),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(1), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         uses_prior: false,
                     },
                 )),
@@ -412,7 +424,7 @@ mod tests {
                             SlotPath::single("encode"),
                             ClauseKind::Override {
                                 contract: None,
-                                body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
+                                body: SlotBody::term(ObjTerm::u64_val(0x0E00_5033), vec![]),
                                 uses_prior: false,
                             },
                         )],
@@ -471,15 +483,15 @@ mod tests {
         let a = store.insert(SpecNode::new().with_clause(SlotClause::new(
             x.clone(),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(1), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
             },
         )));
         let b = store.insert(SpecNode::new().with_clause(SlotClause::new(
             x.clone(),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(2), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
             },
         )));
         let ab = store.insert(
@@ -509,7 +521,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(10), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(10), vec![]),
                         uses_prior: false,
                     },
                 )),
@@ -521,7 +533,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(20), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(20), vec![]),
                         uses_prior: false,
                     },
                 )),
@@ -543,8 +555,8 @@ mod tests {
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Replace {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(30), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(30), vec![]),
                     },
                 )),
         );
@@ -583,8 +595,8 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("rem2_marker"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(2), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                     },
                 )),
         );
@@ -627,8 +639,8 @@ mod tests {
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Introduce {
-                        contract: Term::BoolTy,
-                        body: SlotBody::term(Term::BoolVal(true), vec![]),
+                        contract: ObjTerm::BoolTy,
+                        body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
                     },
                 )),
         );
@@ -646,15 +658,15 @@ mod tests {
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(1), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(2), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                         uses_prior: false,
                     },
                 ))
@@ -662,7 +674,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(3), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(3), vec![]),
                         uses_prior: false,
                     },
                 )),
@@ -679,7 +691,7 @@ mod tests {
         let abs_base = store.insert(SpecNode::new().with_clause(SlotClause::new(
             x.clone(),
             ClauseKind::Abstract {
-                contract: Term::u64_ty(),
+                contract: ObjTerm::u64_ty(),
                 deps: vec![],
             },
         )));
@@ -690,7 +702,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Default {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(100), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(100), vec![]),
                     },
                 )),
         );
@@ -701,7 +713,7 @@ mod tests {
                     x.clone(),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(Term::u64_val(200), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(200), vec![]),
                         uses_prior: false,
                     },
                 )),
@@ -750,8 +762,8 @@ mod tests {
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Override {
-                        contract: Some(Term::BoolTy),
-                        body: SlotBody::term(Term::BoolVal(true), vec![]),
+                        contract: Some(ObjTerm::BoolTy),
+                        body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
                         uses_prior: false,
                     },
                 )),
@@ -767,8 +779,8 @@ mod tests {
                 .with_clause(SlotClause::new(
                     x.clone(),
                     ClauseKind::Replace {
-                        contract: Term::BoolTy,
-                        body: SlotBody::term(Term::BoolVal(true), vec![]),
+                        contract: ObjTerm::BoolTy,
+                        body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
                     },
                 )),
         );
@@ -895,15 +907,15 @@ mod tests {
         let std_v1 = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("memcpy"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(1), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
             },
         )));
         let std_v2 = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("memcpy"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(2), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
             },
         )));
 
@@ -912,16 +924,16 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["std", "memcpy"]),
                     ClauseKind::Abstract {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         deps: vec![],
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::single("entry"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            Term::slot("std.memcpy"),
+                            ObjTerm::slot_final(0, SlotPath::new(["std", "memcpy"])),
                             vec![ReadDep::interface(SlotPath::new(["std", "memcpy"]))],
                         ),
                     },
@@ -1035,16 +1047,16 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("foo"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(10), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(10), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::single("bar"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            Term::slot("foo"),
+                            ObjTerm::slot("foo"),
                             vec![ReadDep::impl_dep(SlotPath::single("foo"))],
                         ),
                     },
@@ -1056,16 +1068,16 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("foo"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(20), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(20), vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::single("baz"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            Term::slot("foo"),
+                            ObjTerm::slot("foo"),
                             vec![ReadDep::impl_dep(SlotPath::single("foo"))],
                         ),
                     },
@@ -1087,11 +1099,14 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("foo"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            Term::app(
-                                Term::app(Term::slot("combine_u64"), Term::slot("a.foo")),
-                                Term::slot("b.foo"),
+                            ObjTerm::app(
+                                ObjTerm::app(
+                                    ObjTerm::slot("combine_u64"),
+                                    ObjTerm::slot_final(0, SlotPath::new(["a", "foo"])),
+                                ),
+                                ObjTerm::slot_final(0, SlotPath::new(["b", "foo"])),
                             ),
                             vec![
                                 ReadDep::impl_dep(SlotPath::new(["a", "foo"])),
@@ -1116,16 +1131,16 @@ mod tests {
         let host_abi = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::new(["abi", "align"]),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(16), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(16), vec![]),
             },
         )));
         let good_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("read_align"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
+                contract: ObjTerm::u64_ty(),
                 body: SlotBody::term(
-                    Term::slot("abi.align"),
+                    ObjTerm::slot_final(0, SlotPath::new(["abi", "align"])),
                     vec![ReadDep::interface(SlotPath::new(["abi", "align"]))],
                 ),
             },
@@ -1134,16 +1149,16 @@ mod tests {
             SlotPath::new(["abi", "align"]),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::u64_val(999), vec![]),
+                body: SlotBody::term(ObjTerm::u64_val(999), vec![]),
                 uses_prior: false,
             },
         )));
         let bad_reader_plugin = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("steal"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
+                contract: ObjTerm::u64_ty(),
                 body: SlotBody::term(
-                    Term::slot("secret.key"),
+                    ObjTerm::slot_final(0, SlotPath::new(["secret", "key"])),
                     vec![ReadDep::interface(SlotPath::new(["secret", "key"]))],
                 ),
             },
@@ -1204,8 +1219,8 @@ mod tests {
         let host = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("secret"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(999), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(999), vec![]),
             },
         )));
 
@@ -1280,8 +1295,8 @@ mod tests {
         let parent = SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("x"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(7), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(7), vec![]),
             },
         ));
         let parent_env = parent.to_envelope(HashAlg::Blake3_256);
@@ -1294,9 +1309,9 @@ mod tests {
             .with_clause(SlotClause::new(
                 SlotPath::single("y"),
                 ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
+                    contract: ObjTerm::u64_ty(),
                     body: SlotBody::term(
-                        Term::slot("x"),
+                        ObjTerm::slot("x"),
                         vec![ReadDep::interface(SlotPath::single("x"))],
                     ),
                 },
@@ -1381,8 +1396,8 @@ mod tests {
         let spec_ext = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("use_ext"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::slot("ext_val"), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::slot("ext_val"), vec![]),
             },
         )));
         let mut env_ok = Env::new();
@@ -1523,8 +1538,8 @@ mod tests {
         let base = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("x"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(1), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
             },
         )));
         let dup_child = store.insert(
@@ -1562,8 +1577,8 @@ mod tests {
         let evil_lib = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("bad"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(666), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(666), vec![]),
             },
         )));
         let plugin_sub = store.insert(SpecNode::new().with_clause(SlotClause::new(
@@ -1590,8 +1605,8 @@ mod tests {
         let sub_base = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("k"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(5), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(5), vec![]),
             },
         )));
         let host_with_sub = store.insert(SpecNode::new().with_clause(SlotClause::new(
@@ -1628,7 +1643,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("x"),
                     ClauseKind::Abstract {
-                        contract: Term::BoolTy,
+                        contract: ObjTerm::BoolTy,
                         deps: vec![],
                     },
                 )),
@@ -1650,8 +1665,8 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("x"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(2), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                     },
                 )),
         );
@@ -1663,7 +1678,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(
-                            Term::slot("@prior.x"),
+                            ObjTerm::slot_prior(0, SlotPath::single("x")),
                             vec![ReadDep::prior_interface(SlotPath::single("x"))],
                         ),
                         uses_prior: true,
@@ -1699,15 +1714,15 @@ mod tests {
         let intro_1 = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("dup"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(1), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
             },
         )));
         let intro_2 = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("dup"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(2), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
             },
         )));
         let join_repl = store.insert(
@@ -1717,24 +1732,24 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("dup"),
                     ClauseKind::Replace {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(3), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(3), vec![]),
                     },
                 )),
         );
         resolve_object(&mut store, join_repl)
             .expect("AUD-042c: Replace in join must resolve diamond AmbiguousIntroduction");
 
-        // AUD-043a: Cross-slot `@prior.other` must be rejected!
+        // AUD-043a: Cross-slot `prior` reference must be rejected!
         let cross_prior = store.insert(
             SpecNode::new()
                 .with_parent(ParentEdge::static_parent(base))
                 .with_clause(SlotClause::new(
                     SlotPath::single("y"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            Term::slot("@prior.x"),
+                            ObjTerm::slot_prior(0, SlotPath::single("x")),
                             vec![ReadDep::prior_interface(SlotPath::single("x"))],
                         ),
                     },
@@ -1742,7 +1757,7 @@ mod tests {
         );
         assert!(
             resolve_object(&mut store, cross_prior).is_err(),
-            "AUD-043a: cross-slot @prior.x inside y must be rejected"
+            "AUD-043a: cross-slot prior x inside y must be rejected"
         );
 
         // AUD-043b: Same-slot transparent `PriorImpl` must expose lower layer's `deps` in CheckCache!
@@ -1850,8 +1865,8 @@ mod tests {
         let mixin_inner = store.insert(SpecNode::new().with_clause(SlotClause::new(
             SlotPath::single("b"),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
-                body: SlotBody::term(Term::u64_val(2), vec![]),
+                contract: ObjTerm::u64_ty(),
+                body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
             },
         )));
         let host_nested = store.insert(SpecNode::new().with_clause(SlotClause::new(
@@ -2310,7 +2325,8 @@ mod tests {
             let (reparsed, _) = parse_term_sexpr(&src)
                 .unwrap_or_else(|e| panic!("reparse failed on case {i}: {e}\nsrc={src}"));
             assert_eq!(
-                reparsed, term,
+                obj_term_to_kernel(&reparsed, &SlotPath(vec![])).expect("kernel term"),
+                term,
                 "Track 6 roundtrip mismatch on case {i}\nsrc={src}"
             );
         }
@@ -2799,33 +2815,33 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("bad"),
                     ClauseKind::Introduce {
-                        contract: Term::pi(
+                        contract: ObjTerm::pi(
                             Usage::One,
-                            Term::DataTy {
-                                name: "Tok".into(),
+                            ObjTerm::DataTy {
+                                data: SchemaRef::single("Tok"),
                                 args: vec![],
                             },
-                            Term::DataTy {
-                                name: "Tok".into(),
+                            ObjTerm::DataTy {
+                                data: SchemaRef::single("Tok"),
                                 args: vec![],
                             },
                         ),
                         body: SlotBody::term(
-                            Term::lam(
+                            ObjTerm::lam(
                                 Usage::One,
-                                Term::DataTy {
-                                    name: "Tok".into(),
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::single("Tok"),
                                     args: vec![],
                                 },
-                                Term::app(
-                                    Term::app(
-                                        Term::slot("comb"),
-                                        Term::DataTy {
-                                            name: "Tok".into(),
+                                ObjTerm::app(
+                                    ObjTerm::app(
+                                        ObjTerm::slot("comb"),
+                                        ObjTerm::DataTy {
+                                            data: SchemaRef::single("Tok"),
                                             args: vec![],
                                         },
                                     ),
-                                    Term::Var(0),
+                                    ObjTerm::Var(0),
                                 ),
                             ),
                             vec![],
@@ -2862,10 +2878,10 @@ mod tests {
             let ok_clause = SlotClause::new(
                 SlotPath::single("ok"),
                 ClauseKind::Introduce {
-                    contract: Term::Type(0),
+                    contract: ObjTerm::Type(0),
                     body: SlotBody::term(
-                        Term::DataTy {
-                            name: "Box".into(),
+                        ObjTerm::DataTy {
+                            data: SchemaRef::single("Box"),
                             args: vec![],
                         },
                         vec![],
@@ -2889,7 +2905,7 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R3-S2-03: `@root.` sentinel MUST be rejected in untrusted Static sub-parents & wire envelopes!
+        // R3-S2-03: `RootAnchored` refs MUST be rejected in untrusted Static sub-parents & wire envelopes!
         // ------------------------------------------------------------------
         {
             let mut store = SpecStore::new();
@@ -2898,21 +2914,28 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("leak"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            Term::slot("@root.secret"),
-                            vec![ReadDep::impl_dep(SlotPath::new(["@root", "secret"]))],
+                            ObjTerm::Slot(SlotRef::RootAnchored {
+                                is_prior: false,
+                                path: SlotPath::single("secret"),
+                            }),
+                            vec![ReadDep::RootAnchored {
+                                is_prior: false,
+                                is_impl: true,
+                                path: SlotPath::single("secret"),
+                            }],
                         ),
                     },
                 )],
             };
-            // Wire decode MUST reject `@root` sentinel!
+            // Wire decode MUST reject `RootAnchored` refs!
             let env = malicious.to_envelope(glam_hash::HashAlg::Blake3_256);
             assert!(
                 SpecNode::from_envelope(&env).is_err(),
-                "R3-S2-03a: unpack_spec_envelope MUST reject `@root` sentinels"
+                "R3-S2-03a: unpack_spec_envelope MUST reject RootAnchored refs"
             );
-            // Even via in-memory SpecStore, static sub-parent MUST NOT honor `@root.`!
+            // Even via in-memory SpecStore, static sub-parent MUST NOT honor `RootAnchored`!
             let mal_h = store.insert(malicious);
             let host = insert_tx(
                 &mut store,
@@ -2925,7 +2948,7 @@ mod tests {
             );
             assert!(
                 resolve_object(&mut store, host).is_err(),
-                "R3-S2-03b: static sub-parent MUST NOT honor `@root.secret` sentinel to bypass EdgeMap firewall"
+                "R3-S2-03b: static sub-parent MUST NOT honor RootAnchored ref to bypass EdgeMap firewall"
             );
         }
 
@@ -2946,15 +2969,15 @@ mod tests {
                 clauses: vec![SlotClause::new(
                     SlotPath::single("steal"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            Term::Match {
-                                scrutinee: Box::new(Term::slot("Secret.val")),
-                                ret_ty: Box::new(Term::u64_ty()),
-                                arms: vec![glam_kernel::MatchArm {
+                            ObjTerm::Match {
+                                scrutinee: Box::new(ObjTerm::slot("Secret.val")),
+                                ret_ty: Box::new(ObjTerm::u64_ty()),
+                                arms: vec![ObjMatchArm {
                                     ctor_idx: 0,
                                     field_count: 1,
-                                    body: Term::Var(0),
+                                    body: ObjTerm::Var(0),
                                 }],
                             },
                             vec![ReadDep::interface(SlotPath::new(["Secret", "val"]))],
@@ -3261,15 +3284,18 @@ mod tests {
                     SlotClause::new(
                         SlotPath::single("bar"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         },
                     ),
                     SlotClause::new(
                         SlotPath::single("bar"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::slot("@prior.bar"), vec![]),
+                            body: SlotBody::term(
+                                ObjTerm::slot_prior(0, SlotPath::single("bar")),
+                                vec![],
+                            ),
                             uses_prior: true,
                         },
                     ),
@@ -3281,15 +3307,18 @@ mod tests {
                     SlotClause::new(
                         SlotPath::single("foo"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         },
                     ),
                     SlotClause::new(
                         SlotPath::single("foo"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::slot("@prior.bar"), vec![]),
+                            body: SlotBody::term(
+                                ObjTerm::slot_prior(0, SlotPath::single("bar")),
+                                vec![],
+                            ),
                             uses_prior: true,
                         },
                     ),
@@ -3307,7 +3336,7 @@ mod tests {
     #[test]
     fn audit_r4_s2_cycles_pathmap_opacity_replace_infer_printer_and_wire() {
         use glam_hash::{CasEnvelope, HashAlg, NodeKind, WireWriter};
-        use glam_kernel::{IntKind, MatchArm};
+        use glam_kernel::IntKind;
 
         let uri = |h: &SpecHash| format!("@{h}");
         let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
@@ -3387,49 +3416,49 @@ mod tests {
                   (:data :opaque Secret () (Mk ($ :U64)))
                   (:data Box () (Wrap ($ ^Secret))))",
             );
-            // Defect 1: re-borrow in `Term::Borrow` extracting `:opaque Secret` without `:unfold`
+            // Defect 1: re-borrow in `ObjTerm::Borrow` extracting `:opaque Secret` without `:unfold`
             let steal_reborrow = store.insert(
                 SpecNode::new()
                     .with_parent(ParentEdge::static_parent(host.clone()))
                     .with_clause(SlotClause::new(
                         SlotPath::single("steal"),
                         ClauseKind::Introduce {
-                            contract: Term::arrow(
+                            contract: ObjTerm::arrow(
                                 Usage::Many,
-                                Term::borrow_ty(Term::DataTy {
-                                    name: "Box".into(),
+                                ObjTerm::borrow_ty(ObjTerm::DataTy {
+                                    data: SchemaRef::single("Box"),
                                     args: vec![],
                                 }),
-                                Term::u64_ty(),
+                                ObjTerm::u64_ty(),
                             ),
                             body: SlotBody::term(
-                                Term::lam(
+                                ObjTerm::lam(
                                     Usage::Many,
-                                    Term::borrow_ty(Term::DataTy {
-                                        name: "Box".into(),
+                                    ObjTerm::borrow_ty(ObjTerm::DataTy {
+                                        data: SchemaRef::single("Box"),
                                         args: vec![],
                                     }),
-                                    Term::borrow(
-                                        Term::Var(0),
-                                        Term::Match {
-                                            scrutinee: Box::new(Term::Var(0)),
-                                            ret_ty: Box::new(Term::DataTy {
-                                                name: "Secret".into(),
+                                    ObjTerm::borrow(
+                                        ObjTerm::Var(0),
+                                        ObjTerm::Match {
+                                            scrutinee: Box::new(ObjTerm::Var(0)),
+                                            ret_ty: Box::new(ObjTerm::DataTy {
+                                                data: SchemaRef::single("Secret"),
                                                 args: vec![],
                                             }),
-                                            arms: vec![MatchArm {
+                                            arms: vec![ObjMatchArm {
                                                 ctor_idx: 0,
                                                 field_count: 1,
-                                                body: Term::Var(0),
+                                                body: ObjTerm::Var(0),
                                             }],
                                         },
-                                        Term::Match {
-                                            scrutinee: Box::new(Term::Var(0)),
-                                            ret_ty: Box::new(Term::u64_ty()),
-                                            arms: vec![MatchArm {
+                                        ObjTerm::Match {
+                                            scrutinee: Box::new(ObjTerm::Var(0)),
+                                            ret_ty: Box::new(ObjTerm::u64_ty()),
+                                            arms: vec![ObjMatchArm {
                                                 ctor_idx: 0,
                                                 field_count: 1,
-                                                body: Term::Var(0),
+                                                body: ObjTerm::Var(0),
                                             }],
                                         },
                                     ),
@@ -3457,25 +3486,25 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("id_s"),
                         ClauseKind::Introduce {
-                            contract: Term::arrow(
+                            contract: ObjTerm::arrow(
                                 Usage::Many,
-                                Term::DataTy {
-                                    name: "Secret".into(),
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::single("Secret"),
                                     args: vec![],
                                 },
-                                Term::DataTy {
-                                    name: "Secret".into(),
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::single("Secret"),
                                     args: vec![],
                                 },
                             ),
                             body: SlotBody::term(
-                                Term::lam(
+                                ObjTerm::lam(
                                     Usage::Many,
-                                    Term::DataTy {
-                                        name: "Secret".into(),
+                                    ObjTerm::DataTy {
+                                        data: SchemaRef::single("Secret"),
                                         args: vec![],
                                     },
-                                    Term::Var(0),
+                                    ObjTerm::Var(0),
                                 ),
                                 vec![ReadDep::interface(SlotPath::single("Secret"))],
                             ),
@@ -3484,37 +3513,37 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("steal2"),
                         ClauseKind::Introduce {
-                            contract: Term::arrow(
+                            contract: ObjTerm::arrow(
                                 Usage::Many,
-                                Term::borrow_ty(Term::DataTy {
-                                    name: "Box".into(),
+                                ObjTerm::borrow_ty(ObjTerm::DataTy {
+                                    data: SchemaRef::single("Box"),
                                     args: vec![],
                                 }),
-                                Term::u64_ty(),
+                                ObjTerm::u64_ty(),
                             ),
                             body: SlotBody::term(
-                                Term::lam(
+                                ObjTerm::lam(
                                     Usage::Many,
-                                    Term::borrow_ty(Term::DataTy {
-                                        name: "Box".into(),
+                                    ObjTerm::borrow_ty(ObjTerm::DataTy {
+                                        data: SchemaRef::single("Box"),
                                         args: vec![],
                                     }),
-                                    Term::Match {
-                                        scrutinee: Box::new(Term::Var(0)),
-                                        ret_ty: Box::new(Term::u64_ty()),
-                                        arms: vec![MatchArm {
+                                    ObjTerm::Match {
+                                        scrutinee: Box::new(ObjTerm::Var(0)),
+                                        ret_ty: Box::new(ObjTerm::u64_ty()),
+                                        arms: vec![ObjMatchArm {
                                             ctor_idx: 0,
                                             field_count: 1,
-                                            body: Term::Match {
-                                                scrutinee: Box::new(Term::app(
-                                                    Term::slot("id_s"),
-                                                    Term::Var(0),
+                                            body: ObjTerm::Match {
+                                                scrutinee: Box::new(ObjTerm::app(
+                                                    ObjTerm::slot("id_s"),
+                                                    ObjTerm::Var(0),
                                                 )),
-                                                ret_ty: Box::new(Term::u64_ty()),
-                                                arms: vec![MatchArm {
+                                                ret_ty: Box::new(ObjTerm::u64_ty()),
+                                                arms: vec![ObjMatchArm {
                                                     ctor_idx: 0,
                                                     field_count: 1,
-                                                    body: Term::Var(0),
+                                                    body: ObjTerm::Var(0),
                                                 }],
                                             },
                                         }],
@@ -3537,31 +3566,31 @@ mod tests {
                 "R4-S2-03(2): borrowed match arm copyable field + opaque Match MUST fail with OpaqueTypeViolation"
             );
 
-            // Defect 4: raw `Term::Match` on `:opaque Secret` inside an `Abstract` contract!
+            // Defect 4: raw `ObjTerm::Match` on `:opaque Secret` inside an `Abstract` contract!
             let steal_abs = store.insert(
                 SpecNode::new()
                     .with_parent(ParentEdge::static_parent(host))
                     .with_clause(SlotClause::new(
                         SlotPath::single("abs_leak"),
                         ClauseKind::Abstract {
-                            contract: Term::pi(
+                            contract: ObjTerm::pi(
                                 Usage::Many,
-                                Term::DataTy {
-                                    name: "Secret".into(),
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::single("Secret"),
                                     args: vec![],
                                 },
-                                Term::eq(
-                                    Term::u64_ty(),
-                                    Term::Match {
-                                        scrutinee: Box::new(Term::Var(0)),
-                                        ret_ty: Box::new(Term::u64_ty()),
-                                        arms: vec![MatchArm {
+                                ObjTerm::eq(
+                                    ObjTerm::u64_ty(),
+                                    ObjTerm::Match {
+                                        scrutinee: Box::new(ObjTerm::Var(0)),
+                                        ret_ty: Box::new(ObjTerm::u64_ty()),
+                                        arms: vec![ObjMatchArm {
                                             ctor_idx: 0,
                                             field_count: 1,
-                                            body: Term::Var(0),
+                                            body: ObjTerm::Var(0),
                                         }],
                                     },
-                                    Term::u64_val(0),
+                                    ObjTerm::u64_val(0),
                                 ),
                             ),
                             deps: vec![ReadDep::interface(SlotPath::single("Secret"))],
@@ -3870,7 +3899,7 @@ mod tests {
     #[test]
     fn audit_r5_s2_opacity_path_subparent_lattice_and_printer() {
         use glam_hash::{CasEnvelope, HashAlg, NodeKind, WireWriter};
-        use glam_kernel::{MatchArm, ResourceMode, Term, Usage};
+        use glam_kernel::{ResourceMode, Term, Usage};
         use std::collections::BTreeMap;
 
         // ------------------------------------------------------------------
@@ -3880,12 +3909,12 @@ mod tests {
         {
             let mut store = SpecStore::new();
             let mut cache = CheckCache::new();
-            let secret_ty = Term::DataTy {
-                name: "Secret".into(),
+            let secret_ty = ObjTerm::DataTy {
+                data: SchemaRef::single("Secret"),
                 args: vec![],
             };
-            let public_ty = Term::DataTy {
-                name: "Public".into(),
+            let public_ty = ObjTerm::DataTy {
+                data: SchemaRef::single("Public"),
                 args: vec![],
             };
             let spec = store.insert(
@@ -3893,7 +3922,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("Secret"),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
+                            contract: ObjTerm::Type(0),
                             body: SlotBody::data_schema_with(
                                 vec![],
                                 true,
@@ -3905,28 +3934,34 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::new(["Secret", "Mk"]),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
-                            body: SlotBody::ctor_field(vec![(Usage::Many, Term::u64_ty())], vec![]),
+                            contract: ObjTerm::Type(0),
+                            body: SlotBody::ctor_field(
+                                vec![(Usage::Many, ObjTerm::u64_ty())],
+                                vec![],
+                            ),
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::single("Public"),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
+                            contract: ObjTerm::Type(0),
                             body: SlotBody::data_schema(vec![], vec![]),
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::new(["Public", "Ok"]),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
-                            body: SlotBody::ctor_field(vec![(Usage::Many, Term::u64_ty())], vec![]),
+                            contract: ObjTerm::Type(0),
+                            body: SlotBody::ctor_field(
+                                vec![(Usage::Many, ObjTerm::u64_ty())],
+                                vec![],
+                            ),
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::single("ZEvil"),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
+                            contract: ObjTerm::Type(0),
                             body: SlotBody::data_schema(
                                 vec![(Usage::Many, secret_ty)],
                                 vec![ReadDep::interface(SlotPath::single("Secret"))],
@@ -3936,23 +3971,23 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::new(["ZEvil", "Leak"]),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
+                            contract: ObjTerm::Type(0),
                             body: SlotBody::ctor_field(
                                 vec![
                                     (Usage::Many, public_ty),
                                     (
                                         Usage::Many,
-                                        Term::ArrayTy {
-                                            len: Box::new(Term::Match {
-                                                scrutinee: Box::new(Term::Var(0)),
-                                                ret_ty: Box::new(Term::u64_ty()),
-                                                arms: vec![MatchArm {
+                                        ObjTerm::ArrayTy {
+                                            len: Box::new(ObjTerm::Match {
+                                                scrutinee: Box::new(ObjTerm::Var(0)),
+                                                ret_ty: Box::new(ObjTerm::u64_ty()),
+                                                arms: vec![ObjMatchArm {
                                                     ctor_idx: 0,
                                                     field_count: 1,
-                                                    body: Term::Var(0),
+                                                    body: ObjTerm::Var(0),
                                                 }],
                                             }),
-                                            elem_ty: Box::new(Term::u64_ty()),
+                                            elem_ty: Box::new(ObjTerm::u64_ty()),
                                         },
                                     ),
                                 ],
@@ -4382,16 +4417,16 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("bad"),
                         ClauseKind::Abstract {
-                            contract: Term::Var(0),
+                            contract: ObjTerm::Var(0),
                             deps: vec![],
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::single("pwn"),
                         ClauseKind::Introduce {
-                            contract: Term::pi(Usage::Zero, Term::Type(0), Term::Var(0)),
+                            contract: ObjTerm::pi(Usage::Zero, ObjTerm::Type(0), ObjTerm::Var(0)),
                             body: SlotBody::term(
-                                Term::lam(Usage::Zero, Term::Type(0), Term::slot("bad")),
+                                ObjTerm::lam(Usage::Zero, ObjTerm::Type(0), ObjTerm::slot("bad")),
                                 vec![ReadDep::interface(SlotPath::single("bad"))],
                             ),
                         },
@@ -4781,7 +4816,7 @@ mod tests {
                 let bad_node = SpecNode::new().with_clause(SlotClause::new(
                     SlotPath::single(bad_seg),
                     ClauseKind::Abstract {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         deps: vec![],
                     },
                 ));
@@ -4904,7 +4939,6 @@ mod tests {
     #[test]
     fn audit_r7_s2_infer_firewall_subparent_dos_lattice_and_roundtrip() {
         use glam_hash::HashAlg;
-        use glam_kernel::MatchArm;
         let uri = |h: &SpecHash| format!("@{h}");
         let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
             let doc = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
@@ -5120,7 +5154,7 @@ mod tests {
                         SlotPath::single("x"),
                         ClauseKind::Default {
                             contract: None,
-                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                            body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                         },
                     )),
             );
@@ -5286,13 +5320,13 @@ mod tests {
             check_object(&mut store, &mut cache, &Env::new(), sh_s2)
                 .expect("R7-S2-08b: printed struct referencing shadowed Cursor must roundtrip");
 
-            // Wire firewall forbidding `Dir` MUST reject untrusted wire Term::Global("Dir")!
+            // Wire firewall forbidding `Dir` MUST reject untrusted wire SlotRef("Dir")!
             let host_dir = insert_tx(&mut store, "(:tx (:introduce Dir : :U64 = 42))");
             let steal_dir = store.insert(SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("stolen"),
                 ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
-                    body: SlotBody::term(Term::slot("Dir"), vec![]),
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(ObjTerm::slot("Dir"), vec![]),
                 },
             )));
             let fw_dir = store.insert(
@@ -5350,7 +5384,7 @@ mod tests {
             let bad_rec = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("bad"),
                 ClauseKind::Abstract {
-                    contract: Term::RecordTy(vec![(evil_field.into(), Term::u64_ty())]),
+                    contract: ObjTerm::RecordTy(vec![(evil_field.into(), ObjTerm::u64_ty())]),
                     deps: vec![],
                 },
             ));
@@ -5363,8 +5397,8 @@ mod tests {
             let bad_proj = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("badp"),
                 ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
-                    body: SlotBody::term(Term::proj(Term::UnitVal, "a b"), vec![]),
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(ObjTerm::proj(ObjTerm::UnitVal, "a b"), vec![]),
                 },
             ));
             let envp = pack_spec_envelope(&bad_proj, HashAlg::Blake3_256);
@@ -5411,15 +5445,15 @@ mod tests {
             let bad_match = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("m"),
                 ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
+                    contract: ObjTerm::u64_ty(),
                     body: SlotBody::term(
-                        Term::Match {
-                            scrutinee: Box::new(Term::UnitVal),
-                            ret_ty: Box::new(Term::u64_ty()),
-                            arms: vec![MatchArm {
+                        ObjTerm::Match {
+                            scrutinee: Box::new(ObjTerm::UnitVal),
+                            ret_ty: Box::new(ObjTerm::u64_ty()),
+                            arms: vec![ObjMatchArm {
                                 ctor_idx: 0,
                                 field_count: u32::MAX as usize,
-                                body: Term::u64_val(0),
+                                body: ObjTerm::u64_val(0),
                             }],
                         },
                         vec![],
@@ -5624,16 +5658,15 @@ mod tests {
                 "R8-S2-02c: `:Dir` has type `Type 0` and must never alias host `Dir : :U64 = 999`"
             );
 
-            // `:`-prefixed slot strings (even `:Dir`!), `GlobalKey::Layer`, and `:`-prefixed DataTy MUST fail wire validation!
+            // `:`-prefixed slot strings (even `:Dir`!) and `:`-prefixed DataTy MUST fail wire validation!
             for bad_term in [
-                Term::slot(":bogus"),
-                Term::slot(":Dir"),
-                Term::layer(0, "foo"),
+                ObjTerm::slot_final(0, SlotPath::single(":bogus")),
+                ObjTerm::slot_final(0, SlotPath::single(":Dir")),
             ] {
                 let bad_global_node = SpecNode::new().with_clause(SlotClause::new(
                     SlotPath::single("x"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(bad_term, vec![]),
                     },
                 ));
@@ -5643,17 +5676,17 @@ mod tests {
                 );
                 assert!(
                     crate::envelope::unpack_spec_envelope(&bad_global_env).is_err(),
-                    "`:`-prefixed GlobalKey::Slot and GlobalKey::Layer must be rejected on wire"
+                    "`:`-prefixed SlotRef must be rejected on wire"
                 );
             }
             let bad_dataty_node = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("x"),
                 ClauseKind::Introduce {
-                    contract: Term::DataTy {
-                        name: ":Dir".into(),
+                    contract: ObjTerm::DataTy {
+                        data: SchemaRef::single(":Dir"),
                         args: vec![],
                     },
-                    body: SlotBody::term(Term::u64_val(0), vec![]),
+                    body: SlotBody::term(ObjTerm::u64_val(0), vec![]),
                 },
             ));
             let bad_dataty_env = crate::envelope::pack_spec_envelope(
@@ -5768,12 +5801,12 @@ mod tests {
                     let _ = parse_term_sexpr(&expr)
                         .expect("R8-S2-04a: depth-55 nested prim must parse on 2 MiB stack");
 
-                    // (b) 240-deep wire `Term::LazyVal` through unpack + resolve + print:
-                    let mut lz = Term::u64_val(7);
-                    let mut lz_ty = Term::u64_ty();
+                    // (b) 240-deep wire `ObjTerm::LazyVal` through unpack + resolve + print:
+                    let mut lz = ObjTerm::u64_val(7);
+                    let mut lz_ty = ObjTerm::u64_ty();
                     for _ in 0..240 {
-                        lz = Term::lazy_val(lz);
-                        lz_ty = Term::lazy_ty(lz_ty);
+                        lz = ObjTerm::lazy_val(lz);
+                        lz_ty = ObjTerm::lazy_ty(lz_ty);
                     }
                     let wire_node = SpecNode::new().with_clause(SlotClause::new(
                         SlotPath::single("deep_lz"),
@@ -5791,20 +5824,24 @@ mod tests {
                         .expect("R8-S2-04b: resolve 240-deep LazyVal on 2 MiB stack");
                     let _printed = print_resolved_object(&obj);
 
-                    // (b2) 240-deep wire branching `Term::If` (with `@infer` hole at leaf!) through
-                    //      unpack + resolve + `lower_term` + `SynthCtx::synth_term` + `print_resolved_object`!
-                    let mut deep_if = Term::slot("@infer");
+                    // (b2) 240-deep wire branching `ObjTerm::If` (with `ObjTerm::Infer` hole at leaf!) through
+                    //      unpack + resolve + `lower_obj_term` + `SynthCtx::synth_term` + `print_resolved_object`!
+                    let mut deep_if = ObjTerm::Infer;
                     for _ in 0..240 {
-                        deep_if = Term::If {
-                            cond: Box::new(Term::BoolVal(true)),
+                        deep_if = ObjTerm::If {
+                            cond: Box::new(ObjTerm::BoolVal(true)),
                             then_br: Box::new(deep_if),
-                            else_br: Box::new(Term::refl(Term::u64_ty(), Term::u64_val(1))),
+                            else_br: Box::new(ObjTerm::refl(ObjTerm::u64_ty(), ObjTerm::u64_val(1))),
                         };
                     }
                     let wire_if = SpecNode::new().with_clause(SlotClause::new(
                         SlotPath::single("deep_if"),
                         ClauseKind::Introduce {
-                            contract: Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1)),
+                            contract: ObjTerm::eq(
+                                ObjTerm::u64_ty(),
+                                ObjTerm::u64_val(1),
+                                ObjTerm::u64_val(1),
+                            ),
                             body: SlotBody::term(deep_if, vec![]),
                         },
                     ));
@@ -5841,8 +5878,8 @@ mod tests {
                     chain_clauses.push(SlotClause::new(
                         SlotPath::single("s0"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         },
                     ));
                     for i in 1..1_100 {
@@ -5850,9 +5887,9 @@ mod tests {
                         chain_clauses.push(SlotClause::new(
                             SlotPath::single(format!("s{i}")),
                             ClauseKind::Introduce {
-                                contract: Term::u64_ty(),
+                                contract: ObjTerm::u64_ty(),
                                 body: SlotBody::term(
-                                    Term::slot(prev.clone()),
+                                    ObjTerm::slot(&prev),
                                     vec![ReadDep::interface(SlotPath::single(prev))],
                                 ),
                             },
@@ -5870,8 +5907,8 @@ mod tests {
                     let mut cur = c3_store.insert(SpecNode::new().with_clause(SlotClause::new(
                         SlotPath::single("base"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(0), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(0), vec![]),
                         },
                     )));
                     for _ in 0..1_500 {
@@ -6387,14 +6424,14 @@ mod tests {
             let wire_child = store2.insert(SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("leak"),
                 ClauseKind::Introduce {
-                    contract: Term::DataTy {
-                        name: "Dir".into(),
+                    contract: ObjTerm::DataTy {
+                        data: SchemaRef::single("Dir"),
                         args: vec![],
                     },
                     body: SlotBody::term(
-                        Term::Ctor {
-                            data_name: "Dir".into(),
-                            ctor_idx: 0,
+                        ObjTerm::Ctor {
+                            data: SchemaRef::single("Dir"),
+                            ctor: ObjCtorRef::ByIdx(0),
                             type_args: vec![],
                             fields: vec![],
                         },
@@ -6407,7 +6444,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("Dir"),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
+                            contract: ObjTerm::Type(0),
                             body: SlotBody::DataSchema {
                                 params: vec![],
                                 is_opaque: false,
@@ -6419,7 +6456,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::from_dotted("Dir.Mk"),
                         ClauseKind::Introduce {
-                            contract: Term::Type(0),
+                            contract: ObjTerm::Type(0),
                             body: SlotBody::CtorField {
                                 fields: vec![],
                                 deps: vec![],
@@ -6500,8 +6537,8 @@ mod tests {
                     let mut cur = store.insert(SpecNode::new().with_clause(SlotClause::new(
                         SlotPath::single("base"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         },
                     )));
                     for i in 0..1_600 {
@@ -6514,8 +6551,8 @@ mod tests {
                                 .with_clause(SlotClause::new(
                                     SlotPath::single(format!("s{i}")),
                                     ClauseKind::Introduce {
-                                        contract: Term::u64_ty(),
-                                        body: SlotBody::term(Term::u64_val(i as u64), vec![]),
+                                        contract: ObjTerm::u64_ty(),
+                                        body: SlotBody::term(ObjTerm::u64_val(i as u64), vec![]),
                                     },
                                 )),
                         );
@@ -6528,8 +6565,8 @@ mod tests {
                     let mut node = SpecNode::new().with_clause(SlotClause::new(
                         SlotPath::single("u0"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(7), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(7), vec![]),
                         },
                     ));
                     for i in 1..700 {
@@ -6537,13 +6574,13 @@ mod tests {
                         node = node.with_clause(SlotClause::new(
                             SlotPath::single(format!("u{i}")),
                             ClauseKind::Introduce {
-                                contract: Term::u64_ty(),
+                                contract: ObjTerm::u64_ty(),
                                 body: SlotBody::term(
-                                    Term::let_in(
+                                    ObjTerm::let_in(
                                         glam_kernel::Usage::Zero,
-                                        Term::u64_ty(),
-                                        Term::slot(prev.clone()),
-                                        Term::u64_val(7),
+                                        ObjTerm::u64_ty(),
+                                        ObjTerm::slot(&prev),
+                                        ObjTerm::u64_val(7),
                                     ),
                                     vec![ReadDep::Impl {
                                         depth: 0,
@@ -6553,18 +6590,22 @@ mod tests {
                             },
                         ));
                     }
-                    // Include an `@infer` Eq proof slot so Phase 5.5 (`insert_pending_impl_paths`) AND
+                    // Include an `ObjTerm::Infer` Eq proof slot so Phase 5.5 (`insert_pending_impl_paths`) AND
                     // `check_object` (`insert_impl_dep_transitive`) BOTH walk all 700 `ReadDep::Impl` hops!
                     node = node.with_clause(SlotClause::new(
                         SlotPath::single("use_top"),
                         ClauseKind::Introduce {
-                            contract: Term::eq(Term::u64_ty(), Term::u64_val(7), Term::u64_val(7)),
+                            contract: ObjTerm::eq(
+                                ObjTerm::u64_ty(),
+                                ObjTerm::u64_val(7),
+                                ObjTerm::u64_val(7),
+                            ),
                             body: SlotBody::term(
-                                Term::let_in(
+                                ObjTerm::let_in(
                                     glam_kernel::Usage::Zero,
-                                    Term::u64_ty(),
-                                    Term::slot("u699"),
-                                    Term::slot("@infer"),
+                                    ObjTerm::u64_ty(),
+                                    ObjTerm::slot("u699"),
+                                    ObjTerm::Infer,
                                 ),
                                 vec![ReadDep::Impl {
                                     depth: 0,
@@ -6586,7 +6627,7 @@ mod tests {
                             .with_clause(SlotClause::new(
                                 sp.clone(),
                                 ClauseKind::Introduce {
-                                    contract: Term::Type(0),
+                                    contract: ObjTerm::Type(0),
                                     body: SlotBody::StructSchema {
                                         is_opaque: false,
                                         mode: glam_kernel::ResourceMode::UNRESTRICTED,
@@ -6596,12 +6637,12 @@ mod tests {
                             .with_clause(SlotClause::new(
                                 SlotPath::new([format!("S{i}"), "f".into()]),
                                 ClauseKind::Introduce {
-                                    contract: Term::Type(0),
+                                    contract: ObjTerm::Type(0),
                                     body: SlotBody::StructField {
                                         field_ty: if i == 0 {
-                                            Term::u64_ty()
+                                            ObjTerm::u64_ty()
                                         } else {
-                                            Term::slot(format!("S{}", i - 1))
+                                            ObjTerm::slot(&format!("S{}", i - 1))
                                         },
                                         deps: if i == 0 {
                                             vec![]
@@ -6624,8 +6665,8 @@ mod tests {
                     let mut pnode = SpecNode::new().with_clause(SlotClause::new(
                         SlotPath::from_dotted("P0.x"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         },
                     ));
                     for i in 1..1_600 {
@@ -6653,8 +6694,8 @@ mod tests {
                     let mut pnode2 = SpecNode::new().with_clause(SlotClause::new(
                         SlotPath::from_dotted("Q0.x"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         },
                     ));
                     for i in 1..200 {
@@ -7073,8 +7114,8 @@ mod tests {
                         .with_clause(SlotClause::new(
                             SlotPath::single("Dir"),
                             ClauseKind::Introduce {
-                                contract: Term::Type(0),
-                                body: SlotBody::term(Term::u64_ty(), vec![]),
+                                contract: ObjTerm::Type(0),
+                                body: SlotBody::term(ObjTerm::u64_ty(), vec![]),
                             },
                         )),
                 )
@@ -7244,23 +7285,23 @@ mod tests {
                 };
                 boom_ty = Term::pi(Usage::Zero, pty, boom_ty);
             }
-            let mut boom_app = Term::app(Term::slot("boom"), Term::u64_val(0));
+            let mut boom_app = ObjTerm::app(ObjTerm::slot("boom"), ObjTerm::u64_val(0));
             for _ in 1..=9 {
-                boom_app = Term::app(boom_app, Term::lazy_val(Term::slot("@infer")));
+                boom_app = ObjTerm::app(boom_app, ObjTerm::lazy_val(ObjTerm::Infer));
             }
             let h_boom = store.insert(
                 SpecNode::new()
                     .with_clause(SlotClause::new(
                         SlotPath::single("boom"),
                         ClauseKind::Abstract {
-                            contract: boom_ty,
+                            contract: kernel_term_to_obj(&boom_ty),
                             deps: vec![],
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::single("run"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
+                            contract: ObjTerm::u64_ty(),
                             body: SlotBody::term(
                                 boom_app,
                                 vec![ReadDep::interface(SlotPath::single("boom"))],
@@ -8168,47 +8209,67 @@ mod tests {
             })
         };
         // ------------------------------------------------------------------
-        // R12-S2-01 (CRITICAL): Empty-string wire sentinels (`@using:`,
-        // `@bundle:|`, `@match:`, `@new:`, `@with:`, `DataTy("")`, `Ctor("::Mk")`)
-        // MUST be rejected at wire decode AND fail closed in Phase 1/2/5 so
-        // they can NEVER bypass `EdgeMap.refs()` `:forbid` firewalls or mounts!
+        // R12-S2-01 (CRITICAL): Wire decoder MUST reject `RootAnchored` / malformed
+        // `SchemaRef`/`SlotRef`/`ObjCtorRef` AND empty-path `UsingLam`/`Bundle` behind
+        // a `[] -> None` firewall MUST fail closed in Phase 1/2/5!
         // ------------------------------------------------------------------
         {
             let mut store = SpecStore::new();
+            let empty_schema = SchemaRef::final_at(0, SlotPath(vec![]));
             let untrusted = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("steal"),
                 ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
+                    contract: ObjTerm::u64_ty(),
                     body: SlotBody::term(
-                        Term::app(
-                            Term::lam(
-                                Usage::Many,
-                                Term::slot("@using:"),
-                                Term::proj(Term::Var(0), "secret"),
-                            ),
-                            Term::slot("@bundle:|"),
+                        ObjTerm::app(
+                            ObjTerm::UsingLam {
+                                trait_ref: empty_schema.clone(),
+                                body: Box::new(ObjTerm::proj(ObjTerm::Var(0), "secret")),
+                            },
+                            ObjTerm::Bundle {
+                                trait_ref: empty_schema.clone(),
+                                inst_ref: empty_schema,
+                                guard_id: None,
+                            },
                         ),
                         vec![],
                     ),
                 },
             ));
-            // (a) Canonical wire envelope decoder MUST reject empty-target sentinels!
-            let bad_env = untrusted.to_envelope(glam_hash::HashAlg::Blake3_256);
-            assert!(
-                SpecNode::from_envelope(&bad_env).is_err(),
-                "R12-S2-01a: unpack_spec_envelope MUST reject @using: and @bundle:|"
-            );
+            // (a) Canonical wire envelope decoder MUST reject RootAnchored & invalid segment paths!
+            let bad_seg_schema = SchemaRef::final_at(0, SlotPath(vec![String::new()]));
             for bad_term in [
-                Term::slot("@match:"),
-                Term::slot("@new:"),
-                Term::slot("@with:"),
-                Term::DataTy {
-                    name: "".into(),
+                ObjTerm::UsingLam {
+                    trait_ref: SchemaRef::RootAnchored(SlotPath::single("T")),
+                    body: Box::new(ObjTerm::u64_val(0)),
+                },
+                ObjTerm::Bundle {
+                    trait_ref: bad_seg_schema.clone(),
+                    inst_ref: SchemaRef::single("I"),
+                    guard_id: None,
+                },
+                ObjTerm::MatchData {
+                    data: bad_seg_schema.clone(),
+                    scrutinee: Box::new(ObjTerm::Var(0)),
+                    ret_ty: Box::new(ObjTerm::u64_ty()),
+                    arms: vec![],
+                },
+                ObjTerm::NewStruct {
+                    schema: bad_seg_schema.clone(),
+                    fields: vec![],
+                },
+                ObjTerm::WithStruct {
+                    schema: bad_seg_schema.clone(),
+                    base: Box::new(ObjTerm::Var(0)),
+                    updates: vec![],
+                },
+                ObjTerm::DataTy {
+                    data: bad_seg_schema.clone(),
                     args: vec![],
                 },
-                Term::Ctor {
-                    data_name: "::Mk".into(),
-                    ctor_idx: 0,
+                ObjTerm::Ctor {
+                    data: SchemaRef::single("D"),
+                    ctor: ObjCtorRef::ByName(String::new()),
                     type_args: vec![],
                     fields: vec![],
                 },
@@ -8216,18 +8277,18 @@ mod tests {
                 let n = SpecNode::new().with_clause(SlotClause::new(
                     SlotPath::single("x"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         body: SlotBody::term(bad_term.clone(), vec![]),
                     },
                 ));
                 assert!(
                     SpecNode::from_envelope(&n.to_envelope(glam_hash::HashAlg::Blake3_256))
                         .is_err(),
-                    "R12-S2-01a: wire decoder MUST reject empty sentinel {bad_term:?}"
+                    "R12-S2-01a: wire decoder MUST reject invalid/RootAnchored ref {bad_term:?}"
                 );
             }
-            // (b) Defense-in-depth: even in-memory programmatic `SpecNode` behind a
-            // default-deny `[] -> None` firewall MUST fail closed in `resolve_object`!
+            // (b) Defense-in-depth: even in-memory programmatic `SpecNode` using empty self-path
+            // behind a default-deny `[] -> None` firewall MUST fail closed in `resolve_object`!
             let untrusted_sh = store.insert(untrusted);
             let host = SpecNode::new()
                 .with_parent(ParentEdge::split_mapped(
@@ -8238,14 +8299,14 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("secret"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::u64_val(1337), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(1337), vec![]),
                     },
                 ));
             let host_sh = store.insert(host);
             assert!(
                 resolve_object(&mut store, host_sh).is_err(),
-                "R12-S2-01b: programmatic empty sentinel MUST fail closed behind [] -> None firewall"
+                "R12-S2-01b: empty-path UsingLam/Bundle MUST fail closed behind [] -> None firewall"
             );
         }
 
@@ -8270,8 +8331,8 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("x"),
                         ClauseKind::Introduce {
-                            contract: Term::BoolTy,
-                            body: SlotBody::term(Term::BoolVal(true), vec![]),
+                            contract: ObjTerm::BoolTy,
+                            body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
                         },
                     )),
             );
@@ -8306,8 +8367,8 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("x"),
                         ClauseKind::Default {
-                            contract: Some(Term::BoolTy),
-                            body: SlotBody::term(Term::BoolVal(true), vec![]),
+                            contract: Some(ObjTerm::BoolTy),
+                            body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
                         },
                     )),
             );
@@ -8318,7 +8379,7 @@ mod tests {
                         SlotPath::single("x"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::BoolVal(false), vec![]),
+                            body: SlotBody::term(ObjTerm::BoolVal(false), vec![]),
                             uses_prior: false,
                         },
                     )),
@@ -8329,7 +8390,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("x"),
                         ClauseKind::Abstract {
-                            contract: Term::u64_ty(),
+                            contract: ObjTerm::u64_ty(),
                             deps: vec![],
                         },
                     )),
@@ -8365,18 +8426,24 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("x"),
                         ClauseKind::Default {
-                            contract: Some(Term::u64_ty()),
-                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                            contract: Some(ObjTerm::u64_ty()),
+                            body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                         },
                     )),
             );
-            let add10 = Term::prim(
+            let add10 = ObjTerm::prim(
                 glam_kernel::PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
-                vec![Term::slot("@prior.x"), Term::u64_val(10)],
+                vec![
+                    ObjTerm::slot_prior(0, SlotPath::single("x")),
+                    ObjTerm::u64_val(10),
+                ],
             );
-            let add20 = Term::prim(
+            let add20 = ObjTerm::prim(
                 glam_kernel::PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
-                vec![Term::slot("@prior.x"), Term::u64_val(20)],
+                vec![
+                    ObjTerm::slot_prior(0, SlotPath::single("x")),
+                    ObjTerm::u64_val(20),
+                ],
             );
             let c1_ov = store.insert(
                 SpecNode::new()
@@ -8492,8 +8559,8 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::new(["A", "x"]),
                         ClauseKind::Replace {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(3), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(3), vec![]),
                         },
                     )),
             );
@@ -8529,8 +8596,8 @@ mod tests {
                         .with_clause(SlotClause::new(
                             SlotPath::single(format!("s{i}")),
                             ClauseKind::Introduce {
-                                contract: Term::u64_ty(),
-                                body: SlotBody::term(Term::u64_val(i as u64), vec![]),
+                                contract: ObjTerm::u64_ty(),
+                                body: SlotBody::term(ObjTerm::u64_val(i as u64), vec![]),
                             },
                         )),
                 );
@@ -8565,16 +8632,16 @@ mod tests {
         {
             // (5a) 3-level nested exponential Record expansion in `Match` (`D2 -> D1 -> D0`):
             let mut store = SpecStore::new();
-            let mk_rec_fields = |prefix: &str, count: usize| -> Vec<(String, Term)> {
+            let mk_rec_fields = |prefix: &str, count: usize| -> Vec<(String, ObjTerm)> {
                 (0..count)
-                    .map(|i| (format!("{prefix}{i}"), Term::Var(0)))
+                    .map(|i| (format!("{prefix}{i}"), ObjTerm::Var(0)))
                     .collect()
             };
             let d0 = SpecNode::new()
                 .with_clause(SlotClause::new(
                     SlotPath::single("Secret"),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::DataSchema {
                             params: vec![],
                             is_opaque: true,
@@ -8586,9 +8653,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["Secret", "S"]),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::CtorField {
-                            fields: vec![(Usage::Many, Term::u64_ty())],
+                            fields: vec![(Usage::Many, ObjTerm::u64_ty())],
                             deps: vec![],
                         },
                     },
@@ -8596,9 +8663,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("D0"),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::DataSchema {
-                            params: vec![(Usage::Zero, Term::Type(0))],
+                            params: vec![(Usage::Zero, ObjTerm::Type(0))],
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8608,9 +8675,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["D0", "Mk"]),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::CtorField {
-                            fields: vec![(Usage::Many, Term::RecordTy(mk_rec_fields("c", 10)))],
+                            fields: vec![(Usage::Many, ObjTerm::RecordTy(mk_rec_fields("c", 10)))],
                             deps: vec![],
                         },
                     },
@@ -8618,9 +8685,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("D1"),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::DataSchema {
-                            params: vec![(Usage::Zero, Term::Type(0))],
+                            params: vec![(Usage::Zero, ObjTerm::Type(0))],
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8630,13 +8697,13 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["D1", "Mk"]),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::CtorField {
                             fields: vec![(
                                 Usage::Many,
-                                Term::DataTy {
-                                    name: "D0".into(),
-                                    args: vec![Term::RecordTy(mk_rec_fields("b", 10))],
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::single("D0"),
+                                    args: vec![ObjTerm::RecordTy(mk_rec_fields("b", 10))],
                                 },
                             )],
                             deps: vec![ReadDep::Interface {
@@ -8649,9 +8716,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("D2"),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::DataSchema {
-                            params: vec![(Usage::Zero, Term::Type(0))],
+                            params: vec![(Usage::Zero, ObjTerm::Type(0))],
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8661,13 +8728,13 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["D2", "Mk"]),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::CtorField {
                             fields: vec![(
                                 Usage::Many,
-                                Term::DataTy {
-                                    name: "D1".into(),
-                                    args: vec![Term::RecordTy(mk_rec_fields("a", 10))],
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::single("D1"),
+                                    args: vec![ObjTerm::RecordTy(mk_rec_fields("a", 10))],
                                 },
                             )],
                             deps: vec![ReadDep::Interface {
@@ -8680,48 +8747,48 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("bomb"),
                     ClauseKind::Introduce {
-                        contract: Term::arrow(
+                        contract: ObjTerm::arrow(
                             Usage::Many,
-                            Term::DataTy {
-                                name: "D2".into(),
-                                args: vec![Term::RecordTy(
+                            ObjTerm::DataTy {
+                                data: SchemaRef::single("D2"),
+                                args: vec![ObjTerm::RecordTy(
                                     (0..100)
-                                        .map(|i| (format!("u{i}"), Term::u64_ty()))
+                                        .map(|i| (format!("u{i}"), ObjTerm::u64_ty()))
                                         .collect(),
                                 )],
                             },
-                            Term::u64_ty(),
+                            ObjTerm::u64_ty(),
                         ),
                         body: SlotBody::term(
-                            Term::lam(
+                            ObjTerm::lam(
                                 Usage::Many,
-                                Term::DataTy {
-                                    name: "D2".into(),
-                                    args: vec![Term::RecordTy(
+                                ObjTerm::DataTy {
+                                    data: SchemaRef::single("D2"),
+                                    args: vec![ObjTerm::RecordTy(
                                         (0..100)
-                                            .map(|i| (format!("u{i}"), Term::u64_ty()))
+                                            .map(|i| (format!("u{i}"), ObjTerm::u64_ty()))
                                             .collect(),
                                     )],
                                 },
-                                Term::Match {
-                                    scrutinee: Term::Var(0).into(),
-                                    ret_ty: Term::u64_ty().into(),
-                                    arms: vec![glam_kernel::MatchArm {
+                                ObjTerm::Match {
+                                    scrutinee: ObjTerm::Var(0).into(),
+                                    ret_ty: ObjTerm::u64_ty().into(),
+                                    arms: vec![ObjMatchArm {
                                         ctor_idx: 0,
                                         field_count: 1,
-                                        body: Term::Match {
-                                            scrutinee: Term::Var(0).into(),
-                                            ret_ty: Term::u64_ty().into(),
-                                            arms: vec![glam_kernel::MatchArm {
+                                        body: ObjTerm::Match {
+                                            scrutinee: ObjTerm::Var(0).into(),
+                                            ret_ty: ObjTerm::u64_ty().into(),
+                                            arms: vec![ObjMatchArm {
                                                 ctor_idx: 0,
                                                 field_count: 1,
-                                                body: Term::Match {
-                                                    scrutinee: Term::Var(0).into(),
-                                                    ret_ty: Term::u64_ty().into(),
-                                                    arms: vec![glam_kernel::MatchArm {
+                                                body: ObjTerm::Match {
+                                                    scrutinee: ObjTerm::Var(0).into(),
+                                                    ret_ty: ObjTerm::u64_ty().into(),
+                                                    arms: vec![ObjMatchArm {
                                                         ctor_idx: 0,
                                                         field_count: 1,
-                                                        body: Term::u64_val(0),
+                                                        body: ObjTerm::u64_val(0),
                                                     }],
                                                 },
                                             }],
@@ -8950,10 +9017,9 @@ mod tests {
     #[test]
     fn audit_r13_s2_wire_pathmap_local_spec_backfill_scc_and_sexpr() {
         use crate::envelope::{pack_spec_envelope, unpack_spec_envelope};
-        use crate::path::parse_slot_symbol;
         use crate::sexpr::{parse_term_sexpr, parse_tx_sexpr, print_term};
         use glam_hash::HashAlg;
-        use glam_kernel::{Env, Term, Usage};
+        use glam_kernel::{Env, Usage};
         use std::collections::{BTreeMap, BTreeSet};
 
         let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
@@ -8966,7 +9032,7 @@ mod tests {
 
         // ------------------------------------------------------------------
         // R13-S2-01 (HIGH): `expand_using_binder_body` MUST meter against
-        // `LowerCtx` AND validate `@bundle-var:` targets via `parse_nonempty_sentinel_path`!
+        // `LowerCtx` across repeated `ObjTerm::BundleVar` forwards!
         // ------------------------------------------------------------------
         {
             let mut store = SpecStore::new();
@@ -8976,24 +9042,33 @@ mod tests {
                 node = node.with_clause(SlotClause::new(
                     SlotPath::new(["T", &format!("m{i}")]),
                     ClauseKind::Abstract {
-                        contract: Term::u64_ty(),
+                        contract: ObjTerm::u64_ty(),
                         deps: vec![],
                     },
                 ));
             }
             // Body with 1,000 calls forwarding `(:bundle T $t)` -> 1,000 * 500 * 2 = 1,000,000 > MAX_LOWERED_NODES!
-            let fwd = Term::app(Term::slot("@bundle-var:T"), Term::Var(0));
-            let single_call = Term::app(Term::u64_val(0), fwd);
-            let fields: Vec<(String, Term)> = (0..1_000usize)
+            let fwd = ObjTerm::BundleVar {
+                trait_ref: SchemaRef::single("T"),
+                var_idx: 0,
+            };
+            let single_call = ObjTerm::app(ObjTerm::u64_val(0), fwd);
+            let fields: Vec<(String, ObjTerm)> = (0..1_000usize)
                 .map(|i| (format!("f{i}"), single_call.clone()))
                 .collect();
-            let body = Term::RecordVal(fields);
+            let body = ObjTerm::RecordVal(fields);
             node = node.with_clause(SlotClause::new(
                 SlotPath::single("bomb"),
                 ClauseKind::Introduce {
-                    contract: Term::pi(Usage::Many, Term::slot("@using:T"), Term::u64_ty()),
+                    contract: ObjTerm::UsingPi {
+                        trait_ref: SchemaRef::single("T"),
+                        body_ty: Box::new(ObjTerm::u64_ty()),
+                    },
                     body: SlotBody::term(
-                        Term::lam(Usage::Many, Term::slot("@using:T"), body),
+                        ObjTerm::UsingLam {
+                            trait_ref: SchemaRef::single("T"),
+                            body: Box::new(body),
+                        },
                         vec![],
                     ),
                 },
@@ -9053,46 +9128,83 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R13-S2-03 (HIGH): `parse_slot_symbol` & `envelope.rs` MUST reject
-        // empty segments, reserved/injected chars, `#` on wire `@bundle:`, & overlong paths!
+        // R13-S2-03 (HIGH): `is_valid_slot_segment` & `envelope.rs` MUST reject
+        // empty/reserved/injected segments, overlong paths, `depth > MAX_PATH_SEGMENTS`,
+        // `RootAnchored`, AND strip `Bundle.guard_id` on wire!
         // ------------------------------------------------------------------
         {
             for bad in [
-                "a..b",
-                "a.",
-                "..",
-                "@prior.",
-                "a.@root",
+                "",
+                "a.b",
+                "@root",
+                "_priv",
                 "Foo) (Bar",
                 "foo#bar",
-                &vec!["a"; 260].join("."),
+                "0digit",
             ] {
                 assert!(
-                    parse_slot_symbol(bad).is_none(),
-                    "R13-S2-03a: parse_slot_symbol must reject malformed symbol '{bad}'"
+                    !crate::path::is_valid_slot_segment(bad),
+                    "R13-S2-03a: is_valid_slot_segment must reject malformed segment '{bad}'"
                 );
             }
-            for bad_global in [
-                "a..b",
-                "Foo) (Bar",
-                "@bundle:T|I#forged",
-                "@ctor:bad",
-                "@layer.0.foo",
+            for bad_term in [
+                ObjTerm::Slot(SlotRef::final_at(0, SlotPath(vec!["a".into(), "".into()]))),
+                ObjTerm::Slot(SlotRef::final_at(0, SlotPath::single("Foo) (Bar"))),
+                ObjTerm::Slot(SlotRef::final_at(0, SlotPath::single("@meta"))),
+                ObjTerm::Slot(SlotRef::final_at(
+                    crate::path::MAX_PATH_SEGMENTS + 1,
+                    SlotPath::single("a"),
+                )),
+                ObjTerm::Slot(SlotRef::final_at(
+                    0,
+                    SlotPath(vec!["a".to_string(); crate::path::MAX_PATH_SEGMENTS + 2]),
+                )),
+                ObjTerm::Slot(SlotRef::RootAnchored {
+                    is_prior: false,
+                    path: SlotPath::single("a"),
+                }),
             ] {
                 let node = SpecNode::new().with_clause(SlotClause::new(
                     SlotPath::single("x"),
                     ClauseKind::Introduce {
-                        contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::slot(bad_global), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(bad_term.clone(), vec![]),
                     },
                 ));
                 let env = pack_spec_envelope(&node, HashAlg::Blake3_256);
                 let dec = unpack_spec_envelope(&env);
                 assert!(
                     dec.is_err(),
-                    "R13-S2-03b: unpack_spec_envelope must reject malformed Global '{bad_global}'"
+                    "R13-S2-03b: unpack_spec_envelope must reject malformed SlotRef '{bad_term:?}'"
                 );
             }
+            // `Bundle.guard_id` is internal-only and MUST NEVER survive wire roundtrip!
+            let b_node = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("x"),
+                ClauseKind::Introduce {
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(
+                        ObjTerm::Bundle {
+                            trait_ref: SchemaRef::single("T"),
+                            inst_ref: SchemaRef::single("I"),
+                            guard_id: Some("forged".into()),
+                        },
+                        vec![],
+                    ),
+                },
+            ));
+            let dec_b = unpack_spec_envelope(&pack_spec_envelope(&b_node, HashAlg::Blake3_256))
+                .expect("R13-S2-03c: Bundle unpacks cleanly");
+            assert!(matches!(
+                &dec_b.clauses[0].kind,
+                ClauseKind::Introduce {
+                    body: SlotBody::Term {
+                        term: ObjTerm::Bundle { guard_id: None, .. },
+                        ..
+                    },
+                    ..
+                }
+            ));
         }
 
         // ------------------------------------------------------------------
@@ -9293,7 +9405,7 @@ mod tests {
                         SlotPath::single("x"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                            body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                             uses_prior: false,
                         },
                     )),
@@ -9416,7 +9528,11 @@ mod tests {
                 let (parsed, _) = parse_term_sexpr(&printed).unwrap_or_else(|e| {
                     panic!("R13-S2-09: {n}-binder Lam failed round-trip parse: {e:?}\n{printed}")
                 });
-                assert_eq!(parsed, t, "R13-S2-09: {n}-binder Lam round-trip mismatch");
+                assert_eq!(
+                    obj_term_to_kernel(&parsed, &SlotPath(vec![])).expect("kernel term"),
+                    t,
+                    "R13-S2-09: {n}-binder Lam round-trip mismatch"
+                );
             }
         }
     }
@@ -9424,7 +9540,7 @@ mod tests {
     #[test]
     fn audit_r14_s2_astdepth_metering_scc_deps_and_traits() {
         use crate::sexpr::{parse_term_sexpr, parse_tx_sexpr};
-        use glam_kernel::{Env, Term, Usage};
+        use glam_kernel::{Env, Usage};
         use std::collections::BTreeMap;
 
         let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
@@ -9483,7 +9599,7 @@ mod tests {
             let mut node = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("Big"),
                 ClauseKind::Introduce {
-                    contract: Term::Type(0),
+                    contract: ObjTerm::Type(0),
                     body: SlotBody::StructSchema {
                         is_opaque: true,
                         mode: glam_kernel::ResourceMode::UNRESTRICTED,
@@ -9494,28 +9610,34 @@ mod tests {
                 node = node.with_clause(SlotClause::new(
                     SlotPath::new(["Big", &format!("f{i}")]),
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::StructField {
-                            field_ty: Term::u64_ty(),
+                            field_ty: ObjTerm::u64_ty(),
                             deps: vec![],
                         },
                     },
                 ));
             }
-            let with_step = Term::app(
-                Term::app(Term::slot("@with:Big"), Term::Var(0)),
-                Term::RecordVal(vec![("f0".into(), Term::u64_val(1))]),
-            );
-            let mut chain = Term::Var(0);
+            let with_step = ObjTerm::WithStruct {
+                schema: SchemaRef::single("Big"),
+                base: Box::new(ObjTerm::Var(0)),
+                updates: vec![("f0".into(), ObjTerm::u64_val(1))],
+            };
+            let mut chain = ObjTerm::Var(0);
             for _ in 0..1_000 {
-                chain = Term::let_in(Usage::Many, Term::slot("Big"), with_step.clone(), chain);
+                chain =
+                    ObjTerm::let_in(Usage::Many, ObjTerm::slot("Big"), with_step.clone(), chain);
             }
             node = node.with_clause(SlotClause::new(
                 SlotPath::single("bomb"),
                 ClauseKind::Introduce {
-                    contract: Term::arrow(Usage::Many, Term::slot("Big"), Term::slot("Big")),
+                    contract: ObjTerm::arrow(
+                        Usage::Many,
+                        ObjTerm::slot("Big"),
+                        ObjTerm::slot("Big"),
+                    ),
                     body: SlotBody::term(
-                        Term::lam(Usage::Many, Term::slot("Big"), chain),
+                        ObjTerm::lam(Usage::Many, ObjTerm::slot("Big"), chain),
                         vec![ReadDep::impl_dep(SlotPath::single("Big"))],
                     ),
                 },
@@ -9524,24 +9646,30 @@ mod tests {
             let res = resolve_object(&mut store, sh);
             assert!(
                 matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
-                "R14-S2-02a: nominal lower_with_sentinel must charge m fields (got {res:?})"
+                "R14-S2-02a: nominal lower_with_struct must charge m fields (got {res:?})"
             );
 
-            // (2b) 40 nested `@using:T` around 1 MiB `StrVal` -> 40 * 16385 = 655k > 250k!
+            // (2b) 40 nested `UsingLam` around 1 MiB `StrVal` -> 40 * 16385 = 655k > 250k!
             let mut store2 = SpecStore::new();
-            let big_s = Term::StrVal("A".repeat(1_048_576));
+            let big_s = ObjTerm::StrVal("A".repeat(1_048_576));
             let mut nested = big_s;
-            let mut ct = Term::StrTy;
+            let mut ct = ObjTerm::StrTy;
             for _ in 0..40 {
-                nested = Term::lam(Usage::Many, Term::slot("@using:T"), nested);
-                ct = Term::pi(Usage::Many, Term::slot("@using:T"), ct);
+                nested = ObjTerm::UsingLam {
+                    trait_ref: SchemaRef::single("T"),
+                    body: Box::new(nested),
+                };
+                ct = ObjTerm::UsingPi {
+                    trait_ref: SchemaRef::single("T"),
+                    body_ty: Box::new(ct),
+                };
             }
             let sh2 = store2.insert(
                 SpecNode::new()
                     .with_clause(SlotClause::new(
                         SlotPath::new(["T", "m"]),
                         ClauseKind::Abstract {
-                            contract: Term::u64_ty(),
+                            contract: ObjTerm::u64_ty(),
                             deps: vec![],
                         },
                     ))
@@ -9672,16 +9800,19 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R14-S2-06 (MEDIUM): Phase-2 `remount_local_sym` MUST reject malformed
-        // in-memory `Term::Global`s (`@meta:0`, `a..b`, `Foo) (Bar`)!
+        // R14-S2-06 (MEDIUM): Phase-2 `remount_local_term` MUST reject malformed
+        // in-memory `SlotPath` segments (`@meta:0`, `a..b`, `Foo) (Bar`)!
         // ------------------------------------------------------------------
         {
             let mut store = SpecStore::new();
             let bad_child = store.insert(SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("x"),
                 ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
-                    body: SlotBody::term(Term::slot("@meta:0"), vec![]),
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(
+                        ObjTerm::Slot(SlotRef::final_at(0, SlotPath::single("Foo) (Bar"))),
+                        vec![],
+                    ),
                 },
             )));
             let host = store.insert(SpecNode::new().with_clause(SlotClause::new(
@@ -9693,8 +9824,8 @@ mod tests {
             )));
             let res = resolve_object(&mut store, host);
             assert!(
-                matches!(res, Err(ObjError::EnvelopeDecode(_))),
-                "R14-S2-06: Phase-2 remount_local_sym must reject malformed Global '@meta:0' (got {res:?})"
+                matches!(res, Err(ObjError::ForbiddenPath { .. })),
+                "R14-S2-06: Phase-2 remount_local_term must reject malformed segment 'Foo) (Bar' (got {res:?})"
             );
         }
 
@@ -9711,8 +9842,8 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("x"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                         },
                     )),
             );
@@ -9723,8 +9854,8 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("x"),
                         ClauseKind::Introduce {
-                            contract: Term::u64_ty(),
-                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                         },
                     )),
             );

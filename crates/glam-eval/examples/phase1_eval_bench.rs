@@ -5,55 +5,55 @@
 use std::time::Instant;
 
 use glam_eval::{EvalConfig, ObjectEvaluator, Value, std_eval_env};
-use glam_kernel::{BuiltinId, IntKind, PrimOp, Term, Usage};
+use glam_kernel::{BuiltinId, IntKind, PrimOp, Usage};
 use glam_obj::{
-    CheckCache, ClauseKind, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+    CheckCache, ClauseKind, ObjTerm, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
     check_object,
 };
 
 fn main() {
     let n_insns = 10_000u64;
-    let u64_ty = Term::u64_ty();
-    let u32_ty = Term::u32_ty();
+    let u64_ty = ObjTerm::u64_ty();
+    let u32_ty = ObjTerm::u32_ty();
 
-    let enc_body = Term::lam(
+    let enc_body = ObjTerm::lam(
         Usage::Many,
         u64_ty.clone(),
-        Term::prim(
+        ObjTerm::prim(
             PrimOp::IntOr(IntKind::U32),
             vec![
-                Term::prim(
+                ObjTerm::prim(
                     PrimOp::IntShl(IntKind::U32),
                     vec![
-                        Term::prim(
+                        ObjTerm::prim(
                             PrimOp::IntAnd(IntKind::U32),
                             vec![
-                                Term::prim(
+                                ObjTerm::prim(
                                     PrimOp::IntCast {
                                         from: IntKind::U64,
                                         to: IntKind::U32,
                                     },
-                                    vec![Term::Var(0)],
+                                    vec![ObjTerm::Var(0)],
                                 ),
-                                Term::u32_val(0xfff),
+                                ObjTerm::u32_val(0xfff),
                             ],
                         ),
-                        Term::u32_val(20),
+                        ObjTerm::u32_val(20),
                     ],
                 ),
-                Term::u32_val(0x0005_0513),
+                ObjTerm::u32_val(0x0005_0513),
             ],
         ),
     );
-    let add_u64 = Term::lam(
+    let add_u64 = ObjTerm::lam(
         Usage::Many,
         u64_ty.clone(),
-        Term::lam(
+        ObjTerm::lam(
             Usage::Many,
             u64_ty.clone(),
-            Term::prim(
+            ObjTerm::prim(
                 PrimOp::IntAddWrap(IntKind::U64),
-                vec![Term::Var(1), Term::Var(0)],
+                vec![ObjTerm::Var(1), ObjTerm::Var(0)],
             ),
         ),
     );
@@ -66,21 +66,21 @@ fn main() {
             .with_clause(SlotClause::new(
                 SlotPath::single("encode_addi"),
                 ClauseKind::Introduce {
-                    contract: Term::arrow(Usage::Many, u64_ty.clone(), u32_ty.clone()),
+                    contract: ObjTerm::arrow(Usage::Many, u64_ty.clone(), u32_ty.clone()),
                     body: SlotBody::term(enc_body, vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("insns"),
                 ClauseKind::Introduce {
-                    contract: Term::array_ty(Term::u64_val(n_insns), u32_ty.clone()),
+                    contract: ObjTerm::array_ty(ObjTerm::u64_val(n_insns), u32_ty.clone()),
                     body: SlotBody::term(
-                        Term::app(
-                            Term::app(
-                                Term::app(Term::builtin(BuiltinId::ArrayTabulate), u32_ty),
-                                Term::u64_val(n_insns),
+                        ObjTerm::app(
+                            ObjTerm::app(
+                                ObjTerm::app(ObjTerm::builtin(BuiltinId::ArrayTabulate), u32_ty),
+                                ObjTerm::u64_val(n_insns),
                             ),
-                            Term::slot("encode_addi"),
+                            ObjTerm::slot("encode_addi"),
                         ),
                         vec![ReadDep::interface(SlotPath::single("encode_addi"))],
                     ),
@@ -89,14 +89,14 @@ fn main() {
             .with_clause(SlotClause::new(
                 SlotPath::single("code_bytes"),
                 ClauseKind::Introduce {
-                    contract: Term::BytesTy,
+                    contract: ObjTerm::BytesTy,
                     body: SlotBody::term(
-                        Term::app(
-                            Term::app(
-                                Term::builtin(BuiltinId::ArrayU32ToBytesLe),
-                                Term::u64_val(n_insns),
+                        ObjTerm::app(
+                            ObjTerm::app(
+                                ObjTerm::builtin(BuiltinId::ArrayU32ToBytesLe),
+                                ObjTerm::u64_val(n_insns),
                             ),
-                            Term::slot("insns"),
+                            ObjTerm::slot("insns"),
                         ),
                         vec![ReadDep::interface(SlotPath::single("insns"))],
                     ),
@@ -105,37 +105,40 @@ fn main() {
             .with_clause(SlotClause::new(
                 SlotPath::single("scan_offsets"),
                 ClauseKind::Introduce {
-                    contract: Term::sigma(
+                    contract: ObjTerm::sigma(
                         Usage::Many,
-                        Term::array_ty(Term::u64_val(n_insns), u64_ty.clone()),
+                        ObjTerm::array_ty(ObjTerm::u64_val(n_insns), u64_ty.clone()),
                         u64_ty.clone(),
                     ),
                     body: SlotBody::term(
-                        Term::let_in(
+                        ObjTerm::let_in(
                             Usage::One,
-                            Term::array_ty(Term::u64_val(n_insns), u64_ty.clone()),
-                            Term::app(
-                                Term::app(
-                                    Term::app(
-                                        Term::builtin(BuiltinId::ArrayTabulate),
+                            ObjTerm::array_ty(ObjTerm::u64_val(n_insns), u64_ty.clone()),
+                            ObjTerm::app(
+                                ObjTerm::app(
+                                    ObjTerm::app(
+                                        ObjTerm::builtin(BuiltinId::ArrayTabulate),
                                         u64_ty.clone(),
                                     ),
-                                    Term::u64_val(n_insns),
+                                    ObjTerm::u64_val(n_insns),
                                 ),
-                                Term::lam(Usage::Many, u64_ty.clone(), Term::u64_val(4)),
+                                ObjTerm::lam(Usage::Many, u64_ty.clone(), ObjTerm::u64_val(4)),
                             ),
-                            Term::app(
-                                Term::app(
-                                    Term::app(
-                                        Term::app(
-                                            Term::app(Term::builtin(BuiltinId::ArrayScan), u64_ty),
-                                            Term::u64_val(n_insns),
+                            ObjTerm::app(
+                                ObjTerm::app(
+                                    ObjTerm::app(
+                                        ObjTerm::app(
+                                            ObjTerm::app(
+                                                ObjTerm::builtin(BuiltinId::ArrayScan),
+                                                u64_ty,
+                                            ),
+                                            ObjTerm::u64_val(n_insns),
                                         ),
-                                        Term::u64_val(0),
+                                        ObjTerm::u64_val(0),
                                     ),
                                     add_u64,
                                 ),
-                                Term::Var(0),
+                                ObjTerm::Var(0),
                             ),
                         ),
                         vec![],

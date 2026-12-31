@@ -9,9 +9,9 @@
 //! - `user/head`: User CLI macros (`conf.cli.smoke`, `conf.cli.inspect`) & viewer settings.
 
 use glam_hash::ContentHash;
-use glam_kernel::{BuiltinId, IntKind, PrimOp, Term, Usage};
+use glam_kernel::{BuiltinId, IntKind, PrimOp, Usage};
 use glam_obj::{
-    ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode,
+    ClauseKind, ObjTerm, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode,
     SpecStore, prior_ref,
 };
 
@@ -20,8 +20,8 @@ use crate::error::DbError;
 use crate::types::{CommitNode, FootprintSummary, RefEntry, RefKind};
 use crate::vcs::GlamDb;
 
-fn str_concat(a: Term, b: Term) -> Term {
-    Term::prim(PrimOp::StrConcat, vec![a, b])
+fn str_concat(a: ObjTerm, b: ObjTerm) -> ObjTerm {
+    ObjTerm::prim(PrimOp::StrConcat, vec![a, b])
 }
 
 /// Seed realistic verified Scenario A & B projects into `db`.
@@ -51,16 +51,16 @@ pub fn seed_demo_projects_with_force(
     db.init_defaults()?;
 
     let mut store = SpecStore::new();
-    let u64_ty = Term::u64_ty();
-    let u32_ty = Term::u32_ty();
-    let u64_fn = Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone());
+    let u64_ty = ObjTerm::u64_ty();
+    let u32_ty = ObjTerm::u32_ty();
+    let u64_fn = ObjTerm::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone());
     let exec_add_path = SlotPath::single("exec_add");
 
     let comm_mixin = store.insert(SpecNode::new().with_clause(SlotClause::new(
         SlotPath::single("is_commutative"),
         ClauseKind::Introduce {
-            contract: Term::BoolTy,
-            body: SlotBody::term(Term::BoolVal(true), vec![]),
+            contract: ObjTerm::BoolTy,
+            body: SlotBody::term(ObjTerm::BoolVal(true), vec![]),
         },
     )));
 
@@ -80,7 +80,7 @@ pub fn seed_demo_projects_with_force(
             SlotPath::single("encode"),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::u64_val(0x33), vec![]),
+                body: SlotBody::term(ObjTerm::u64_val(0x33), vec![]),
                 uses_prior: false,
             },
         )],
@@ -88,17 +88,17 @@ pub fn seed_demo_projects_with_force(
     };
 
     // Live computed `META.doc.summary` and `META.view.html` referencing `abi.stack_align`!
-    let align_str = Term::prim(PrimOp::StrFromU64, vec![Term::slot("abi.stack_align")]);
+    let align_str = ObjTerm::prim(PrimOp::StrFromU64, vec![ObjTerm::slot("abi.stack_align")]);
     let computed_summary = str_concat(
         str_concat(
-            Term::StrVal("RV64I verified direct-style assembly system (stack_align=".into()),
+            ObjTerm::StrVal("RV64I verified direct-style assembly system (stack_align=".into()),
             align_str.clone(),
         ),
-        Term::StrVal(")".into()),
+        ObjTerm::StrVal(")".into()),
     );
     let computed_html = str_concat(
         str_concat(
-            Term::StrVal(
+            ObjTerm::StrVal(
                 "<section><h2>RV64I Verified Assembly</h2>\
                  <p>Composes <code>ModCycles</code> + <code>ModCryptoTaint</code> via cooperative <code>prior</code> chaining and proves <code>fn_log_add</code> under BV64 Hoare logic.</p>\
                  <ul><li><strong>ABI</strong>: active <code>abi.stack_align = "
@@ -106,7 +106,7 @@ pub fn seed_demo_projects_with_force(
             ),
             align_str,
         ),
-        Term::StrVal(
+        ObjTerm::StrVal(
             "</code></li>\
              <li><strong>Artifact</strong>: proof-erased <code>/bin/fn_log_add</code> + pure-glam <code>/bin/rv64_probe.bin</code> + sidecar <code>/proofs/</code></li></ul></section>"
                 .into(),
@@ -114,80 +114,80 @@ pub fn seed_demo_projects_with_force(
     );
 
     // Pure-glam RV64I encoder emitting `abi.stack_align` `addi a0, a0, idx` instructions into `asm.result`!
-    let encode_addi = Term::lam(
+    let encode_addi = ObjTerm::lam(
         Usage::Many,
         u64_ty.clone(),
-        Term::prim(
+        ObjTerm::prim(
             PrimOp::IntOr(IntKind::U32),
             vec![
-                Term::prim(
+                ObjTerm::prim(
                     PrimOp::IntShl(IntKind::U32),
                     vec![
-                        Term::prim(
+                        ObjTerm::prim(
                             PrimOp::IntAnd(IntKind::U32),
                             vec![
-                                Term::prim(
+                                ObjTerm::prim(
                                     PrimOp::IntCast {
                                         from: IntKind::U64,
                                         to: IntKind::U32,
                                     },
-                                    vec![Term::Var(0)],
+                                    vec![ObjTerm::Var(0)],
                                 ),
-                                Term::u32_val(0xfff),
+                                ObjTerm::u32_val(0xfff),
                             ],
                         ),
-                        Term::u32_val(20),
+                        ObjTerm::u32_val(20),
                     ],
                 ),
-                Term::u32_val(0x0005_0513),
+                ObjTerm::u32_val(0x0005_0513),
             ],
         ),
     );
-    let probe_bytes = Term::app(
-        Term::app(
-            Term::builtin(BuiltinId::ArrayU32ToBytesLe),
-            Term::slot("abi.stack_align"),
+    let probe_bytes = ObjTerm::app(
+        ObjTerm::app(
+            ObjTerm::builtin(BuiltinId::ArrayU32ToBytesLe),
+            ObjTerm::slot("abi.stack_align"),
         ),
-        Term::app(
-            Term::app(
-                Term::app(Term::builtin(BuiltinId::ArrayTabulate), u32_ty.clone()),
-                Term::slot("abi.stack_align"),
+        ObjTerm::app(
+            ObjTerm::app(
+                ObjTerm::app(ObjTerm::builtin(BuiltinId::ArrayTabulate), u32_ty.clone()),
+                ObjTerm::slot("abi.stack_align"),
             ),
-            Term::slot("encode_probe_addi"),
+            ObjTerm::slot("encode_probe_addi"),
         ),
     );
-    let meta_out_dir = Term::app(
-        Term::app(
-            Term::app(
-                Term::builtin(BuiltinId::DirInsertDir),
-                Term::builtin(BuiltinId::DirEmpty),
+    let meta_out_dir = ObjTerm::app(
+        ObjTerm::app(
+            ObjTerm::app(
+                ObjTerm::builtin(BuiltinId::DirInsertDir),
+                ObjTerm::builtin(BuiltinId::DirEmpty),
             ),
-            Term::StrVal("bin".into()),
+            ObjTerm::StrVal("bin".into()),
         ),
-        Term::app(
-            Term::app(
-                Term::app(
-                    Term::builtin(BuiltinId::DirInsertLazyBlob),
-                    Term::builtin(BuiltinId::DirEmpty),
+        ObjTerm::app(
+            ObjTerm::app(
+                ObjTerm::app(
+                    ObjTerm::builtin(BuiltinId::DirInsertLazyBlob),
+                    ObjTerm::builtin(BuiltinId::DirEmpty),
                 ),
-                Term::StrVal("rv64_probe.bin".into()),
+                ObjTerm::StrVal("rv64_probe.bin".into()),
             ),
-            Term::lazy_val(Term::slot("probe_code_bytes")),
+            ObjTerm::lazy_val(ObjTerm::slot("probe_code_bytes")),
         ),
     );
 
     // Declarative object-level `META.proof.*`, `META.tactic.*`, and `META.mutant.*` slots!
     let align_proof_spec = str_concat(
         str_concat(
-            Term::StrVal(
+            ObjTerm::StrVal(
                 "(hoare-prog \"abi_frame_invariant\" (align ".into(),
             ),
-            Term::prim(
+            ObjTerm::prim(
                 PrimOp::StrFromU64,
-                vec![Term::slot("abi.stack_align")],
+                vec![ObjTerm::slot("abi.stack_align")],
             ),
         ),
-        Term::StrVal(
+        ObjTerm::StrVal(
             ") (ops (addi sp sp -32) (sd ra sp 24) (sd s0 sp 16) (assert-aligned sp 16) (ld s0 sp 16) (ld ra sp 24) (addi sp sp 32)) (post (= cur.sp init.sp) (= cur.ra init.ra) (= cur.s0 init.s0)))"
                 .into(),
         ),
@@ -200,7 +200,7 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["abi", "META", "proof", "frame"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                    contract: ObjTerm::StrTy,
                     body: SlotBody::term(
                         align_proof_spec,
                         vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
@@ -210,16 +210,16 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["abi", "META", "tactic", "frame"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
-                    body: SlotBody::term(Term::StrVal("symbolic-bv64".into()), vec![]),
+                    contract: ObjTerm::StrTy,
+                    body: SlotBody::term(ObjTerm::StrVal("symbolic-bv64".into()), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::new(["abi", "META", "mutant", "non_pow2_align"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                    contract: ObjTerm::StrTy,
                     body: SlotBody::term(
-                        Term::StrVal("(:override abi.stack_align = 12)".into()),
+                        ObjTerm::StrVal("(:override abi.stack_align = 12)".into()),
                         vec![],
                     ),
                 },
@@ -227,9 +227,9 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["abi", "META", "mutant", "underaligned_8"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                    contract: ObjTerm::StrTy,
                     body: SlotBody::term(
-                        Term::StrVal("(:override abi.stack_align = 8)".into()),
+                        ObjTerm::StrVal("(:override abi.stack_align = 8)".into()),
                         vec![],
                     ),
                 },
@@ -237,7 +237,7 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["META", "doc", "summary"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                    contract: ObjTerm::StrTy,
                     body: SlotBody::term(
                         computed_summary,
                         vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
@@ -247,9 +247,9 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["META", "doc", "tags"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                    contract: ObjTerm::StrTy,
                     body: SlotBody::term(
-                        Term::StrVal("rv64i,hoare,pcc,c3-diamond,direct-style".into()),
+                        ObjTerm::StrVal("rv64i,hoare,pcc,c3-diamond,direct-style".into()),
                         vec![],
                     ),
                 },
@@ -257,9 +257,9 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["fn_log_add", "META", "doc", "summary"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                    contract: ObjTerm::StrTy,
                     body: SlotBody::term(
-                        Term::StrVal(
+                        ObjTerm::StrVal(
                             "Adds (a0, a1); logs 'zero!' via fn_report on zero sum; preserves sp/s0/ra."
                                 .into(),
                         ),
@@ -270,7 +270,7 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["META", "view", "html"]),
                 ClauseKind::Introduce {
-                    contract: Term::StrTy,
+                    contract: ObjTerm::StrTy,
                     body: SlotBody::term(
                         computed_html,
                         vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
@@ -281,20 +281,20 @@ pub fn seed_demo_projects_with_force(
                 SlotPath::new(["abi", "stack_align"]),
                 ClauseKind::Introduce {
                     contract: u64_ty.clone(),
-                    body: SlotBody::term(Term::u64_val(16), vec![]),
+                    body: SlotBody::term(ObjTerm::u64_val(16), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("encode_probe_addi"),
                 ClauseKind::Introduce {
-                    contract: Term::arrow(Usage::Many, u64_ty.clone(), u32_ty),
+                    contract: ObjTerm::arrow(Usage::Many, u64_ty.clone(), u32_ty),
                     body: SlotBody::term(encode_addi, vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("probe_code_bytes"),
                 ClauseKind::Introduce {
-                    contract: Term::BytesTy,
+                    contract: ObjTerm::BytesTy,
                     body: SlotBody::term(
                         probe_bytes,
                         vec![
@@ -307,7 +307,7 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["asm", "result"]),
                 ClauseKind::Introduce {
-                    contract: Term::builtin(BuiltinId::Dir),
+                    contract: ObjTerm::builtin(BuiltinId::Dir),
                     body: SlotBody::term(
                         meta_out_dir,
                         vec![ReadDep::interface(SlotPath::single("probe_code_bytes"))],
@@ -318,7 +318,7 @@ pub fn seed_demo_projects_with_force(
                 SlotPath::single("fn_report"),
                 ClauseKind::Introduce {
                     contract: u64_fn.clone(),
-                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
+                    body: SlotBody::term(ObjTerm::lam(Usage::Many, u64_ty.clone(), ObjTerm::Var(0)), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
@@ -326,9 +326,9 @@ pub fn seed_demo_projects_with_force(
                 ClauseKind::Introduce {
                     contract: u64_ty.clone(),
                     body: SlotBody::term(
-                        Term::app(
-                            Term::slot("fn_report"),
-                            Term::slot("abi.stack_align"),
+                        ObjTerm::app(
+                            ObjTerm::slot("fn_report"),
+                            ObjTerm::slot("abi.stack_align"),
                         ),
                         vec![
                             ReadDep::interface(SlotPath::single("fn_report")),
@@ -341,21 +341,21 @@ pub fn seed_demo_projects_with_force(
                 SlotPath::single("wrap_cycles"),
                 ClauseKind::Introduce {
                     contract: u64_fn.clone(),
-                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
+                    body: SlotBody::term(ObjTerm::lam(Usage::Many, u64_ty.clone(), ObjTerm::Var(0)), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
                 SlotPath::single("wrap_taint"),
                 ClauseKind::Introduce {
                     contract: u64_fn.clone(),
-                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
+                    body: SlotBody::term(ObjTerm::lam(Usage::Many, u64_ty.clone(), ObjTerm::Var(0)), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
                 exec_add_path.clone(),
                 ClauseKind::Introduce {
                     contract: u64_fn,
-                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
+                    body: SlotBody::term(ObjTerm::lam(Usage::Many, u64_ty.clone(), ObjTerm::Var(0)), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
@@ -377,12 +377,12 @@ pub fn seed_demo_projects_with_force(
                 ClauseKind::Override {
                     contract: None,
                     body: SlotBody::term(
-                        Term::lam(
+                        ObjTerm::lam(
                             Usage::Many,
                             u64_ty.clone(),
-                            Term::app(
-                                Term::slot("wrap_cycles"),
-                                Term::app(prior_ref(&exec_add_path), Term::Var(0)),
+                            ObjTerm::app(
+                                ObjTerm::slot("wrap_cycles"),
+                                ObjTerm::app(prior_ref(&exec_add_path), ObjTerm::Var(0)),
                             ),
                         ),
                         vec![
@@ -413,7 +413,7 @@ pub fn seed_demo_projects_with_force(
                         SlotPath::single("cycle_cost"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                            body: SlotBody::term(ObjTerm::u64_val(1), vec![]),
                             uses_prior: false,
                         },
                     )],
@@ -430,7 +430,7 @@ pub fn seed_demo_projects_with_force(
                 SlotPath::single("encode"),
                 ClauseKind::Override {
                     contract: None,
-                    body: SlotBody::term(Term::u64_val(0x0E00_5033), vec![]),
+                    body: SlotBody::term(ObjTerm::u64_val(0x0E00_5033), vec![]),
                     uses_prior: false,
                 },
             ),
@@ -438,7 +438,7 @@ pub fn seed_demo_projects_with_force(
                 SlotPath::single("cycle_cost"),
                 ClauseKind::Override {
                     contract: None,
-                    body: SlotBody::term(Term::u64_val(2), vec![]),
+                    body: SlotBody::term(ObjTerm::u64_val(2), vec![]),
                     uses_prior: false,
                 },
             ),
@@ -454,12 +454,12 @@ pub fn seed_demo_projects_with_force(
                 ClauseKind::Override {
                     contract: None,
                     body: SlotBody::term(
-                        Term::lam(
+                        ObjTerm::lam(
                             Usage::Many,
                             u64_ty,
-                            Term::app(
-                                Term::slot("wrap_taint"),
-                                Term::app(prior_ref(&exec_add_path), Term::Var(0)),
+                            ObjTerm::app(
+                                ObjTerm::slot("wrap_taint"),
+                                ObjTerm::app(prior_ref(&exec_add_path), ObjTerm::Var(0)),
                             ),
                         ),
                         vec![
@@ -545,7 +545,7 @@ pub fn seed_demo_projects_with_force(
             SlotPath::new(["abi", "stack_align"]),
             ClauseKind::Override {
                 contract: None,
-                body: SlotBody::term(Term::u64_val(32), vec![]),
+                body: SlotBody::term(ObjTerm::u64_val(32), vec![]),
                 uses_prior: false,
             },
         )],

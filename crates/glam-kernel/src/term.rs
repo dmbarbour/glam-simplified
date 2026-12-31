@@ -56,12 +56,16 @@ impl BuiltinId {
 /// with compiler-checked variants.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GlobalKey {
-    /// Resolved user-defined slot (or local opaque axiom in standalone kernel tests).
+    /// Resolved user-defined `final` slot (or local opaque axiom in standalone kernel tests).
     Slot(String),
+    /// Cooperative `prior` reference to the preceding layer of a resolved slot.
+    Prior(String),
     /// Staged runtime builtin intrinsic (structurally disjoint from `Slot`).
     Builtin(BuiltinId),
     /// Lowered per-layer reference for cooperative `prior` chains in `glam-eval`.
     Layer { idx: u32, slot: String },
+    /// Transient unification metavariable used inside `glam-obj::infer` (never reaches runtime).
+    Meta(u32),
 }
 
 impl From<BuiltinId> for GlobalKey {
@@ -80,6 +84,8 @@ impl GlobalKey {
             Self::Slot(s) => _ = h.write_u8(0).write_str(s),
             Self::Builtin(b) => _ = h.write_u8(1).write_u32(b.tag() as u32),
             Self::Layer { idx, slot } => _ = h.write_u8(2).write_u32(*idx).write_str(slot),
+            Self::Prior(s) => _ = h.write_u8(3).write_str(s),
+            Self::Meta(m) => _ = h.write_u8(4).write_u32(*m),
         }
     }
 }
