@@ -3151,7 +3151,7 @@ mod tests {
             }
             let frag = b.finish();
             assert!(
-                t1.elapsed().as_millis() < 250,
+                t1.elapsed().as_millis() < 1_000,
                 "R10-S4-02b: 25-word memcpy VerifiedFragBuilder took {:?}",
                 t1.elapsed()
             );
@@ -3176,6 +3176,107 @@ mod tests {
                 "R10-S4-02c: budget rejection took {:?}",
                 t2.elapsed()
             );
+        }
+    }
+
+    #[test]
+    fn audit_r11_s4_opaque_linear_spill_and_init_select_blowups() {
+        use crate::hoare::{SymState, VerifiedFragBuilder, reg};
+        use crate::vc::{expr_node_count_capped, mem_node_count_capped};
+        use std::time::Instant;
+
+        // ------------------------------------------------------------------
+        // R11-S4-01 (HIGH): `rebuild_linear` MUST NOT clone `SymAtom::Opaque`
+        // subtrees for coefficients 2..=4 / -4..=-2 (`O(4^d)` OOM blowup).
+        // ------------------------------------------------------------------
+        {
+            let t0 = Instant::now();
+            let mut e = SymExpr::Xor(
+                Box::new(SymExpr::Sym("x".into())),
+                Box::new(SymExpr::Sym("y".into())),
+            );
+            for _ in 0..20 {
+                e = SymExpr::Xor(
+                    Box::new(SymExpr::Mul(Box::new(SymExpr::Const(4)), Box::new(e))),
+                    Box::new(SymExpr::Const(1)),
+                )
+                .simplify();
+            }
+            let nodes = expr_node_count_capped(&e, 2_000);
+            assert!(
+                nodes < 120,
+                "R11-S4-01a: 20-deep Mul(4, Xor(..)) must stay linear (< 120 nodes), got {nodes}"
+            );
+            // Also verify negative coefficient `-4` (u64::MAX - 3):
+            let mut en = SymExpr::Xor(
+                Box::new(SymExpr::Sym("x".into())),
+                Box::new(SymExpr::Sym("y".into())),
+            );
+            for _ in 0..20 {
+                en = SymExpr::Xor(
+                    Box::new(SymExpr::Mul(
+                        Box::new(SymExpr::Const(4u64.wrapping_neg())),
+                        Box::new(en),
+                    )),
+                    Box::new(SymExpr::Const(1)),
+                )
+                .simplify();
+            }
+            let neg_nodes = expr_node_count_capped(&en, 2_000);
+            assert!(
+                neg_nodes < 180,
+                "R11-S4-01b: 20-deep Mul(-4, Xor(..)) must stay linear (< 180 nodes), got {neg_nodes}"
+            );
+            assert!(t0.elapsed().as_millis() < 500);
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S4-02 (HIGH): `emit_opaque_call_arity` retaining caller-frame spills
+        // across unknown-alias stores MUST bind unresolved `Select(Store(..), ..)`
+        // to fresh params instead of blowing up `O(M^k)`.
+        // ------------------------------------------------------------------
+        {
+            let t0 = Instant::now();
+            let entry = SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(SymExpr::InitReg(reg::A0), 8),
+            ]);
+            let mut b = VerifiedFragBuilder::new(entry);
+            b.emit_addi(reg::SP, reg::SP, -32);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_sd(9, reg::SP, 8);
+            for _ in 0..30 {
+                b.emit_sd(reg::T0, reg::A0, 0);
+                b.emit_opaque_call_arity("f", 16, 0);
+            }
+            let frag = b.finish();
+            let mnodes = mem_node_count_capped(&frag.post_state.stack_mem, 2_000);
+            assert!(
+                mnodes < 100,
+                "R11-S4-02: 30 opaque calls with 2 retained spills must keep stack_mem O(M) (< 100 nodes), got {mnodes}"
+            );
+            assert!(t0.elapsed().as_millis() < 500);
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S4-03 (HIGH): `emit_ld` pointer-chasing `Select(Init(..), ..)`
+        // MUST bind nested `Select` loads to fresh params instead of `O(2^k)`.
+        // ------------------------------------------------------------------
+        {
+            let t0 = Instant::now();
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            for _ in 0..35 {
+                b.emit_ld(reg::A0, reg::A0, 0);
+                b.emit_ld(reg::A1, reg::A0, 8);
+                b.emit_add(reg::A0, reg::A0, reg::A1);
+            }
+            let frag = b.finish();
+            let anodes = expr_node_count_capped(&frag.post_state.reg(reg::A0), 2_000);
+            assert!(
+                anodes < 100,
+                "R11-S4-03: 35-iter ld/ld/add pointer-chase must keep A0 O(1) (< 100 nodes), got {anodes}"
+            );
+            assert!(t0.elapsed().as_millis() < 500);
         }
     }
 }

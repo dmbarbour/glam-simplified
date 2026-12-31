@@ -567,30 +567,35 @@ impl VerifiedFragBuilder {
             Pred::aligned(addr.clone(), 8),
         );
         let raw_val = self.state.load_stack(&addr);
-        // Bind unresolved `Select(Store(..), ..)` to a fresh symbolic `Param` + exact equality
-        // assumption so alternating `ld`/`sd` stays `O(N)` instead of `O(2^N)` (`R10-S4-02`)!
-        if matches!(&raw_val, SymExpr::Select(m, _) if matches!(**m, SymMem::Store(..))) {
+        // Bind unresolved `Select(Store(..), ..)` and pointer-chasing `Select(Init(..), ..)`
+        // to a fresh symbolic `Param` + exact equality assumption so loads stay `O(N)` (`R10-S4-02`, `R11-S4-03`)!
+        if crate::vc::needs_load_binding(&raw_val) {
             self.observe_reg_write(rd, &raw_val);
-            let pname = loop {
-                self.call_seq += 1;
-                let cand = format!("__ld#{}", self.call_seq);
-                if !self.used_params.contains(&cand) {
-                    break cand;
-                }
-            };
-            self.used_params.insert(pname.clone());
-            self.builder_params.insert(pname.clone());
-            self.non_sp_params.insert(pname.clone());
-            let pexpr = SymExpr::Param(pname);
-            self.state
-                .assumptions
-                .push(Pred::Eq(pexpr.clone(), raw_val));
+            let pexpr = self.bind_fresh_load_param("__ld", raw_val);
             self.observe_reg_write(rd, &pexpr);
             self.state.set_reg(rd, pexpr);
         } else {
             self.observe_reg_write(rd, &raw_val);
             self.state.set_reg(rd, raw_val);
         }
+    }
+
+    fn bind_fresh_load_param(&mut self, prefix: &str, raw_val: SymExpr) -> SymExpr {
+        let pname = loop {
+            self.call_seq += 1;
+            let cand = format!("{prefix}#{}", self.call_seq);
+            if !self.used_params.contains(&cand) {
+                break cand;
+            }
+        };
+        self.used_params.insert(pname.clone());
+        self.builder_params.insert(pname.clone());
+        self.non_sp_params.insert(pname.clone());
+        let pexpr = SymExpr::Param(pname);
+        self.state
+            .assumptions
+            .push(Pred::Eq(pexpr.clone(), raw_val));
+        pexpr
     }
 
     pub fn emit_load_pool(&mut self, rd: u8, pool_key: u64) {
@@ -699,7 +704,12 @@ impl VerifiedFragBuilder {
                     SymExpr::Const(f) => {
                         if *f <= 65536 && off.checked_add(8).is_some_and(|end| end <= *f) {
                             let pre_val = self.state.load_stack(&sa);
-                            retained.push((sa, pre_val));
+                            let bound = if crate::vc::needs_load_binding(&pre_val) {
+                                self.bind_fresh_load_param("__spill", pre_val)
+                            } else {
+                                pre_val
+                            };
+                            retained.push((sa, bound));
                         }
                     }
                     SymExpr::Param(_) => {
@@ -715,7 +725,12 @@ impl VerifiedFragBuilder {
                             Pred::ULe(SymExpr::Const(off + 8), frame_sz.clone()),
                         );
                         let pre_val = self.state.load_stack(&sa);
-                        retained.push((sa, pre_val));
+                        let bound = if crate::vc::needs_load_binding(&pre_val) {
+                            self.bind_fresh_load_param("__spill", pre_val)
+                        } else {
+                            pre_val
+                        };
+                        retained.push((sa, bound));
                     }
                     _ => {}
                 }
