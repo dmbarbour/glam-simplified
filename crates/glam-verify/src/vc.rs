@@ -123,6 +123,123 @@ pub enum SymExpr {
     Select(Box<SymMem>, Box<SymExpr>),
 }
 
+enum DropSymNode {
+    Expr(SymExpr),
+    Mem(SymMem),
+}
+
+fn drain_sym_drop_queue(mut stack: Vec<DropSymNode>) {
+    while let Some(node) = stack.pop() {
+        match node {
+            DropSymNode::Expr(mut e) => match &mut e {
+                SymExpr::Add(a, b)
+                | SymExpr::Sub(a, b)
+                | SymExpr::And(a, b)
+                | SymExpr::Or(a, b)
+                | SymExpr::Xor(a, b)
+                | SymExpr::Shl(a, b)
+                | SymExpr::LShr(a, b)
+                | SymExpr::AShr(a, b)
+                | SymExpr::Mul(a, b) => {
+                    stack.push(DropSymNode::Expr(std::mem::replace(
+                        a.as_mut(),
+                        SymExpr::Const(0),
+                    )));
+                    stack.push(DropSymNode::Expr(std::mem::replace(
+                        b.as_mut(),
+                        SymExpr::Const(0),
+                    )));
+                }
+                SymExpr::Select(m, a) => {
+                    stack.push(DropSymNode::Mem(std::mem::replace(
+                        m.as_mut(),
+                        SymMem::Init(String::new()),
+                    )));
+                    stack.push(DropSymNode::Expr(std::mem::replace(
+                        a.as_mut(),
+                        SymExpr::Const(0),
+                    )));
+                }
+                SymExpr::Const(_)
+                | SymExpr::InitReg(_)
+                | SymExpr::Param(_)
+                | SymExpr::PoolAddr(_)
+                | SymExpr::Sym(_) => {}
+            },
+            DropSymNode::Mem(mut m) => {
+                if let SymMem::Store(inner, a, v) = &mut m {
+                    stack.push(DropSymNode::Mem(std::mem::replace(
+                        inner.as_mut(),
+                        SymMem::Init(String::new()),
+                    )));
+                    stack.push(DropSymNode::Expr(std::mem::replace(
+                        a.as_mut(),
+                        SymExpr::Const(0),
+                    )));
+                    stack.push(DropSymNode::Expr(std::mem::replace(
+                        v.as_mut(),
+                        SymExpr::Const(0),
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SymExpr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            SymExpr::Add(a, b)
+            | SymExpr::Sub(a, b)
+            | SymExpr::And(a, b)
+            | SymExpr::Or(a, b)
+            | SymExpr::Xor(a, b)
+            | SymExpr::Shl(a, b)
+            | SymExpr::LShr(a, b)
+            | SymExpr::AShr(a, b)
+            | SymExpr::Mul(a, b) => {
+                stack.push(DropSymNode::Expr(std::mem::replace(
+                    a.as_mut(),
+                    SymExpr::Const(0),
+                )));
+                stack.push(DropSymNode::Expr(std::mem::replace(
+                    b.as_mut(),
+                    SymExpr::Const(0),
+                )));
+            }
+            SymExpr::Select(m, a) => {
+                stack.push(DropSymNode::Mem(std::mem::replace(
+                    m.as_mut(),
+                    SymMem::Init(String::new()),
+                )));
+                stack.push(DropSymNode::Expr(std::mem::replace(
+                    a.as_mut(),
+                    SymExpr::Const(0),
+                )));
+            }
+            _ => return,
+        }
+        drain_sym_drop_queue(stack);
+    }
+}
+
+impl Drop for SymMem {
+    fn drop(&mut self) {
+        if let SymMem::Store(inner, a, v) = self {
+            let stack = vec![
+                DropSymNode::Mem(std::mem::replace(
+                    inner.as_mut(),
+                    SymMem::Init(String::new()),
+                )),
+                DropSymNode::Expr(std::mem::replace(a.as_mut(), SymExpr::Const(0))),
+                DropSymNode::Expr(std::mem::replace(v.as_mut(), SymExpr::Const(0))),
+            ];
+            drain_sym_drop_queue(stack);
+        }
+    }
+}
+
 impl SymExpr {
     pub fn bv_add(a: SymExpr, b: SymExpr) -> SymExpr {
         SymExpr::Add(Box::new(a), Box::new(b)).simplify()
@@ -494,17 +611,31 @@ fn rebuild_linear(mut coeffs: BTreeMap<SymAtom, u64>, const_acc: u64) -> SymExpr
         }
     }
 
-    let mut acc: Option<SymExpr> = None;
-    for e in pos {
-        acc = Some(match acc {
-            None => e,
-            Some(prev) => SymExpr::Add(Box::new(prev), Box::new(e)),
-        });
+    // Fold into a balanced `O(log k)` Add tree so deep linear sums never create `O(k)` stack spines (`R12-S4-02`).
+    fn fold_balanced_add(mut terms: Vec<SymExpr>) -> Option<SymExpr> {
+        if terms.is_empty() {
+            return None;
+        }
+        while terms.len() > 1 {
+            let mut next = Vec::with_capacity(terms.len().div_ceil(2));
+            let mut it = terms.into_iter();
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    next.push(SymExpr::Add(Box::new(a), Box::new(b)));
+                } else {
+                    next.push(a);
+                }
+            }
+            terms = next;
+        }
+        terms.pop()
     }
-    for e in neg {
+
+    let mut acc = fold_balanced_add(pos);
+    if let Some(neg_sum) = fold_balanced_add(neg) {
         acc = Some(match acc {
-            None => SymExpr::Sub(Box::new(SymExpr::Const(0)), Box::new(e)),
-            Some(prev) => SymExpr::Sub(Box::new(prev), Box::new(e)),
+            None => SymExpr::Sub(Box::new(SymExpr::Const(0)), Box::new(neg_sum)),
+            Some(prev) => SymExpr::Sub(Box::new(prev), Box::new(neg_sum)),
         });
     }
     match (acc, const_acc) {
@@ -736,110 +867,122 @@ impl SymAtom {
 }
 
 fn collect_linear_presimplified(
-    expr: &SymExpr,
-    scale: u64,
+    root: &SymExpr,
+    init_scale: u64,
     coeffs: &mut BTreeMap<SymAtom, u64>,
     const_acc: &mut u64,
 ) {
-    if scale == 0 {
+    if init_scale == 0 {
         return;
     }
-    match expr {
-        SymExpr::Const(v) => {
-            *const_acc = const_acc.wrapping_add(scale.wrapping_mul(*v));
+    let mut stack: Vec<(&SymExpr, u64)> = vec![(root, init_scale)];
+    while let Some((expr, scale)) = stack.pop() {
+        if scale == 0 {
+            continue;
         }
-        SymExpr::InitReg(r) => {
-            let e = coeffs.entry(SymAtom::InitReg(*r)).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::Param(s) => {
-            let e = coeffs.entry(SymAtom::Param(s.clone())).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::PoolAddr(k) => {
-            let e = coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::Sym(s) => {
-            let e = coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::Add(a, b) => {
-            collect_linear_presimplified(a, scale, coeffs, const_acc);
-            collect_linear_presimplified(b, scale, coeffs, const_acc);
-        }
-        SymExpr::Sub(a, b) => {
-            collect_linear_presimplified(a, scale, coeffs, const_acc);
-            collect_linear_presimplified(b, scale.wrapping_neg(), coeffs, const_acc);
-        }
-        // Fold constant-scaled products linearly modulo 2^64 (`R10-S4-01`)!
-        SymExpr::Mul(a, b) => {
-            if let SymExpr::Const(k) = a.as_ref() {
-                collect_linear_presimplified(b, scale.wrapping_mul(*k), coeffs, const_acc);
-            } else if let SymExpr::Const(k) = b.as_ref() {
-                collect_linear_presimplified(a, scale.wrapping_mul(*k), coeffs, const_acc);
-            } else {
-                let e = coeffs.entry(SymAtom::Opaque(expr.clone())).or_insert(0);
+        match expr {
+            SymExpr::Const(v) => {
+                *const_acc = const_acc.wrapping_add(scale.wrapping_mul(*v));
+            }
+            SymExpr::InitReg(r) => {
+                let e = coeffs.entry(SymAtom::InitReg(*r)).or_insert(0);
                 *e = e.wrapping_add(scale);
             }
-        }
-        other => {
-            let e = coeffs.entry(SymAtom::Opaque(other.clone())).or_insert(0);
-            *e = e.wrapping_add(scale);
+            SymExpr::Param(s) => {
+                let e = coeffs.entry(SymAtom::Param(s.clone())).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
+            SymExpr::PoolAddr(k) => {
+                let e = coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
+            SymExpr::Sym(s) => {
+                let e = coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
+            SymExpr::Add(a, b) => {
+                stack.push((b, scale));
+                stack.push((a, scale));
+            }
+            SymExpr::Sub(a, b) => {
+                stack.push((b, scale.wrapping_neg()));
+                stack.push((a, scale));
+            }
+            // Fold constant-scaled products linearly modulo 2^64 (`R10-S4-01`)!
+            SymExpr::Mul(a, b) => {
+                if let SymExpr::Const(k) = a.as_ref() {
+                    stack.push((b, scale.wrapping_mul(*k)));
+                } else if let SymExpr::Const(k) = b.as_ref() {
+                    stack.push((a, scale.wrapping_mul(*k)));
+                } else {
+                    let e = coeffs.entry(SymAtom::Opaque(expr.clone())).or_insert(0);
+                    *e = e.wrapping_add(scale);
+                }
+            }
+            other => {
+                let e = coeffs.entry(SymAtom::Opaque(other.clone())).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
         }
     }
 }
 
 fn collect_linear(
-    expr: &SymExpr,
-    scale: u64,
+    root: &SymExpr,
+    init_scale: u64,
     coeffs: &mut BTreeMap<SymAtom, u64>,
     const_acc: &mut u64,
 ) {
-    if scale == 0 {
+    if init_scale == 0 {
         return;
     }
-    match expr {
-        SymExpr::Const(v) => {
-            *const_acc = const_acc.wrapping_add(scale.wrapping_mul(*v));
+    let mut stack: Vec<(&SymExpr, u64)> = vec![(root, init_scale)];
+    while let Some((expr, scale)) = stack.pop() {
+        if scale == 0 {
+            continue;
         }
-        SymExpr::InitReg(r) => {
-            let e = coeffs.entry(SymAtom::InitReg(*r)).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::Param(s) => {
-            let e = coeffs.entry(SymAtom::Param(s.clone())).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::PoolAddr(k) => {
-            let e = coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::Sym(s) => {
-            let e = coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0);
-            *e = e.wrapping_add(scale);
-        }
-        SymExpr::Add(a, b) => {
-            collect_linear(a, scale, coeffs, const_acc);
-            collect_linear(b, scale, coeffs, const_acc);
-        }
-        SymExpr::Sub(a, b) => {
-            collect_linear(a, scale, coeffs, const_acc);
-            collect_linear(b, scale.wrapping_neg(), coeffs, const_acc);
-        }
-        SymExpr::Mul(a, b) => {
-            if let SymExpr::Const(k) = a.as_ref() {
-                collect_linear(b, scale.wrapping_mul(*k), coeffs, const_acc);
-            } else if let SymExpr::Const(k) = b.as_ref() {
-                collect_linear(a, scale.wrapping_mul(*k), coeffs, const_acc);
-            } else {
-                let simp = expr.simplify();
+        match expr {
+            SymExpr::Const(v) => {
+                *const_acc = const_acc.wrapping_add(scale.wrapping_mul(*v));
+            }
+            SymExpr::InitReg(r) => {
+                let e = coeffs.entry(SymAtom::InitReg(*r)).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
+            SymExpr::Param(s) => {
+                let e = coeffs.entry(SymAtom::Param(s.clone())).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
+            SymExpr::PoolAddr(k) => {
+                let e = coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
+            SymExpr::Sym(s) => {
+                let e = coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0);
+                *e = e.wrapping_add(scale);
+            }
+            SymExpr::Add(a, b) => {
+                stack.push((b, scale));
+                stack.push((a, scale));
+            }
+            SymExpr::Sub(a, b) => {
+                stack.push((b, scale.wrapping_neg()));
+                stack.push((a, scale));
+            }
+            SymExpr::Mul(a, b) => {
+                if let SymExpr::Const(k) = a.as_ref() {
+                    stack.push((b, scale.wrapping_mul(*k)));
+                } else if let SymExpr::Const(k) = b.as_ref() {
+                    stack.push((a, scale.wrapping_mul(*k)));
+                } else {
+                    let simp = expr.simplify();
+                    collect_linear_presimplified(&simp, scale, coeffs, const_acc);
+                }
+            }
+            other => {
+                let simp = other.simplify();
                 collect_linear_presimplified(&simp, scale, coeffs, const_acc);
             }
-        }
-        other => {
-            let simp = other.simplify();
-            collect_linear_presimplified(&simp, scale, coeffs, const_acc);
         }
     }
 }

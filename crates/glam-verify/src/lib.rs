@@ -3279,4 +3279,77 @@ mod tests {
             assert!(t0.elapsed().as_millis() < 500);
         }
     }
+
+    #[test]
+    fn audit_r12_s4_spill_sp_taint_and_hoare_prog_metering() {
+        use crate::hoare::{SymState, VerifiedFragBuilder, reg};
+        use glam_eval::LabelId;
+        use std::time::Instant;
+
+        // ------------------------------------------------------------------
+        // R12-S4-01 (HIGH): `emit_opaque_call_arity` wrapping an unresolved
+        // aliasing spill via `bind_fresh_load_param` MUST propagate `InitReg(SP)` /
+        // `sp_offset_params` taint so `frame_escaped` fires (`hoare_escaped_frame_spill_retention`)
+        // and cannot both prove `A0 == SP - 16` AND retain caller spills across `g`!
+        // ------------------------------------------------------------------
+        {
+            let entry = SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(SymExpr::InitReg(reg::A0), 8),
+            ]);
+            let mut b = VerifiedFragBuilder::new(entry);
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_li(reg::S0, 0);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_li(reg::T0, 1);
+            b.emit_sd(reg::T0, reg::A0, 0);
+            b.emit_opaque_call_arity("f", 16, 0);
+            let (ref_unaliased, _) = split_typed_label(LabelId::new(1, 1), None, vec![]);
+            b.emit_ld(9, reg::SP, 0);
+            b.emit_relax_beqz(9, &ref_unaliased);
+            b.emit_li(reg::S0, 77);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_opaque_call_arity("g", 16, 0);
+            b.emit_ld(6, reg::SP, 0);
+            b.add_vc(
+                "proves_spill_intact_across_g",
+                Pred::eq(b.state().reg(6), SymExpr::Const(77)),
+            );
+            let frag = b.finish();
+            let mut cache = VerifyCache::new();
+            let rep = crate::vc::verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &frag.vcs);
+            assert!(
+                rep.is_err()
+                    && frag
+                        .vcs
+                        .iter()
+                        .any(|(_, vc)| vc.name == "hoare_escaped_frame_spill_retention"),
+                "R12-S4-01: unresolved aliasing spill retention MUST poison frame_escaped and emit hoare_escaped_frame_spill_retention, got rep={rep:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S4-02 (HIGH): Unmetered `pool`+`add` chain in `eval_hoare_prog`
+        // MUST hit `MAX_HOARE_PROG_NODES` cleanly in < 200ms without O(N^2)
+        // blowup or stack overflow!
+        // ------------------------------------------------------------------
+        {
+            let t0 = Instant::now();
+            let mut src = String::from("(hoare-prog \"pool_chain\" (ops");
+            for k in 1..=2_500u64 {
+                src.push_str(&format!(" (pool t0 {k}) (add a0 a0 t0)"));
+            }
+            src.push_str("))");
+            let res = parse_vc_spec(&src);
+            assert!(
+                res.is_err(),
+                "R12-S4-02: 2,500 pool+add ops must trip MAX_HOARE_PROG_NODES, got Ok"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R12-S4-02: metering must reject fast (< 500ms), took {}ms",
+                t0.elapsed().as_millis()
+            );
+        }
+    }
 }
