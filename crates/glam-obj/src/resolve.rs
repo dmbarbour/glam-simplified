@@ -240,6 +240,10 @@ pub struct ResolvedObject {
     /// surviving `AmbientGuard`s, and `BundleGuard`s so downstream mutant caches invalidate whenever
     /// any access-control or virtualization firewall changes without perturbing unrelated leaf edits (`R9-S5-01`).
     pub firewall_digest: Digest,
+    /// Pre-existing orphan `:ctor` / `:field` child paths (whose parent `:data`/`:struct` has no
+    /// header yet) mapped to their referenced dependency paths, so mutant cache cones descend into
+    /// orphans and their transitive type dependencies when a mutant adds the owning header (`R12-S5-01`).
+    pub orphan_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>>,
 }
 
 /// Guard pairing a Phase-1/2 rewritten `@bundle:` instance path (`mapped_inst`) with its
@@ -777,6 +781,40 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 field_set,
             },
         );
+    }
+
+    // Record orphan `:ctor` / `:field` child paths (no owning header yet) + their referenced
+    // type dependencies for scoped mutant cache soundness (`R12-S5-01`).
+    let mut orphan_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
+    for (cpath, (fields, fdeps)) in &ctor_fields {
+        if !cpath
+            .parent()
+            .is_some_and(|p| raw_data_schemas.contains_key(&p))
+        {
+            let mut dep_set: BTreeSet<SlotPath> = fdeps.iter().map(|d| d.path().clone()).collect();
+            let mut globals = BTreeSet::new();
+            for (_, fty) in fields {
+                crate::infer::collect_term_globals(fty, &mut globals);
+            }
+            for g in globals {
+                dep_set.insert(SlotPath::from_dotted(&g));
+            }
+            orphan_schema_deps.insert(cpath.clone(), dep_set.into_iter().collect());
+        }
+    }
+    for (fpath, (fty, fdeps)) in &struct_fields {
+        if !fpath
+            .parent()
+            .is_some_and(|p| raw_struct_schemas.contains_key(&p))
+        {
+            let mut dep_set: BTreeSet<SlotPath> = fdeps.iter().map(|d| d.path().clone()).collect();
+            let mut globals = BTreeSet::new();
+            crate::infer::collect_term_globals(fty, &mut globals);
+            for g in globals {
+                dep_set.insert(SlotPath::from_dotted(&g));
+            }
+            orphan_schema_deps.insert(fpath.clone(), dep_set.into_iter().collect());
+        }
     }
 
     // Phase 5: Lower high-level constructs (`@ctor`, `@match`, `@new`, `@with`,
@@ -1388,6 +1426,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         unfulfilled_abstracts,
         slot_provenance,
         firewall_digest,
+        orphan_schema_deps,
     })
 }
 
@@ -6007,13 +6046,39 @@ fn resolve_single_slot_clauses(
         });
     }
 
-    let mut ph = CanonicalHasher::new(b"glam:slot-provenance:v2");
+    let mut ph = CanonicalHasher::new(b"glam:slot-provenance:v3");
     ph.write_bool(!currently_removed && is_default_only)
         .write_bool(currently_removed)
         .write_bool(contract.is_some())
         .write_bool(contract_replaced)
         .write_usize(active_layers.len())
         .write_usize(clauses.len());
+    // Hash active orphan/schema payloads (field usages, types, and deps) into `slot_provenance`
+    // so editing an orphan `:ctor` or `:field` always changes its provenance digest (`R12-S5-01`).
+    if let Some((fields, fdeps)) = &active_ctor_field {
+        ph.write_u8(1).write_usize(fields.len());
+        for (u, fty) in fields {
+            ph.write_u8(match u {
+                Usage::Zero => 0,
+                Usage::One => 1,
+                Usage::Many => 2,
+            });
+            fty.encode(&mut ph);
+        }
+        ph.write_usize(fdeps.len());
+        for d in fdeps {
+            d.encode(&mut ph);
+        }
+    } else if let Some((fty, fdeps)) = &active_struct_field {
+        ph.write_u8(2);
+        fty.encode(&mut ph);
+        ph.write_usize(fdeps.len());
+        for d in fdeps {
+            d.encode(&mut ph);
+        }
+    } else {
+        ph.write_u8(0);
+    }
     for cl in clauses {
         match &cl.kind {
             FlatClauseKind::Default { contract: ct, .. } => {

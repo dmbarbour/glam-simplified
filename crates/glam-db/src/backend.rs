@@ -885,7 +885,9 @@ impl StorageBackend for SqliteBackend {
         let (tag, reason) = match outcome {
             MutantOutcome::Killed { reason } => ("killed", reason.as_str()),
             MutantOutcome::Survived => ("survived", ""),
-            MutantOutcome::TimedOut { .. } | MutantOutcome::Panicked { .. } => return Ok(()),
+            MutantOutcome::TimedOut { .. }
+            | MutantOutcome::Panicked { .. }
+            | MutantOutcome::Inconclusive { .. } => return Ok(()),
         };
         let byte_len = (64 + tag.len() + reason.len()) as i64;
         self.cache.execute(

@@ -553,7 +553,10 @@ pub(crate) fn pull_cas_wavefront_checked(
                             });
                             proofs_verified += 1;
                         }
-                        VerifyOutcome::Refuted { vc_name, reason } => {
+                        VerifyOutcome::Refuted { vc_name, reason }
+                        | VerifyOutcome::Inconclusive {
+                            vc_name, reason, ..
+                        } => {
                             return Err(format!("pulled witness {vc_name} refuted: {reason}"));
                         }
                     }
@@ -680,7 +683,10 @@ pub(crate) fn pull_cas_wavefront_checked(
                 });
                 proofs_verified += 1;
             }
-            VerifyOutcome::Refuted { vc_name, reason } => {
+            VerifyOutcome::Refuted { vc_name, reason }
+            | VerifyOutcome::Inconclusive {
+                vc_name, reason, ..
+            } => {
                 return Err(format!("local witness {vc_name} refuted: {reason}"));
             }
         }

@@ -928,12 +928,13 @@ impl<S: SatDiscoveryBackend> TieredSolver<S> {
         match ext.solve_smt(vc, timeout) {
             VerifyOutcome::Valid(mut cert) => {
                 if cert.goal_hash != expected_gh {
-                    return VerifyOutcome::Refuted {
+                    return VerifyOutcome::Inconclusive {
                         vc_name: vc.name.clone(),
                         reason: format!(
                             "SECURITY: external SMT '{}' returned mismatched GoalHash",
                             ext.name()
                         ),
+                        timed_out: false,
                     };
                 }
                 if !cert.backend.starts_with("external:") {
@@ -955,9 +956,10 @@ impl<S: SatDiscoveryBackend> TieredSolver<S> {
                 if let Some(ext) = &self.external_smt {
                     return Self::call_external(ext.as_ref(), vc, self.per_vc_timeout);
                 }
-                return VerifyOutcome::Refuted {
+                return VerifyOutcome::Inconclusive {
                     vc_name: vc.name.clone(),
                     reason: format!("bit-blast skipped: {e}"),
+                    timed_out: false,
                 };
             }
         };
@@ -976,12 +978,13 @@ impl<S: SatDiscoveryBackend> TieredSolver<S> {
         match self.sat.solve_with_lrat(&bb.cnf, self.per_vc_timeout) {
             SatDiscoveryResult::Sat { model } => {
                 if let Err(err) = bb.verify_counterexample(vc, &model) {
-                    return VerifyOutcome::Refuted {
+                    return VerifyOutcome::Inconclusive {
                         vc_name: vc.name.clone(),
                         reason: format!(
                             "SECURITY: SAT backend '{}' returned bogus counterexample: {err}",
                             self.sat.name()
                         ),
+                        timed_out: false,
                     };
                 }
                 let cex = bb.format_counterexample(&model);
@@ -1000,20 +1003,22 @@ impl<S: SatDiscoveryBackend> TieredSolver<S> {
                     ),
                     witness_trace: format!("lrat-v1:\n{}", lrat.to_ascii()),
                 }),
-                Err(err) => VerifyOutcome::Refuted {
+                Err(err) => VerifyOutcome::Inconclusive {
                     vc_name: vc.name.clone(),
                     reason: format!(
                         "SECURITY: untrusted SAT backend '{}' produced invalid LRAT proof: {err}",
                         self.sat.name()
                     ),
+                    timed_out: false,
                 },
             },
             SatDiscoveryResult::Unknown { reason } => {
                 if let Some(ext) = &self.external_smt {
                     return Self::call_external(ext.as_ref(), vc, self.per_vc_timeout);
                 }
-                VerifyOutcome::Refuted {
+                VerifyOutcome::Inconclusive {
                     vc_name: vc.name.clone(),
+                    timed_out: reason.contains("timed out"),
                     reason: format!("SAT discovery inconclusive ({}): {reason}", self.sat.name()),
                 }
             }

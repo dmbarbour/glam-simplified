@@ -1079,13 +1079,15 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             })
             .collect();
         println!(
-            "{{\"status\":{},\"project\":{},\"ref\":{},\"killed\":{},\"timed_out\":{},\"survived\":{},\"panicked\":{},\"cached\":{},\"elapsed_ms\":{:.2},\"results\":[{}]}}",
+            "{{\"status\":{},\"project\":{},\"ref\":{},\"killed\":{},\"timed_out\":{},\"survived\":{},\"panicked\":{},\"inconclusive\":{},\"cached\":{},\"elapsed_ms\":{:.2},\"results\":[{}]}}",
             json::escape(if rep.all_caught() {
                 "ok"
             } else if rep.panicked > 0 {
                 "panicked"
             } else if rep.survived > 0 {
                 "survived"
+            } else if rep.inconclusive > 0 {
+                "inconclusive"
             } else {
                 "timed_out"
             }),
@@ -1095,14 +1097,21 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             rep.timed_out,
             rep.survived,
             rep.panicked,
+            rep.inconclusive,
             rep.cached,
             rep.elapsed_ms,
             items.join(",")
         );
     } else {
         println!(
-            "MUTATE {proj}/{ref_name}: killed={}, timed_out={}, survived={}, panicked={}, cached={} ({:.2} ms)",
-            rep.killed, rep.timed_out, rep.survived, rep.panicked, rep.cached, rep.elapsed_ms
+            "MUTATE {proj}/{ref_name}: killed={}, timed_out={}, survived={}, panicked={}, inconclusive={}, cached={} ({:.2} ms)",
+            rep.killed,
+            rep.timed_out,
+            rep.survived,
+            rep.panicked,
+            rep.inconclusive,
+            rep.cached,
+            rep.elapsed_ms
         );
         for (name, outcome) in &rep.results {
             println!("  - {name:<24} {outcome:?}");
@@ -1113,8 +1122,8 @@ fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             mark_json_emitted();
         }
         return Err(format!(
-            "{} mutant(s) survived, {} panicked, {} unexpected timeout(s)!",
-            rep.survived, rep.panicked, rep.unexpected_timed_out
+            "{} mutant(s) survived, {} panicked, {} inconclusive, {} unexpected timeout(s)!",
+            rep.survived, rep.panicked, rep.inconclusive, rep.unexpected_timed_out
         ));
     }
     Ok(())

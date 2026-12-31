@@ -638,7 +638,7 @@ pub fn superopt_bv64<S: SolverBackend + Sync>(
         );
         match solver.solve(&vc) {
             VerifyOutcome::Valid(cert) => Some(cert),
-            VerifyOutcome::Refuted { .. } => None,
+            VerifyOutcome::Refuted { .. } | VerifyOutcome::Inconclusive { .. } => None,
         }
     })?;
 

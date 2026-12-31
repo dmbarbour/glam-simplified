@@ -19,10 +19,10 @@ use glam_obj::{
     check_object, eval_cone, parse_mutant_sexpr, resolve_object,
 };
 use glam_verify::{
-    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, Pred,
-    SolverBackend, VCSet, VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport,
-    build_fn_log_add, is_vc_data_type, package_pcc_dir, parse_vc_spec, run_law_mutations,
-    vc_set_from_value_with_obj, verify_vc_set,
+    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutantOutcome, MutationCache, MutationReport,
+    Pred, SolverBackend, VCSet, VerificationCondition, VerifyCache, VerifyFailure, VerifyOutcome,
+    VerifyReport, build_fn_log_add, is_vc_data_type, package_pcc_dir, parse_vc_spec,
+    run_law_mutations, vc_set_from_value_with_obj, verify_vc_set, verify_vc_set_detailed,
 };
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
@@ -1054,6 +1054,26 @@ impl GlamDb {
         project: &str,
         per_mutant_timeout: Duration,
     ) -> Result<MutationReport, DbError> {
+        self.mutate_spec_laws_with_solver(
+            root_spec_cas,
+            project,
+            per_mutant_timeout,
+            glam_solver::default_tiered_solver,
+        )
+    }
+
+    pub(crate) fn mutate_spec_laws_with_solver<S, F>(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
+        per_mutant_timeout: Duration,
+        make_solver: F,
+    ) -> Result<MutationReport, DbError>
+    where
+        S: SolverBackend + 'static,
+        F: Fn(Duration) -> S + Send + Sync + 'static,
+    {
+        let make_solver = Arc::new(make_solver);
         let (mut base_store, root_sh) = self.hydrate_spec_store(root_spec_cas)?;
 
         // 1. Seed base QTT `CheckCache` & `VerifyCache` so mutants only check/solve changed items!
@@ -1293,8 +1313,29 @@ impl GlamDb {
             let all_proofs = Arc::clone(&proof_paths_arc);
 
             let root_sh_clone = root_sh.clone();
+            let make_solver_clone = Arc::clone(&make_solver);
 
-            let lm = LawMutant::new(mname, local_law_hash, &mutant_id, move || {
+            let lm = LawMutant::new_outcome(mname, local_law_hash, &mutant_id, move |_cancel| {
+                let timeout_ms = u64::try_from(per_mutant_timeout.as_millis()).unwrap_or(u64::MAX);
+                let map_verify_res =
+                    |res: Result<VerifyReport, VerifyFailure>, label: &str| match res {
+                        Ok(_) => MutantOutcome::Survived,
+                        Err(VerifyFailure::Refuted { vc_name, reason }) => MutantOutcome::Killed {
+                            reason: format!("killed by {label} {vc_name}: {reason}"),
+                        },
+                        Err(VerifyFailure::Inconclusive {
+                            timed_out: true, ..
+                        }) => MutantOutcome::TimedOut {
+                            limit_ms: timeout_ms,
+                        },
+                        Err(VerifyFailure::Inconclusive {
+                            vc_name,
+                            reason,
+                            timed_out: false,
+                        }) => MutantOutcome::Inconclusive {
+                            reason: format!("inconclusive {label} {vc_name}: {reason}"),
+                        },
+                    };
                 let mut st = store_clone.clone();
                 // Mirror `apply_delta_to_spec`: honor `remove_parents` & `replace_parents` (`R6-S5-02`)!
                 let mroot = if delta.remove_parents.is_empty() && delta.replace_parents.is_none() {
@@ -1305,7 +1346,7 @@ impl GlamDb {
                     st.insert(child)
                 } else {
                     let Some(mut modified) = st.get(&root_sh_clone).cloned() else {
-                        return Ok(());
+                        return MutantOutcome::Survived;
                     };
                     if let Some(repl) = &delta.replace_parents {
                         modified.parents = repl.clone();
@@ -1327,13 +1368,15 @@ impl GlamDb {
 
                 match &expect {
                     MutantExpect::QttError => match chk_res {
-                        Err(e) => Err(format!("killed by expected QTT error: {e}")),
-                        Ok(_) => Ok(()),
+                        Err(e) => MutantOutcome::Killed {
+                            reason: format!("killed by expected QTT error: {e}"),
+                        },
+                        Ok(_) => MutantOutcome::Survived,
                     },
                     MutantExpect::ProofSlots(targets) => {
                         let Ok(rep) = chk_res else {
                             // Accidental QTT error instead of expected proof failure -> report Survived!
-                            return Ok(());
+                            return MutantOutcome::Survived;
                         };
                         let mev = ObjectEvaluator::new(
                             rep.resolved.clone(),
@@ -1353,14 +1396,17 @@ impl GlamDb {
                                 &mut vcs,
                                 &mut tactics,
                             ) {
-                                return Err(format!("killed by proof slot {}: {e}", p.to_dotted()));
+                                return MutantOutcome::Killed {
+                                    reason: format!("killed by proof slot {}: {e}", p.to_dotted()),
+                                };
                             }
                         }
                         let mut vcache = (*vcache_seed).clone();
-                        let solver = glam_solver::default_tiered_solver(per_mutant_timeout);
-                        verify_vc_set(&solver, &mut vcache, &vcs)
-                            .map(|_| ())
-                            .map_err(|(n, r)| format!("killed by scoped VC {n}: {r}"))
+                        let solver = (make_solver_clone)(per_mutant_timeout);
+                        map_verify_res(
+                            verify_vc_set_detailed(&solver, &mut vcache, &vcs),
+                            "scoped VC",
+                        )
                     }
                     MutantExpect::SpecificVc {
                         proof_slot,
@@ -1368,7 +1414,7 @@ impl GlamDb {
                     } => {
                         let Ok(rep) = chk_res else {
                             // Accidental QTT error instead of exact VC failure -> report Survived!
-                            return Ok(());
+                            return MutantOutcome::Survived;
                         };
                         let mev = ObjectEvaluator::new(
                             rep.resolved.clone(),
@@ -1389,29 +1435,54 @@ impl GlamDb {
                         )
                         .is_err()
                         {
-                            return Ok(());
+                            return MutantOutcome::Survived;
                         }
-                        let solver = glam_solver::default_tiered_solver(per_mutant_timeout);
+                        let solver = (make_solver_clone)(per_mutant_timeout);
                         for (gh, vc) in vcs.iter() {
                             if vc.name != *vc_name {
                                 continue;
                             }
                             if vcache_seed.get_cert(gh).is_some() {
-                                return Ok(());
+                                return MutantOutcome::Survived;
                             }
                             return match solver.solve(vc) {
-                                VerifyOutcome::Refuted { reason, .. } => Err(format!(
-                                    "killed by exact target VC {}::{}: {reason}",
-                                    proof_slot.to_dotted(),
-                                    vc_name
-                                )),
-                                VerifyOutcome::Valid(_) => Ok(()),
+                                VerifyOutcome::Refuted { reason, .. } => MutantOutcome::Killed {
+                                    reason: format!(
+                                        "killed by exact target VC {}::{}: {reason}",
+                                        proof_slot.to_dotted(),
+                                        vc_name
+                                    ),
+                                },
+                                VerifyOutcome::Inconclusive {
+                                    timed_out: true, ..
+                                } => MutantOutcome::TimedOut {
+                                    limit_ms: timeout_ms,
+                                },
+                                VerifyOutcome::Inconclusive {
+                                    reason,
+                                    timed_out: false,
+                                    ..
+                                } => MutantOutcome::Inconclusive {
+                                    reason: format!(
+                                        "inconclusive target VC {}::{}: {reason}",
+                                        proof_slot.to_dotted(),
+                                        vc_name
+                                    ),
+                                },
+                                VerifyOutcome::Valid(_) => MutantOutcome::Survived,
                             };
                         }
-                        Ok(())
+                        MutantOutcome::Survived
                     }
                     MutantExpect::AutoScoped => {
-                        let rep = chk_res.map_err(|e| format!("killed by QTT kernel: {e}"))?;
+                        let rep = match chk_res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return MutantOutcome::Killed {
+                                    reason: format!("killed by QTT kernel: {e}"),
+                                };
+                            }
+                        };
                         // Evaluate ONLY proof slots whose full transitive cone hash actually changed (`R7-S5-L2`)!
                         let changed_proofs: Vec<&SlotPath> = all_proofs
                             .iter()
@@ -1431,23 +1502,34 @@ impl GlamDb {
                         let mut vcs = VCSet::new();
                         let mut tactics = BTreeMap::new();
                         for p in changed_proofs {
-                            collect_single_proof_slot_vcs(
+                            if let Err(e) = collect_single_proof_slot_vcs(
                                 &rep.resolved,
                                 &mev,
                                 p,
                                 &mut vcs,
                                 &mut tactics,
-                            )
-                            .map_err(|e| format!("killed: {e}"))?;
+                            ) {
+                                return MutantOutcome::Killed {
+                                    reason: format!("killed: {e}"),
+                                };
+                            }
                         }
                         if has_fn_log_add {
-                            let ma = Self::resolved_stack_align_checked(&rep.resolved)
-                                .map_err(|e| format!("killed by abi.stack_align invariant: {e}"))?;
+                            let ma = match Self::resolved_stack_align_checked(&rep.resolved) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return MutantOutcome::Killed {
+                                        reason: format!("killed by abi.stack_align invariant: {e}"),
+                                    };
+                                }
+                            };
                             if ma != align {
                                 if !ma.is_power_of_two() || ma < 16 {
-                                    return Err(format!(
-                                        "killed by ABI alignment invariant (align={ma})"
-                                    ));
+                                    return MutantOutcome::Killed {
+                                        reason: format!(
+                                            "killed by ABI alignment invariant (align={ma})"
+                                        ),
+                                    };
                                 }
                                 let (frag, _) = build_fn_log_add(ma, FnLogAddBug::None);
                                 for (_, vc) in frag.vcs.iter() {
@@ -1456,10 +1538,8 @@ impl GlamDb {
                             }
                         }
                         let mut vcache = (*vcache_seed).clone();
-                        let solver = glam_solver::default_tiered_solver(per_mutant_timeout);
-                        verify_vc_set(&solver, &mut vcache, &vcs)
-                            .map(|_| ())
-                            .map_err(|(n, r)| format!("killed by VC {n}: {r}"))
+                        let solver = (make_solver_clone)(per_mutant_timeout);
+                        map_verify_res(verify_vc_set_detailed(&solver, &mut vcache, &vcs), "VC")
                     }
                 }
             });
@@ -4296,6 +4376,23 @@ fn compute_mutant_qtt_cone(
             }
             parent_opt = par.parent();
         }
+        // Dual descent: when a mutant introduces/touches a schema header `D`/`S` (directly or via
+        // `LateBound`), pull in any pre-existing orphan `:ctor`/`:field` children under `cur` AND
+        // their transitive type dependencies (`R12-S5-01`)!
+        if !obj.orphan_schema_deps.is_empty() {
+            for (orphan_path, orphan_deps) in &obj.orphan_schema_deps {
+                if orphan_path == &cur || orphan_path.parent().as_ref() == Some(&cur) {
+                    if !qtt_cone.contains(orphan_path) {
+                        worklist.push(orphan_path.clone());
+                    }
+                    for dep in orphan_deps {
+                        if !qtt_cone.contains(dep) {
+                            worklist.push(dep.clone());
+                        }
+                    }
+                }
+            }
+        }
         let (if_deps, im_deps) = blast_radius(obj, &cur);
         for d in if_deps.into_iter().chain(im_deps) {
             if !qtt_cone.contains(&d) {
@@ -4545,7 +4642,7 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v8");
+    h.write_str("scoped_mutant_law_v9");
 
     // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`, `R10-S5-02`).
     h.write_digest(obj.firewall_digest);

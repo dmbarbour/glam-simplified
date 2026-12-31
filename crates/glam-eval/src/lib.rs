@@ -1660,6 +1660,7 @@ mod tests {
                     unfulfilled_abstracts: vec![],
                     slot_provenance: std::collections::BTreeMap::new(),
                     firewall_digest: glam_hash::Digest::from_bytes([0u8; 32]),
+                    orphan_schema_deps: std::collections::BTreeMap::new(),
                 };
                 let ev_cyc = ObjectEvaluator::new(
                     cyc_obj,
