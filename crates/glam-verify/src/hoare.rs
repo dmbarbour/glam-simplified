@@ -641,6 +641,7 @@ impl VerifiedFragBuilder {
             };
             self.used_params.insert(pname.clone());
             self.builder_params.insert(pname.clone());
+            self.non_sp_params.insert(pname.clone());
             self.state.set_reg(r, SymExpr::Param(pname));
         }
 
@@ -782,6 +783,14 @@ impl VerifiedFragBuilder {
             return;
         }
         let cond_val = self.state.reg(rs1);
+        // Branching on any expression mentioning `InitReg(SP)` (e.g. `beqz sp, target`)
+        // dynamically pins/correlates `InitReg(SP)` on both taken and fallthrough paths (`R9-S4-01`).
+        collect_free_params_expr(&cond_val, &mut self.non_sp_params);
+        if expr_mentions_init_sp(&cond_val)
+            || !self.sp_offset_params.is_disjoint(&self.non_sp_params)
+        {
+            self.frame_escaped = true;
+        }
         let mut taken_assumps = self.state.assumptions.clone();
         taken_assumps.push(Pred::eq(cond_val.clone(), SymExpr::Const(0)));
         self.check_label_contract("beqz", target.id, &target.contract, &taken_assumps);
@@ -841,7 +850,11 @@ impl VerifiedFragBuilder {
                 let pname = format!("label#{lseq}_havoc_x{r}");
                 self.used_params.insert(pname.clone());
                 self.builder_params.insert(pname.clone());
-                self.state.regs[r as usize] = SymExpr::Param(pname);
+                let havoc_expr = SymExpr::Param(pname);
+                // Route havoced writes through `observe_reg_write` so havoced `reg::SP`
+                // poisons `frame_escaped` and non-SP havoc params enter `non_sp_params` (`R9-S4-01`).
+                self.observe_reg_write(r, &havoc_expr);
+                self.state.regs[r as usize] = havoc_expr;
             }
         }
         self.state.regs[0] = SymExpr::Const(0);

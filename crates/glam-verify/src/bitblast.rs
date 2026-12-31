@@ -605,8 +605,8 @@ impl BitBlaster {
     ) -> Result<[i32; 64], BitBlastError> {
         match mem {
             SymMem::Store(inner, store_addr, store_val) => {
-                let sa = self.encode_expr(store_addr)?;
-                let sv = self.encode_expr(store_val)?;
+                let sa = self.encode_expr_presimplified(store_addr)?;
+                let sv = self.encode_expr_presimplified(store_val)?;
                 let eq = self.mk_bv_eq(&sa, addr)?;
                 if eq == TRUE_LIT {
                     return Ok(sv);
@@ -635,25 +635,29 @@ impl BitBlaster {
 
     fn encode_expr(&mut self, expr: &SymExpr) -> Result<[i32; 64], BitBlastError> {
         let simp = expr.simplify();
-        match &simp {
+        self.encode_expr_presimplified(&simp)
+    }
+
+    fn encode_expr_presimplified(&mut self, simp: &SymExpr) -> Result<[i32; 64], BitBlastError> {
+        match simp {
             SymExpr::Const(c) => Ok(Self::const_bv64(*c)),
             SymExpr::Sym(s) => self.get_or_alloc_sym(format!("sym:{s}")),
             SymExpr::InitReg(r) => self.get_or_alloc_sym(format!("reg:r{r}")),
             SymExpr::Param(p) => self.get_or_alloc_sym(format!("param:{p}")),
             SymExpr::PoolAddr(id) => self.get_or_alloc_sym(format!("pool:{id}")),
             SymExpr::Add(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 self.mk_bv_add(&ba, &bb)
             }
             SymExpr::Sub(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 self.mk_bv_sub(&ba, &bb)
             }
             SymExpr::And(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 let mut out = [FALSE_LIT; 64];
                 for i in 0..64 {
                     out[i] = self.mk_and(ba[i], bb[i])?;
@@ -661,8 +665,8 @@ impl BitBlaster {
                 Ok(out)
             }
             SymExpr::Or(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 let mut out = [FALSE_LIT; 64];
                 for i in 0..64 {
                     out[i] = self.mk_or(ba[i], bb[i])?;
@@ -670,8 +674,8 @@ impl BitBlaster {
                 Ok(out)
             }
             SymExpr::Xor(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 let mut out = [FALSE_LIT; 64];
                 for i in 0..64 {
                     out[i] = self.mk_xor(ba[i], bb[i])?;
@@ -679,27 +683,27 @@ impl BitBlaster {
                 Ok(out)
             }
             SymExpr::Shl(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 self.mk_bv_shl(&ba, &bb)
             }
             SymExpr::LShr(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 self.mk_bv_lshr(&ba, &bb)
             }
             SymExpr::AShr(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 self.mk_bv_ashr(&ba, &bb)
             }
             SymExpr::Mul(a, b) => {
-                let ba = self.encode_expr(a)?;
-                let bb = self.encode_expr(b)?;
+                let ba = self.encode_expr_presimplified(a)?;
+                let bb = self.encode_expr_presimplified(b)?;
                 self.mk_bv_mul(&ba, &bb)
             }
             SymExpr::Select(mem, addr) => {
-                let ba = self.encode_expr(addr)?;
+                let ba = self.encode_expr_presimplified(addr)?;
                 self.encode_select(mem, &ba)
             }
         }

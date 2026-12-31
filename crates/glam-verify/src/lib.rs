@@ -2810,4 +2810,213 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r9_s4_beqz_sp_leak_and_select_simplify_linearity() {
+        use crate::hoare::{
+            LabelContract, SymState, VerifiedFragBuilder, reg, split_typed_label_with_contract,
+        };
+        use crate::vc_sexpr::parse_vc_spec;
+        use crate::vc_value::decode_expr;
+        use glam_eval::{LabelId, Value};
+        use std::collections::BTreeMap;
+        use std::time::Instant;
+
+        let solver = BuiltInSymbolicSolver;
+
+        // ------------------------------------------------------------------
+        // R9-S4-01a: `emit_relax_beqz(reg::SP, ...)` pins concrete `InitReg(SP)`
+        // along the taken path and MUST poison `frame_escaped` so spill retention fails!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let entry = SymState::entry(vec![Pred::aligned(SymExpr::InitReg(reg::SP), 16)]);
+            let mut b = VerifiedFragBuilder::new(entry);
+            b.emit_addi(reg::SP, reg::SP, -2048); // SP = InitReg(SP) - 0x800
+
+            let sp_pinned = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(2048));
+            let mut pinned_regs = BTreeMap::new();
+            pinned_regs.insert(reg::SP, sp_pinned.clone());
+            pinned_regs.insert(reg::S0, SymExpr::InitReg(reg::S0));
+            let (ref_pinned, def_pinned) = split_typed_label_with_contract(
+                LabelId::new(901, 1),
+                LabelContract {
+                    expected_regs: pinned_regs,
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::aligned(sp_pinned, 16)],
+                },
+            );
+            b.emit_relax_beqz(reg::SP, &ref_pinned);
+            b.emit_ret();
+
+            b.define_label(def_pinned);
+            b.emit_addi(reg::SP, reg::SP, 2032); // SP = InitReg(SP) - 16 == 0x7f0!
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_opaque_call_arity("fn_clobber_0x7f0", 16, 0);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R9-S4-01a: emit_relax_beqz(SP, ...) pins InitReg(SP) and MUST poison frame_escaped"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S4-01b: `define_label` omitting `reg::SP` (havocing SP) MUST poison `frame_escaped`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let entry = SymState::entry(vec![Pred::aligned(SymExpr::InitReg(reg::SP), 16)]);
+            let mut b = VerifiedFragBuilder::new(entry);
+            let (lref, ldef) = split_typed_label_with_contract(
+                LabelId::new(902, 1),
+                LabelContract {
+                    expected_regs: BTreeMap::new(), // omits SP!
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![],
+                },
+            );
+            b.emit_relax_j(&lref);
+            b.define_label(ldef);
+            // Suppose subsequent label restores SP = InitReg(SP) - 16 via contract:
+            let sp16 = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(16));
+            let mut r2 = BTreeMap::new();
+            r2.insert(reg::SP, sp16.clone());
+            r2.insert(reg::S0, SymExpr::InitReg(reg::S0));
+            let (lref2, ldef2) = split_typed_label_with_contract(
+                LabelId::new(902, 2),
+                LabelContract {
+                    expected_regs: r2,
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::aligned(sp16, 16)],
+                },
+            );
+            b.emit_relax_j(&lref2);
+            b.define_label(ldef2);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_opaque_call_arity("fn_after_havoc_sp", 16, 0);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R9-S4-01b: havocing reg::SP at define_label MUST poison frame_escaped"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S4-02a: 40-deep nested `Select(Store(m, a, v), ...)` in `SymExpr::simplify()`
+        // MUST run in linear time (`O(k)`), not `O(3^k)`!
+        // ------------------------------------------------------------------
+        {
+            let m = SymMem::Store(
+                Box::new(SymMem::Init("m".into())),
+                Box::new(SymExpr::Sym("a".into())),
+                Box::new(SymExpr::Sym("v".into())),
+            );
+            let mut e = SymExpr::Sym("x".into());
+            for _ in 0..40 {
+                e = SymExpr::Select(Box::new(m.clone()), Box::new(e));
+            }
+            let t0 = Instant::now();
+            let s = e.simplify();
+            assert!(
+                t0.elapsed().as_millis() < 250,
+                "R9-S4-02a: 40-deep Select::simplify took {:?} (expected linear < 250ms)",
+                t0.elapsed()
+            );
+            // Verify McCarthy read-over-write still reduces exact-match & disjoint-offset selects!
+            let m2 = SymMem::Store(
+                Box::new(SymMem::Store(
+                    Box::new(SymMem::Init("m".into())),
+                    Box::new(SymExpr::bv_add(SymExpr::Sym("p".into()), SymExpr::Const(8))),
+                    Box::new(SymExpr::Const(77)),
+                )),
+                Box::new(SymExpr::bv_add(
+                    SymExpr::Sym("p".into()),
+                    SymExpr::Const(16),
+                )),
+                Box::new(SymExpr::Const(88)),
+            );
+            assert_eq!(
+                SymExpr::select(
+                    m2.clone(),
+                    SymExpr::bv_add(SymExpr::Sym("p".into()), SymExpr::Const(8))
+                ),
+                SymExpr::Const(77)
+            );
+            assert_eq!(
+                SymExpr::select(
+                    m2,
+                    SymExpr::bv_add(SymExpr::Sym("p".into()), SymExpr::Const(16))
+                ),
+                SymExpr::Const(88)
+            );
+            // Verify nested Select equality also still simplifies!
+            let m3 = SymMem::Store(
+                Box::new(SymMem::Init("m".into())),
+                Box::new(SymExpr::bv_add(s.clone(), SymExpr::Const(8))),
+                Box::new(SymExpr::Const(99)),
+            );
+            assert_eq!(
+                SymExpr::select(m3, SymExpr::bv_add(s, SymExpr::Const(8))),
+                SymExpr::Const(99)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S4-02b: `vc_sexpr::parse_vc_spec` pointer-chase chain `(sd a0 a1 0)` + 30x `(ld t0 t0 0)`
+        // MUST finish linearly (< 250ms)!
+        // ------------------------------------------------------------------
+        {
+            let mut src = String::from("(hoare-prog \"chase\" (ops (sd a0 a1 0)");
+            for _ in 0..30 {
+                src.push_str(" (ld t0 t0 0)");
+            }
+            src.push_str("))");
+            let t0 = Instant::now();
+            let vcs = parse_vc_spec(&src).expect("valid hoare-prog");
+            assert_eq!(vcs.len(), 31);
+            assert!(
+                t0.elapsed().as_millis() < 250,
+                "R9-S4-02b: 30-step pointer-chase parse_vc_spec took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S4-02c: `vc_value::decode_expr` on 30-deep `Select(Store(...), ...)`
+        // MUST finish linearly (< 250ms)!
+        // ------------------------------------------------------------------
+        {
+            let m = Value::data(
+                "Mem",
+                1,
+                vec![
+                    Value::data("Mem", 0, vec![Value::str("m")]),
+                    Value::data("Expr", 10, vec![Value::str("a")]),
+                    Value::data("Expr", 10, vec![Value::str("v")]),
+                ],
+            );
+            let mut e = Value::data("Expr", 10, vec![Value::str("x")]);
+            for _ in 0..30 {
+                e = Value::data("Expr", 7, vec![m.clone(), e]);
+            }
+            let t0 = Instant::now();
+            let decoded = decode_expr(&e).expect("valid Select chain");
+            assert!(matches!(decoded, SymExpr::Select(_, _)));
+            assert!(
+                t0.elapsed().as_millis() < 250,
+                "R9-S4-02c: 30-deep decode_expr took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }
