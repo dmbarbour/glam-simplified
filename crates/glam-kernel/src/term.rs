@@ -20,7 +20,7 @@ pub struct MatchArm {
 ///
 /// Local variable names are absent from the kernel AST so alpha-equivalent
 /// terms hash identically.
-#[derive(Debug, Eq)]
+#[derive(Eq)]
 pub enum Term {
     Type(u32),
     Prop,
@@ -200,12 +200,96 @@ fn transform_iter(
     vals.pop().unwrap()
 }
 
-fn push_children<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
+pub(crate) fn push_children<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
     out.clear();
     let _ = t.try_visit_children(&mut |_, c| {
         out.push(c);
         Ok::<(), ()>(())
     });
+}
+
+impl core::fmt::Debug for Term {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use Term::*;
+        const MAX_DBG_NODES: usize = 4_096;
+        enum Dbg<'a> {
+            T(&'a Term),
+            Lit(&'static str),
+        }
+        let mut stack = vec![Dbg::T(self)];
+        let mut ch = Vec::new();
+        let mut budget = MAX_DBG_NODES;
+        while let Some(item) = stack.pop() {
+            match item {
+                Dbg::Lit(s) => f.write_str(s)?,
+                Dbg::T(_) if budget == 0 => f.write_str("...")?,
+                Dbg::T(t) => {
+                    budget -= 1;
+                    match t {
+                        Type(u) => write!(f, "Type({u})")?,
+                        Prop => f.write_str("Prop")?,
+                        Var(i) => write!(f, "Var({i})")?,
+                        Global(s) => write!(f, "Global({s:?})")?,
+                        UnitTy => f.write_str("UnitTy")?,
+                        UnitVal => f.write_str("UnitVal")?,
+                        BoolTy => f.write_str("BoolTy")?,
+                        BoolVal(b) => write!(f, "BoolVal({b})")?,
+                        IntTy(k) => write!(f, "IntTy({k:?})")?,
+                        IntVal(k, v) => write!(f, "IntVal({k:?}, {v})")?,
+                        StrTy => f.write_str("StrTy")?,
+                        StrVal(s) => write!(f, "StrVal({s:?})")?,
+                        BytesTy => f.write_str("BytesTy")?,
+                        BytesVal(b) => write!(f, "BytesVal({}B)", b.len())?,
+                        other => {
+                            match other {
+                                Pi { mult: m, .. } => write!(f, "Pi({m:?}, ")?,
+                                Lam { mult: m, .. } => write!(f, "Lam({m:?}, ")?,
+                                App { .. } => f.write_str("App(")?,
+                                Let { mult: m, .. } => write!(f, "Let({m:?}, ")?,
+                                Sigma { fst_mult: m, .. } => write!(f, "Sigma({m:?}, ")?,
+                                Pair { fst_mult: m, .. } => write!(f, "Pair({m:?}, ")?,
+                                LetPair { .. } => f.write_str("LetPair(")?,
+                                If { .. } => f.write_str("If(")?,
+                                PrimOp { op, .. } => write!(f, "PrimOp({op:?}, ")?,
+                                RecordTy(_) => f.write_str("RecordTy(")?,
+                                RecordVal(_) => f.write_str("RecordVal(")?,
+                                Proj { field, .. } => write!(f, "Proj({field:?}, ")?,
+                                ArrayTy { .. } => f.write_str("ArrayTy(")?,
+                                LazyTy(_) => f.write_str("LazyTy(")?,
+                                LazyVal(_) => f.write_str("LazyVal(")?,
+                                Force(_) => f.write_str("Force(")?,
+                                IsFlat(_) => f.write_str("IsFlat(")?,
+                                FlatProof(_) => f.write_str("FlatProof(")?,
+                                DataTy { name, .. } => write!(f, "DataTy({name:?}, ")?,
+                                Ctor {
+                                    data_name,
+                                    ctor_idx,
+                                    ..
+                                } => write!(f, "Ctor({data_name:?}#{ctor_idx}, ")?,
+                                Match { .. } => f.write_str("Match(")?,
+                                Rec { mult: m, .. } => write!(f, "Rec({m:?}, ")?,
+                                Eq { .. } => f.write_str("Eq(")?,
+                                Refl { .. } => f.write_str("Refl(")?,
+                                BorrowTy(_) => f.write_str("BorrowTy(")?,
+                                Borrow { .. } => f.write_str("Borrow(")?,
+                                TryAlt { .. } => f.write_str("TryAlt(")?,
+                                _ => unreachable!(),
+                            }
+                            stack.push(Dbg::Lit(")"));
+                            push_children(other, &mut ch);
+                            for (i, c) in ch.drain(..).enumerate().rev() {
+                                stack.push(Dbg::T(c));
+                                if i > 0 {
+                                    stack.push(Dbg::Lit(", "));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl PartialEq for Term {
@@ -606,7 +690,7 @@ impl Term {
     }
 
     /// Returns `true` iff `self` and `other` have identical head variant, scalars, and child arities.
-    fn same_shallow(&self, other: &Self) -> bool {
+    pub(crate) fn same_shallow(&self, other: &Self) -> bool {
         use Term::*;
         if core::mem::discriminant(self) != core::mem::discriminant(other) {
             return false;
