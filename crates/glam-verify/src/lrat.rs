@@ -246,11 +246,18 @@ pub struct LratCheckStats {
     pub deletions: usize,
 }
 
-/// Generation-stamped partial Boolean assignment (`O(1)` reset per check).
+/// Maximum cumulative literal inspections allowed during one `verify_lrat` call (`R13-S4-01`).
+/// Prevents superlinear/cubic CPU DoS on adversarial untrusted LRAT proofs while giving
+/// ~50x headroom for legitimate multi-megabyte bit-blasted CaDiCaL refutations.
+const MAX_LRAT_WORK_STEPS: usize = 50_000_000;
+
+/// Generation-stamped partial Boolean assignment (`O(1)` reset per check, `O(delta)` rollback).
 struct StampAssign {
     /// For each 1-indexed variable `v`: `(generation, assigned_true)`.
     marks: Vec<(u64, bool)>,
     gen_id: u64,
+    /// Variables assigned in the current generation, enabling `O(delta)` RAT group rollback (`R13-S4-01`).
+    trail: Vec<usize>,
 }
 
 impl StampAssign {
@@ -258,6 +265,7 @@ impl StampAssign {
         Self {
             marks: vec![(0, false); num_vars + 1],
             gen_id: 0,
+            trail: Vec::new(),
         }
     }
 
@@ -269,6 +277,20 @@ impl StampAssign {
 
     fn next_gen(&mut self) {
         self.gen_id += 1;
+        self.trail.clear();
+    }
+
+    #[inline]
+    fn checkpoint(&self) -> usize {
+        self.trail.len()
+    }
+
+    #[inline]
+    fn rollback(&mut self, cp: usize) {
+        while self.trail.len() > cp {
+            let v = self.trail.pop().unwrap();
+            self.marks[v].0 = 0;
+        }
     }
 
     /// Returns `Some(true)` if `lit` is satisfied, `Some(false)` if falsified, `None` if unassigned.
@@ -296,22 +318,40 @@ impl StampAssign {
             return cur == want;
         }
         self.marks[v] = (self.gen_id, want);
+        self.trail.push(v);
         true
     }
 }
 
-/// Fast `O(1)` dense clause database with compact active-index tracking and sparse fallback.
+/// Deduplicate repeated literals in a clause while preserving `lits[0]` (the RAT pivot) first (`R13-S4-01`).
+fn dedup_clause_lits(lits: &[i32]) -> Vec<i32> {
+    if lits.len() <= 1 {
+        return lits.to_vec();
+    }
+    let mut seen: HashSet<i32> = HashSet::with_capacity(lits.len());
+    let mut out = Vec::with_capacity(lits.len());
+    for &l in lits {
+        if seen.insert(l) {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// Fast `O(1)` dense clause database with compact active-index tracking, lazy literal
+/// occurrence lists for `O(occ)` RAT completeness checks, and sparse fallback.
 ///
 /// Guarantees:
 /// - `dense` and `sparse` are strictly disjoint (`R2-S4-05`).
 /// - Sparse->dense migration probes only the smaller of `new_len - old_len` and `sparse.len()`,
 ///   keeping worst-case migration strictly `O(N)` (`R3-S4-05`).
-/// - `active_dense` + swap-remove back-indices keep `insert`, `remove`, and `iter_active`
-///   strictly `O(active clauses)` with zero empty-slot scanning on RAT steps (`R3-S4-05`).
+/// - `lit_occ` indexes active clause IDs per literal (lazy-pruned on RAT steps) so RAT
+///   completeness checks never scan unrelated active clauses (`R13-S4-01`).
 struct ClauseDb {
     dense: Vec<Option<(Vec<i32>, usize)>>,
     active_dense: Vec<usize>,
     sparse: HashMap<u64, Vec<i32>>,
+    lit_occ: HashMap<i32, Vec<u64>>,
 }
 
 const DENSE_LIMIT: u64 = 2_000_000;
@@ -322,6 +362,37 @@ impl ClauseDb {
             dense: Vec::with_capacity(cap.min(DENSE_LIMIT as usize)),
             active_dense: Vec::with_capacity(cap.min(DENSE_LIMIT as usize)),
             sparse: HashMap::new(),
+            lit_occ: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn contains_raw(
+        dense: &[Option<(Vec<i32>, usize)>],
+        sparse: &HashMap<u64, Vec<i32>>,
+        id: u64,
+    ) -> bool {
+        if let Ok(idx) = usize::try_from(id)
+            && idx < dense.len()
+        {
+            dense[idx].is_some()
+        } else {
+            sparse.contains_key(&id)
+        }
+    }
+
+    #[inline]
+    fn get_raw<'a>(
+        dense: &'a [Option<(Vec<i32>, usize)>],
+        sparse: &'a HashMap<u64, Vec<i32>>,
+        id: u64,
+    ) -> Option<&'a [i32]> {
+        if let Ok(idx) = usize::try_from(id)
+            && idx < dense.len()
+        {
+            dense[idx].as_ref().map(|(cl, _)| cl.as_slice())
+        } else {
+            sparse.get(&id).map(Vec::as_slice)
         }
     }
 
@@ -334,20 +405,12 @@ impl ClauseDb {
 
     #[inline]
     fn contains(&self, id: u64) -> bool {
-        if let Some(idx) = self.dense_idx(id) {
-            self.dense[idx].is_some()
-        } else {
-            self.sparse.contains_key(&id)
-        }
+        Self::contains_raw(&self.dense, &self.sparse, id)
     }
 
     #[inline]
     fn get(&self, id: u64) -> Option<&[i32]> {
-        if let Some(idx) = self.dense_idx(id) {
-            self.dense[idx].as_ref().map(|(cl, _)| cl.as_slice())
-        } else {
-            self.sparse.get(&id).map(Vec::as_slice)
-        }
+        Self::get_raw(&self.dense, &self.sparse, id)
     }
 
     #[inline]
@@ -363,6 +426,9 @@ impl ClauseDb {
 
     #[inline]
     fn insert(&mut self, id: u64, cl: Vec<i32>) {
+        for &lit in &cl {
+            self.lit_occ.entry(lit).or_default().push(id);
+        }
         // Always route in-bounds IDs (`idx < self.dense.len()`) into `dense` (zero allocation,
         // preserving strict dense/sparse disjointness after deletions, `R4-S4-03`), while bounding
         // new `dense` growth by `2 * active_dense.len() + 4096` (`R3-S4-05`).
@@ -424,16 +490,17 @@ impl ClauseDb {
             self.sparse.remove(&id);
         }
     }
+}
 
-    fn iter_active(&self) -> impl Iterator<Item = (u64, &[i32])> {
-        let d = self.active_dense.iter().filter_map(|&idx| {
-            self.dense[idx]
-                .as_ref()
-                .map(|(cl, _)| (idx as u64, cl.as_slice()))
-        });
-        let s = self.sparse.iter().map(|(&id, cl)| (id, cl.as_slice()));
-        d.chain(s)
+#[inline]
+fn charge_lrat_work(budget: &mut usize, steps: usize, step_id: u64) -> Result<(), String> {
+    if steps > *budget {
+        return Err(format!(
+            "LRAT clause {step_id}: verification exceeded work step limit ({MAX_LRAT_WORK_STEPS})"
+        ));
     }
+    *budget -= steps;
+    Ok(())
 }
 
 /// Independently verify an LRAT refutation proof against `formula`.
@@ -457,10 +524,12 @@ pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckS
         if cl.is_empty() {
             has_input_empty = true;
         }
-        db.insert(cid, cl.clone());
+        db.insert(cid, dedup_clause_lits(cl));
     }
 
     let mut assign = StampAssign::new(formula.num_vars as usize);
+    let mut work_budget = MAX_LRAT_WORK_STEPS;
+    let mut seen_hints: HashSet<u64> = HashSet::new();
     let mut stats = LratCheckStats {
         steps_checked: 0,
         rup_steps: 0,
@@ -503,7 +572,7 @@ pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckS
                     None => hints.as_slice(),
                 };
 
-                // Check RUP under `¬C`.
+                // Check RUP under `¬C` (keeping the resulting `¬C + rup_hints` trail intact for RAT fallback).
                 assign.next_gen();
                 let mut tautology = false;
                 for &lit in lits {
@@ -517,31 +586,47 @@ pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckS
                 let rup_ok = if tautology {
                     true
                 } else {
-                    replay_rup_hints(&db, &mut assign, rup_hints, *id)?
+                    replay_rup_hints(
+                        &db,
+                        &mut assign,
+                        rup_hints,
+                        *id,
+                        &mut seen_hints,
+                        &mut work_budget,
+                    )?
                 };
 
                 if rup_ok {
                     stats.rup_steps += 1;
                 } else if let Some(neg_start) = first_neg {
-                    // RAT verification on pivot `p = lits[0]`.
+                    // RAT verification on pivot `p = lits[0]`, reusing the already-computed `¬C + rup_hints` trail!
                     let Some(&pivot) = lits.first() else {
                         return Err(format!("clause {id}: empty clause cannot use RAT hints"));
                     };
                     verify_rat_groups(
-                        &db,
+                        &mut db,
                         &mut assign,
-                        lits,
-                        rup_hints,
                         &hints[neg_start..],
                         pivot,
                         *id,
+                        &mut seen_hints,
+                        &mut work_budget,
                     )?;
                     stats.rat_steps += 1;
                 } else if let Some(&pivot) = lits.first() {
                     // Pure-literal / all-blocked RAT step with zero negative hints (`R2-S4-Low2`).
-                    verify_rat_groups(&db, &mut assign, lits, rup_hints, &[], pivot, *id).map_err(
-                        |e| format!("LRAT clause {id}: RUP failed and RAT fallback failed ({e})"),
-                    )?;
+                    verify_rat_groups(
+                        &mut db,
+                        &mut assign,
+                        &[],
+                        pivot,
+                        *id,
+                        &mut seen_hints,
+                        &mut work_budget,
+                    )
+                    .map_err(|e| {
+                        format!("LRAT clause {id}: RUP failed and RAT fallback failed ({e})")
+                    })?;
                     stats.rat_steps += 1;
                 } else {
                     return Err(format!(
@@ -554,7 +639,7 @@ pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckS
                     db.insert(*id, Vec::new());
                     break;
                 }
-                db.insert(*id, lits.clone());
+                db.insert(*id, dedup_clause_lits(lits));
             }
         }
     }
@@ -568,12 +653,17 @@ pub fn verify_lrat(formula: &CnfFormula, proof: &LratProof) -> Result<LratCheckS
 /// Replay positive RUP hint IDs under `assign`.
 /// Returns `Ok(true)` if a conflict was reached, `Ok(false)` if propagation finished
 /// without conflict (allowing RAT fallback), or `Err` if a hint clause was missing or non-unit.
+/// Deduplicates repeated hints within a single call (monotone UP makes re-visiting any satisfied
+/// or already-propagated clause a guaranteed no-op) and charges literal scans against `work_budget` (`R13-S4-01`).
 fn replay_rup_hints(
     db: &ClauseDb,
     assign: &mut StampAssign,
     hints: &[i64],
     step_id: u64,
+    seen_hints: &mut HashSet<u64>,
+    work_budget: &mut usize,
 ) -> Result<bool, String> {
+    seen_hints.clear();
     for &h in hints {
         if h <= 0 {
             return Err(format!(
@@ -581,9 +671,14 @@ fn replay_rup_hints(
             ));
         }
         let cid = h as u64;
+        if !seen_hints.insert(cid) {
+            charge_lrat_work(work_budget, 1, step_id)?;
+            continue;
+        }
         let cl = db.get(cid).ok_or_else(|| {
             format!("LRAT clause {step_id}: references missing/deleted hint {cid}")
         })?;
+        charge_lrat_work(work_budget, cl.len().max(1), step_id)?;
         let mut unassigned_lit: Option<i32> = None;
         let mut unassigned_count = 0usize;
         let mut satisfied = false;
@@ -631,14 +726,19 @@ fn replay_rup_hints(
 }
 
 /// Verify RAT proof groups `[-rid_1, h..., -rid_2, h...]` on pivot `pivot = lits[0]`.
+///
+/// Precondition: `assign` ALREADY holds the monotone `¬C + rup_hints` base trail!
+/// Each unique `-rid` extends the base trail by `¬(rcl \ {-pivot})`, replays ONLY `sub_hints`,
+/// and rolls back to `base_cp` in `O(delta)` — eliminating `O(M*R*K)` re-propagation (`R13-S4-01`).
+/// Completeness then scans ONLY lazy-pruned `db.lit_occ[-pivot]` instead of all active clauses.
 fn verify_rat_groups(
-    db: &ClauseDb,
+    db: &mut ClauseDb,
     assign: &mut StampAssign,
-    lits: &[i32],
-    rup_hints: &[i64],
     rat_tail: &[i64],
     pivot: i32,
     step_id: u64,
+    seen_hints: &mut HashSet<u64>,
+    work_budget: &mut usize,
 ) -> Result<(), String> {
     // Parse `-rid` groups.
     let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
@@ -654,47 +754,40 @@ fn verify_rat_groups(
         }
     }
 
-    // Collect every active clause containing `-pivot` that is NOT already blocked under `¬C + rup`.
     let neg_pivot = -pivot;
+    let base_cp = assign.checkpoint();
     let mut covered: HashSet<u64> = HashSet::with_capacity(groups.len());
 
-    // Verify each declared RAT resolution candidate.
+    // Verify each unique declared RAT resolution candidate against the `¬C + rup_hints` base trail.
     for (rid, sub_hints) in &groups {
         let Some(rcl) = db.get(*rid) else {
             return Err(format!(
                 "LRAT clause {step_id}: RAT hint references missing clause {rid}"
             ));
         };
+        if !covered.insert(*rid) {
+            charge_lrat_work(work_budget, 1, step_id)?;
+            continue;
+        }
+        charge_lrat_work(work_budget, rcl.len().max(1), step_id)?;
         if !rcl.contains(&neg_pivot) {
             return Err(format!(
                 "LRAT clause {step_id}: RAT clause {rid} does not contain negated pivot {neg_pivot}"
             ));
         }
-        covered.insert(*rid);
 
-        // Fresh assignment: `¬C`, then `¬(rcl \ {-pivot})`, then `rup_hints`, then `sub_hints`.
-        assign.next_gen();
+        // Extend `¬C + rup_hints` with `¬(rcl \ {-pivot})`, then replay `sub_hints`.
         let mut conflict = false;
-        for &l in lits {
-            if !assign.set_true(-l) {
+        for &l in rcl {
+            if l != neg_pivot && !assign.set_true(-l) {
                 conflict = true;
                 break;
             }
         }
-        if !conflict {
-            for &l in rcl {
-                if l != neg_pivot && !assign.set_true(-l) {
-                    conflict = true;
-                    break;
-                }
-            }
-        }
-        if !conflict && replay_rup_hints(db, assign, rup_hints, step_id)? {
+        if !conflict && replay_rup_hints(db, assign, sub_hints, step_id, seen_hints, work_budget)? {
             conflict = true;
         }
-        if !conflict && replay_rup_hints(db, assign, sub_hints, step_id)? {
-            conflict = true;
-        }
+        assign.rollback(base_cp);
         if !conflict {
             return Err(format!(
                 "LRAT clause {step_id}: RAT resolvent against clause {rid} did not reach conflict"
@@ -702,25 +795,27 @@ fn verify_rat_groups(
         }
     }
 
-    // Completeness check: every active clause containing `-pivot` must either be in `covered`
-    // or already trivially blocked (contain some literal `q != -pivot` whose negation is in `C`
-    // or derived by `rup_hints`).
-    assign.next_gen();
-    for &l in lits {
-        let _ = assign.set_true(-l);
-    }
-    let _ = replay_rup_hints(db, assign, rup_hints, step_id)?;
-    for (cid, cl) in db.iter_active() {
-        if covered.contains(&cid) || !cl.contains(&neg_pivot) {
-            continue;
-        }
-        let blocked = cl
-            .iter()
-            .any(|&l| l != neg_pivot && assign.eval(l) == Some(true));
-        if !blocked {
-            return Err(format!(
-                "LRAT clause {step_id}: RAT step omitted active clause {cid} containing {neg_pivot}"
-            ));
+    // Completeness check: `assign` is ALREADY back at `¬C + rup_hints`!
+    // Scan ONLY active clauses containing `neg_pivot` via lazy-pruned `db.lit_occ`.
+    let (dense, sparse, lit_occ) = (&db.dense, &db.sparse, &mut db.lit_occ);
+    if let Some(occ) = lit_occ.get_mut(&neg_pivot) {
+        occ.retain(|&cid| ClauseDb::contains_raw(dense, sparse, cid));
+        for &cid in occ.iter() {
+            charge_lrat_work(work_budget, 1, step_id)?;
+            if covered.contains(&cid) {
+                continue;
+            }
+            if let Some(cl) = ClauseDb::get_raw(dense, sparse, cid) {
+                charge_lrat_work(work_budget, cl.len().max(1), step_id)?;
+                let blocked = cl
+                    .iter()
+                    .any(|&l| l != neg_pivot && assign.eval(l) == Some(true));
+                if !blocked {
+                    return Err(format!(
+                        "LRAT clause {step_id}: RAT step omitted active clause {cid} containing {neg_pivot}"
+                    ));
+                }
+            }
         }
     }
 

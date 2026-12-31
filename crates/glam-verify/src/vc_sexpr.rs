@@ -27,6 +27,19 @@ use crate::vc::{Pred, SymExpr, SymMem, VCSet, VerificationCondition};
 
 /// Maximum recursive nesting depth in `vc_sexpr` forms, predicates, and expressions (`R3-S4-07`).
 const MAX_SEXPR_DEPTH: usize = 256;
+/// Cumulative AST node budget across symbolic state, assumptions, and emitted VCs (`R10-S4-02`, `R13-S4-03`).
+const MAX_HOARE_PROG_NODES: usize = 65_536;
+
+#[inline]
+fn charge_spec_nodes(total: &mut usize, n: usize, label: &str) -> Result<(), String> {
+    *total = total.saturating_add(n);
+    if *total > MAX_HOARE_PROG_NODES {
+        return Err(format!(
+            "{label} exceeded symbolic AST node limit ({MAX_HOARE_PROG_NODES})"
+        ));
+    }
+    Ok(())
+}
 
 /// Parse one or more declarative S-expr VCs / Hoare programs into a `VCSet`.
 pub fn parse_vc_spec(src: &str) -> Result<VCSet, String> {
@@ -75,6 +88,8 @@ fn parse_single_vc(args: &[Sexpr], depth: usize) -> Result<VerificationCondition
     let name = str_or_atom(&args[0], "vc name")?;
     let mut assumptions = Vec::new();
     let mut goal: Option<Pred> = None;
+    let mut total_nodes = 0usize;
+    let label = format!("vc '{name}'");
     for item in &args[1..] {
         let Sexpr::List(parts) = item else {
             return Err("`vc` body expects `(assume ...)` and `(goal ...)`".into());
@@ -82,7 +97,7 @@ fn parse_single_vc(args: &[Sexpr], depth: usize) -> Result<VerificationCondition
         match atom_of(parts.first(), "vc clause")? {
             "assume" => {
                 for p in &parts[1..] {
-                    assumptions.push(parse_pred(p, None, depth + 1)?);
+                    assumptions.push(parse_pred(p, None, depth + 1, &mut total_nodes, &label)?);
                 }
             }
             "goal" => {
@@ -92,7 +107,13 @@ fn parse_single_vc(args: &[Sexpr], depth: usize) -> Result<VerificationCondition
                 if goal.is_some() {
                     return Err(format!("duplicate `(goal ...)` clause in vc '{name}'"));
                 }
-                goal = Some(parse_pred(&parts[1], None, depth + 1)?);
+                goal = Some(parse_pred(
+                    &parts[1],
+                    None,
+                    depth + 1,
+                    &mut total_nodes,
+                    &label,
+                )?);
             }
             other => return Err(format!("unknown `vc` clause '{other}'")),
         }
@@ -106,7 +127,7 @@ fn parse_single_vc(args: &[Sexpr], depth: usize) -> Result<VerificationCondition
 /// in `32..=47` (`rsp=36`, disjoint from RV64 `sp=2` and x86 `rdx=34`).
 /// Memory uses McCarthy functional `SymMem` (`Store`/`Select`) for sound aliasing semantics.
 struct ProgState {
-    regs: BTreeMap<u8, SymExpr>,
+    regs: BTreeMap<u8, (SymExpr, usize)>,
     mem: SymMem,
 }
 
@@ -122,14 +143,37 @@ impl ProgState {
         if r == 0 {
             return SymExpr::Const(0);
         }
-        self.regs.get(&r).cloned().unwrap_or(SymExpr::InitReg(r))
+        self.regs
+            .get(&r)
+            .map(|(e, _)| e.clone())
+            .unwrap_or(SymExpr::InitReg(r))
     }
 
-    fn set_reg(&mut self, r: u8, v: SymExpr) {
+    /// Charge the cached node weight BEFORE cloning `regs[r]` (`R13-S4-03`).
+    fn get_reg_metered(
+        &self,
+        r: u8,
+        total_nodes: &mut usize,
+        label: &str,
+    ) -> Result<SymExpr, String> {
+        if r == 0 {
+            charge_spec_nodes(total_nodes, 1, label)?;
+            return Ok(SymExpr::Const(0));
+        }
+        if let Some((e, cost)) = self.regs.get(&r) {
+            charge_spec_nodes(total_nodes, *cost, label)?;
+            Ok(e.clone())
+        } else {
+            charge_spec_nodes(total_nodes, 1, label)?;
+            Ok(SymExpr::InitReg(r))
+        }
+    }
+
+    fn set_reg(&mut self, r: u8, v: SymExpr, cost: usize) {
         if r == 0 {
             return;
         }
-        self.regs.insert(r, v);
+        self.regs.insert(r, (v, cost.max(1)));
     }
 }
 
@@ -160,6 +204,10 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
     let mut ops_list: Vec<&Sexpr> = Vec::new();
     let mut post_list: Vec<&Sexpr> = Vec::new();
 
+    let mut total_nodes: usize = 0;
+    let mut assumptions_nodes: usize = 0;
+    let label = format!("hoare-prog '{prog_name}'");
+
     for clause in &args[1..] {
         let Sexpr::List(parts) = clause else {
             return Err("`hoare-prog` clause must be a list".into());
@@ -178,12 +226,19 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                     if valid { Pred::True } else { Pred::False },
                 ));
                 // Default entry SP alignment assumption (reg 2 = RV64 sp / reg 36 = x86 rsp, disjoint from rdx=34).
-                assumptions.push(Pred::aligned(SymExpr::InitReg(2), a));
-                assumptions.push(Pred::aligned(SymExpr::InitReg(36), a));
+                let p1 = Pred::aligned(SymExpr::InitReg(2), a);
+                let p2 = Pred::aligned(SymExpr::InitReg(36), a);
+                assumptions_nodes = assumptions_nodes.saturating_add(4);
+                charge_spec_nodes(&mut total_nodes, 4, &label)?;
+                assumptions.push(p1);
+                assumptions.push(p2);
             }
             "pre" => {
                 for p in &parts[1..] {
-                    assumptions.push(parse_pred(p, None, depth + 1)?);
+                    let pred = parse_pred(p, None, depth + 1, &mut total_nodes, &label)?;
+                    let pn = crate::vc::pred_node_count_capped(&pred, MAX_HOARE_PROG_NODES);
+                    assumptions_nodes = assumptions_nodes.saturating_add(pn);
+                    assumptions.push(pred);
                 }
             }
             "ops" => {
@@ -194,25 +249,6 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
             }
             other => return Err(format!("unknown `hoare-prog` clause '{other}'")),
         }
-    }
-
-    /// Cumulative AST node budget across symbolic state, assumptions, and emitted VCs (`R10-S4-02`).
-    const MAX_HOARE_PROG_NODES: usize = 65_536;
-    let mut total_nodes: usize = 0;
-    let mut assumptions_nodes: usize = 0;
-    let mut charge_nodes = |n: usize| -> Result<(), String> {
-        total_nodes = total_nodes.saturating_add(n);
-        if total_nodes > MAX_HOARE_PROG_NODES {
-            return Err(format!(
-                "hoare-prog '{prog_name}' exceeded symbolic AST node limit ({MAX_HOARE_PROG_NODES})"
-            ));
-        }
-        Ok(())
-    };
-    for p in &assumptions {
-        let pn = crate::vc::pred_node_count_capped(p, MAX_HOARE_PROG_NODES);
-        assumptions_nodes = assumptions_nodes.saturating_add(pn);
-        charge_nodes(pn)?;
     }
 
     let mut st = ProgState::new();
@@ -235,11 +271,9 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 } else {
                     SymExpr::bv_sub(base, SymExpr::Const(imm.unsigned_abs()))
                 };
-                charge_nodes(crate::vc::expr_node_count_capped(
-                    &val,
-                    MAX_HOARE_PROG_NODES,
-                ))?;
-                st.set_reg(rd, val);
+                let cost = crate::vc::expr_node_count_capped(&val, MAX_HOARE_PROG_NODES);
+                charge_spec_nodes(&mut total_nodes, cost, &label)?;
+                st.set_reg(rd, val, cost);
             }
             "add" => {
                 expect_arity(mnem, parts, 3)?;
@@ -247,8 +281,9 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rs1 = parse_reg(&parts[2])?;
                 let rs2 = parse_reg(&parts[3])?;
                 let v = SymExpr::bv_add(st.get_reg(rs1), st.get_reg(rs2));
-                charge_nodes(crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES))?;
-                st.set_reg(rd, v);
+                let cost = crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES);
+                charge_spec_nodes(&mut total_nodes, cost, &label)?;
+                st.set_reg(rd, v, cost);
             }
             "sub" => {
                 expect_arity(mnem, parts, 3)?;
@@ -256,30 +291,32 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rs1 = parse_reg(&parts[2])?;
                 let rs2 = parse_reg(&parts[3])?;
                 let v = SymExpr::bv_sub(st.get_reg(rs1), st.get_reg(rs2));
-                charge_nodes(crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES))?;
-                st.set_reg(rd, v);
+                let cost = crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES);
+                charge_spec_nodes(&mut total_nodes, cost, &label)?;
+                st.set_reg(rd, v, cost);
             }
             "mv" => {
                 expect_arity(mnem, parts, 2)?;
                 let rd = parse_reg(&parts[1])?;
                 let rs = parse_reg(&parts[2])?;
                 let v = st.get_reg(rs);
-                charge_nodes(crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES))?;
-                st.set_reg(rd, v);
+                let cost = crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES);
+                charge_spec_nodes(&mut total_nodes, cost, &label)?;
+                st.set_reg(rd, v, cost);
             }
             "mov64" => {
                 expect_arity(mnem, parts, 2)?;
                 let rd = parse_reg(&parts[1])?;
                 let imm = parse_u64_sexpr(&parts[2])?;
-                charge_nodes(1)?;
-                st.set_reg(rd, SymExpr::Const(imm));
+                charge_spec_nodes(&mut total_nodes, 1, &label)?;
+                st.set_reg(rd, SymExpr::Const(imm), 1);
             }
             "pool" => {
                 expect_arity(mnem, parts, 2)?;
                 let rd = parse_reg(&parts[1])?;
                 let key = parse_u64_sexpr(&parts[2])?;
-                charge_nodes(1)?;
-                st.set_reg(rd, SymExpr::PoolAddr(key));
+                charge_spec_nodes(&mut total_nodes, 1, &label)?;
+                st.set_reg(rd, SymExpr::PoolAddr(key), 1);
             }
             "sd" | "store64" => {
                 expect_arity(mnem, parts, 3)?;
@@ -293,7 +330,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                     &align_pred,
                     MAX_HOARE_PROG_NODES,
                 ));
-                charge_nodes(vc_nodes)?;
+                charge_spec_nodes(&mut total_nodes, vc_nodes, &label)?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::sd_{assert_idx}_align8"),
                     assumptions.clone(),
@@ -301,10 +338,11 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 ));
                 let val = st.get_reg(rs_val);
                 st.mem = SymMem::store_presimplified(st.mem, addr, val);
-                charge_nodes(crate::vc::mem_node_count_capped(
-                    &st.mem,
-                    MAX_HOARE_PROG_NODES,
-                ))?;
+                charge_spec_nodes(
+                    &mut total_nodes,
+                    crate::vc::mem_node_count_capped(&st.mem, MAX_HOARE_PROG_NODES),
+                    &label,
+                )?;
             }
             "ld" | "load64" => {
                 expect_arity(mnem, parts, 3)?;
@@ -318,7 +356,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                     &align_pred,
                     MAX_HOARE_PROG_NODES,
                 ));
-                charge_nodes(vc_nodes)?;
+                charge_spec_nodes(&mut total_nodes, vc_nodes, &label)?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::ld_{assert_idx}_align8"),
                     assumptions.clone(),
@@ -327,7 +365,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let loaded = SymExpr::select(st.mem.clone(), addr);
                 // Bind unresolved `Select(Store(..), ..)` and pointer-chasing `Select(Init(..), ..)`
                 // to a fresh symbolic `Param` + exact equality assumption (`R10-S4-02`, `R11-S4-03`)!
-                let reg_val = if crate::vc::needs_load_binding(&loaded) {
+                let (reg_val, reg_cost) = if crate::vc::needs_load_binding(&loaded) {
                     let pname = loop {
                         ld_seq += 1;
                         let cand = format!("__ld#{ld_seq}");
@@ -338,30 +376,24 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                     let eq_pred = Pred::Eq(SymExpr::Param(pname.clone()), loaded);
                     let pn = crate::vc::pred_node_count_capped(&eq_pred, MAX_HOARE_PROG_NODES);
                     assumptions_nodes = assumptions_nodes.saturating_add(pn);
-                    charge_nodes(pn)?;
+                    charge_spec_nodes(&mut total_nodes, pn, &label)?;
                     assumptions.push(eq_pred);
-                    SymExpr::Param(pname)
+                    (SymExpr::Param(pname), 1)
                 } else {
-                    charge_nodes(crate::vc::expr_node_count_capped(
-                        &loaded,
-                        MAX_HOARE_PROG_NODES,
-                    ))?;
-                    loaded
+                    let c = crate::vc::expr_node_count_capped(&loaded, MAX_HOARE_PROG_NODES);
+                    charge_spec_nodes(&mut total_nodes, c, &label)?;
+                    (loaded, c)
                 };
-                st.set_reg(rd, reg_val);
+                st.set_reg(rd, reg_val, reg_cost);
             }
             "assert-aligned" => {
                 expect_arity(mnem, parts, 2)?;
                 let rs = parse_reg(&parts[1])?;
                 let a = parse_u64_sexpr(&parts[2])?;
                 assert_idx += 1;
-                let pred = Pred::aligned(st.get_reg(rs), a);
-                charge_nodes(
-                    assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
-                        &pred,
-                        MAX_HOARE_PROG_NODES,
-                    )),
-                )?;
+                let reg_e = st.get_reg_metered(rs, &mut total_nodes, &label)?;
+                let pred = Pred::aligned(reg_e, a);
+                charge_spec_nodes(&mut total_nodes, assumptions_nodes, &label)?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_aligned"),
                     assumptions.clone(),
@@ -370,16 +402,11 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
             }
             "assert-eq" => {
                 expect_arity(mnem, parts, 2)?;
-                let lhs = parse_expr(&parts[1], Some(&st), depth + 1)?;
-                let rhs = parse_expr(&parts[2], Some(&st), depth + 1)?;
+                let lhs = parse_expr(&parts[1], Some(&st), depth + 1, &mut total_nodes, &label)?;
+                let rhs = parse_expr(&parts[2], Some(&st), depth + 1, &mut total_nodes, &label)?;
                 assert_idx += 1;
                 let pred = Pred::eq(lhs, rhs);
-                charge_nodes(
-                    assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
-                        &pred,
-                        MAX_HOARE_PROG_NODES,
-                    )),
-                )?;
+                charge_spec_nodes(&mut total_nodes, assumptions_nodes, &label)?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_eq"),
                     assumptions.clone(),
@@ -388,16 +415,11 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
             }
             "assert-ne" => {
                 expect_arity(mnem, parts, 2)?;
-                let lhs = parse_expr(&parts[1], Some(&st), depth + 1)?;
-                let rhs = parse_expr(&parts[2], Some(&st), depth + 1)?;
+                let lhs = parse_expr(&parts[1], Some(&st), depth + 1, &mut total_nodes, &label)?;
+                let rhs = parse_expr(&parts[2], Some(&st), depth + 1, &mut total_nodes, &label)?;
                 assert_idx += 1;
                 let pred = Pred::ne(lhs, rhs);
-                charge_nodes(
-                    assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
-                        &pred,
-                        MAX_HOARE_PROG_NODES,
-                    )),
-                )?;
+                charge_spec_nodes(&mut total_nodes, assumptions_nodes, &label)?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_ne"),
                     assumptions.clone(),
@@ -409,13 +431,8 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
     }
 
     for (idx, p) in post_list.iter().enumerate() {
-        let pred = parse_pred(p, Some(&st), depth + 1)?;
-        charge_nodes(
-            assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
-                &pred,
-                MAX_HOARE_PROG_NODES,
-            )),
-        )?;
+        let pred = parse_pred(p, Some(&st), depth + 1, &mut total_nodes, &label)?;
+        charge_spec_nodes(&mut total_nodes, assumptions_nodes, &label)?;
         out.push(VerificationCondition::new(
             format!("{prog_name}::post_{idx}"),
             assumptions.clone(),
@@ -425,12 +442,19 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
     Ok(())
 }
 
-fn parse_pred(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<Pred, String> {
+fn parse_pred(
+    s: &Sexpr,
+    st: Option<&ProgState>,
+    depth: usize,
+    total_nodes: &mut usize,
+    label: &str,
+) -> Result<Pred, String> {
     if depth >= MAX_SEXPR_DEPTH {
         return Err(format!(
             "VC predicate nesting exceeded limit ({MAX_SEXPR_DEPTH})"
         ));
     }
+    charge_spec_nodes(total_nodes, 1, label)?;
     match s {
         Sexpr::Atom(a) if a == "true" => Ok(Pred::True),
         Sexpr::Atom(a) if a == "false" => Ok(Pred::False),
@@ -438,28 +462,28 @@ fn parse_pred(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<Pred, S
             "=" | "eq" => {
                 expect_arity("=", parts, 2)?;
                 Ok(Pred::eq(
-                    parse_expr(&parts[1], st, depth + 1)?,
-                    parse_expr(&parts[2], st, depth + 1)?,
+                    parse_expr(&parts[1], st, depth + 1, total_nodes, label)?,
+                    parse_expr(&parts[2], st, depth + 1, total_nodes, label)?,
                 ))
             }
             "!=" | "ne" => {
                 expect_arity("!=", parts, 2)?;
                 Ok(Pred::ne(
-                    parse_expr(&parts[1], st, depth + 1)?,
-                    parse_expr(&parts[2], st, depth + 1)?,
+                    parse_expr(&parts[1], st, depth + 1, total_nodes, label)?,
+                    parse_expr(&parts[2], st, depth + 1, total_nodes, label)?,
                 ))
             }
             "aligned" => {
                 expect_arity("aligned", parts, 2)?;
                 Ok(Pred::aligned(
-                    parse_expr(&parts[1], st, depth + 1)?,
+                    parse_expr(&parts[1], st, depth + 1, total_nodes, label)?,
                     parse_u64_sexpr(&parts[2])?,
                 ))
             }
             "and" => {
                 let mut subs = Vec::with_capacity(parts.len() - 1);
                 for p in &parts[1..] {
-                    subs.push(parse_pred(p, st, depth + 1)?);
+                    subs.push(parse_pred(p, st, depth + 1, total_nodes, label)?);
                 }
                 Ok(Pred::And(subs))
             }
@@ -469,7 +493,13 @@ fn parse_pred(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<Pred, S
     }
 }
 
-fn parse_expr(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<SymExpr, String> {
+fn parse_expr(
+    s: &Sexpr,
+    st: Option<&ProgState>,
+    depth: usize,
+    total_nodes: &mut usize,
+    label: &str,
+) -> Result<SymExpr, String> {
     if depth >= MAX_SEXPR_DEPTH {
         return Err(format!(
             "VC expression nesting exceeded limit ({MAX_SEXPR_DEPTH})"
@@ -478,20 +508,28 @@ fn parse_expr(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<SymExpr
     match s {
         Sexpr::Atom(a) => {
             if let Ok(v) = parse_u64_str(a) {
+                charge_spec_nodes(total_nodes, 1, label)?;
                 return Ok(SymExpr::Const(v));
             }
             // Symbolic register names: `cur.<reg>` reads current `ProgState`, `init.<reg>` reads entry!
             // RV64I `x0`/`zero` is hardwired to `Const(0)` everywhere (`R2-S4-Low1`).
             if let Some(rname) = a.strip_prefix("cur.") {
                 let r = parse_reg_name(rname)?;
-                return Ok(if r == 0 {
-                    SymExpr::Const(0)
-                } else {
-                    st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r))
-                });
+                return match st {
+                    Some(s) => s.get_reg_metered(r, total_nodes, label),
+                    None => {
+                        charge_spec_nodes(total_nodes, 1, label)?;
+                        Ok(if r == 0 {
+                            SymExpr::Const(0)
+                        } else {
+                            SymExpr::InitReg(r)
+                        })
+                    }
+                };
             }
             if let Some(rname) = a.strip_prefix("init.") {
                 let r = parse_reg_name(rname)?;
+                charge_spec_nodes(total_nodes, 1, label)?;
                 return Ok(if r == 0 {
                     SymExpr::Const(0)
                 } else {
@@ -499,18 +537,26 @@ fn parse_expr(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<SymExpr
                 });
             }
             if let Ok(r) = parse_reg_name(a) {
-                return Ok(if r == 0 {
-                    SymExpr::Const(0)
-                } else {
-                    st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r))
-                });
+                return match st {
+                    Some(s) => s.get_reg_metered(r, total_nodes, label),
+                    None => {
+                        charge_spec_nodes(total_nodes, 1, label)?;
+                        Ok(if r == 0 {
+                            SymExpr::Const(0)
+                        } else {
+                            SymExpr::InitReg(r)
+                        })
+                    }
+                };
             }
+            charge_spec_nodes(total_nodes, 1, label)?;
             Ok(SymExpr::Param(a.clone()))
         }
         Sexpr::List(parts) => match atom_of(parts.first(), "sym expr")? {
             "init" | "reg" => {
                 expect_arity("reg", parts, 1)?;
                 let r = parse_reg(&parts[1])?;
+                charge_spec_nodes(total_nodes, 1, label)?;
                 Ok(if r == 0 {
                     SymExpr::Const(0)
                 } else {
@@ -520,32 +566,42 @@ fn parse_expr(s: &Sexpr, st: Option<&ProgState>, depth: usize) -> Result<SymExpr
             "cur" => {
                 expect_arity("cur", parts, 1)?;
                 let r = parse_reg(&parts[1])?;
-                Ok(if r == 0 {
-                    SymExpr::Const(0)
-                } else {
-                    st.map(|s| s.get_reg(r)).unwrap_or(SymExpr::InitReg(r))
-                })
+                match st {
+                    Some(s) => s.get_reg_metered(r, total_nodes, label),
+                    None => {
+                        charge_spec_nodes(total_nodes, 1, label)?;
+                        Ok(if r == 0 {
+                            SymExpr::Const(0)
+                        } else {
+                            SymExpr::InitReg(r)
+                        })
+                    }
+                }
             }
             "param" => {
                 expect_arity("param", parts, 1)?;
+                charge_spec_nodes(total_nodes, 1, label)?;
                 Ok(SymExpr::Param(str_or_atom(&parts[1], "param")?))
             }
             "pool" => {
                 expect_arity("pool", parts, 1)?;
+                charge_spec_nodes(total_nodes, 1, label)?;
                 Ok(SymExpr::PoolAddr(parse_u64_sexpr(&parts[1])?))
             }
             "+" => {
                 expect_arity("+", parts, 2)?;
+                charge_spec_nodes(total_nodes, 1, label)?;
                 Ok(SymExpr::bv_add(
-                    parse_expr(&parts[1], st, depth + 1)?,
-                    parse_expr(&parts[2], st, depth + 1)?,
+                    parse_expr(&parts[1], st, depth + 1, total_nodes, label)?,
+                    parse_expr(&parts[2], st, depth + 1, total_nodes, label)?,
                 ))
             }
             "-" => {
                 expect_arity("-", parts, 2)?;
+                charge_spec_nodes(total_nodes, 1, label)?;
                 Ok(SymExpr::bv_sub(
-                    parse_expr(&parts[1], st, depth + 1)?,
-                    parse_expr(&parts[2], st, depth + 1)?,
+                    parse_expr(&parts[1], st, depth + 1, total_nodes, label)?,
+                    parse_expr(&parts[2], st, depth + 1, total_nodes, label)?,
                 ))
             }
             other => Err(format!("unknown symbolic expr '{other}'")),

@@ -3353,4 +3353,221 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r13_s4_lrat_vc_and_sexpr_dos_bounds() {
+        use std::time::Instant;
+
+        // ------------------------------------------------------------------
+        // R13-S4-01 (HIGH): `verify_lrat` must NOT blow up O(M*R*K) on RAT
+        // proofs with repeated satisfied RUP hints and multiple RAT groups
+        // (both tautology-repeated lits AND distinct falsified lits), nor
+        // O(N^2) scanning all active clauses on every RAT step!
+        // ------------------------------------------------------------------
+        {
+            // (1a) Tautology `[100; 2000, -100]` + 2,000 repeated hints + 2,000 RAT groups.
+            let cnf = CnfFormula {
+                num_vars: 2000,
+                clauses: vec![vec![1]],
+            };
+            let k = 2_000usize;
+            let mut steps = Vec::new();
+            steps.push(LratStep::Add {
+                id: 2,
+                lits: vec![-100, 1],
+                hints: vec![1],
+            });
+            let mut taut = vec![100i32; k];
+            taut.push(-100);
+            steps.push(LratStep::Add {
+                id: 3,
+                lits: taut,
+                hints: vec![],
+            });
+            let mut rat_hints: Vec<i64> = vec![3; k];
+            for _ in 0..k {
+                rat_hints.push(-2);
+                rat_hints.push(1);
+            }
+            steps.push(LratStep::Add {
+                id: 4,
+                lits: vec![100],
+                hints: rat_hints,
+            });
+            let t0 = Instant::now();
+            let res = verify_lrat(&cnf, &LratProof { steps });
+            let ms = t0.elapsed().as_millis();
+            assert!(
+                res.is_err() && ms < 1_000,
+                "R13-S4-01a: tautology RAT step (k={k}) must reject fast (< 1000ms, took {ms}ms, res={res:?})"
+            );
+
+            // (1b) Distinct falsified literals `[200..699, -100, 1]` (blocked by unit `1`!) + 500
+            //      distinct clauses `502..=1001` defeating naive dedup, proving base-trail checkpointing
+            //      + hint dedup + lit_occ completeness check all run in < 100ms!
+            let d = 500i32;
+            let mut cnf_clauses = vec![vec![1]];
+            for i in 0..d {
+                cnf_clauses.push(vec![-(200 + i)]);
+            }
+            let cnf_b = CnfFormula {
+                num_vars: 2000,
+                clauses: cnf_clauses,
+            };
+            let base_id = (d as u64) + 2;
+            let mut steps_b = Vec::new();
+            for i in 0..d {
+                steps_b.push(LratStep::Add {
+                    id: base_id + (i as u64),
+                    lits: vec![-100, 1],
+                    hints: vec![1],
+                });
+            }
+            let long_cid = base_id + (d as u64);
+            // Clause `long_cid = [200..699, 100, -100, 1]` (tautology with 500 distinct falsified lits,
+            // blocked on `1` when unit clause `1` is propagated in `rup_hints`).
+            let mut distinct_cl: Vec<i32> = (200..(200 + d)).collect();
+            distinct_cl.push(100);
+            distinct_cl.push(-100);
+            distinct_cl.push(1);
+            steps_b.push(LratStep::Add {
+                id: long_cid,
+                lits: distinct_cl,
+                hints: vec![],
+            });
+            // Pre-propagate unit clause `1` and all 500 unit clauses `2..=501` in `rup_hints`,
+            // then repeat `long_cid` 500x, then 500 distinct RAT groups!
+            let mut hints_b: Vec<i64> = (1..=(d as i64 + 1)).collect();
+            hints_b.extend(std::iter::repeat_n(long_cid as i64, d as usize));
+            for i in 0..d {
+                hints_b.push(-((base_id + (i as u64)) as i64));
+                hints_b.push(1);
+            }
+            steps_b.push(LratStep::Add {
+                id: long_cid + 1,
+                lits: vec![100],
+                hints: hints_b,
+            });
+            let t1 = Instant::now();
+            let res_b = verify_lrat(&cnf_b, &LratProof { steps: steps_b });
+            let ms_b = t1.elapsed().as_millis();
+            assert!(
+                res_b.is_err()
+                    && res_b
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("without deriving the empty clause")
+                    && ms_b < 1_000,
+                "R13-S4-01b: distinct-lit RAT step (d={d}) must pass RAT step cleanly in < 1000ms (took {ms_b}ms, res={res_b:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S4-02a (HIGH): `BuiltInSymbolicSolver::solve` must NOT blow up
+        // O(N^3) on `Pred::And` of K subgoals with 2*K Eq/Ne assumptions!
+        // ------------------------------------------------------------------
+        {
+            let k = 100usize;
+            let mut assumps = Vec::with_capacity(2 * k);
+            for i in 0..k {
+                assumps.push(Pred::eq(
+                    SymExpr::bv_add(SymExpr::Sym("x".into()), SymExpr::Sym(format!("a{i}"))),
+                    SymExpr::Const(0),
+                ));
+                assumps.push(Pred::ne(
+                    SymExpr::bv_add(SymExpr::Sym("x".into()), SymExpr::Sym(format!("b{i}"))),
+                    SymExpr::Const(1),
+                ));
+            }
+            let goal = Pred::And(vec![
+                Pred::eq(
+                    SymExpr::Sym("x".into()),
+                    SymExpr::Sym("x".into())
+                );
+                k
+            ]);
+            let vc = VerificationCondition::new("r13_s4_02a_cubic", assumps, goal);
+            let t0 = Instant::now();
+            let out = BuiltInSymbolicSolver.solve(&vc);
+            let ms = t0.elapsed().as_millis();
+            assert!(
+                matches!(out, VerifyOutcome::Valid(_)) && ms < 1_000,
+                "R13-S4-02a: BuiltInSymbolicSolver on K={k} And+Eq/Ne must finish Valid in < 1000ms (took {ms}ms, out={out:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S4-02b (HIGH): `VerificationCondition::relevant_assumptions`
+        // must scale linearly O(N) on chained equalities (not O(N^2))!
+        // ------------------------------------------------------------------
+        {
+            let n = 2_000usize;
+            let mut assumps = Vec::with_capacity(n);
+            for i in 0..n {
+                assumps.push(Pred::eq(
+                    SymExpr::Sym(format!("p{i}")),
+                    SymExpr::Sym(format!("p{}", i + 1)),
+                ));
+            }
+            let goal = Pred::eq(SymExpr::Sym(format!("p{n}")), SymExpr::Const(0));
+            let vc = VerificationCondition::new("r13_s4_02b_chain", assumps, goal);
+            let t0 = Instant::now();
+            let rel = vc.relevant_assumptions();
+            let ms = t0.elapsed().as_millis();
+            assert_eq!(rel.len(), n);
+            assert!(
+                ms < 1_000,
+                "R13-S4-02b: relevant_assumptions on N={n} chain must finish in < 1000ms (took {ms}ms)"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S4-03 (HIGH): `eval_hoare_prog` must meter register clones
+        // INSIDE `parse_pred`/`parse_expr` (`post`, `assert-eq`, `assert-ne`)
+        // before allocating gigabytes!
+        // ------------------------------------------------------------------
+        {
+            let mut src = String::from("(hoare-prog \"post_oom\" (ops");
+            // Build a 7-level binary tree of `add` over regs 1..=128 into reg 255.
+            let mut cur: Vec<u8> = (1..=128).collect();
+            while cur.len() > 1 {
+                let mut nxt = Vec::new();
+                for pair in cur.chunks(2) {
+                    let dst = if cur.len() == 2 { 255 } else { pair[0] };
+                    src.push_str(&format!(" (add {dst} {} {})", pair[0], pair[1]));
+                    nxt.push(dst);
+                }
+                cur = nxt;
+            }
+            // 16 distinct loads from reg 255 into regs 1..=16.
+            for i in 1..=16u8 {
+                src.push_str(&format!(" (ld {i} 255 {})", (i as i64) * 8));
+            }
+            // 4-level binary tree summing regs 1..=16 into reg 10 (`a0`).
+            let mut cur2: Vec<u8> = (1..=16).collect();
+            while cur2.len() > 1 {
+                let mut nxt = Vec::new();
+                for pair in cur2.chunks(2) {
+                    let dst = if cur2.len() == 2 { 10 } else { pair[0] };
+                    src.push_str(&format!(" (add {dst} {} {})", pair[0], pair[1]));
+                    nxt.push(dst);
+                }
+                cur2 = nxt;
+            }
+            src.push_str(") (post (and");
+            for _ in 0..800 {
+                src.push_str(" (= a0 0)");
+            }
+            src.push_str(")))");
+
+            let t0 = Instant::now();
+            let res = parse_vc_spec(&src);
+            let ms = t0.elapsed().as_millis();
+            assert!(
+                res.is_err() && ms < 1_000,
+                "R13-S4-03: repeated large-reg clones in post MUST trip node budget immediately (< 1000ms, took {ms}ms, res={:?})",
+                res.as_ref().err()
+            );
+        }
+    }
 }
