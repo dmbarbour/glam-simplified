@@ -137,6 +137,32 @@ pub enum Term {
     },
 }
 
+fn map_let_spine<'a>(
+    term: &'a Term,
+    init: usize,
+    mut f: impl FnMut(usize, &'a Term) -> Term,
+) -> Term {
+    let mut frames = Vec::new();
+    let mut cur = term;
+    let mut d = init;
+    while let Term::Let {
+        mult,
+        ty,
+        val,
+        body,
+    } = cur
+    {
+        frames.push((*mult, f(d, ty), f(d, val)));
+        d = d.saturating_add(1);
+        cur = body;
+    }
+    let mut acc = f(d, cur);
+    while let Some((mult, ty, val)) = frames.pop() {
+        acc = Term::let_in(mult, ty, val, acc);
+    }
+    acc
+}
+
 impl Clone for Term {
     fn clone(&self) -> Self {
         match self {
@@ -154,25 +180,7 @@ impl Clone for Term {
             Term::StrVal(s) => Term::StrVal(s.clone()),
             Term::BytesTy => Term::BytesTy,
             Term::BytesVal(b) => Term::BytesVal(b.clone()),
-            Term::Let { .. } => {
-                let mut frames: Vec<(Usage, Term, Term)> = Vec::new();
-                let mut cur = self;
-                while let Term::Let {
-                    mult,
-                    ty,
-                    val,
-                    body,
-                } = cur
-                {
-                    frames.push((*mult, (**ty).clone(), (**val).clone()));
-                    cur = body;
-                }
-                let mut acc = cur.clone();
-                while let Some((mult, ty, val)) = frames.pop() {
-                    acc = Term::let_in(mult, ty, val, acc);
-                }
-                acc
-            }
+            Term::Let { .. } => map_let_spine(self, 0, |_, c| c.clone()),
             _ => self.map_children(&mut |_, c| c.clone()),
         }
     }
@@ -532,29 +540,32 @@ impl Term {
         }
     }
 
+    /// Returns `true` iff `self` is an atomic leaf term with zero child `Term`s.
+    pub fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            Term::Type(_)
+                | Term::Prop
+                | Term::Var(_)
+                | Term::Global(_)
+                | Term::UnitTy
+                | Term::UnitVal
+                | Term::BoolTy
+                | Term::BoolVal(_)
+                | Term::IntTy(_)
+                | Term::IntVal(_, _)
+                | Term::StrTy
+                | Term::StrVal(_)
+                | Term::BytesTy
+                | Term::BytesVal(_)
+        )
+    }
+
     /// Shift free de Bruijn indices `>= cutoff` by `delta`.
     /// Iteratively handles flat `Term::Let` spines in O(1) stack (`R6-S1-05`).
     pub fn shift(&self, delta: isize, cutoff: usize) -> Term {
-        if let Term::Let { .. } = self {
-            let mut frames: Vec<(Usage, Term, Term)> = Vec::new();
-            let mut cur = self;
-            let mut cut = cutoff;
-            while let Term::Let {
-                mult,
-                ty,
-                val,
-                body,
-            } = cur
-            {
-                frames.push((*mult, ty.shift(delta, cut), val.shift(delta, cut)));
-                cut = cut.saturating_add(1);
-                cur = body;
-            }
-            let mut acc = cur.shift(delta, cut);
-            while let Some((mult, ty, val)) = frames.pop() {
-                acc = Term::let_in(mult, ty, val, acc);
-            }
-            return acc;
+        if matches!(self, Term::Let { .. }) {
+            return map_let_spine(self, cutoff, |cut, c| c.shift(delta, cut));
         }
         if let Term::Var(i) = self {
             return Term::Var(if *i >= cutoff {
@@ -576,30 +587,8 @@ impl Term {
     /// iterates flat `Term::Let` spines in O(1) stack (`R6-S1-05`).
     pub fn subst(&self, target: usize, replacement: &Term) -> Term {
         fn go(term: &Term, target: usize, depth: usize, replacement: &Term) -> Term {
-            if let Term::Let { .. } = term {
-                let mut frames: Vec<(Usage, Term, Term)> = Vec::new();
-                let mut cur = term;
-                let mut d = depth;
-                while let Term::Let {
-                    mult,
-                    ty,
-                    val,
-                    body,
-                } = cur
-                {
-                    frames.push((
-                        *mult,
-                        go(ty, target, d, replacement),
-                        go(val, target, d, replacement),
-                    ));
-                    d = d.saturating_add(1);
-                    cur = body;
-                }
-                let mut acc = go(cur, target, d, replacement);
-                while let Some((mult, ty, val)) = frames.pop() {
-                    acc = Term::let_in(mult, ty, val, acc);
-                }
-                return acc;
+            if matches!(term, Term::Let { .. }) {
+                return map_let_spine(term, depth, |d, c| go(c, target, d, replacement));
             }
             if let Term::Var(i) = term {
                 return if *i == target.saturating_add(depth) {

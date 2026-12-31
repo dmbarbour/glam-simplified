@@ -1,5 +1,5 @@
 //! Tiny QTT dependent type, linearity, layout (`IsFlat`), second-class function,
-//! and structural-recursion checker (`glam-kernel` TCB, `<= 2,500` LOC).
+//! and structural-recursion checker (`glam-kernel` TCB, bounded by `guardrails.toml`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -151,10 +151,10 @@ impl Env {
                 ));
             }
         }
-        let prevs: Vec<_> = group
-            .iter()
-            .map(|(n, ps, _, m)| {
-                let d = InductiveDecl {
+        for (n, ps, _, m) in &group {
+            self.inductives.insert(
+                n.clone(),
+                InductiveDecl {
                     name: n.clone(),
                     params: ps.clone(),
                     ctors: Vec::new(),
@@ -162,10 +162,9 @@ impl Env {
                     mode: *m,
                     level: 0,
                     param_strictly_positive: vec![true; ps.len()],
-                };
-                (n.clone(), self.inductives.insert(n.clone(), d))
-            })
-            .collect();
+                },
+            );
+        }
         let res = (|| -> Result<(), (String, KernelError)> {
             let check_params = |env: &Env,
                                 name: &str,
@@ -185,66 +184,37 @@ impl Env {
                 .iter()
                 .map(|(name, params, _, _)| check_params(self, name, params))
                 .collect::<Result<_, _>>()?;
-            let (g_len, mut modes) = (group.len(), group.iter().map(|g| g.3).collect::<Vec<_>>());
+            let g_len = group.len();
             let total_params: usize = group.iter().map(|g| g.1.len()).sum();
             let max_iters = 4 + 3 * g_len + total_params;
-            let (mut levels, mut psp) = (
-                vec![0u32; g_len],
-                group
-                    .iter()
-                    .map(|g| vec![true; g.1.len()])
-                    .collect::<Vec<_>>(),
-            );
             let mut converged = false;
             for iter in 0..max_iters {
                 let mut changed = false;
                 for (idx, (name, params, ctors, decl_mode)) in group.iter().enumerate() {
-                    let (mut eff_mode, mut lvl) = (modes[idx], levels[idx]);
-                    for ctor in ctors {
-                        for (mult, fty) in &ctor.fields {
-                            let s = ensure_sort(self, &mut ctxs[idx], fty)
-                                .map_err(|e| (name.clone(), e))?;
-                            if let Term::Type(u) = s {
-                                lvl = lvl.max(u);
-                            }
+                    let (eff_mode, lvl) = (|| -> Result<(ResourceMode, u32), KernelError> {
+                        let d = &self.inductives[name];
+                        let (mut eff_mode, mut lvl) = (d.mode, d.level);
+                        for ctor in ctors {
                             let lbl = format!("inductive {}::{}", name, ctor.name);
-                            if *mult == Usage::Zero {
-                                check_borrow_escape(
-                                    contains_borrow_ty(self, fty).map_err(|e| (name.clone(), e))?,
-                                    &lbl,
-                                    fty,
-                                )
-                                .map_err(|e| (name.clone(), e))?;
-                            } else {
-                                check_first_order_raw(self, fty, &lbl)
-                                    .map_err(|e| (name.clone(), e))?;
-                                ensure_binding_mult(self, *mult, fty)
-                                    .map_err(|e| (name.clone(), e))?;
-                                if iter > 0 {
-                                    let mut f = DEFAULT_FUEL;
-                                    validate_nested_data_tys(
-                                        self,
-                                        fty,
-                                        &mut Vec::new(),
-                                        32,
-                                        &mut f,
-                                    )
-                                    .map_err(|e| (name.clone(), e))?;
+                            for (mult, fty) in &ctor.fields {
+                                if let Term::Type(u) = ensure_sort(self, &mut ctxs[idx], fty)? {
+                                    lvl = lvl.max(u);
                                 }
-                                let fm = type_resource_mode_res(self, fty)
-                                    .map_err(|e| (name.clone(), e))?;
-                                if !decl_mode.is_substructural() && fm.is_substructural() {
-                                    return Err((
-                                        name.clone(),
-                                        KernelError::SubstructuralRequiresLinearUsage(
-                                            fty.clone().into(),
-                                        ),
-                                    ));
+                                if *mult == Usage::Zero {
+                                    check_borrow_escape(contains_borrow_ty(self, fty)?, &lbl, fty)?;
+                                } else {
+                                    let fm =
+                                        check_inductive_field(self, *decl_mode, *mult, fty, &lbl)?;
+                                    if iter > 0 {
+                                        TypeWalk::new(self).validate_nested_data_tys(fty, 32)?;
+                                    }
+                                    eff_mode = eff_mode.join(fm);
                                 }
-                                eff_mode = eff_mode.join(fm);
                             }
                         }
-                    }
+                        Ok((eff_mode, lvl))
+                    })()
+                    .map_err(|e| (name.clone(), e))?;
                     let pc = PosCheck::new(self, name, params.len());
                     let new_psp: Vec<bool> = (0..params.len())
                         .map(|i| {
@@ -255,13 +225,14 @@ impl Env {
                                 .all(|(_, fty)| pc.strictly_pos(t, fty, 0, 32))
                         })
                         .collect();
-                    if eff_mode != modes[idx] || lvl != levels[idx] || new_psp != psp[idx] {
-                        (modes[idx], levels[idx], psp[idx], changed) =
+                    let d = self.inductives.get_mut(name).unwrap();
+                    if eff_mode != d.mode || lvl != d.level || new_psp != d.param_strictly_positive
+                    {
+                        (d.mode, d.level, d.param_strictly_positive, changed) =
                             (eff_mode, lvl, new_psp, true);
                     }
-                    if let Some(d) = self.inductives.get_mut(name) {
-                        (d.mode, d.level, d.param_strictly_positive, d.ctors) =
-                            (modes[idx], levels[idx], psp[idx].clone(), ctors.clone());
+                    if iter == 0 {
+                        d.ctors = ctors.clone();
                     }
                 }
                 if iter > 0 && !changed {
@@ -322,15 +293,8 @@ impl Env {
             Ok(())
         })();
         if let Err(e) = res {
-            for (name, old) in prevs.into_iter().rev() {
-                match old {
-                    Some(d) => {
-                        self.inductives.insert(name, d);
-                    }
-                    None => {
-                        self.inductives.remove(&name);
-                    }
-                }
+            for (name, _, _, _) in &group {
+                self.inductives.remove(name);
             }
             return Err(e);
         }
@@ -446,19 +410,22 @@ pub fn infer_closed(env: &Env, term: &Term) -> Result<Term, KernelError> {
     Ok(infer(env, &mut Vec::new(), term, Usage::One)?.0)
 }
 
-pub fn infer_with_locals(
-    env: &Env,
-    locals: &[(Usage, Term)],
-    term: &Term,
-) -> Result<Term, KernelError> {
-    let mut ctx = locals
+fn locals_ctx(locals: &[(Usage, Term)]) -> Vec<LocalEntry> {
+    locals
         .iter()
         .map(|(m, t)| LocalEntry {
             mult: *m,
             ty: t.clone(),
         })
-        .collect();
-    Ok(infer(env, &mut ctx, term, Usage::Zero)?.0)
+        .collect()
+}
+
+pub fn infer_with_locals(
+    env: &Env,
+    locals: &[(Usage, Term)],
+    term: &Term,
+) -> Result<Term, KernelError> {
+    Ok(infer(env, &mut locals_ctx(locals), term, Usage::Zero)?.0)
 }
 
 pub fn def_eq_with_locals(
@@ -467,14 +434,7 @@ pub fn def_eq_with_locals(
     a: &Term,
     b: &Term,
 ) -> Result<bool, KernelError> {
-    let mut ctx = locals
-        .iter()
-        .map(|(m, t)| LocalEntry {
-            mult: *m,
-            ty: t.clone(),
-        })
-        .collect();
-    def_eq(env, &mut ctx, a, b, DEFAULT_FUEL)
+    def_eq(env, &mut locals_ctx(locals), a, b, DEFAULT_FUEL)
 }
 
 pub fn is_flat_type(env: &Env, ty: &Term) -> bool {
@@ -482,12 +442,10 @@ pub fn is_flat_type(env: &Env, ty: &Term) -> bool {
 }
 
 fn is_flat_in_ctx(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term, depth: usize) -> bool {
-    let Ok(w) = (depth > 0)
-        .then(|| whnf(env, ty, DEFAULT_FUEL))
-        .transpose()
-        .map(|o| o.ok_or(KernelError::ReductionFuelExhausted))
-        .and_then(|r| r)
-    else {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(w) = whnf(env, ty, DEFAULT_FUEL) else {
         return false;
     };
     let ok = |ctx: &mut Vec<LocalEntry>, t: &Term| {
@@ -556,118 +514,323 @@ fn is_base_closed(t: &Term) -> bool {
     )
 }
 
-fn type_has_rec(
-    env: &Env,
-    ty: &Term,
-    pi: bool,
-    bor: bool,
-    depth: usize,
-    visited: &mut Vec<(String, Vec<Term>)>,
-    fuel: &mut usize,
-) -> Result<bool, KernelError> {
-    if depth == 0 {
-        return Err(KernelError::ReductionFuelExhausted);
-    }
-    if is_base_closed(ty) {
-        return Ok(false);
-    }
-    let w = whnf_inner(env, ty, fuel, MAX_WHNF_DEPTH)?;
-    match &w {
-        Term::BorrowTy(_) => Ok(bor),
-        t if is_base_closed(t) || matches!(t, Term::Var(_) | Term::Global(_)) => Ok(false),
-        Term::Eq { .. } | Term::IsFlat(_) | Term::FlatProof(_) if !bor => Ok(false),
-        Term::Pi {
-            param_ty, body_ty, ..
-        } => Ok((pi && !is_prop_pi_body(env, body_ty, depth - 1)?)
-            || (bor
-                && (type_has_rec(env, param_ty, false, true, depth - 1, visited, fuel)?
-                    || type_has_rec(env, body_ty, false, true, depth - 1, visited, fuel)?))),
-        Term::Sigma {
-            fst_mult,
-            fst_ty,
-            snd_ty,
-        } => Ok(((bor || *fst_mult != Usage::Zero)
-            && type_has_rec(env, fst_ty, pi, bor, depth - 1, visited, fuel)?)
-            || type_has_rec(env, snd_ty, pi, bor, depth - 1, visited, fuel)?),
-        Term::RecordTy(fs) => {
-            for (_, t) in fs {
-                if type_has_rec(env, t, pi, bor, depth - 1, visited, fuel)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+fn is_ground_value_ty(t: &Term) -> bool {
+    matches!(
+        t,
+        Term::UnitTy
+            | Term::BoolTy
+            | Term::IntTy(_)
+            | Term::StrTy
+            | Term::BytesTy
+            | Term::Prop
+            | Term::Eq { .. }
+            | Term::IsFlat(_)
+    )
+}
+
+/// Shared fuel-bounded, cycle-breaking structural type walker used for first-order/borrow
+/// checks, substructural `ResourceMode`/copyability analysis, and inductive `DataTy` validation.
+struct TypeWalk<'a> {
+    env: &'a Env,
+    visited: Vec<(String, Vec<Term>)>,
+    fuel: usize,
+}
+
+impl<'a> TypeWalk<'a> {
+    fn new(env: &'a Env) -> Self {
+        Self {
+            env,
+            visited: Vec::new(),
+            fuel: DEFAULT_FUEL,
         }
-        Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
-            type_has_rec(env, elem_ty, pi, bor, depth - 1, visited, fuel)
+    }
+
+    fn whnf(&mut self, t: &Term) -> Result<Term, KernelError> {
+        whnf_inner(self.env, t, &mut self.fuel, MAX_WHNF_DEPTH)
+    }
+
+    fn subst_params(&mut self, ty: &Term, args: &[Term]) -> Result<Term, KernelError> {
+        subst_params_bounded(ty, args, &mut self.fuel)
+    }
+
+    fn with_visit<R>(
+        &mut self,
+        name: &str,
+        args: &[Term],
+        on_cycle: R,
+        f: impl FnOnce(&mut Self) -> Result<R, KernelError>,
+    ) -> Result<R, KernelError> {
+        if self.visited.iter().any(|(n, a)| n == name && a == args) {
+            return Ok(on_cycle);
         }
-        Term::DataTy { name, args } => {
-            if args.is_empty() {
-                return Ok(false);
-            }
-            if bor {
-                for a in args {
-                    if type_has_rec(env, a, false, true, depth - 1, visited, fuel)? {
+        self.visited.push((name.to_string(), args.to_vec()));
+        let res = f(self);
+        self.visited.pop();
+        res
+    }
+
+    fn type_has(
+        &mut self,
+        ty: &Term,
+        pi: bool,
+        bor: bool,
+        depth: usize,
+    ) -> Result<bool, KernelError> {
+        if depth == 0 {
+            return Err(KernelError::ReductionFuelExhausted);
+        }
+        if is_base_closed(ty) {
+            return Ok(false);
+        }
+        let w = self.whnf(ty)?;
+        match &w {
+            Term::BorrowTy(_) => Ok(bor),
+            t if is_base_closed(t) || matches!(t, Term::Var(_) | Term::Global(_)) => Ok(false),
+            Term::Eq { .. } | Term::IsFlat(_) | Term::FlatProof(_) if !bor => Ok(false),
+            Term::Pi {
+                param_ty, body_ty, ..
+            } => Ok((pi && !is_prop_pi_body(self.env, body_ty, depth - 1)?)
+                || (bor
+                    && (self.type_has(param_ty, false, true, depth - 1)?
+                        || self.type_has(body_ty, false, true, depth - 1)?))),
+            Term::Sigma {
+                fst_mult,
+                fst_ty,
+                snd_ty,
+            } => Ok(((bor || *fst_mult != Usage::Zero)
+                && self.type_has(fst_ty, pi, bor, depth - 1)?)
+                || self.type_has(snd_ty, pi, bor, depth - 1)?),
+            Term::RecordTy(fs) => {
+                for (_, t) in fs {
+                    if self.type_has(t, pi, bor, depth - 1)? {
                         return Ok(true);
                     }
                 }
+                Ok(false)
             }
-            if !visited.iter().any(|(n, a)| n == name && a == args)
-                && let Some(decl) = env.get_inductive(name).cloned()
-            {
-                visited.push((name.clone(), args.clone()));
-                let res =
-                    decl.ctors
-                        .iter()
-                        .flat_map(|c| &c.fields)
-                        .try_fold(false, |found, (fm, ft)| {
-                            let c_pi = pi && *fm != Usage::Zero;
-                            if found || (!c_pi && !bor) || is_base_closed(ft) {
-                                return Ok(found);
-                            }
-                            let inst = subst_params_bounded(ft, args, fuel)?;
-                            type_has_rec(env, &inst, c_pi, bor, depth - 1, visited, fuel)
-                        });
-                visited.pop();
-                return res;
+            Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
+                self.type_has(elem_ty, pi, bor, depth - 1)
             }
-            Ok(false)
-        }
-        Term::If {
-            cond,
-            then_br,
-            else_br,
-        } => Ok(
-            (bor && type_has_rec(env, cond, false, true, depth - 1, visited, fuel)?)
-                || type_has_rec(env, then_br, pi, bor, depth - 1, visited, fuel)?
-                || type_has_rec(env, else_br, pi, bor, depth - 1, visited, fuel)?,
-        ),
-        Term::Match {
-            scrutinee, arms, ..
-        } => Ok(
-            (bor && type_has_rec(env, scrutinee, false, true, depth - 1, visited, fuel)?)
-                || arms.iter().try_fold(false, |f, a| {
-                    Ok(f || type_has_rec(env, &a.body, pi, bor, depth - 1, visited, fuel)?)
-                })?,
-        ),
-        Term::Let { val, body, .. } | Term::LetPair { pair: val, body } => Ok((bor
-            && type_has_rec(env, val, false, true, depth - 1, visited, fuel)?)
-            || type_has_rec(env, body, pi, bor, depth - 1, visited, fuel)?),
-        other => {
-            let mut found = false;
-            other.try_visit_children(&mut |_, c| {
-                if !found && type_has_rec(env, c, pi, bor, depth - 1, visited, fuel)? {
-                    found = true;
+            Term::DataTy { name, args } => {
+                if args.is_empty() {
+                    return Ok(false);
                 }
-                Ok(())
-            })?;
-            Ok(found)
+                if bor {
+                    for a in args {
+                        if self.type_has(a, false, true, depth - 1)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                let Some(decl) = self.env.get_inductive(name) else {
+                    return Ok(false);
+                };
+                self.with_visit(name, args, false, |w| {
+                    for (fm, ft) in decl.ctors.iter().flat_map(|c| &c.fields) {
+                        let c_pi = pi && *fm != Usage::Zero;
+                        if (!c_pi && !bor) || is_base_closed(ft) {
+                            continue;
+                        }
+                        let inst = w.subst_params(ft, args)?;
+                        if w.type_has(&inst, c_pi, bor, depth - 1)? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+            }
+            Term::If {
+                cond,
+                then_br,
+                else_br,
+            } => Ok((bor && self.type_has(cond, false, true, depth - 1)?)
+                || self.type_has(then_br, pi, bor, depth - 1)?
+                || self.type_has(else_br, pi, bor, depth - 1)?),
+            Term::Match {
+                scrutinee, arms, ..
+            } => {
+                if bor && self.type_has(scrutinee, false, true, depth - 1)? {
+                    return Ok(true);
+                }
+                for a in arms {
+                    if self.type_has(&a.body, pi, bor, depth - 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Term::Let { val, body, .. } | Term::LetPair { pair: val, body } => Ok((bor
+                && self.type_has(val, false, true, depth - 1)?)
+                || self.type_has(body, pi, bor, depth - 1)?),
+            other => {
+                let mut found = false;
+                other.try_visit_children(&mut |_, c| {
+                    if !found && self.type_has(c, pi, bor, depth - 1)? {
+                        found = true;
+                    }
+                    Ok(())
+                })?;
+                Ok(found)
+            }
+        }
+    }
+
+    /// Unified `(ResourceMode, is_concrete_copyable, maybe_unique)` structural analysis of `ty`.
+    /// Fails closed at `depth == 0` or on `whnf` fuel exhaustion, breaks exact `(name, args)`
+    /// cycles for mutual inductives, and marks stuck/existential types fail-closed.
+    fn type_props(
+        &mut self,
+        ty: &Term,
+        depth: usize,
+    ) -> Result<(ResourceMode, bool, bool), KernelError> {
+        let fail_closed = (ResourceMode::LINEAR_UNIQUE, false, true);
+        if depth == 0 {
+            return Ok(fail_closed);
+        }
+        match self.whnf(ty)? {
+            t if is_ground_value_ty(&t) || matches!(t, Term::BorrowTy(_)) => {
+                Ok((ResourceMode::UNRESTRICTED, true, false))
+            }
+            Term::Type(_) | Term::Pi { .. } | Term::Var(_) | Term::Global(_) => {
+                Ok((ResourceMode::UNRESTRICTED, false, true))
+            }
+            Term::RecordTy(fs) => fs.iter().try_fold(
+                (ResourceMode::UNRESTRICTED, true, false),
+                |(m, c, u), (_, f)| {
+                    let (fm, fc, fu) = self.type_props(f, depth - 1)?;
+                    Ok((m.join(fm), c && fc, u || fu))
+                },
+            ),
+            Term::Sigma {
+                fst_mult,
+                fst_ty,
+                snd_ty,
+            } => {
+                if mentions_var(0, &snd_ty) && term_mentions_universe(self.env, &fst_ty, depth - 1)?
+                {
+                    return Ok(fail_closed);
+                }
+                let (fm, fc, fu) = if fst_mult == Usage::Zero {
+                    (ResourceMode::UNRESTRICTED, true, false)
+                } else {
+                    self.type_props(&fst_ty, depth - 1)?
+                };
+                let (sm, sc, su) = self.type_props(&snd_ty, depth - 1)?;
+                Ok((fm.join(sm), fc && sc, fu || su))
+            }
+            Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
+                self.type_props(&elem_ty, depth - 1)
+            }
+            Term::DataTy { name, args } => {
+                let Some(d) = self.env.get_inductive(&name) else {
+                    return Ok(fail_closed);
+                };
+                self.with_visit(
+                    &name,
+                    &args,
+                    (ResourceMode::UNRESTRICTED, true, false),
+                    |w| {
+                        let (mut eff_m, mut copyable, mut maybe_u) =
+                            (d.mode, !d.mode.is_substructural(), d.mode.is_unique());
+                        for (m, f) in d.ctors.iter().flat_map(|c| &c.fields) {
+                            if *m == Usage::Zero {
+                                continue;
+                            }
+                            let inst = w.subst_params(f, &args)?;
+                            let (fm, fc, fu) = w.type_props(&inst, depth - 1)?;
+                            eff_m = eff_m.join(fm);
+                            copyable = copyable && fc;
+                            maybe_u = maybe_u || fu;
+                        }
+                        Ok((
+                            eff_m,
+                            !eff_m.is_substructural() && copyable,
+                            eff_m.is_unique() || maybe_u,
+                        ))
+                    },
+                )
+            }
+            _ => Ok(fail_closed),
+        }
+    }
+
+    fn validate_data_ty(
+        &mut self,
+        name: &str,
+        args: &[Term],
+        depth: usize,
+    ) -> Result<(), KernelError> {
+        if depth == 0 {
+            return Err(KernelError::ReductionFuelExhausted);
+        }
+        let decl = ind(self.env, name)?;
+        self.with_visit(name, args, (), |w| {
+            let lbl = format!("DataTy::{name}");
+            for (fmult, fty) in decl
+                .ctors
+                .iter()
+                .flat_map(|c| &c.fields)
+                .filter(|(m, _)| *m != Usage::Zero)
+            {
+                let inst = w.subst_params(fty, args)?;
+                let _ = check_inductive_field(w.env, decl.mode, *fmult, &inst, &lbl)?;
+                w.validate_nested_data_tys(&inst, depth - 1)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn validate_nested_data_tys(&mut self, ty: &Term, depth: usize) -> Result<(), KernelError> {
+        if depth == 0 {
+            return Err(KernelError::ReductionFuelExhausted);
+        }
+        match self.whnf(ty)? {
+            Term::DataTy { name, args } => self.validate_data_ty(&name, &args, depth - 1),
+            Term::RecordTy(fs) => fs
+                .iter()
+                .try_for_each(|(_, f)| self.validate_nested_data_tys(f, depth - 1)),
+            Term::Sigma {
+                fst_mult,
+                fst_ty,
+                snd_ty,
+            } => {
+                ensure_binding_mult(self.env, fst_mult, &fst_ty)?;
+                if fst_mult != Usage::Zero {
+                    self.validate_nested_data_tys(&fst_ty, depth - 1)?;
+                }
+                self.validate_nested_data_tys(&snd_ty, depth - 1)
+            }
+            Term::Pi {
+                mult,
+                param_ty,
+                body_ty,
+            } => {
+                ensure_binding_mult(self.env, mult, &param_ty)?;
+                self.validate_nested_data_tys(&param_ty, depth - 1)?;
+                self.validate_nested_data_tys(&body_ty, depth - 1)
+            }
+            Term::ArrayTy { elem_ty, .. }
+            | Term::LazyTy(elem_ty)
+            | Term::Let { body: elem_ty, .. }
+            | Term::LetPair { body: elem_ty, .. } => {
+                self.validate_nested_data_tys(&elem_ty, depth - 1)
+            }
+            Term::If {
+                then_br, else_br, ..
+            } => {
+                self.validate_nested_data_tys(&then_br, depth - 1)?;
+                self.validate_nested_data_tys(&else_br, depth - 1)
+            }
+            Term::Match { arms, .. } => arms
+                .iter()
+                .try_for_each(|a| self.validate_nested_data_tys(&a.body, depth - 1)),
+            _ => Ok(()),
         }
     }
 }
 
 fn type_has(env: &Env, ty: &Term, pi: bool, bor: bool, depth: usize) -> Result<bool, KernelError> {
-    let mut fuel = DEFAULT_FUEL;
-    type_has_rec(env, ty, pi, bor, depth, &mut Vec::new(), &mut fuel)
+    TypeWalk::new(env).type_has(ty, pi, bor, depth)
 }
 
 fn contains_borrow_ty(env: &Env, ty: &Term) -> Result<bool, KernelError> {
@@ -682,6 +845,13 @@ fn borrow_field_ty(env: &Env, is_borrowed: bool, ty: Term) -> Result<Term, Kerne
     }
 }
 
+fn with_ctx_rollback<R>(ctx: &mut Vec<LocalEntry>, f: impl FnOnce(&mut Vec<LocalEntry>) -> R) -> R {
+    let n0 = ctx.len();
+    let r = f(ctx);
+    ctx.truncate(n0);
+    r
+}
+
 fn with_local<R>(
     ctx: &mut Vec<LocalEntry>,
     mult: Usage,
@@ -692,6 +862,31 @@ fn with_local<R>(
     let r = f(ctx);
     ctx.pop();
     r
+}
+
+fn with_two_locals<R>(
+    ctx: &mut Vec<LocalEntry>,
+    a: (Usage, Term),
+    b: (Usage, Term),
+    f: impl FnOnce(&mut Vec<LocalEntry>) -> R,
+) -> R {
+    with_ctx_rollback(ctx, |ctx| {
+        ctx.push(LocalEntry { mult: a.0, ty: a.1 });
+        ctx.push(LocalEntry { mult: b.0, ty: b.1 });
+        f(ctx)
+    })
+}
+
+fn with_rec_locals<R>(
+    ctx: &mut Vec<LocalEntry>,
+    mult: Usage,
+    arg_mult: Usage,
+    arg_ty: &Term,
+    ret_ty: &Term,
+    f: impl FnOnce(&mut Vec<LocalEntry>) -> R,
+) -> R {
+    let fn_ty = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
+    with_two_locals(ctx, (Usage::Many, fn_ty), (arg_mult, arg_ty.shift(1, 0)), f)
 }
 
 fn check_expr(
@@ -711,8 +906,7 @@ fn type_props(
     ty: &Term,
     depth: usize,
 ) -> Result<(ResourceMode, bool, bool), KernelError> {
-    let mut fuel = DEFAULT_FUEL;
-    type_props_rec(env, ty, depth, &mut Vec::new(), &mut fuel)
+    TypeWalk::new(env).type_props(ty, depth)
 }
 
 fn term_mentions_universe(env: &Env, ty: &Term, depth: usize) -> Result<bool, KernelError> {
@@ -722,15 +916,7 @@ fn term_mentions_universe(env: &Env, ty: &Term, depth: usize) -> Result<bool, Ke
     match whnf(env, ty, DEFAULT_FUEL)? {
         Term::Type(_) => Ok(true),
         Term::DataTy { name, .. } => Ok(env.get_inductive(&name).is_none_or(|d| d.level >= 1)),
-        Term::UnitTy
-        | Term::BoolTy
-        | Term::IntTy(_)
-        | Term::StrTy
-        | Term::BytesTy
-        | Term::Prop
-        | Term::Eq { .. }
-        | Term::IsFlat(_)
-        | Term::BorrowTy(_) => Ok(false),
+        t if is_ground_value_ty(&t) || matches!(t, Term::BorrowTy(_)) => Ok(false),
         Term::Pi { body_ty, .. } => term_mentions_universe(env, &body_ty, depth - 1),
         w @ (Term::Sigma { .. } | Term::RecordTy(_) | Term::ArrayTy { .. } | Term::LazyTy(_)) => {
             let mut found = false;
@@ -746,100 +932,12 @@ fn term_mentions_universe(env: &Env, ty: &Term, depth: usize) -> Result<bool, Ke
     }
 }
 
-/// Unified `(ResourceMode, is_concrete_copyable, maybe_unique)` structural analysis of `ty`.
-/// Fails closed at `depth == 0` or on `whnf` fuel exhaustion, breaks exact `(name, args)`
-/// cycles for mutual inductives, and marks stuck/existential types fail-closed.
-fn type_props_rec(
-    env: &Env,
-    ty: &Term,
-    depth: usize,
-    visiting: &mut Vec<(String, Vec<Term>)>,
-    fuel: &mut usize,
-) -> Result<(ResourceMode, bool, bool), KernelError> {
-    let fail_closed = (ResourceMode::LINEAR.join(ResourceMode::UNIQUE), false, true);
-    if depth == 0 {
-        return Ok(fail_closed);
-    }
-    match whnf_inner(env, ty, fuel, MAX_WHNF_DEPTH)? {
-        Term::UnitTy
-        | Term::BoolTy
-        | Term::IntTy(_)
-        | Term::StrTy
-        | Term::BytesTy
-        | Term::BorrowTy(_)
-        | Term::Prop
-        | Term::Eq { .. }
-        | Term::IsFlat(_) => Ok((ResourceMode::UNRESTRICTED, true, false)),
-        Term::Type(_) | Term::Pi { .. } | Term::Var(_) | Term::Global(_) => {
-            Ok((ResourceMode::UNRESTRICTED, false, true))
-        }
-        Term::RecordTy(fs) => fs.iter().try_fold(
-            (ResourceMode::UNRESTRICTED, true, false),
-            |(m, c, u), (_, f)| {
-                let (fm, fc, fu) = type_props_rec(env, f, depth - 1, visiting, fuel)?;
-                Ok((m.join(fm), c && fc, u || fu))
-            },
-        ),
-        Term::Sigma {
-            fst_mult,
-            fst_ty,
-            snd_ty,
-        } => {
-            if mentions_var(0, &snd_ty) && term_mentions_universe(env, &fst_ty, depth - 1)? {
-                return Ok(fail_closed);
-            }
-            let (fm, fc, fu) = if fst_mult == Usage::Zero {
-                (ResourceMode::UNRESTRICTED, true, false)
-            } else {
-                type_props_rec(env, &fst_ty, depth - 1, visiting, fuel)?
-            };
-            let (sm, sc, su) = type_props_rec(env, &snd_ty, depth - 1, visiting, fuel)?;
-            Ok((fm.join(sm), fc && sc, fu || su))
-        }
-        Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
-            type_props_rec(env, &elem_ty, depth - 1, visiting, fuel)
-        }
-        Term::DataTy { name, args } => {
-            if visiting.iter().any(|(n, a)| n == &name && a == &args) {
-                return Ok((ResourceMode::UNRESTRICTED, true, false));
-            }
-            let Some(d) = env.get_inductive(&name) else {
-                return Ok(fail_closed);
-            };
-            visiting.push((name.clone(), args.clone()));
-            let res = (|| {
-                let (mut eff_m, mut copyable, mut maybe_u) =
-                    (d.mode, !d.mode.is_substructural(), d.mode.is_unique());
-                for (m, f) in d.ctors.iter().flat_map(|c| &c.fields) {
-                    if *m == Usage::Zero {
-                        continue;
-                    }
-                    let inst = subst_params_bounded(f, &args, fuel)?;
-                    let (fm, fc, fu) = type_props_rec(env, &inst, depth - 1, visiting, fuel)?;
-                    eff_m = eff_m.join(fm);
-                    copyable = copyable && fc;
-                    maybe_u = maybe_u || fu;
-                }
-                Ok((
-                    eff_m,
-                    !eff_m.is_substructural() && copyable,
-                    eff_m.is_unique() || maybe_u,
-                ))
-            })();
-            visiting.pop();
-            res
-        }
-        _ => Ok(fail_closed),
-    }
-}
-
 fn type_resource_mode_res(env: &Env, ty: &Term) -> Result<ResourceMode, KernelError> {
     Ok(type_props(env, ty, 16)?.0)
 }
 
 pub fn type_resource_mode(env: &Env, ty: &Term) -> ResourceMode {
-    type_resource_mode_res(env, ty)
-        .unwrap_or_else(|_| ResourceMode::LINEAR.join(ResourceMode::UNIQUE))
+    type_resource_mode_res(env, ty).unwrap_or(ResourceMode::LINEAR_UNIQUE)
 }
 
 /// Returns `true` iff `ty` is concretely copyable in `glam-kernel` (matches `Borrow`/`Match`/`Proj`).
@@ -890,6 +988,23 @@ fn ensure_binding_mult(env: &Env, mult: Usage, ty: &Term) -> Result<(), KernelEr
     Ok(())
 }
 
+fn check_inductive_field(
+    env: &Env,
+    decl_mode: ResourceMode,
+    mult: Usage,
+    fty: &Term,
+    lbl: &str,
+) -> Result<ResourceMode, KernelError> {
+    check_first_order_raw(env, fty, lbl)?;
+    let fm = type_resource_mode_res(env, fty)?;
+    if fm.is_substructural() && (mult == Usage::Many || !decl_mode.is_substructural()) {
+        return Err(KernelError::SubstructuralRequiresLinearUsage(
+            fty.clone().into(),
+        ));
+    }
+    Ok(fm)
+}
+
 fn has_escaping_borrow_return(env: &Env, ty: &Term, depth: usize) -> Result<bool, KernelError> {
     if depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
@@ -901,22 +1016,14 @@ fn has_escaping_borrow_return(env: &Env, ty: &Term, depth: usize) -> Result<bool
 }
 
 fn try_infer_zero(env: &Env, ctx: &mut Vec<LocalEntry>, term: &Term) -> Option<Term> {
-    let n0 = ctx.len();
-    let res = infer(env, ctx, term, Usage::Zero).ok().map(|(ty, _)| ty);
-    ctx.truncate(n0);
-    res
+    with_ctx_rollback(ctx, |ctx| {
+        infer(env, ctx, term, Usage::Zero).ok().map(|(ty, _)| ty)
+    })
 }
 
 fn is_type_level(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> Result<bool, KernelError> {
     match whnf(env, ty, DEFAULT_FUEL)? {
-        Term::UnitTy
-        | Term::BoolTy
-        | Term::IntTy(_)
-        | Term::StrTy
-        | Term::BytesTy
-        | Term::Prop
-        | Term::Eq { .. }
-        | Term::IsFlat(_) => Ok(false),
+        t if is_ground_value_ty(&t) => Ok(false),
         Term::BorrowTy(inner) => is_type_level(env, ctx, &inner),
         Term::Type(_) => Ok(true),
         Term::DataTy { name, .. } => Ok(env.get_inductive(&name).is_none_or(|d| d.level >= 1)),
@@ -936,6 +1043,23 @@ fn app_allows_substructural_arg(env: &Env, fun: &Term) -> Result<bool, KernelErr
     )
 }
 
+fn check_val_type_level(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+    val: &Term,
+    allow_sub: bool,
+    check_prop_borrow: bool,
+    label: &str,
+) -> Result<(), KernelError> {
+    if is_type_level(env, ctx, ty)? {
+        check_type_level_term(env, ctx, val, allow_sub, label, 32)?;
+    } else if check_prop_borrow && matches!(whnf(env, ty, DEFAULT_FUEL)?, Term::Prop) {
+        check_borrow_escape(contains_borrow_ty(env, val)?, label, val)?;
+    }
+    Ok(())
+}
+
 fn check_type_level_sub(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -944,10 +1068,7 @@ fn check_type_level_sub(
     label: &str,
     depth: usize,
 ) -> Result<(), KernelError> {
-    let n0 = ctx.len();
-    let res = infer(env, ctx, sub, Usage::Zero);
-    ctx.truncate(n0);
-    let (sty, _) = res?;
+    let (sty, _) = with_ctx_rollback(ctx, |ctx| infer(env, ctx, sub, Usage::Zero))?;
     if is_type_level(env, ctx, &sty)? {
         check_type_level_term(env, ctx, sub, allow_sub, label, depth)?;
     }
@@ -1024,11 +1145,8 @@ fn check_type_level_term(
             body,
         } => {
             check_borrow_escape(contains_borrow_ty(env, arg_ty)?, label, arg_ty)?;
-            let fn_ty = Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone());
-            with_local(ctx, Usage::Many, fn_ty, |ctx| {
-                with_local(ctx, *mult, arg_ty.shift(1, 0), |ctx| {
-                    check_type_level_term(env, ctx, body, allow_sub, label, depth - 1)
-                })
+            with_rec_locals(ctx, *mult, *mult, arg_ty, ret_ty, |ctx| {
+                check_type_level_term(env, ctx, body, allow_sub, label, depth - 1)
             })
         }
         Term::Let {
@@ -1048,10 +1166,8 @@ fn check_type_level_term(
             check_type_level_sub(env, ctx, pair, allow_sub, label, depth - 1)?;
             let (pt, _) = infer(env, ctx, pair, Usage::Zero)?;
             let (fm, ft, st) = expect_sigma(env, &pt)?;
-            with_local(ctx, fm, *ft, |ctx| {
-                with_local(ctx, Usage::Many, *st, |ctx| {
-                    check_type_level_term(env, ctx, body, allow_sub, label, depth - 1)
-                })
+            with_two_locals(ctx, (fm, *ft), (Usage::Many, *st), |ctx| {
+                check_type_level_term(env, ctx, body, allow_sub, label, depth - 1)
             })
         }
         Term::Match {
@@ -1066,20 +1182,19 @@ fn check_type_level_term(
             let Term::DataTy { name, args } = inner else {
                 return Err(KernelError::ExpectedInductive(inner.into()));
             };
-            let decl = ind(env, &name)?.clone();
+            let decl = ind(env, &name)?;
             for arm in arms {
-                let n0 = ctx.len();
-                let _ = push_match_arm_fields(
-                    env,
-                    ctx,
-                    ctor(&decl, arm.ctor_idx)?,
-                    &args,
-                    is_b,
-                    Usage::One,
-                )?;
-                let r = check_type_level_term(env, ctx, &arm.body, allow_sub, label, depth - 1);
-                ctx.truncate(n0);
-                r?;
+                with_ctx_rollback(ctx, |ctx| {
+                    let _ = push_match_arm_fields(
+                        env,
+                        ctx,
+                        ctor(decl, arm.ctor_idx)?,
+                        &args,
+                        is_b,
+                        Usage::One,
+                    )?;
+                    check_type_level_term(env, ctx, &arm.body, allow_sub, label, depth - 1)
+                })?;
             }
             Ok(())
         }
@@ -1099,8 +1214,7 @@ fn check_type_level_term(
                     check_type_level_sub(env, ctx, a, allow_sub, label, depth - 1)?;
                 }
                 if !args.is_empty() {
-                    let mut f = DEFAULT_FUEL;
-                    validate_data_ty(env, name, args, &mut Vec::new(), 32, &mut f)?;
+                    TypeWalk::new(env).validate_data_ty(name, args, 32)?;
                 }
             }
             Ok(())
@@ -1115,107 +1229,6 @@ fn check_type_level_term(
                 }
             })
         }
-    }
-}
-
-fn validate_data_ty(
-    env: &Env,
-    name: &str,
-    args: &[Term],
-    visited: &mut Vec<(String, Vec<Term>)>,
-    depth: usize,
-    fuel: &mut usize,
-) -> Result<(), KernelError> {
-    if depth == 0 {
-        return Err(KernelError::ReductionFuelExhausted);
-    }
-    if visited.iter().any(|(n, a)| n == name && a == args) {
-        return Ok(());
-    }
-    let decl = ind(env, name)?.clone();
-    visited.push((name.to_string(), args.to_vec()));
-    let res = (|| {
-        for (fmult, fty) in decl
-            .ctors
-            .iter()
-            .flat_map(|c| &c.fields)
-            .filter(|(m, _)| *m != Usage::Zero)
-        {
-            let inst = subst_params_bounded(fty, args, fuel)?;
-            check_first_order_raw(env, &inst, &format!("DataTy::{name}"))?;
-            ensure_binding_mult(env, *fmult, &inst)?;
-            if !decl.mode.is_substructural()
-                && type_resource_mode_res(env, &inst)?.is_substructural()
-            {
-                return Err(KernelError::SubstructuralRequiresLinearUsage(inst.into()));
-            }
-            validate_nested_data_tys(env, &inst, visited, depth - 1, fuel)?;
-        }
-        Ok(())
-    })();
-    visited.pop();
-    res
-}
-
-fn validate_nested_data_tys(
-    env: &Env,
-    ty: &Term,
-    visited: &mut Vec<(String, Vec<Term>)>,
-    depth: usize,
-    fuel: &mut usize,
-) -> Result<(), KernelError> {
-    if depth == 0 {
-        return Err(KernelError::ReductionFuelExhausted);
-    }
-    match whnf_inner(env, ty, fuel, MAX_WHNF_DEPTH)? {
-        Term::DataTy { name, args } => {
-            validate_data_ty(env, &name, &args, visited, depth - 1, fuel)
-        }
-        Term::RecordTy(fs) => {
-            for (_, f) in fs {
-                validate_nested_data_tys(env, &f, visited, depth - 1, fuel)?;
-            }
-            Ok(())
-        }
-        Term::Sigma {
-            fst_mult,
-            fst_ty,
-            snd_ty,
-        } => {
-            ensure_binding_mult(env, fst_mult, &fst_ty)?;
-            if fst_mult != Usage::Zero {
-                validate_nested_data_tys(env, &fst_ty, visited, depth - 1, fuel)?;
-            }
-            validate_nested_data_tys(env, &snd_ty, visited, depth - 1, fuel)
-        }
-        Term::Pi {
-            mult,
-            param_ty,
-            body_ty,
-        } => {
-            ensure_binding_mult(env, mult, &param_ty)?;
-            validate_nested_data_tys(env, &param_ty, visited, depth - 1, fuel)?;
-            validate_nested_data_tys(env, &body_ty, visited, depth - 1, fuel)
-        }
-        Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
-            validate_nested_data_tys(env, &elem_ty, visited, depth - 1, fuel)
-        }
-        Term::If {
-            then_br, else_br, ..
-        } => {
-            validate_nested_data_tys(env, &then_br, visited, depth - 1, fuel)?;
-            validate_nested_data_tys(env, &else_br, visited, depth - 1, fuel)
-        }
-        Term::Match { arms, .. } => {
-            for a in arms {
-                validate_nested_data_tys(env, &a.body, visited, depth - 1, fuel)?;
-            }
-            Ok(())
-        }
-        Term::Let { body, .. } | Term::LetPair { body, .. } => {
-            validate_nested_data_tys(env, &body, visited, depth - 1, fuel)
-        }
-        _ => Ok(()),
     }
 }
 
@@ -1359,6 +1372,19 @@ impl<'a> PosCheck<'a> {
         }
     }
 
+    fn under_binder(
+        &self,
+        target: PosTarget<'_>,
+        bdepth: usize,
+        body: &Term,
+        depth: usize,
+    ) -> bool {
+        target
+            .shift(1)
+            .zip(bdepth.checked_add(1))
+            .is_some_and(|(st, nb)| self.strictly_pos(st, body, nb, depth))
+    }
+
     fn strictly_pos(
         &self,
         target: PosTarget<'_>,
@@ -1404,10 +1430,7 @@ impl<'a> PosCheck<'a> {
                 param_ty, body_ty, ..
             } => {
                 !mentions_target(self.env, target, &param_ty, depth - 1)
-                    && target
-                        .shift(1)
-                        .zip(bdepth.checked_add(1))
-                        .is_some_and(|(st, nb)| self.strictly_pos(st, &body_ty, nb, depth - 1))
+                    && self.under_binder(target, bdepth, &body_ty, depth - 1)
             }
             Term::App { fun, arg } => {
                 !mentions_target(self.env, target, &arg, depth - 1)
@@ -1415,26 +1438,10 @@ impl<'a> PosCheck<'a> {
             }
             // Explicit whitelist of strictly-positive type formers (`R3-S1-02`): stuck
             // binder-introducing eliminators (`LetPair`/`Match`/`Rec`/`Lam`/etc.) must not mention `target`!
-            Term::Type(_)
-            | Term::Prop
-            | Term::UnitTy
-            | Term::BoolTy
-            | Term::IntTy(_)
-            | Term::StrTy
-            | Term::BytesTy
-            | Term::UnitVal
-            | Term::BoolVal(_)
-            | Term::IntVal(_, _)
-            | Term::StrVal(_)
-            | Term::BytesVal(_)
-            | Term::Var(_)
-            | Term::Global(_) => true,
+            w if w.is_leaf() => true,
             Term::Sigma { fst_ty, snd_ty, .. } => {
                 self.strictly_pos(target, &fst_ty, bdepth, depth - 1)
-                    && target
-                        .shift(1)
-                        .zip(bdepth.checked_add(1))
-                        .is_some_and(|(st, nb)| self.strictly_pos(st, &snd_ty, nb, depth - 1))
+                    && self.under_binder(target, bdepth, &snd_ty, depth - 1)
             }
             Term::RecordTy(fs) => fs
                 .iter()
@@ -1568,10 +1575,9 @@ fn subst_params_bounded(ty: &Term, args: &[Term], fuel: &mut usize) -> Result<Te
 }
 
 fn is_prop(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> bool {
-    let n0 = ctx.len();
-    let ok = matches!(ensure_sort(env, ctx, ty), Ok(Term::Prop));
-    ctx.truncate(n0);
-    ok
+    with_ctx_rollback(ctx, |ctx| {
+        matches!(ensure_sort(env, ctx, ty), Ok(Term::Prop))
+    })
 }
 
 fn ensure_sort(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> Result<Term, KernelError> {
@@ -1817,12 +1823,8 @@ fn infer(
             ensure_binding_mult(env, mult, &param_ty)?;
             let arg_m = cbv_mode(env, mode, mult, &param_ty)?;
             let arg_u = check_expr(env, ctx, arg, &param_ty, arg_m)?;
-            if is_type_level(env, ctx, &param_ty)? {
-                let allow_sub = app_allows_substructural_arg(env, fun)?;
-                check_type_level_term(env, ctx, arg, allow_sub, "TypeArg", 32)?;
-            } else if matches!(whnf(env, &param_ty, DEFAULT_FUEL)?, Term::Prop) {
-                check_borrow_escape(contains_borrow_ty(env, arg)?, "PropArg", arg)?;
-            }
+            let allow_sub = app_allows_substructural_arg(env, fun)?;
+            check_val_type_level(env, ctx, &param_ty, arg, allow_sub, true, "TypeArg")?;
             Ok((subst_top_bounded(&body_ty, arg)?, fun_u.add(&arg_u)))
         }
 
@@ -1894,11 +1896,7 @@ fn infer_let_chain(
             let val_m = cbv_mode(env, mode, *mult, ty)?;
             let val_u = check_expr(env, ctx, val, ty, val_m)?;
             forbid_prop_runtime_capture(env, ctx, val_m, ty, &val_u, "Let.Prop")?;
-            if is_type_level(env, ctx, ty)? {
-                check_type_level_term(env, ctx, val, false, "Let.TypeVal", 32)?;
-            } else if matches!(whnf(env, ty, DEFAULT_FUEL)?, Term::Prop) {
-                check_borrow_escape(contains_borrow_ty(env, val)?, "Let.PropVal", val)?;
-            }
+            check_val_type_level(env, ctx, ty, val, false, true, "Let.TypeVal")?;
             for (a, v) in acc_u.0.iter_mut().zip(val_u.0.iter()) {
                 *a = *a + *v;
             }
@@ -1958,18 +1956,14 @@ fn infer_complex(
             let u1_m = cbv_mode(env, mode, *fst_mult, &fst_ty)?;
             let u1 = check_expr(env, ctx, fst, &fst_ty, u1_m)?;
             forbid_prop_runtime_capture(env, ctx, u1_m, &fst_ty, &u1, "Pair.fst")?;
-            if is_type_level(env, ctx, &fst_ty)? {
-                check_type_level_term(env, ctx, fst, false, "Sigma.TypeArg", 32)?;
-            }
+            check_val_type_level(env, ctx, &fst_ty, fst, false, false, "Sigma.TypeArg")?;
             let exp_snd = subst_top_bounded(&snd_ty, fst)?;
             check_first_order_raw(env, &exp_snd, "Pair.snd")?;
             let sm = sigma_snd_usage(env, ctx, Usage::One, *fst_mult, &fst_ty, &exp_snd, true)?;
             let u2_m = cbv_mode(env, mode, sm, &exp_snd)?;
             let u2 = check_expr(env, ctx, snd, &exp_snd, u2_m)?;
             forbid_prop_runtime_capture(env, ctx, u2_m, &exp_snd, &u2, "Pair.snd")?;
-            if is_type_level(env, ctx, &exp_snd)? {
-                check_type_level_term(env, ctx, snd, false, "Pair.TypeVal", 32)?;
-            }
+            check_val_type_level(env, ctx, &exp_snd, snd, false, false, "Pair.TypeVal")?;
             Ok(((**sigma_ty).clone(), u1.add(&u2)))
         }
 
@@ -2061,9 +2055,7 @@ fn infer_complex(
                     term_nodes_and_var(&fty, None, MAX_SUBST_NODES.saturating_sub(rec_nodes))
                         .ok_or(KernelError::ReductionFuelExhausted)?;
                 rec_nodes = rec_nodes.saturating_add(fnodes);
-                if is_type_level(env, ctx, &fty)? {
-                    check_type_level_term(env, ctx, fval, false, "RecordVal.TypeVal", 32)?;
-                }
+                check_val_type_level(env, ctx, &fty, fval, false, false, "RecordVal.TypeVal")?;
                 total_u = total_u.add(&u);
                 field_tys.push((fname.clone(), fty));
             }
@@ -2107,9 +2099,7 @@ fn infer_complex(
             let (ty, u) = infer(env, ctx, expr, mode)?;
             check_first_order_raw(env, &ty, "LazyVal")?;
             forbid_prop_runtime_capture(env, ctx, mode, &ty, &u, "LazyVal.Prop")?;
-            if is_type_level(env, ctx, &ty)? {
-                check_type_level_term(env, ctx, expr, false, "LazyVal.TypeVal", 32)?;
-            }
+            check_val_type_level(env, ctx, &ty, expr, false, false, "LazyVal.TypeVal")?;
             for (i, e) in ctx.iter().enumerate() {
                 if u.0[i] != Usage::Zero {
                     check_borrow_escape(contains_borrow_ty(env, &e.ty)?, "LazyVal", &e.ty)?;
@@ -2139,31 +2129,21 @@ fn infer_complex(
         }
 
         Term::DataTy { name, args } => {
-            let decl = ind(env, name)?.clone();
+            let decl = ind(env, name)?;
             check_arity(format!("DataTy::{name}"), decl.params.len(), args.len())?;
             let mut fuel = DEFAULT_FUEL;
+            let lbl = format!("DataTy::{name}");
             for (i, (arg, (_, pty))) in args.iter().zip(decl.params.iter()).enumerate() {
                 let exp_pty = subst_params_bounded(pty, &args[..i], &mut fuel)?;
                 let _ = check_expr(env, ctx, arg, &exp_pty, Usage::Zero)?;
                 if is_type_level(env, ctx, &exp_pty)? {
-                    check_type_level_term(
-                        env,
-                        ctx,
-                        arg,
-                        decl.mode.is_substructural(),
-                        &format!("DataTy::{name}"),
-                        32,
-                    )?;
+                    check_type_level_term(env, ctx, arg, decl.mode.is_substructural(), &lbl, 32)?;
                 } else {
-                    check_borrow_escape(
-                        contains_borrow_ty(env, arg)?,
-                        &format!("DataTy::{name}"),
-                        arg,
-                    )?;
+                    check_borrow_escape(contains_borrow_ty(env, arg)?, &lbl, arg)?;
                 }
             }
             if !args.is_empty() {
-                validate_data_ty(env, name, args, &mut Vec::new(), 32, &mut fuel)?;
+                TypeWalk::new(env).validate_data_ty(name, args, 32)?;
             }
             Ok((Term::Type(decl.level), z()))
         }
@@ -2174,8 +2154,8 @@ fn infer_complex(
             type_args,
             fields,
         } => {
-            let decl = ind(env, data_name)?.clone();
-            let ctor = ctor(&decl, *ctor_idx)?;
+            let decl = ind(env, data_name)?;
+            let ctor = ctor(decl, *ctor_idx)?;
             let lbl = format!("Ctor::{data_name}::{}", ctor.name);
             check_arity(&lbl, decl.params.len(), type_args.len())?;
             check_arity(&lbl, ctor.fields.len(), fields.len())?;
@@ -2191,16 +2171,15 @@ fn infer_complex(
                 let m = cbv_mode(env, mode, *fm, &exp)?;
                 let fu = check_expr(env, ctx, fv, &exp, m)?;
                 forbid_prop_runtime_capture(env, ctx, m, &exp, &fu, "Ctor.Prop")?;
-                if is_type_level(env, ctx, &exp)? {
-                    check_type_level_term(
-                        env,
-                        ctx,
-                        fv,
-                        decl.mode.is_substructural(),
-                        "Ctor.TypeVal",
-                        32,
-                    )?;
-                }
+                check_val_type_level(
+                    env,
+                    ctx,
+                    &exp,
+                    fv,
+                    decl.mode.is_substructural(),
+                    false,
+                    "Ctor.TypeVal",
+                )?;
                 total_u = total_u.add(&fu);
             }
             Ok((res_ty, total_u))
@@ -2222,12 +2201,12 @@ fn infer_complex(
             else {
                 return Err(KernelError::ExpectedInductive(Box::new(inner)));
             };
-            let decl = ind(env, &data_name)?.clone();
+            let decl = ind(env, &data_name)?;
             let mut covered = vec![false; decl.ctors.len()];
             let mut joined_arms: Option<UsageVec> = None;
 
             for arm in arms {
-                let ctor = ctor(&decl, arm.ctor_idx)?;
+                let ctor = ctor(decl, arm.ctor_idx)?;
                 if covered[arm.ctor_idx] {
                     return Err(KernelError::UnknownCtor(data_name, arm.ctor_idx));
                 }
@@ -2237,16 +2216,15 @@ fn infer_complex(
                     arm.field_count,
                 )?;
                 covered[arm.ctor_idx] = true;
-                let field_uses =
-                    push_match_arm_fields(env, ctx, ctor, &type_args, is_borrowed, mode)?;
-                let res = infer(env, ctx, &arm.body, mode).and_then(|(arm_ty, arm_u)| {
+                let (field_uses, mut arm_u) = with_ctx_rollback(ctx, |ctx| {
+                    let field_uses =
+                        push_match_arm_fields(env, ctx, ctor, &type_args, is_borrowed, mode)?;
+                    let (arm_ty, arm_u) = infer(env, ctx, &arm.body, mode)?;
                     let fk =
                         isize::try_from(arm.field_count).map_err(|_| KernelError::UnboundVar(0))?;
                     expect_eq(env, ctx, &arm_ty, &ret_ty.shift(fk, 0))?;
-                    Ok(arm_u)
-                });
-                ctx.truncate(n);
-                let mut arm_u = res?;
+                    Ok((field_uses, arm_u))
+                })?;
                 for &exp in field_uses.iter().rev() {
                     check_mult(n, exp, arm_u.pop_last())?;
                 }
@@ -2278,14 +2256,12 @@ fn infer_complex(
             let fn_ty = Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone());
             let _ = ensure_sort(env, ctx, &fn_ty)?;
             let arg_use = mode * *mult;
-            let body_u = with_local(ctx, Usage::Many, fn_ty.clone(), |ctx| {
-                with_local(ctx, arg_use, arg_ty.shift(1, 0), |ctx| {
-                    let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
-                    check_mult(n + 1, arg_use, body_u.pop_last())?;
-                    let _ = body_u.pop_last();
-                    expect_eq(env, ctx, &body_ty, &ret_ty.shift(1, 1))?;
-                    Ok(body_u)
-                })
+            let body_u = with_rec_locals(ctx, *mult, arg_use, arg_ty, ret_ty, |ctx| {
+                let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
+                check_mult(n + 1, arg_use, body_u.pop_last())?;
+                let _ = body_u.pop_last();
+                expect_eq(env, ctx, &body_ty, &ret_ty.shift(1, 1))?;
+                Ok(body_u)
             })?;
             check_structural_rec(body, 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
             for (i, e) in ctx.iter().enumerate() {
@@ -2327,11 +2303,12 @@ fn infer_complex(
             } else {
                 mode
             };
-            let (cont_ty, mut cont_u) = with_local(ctx, target_use, target_ty, |ctx| {
-                with_local(ctx, res_use, obs_ty_outer.shift(1, 0), |ctx| {
-                    infer(env, ctx, cont, mode)
-                })
-            })?;
+            let (cont_ty, mut cont_u) = with_two_locals(
+                ctx,
+                (target_use, target_ty),
+                (res_use, obs_ty_outer.shift(1, 0)),
+                |ctx| infer(env, ctx, cont, mode),
+            )?;
             check_mult(n + 1, res_use, cont_u.pop_last())?;
             check_mult(n, target_use, cont_u.pop_last())?;
             Ok((pop_type(&cont_ty, 2)?, target_u.add(&obs_u).add(&cont_u)))
@@ -2581,35 +2558,36 @@ fn as_binder(t: &Term) -> Option<(u8, Usage, &Term, &Term)> {
     }
 }
 
-fn as_subterms(t: &Term) -> Option<(u8, Vec<&Term>)> {
+fn as_subterms(t: &Term) -> Option<(u8, usize, [&Term; 3])> {
+    const D: &Term = &Term::UnitTy;
     match t {
-        Term::LazyTy(x) => Some((0, vec![x])),
-        Term::LazyVal(x) => Some((1, vec![x])),
-        Term::Force(x) => Some((2, vec![x])),
-        Term::IsFlat(x) => Some((3, vec![x])),
-        Term::BorrowTy(x) => Some((4, vec![x])),
-        Term::App { fun: a, arg: b } => Some((5, vec![a, b])),
-        Term::ArrayTy { len: a, elem_ty: b } => Some((6, vec![a, b])),
+        Term::LazyTy(x) => Some((0, 1, [x, D, D])),
+        Term::LazyVal(x) => Some((1, 1, [x, D, D])),
+        Term::Force(x) => Some((2, 1, [x, D, D])),
+        Term::IsFlat(x) => Some((3, 1, [x, D, D])),
+        Term::BorrowTy(x) => Some((4, 1, [x, D, D])),
+        Term::App { fun: a, arg: b } => Some((5, 2, [a, b, D])),
+        Term::ArrayTy { len: a, elem_ty: b } => Some((6, 2, [a, b, D])),
         Term::TryAlt {
             primary: a,
             fallback: b,
-        } => Some((7, vec![a, b])),
+        } => Some((7, 2, [a, b, D])),
         Term::Eq {
             ty: a,
             lhs: b,
             rhs: c,
-        } => Some((8, vec![a, b, c])),
+        } => Some((8, 3, [a, b, c])),
         Term::If {
             cond: a,
             then_br: b,
             else_br: c,
-        } => Some((9, vec![a, b, c])),
+        } => Some((9, 3, [a, b, c])),
         Term::Pair {
             fst_mult: m,
             fst: a,
             snd: b,
             sigma_ty: t,
-        } => Some((10 + m.tag(), vec![t, a, b])),
+        } => Some((10 + m.tag(), 3, [t, a, b])),
         _ => None,
     }
 }
@@ -2683,11 +2661,11 @@ fn def_eq_structural(
                 def_eq_inner(env, ctx, b1, b2, fuel, depth)
             })?);
     }
-    if let (Some((k1, x1)), Some((k2, x2))) = (as_subterms(wa), as_subterms(wb)) {
-        if k1 != k2 || x1.len() != x2.len() {
+    if let (Some((k1, n1, x1)), Some((k2, n2, x2))) = (as_subterms(wa), as_subterms(wb)) {
+        if k1 != k2 || n1 != n2 {
             return Ok(false);
         }
-        for (a, b) in x1.into_iter().zip(x2) {
+        for (a, b) in x1[..n1].iter().zip(&x2[..n2]) {
             if !def_eq_inner(env, ctx, a, b, fuel, depth)? {
                 return Ok(false);
             }
@@ -2748,10 +2726,8 @@ fn def_eq_structural(
             } else {
                 (Usage::Many, Term::UnitTy.into(), Term::UnitTy.into())
             };
-            with_local(ctx, fm, *ft, |ctx| {
-                with_local(ctx, Usage::Many, *st, |ctx| {
-                    def_eq_inner(env, ctx, b1, b2, fuel, depth)
-                })
+            with_two_locals(ctx, (fm, *ft), (Usage::Many, *st), |ctx| {
+                def_eq_inner(env, ctx, b1, b2, fuel, depth)
             })
         }
         (
@@ -2778,7 +2754,7 @@ fn def_eq_structural(
             let Ok((is_b, Term::DataTy { name, args })) = unwrap_borrow(env, &s_ty) else {
                 return Ok(false);
             };
-            let Some(decl) = env.get_inductive(&name).cloned() else {
+            let Some(decl) = env.get_inductive(&name) else {
                 return Ok(false);
             };
             for (x, y) in a1.iter().zip(a2) {
@@ -2791,11 +2767,11 @@ fn def_eq_structural(
                 {
                     return Ok(false);
                 }
-                let n0 = ctx.len();
-                let _ = push_match_arm_fields(env, ctx, c, &args, is_b, Usage::One)?;
-                let eq = def_eq_inner(env, ctx, &x.body, &y.body, fuel, depth);
-                ctx.truncate(n0);
-                if !eq? {
+                let eq = with_ctx_rollback(ctx, |ctx| {
+                    let _ = push_match_arm_fields(env, ctx, c, &args, is_b, Usage::One)?;
+                    def_eq_inner(env, ctx, &x.body, &y.body, fuel, depth)
+                })?;
+                if !eq {
                     return Ok(false);
                 }
             }
@@ -2819,16 +2795,9 @@ fn def_eq_structural(
             && with_local(ctx, *m1, (**a1).clone(), |ctx| {
                 def_eq_inner(env, ctx, r1, r2, fuel, depth)
             })?
-            && with_local(
-                ctx,
-                Usage::Many,
-                Term::pi(*m1, (**a1).clone(), (**r1).clone()),
-                |ctx| {
-                    with_local(ctx, *m1, a1.shift(1, 0), |ctx| {
-                        def_eq_inner(env, ctx, b1, b2, fuel, depth)
-                    })
-                },
-            )?),
+            && with_rec_locals(ctx, *m1, *m1, a1, r1, |ctx| {
+                def_eq_inner(env, ctx, b1, b2, fuel, depth)
+            })?),
         (Term::RecordTy(f1), Term::RecordTy(f2)) | (Term::RecordVal(f1), Term::RecordVal(f2)) => {
             if f1.len() != f2.len() {
                 return Ok(false);
