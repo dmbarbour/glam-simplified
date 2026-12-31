@@ -1627,4 +1627,97 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn cli_verify_export_lean_writes_complete_package_and_rejects_bad_flags() {
+        let home = temp_dir("verify_export_lean_home");
+        let out16 = temp_dir("verify_export_lean_16");
+        let out32 = temp_dir("verify_export_lean_32");
+        let ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+
+        dispatch(&ctx, &["seed-demo".into()]).expect("seed-demo");
+        dispatch(
+            &ctx,
+            &[
+                "verify".into(),
+                "--export-lean".into(),
+                out16.to_string_lossy().into_owned(),
+            ],
+        )
+        .expect("verify --export-lean main/head");
+        dispatch(
+            &ctx,
+            &[
+                "verify".into(),
+                "align-32".into(),
+                "--export-lean".into(),
+                out32.to_string_lossy().into_owned(),
+                "--json".into(),
+            ],
+        )
+        .expect("verify align-32 --export-lean --json");
+
+        for dir in [&out16, &out32] {
+            let tc = std::fs::read_to_string(dir.join("lean-toolchain")).expect("lean-toolchain");
+            assert_eq!(tc.trim(), "leanprover/lean4:v4.37.1");
+            let vcs = std::fs::read_to_string(dir.join("HoareVCs.lean")).expect("HoareVCs.lean");
+            assert!(vcs.contains("import Std.Tactic.BVDecide"));
+            assert!(vcs.contains("#print axioms GlamHoareExport."));
+            assert!(!vcs.contains("sorry"));
+            let obj =
+                std::fs::read_to_string(dir.join("ObjectTerms.lean")).expect("ObjectTerms.lean");
+            assert!(obj.contains("namespace GlamObjectExport"));
+            assert!(!obj.contains("sorry"));
+            let readme = std::fs::read_to_string(dir.join("README.md")).expect("README.md");
+            assert!(readme.contains("lean HoareVCs.lean"));
+        }
+
+        // Flag validation: missing arg, flag-as-dir, duplicate flag all fail cleanly.
+        assert!(dispatch(&ctx, &["verify".into(), "--export-lean".into()]).is_err());
+        assert!(
+            dispatch(
+                &ctx,
+                &["verify".into(), "--export-lean".into(), "--json".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch(
+                &ctx,
+                &[
+                    "verify".into(),
+                    "--export-lean".into(),
+                    out16.to_string_lossy().into_owned(),
+                    "--export-lean".into(),
+                    out32.to_string_lossy().into_owned(),
+                ]
+            )
+            .is_err()
+        );
+
+        // `glam shell` routes `verify align-32 --export-lean <dir>` cleanly without double-composing!
+        let db = GlamDb::open(&home).unwrap();
+        let proj_spec = crate::commands::shell_target_spec(
+            &db,
+            "main",
+            "align-32",
+            &[
+                "verify".into(),
+                "head".into(),
+                "--export-lean".into(),
+                "/tmp/x".into(),
+            ],
+        );
+        assert_eq!(proj_spec, "main");
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&out16);
+        let _ = std::fs::remove_dir_all(&out32);
+    }
 }

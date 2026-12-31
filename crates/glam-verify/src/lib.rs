@@ -6,6 +6,7 @@
 
 pub mod bitblast;
 pub mod hoare;
+pub mod lean_export;
 pub mod lrat;
 pub mod mutate;
 pub mod search;
@@ -22,6 +23,12 @@ pub use hoare::{
     FnLogAddBug, LabelContract, SymState, TypedLabelDef, TypedLabelRef, VerifiedFrag,
     VerifiedFragBuilder, build_fn_log_add, concat_verified, package_pcc_dir, split_typed_label,
     split_typed_label_with_contract,
+};
+pub use lean_export::{
+    ExportedLeanVc, LEAN_TOOLCHAIN_VERSION, LeanExportConfig, LeanExportPackage, LeanObjectExport,
+    LeanVcExport, build_lean_export_package, export_erased_term_to_lean,
+    export_resolved_object_to_lean, export_vc_set_to_lean, lean_escape_ident,
+    sanitize_lean_comment, vc_to_lean_theorem,
 };
 pub use lrat::{CnfFormula, LratCheckStats, LratProof, LratStep, verify_lrat};
 pub use mutate::{LawMutant, MutantOutcome, MutationCache, MutationReport, run_law_mutations};
