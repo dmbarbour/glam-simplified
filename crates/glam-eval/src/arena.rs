@@ -114,13 +114,20 @@ impl ArenaTracker {
     }
 }
 
-/// Count unique symbolic nodes in `v` in `O(unique nodes)` iff `v` contains NO nested
-/// `ArrayBuf::Generic`. Returns `None` immediately upon hitting any `ArrayBuf::Generic`.
-pub(crate) fn symbolic_count_if_no_generic_array(v: &Value) -> Option<usize> {
-    let mut visited: HashSet<(u8, usize)> = HashSet::new();
+/// Count unique symbolic nodes in `v` using a caller-supplied `visited` set and step `budget`
+/// (`R4-S3-03`), returning `None` if `v` contains any `ArrayBuf::Generic` or exceeds `budget`.
+pub(crate) fn symbolic_count_bounded_shared(
+    v: &Value,
+    visited: &mut HashSet<(u8, usize)>,
+    budget: &mut usize,
+) -> Option<usize> {
     let mut stack: Vec<&Value> = vec![v];
     let mut count = 0usize;
     while let Some(cur) = stack.pop() {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
         match cur {
             Value::Erased
             | Value::Unit
@@ -168,6 +175,17 @@ pub(crate) fn symbolic_count_if_no_generic_array(v: &Value) -> Option<usize> {
         }
     }
     Some(count)
+}
+
+/// Count unique symbolic nodes in `v` up to `max_steps` iff `v` contains NO nested
+/// `ArrayBuf::Generic` (`R4-S3-03`). Returns `None` on nested generic array or budget exhaustion.
+pub(crate) fn symbolic_count_if_no_generic_array_bounded(
+    v: &Value,
+    max_steps: usize,
+) -> Option<usize> {
+    let mut visited = HashSet::new();
+    let mut budget = max_steps;
+    symbolic_count_bounded_shared(v, &mut visited, &mut budget)
 }
 
 /// Iteratively count unique retained symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`)

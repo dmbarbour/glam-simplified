@@ -2,7 +2,7 @@
 //! branch-relaxation fixpoint (built purely as a library layer atop `Monoid`,
 //! `LinearBuilder`, `WriteOncePool`, and `BlobRope`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use glam_hash::ArtifactHash;
@@ -57,7 +57,7 @@ pub struct FragmentBuf {
     pub items: Vec<FragmentItem>,
     /// Separate published symbols (`.publish Name Label`), kept distinct from anonymous labels.
     pub published: BTreeMap<String, LabelId>,
-    pub duplicate_symbols: Vec<String>,
+    pub duplicate_symbols: BTreeSet<String>,
 }
 
 impl FragmentBuf {
@@ -69,7 +69,7 @@ impl FragmentBuf {
         Self {
             items: Vec::with_capacity(cap),
             published: BTreeMap::new(),
-            duplicate_symbols: Vec::new(),
+            duplicate_symbols: BTreeSet::new(),
         }
     }
 
@@ -135,7 +135,7 @@ impl FragmentBuf {
         let name = name.into();
         if let Some(&prev) = self.published.get(&name) {
             if prev != label {
-                self.duplicate_symbols.push(name);
+                self.duplicate_symbols.insert(name);
             }
         } else {
             self.published.insert(name, label);
@@ -174,11 +174,11 @@ impl Monoid for FragmentBuf {
         } else {
             self.items.append(&mut other.items);
         }
-        self.duplicate_symbols.append(&mut other.duplicate_symbols);
+        self.duplicate_symbols.extend(other.duplicate_symbols);
         for (name, lbl) in other.published {
             if let Some(&prev) = self.published.get(&name) {
                 if prev != lbl {
-                    self.duplicate_symbols.push(name);
+                    self.duplicate_symbols.insert(name);
                 }
             } else {
                 self.published.insert(name, lbl);
@@ -223,7 +223,7 @@ pub fn layout_and_relax(
     text: &FragmentBuf,
     rodata_pool: &WriteOncePool<u64, Vec<u8>>,
 ) -> Result<LinkedBinary, LayoutError> {
-    if let Some(dup) = text.duplicate_symbols.first() {
+    if let Some(dup) = text.duplicate_symbols.iter().next() {
         return Err(LayoutError::DuplicatePublishedSymbol(dup.clone()));
     }
     let rodata_entries = rodata_pool

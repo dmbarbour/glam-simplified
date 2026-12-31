@@ -13,8 +13,8 @@ use glam_hash::{CanonicalHasher, Digest, SpecHash};
 use glam_kernel::{IntKind, Term};
 use glam_obj::SlotPath;
 
-use crate::arena::symbolic_count_if_no_generic_array;
-use crate::artifact::{BlobRope, Dir};
+use crate::arena::{symbolic_count_bounded_shared, symbolic_count_if_no_generic_array_bounded};
+use crate::artifact::{BlobRope, Dir, drop_values_and_dirs};
 
 /// Compact unboxed-fast-path array backing buffer (representation-independent `PartialEq`/`content_hash`, AUD-067).
 #[derive(Clone, Debug)]
@@ -48,12 +48,16 @@ impl PartialEq for ArrayBuf {
 impl Eq for ArrayBuf {}
 
 impl ArrayBuf {
-    /// Construct a `Generic` backing buffer with cached symbolic-node metadata (`R2-S3-11`).
+    /// Construct a `Generic` backing buffer with bounded DAG-memoized symbolic-node metadata
+    /// (`R2-S3-11`, `R4-S3-03`) sharing one `visited` set across all items so `O(M*K)` DAG
+    /// amplification never occurs.
     pub fn generic(items: Vec<Value>) -> Self {
         let mut sym_nodes = 0usize;
         let mut has_nested_array = false;
+        let mut visited = HashSet::new();
+        let mut budget = items.len().saturating_mul(2).max(256);
         for item in &items {
-            match symbolic_count_if_no_generic_array(item) {
+            match symbolic_count_bounded_shared(item, &mut visited, &mut budget) {
                 Some(n) => sym_nodes = sym_nodes.saturating_add(n),
                 None => {
                     has_nested_array = true;
@@ -141,12 +145,16 @@ impl ArrayBuf {
                 val,
             ) => {
                 if !*has_nested_array {
-                    let old_cnt = symbolic_count_if_no_generic_array(&items[idx]).unwrap_or(0);
-                    match symbolic_count_if_no_generic_array(&val) {
-                        Some(new_cnt) => {
+                    // Bound per-write symbolic count walk to 64 nodes so storing a huge DAG flips
+                    // cleanly to amortized fallback in O(1) (`R4-S3-03`)!
+                    match (
+                        symbolic_count_if_no_generic_array_bounded(&items[idx], 64),
+                        symbolic_count_if_no_generic_array_bounded(&val, 64),
+                    ) {
+                        (Some(old_cnt), Some(new_cnt)) => {
                             *sym_nodes = sym_nodes.saturating_sub(old_cnt).saturating_add(new_cnt);
                         }
-                        None => *has_nested_array = true,
+                        _ => *has_nested_array = true,
                     }
                 }
                 items[idx] = val;
@@ -259,7 +267,7 @@ pub enum Value {
     Array(Arc<ArrayBuf>),
     Lazy(Arc<LazyHandle>),
     Blob(BlobRope),
-    Dir(Dir),
+    Dir(Arc<Dir>),
 }
 
 impl PartialEq for Value {
@@ -413,7 +421,7 @@ impl PartialEq for Value {
                     }
                 }
                 (Value::Dir(a), Value::Dir(b)) => {
-                    if a.content_hash() != b.content_hash() {
+                    if !Arc::ptr_eq(a, b) && a.content_hash() != b.content_hash() {
                         return false;
                     }
                 }
@@ -427,50 +435,66 @@ impl PartialEq for Value {
 impl Eq for Value {}
 
 impl Drop for Value {
-    /// Iterative drop preventing stack overflow and exponential traversal on deep or shared
-    /// `Data`/`Pair`/`Record`/`Lazy`/`Array(Generic)` DAGs (`R3-S3-03`, `R3-S3-05`).
+    /// Unified iterative drop preventing stack overflow and exponential traversal across
+    /// `Data`/`Pair`/`Record`/`Lazy`/`Array(Generic)`/`Dir`/`LazyArtifact` graphs (`R3-S3-03`, `R4-S3-02`).
     fn drop(&mut self) {
-        let mut stack: Vec<Value> = Vec::new();
-        let drain_into = |val: &mut Value, stack: &mut Vec<Value>| match val {
+        let mut vals: Vec<Value> = Vec::new();
+        let mut dir_maps = Vec::new();
+        match self {
             Value::Record(arc) => {
                 if let Some(fs) = Arc::get_mut(arc) {
                     for (_, v) in fs.drain(..) {
-                        stack.push(v);
+                        vals.push(v);
                     }
                 }
             }
             Value::Pair(arc) => {
                 if let Some((a, b)) = Arc::get_mut(arc) {
-                    stack.push(std::mem::replace(a, Value::Erased));
-                    stack.push(std::mem::replace(b, Value::Erased));
+                    vals.push(std::mem::replace(a, Value::Erased));
+                    vals.push(std::mem::replace(b, Value::Erased));
                 }
             }
             Value::Data { fields, .. } => {
                 if let Some(fs) = Arc::get_mut(fields) {
                     for v in fs.drain(..) {
-                        stack.push(v);
+                        vals.push(v);
                     }
                 }
             }
             Value::Lazy(arc) => {
                 if let Some(lh) = Arc::get_mut(arc) {
                     for v in lh.env_data.drain(..) {
-                        stack.push(v);
+                        vals.push(v);
                     }
                 }
             }
             Value::Array(arc_buf) => {
                 if let Some(ArrayBuf::Generic { items, .. }) = Arc::get_mut(arc_buf) {
                     for v in items.drain(..) {
-                        stack.push(v);
+                        vals.push(v);
                     }
                 }
             }
-            _ => {}
-        };
-        drain_into(self, &mut stack);
-        while let Some(mut cur) = stack.pop() {
-            drain_into(&mut cur, &mut stack);
+            Value::Dir(arc_dir) => {
+                if let Some(d) = Arc::get_mut(arc_dir)
+                    && !d.is_empty()
+                {
+                    dir_maps.push(d.take_entries());
+                }
+            }
+            _ => return,
+        }
+        if !vals.is_empty() || !dir_maps.is_empty() {
+            drop_values_and_dirs(vals, dir_maps);
+        }
+    }
+}
+
+impl Drop for LazyHandle {
+    fn drop(&mut self) {
+        if !self.env_data.is_empty() {
+            let drained = std::mem::take(&mut self.env_data);
+            drop_values_and_dirs(drained, Vec::new());
         }
     }
 }
@@ -482,6 +506,10 @@ impl Value {
 
     pub fn bytes(b: impl Into<Vec<u8>>) -> Self {
         Value::Bytes(Arc::new(b.into()))
+    }
+
+    pub fn dir(d: Dir) -> Self {
+        Value::Dir(Arc::new(d))
     }
 
     pub fn pair(a: Value, b: Value) -> Self {
@@ -525,21 +553,31 @@ impl Value {
         }
     }
 
-    pub fn into_str(self) -> Option<String> {
+    pub fn into_str_arc(self) -> Option<Arc<String>> {
         let arc = match &self {
             Value::Str(a) => Arc::clone(a),
             _ => return None,
         };
         drop(self);
-        Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
+        Some(arc)
     }
 
-    pub fn into_bytes(self) -> Option<Vec<u8>> {
+    pub fn into_bytes_arc(self) -> Option<Arc<Vec<u8>>> {
         let arc = match &self {
             Value::Bytes(a) => Arc::clone(a),
             _ => return None,
         };
         drop(self);
+        Some(arc)
+    }
+
+    pub fn into_str(self) -> Option<String> {
+        let arc = self.into_str_arc()?;
+        Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
+    }
+
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        let arc = self.into_bytes_arc()?;
         Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
     }
 
@@ -596,11 +634,18 @@ impl Value {
         Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
     }
 
-    pub fn into_dir(mut self) -> Option<Dir> {
-        match &mut self {
-            Value::Dir(d) => Some(std::mem::take(d)),
-            _ => None,
-        }
+    pub fn into_dir_arc(self) -> Option<Arc<Dir>> {
+        let arc = match &self {
+            Value::Dir(a) => Arc::clone(a),
+            _ => return None,
+        };
+        drop(self);
+        Some(arc)
+    }
+
+    pub fn into_dir(self) -> Option<Dir> {
+        let arc = self.into_dir_arc()?;
+        Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
     }
 
     /// Canonical BLAKE3-256 Merkle content hash of any pure first-order runtime `Value`.
@@ -805,7 +850,15 @@ impl Value {
                             h.write_u8(11).write_digest(b.content_hash().digest());
                         }
                         Value::Dir(d) => {
-                            h.write_u8(12).write_digest(d.content_hash().digest());
+                            h.write_u8(12);
+                            let key = (12u8, Arc::as_ptr(d) as usize);
+                            if let Some(&dig) = memo.get(&key) {
+                                h.write_digest(dig);
+                            } else {
+                                let dig = d.content_hash().digest();
+                                memo.insert(key, dig);
+                                h.write_digest(dig);
+                            }
                         }
                     }
                 }

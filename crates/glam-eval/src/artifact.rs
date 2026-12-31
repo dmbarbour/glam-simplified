@@ -11,6 +11,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use glam_hash::ArtifactHash;
 
 use crate::algebra::Monoid;
+use crate::eval::ObjectEvaluator;
+use crate::value::{ArrayBuf, Value};
+
+/// Maximum number of blob entries materialized by `Dir::try_collect_blobs` to defeat
+/// exponential DAG zip-bombs (`2^40`-path DAG directories, `R4-S3-06`).
+pub const MAX_COLLECT_BLOBS: usize = 100_000;
 
 type LazyChunkFn = Arc<dyn Fn() -> Arc<[u8]> + Send + Sync>;
 
@@ -34,6 +40,10 @@ pub enum BlobRope {
     Empty,
     Leaf {
         bytes: Arc<[u8]>,
+    },
+    /// Zero-copy shared leaf backed directly by a `Value::Bytes(Arc<Vec<u8>>)` (`R4-S3-01`).
+    SharedLeaf {
+        bytes: Arc<Vec<u8>>,
     },
     /// Deferred leaf whose generator only runs when a read overlaps this slice.
     LazyLeaf {
@@ -60,6 +70,14 @@ impl BlobRope {
         BlobRope::Leaf {
             bytes: Arc::from(bytes),
         }
+    }
+
+    /// Zero-copy `O(1)` leaf sharing an existing `Arc<Vec<u8>>` without cloning (`R4-S3-01`).
+    pub fn from_arc_bytes(bytes: Arc<Vec<u8>>) -> Self {
+        if bytes.is_empty() {
+            return BlobRope::Empty;
+        }
+        BlobRope::SharedLeaf { bytes }
     }
 
     /// Construct a lazy leaf with known byte length `len` whose generator is only
@@ -122,6 +140,7 @@ impl BlobRope {
         match self {
             BlobRope::Empty => 0,
             BlobRope::Leaf { bytes, .. } => bytes.len(),
+            BlobRope::SharedLeaf { bytes } => bytes.len(),
             BlobRope::LazyLeaf { len, .. } => *len,
             BlobRope::Concat { len, .. } => *len,
         }
@@ -171,6 +190,10 @@ impl BlobRope {
                     let end = off.saturating_add(cnt).min(bytes.len());
                     out.extend_from_slice(&bytes[off..end]);
                 }
+                BlobRope::SharedLeaf { bytes } => {
+                    let end = off.saturating_add(cnt).min(bytes.len());
+                    out.extend_from_slice(&bytes[off..end]);
+                }
                 BlobRope::LazyLeaf { len, cache, thunk } => {
                     let bytes = Self::force_lazy_leaf(*len, cache, thunk);
                     let end = off.saturating_add(cnt).min(bytes.len());
@@ -215,6 +238,7 @@ impl BlobRope {
             match node {
                 BlobRope::Empty => {}
                 BlobRope::Leaf { bytes } => hasher.update(bytes),
+                BlobRope::SharedLeaf { bytes } => hasher.update(bytes),
                 BlobRope::LazyLeaf { len, cache, thunk } => {
                     let bytes = Self::force_lazy_leaf(*len, cache, thunk);
                     hasher.update(bytes);
@@ -270,15 +294,26 @@ pub enum Artifact {
 
 type LazyArtifactFn = Box<dyn FnOnce() -> Result<Artifact, String> + Send + Sync>;
 
+pub(crate) enum LazyThunk {
+    Generic(LazyArtifactFn),
+    /// Drainable evaluator lazy-blob payload so `Value::drop` and `Dir::drop` tear down
+    /// arbitrary-depth `Dir -> LazyArtifact -> LazyHandle -> Dir` chains in `O(1)` stack (`R4-S3-02`)!
+    EvalLazyBlob {
+        ev: Arc<ObjectEvaluator>,
+        /// Always a `Value::Lazy(Arc<LazyHandle>)`.
+        handle: Value,
+    },
+}
+
 struct LazyArtifactInner {
     cache: OnceLock<Result<Artifact, String>>,
-    thunk: Mutex<Option<LazyArtifactFn>>,
+    thunk: Mutex<Option<LazyThunk>>,
 }
 
 /// Deferred entry inside a `Dir`—only evaluated when that path is opened/extracted!
 ///
 /// Propagates evaluation errors explicitly (never caching silent 0-byte blobs on failure, AUD-057)
-/// and drops its closure immediately upon forcing to release captured state.
+/// and drops its closure/handle iteratively upon forcing to release captured state without recursion.
 #[derive(Clone)]
 pub struct LazyArtifact {
     inner: Arc<LazyArtifactInner>,
@@ -310,7 +345,18 @@ impl LazyArtifact {
         Self {
             inner: Arc::new(LazyArtifactInner {
                 cache: OnceLock::new(),
-                thunk: Mutex::new(Some(Box::new(generator))),
+                thunk: Mutex::new(Some(LazyThunk::Generic(Box::new(generator)))),
+            }),
+        }
+    }
+
+    /// Construct a lazy `Bytes` entry evaluated via `ObjectEvaluator` with a drainable
+    /// `Value::Lazy` handle so deep unforced `Dir` chains never overflow the Rust call stack (`R4-S3-02`).
+    pub(crate) fn lazy_eval_blob(ev: Arc<ObjectEvaluator>, handle: Value) -> Self {
+        Self {
+            inner: Arc::new(LazyArtifactInner {
+                cache: OnceLock::new(),
+                thunk: Mutex::new(Some(LazyThunk::EvalLazyBlob { ev, handle })),
             }),
         }
     }
@@ -325,7 +371,26 @@ impl LazyArtifact {
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             match thunk {
-                Some(f) => f(),
+                Some(LazyThunk::Generic(f)) => f(),
+                Some(LazyThunk::EvalLazyBlob { ev, handle }) => {
+                    let res = match &handle {
+                        Value::Lazy(lh) => match ev.eval_term(&lh.expr, &lh.env_data) {
+                            Ok(v) if matches!(v, Value::Bytes(_)) => Ok(Artifact::Blob(
+                                BlobRope::from_arc_bytes(v.into_bytes_arc().unwrap()),
+                            )),
+                            Ok(other) => Err(format!(
+                                "lazy Dir entry expected Bytes, evaluated to {other}"
+                            )),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        other => Err(format!(
+                            "lazy Dir entry expected Lazy handle, found {other}"
+                        )),
+                    };
+                    // `handle` drops via `Value::drop` -> unified iterative queue (`O(1)` stack)!
+                    drop(handle);
+                    res
+                }
                 None => Err("lazy artifact thunk missing".into()),
             }
         });
@@ -382,22 +447,27 @@ impl Dir {
         self.entries.keys().map(String::as_str)
     }
 
-    /// Lazily resolve `path`, propagating any lazy-thunk evaluation error explicitly (AUD-057).
+    /// Lazily resolve `path` iteratively (`O(1)` Rust stack, `R4-S3-06`), propagating any
+    /// lazy-thunk evaluation error explicitly (AUD-057).
     pub fn try_open_path(&self, path: &[&str]) -> Result<Option<Artifact>, String> {
-        let Some((&first, rest)) = path.split_first() else {
+        if path.is_empty() {
             return Ok(None);
-        };
-        let Some(lazy_entry) = self.entries.get(first) else {
-            return Ok(None);
-        };
-        let entry = lazy_entry.try_get()?;
-        if rest.is_empty() {
-            return Ok(Some(entry.clone()));
         }
-        match entry {
-            Artifact::Dir(sub) => sub.try_open_path(rest),
-            Artifact::Blob(_) => Ok(None),
+        let mut cur_dir: &Dir = self;
+        for (i, &seg) in path.iter().enumerate() {
+            let Some(lazy_entry) = cur_dir.entries.get(seg) else {
+                return Ok(None);
+            };
+            let entry = lazy_entry.try_get()?;
+            if i + 1 == path.len() {
+                return Ok(Some(entry.clone()));
+            }
+            match entry {
+                Artifact::Dir(sub) => cur_dir = sub,
+                Artifact::Blob(_) => return Ok(None),
+            }
         }
+        Ok(None)
     }
 
     /// Lazily resolve a path like `&["bin", "fn_0042"]`, evaluating ONLY entries along that path.
@@ -502,15 +572,20 @@ impl Dir {
         }
     }
 
-    /// Iteratively collect all `(path_segments, BlobRope)` leaves in sorted order, propagating
-    /// errors in `O(1)` Rust stack (`R3-S3-04`).
-    pub fn try_collect_blobs(&self) -> Result<Vec<(Vec<String>, BlobRope)>, String> {
+    /// Iteratively collect all `(path_segments, BlobRope)` leaves in sorted order up to
+    /// `max_entries`, propagating errors in `O(1)` Rust stack (`R3-S3-04`, `R4-S3-06`).
+    pub fn try_collect_blobs_bounded(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<(Vec<String>, BlobRope)>, String> {
         struct CollectFrame<'a> {
             entries: Vec<(&'a str, &'a LazyArtifact)>,
             next_idx: usize,
             pushed_name: bool,
         }
         let mut out = Vec::new();
+        let mut visited_dirs: usize = 1;
+        let max_dirs = max_entries.saturating_mul(2).max(256);
         let mut prefix: Vec<String> = Vec::new();
         let mut stack = vec![CollectFrame {
             entries: self.entries.iter().map(|(k, v)| (k.as_str(), v)).collect(),
@@ -524,11 +599,22 @@ impl Dir {
                 validate_dir_entry_name(name)?;
                 match entry.try_get()? {
                     Artifact::Blob(b) => {
+                        if out.len() >= max_entries {
+                            return Err(format!(
+                                "Dir exceeds maximum collectable blob entry limit ({max_entries})"
+                            ));
+                        }
                         let mut full = prefix.clone();
                         full.push(name.to_string());
                         out.push((full, b.clone()));
                     }
                     Artifact::Dir(sub) => {
+                        visited_dirs = visited_dirs.saturating_add(1);
+                        if visited_dirs > max_dirs {
+                            return Err(format!(
+                                "Dir exceeds maximum collectable directory traversal limit ({max_dirs})"
+                            ));
+                        }
                         prefix.push(name.to_string());
                         stack.push(CollectFrame {
                             entries: sub.entries.iter().map(|(k, v)| (k.as_str(), v)).collect(),
@@ -547,10 +633,94 @@ impl Dir {
         Ok(out)
     }
 
+    /// Iteratively collect all `(path_segments, BlobRope)` leaves in sorted order (capped at
+    /// `MAX_COLLECT_BLOBS`), propagating errors in `O(1)` Rust stack (`R3-S3-04`, `R4-S3-06`).
+    pub fn try_collect_blobs(&self) -> Result<Vec<(Vec<String>, BlobRope)>, String> {
+        self.try_collect_blobs_bounded(MAX_COLLECT_BLOBS)
+    }
+
     /// Recursively collect all `(path_segments, BlobRope)` leaves in sorted order.
     pub fn collect_blobs(&self) -> Vec<(Vec<String>, BlobRope)> {
         self.try_collect_blobs()
             .expect("Dir::collect_blobs failed (use try_collect_blobs for fallible lazy thunks)")
+    }
+
+    pub(crate) fn take_entries(&mut self) -> BTreeMap<String, LazyArtifact> {
+        std::mem::take(&mut self.entries)
+    }
+}
+
+/// Unified iterative destructor tearing down arbitrarily nested `Value` / `Dir` / `LazyArtifact`
+/// / `LazyHandle` graphs in `O(1)` Rust call stack (zero mutual recursion, `R4-S3-02`)!
+pub(crate) fn drop_values_and_dirs(
+    mut vals: Vec<Value>,
+    mut dir_maps: Vec<BTreeMap<String, LazyArtifact>>,
+) {
+    loop {
+        if let Some(mut v) = vals.pop() {
+            match &mut v {
+                Value::Record(arc) => {
+                    if let Some(fs) = Arc::get_mut(arc) {
+                        for (_, child) in fs.drain(..) {
+                            vals.push(child);
+                        }
+                    }
+                }
+                Value::Pair(arc) => {
+                    if let Some((a, b)) = Arc::get_mut(arc) {
+                        vals.push(std::mem::replace(a, Value::Erased));
+                        vals.push(std::mem::replace(b, Value::Erased));
+                    }
+                }
+                Value::Data { fields, .. } => {
+                    if let Some(fs) = Arc::get_mut(fields) {
+                        for child in fs.drain(..) {
+                            vals.push(child);
+                        }
+                    }
+                }
+                Value::Lazy(arc) => {
+                    if let Some(lh) = Arc::get_mut(arc) {
+                        for child in lh.env_data.drain(..) {
+                            vals.push(child);
+                        }
+                    }
+                }
+                Value::Array(arc_buf) => {
+                    if let Some(ArrayBuf::Generic { items, .. }) = Arc::get_mut(arc_buf) {
+                        for child in items.drain(..) {
+                            vals.push(child);
+                        }
+                    }
+                }
+                Value::Dir(arc_dir) => {
+                    if let Some(d) = Arc::get_mut(arc_dir)
+                        && !d.entries.is_empty()
+                    {
+                        dir_maps.push(std::mem::take(&mut d.entries));
+                    }
+                }
+                _ => {}
+            }
+            // `v`'s owned children have been drained, so dropping `v` here does zero recursion.
+        } else if let Some(map) = dir_maps.pop() {
+            for (_, mut lazy) in map {
+                if let Some(inner) = Arc::get_mut(&mut lazy.inner) {
+                    if let Some(Ok(Artifact::Dir(sub))) = inner.cache.get_mut()
+                        && !sub.entries.is_empty()
+                    {
+                        dir_maps.push(std::mem::take(&mut sub.entries));
+                    }
+                    if let Ok(mut guard) = inner.thunk.lock()
+                        && let Some(LazyThunk::EvalLazyBlob { handle, .. }) = guard.take()
+                    {
+                        vals.push(handle);
+                    }
+                }
+            }
+        } else {
+            break;
+        }
     }
 }
 
@@ -559,18 +729,7 @@ impl Drop for Dir {
         if self.entries.is_empty() {
             return;
         }
-        let mut stack: Vec<BTreeMap<String, LazyArtifact>> =
-            vec![std::mem::take(&mut self.entries)];
-        while let Some(map) = stack.pop() {
-            for (_, mut lazy) in map {
-                if let Some(inner) = Arc::get_mut(&mut lazy.inner)
-                    && let Some(Ok(Artifact::Dir(sub))) = inner.cache.get_mut()
-                    && !sub.entries.is_empty()
-                {
-                    stack.push(std::mem::take(&mut sub.entries));
-                }
-            }
-        }
+        drop_values_and_dirs(Vec::new(), vec![std::mem::take(&mut self.entries)]);
     }
 }
 
@@ -595,6 +754,7 @@ impl fmt::Debug for BlobRope {
         match self {
             BlobRope::Empty => write!(f, "BlobRope::Empty"),
             BlobRope::Leaf { bytes, .. } => write!(f, "BlobRope::Leaf({} B)", bytes.len()),
+            BlobRope::SharedLeaf { bytes } => write!(f, "BlobRope::SharedLeaf({} B)", bytes.len()),
             BlobRope::LazyLeaf { len, .. } => write!(f, "BlobRope::LazyLeaf({len} B)"),
             BlobRope::Concat { len, .. } => write!(f, "BlobRope::Concat({len} B)"),
         }
