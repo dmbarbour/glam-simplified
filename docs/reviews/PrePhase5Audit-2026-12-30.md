@@ -601,9 +601,9 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 | ID | Slice | Severity | Location | Summary | Status | Fix Commit |
 |---|---|---|---|---|---|---|
-| **R12-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1197-1203,1545-1547,2601` | Closed-term Subject Reduction failure via non-substitution-invariant `borrow_field_ty` in `Term::Proj` and `Term::Match` | **OPEN** | *(queued: R12-1)* |
-| **R12-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:205-210,1085-1186` | Incomplete `validate_nested_data_tys` / `validate_data_ty` skips `App`/`Proj`/`Force`/`TryAlt`/`Lam`/`Rec`, sub-exprs, `Usage::Zero` fields, & unshifted fallbacks | **OPEN** | *(queued: R12-1)* |
-| **R12-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:943-967` | Closed-term Subject Reduction failure via `TypeWalk::type_has` walking value-level subterms in `other =>` and `Term::App.fun` | **OPEN** | *(queued: R12-1)* |
+| **R12-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1197-1203,1545-1547,2601` | Closed-term Subject Reduction failure via non-substitution-invariant `borrow_field_ty` in `Term::Proj` and `Term::Match` | **FIXED** | `4770de8` |
+| **R12-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:205-210,1085-1186` | Incomplete `validate_nested_data_tys` / `validate_data_ty` skips `App`/`Proj`/`Force`/`TryAlt`/`Lam`/`Rec`, sub-exprs, `Usage::Zero` fields, & unshifted fallbacks | **FIXED** | `4770de8` |
+| **R12-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:943-967` | Closed-term Subject Reduction failure via `TypeWalk::type_has` walking value-level subterms in `other =>` and `Term::App.fun` | **FIXED** | `4770de8` |
 | **R12-S2-01** | S2 | **Critical** | `glam-obj/src/envelope.rs:85-98,775-779,882-903`, `path.rs:164-195`, `resolve.rs:1482-7485` | Empty-string wire sentinels (`@using:`, `@bundle:\|`, `@match:`, `@new:`, `@with:`, `DataTy("")`, `Ctor("::Mk")`) bypass `EdgeMap.refs()` firewalls & mounts | **OPEN** | *(queued: R12-2)* |
 | **R12-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:5418-5428,5627-5659,5723-5785` | Conflict-lattice C3 order-independence violations (`pending_contract_mismatch`, `Default(Some)` after `Remove`, `Remove -> Default(Some) -> Override(prior)` vs sibling) | **OPEN** | *(queued: R12-2)* |
 | **R12-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:3410-3414,3682-3730,3749-3842` | Phase-2 `local_spec` drops nested `remove_parents`/`replace_parents` and flattens pre-`Replace` diamond clauses alongside incomparable `Abstract`/`Default(None)` | **OPEN** | *(queued: R12-2)* |
