@@ -1273,6 +1273,31 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
         })
     }
 
+    fn validate_data_ty_head(
+        &mut self,
+        name: &str,
+        args: &[Term],
+        depth: usize,
+    ) -> Result<(), KernelError> {
+        let decl = ind(self.env, name)?;
+        let lbl = format!("DataTy::{name}");
+        check_arity(&lbl, decl.params.len(), args.len())?;
+        for (i, (arg, (_, pty))) in args.iter().zip(decl.params.iter()).enumerate() {
+            let exp_pty = self.subst_params(pty, &args[..i])?;
+            check_data_ty_arg(
+                self.env,
+                self.ctx,
+                &exp_pty,
+                arg,
+                decl.mode.is_substructural(),
+                &lbl,
+                depth - 1,
+            )?;
+            self.validate_nested_data_tys(arg, depth - 1)?;
+        }
+        self.validate_data_ty(name, args, depth - 1)
+    }
+
     fn validate_nested_data_tys(&mut self, ty: &Term, depth: usize) -> Result<(), KernelError> {
         let _guard = DepthGuard::enter()?;
         if depth == 0 {
@@ -1283,24 +1308,64 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
         }
         let w = self.whnf_cow(ty)?;
         match &*w {
-            Term::DataTy { name, args } => {
-                let decl = ind(self.env, name)?;
-                let lbl = format!("DataTy::{name}");
-                check_arity(&lbl, decl.params.len(), args.len())?;
-                for (i, (arg, (_, pty))) in args.iter().zip(decl.params.iter()).enumerate() {
-                    let exp_pty = self.subst_params(pty, &args[..i])?;
-                    check_data_ty_arg(
+            Term::DataTy { name, args } => self.validate_data_ty_head(name, args, depth),
+            Term::Ctor {
+                data_name,
+                ctor_idx,
+                type_args,
+                fields,
+            } => {
+                self.validate_data_ty_head(data_name, type_args, depth)?;
+                let cdecl = ctor(ind(self.env, data_name)?, *ctor_idx)?;
+                for (fv, (_, ft)) in fields.iter().zip(&cdecl.fields) {
+                    let exp = self.subst_params(ft, type_args)?;
+                    check_val_ty(self.env, self.ctx, &exp, fv, "Ctor.TypeVal")?;
+                    self.validate_nested_data_tys(fv, depth - 1)?;
+                }
+                Ok(())
+            }
+            Term::App { fun, arg } => {
+                let fty = self.infer_zero(fun)?;
+                let pty_opt = match &*self.whnf_cow(&fty)? {
+                    Term::Pi { param_ty, .. } => Some(clone_metered(param_ty, &mut self.fuel)?),
+                    _ => None,
+                };
+                if let Some(pty) = pty_opt {
+                    check_val_type_level(
                         self.env,
                         self.ctx,
-                        &exp_pty,
+                        &pty,
                         arg,
-                        decl.mode.is_substructural(),
-                        &lbl,
-                        depth - 1,
+                        || app_allows_substructural_arg(self.env, fun),
+                        "TypeArg",
                     )?;
-                    self.validate_nested_data_tys(arg, depth - 1)?;
                 }
-                self.validate_data_ty(name, args, depth - 1)
+                self.validate_nested_data_tys(fun, depth - 1)?;
+                self.validate_nested_data_tys(arg, depth - 1)
+            }
+            Term::Pair {
+                fst, snd, sigma_ty, ..
+            } => {
+                self.validate_nested_data_tys(sigma_ty, depth - 1)?;
+                let (_, ft, st) = expect_sigma(self.env, sigma_ty)?;
+                check_val_ty(self.env, self.ctx, &ft, fst, "Sigma.TypeArg")?;
+                let exp_snd = subst_top_bounded(&st, fst)?;
+                check_val_ty(self.env, self.ctx, &exp_snd, snd, "Pair.TypeVal")?;
+                self.validate_nested_data_tys(fst, depth - 1)?;
+                self.validate_nested_data_tys(snd, depth - 1)
+            }
+            Term::RecordVal(fs) => {
+                for (_, fv) in fs {
+                    let fty = self.infer_zero(fv)?;
+                    check_val_ty(self.env, self.ctx, &fty, fv, "RecordVal.TypeVal")?;
+                    self.validate_nested_data_tys(fv, depth - 1)?;
+                }
+                Ok(())
+            }
+            Term::LazyVal(expr) => {
+                let ety = self.infer_zero(expr)?;
+                check_val_ty(self.env, self.ctx, &ety, expr, "LazyVal.TypeVal")?;
+                self.validate_nested_data_tys(expr, depth - 1)
             }
             Term::Sigma {
                 fst_mult,
@@ -1404,10 +1469,13 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
             Term::Borrow { target, obs, cont } => {
                 self.validate_nested_data_tys(target, depth - 1)?;
                 let tty = self.infer_zero(target)?;
+                check_val_ty(self.env, self.ctx, &tty, target, "Borrow.target")?;
                 let wt = cow_into_owned_metered(self.whnf_cow(&tty)?, &mut self.fuel)?;
                 let oty = self.with_ctx_push([(Usage::Many, borrow_wrap(wt))], |w| {
                     w.validate_nested_data_tys(obs, depth - 1)?;
-                    w.infer_zero(obs)
+                    let ty = w.infer_zero(obs)?;
+                    check_val_ty(w.env, w.ctx, &ty, obs, "Borrow.obs")?;
+                    Ok(ty)
                 })?;
                 let ot = pop_type(&oty, 1)?;
                 let os = shift_bounded(&ot, 1, 0)?;
@@ -2773,7 +2841,16 @@ fn infer_complex(
             })?;
             check_mult(n + 1, snd_use, body_u.pop_last())?;
             check_mult(n, fst_use, body_u.pop_last())?;
-            Ok((pop_type(&body_ty, 2)?, pair_u.add(&body_u)))
+            let res_ty = pop_type(&body_ty, 2)?;
+            // Forbid eliminating a `Prop`-sorted `Sigma` into non-`Prop` (standard CIC `Prop`
+            // subsingleton restriction preserving `def_eq` congruence & Subject Reduction, `R14-S1-02`).
+            if is_prop(env, ctx, &pair_ty)? && !is_prop(env, ctx, &res_ty)? {
+                return Err(KernelError::TypeMismatch {
+                    expected: Box::new(Term::Prop),
+                    found: Box::new(res_ty),
+                });
+            }
+            Ok((res_ty, pair_u.add(&body_u)))
         }
 
         Term::If {
@@ -3640,19 +3717,77 @@ fn def_eq_inner(
     if term_eq_metered(&wa, &wb, fuel)? {
         return Ok(true);
     }
+    if let Some(fa) = try_fold_abelian_const(env, ctx, &wa, fuel, depth - 1)? {
+        return def_eq_inner(env, ctx, &fa, &wb, fuel, depth - 1);
+    }
+    if let Some(fb) = try_fold_abelian_const(env, ctx, &wb, fuel, depth - 1)? {
+        return def_eq_inner(env, ctx, &wa, &fb, fuel, depth - 1);
+    }
     let eq_res = def_eq_structural(env, ctx, &wa, &wb, fuel, depth - 1)?;
     if eq_res {
         return Ok(true);
     }
-    // Fall back to `Prop` proof-irrelevance ONLY when WHNF + structural comparison disagrees (`R4-S1-03`).
-    if let Some(ta) = try_infer_zero(env, ctx, &wa)?
-        && is_prop(env, ctx, &ta)?
-        && let Some(tb) = try_infer_zero(env, ctx, &wb)?
-        && def_eq_inner(env, ctx, &ta, &tb, fuel, depth - 1)?
-    {
-        return Ok(true);
+    // Fall back to `Prop` proof-irrelevance OR type-directed Record/`Pi`-into-Record eta
+    // ONLY when WHNF + structural comparison disagrees (`R4-S1-03`, `R14-S1-03`).
+    if let Some(ta) = try_infer_zero(env, ctx, &wa)? {
+        let a_prop = is_prop(env, ctx, &ta)?;
+        let a_eta = !a_prop
+            && matches!(
+                &*whnf_cow(env, &ta, fuel, MAX_WHNF_DEPTH)?,
+                Term::RecordTy(_) | Term::Pi { .. }
+            );
+        if (a_prop || a_eta)
+            && let Some(tb) = try_infer_zero(env, ctx, &wb)?
+            && def_eq_inner(env, ctx, &ta, &tb, fuel, depth - 1)?
+            && (a_prop || def_eq_by_type_eta(env, ctx, &wa, &wb, &ta, fuel, depth - 1)?)
+        {
+            return Ok(true);
+        }
     }
     Ok(false)
+}
+
+fn def_eq_by_type_eta(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    a: &Term,
+    b: &Term,
+    ty: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    let _guard = DepthGuard::enter()?;
+    if depth == 0 {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
+    let wt = whnf_cow(env, ty, fuel, MAX_WHNF_DEPTH)?;
+    match &*wt {
+        Term::RecordTy(fs) => {
+            for (k, _) in fs {
+                if !def_eq_inner(
+                    env,
+                    ctx,
+                    &Term::proj(clone_metered(a, fuel)?, k),
+                    &Term::proj(clone_metered(b, fuel)?, k),
+                    fuel,
+                    depth - 1,
+                )? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+        } => with_local(ctx, *mult, clone_metered(param_ty, fuel)?, |ctx| {
+            let fa = Term::app(shift_bounded(a, 1, 0)?, Term::Var(0));
+            let fb = Term::app(shift_bounded(b, 1, 0)?, Term::Var(0));
+            def_eq_by_type_eta(env, ctx, &fa, &fb, body_ty, fuel, depth - 1)
+        }),
+        _ => Ok(false),
+    }
 }
 
 fn def_eq_structural(
@@ -3874,20 +4009,6 @@ fn def_eq_structural(
             }
             Ok(true)
         }
-        (Term::RecordVal(fs), other) | (other, Term::RecordVal(fs)) => {
-            if let Some(oty) = try_infer_zero(env, ctx, other)?
-                && let Term::RecordTy(otys) = &*whnf_cow(env, &oty, fuel, MAX_WHNF_DEPTH)?
-                && otys.len() == fs.len()
-                && otys.iter().zip(fs).all(|((a, _), (b, _))| a == b)
-            {
-                fs.iter().try_fold(true, |acc, (k, v)| {
-                    Ok(acc
-                        && def_eq_inner(env, ctx, v, &Term::proj(other.clone(), k), fuel, depth)?)
-                })
-            } else {
-                Ok(false)
-            }
-        }
         (
             Term::Proj {
                 expr: e1,
@@ -3940,20 +4061,17 @@ fn abelian_op(t: &Term) -> Option<(IntKind, bool, &Term, &Term)> {
     }
 }
 
-fn abelian_eq(
+/// Collect a linear combination of `IntKind` `k` terms; returns `Some(c)` iff all non-constant
+/// atoms cancel to `0` modulo `2^w`, unifying `abelian_eq` and `try_fold_abelian_const` (`R14-S1-01`).
+fn abelian_collect(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
     k: IntKind,
-    a: &Term,
-    b: &Term,
+    mut work: Vec<(Term, u64)>,
     fuel: &mut usize,
     depth: usize,
-) -> Result<bool, KernelError> {
+) -> Result<Option<u64>, KernelError> {
     let (mut diff, mut atoms) = (0u64, Vec::new());
-    let mut work = vec![
-        (clone_metered(a, fuel)?, 1u64),
-        (clone_metered(b, fuel)?, k.normalize(u64::MAX)),
-    ];
     while let Some((t, sign)) = work.pop() {
         *fuel = fuel
             .checked_sub(1)
@@ -3978,9 +4096,6 @@ fn abelian_eq(
             atoms.push((cow_into_owned_metered(w, fuel)?, sign));
         }
     }
-    if diff != 0 {
-        return Ok(false);
-    }
     let mut merged: Vec<(Term, u64)> = Vec::new();
     for (atom, coeff) in atoms {
         let mut found = false;
@@ -3995,5 +4110,130 @@ fn abelian_eq(
             merged.push((atom, k.normalize(coeff)));
         }
     }
-    Ok(merged.iter().all(|(_, c)| *c == 0))
+    Ok(merged
+        .iter()
+        .all(|(_, c)| *c == 0)
+        .then_some(k.normalize(diff)))
+}
+
+fn abelian_eq(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    k: IntKind,
+    a: &Term,
+    b: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    let work = vec![
+        (clone_metered(a, fuel)?, 1u64),
+        (clone_metered(b, fuel)?, k.normalize(u64::MAX)),
+    ];
+    Ok(abelian_collect(env, ctx, k, work, fuel, depth)? == Some(0))
+}
+
+/// Fold stuck `PrimOp`/`If`/elimination redexes whose abelian subexpressions cancel to a constant
+/// (e.g., `IntEq(x - x, 0) ~> true`) so `def_eq` stays strictly congruent with `abelian_eq` (`R14-S1-01`).
+fn try_fold_abelian_const(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    t: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Option<Term>, KernelError> {
+    let _guard = DepthGuard::enter()?;
+    if depth == 0 {
+        return Ok(None);
+    }
+    if let Some((k, ..)) = abelian_op(t) {
+        let work = vec![(clone_metered(t, fuel)?, 1u64)];
+        return Ok(abelian_collect(env, ctx, k, work, fuel, depth - 1)?.map(|c| Term::IntVal(k, c)));
+    }
+    match t {
+        Term::PrimOp { op, args } => {
+            let mut folded: Option<Vec<Term>> = None;
+            for (i, a) in args.iter().enumerate() {
+                if matches!(op, PrimOp::IntExact(_, _)) && i == 2 {
+                    if let Some(f) = &mut folded {
+                        f.push(clone_metered(a, fuel)?);
+                    }
+                    continue;
+                }
+                if let Some(fa) = try_fold_abelian_const(env, ctx, a, fuel, depth - 1)? {
+                    let f = match &mut folded {
+                        Some(v) => v,
+                        None => {
+                            let mut v = Vec::with_capacity(args.len());
+                            for prev in &args[..i] {
+                                v.push(clone_metered(prev, fuel)?);
+                            }
+                            folded = Some(v);
+                            folded.as_mut().unwrap()
+                        }
+                    };
+                    f.push(fa);
+                } else if let Some(f) = &mut folded {
+                    f.push(clone_metered(a, fuel)?);
+                }
+            }
+            if let Some(f) = folded {
+                return Ok(Some(whnf_primop(env, *op, &f, fuel, MAX_WHNF_DEPTH)?));
+            }
+            Ok(None)
+        }
+        Term::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            if let Some(Term::BoolVal(b)) = try_fold_abelian_const(env, ctx, cond, fuel, depth - 1)?
+            {
+                return Ok(Some(clone_metered(
+                    if b { then_br } else { else_br },
+                    fuel,
+                )?));
+            }
+            Ok(None)
+        }
+        Term::App { fun, arg } => Ok(try_fold_abelian_const(env, ctx, fun, fuel, depth - 1)?
+            .map(|f| -> Result<Term, KernelError> { Ok(Term::app(f, clone_metered(arg, fuel)?)) })
+            .transpose()?),
+        Term::Proj { expr, field } => {
+            Ok(try_fold_abelian_const(env, ctx, expr, fuel, depth - 1)?
+                .map(|e| Term::proj(e, field)))
+        }
+        Term::Force(expr) => {
+            Ok(try_fold_abelian_const(env, ctx, expr, fuel, depth - 1)?.map(Term::force))
+        }
+        Term::LetPair { pair, body } => {
+            Ok(try_fold_abelian_const(env, ctx, pair, fuel, depth - 1)?
+                .map(|p| -> Result<Term, KernelError> {
+                    Ok(Term::let_pair(p, clone_metered(body, fuel)?))
+                })
+                .transpose()?)
+        }
+        Term::Match {
+            scrutinee,
+            ret_ty,
+            arms,
+        } => {
+            if let Some(s) = try_fold_abelian_const(env, ctx, scrutinee, fuel, depth - 1)? {
+                let mut cloned_arms = Vec::with_capacity(arms.len());
+                for a in arms {
+                    cloned_arms.push(crate::MatchArm {
+                        ctor_idx: a.ctor_idx,
+                        field_count: a.field_count,
+                        body: clone_metered(&a.body, fuel)?,
+                    });
+                }
+                return Ok(Some(Term::Match {
+                    scrutinee: Box::new(s),
+                    ret_ty: Box::new(clone_metered(ret_ty, fuel)?),
+                    arms: cloned_arms,
+                }));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }

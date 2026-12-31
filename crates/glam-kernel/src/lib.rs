@@ -6518,4 +6518,321 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r14_s1_defeq_abelian_prop_sigma_record_eta_and_validate() {
+        // ------------------------------------------------------------------
+        // R14-S1-01 (HIGH): `abelian_eq` vs `whnf_primop` MUST preserve
+        // `def_eq` congruence, Closed-Term Subject Reduction, & Type Regularity!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let f_fn = Term::lam(
+                Usage::Many,
+                Term::u64_ty(),
+                Term::If {
+                    cond: Term::prim(
+                        PrimOp::IntEq(IntKind::U64),
+                        vec![Term::Var(0), Term::u64_val(0)],
+                    )
+                    .into(),
+                    then_br: Term::UnitTy.into(),
+                    else_br: Term::BoolTy.into(),
+                },
+            );
+            let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::Type(0));
+            let body = Term::lam(
+                Usage::Zero,
+                fn_ty.clone(),
+                Term::lam(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::lam(
+                        Usage::One,
+                        Term::app(Term::Var(1), Term::u64_val(0)),
+                        Term::app(
+                            Term::lam(
+                                Usage::One,
+                                Term::app(
+                                    Term::Var(2),
+                                    Term::prim(
+                                        PrimOp::IntSubWrap(IntKind::U64),
+                                        vec![Term::Var(1), Term::Var(1)],
+                                    ),
+                                ),
+                                Term::Var(0),
+                            ),
+                            Term::Var(0),
+                        ),
+                    ),
+                ),
+            );
+            let e = Term::app(body, f_fn.clone());
+            let ty_pre = infer_closed(&env, &e).expect("R14-S1-01a: pre-reduction infer");
+            let red = whnf(&env, &e, 4096).expect("R14-S1-01a: whnf");
+            let ty_post = infer_closed(&env, &red)
+                .expect("R14-S1-01a: Subject Reduction MUST hold on IntEq(x - x, 0) == true");
+            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+
+            let e_reg = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    fn_ty,
+                    Term::lam(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::lam(
+                            Usage::Zero,
+                            Term::app(Term::Var(1), Term::u64_val(0)),
+                            Term::refl(
+                                Term::app(
+                                    Term::Var(2),
+                                    Term::prim(
+                                        PrimOp::IntSubWrap(IntKind::U64),
+                                        vec![Term::Var(1), Term::Var(1)],
+                                    ),
+                                ),
+                                Term::Var(0),
+                            ),
+                        ),
+                    ),
+                ),
+                f_fn,
+            );
+            let ty_reg = infer_closed(&env, &e_reg).expect("R14-S1-01b: infer");
+            infer_closed(&env, &ty_reg)
+                .expect("R14-S1-01b: Type Regularity MUST hold on abelian constant folding");
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S1-02 (HIGH): `Prop`-sorted `Sigma` MUST NOT eliminate via
+        // `LetPair` into non-`Prop` types (`Type 0` / values), while `Prop -> Prop` works!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let eq_u = Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal);
+            let refl_u = Term::refl(Term::UnitTy, Term::UnitVal);
+            let p_ty = Term::sigma(Usage::Zero, eq_u.clone(), eq_u.clone());
+            let p_closed = Term::pair(Usage::Zero, refl_u.clone(), refl_u, p_ty.clone());
+            let f_fn = Term::lam(
+                Usage::Many,
+                p_ty.clone(),
+                Term::let_pair(Term::Var(0), Term::UnitTy),
+            );
+            let fn_ty = Term::arrow(Usage::Many, p_ty.clone(), Term::Type(0));
+            let e = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    fn_ty,
+                    Term::lam(
+                        Usage::Many,
+                        p_ty.clone(),
+                        Term::lam(
+                            Usage::One,
+                            Term::app(Term::Var(1), p_closed),
+                            Term::app(
+                                Term::lam(
+                                    Usage::One,
+                                    Term::app(Term::Var(2), Term::Var(1)),
+                                    Term::Var(0),
+                                ),
+                                Term::Var(0),
+                            ),
+                        ),
+                    ),
+                ),
+                f_fn,
+            );
+            assert!(
+                infer_closed(&env, &e).is_err(),
+                "R14-S1-02a: LetPair eliminating Prop-sorted Sigma into Type(0) MUST be rejected"
+            );
+
+            // Prop -> Prop elimination of Prop-sorted Sigma MUST still work!
+            let prop_elim = Term::lam(
+                Usage::Zero,
+                p_ty.clone(),
+                Term::let_pair(Term::Var(0), Term::Var(0)),
+            );
+            check(&env, &prop_elim, &Term::arrow(Usage::Zero, p_ty, eq_u))
+                .expect("R14-S1-02b: Prop -> Prop LetPair elimination must still succeed");
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S1-03 (HIGH): Type-directed Record-eta (and `Pi`-into-eta-record)
+        // MUST preserve `def_eq` transitivity, Subject Reduction, & Type Regularity!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let r0 = Term::RecordTy(vec![]);
+            let r0_val = Term::RecordVal(vec![]);
+            let fn_ty = Term::arrow(Usage::Many, r0.clone(), Term::Type(0));
+
+            let e_reg = Term::lam(
+                Usage::Zero,
+                fn_ty.clone(),
+                Term::lam(
+                    Usage::Many,
+                    r0.clone(),
+                    Term::lam(
+                        Usage::Many,
+                        r0.clone(),
+                        Term::lam(
+                            Usage::Zero,
+                            Term::app(Term::Var(2), Term::Var(1)),
+                            Term::app(
+                                Term::lam(
+                                    Usage::Zero,
+                                    Term::app(Term::Var(3), r0_val.clone()),
+                                    Term::refl(Term::app(Term::Var(4), Term::Var(2)), Term::Var(0)),
+                                ),
+                                Term::Var(0),
+                            ),
+                        ),
+                    ),
+                ),
+            );
+            let ty_reg = infer_closed(&env, &e_reg).expect("R14-S1-03a: infer e_reg");
+            infer_closed(&env, &ty_reg)
+                .expect("R14-S1-03a: Type Regularity MUST hold across transitive Record-eta");
+
+            let mk_t = |ret_arg: Term| {
+                Term::pi(
+                    Usage::Zero,
+                    fn_ty.clone(),
+                    Term::pi(
+                        Usage::Many,
+                        r0.clone(),
+                        Term::pi(
+                            Usage::Many,
+                            r0.clone(),
+                            Term::pi(
+                                Usage::One,
+                                Term::app(Term::Var(2), Term::Var(1)),
+                                Term::app(Term::Var(3), ret_arg),
+                            ),
+                        ),
+                    ),
+                )
+            };
+            let t_mid = mk_t(r0_val);
+            let t_r2 = mk_t(Term::Var(1));
+            let id_r1 = Term::lam(
+                Usage::Zero,
+                fn_ty,
+                Term::lam(
+                    Usage::Many,
+                    r0.clone(),
+                    Term::lam(
+                        Usage::Many,
+                        r0.clone(),
+                        Term::lam(
+                            Usage::One,
+                            Term::app(Term::Var(2), Term::Var(1)),
+                            Term::Var(0),
+                        ),
+                    ),
+                ),
+            );
+            let e_sr = Term::app(
+                Term::lam(
+                    Usage::One,
+                    t_mid,
+                    Term::lam(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::lam(Usage::One, t_r2, Term::Var(0)), Term::Var(1)),
+                    ),
+                ),
+                id_r1,
+            );
+            let ty_pre = infer_closed(&env, &e_sr).expect("R14-S1-03b: infer e_sr");
+            let red = whnf(&env, &e_sr, 4096).unwrap();
+            let ty_post = infer_closed(&env, &red)
+                .expect("R14-S1-03b: Subject Reduction MUST hold across transitive Record-eta");
+            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+
+            // Neutral `Pi`-into-eta-record `f1 == f2 : Unit -> {}` must also be transitive!
+            let unit_to_r0 = Term::arrow(Usage::Many, Term::UnitTy, r0);
+            let ctx = vec![(Usage::Many, unit_to_r0.clone()), (Usage::Many, unit_to_r0)];
+            assert!(
+                def_eq_with_locals(&env, &ctx, &Term::Var(1), &Term::Var(0)).unwrap(),
+                "R14-S1-03c: neutral f1, f2 : Unit -> {{}} must be def_eq via type-directed Pi+Record eta"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S1-04 (MEDIUM): `validate_nested_data_tys` MUST enforce
+        // type-level/substructural checks on `App`, `RecordVal`, `Pair`,
+        // `LazyVal`, `Ctor`, and `Borrow`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.insert_opaque(
+                "UnrBox",
+                Term::arrow(Usage::Zero, Term::Type(0), Term::Type(0)),
+            );
+            env.register_inductive_with_mode(
+                "LinTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkTok".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "LinAppSneak",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkS".into(),
+                    fields: vec![(
+                        Usage::One,
+                        Term::app(Term::Global("UnrBox".into()), Term::Var(0)),
+                    )],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let rec_ty = Term::RecordTy(vec![("t".into(), Term::Type(0))]);
+            let rec_a = Term::RecordVal(vec![("t".into(), Term::Var(0))]);
+            env.register_inductive_with_mode(
+                "LinRecSneak",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkS".into(),
+                    fields: vec![(Usage::Zero, Term::eq(rec_ty, rec_a.clone(), rec_a))],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let lin_tok = Term::DataTy {
+                name: "LinTok".into(),
+                args: vec![],
+            };
+            assert!(
+                infer_closed(
+                    &env,
+                    &Term::DataTy {
+                        name: "LinAppSneak".into(),
+                        args: vec![lin_tok.clone()],
+                    }
+                )
+                .is_err(),
+                "R14-S1-04a: LinAppSneak(LinTok) sneaking UnrBox(LinTok) MUST be rejected"
+            );
+            assert!(
+                infer_closed(
+                    &env,
+                    &Term::DataTy {
+                        name: "LinRecSneak".into(),
+                        args: vec![lin_tok],
+                    }
+                )
+                .is_err(),
+                "R14-S1-04b: LinRecSneak(LinTok) sneaking RecordVal(t=LinTok) MUST be rejected"
+            );
+        }
+    }
 }
