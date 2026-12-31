@@ -361,7 +361,7 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
 | **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **100% FIXED** (`S1`–`S5` all done) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
 | **Round 7** | `273e177` | 2 | 14 | 10 | **26** (+6L) | **100% FIXED** (`S1`–`S5` all done) | `aa9c6ca` (`S4`), `953fa70` (`S5`), `7f1d39d` (`S2`), `3a21a1f` (`S1`), `4de8f8a` (`S3`) |
-| **Round 8** *(in progress)* | `0e2d733` | 2 | 17 | 6 | **25** | **10/25 FIXED** (`S1`/`S3`/`S4` done; `S2`/`S5` queued) | `bf669cc` (`S4`), `e3b3a5e` (`S1`), `194930a` (`S3`) |
+| **Round 8** *(in progress)* | `0e2d733` | 2 | 17 | 6 | **25** | **15/25 FIXED** (`S1`/`S3`/`S4`/`S5` done; `S2` queued) | `bf669cc` (`S4`), `e3b3a5e` (`S1`), `194930a` (`S3`), `ee67c43` (`S5`) |
 
 *Workspace telemetry after Round 7 (`4de8f8a`):*
 - **Coverage (`cargo llvm-cov --workspace --summary-only` at `273e177`)**: **85.94%** line coverage (`50,308` lines, `7,071` missed; `82.46%` regions; `79.16%` functions) — up from `82.06%` baseline (`+3.88%`).
@@ -492,11 +492,11 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R8-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:893-960,1722-1727,3733,3746,3930-3936` | Unmetered `Term::clone()` & pre-charge AST scans in `Term::Ctor`, `subst_params_bounded_eval`, `subst_top_bounded_eval`, & `collect_runtime_free_vars` | **FIXED** | `194930a` |
 | **R8-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:1435-1439`, `artifact.rs:392-399` | `ObjectEvaluator::eval_term` omits `env.len() / 16` step charge on `LazyArtifact::EvalLazyBlob` (`~38 GiB` unmetered `Vec<EnvSlot>` churn) | **FIXED** | `194930a` |
 | **R8-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:914-958,1264-1276` | `pred_leaks_init_sp` / `expr_is_pure_sp_offset` bypasses `frame_escaped` via unconstrained `Pred::Aligned` modulus & correlated `Param` | **FIXED** | `bf669cc` |
-| **R8-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:3747-3759,3873-3905` | `collect_store_late_bound_and_trait_deps` discards `edge_map` on `ParentEdge::LateBound`, causing stale `scoped_mutant_law_v4` hits | **OPEN** | *(queued: R8-5)* |
-| **R8-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:3321-3367,1188-1197,4024-4026` | `collect_delta_reads` ignores raw `Term::Global` ambient builtins in mutant deltas, causing stale hits when builtins are shadowed | **OPEN** | *(queued: R8-5)* |
-| **R8-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:4068-4081` | `scoped_mutant_law_v4` omits `Default` vs `Introduce` (`is_default_only`) slot provenance | **OPEN** | *(queued: R8-5)* |
-| **R8-S5-04** | S5 | **Medium** | `glam-db/src/vcs.rs:1275,2997-3004` | `mutate_spec_laws` omits `root_parent_digest` for non-destructive `add_parents` mutants | **OPEN** | *(queued: R8-5)* |
-| **R8-S5-05** | S5 | **Medium** | `glam-db/src/vcs.rs:551-560,1255-1266` | `hydrate_spec_into` silently skips missing transitive `Spec` parents, poisoning `ext_parent_states` | **OPEN** | *(queued: R8-5)* |
+| **R8-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:3747-3759,3873-3905` | `collect_store_late_bound_and_trait_deps` discards `edge_map` on `ParentEdge::LateBound`, causing stale `scoped_mutant_law_v4` hits | **FIXED** | `ee67c43` |
+| **R8-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:3321-3367,1188-1197,4024-4026` | `collect_delta_reads` ignores raw `Term::Global` ambient builtins in mutant deltas, causing stale hits when builtins are shadowed | **FIXED** | `ee67c43` |
+| **R8-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:4068-4081` | `scoped_mutant_law_v4` omits `Default` vs `Introduce` (`is_default_only`) slot provenance | **FIXED** | `ee67c43` |
+| **R8-S5-04** | S5 | **Medium** | `glam-db/src/vcs.rs:1275,2997-3004` | `mutate_spec_laws` omits `root_parent_digest` for non-destructive `add_parents` mutants | **FIXED** | `ee67c43` |
+| **R8-S5-05** | S5 | **Medium** | `glam-db/src/vcs.rs:551-560,1255-1266` | `hydrate_spec_into` silently skips missing transitive `Spec` parents, poisoning `ext_parent_states` | **FIXED** | `ee67c43` |
 
 ---
 
