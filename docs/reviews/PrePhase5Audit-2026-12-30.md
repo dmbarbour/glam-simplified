@@ -535,11 +535,11 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 | ID | Slice | Severity | Location | Summary | Status | Fix Commit |
 |---|---|---|---|---|---|---|
-| **R10-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:650-662,1236-1244,1311-1315,1328-1330` | Closed-term Subject Reduction violation from `check_type_level_term` (`Pi` `is_prop` carve-out, `Eq`/`IsFlat`, `Sigma`) vs `TypeWalk::type_has` mismatch | **OPEN** | *(queued: R10-1)* |
-| **R10-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:750-815,1229-1343` | R9-S1-01 regression: neutral `Term::Borrow` skips `obs`/`cont` in `check_type_level_term` & hits `fail_closed` in `TypeWalk::type_props` | **OPEN** | *(queued: R10-1)* |
-| **R10-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:2482-2501` | Closed-term Subject Reduction violation in `sigma_snd_usage` `Term::Var(_)` carve-out (`Type(0)` / opaque `Cursor`) | **OPEN** | *(queued: R10-1)* |
-| **R10-S1-04** | S1 | **High** | `glam-kernel/src/check.rs:623,629,3315,3333-3336` | R9-S1-04 metering bypass: unmetered multi-GiB heap-churn DoS in `TypeWalk::with_visit` & `abelian_eq` | **OPEN** | *(queued: R10-1)* |
-| **R10-S1-05** | S1 | **High** | `glam-kernel/src/check.rs:2970-3016,1798-1834` | 2 MiB debug stack overflow via `def_eq_inner` -> `try_infer_zero` -> `infer` -> `def_eq` `MAX_WHNF_DEPTH` reset amplification | **OPEN** | *(queued: R10-1)* |
+| **R10-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:650-662,1236-1244,1311-1315,1328-1330` | Closed-term Subject Reduction violation from `check_type_level_term` (`Pi` `is_prop` carve-out, `Eq`/`IsFlat`, `Sigma`) vs `TypeWalk::type_has` mismatch | **FIXED** | `079e43a` |
+| **R10-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:750-815,1229-1343` | R9-S1-01 regression: neutral `Term::Borrow` skips `obs`/`cont` in `check_type_level_term` & hits `fail_closed` in `TypeWalk::type_props` | **FIXED** | `079e43a` |
+| **R10-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:2482-2501` | Closed-term Subject Reduction violation in `sigma_snd_usage` `Term::Var(_)` carve-out (`Type(0)` / opaque `Cursor`) | **FIXED** | `079e43a` |
+| **R10-S1-04** | S1 | **High** | `glam-kernel/src/check.rs:623,629,3315,3333-3336` | R9-S1-04 metering bypass: unmetered multi-GiB heap-churn DoS in `TypeWalk::with_visit` & `abelian_eq` | **FIXED** | `079e43a` |
+| **R10-S1-05** | S1 | **High** | `glam-kernel/src/check.rs:2970-3016,1798-1834` | 2 MiB debug stack overflow via `def_eq_inner` -> `try_infer_zero` -> `infer` -> `def_eq` `MAX_WHNF_DEPTH` reset amplification | **FIXED** | `079e43a` |
 | **R10-S2-01** | S2 | **Critical** | `glam-obj/src/resolve.rs:3265-3272,3708-3715,3869-3902` | 2-hop `LateBound` `spec_hash_to_prefix` collision drops/swaps `BundleGuard`s & `AmbientGuard`s (`R9-S2-01` bypass) | **OPEN** | *(queued: R10-2)* |
 | **R10-S2-02** | S2 | **Critical** | `glam-obj/src/resolve.rs:3112-3115,3177-3180,3533-3536` | Phase-2 `rel_edges` & `resolved_sub_edges` drop `SubParentOp::outer_map`, bypassing `EdgeMap` virtualization & `defs` isolation | **OPEN** | *(queued: R10-2)* |
 | **R10-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:6553-6558,1443-1474,2705-2720` | `lower_bundle` overwrites `mpath` on colliding `mapped_inst` `BundleGuard`s within one slot, bypassing virtualization | **OPEN** | *(queued: R10-2)* |
