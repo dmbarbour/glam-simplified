@@ -262,34 +262,18 @@ mod tests {
 
         // Direct `Value::Data` (`VC` -> `VCSet`) decoding without strings!
         // Canonical alphabetical order: Expr: 0=AShr, 1=Add, 2=And, 3=Const; Pred: 2=Eq; PredList: 0=PCons, 1=PNil; VC: 0=MkVC.
-        let v_const = |n: u64| Value::Data {
-            data_name: "logic.Expr".into(),
-            ctor_idx: 3,
-            fields: vec![Value::Int(IntKind::U64, n)],
-        };
-        let v_add = Value::Data {
-            data_name: "logic.Expr".into(),
-            ctor_idx: 1,
-            fields: vec![v_const(19), v_const(23)],
-        };
-        let v_eq = Value::Data {
-            data_name: "logic.Pred".into(),
-            ctor_idx: 2,
-            fields: vec![v_add, v_const(42)],
-        };
-        let v_vc = Value::Data {
-            data_name: "logic.VC".into(),
-            ctor_idx: 0,
-            fields: vec![
-                Value::Str("typed_19_plus_23".into()),
-                Value::Data {
-                    data_name: "logic.PredList".into(),
-                    ctor_idx: 1,
-                    fields: vec![],
-                },
+        let v_const = |n: u64| Value::data("logic.Expr", 3, vec![Value::Int(IntKind::U64, n)]);
+        let v_add = Value::data("logic.Expr", 1, vec![v_const(19), v_const(23)]);
+        let v_eq = Value::data("logic.Pred", 2, vec![v_add, v_const(42)]);
+        let v_vc = Value::data(
+            "logic.VC",
+            0,
+            vec![
+                Value::str("typed_19_plus_23"),
+                Value::data("logic.PredList", 1, vec![]),
                 v_eq,
             ],
-        };
+        );
         let set = vc_set_from_value(&v_vc).expect("decode Value::Data VC");
         let mut cache = VerifyCache::new();
         let rep = verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &set)
@@ -314,35 +298,20 @@ mod tests {
         });
         let obj = resolve_object(&mut store, schema_spec).expect("resolve schema");
         // In this custom Expr: 0=AAExtra, 1=Add, 2=Const!
-        let c = |n: u64| Value::Data {
-            data_name: "Expr".into(),
-            ctor_idx: 2,
-            fields: vec![Value::Int(IntKind::U64, n)],
-        };
-        let custom_vc = Value::Data {
-            data_name: "VC".into(),
-            ctor_idx: 0,
-            fields: vec![
-                Value::Str("shifted_ctor_vc".into()),
-                Value::Data {
-                    data_name: "PredList".into(),
-                    ctor_idx: 0,
-                    fields: vec![],
-                },
-                Value::Data {
-                    data_name: "Pred".into(),
-                    ctor_idx: 0,
-                    fields: vec![
-                        Value::Data {
-                            data_name: "Expr".into(),
-                            ctor_idx: 1,
-                            fields: vec![c(10), c(33)],
-                        },
-                        c(43),
-                    ],
-                },
+        let c = |n: u64| Value::data("Expr", 2, vec![Value::Int(IntKind::U64, n)]);
+        let custom_vc = Value::data(
+            "VC",
+            0,
+            vec![
+                Value::str("shifted_ctor_vc"),
+                Value::data("PredList", 0, vec![]),
+                Value::data(
+                    "Pred",
+                    0,
+                    vec![Value::data("Expr", 1, vec![c(10), c(33)]), c(43)],
+                ),
             ],
-        };
+        );
         let custom_set = vc_set_from_value_with_obj(&obj, &custom_vc)
             .expect("decode shifted-ctor Value::Data via ResolvedObject");
         let rep2 = verify_vc_set(&BuiltInSymbolicSolver, &mut cache, &custom_set)
@@ -550,23 +519,15 @@ mod tests {
         let mut empty_store = glam_obj::SpecStore::new();
         let empty_sh = empty_store.insert(glam_obj::SpecNode::new());
         let empty_obj = glam_obj::resolve_object(&mut empty_store, empty_sh).unwrap();
-        let dummy_vc_val = glam_eval::Value::Data {
-            data_name: "alias.VC".into(),
-            ctor_idx: 0,
-            fields: vec![
-                glam_eval::Value::Str("x".into()),
-                glam_eval::Value::Data {
-                    data_name: "alias.PredList".into(),
-                    ctor_idx: 0,
-                    fields: vec![],
-                },
-                glam_eval::Value::Data {
-                    data_name: "alias.Pred".into(),
-                    ctor_idx: 0,
-                    fields: vec![],
-                },
+        let dummy_vc_val = glam_eval::Value::data(
+            "alias.VC",
+            0,
+            vec![
+                glam_eval::Value::str("x"),
+                glam_eval::Value::data("alias.PredList", 0, vec![]),
+                glam_eval::Value::data("alias.Pred", 0, vec![]),
             ],
-        };
+        );
         assert!(
             vc_set_from_value_with_obj(&empty_obj, &dummy_vc_val).is_err(),
             "AUD-028: vc_set_from_value_with_obj must fail closed when DataDecl is missing in ResolvedObject"
@@ -801,8 +762,9 @@ mod tests {
                             (Term::BoolVal(wb), Value::Bool(eb)) => {
                                 assert_eq!(*wb, *eb, "whnf!=eval for {op:?}({a},{b})");
                             }
-                            (Term::Pair { fst, snd, .. }, Value::Pair(ef, es)) => {
-                                match (fst.as_ref(), ef.as_ref()) {
+                            (Term::Pair { fst, snd, .. }, Value::Pair(pair)) => {
+                                let (ef, es) = pair.as_ref();
+                                match (fst.as_ref(), ef) {
                                     (Term::BoolVal(wb), Value::Bool(eb)) => {
                                         assert_eq!(*wb, *eb, "pair.fst mismatch {op:?}({a},{b})");
                                     }
@@ -815,7 +777,7 @@ mod tests {
                                     }
                                     other => panic!("unexpected pair.fst {other:?}"),
                                 }
-                                match (snd.as_ref(), es.as_ref()) {
+                                match (snd.as_ref(), es) {
                                     (Term::IntVal(wk, wv), Value::Int(ek, evv)) => {
                                         assert_eq!(
                                             (*wk, *wv),

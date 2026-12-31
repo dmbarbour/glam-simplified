@@ -17,7 +17,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use glam_db::GlamDb;
-use glam_eval::{Artifact, EvalConfig, ObjectEvaluator, Value};
+use glam_eval::{Artifact, EvalConfig, ObjectEvaluator};
 use glam_obj::SlotPath;
 
 fn glam_bin() -> &'static str {
@@ -100,9 +100,10 @@ fn stress_test_9_defunctionalized_codata_and_10k_lazy_dir() {
         Some(88),
         "first 10 Fibonacci numbers sum to 88"
     );
-    let Value::Bytes(take4) = ev
+    let Some(take4) = ev
         .eval_slot(&SlotPath::single("demo_take_4_insns"))
         .unwrap()
+        .into_bytes()
     else {
         panic!("expected Bytes from TakeInsnStream");
     };
@@ -112,9 +113,10 @@ fn stress_test_9_defunctionalized_codata_and_10k_lazy_dir() {
         "TakeInsnStream(4) must emit 4*4 = 16 bytes"
     );
 
-    let Value::Bytes(ref_7777) = ev
+    let Some(ref_7777) = ev
         .eval_slot(&SlotPath::single("reference_mod_7777"))
         .unwrap()
+        .into_bytes()
     else {
         panic!("expected Bytes for reference_mod_7777");
     };
@@ -122,7 +124,11 @@ fn stress_test_9_defunctionalized_codata_and_10k_lazy_dir() {
 
     // Build 10,000-entry pure-`glam` lazy `Dir` & measure surgical 1-entry extraction!
     let steps_before_dir = ev.steps_executed();
-    let Value::Dir(dir) = ev.eval_slot(&SlotPath::new(["asm", "result"])).unwrap() else {
+    let Some(dir) = ev
+        .eval_slot(&SlotPath::new(["asm", "result"]))
+        .unwrap()
+        .into_dir()
+    else {
         panic!("expected Dir from asm.result");
     };
     let steps_build_dir = ev.steps_executed() - steps_before_dir;

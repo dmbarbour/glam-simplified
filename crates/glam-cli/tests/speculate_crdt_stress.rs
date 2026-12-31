@@ -117,7 +117,7 @@ fn stress_test_10_speculate_st_crdts_relaxation_and_arenas() {
     let delta_bytes = ev_rewind
         .eval_slot(&SlotPath::single("demo_speculate_delta"))
         .unwrap();
-    assert_eq!(delta_bytes, Value::Bytes(vec![0xAA, 0x11, 0x22]));
+    assert_eq!(delta_bytes, Value::bytes(vec![0xAA, 0x11, 0x22]));
     let st_rewind = ev_rewind.arena_stats();
     assert!(
         st_rewind.backtrack_rewinds >= 1 && st_rewind.nodes_reclaimed_on_rewind >= 3,
@@ -151,7 +151,7 @@ fn stress_test_10_speculate_st_crdts_relaxation_and_arenas() {
         ev_rewind
             .eval_slot(&SlotPath::single("demo_cursor_split_splice"))
             .unwrap(),
-        Value::Bytes(vec![0x13, 0x01, 0x01, 0xfe, 0x13, 0x05, 0xa5, 0x02])
+        Value::bytes(vec![0x13, 0x01, 0x01, 0xfe, 0x13, 0x05, 0xa5, 0x02])
     );
 
     // 5. Verify 2,000-step ping-pong loop arena bounds `peak_live_nodes` to `O(live_state)`!

@@ -88,10 +88,9 @@ pub fn eval_str_slot(obj: &ResolvedObject, path: &SlotPath) -> Option<String> {
     if !obj.slots.contains_key(path) {
         return None;
     }
-    match eval_slot_bounded(obj, path, VIEW_EVAL_MAX_STEPS) {
-        Ok(Value::Str(s)) => Some(s),
-        _ => None,
-    }
+    eval_slot_bounded(obj, path, VIEW_EVAL_MAX_STEPS)
+        .ok()
+        .and_then(Value::into_str)
 }
 
 /// Evaluate a `U64`-valued slot live (with a bounded step budget).
@@ -155,7 +154,8 @@ pub fn collect_single_proof_slot_vcs(
         tac_segs.extend(name.split('.').map(String::from));
         let tac_path = SlotPath(tac_segs);
         if obj.slots.contains_key(&tac_path)
-            && let Ok(Value::Str(tac_s)) = ev.eval_slot(&tac_path)
+            && let Ok(v) = ev.eval_slot(&tac_path)
+            && let Some(tac_s) = v.into_str()
         {
             tactics.insert(path.to_dotted(), tac_s);
         }
@@ -228,7 +228,7 @@ pub fn collect_single_proof_slot_vcs(
                     goal: path.to_dotted(),
                     reason: format!("failed evaluating proof spec: {e}"),
                 })?;
-            let Value::Str(spec_src) = val else {
+            let Some(spec_src) = val.into_str() else {
                 return Err(DbError::ProofVerificationFailed {
                     goal: path.to_dotted(),
                     reason: "proof slot did not evaluate to Str".into(),
@@ -1058,7 +1058,7 @@ impl GlamDb {
                 continue;
             };
             let spec_src = match ev.eval_slot(path) {
-                Ok(Value::Str(s)) => s,
+                Ok(v) if matches!(v, Value::Str(_)) => v.into_str().unwrap(),
                 Ok(other) => {
                     return Err(DbError::InvalidInput(format!(
                         "mutant '{}' must evaluate to Str, got {other}",
@@ -1435,7 +1435,7 @@ impl GlamDb {
             let val = ev.eval_slot(out_slot).map_err(|e| {
                 DbError::InvalidInput(format!("eval {} failed: {e}", out_slot.to_dotted()))
             })?;
-            match val {
+            match &val {
                 Value::Dir(dir) => {
                     fs::create_dir_all(out_dir)?;
                     let canon_out = fs::canonicalize(out_dir)?;
@@ -1516,13 +1516,13 @@ impl GlamDb {
                             out_slot.to_dotted()
                         )));
                     }
-                    let blob = glam_eval::BlobRope::from_bytes(bytes.clone());
+                    let blob = glam_eval::BlobRope::from_bytes(bytes.as_ref().clone());
                     let bh = blob.content_hash();
                     primary_hash = Some(bh);
-                    self.backend.put_artifact_blob(bh, project, &bytes)?;
+                    self.backend.put_artifact_blob(bh, project, bytes)?;
                     fs::create_dir_all(out_dir)?;
                     let dest = out_dir.join("out.bin");
-                    fs::write(&dest, &bytes)?;
+                    fs::write(&dest, bytes.as_slice())?;
                     written.push(dest);
                 }
                 other => {
@@ -3069,10 +3069,7 @@ fn build_discovery_records(
         if !obj.slots.contains_key(p) {
             return None;
         }
-        match ev.eval_slot(p) {
-            Ok(Value::Str(s)) => Some(s),
-            _ => None,
-        }
+        ev.eval_slot(p).ok().and_then(Value::into_str)
     };
 
     let root_summary_path = SlotPath::new(["META", "doc", "summary"]);
