@@ -360,11 +360,11 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **Round 4** | `13185a5` | 6 | 15 | 15 | **36** (+Lows) | **100% FIXED** | `9badb7d`, `bb4e3b4`, `c203caa`, `148f097`, `09aec06` |
 | **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
 | **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **100% FIXED** (`S1`–`S5` all done) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
-| **Round 7** *(in progress)* | `273e177` | 0 | 8+ | 5+ | **13+** (`S2`/`S4`/`S5`; `S1`/`S3` retrying) | **1/13 FIXED** (`S4` done; `S5` next, `S2` queued) | `aa9c6ca` (`S4`) |
+| **Round 7** *(in progress)* | `273e177` | 0 | 8+ | 5+ | **13+** (`S2`/`S4`/`S5`; `S1`/`S3` retrying) | **3/13 FIXED** (`S4`, `S5` done; `S2` in progress) | `aa9c6ca` (`S4`), `953fa70` (`S5`) |
 
-*Workspace telemetry at Round 7 (`273e177` + Wave R7-4 `aa9c6ca`):*
+*Workspace telemetry at Round 7 (`273e177` + Waves R7-4/5 `953fa70`):*
 - **Coverage (`cargo llvm-cov --workspace --summary-only` at `273e177`)**: **85.94%** line coverage (`50,308` lines, `7,071` missed; `82.46%` regions; `79.16%` functions) — up from `82.06%` baseline (`+3.88%`).
-- **Test gates (`aa9c6ca`)**: `127/127` fast tests + `9/9` due stress tests (including `z3`/`cvc5` differential) + `9/9` guardrails GREEN; fast gate `12.26 s` (`<= 30.0 s` cap).
+- **Test gates (`953fa70`)**: `128/128` fast tests + `10/10` due stress tests + `9/9` guardrails GREEN; fast gate `15.26 s` (`<= 30.0 s` cap).
 - **Kernel TCB Simplification Review (`4524109`)**: Audited all 5 non-test files (`check.rs`, `term.rs`, `prim.rs`, `usage.rs`, `lib.rs`). Measured true complexity at **677 statements (`;`) and 388 match arms (`=>`)** across 41 AST nodes, 30 total `PrimOp`s, QTT `{0,1,ω}`, substructural `{LINEAR,UNIQUE}`, second-class borrows/functions, mutual inductives with SCC strict positivity, structural `Rec`, `IsFlat`, `Prop` irrelevance, and abelian integer-ring conversion (physical LOC is ~3.6–4.7× statement count due to `rustfmt` wrapping). Simplified and trimmed non-test LOC from **`4,028` -> `3,968` LOC** (`-60` LOC; tightened `guardrails.toml` `kernel_max_loc = 4000`) by unifying `TypeWalk` (4 cycle-breaking walkers + zero `InductiveDecl` clones), `map_let_spine` (3 iterative `Let` loops), `check_inductive_field` (eliminating duplicate `type_props` traversals), `check_val_type_level`, `is_ground_value_ty`, `Term::is_leaf`, `with_ctx_rollback`/`with_two_locals`/`with_rec_locals`, stack-allocated zero-alloc `as_subterms`, and removing dead rollback state and repeated `ctors.clone()` in `register_inductive_group`.
 - **Already converged sub-areas at Round 6**: `glam-hash` (`0C/0H/0M`), 11/12 files in `glam-verify` + `glam-solver` (`0C/0H/0M`), and `glam-db` OCC / symlink-safe extraction / bundle atomicity / HTTP server / proof trust boundary (`0C/0H`).
 
@@ -437,8 +437,8 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | ID | Slice | Severity | Location | Summary | Status | Fix Commit |
 |---|---|---|---|---|---|---|
 | **R7-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:659-662,411-421,1261-1425,1519` | `VerifiedFragBuilder::emit_ret()` leaves `reachable = true`, letting dead post-`ret` code/splices discharge VCs and rejecting valid early-return functions | **FIXED** | `aa9c6ca` |
-| **R7-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:3630-3905` | Mutant QTT cone / `scoped_mutant_law_v3` cache unsoundness under late-bound inheritance into traits, 0-slot mid-hops, & nested late-bound projections | **OPEN** | *(next: R7-5)* |
-| **R7-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1135-1146,1278-1300,3984` | Destructive parent-edit `root_parent_digest` omits `root_node.clauses` / `root_sh` | **OPEN** | *(next: R7-5)* |
+| **R7-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:3630-3905` | Mutant QTT cone / `scoped_mutant_law_v3` cache unsoundness under late-bound inheritance into traits, 0-slot mid-hops, & nested late-bound projections | **FIXED** | `953fa70` |
+| **R7-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1135-1146,1278-1300,3984` | Destructive parent-edit `root_parent_digest` omits `root_node.clauses` / `root_sh` | **FIXED** | `953fa70` |
 | **R7-S2-01** | S2 | **High** | `glam-obj/src/infer.rs:245-250,1508-1551,1689-1834` | Phase 5.5 (`infer.rs`) infinite loop/OOM & `unify` stack-overflow crash on cyclic `:alias` before Phase 6 cycle check | **OPEN** | *(queued: R7-2)* |
 | **R7-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:1417-1434,1581-1594,4679-4695` | `EdgeMap.refs()` access-control firewall bypass via `(:bundle Trait Prefix)` & `LateBound` subtree mount | **OPEN** | *(queued: R7-2)* |
 | **R7-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:1990-2035,2117-2142,2233-2258` | Phase 2 sub-parent `edge_origins` overwrite & over-broad `direct_authors` ancestry swallow `DiamondConflict` / cause spurious `OverrideUndefined` | **OPEN** | *(queued: R7-2)* |
@@ -450,7 +450,7 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R7-S2-09** | S2 | **Medium** | `glam-obj/src/sexpr.rs:3827-3897` | `print_resolved_slot_with_data` drops `impl_deps` (`:unfold`) on `DataDecl` and `StructDecl` | **OPEN** | *(queued: R7-2)* |
 | **R7-S2-10** | S2 | **Medium** | `glam-obj/src/envelope.rs:845,942,1091`, `sexpr.rs:3140-3173` | Unvalidated `RecordTy`/`RecordVal`/`Proj` field names in wire decode break roundtrip & allow S-expr syntax injection | **OPEN** | *(queued: R7-2)* |
 
-*(Also tracked & bundled with waves: `R7-S4-02` Low FIXED `aa9c6ca`, `R7-S5-L1..L2` queued in R7-5, `R7-S2-11` Low queued in R7-2.)*
+*(Also tracked & bundled with waves: `R7-S4-02` Low FIXED `aa9c6ca`, `R7-S5-L1..L2` Low FIXED `953fa70`, `R7-S2-11` Low queued in R7-2.)*
 
 ---
 
