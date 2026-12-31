@@ -629,9 +629,9 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 | ID | Slice | Severity | Location | Summary | Status | Fix Commit |
 |---|---|---|---|---|---|---|
-| **R13-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1120-1137,1185-1201` | `TypeWalk::type_props` tests raw syntactic `mentions_var` in `Sigma`/`Borrow`, breaking `def_eq` invariance and Closed-Term Subject Reduction | **OPEN** | *(queued: R13-1)* |
-| **R13-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:815-867,1058-1078,1625-1657` | `is_type_level_rec` vs `may_contain_type_or_prop` mismatch breaks Type Regularity & Subject Reduction on `Prop`-containing records / opaque `Type 0` | **OPEN** | *(queued: R13-1)* |
-| **R13-S1-03** | S1 | **Medium** | `glam-kernel/src/check.rs:1239-1244,2826-2838` | `validate_nested_data_tys` omits `DataTy` argument `check_type_level_term`/`check_prop_borrow` checks, violating context well-formedness | **OPEN** | *(queued: R13-1)* |
+| **R13-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1120-1137,1185-1201` | `TypeWalk::type_props` tests raw syntactic `mentions_var` in `Sigma`/`Borrow`, breaking `def_eq` invariance and Closed-Term Subject Reduction | **FIXED** | `ad6f7f5` |
+| **R13-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:815-867,1058-1078,1625-1657` | `is_type_level_rec` vs `may_contain_type_or_prop` mismatch breaks Type Regularity & Subject Reduction on `Prop`-containing records / opaque `Type 0` | **FIXED** | `ad6f7f5` |
+| **R13-S1-03** | S1 | **Medium** | `glam-kernel/src/check.rs:1239-1244,2826-2838` | `validate_nested_data_tys` omits `DataTy` argument `check_type_level_term`/`check_prop_borrow` checks, violating context well-formedness | **FIXED** | `ad6f7f5` |
 | **R13-S2-01** | S2 | **High** | `glam-obj/src/resolve.rs:6956-7063,7349-7380` | Unmetered quadratic OOM bomb in `expand_using_binder_body` before `lower_term` runs (bypasses `MAX_LOWERED_NODES`/`MAX_OBJECT_LOWERED_NODES`) | **OPEN** | *(queued: R13-2)* |
 | **R13-S2-02** | S2 | **High** | `glam-obj/src/path.rs:473-526`, `c3.rs:179-191`, `resolve.rs:585-610,1475-1505` | Unmetered `O(R^2 * MAX_PATH_SEGMENTS)` CPU DoS in `PathMap::try_compose` × `c3::linearize` / `AncestorMap` | **OPEN** | *(queued: R13-2)* |
 | **R13-S2-03** | S2 | **High** | `glam-obj/src/path.rs:166-200`, `envelope.rs:88-175`, `resolve.rs:2868-2948,7315-7330` | `parse_slot_symbol` & `envelope.rs` accept malformed/empty-segment/reserved/overlong symbols (`PathMap` leaf-marker bypass & S-expr injection) | **OPEN** | *(queued: R13-2)* |
