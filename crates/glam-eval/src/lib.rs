@@ -3382,4 +3382,629 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r8_s3_lazy_erased_env_erasure_parity_and_metering() {
+        use glam_kernel::{IntKind, MatchArm, PrimOp, Term, Usage, infer_closed};
+        use glam_obj::{
+            CheckCache, ClauseKind, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+            check_object, parse_tx_sexpr,
+        };
+
+        let eval_checked_slot =
+            |src: &str, slot: &str, cfg: EvalConfig| -> Result<Value, EvalError> {
+                let mut store = SpecStore::new();
+                let mut cache = CheckCache::new();
+                let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+                let h = store.insert(SpecNode {
+                    parents: tx.delta.add_parents,
+                    clauses: tx.delta.clauses,
+                });
+                let rep = check_object(&mut store, &mut cache, &std_eval_env(), h)
+                    .unwrap_or_else(|e| panic!("check failed: {e:?}\n{src}"));
+                ObjectEvaluator::new(rep.resolved, cfg).eval_slot(&SlotPath::single(slot))
+            };
+
+        // ------------------------------------------------------------------
+        // R8-S3-01: `eval_lazy_val` MUST NOT drop `env_data` to `[]` when `inner`
+        //           references only erased `Prop` locals!
+        // ------------------------------------------------------------------
+        {
+            let eq11 = Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1));
+            let refl1 = Term::refl(Term::u64_ty(), Term::u64_val(1));
+
+            // (a) Mixed runtime + erased Prop record inside Lazy -> Force
+            let t_rec = Term::let_in(
+                Usage::Many,
+                eq11.clone(),
+                refl1.clone(),
+                Term::force(Term::lazy_val(Term::RecordVal(vec![
+                    ("a".into(), Term::u64_val(42)),
+                    ("b".into(), Term::Var(0)),
+                ]))),
+            );
+            infer_closed(&std_eval_env(), &t_rec).expect("R8-S3-01a kernel check");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode::new());
+            let empty_obj = glam_obj::resolve_object(&mut store, h).unwrap();
+            let ev = ObjectEvaluator::new(empty_obj, EvalConfig::default());
+            let v = ev
+                .eval_term(&t_rec, &[])
+                .expect("R8-S3-01a: Force(Lazy({a: 42, b: p})) must succeed");
+            assert_eq!(
+                v,
+                Value::record(vec![
+                    ("a".into(), Value::Int(IntKind::U64, 42)),
+                    ("b".into(), Value::Erased),
+                ])
+            );
+
+            // (b) Bare Prop var & Prop lambda inside Lazy -> Force
+            let t_bare = Term::let_in(
+                Usage::Many,
+                eq11.clone(),
+                refl1.clone(),
+                Term::force(Term::lazy_val(Term::Var(0))),
+            );
+            infer_closed(&std_eval_env(), &t_bare).expect("R8-S3-01b1 kernel check");
+            assert_eq!(
+                ev.eval_term(&t_bare, &[]).expect("R8-S3-01b1"),
+                Value::Erased
+            );
+
+            let t_lam = Term::let_in(
+                Usage::Many,
+                eq11.clone(),
+                refl1.clone(),
+                Term::force(Term::lazy_val(Term::lam(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::Var(1),
+                ))),
+            );
+            infer_closed(&std_eval_env(), &t_lam).expect("R8-S3-01b2 kernel check");
+            assert_eq!(
+                ev.eval_term(&t_lam, &[]).expect("R8-S3-01b2"),
+                Value::Erased
+            );
+
+            // (c) Lazy Dir entry referencing outer Prop local inside RecordVal -> Proj
+            let src_dir = r#"(:tx
+                (:introduce d : :Dir =
+                  (:let ($p : (:Eq :U64 1 1)) (:refl :U64 1)
+                    (:dir-insert-lazy-blob :dir-empty "k"
+                      (:lazy
+                        (:let ($r : (:Record (a :Bytes) (b (:Eq :U64 1 1))))
+                          (:record (a #x"6869") (b $p))
+                          (:proj $r a)))))))"#;
+            let Some(dir) = eval_checked_slot(src_dir, "d", EvalConfig::default())
+                .expect("R8-S3-01c eval")
+                .into_dir()
+            else {
+                panic!("expected Dir");
+            };
+            let Some(Artifact::Blob(rope)) = dir.try_open_path(&["k"]).expect(
+                "R8-S3-01c: Dir::try_open_path on lazy blob referencing erased Prop must succeed",
+            ) else {
+                panic!("expected Blob");
+            };
+            assert_eq!(rope.to_bytes(), b"hi");
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S3-02: `0`-erasure parity for `Match`/`Proj`/`Force`/`LetPair`/`Borrow`,
+        //           polymorphic `(0 P : Prop) -> P -> P`, and `Prop`-sorted `LazyTy`/`ArrayTy`!
+        // ------------------------------------------------------------------
+        {
+            let eq11 = Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1));
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let spec = SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::single("BoxProof"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::data_schema(vec![], vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::from_dotted("BoxProof.MkBox"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::ctor_field(vec![(Usage::Many, eq11.clone())], vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("Void"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::data_schema(vec![], vec![]),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("id_prop"),
+                    ClauseKind::Introduce {
+                        contract: Term::pi(
+                            Usage::Zero,
+                            Term::Prop,
+                            Term::pi(Usage::Many, Term::Var(0), Term::Var(1)),
+                        ),
+                        body: SlotBody::term(
+                            Term::lam(
+                                Usage::Zero,
+                                Term::Prop,
+                                Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
+                            ),
+                            vec![],
+                        ),
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("ax_lazy"),
+                    ClauseKind::Abstract {
+                        contract: Term::lazy_ty(eq11.clone()),
+                        deps: vec![],
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("ax_arr"),
+                    ClauseKind::Abstract {
+                        contract: Term::array_ty(Term::u64_val(4), eq11.clone()),
+                        deps: vec![],
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("test_all"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(
+                            // RecordVal containing all 6 proof-lambda patterns + let binding Prop-sorted abstracts!
+                            Term::let_in(
+                                Usage::Many,
+                                Term::lazy_ty(eq11.clone()),
+                                Term::Global("ax_lazy".into()),
+                                Term::let_in(
+                                    Usage::Many,
+                                    Term::array_ty(Term::u64_val(4), eq11.clone()),
+                                    Term::Global("ax_arr".into()),
+                                    Term::let_in(
+                                        Usage::Many,
+                                        eq11.clone(),
+                                        Term::force(Term::Var(1)),
+                                        Term::proj(
+                                            Term::RecordVal(vec![
+                                                ("v".into(), Term::u64_val(77)),
+                                                (
+                                                    "m_box".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        Term::DataTy {
+                                                            name: "BoxProof".into(),
+                                                            args: vec![],
+                                                        },
+                                                        Term::Match {
+                                                            scrutinee: Term::Var(0).into(),
+                                                            ret_ty: eq11.clone().into(),
+                                                            arms: vec![MatchArm {
+                                                                ctor_idx: 0,
+                                                                field_count: 1,
+                                                                body: Term::Var(0),
+                                                            }],
+                                                        },
+                                                    ),
+                                                ),
+                                                (
+                                                    "m_void".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        Term::DataTy {
+                                                            name: "Void".into(),
+                                                            args: vec![],
+                                                        },
+                                                        Term::Match {
+                                                            scrutinee: Term::Var(0).into(),
+                                                            ret_ty: eq11.clone().into(),
+                                                            arms: vec![],
+                                                        },
+                                                    ),
+                                                ),
+                                                (
+                                                    "proj_pf".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        Term::RecordTy(vec![
+                                                            ("x".into(), Term::u64_ty()),
+                                                            ("p".into(), eq11.clone()),
+                                                        ]),
+                                                        Term::proj(Term::Var(0), "p"),
+                                                    ),
+                                                ),
+                                                (
+                                                    "force_pf".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        Term::lazy_ty(eq11.clone()),
+                                                        Term::force(Term::Var(0)),
+                                                    ),
+                                                ),
+                                                (
+                                                    "lp_pf_fst".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        Term::sigma(
+                                                            Usage::Many,
+                                                            eq11.clone(),
+                                                            Term::u64_ty(),
+                                                        ),
+                                                        Term::let_pair(Term::Var(0), Term::Var(1)),
+                                                    ),
+                                                ),
+                                                (
+                                                    "lp_pf_snd".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        Term::sigma(
+                                                            Usage::Many,
+                                                            Term::u64_ty(),
+                                                            eq11.clone(),
+                                                        ),
+                                                        Term::let_pair(
+                                                            Term::Var(0),
+                                                            Term::app(
+                                                                Term::lam(
+                                                                    Usage::Zero,
+                                                                    eq11.clone(),
+                                                                    Term::refl(
+                                                                        Term::u64_ty(),
+                                                                        Term::u64_val(1),
+                                                                    ),
+                                                                ),
+                                                                Term::Var(0),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                (
+                                                    "bor_pf".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        eq11.clone(),
+                                                        Term::borrow(
+                                                            Term::Var(0),
+                                                            Term::u64_val(0),
+                                                            Term::Var(1),
+                                                        ),
+                                                    ),
+                                                ),
+                                                (
+                                                    "poly_pf".into(),
+                                                    Term::lam(
+                                                        Usage::Many,
+                                                        Term::u64_ty(),
+                                                        Term::app(
+                                                            Term::app(
+                                                                Term::Global("id_prop".into()),
+                                                                eq11.clone(),
+                                                            ),
+                                                            Term::refl(
+                                                                Term::u64_ty(),
+                                                                Term::u64_val(1),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ]),
+                                            "v",
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            vec![
+                                ReadDep::interface(SlotPath::single("BoxProof")),
+                                ReadDep::interface(SlotPath::single("Void")),
+                                ReadDep::interface(SlotPath::single("id_prop")),
+                                ReadDep::interface(SlotPath::single("ax_lazy")),
+                                ReadDep::interface(SlotPath::single("ax_arr")),
+                            ],
+                        ),
+                    },
+                ));
+            let h = store.insert(spec);
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), h)
+                .expect("R8-S3-02 check_object");
+            let eval = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+            let v = eval.eval_slot(&SlotPath::single("test_all")).expect(
+                "R8-S3-02: all Prop proof lambdas & Prop-sorted LazyTy/ArrayTy must erase cleanly",
+            );
+            assert_eq!(v, Value::Int(IntKind::U64, 77));
+            // Also directly verify `LetPair` `snd` `Prop` binder erasure in `RecordVal`:
+            let lp_snd_rec = Term::RecordVal(vec![(
+                "lp_snd".into(),
+                Term::lam(
+                    Usage::Many,
+                    Term::sigma(Usage::Many, Term::u64_ty(), eq11.clone()),
+                    Term::let_pair(Term::Var(0), Term::Var(0)),
+                ),
+            )]);
+            let v_lp = eval
+                .eval_term(&lp_snd_rec, &[])
+                .expect("R8-S3-02: LetPair snd Prop lambda must erase in RecordVal");
+            assert_eq!(v_lp, Value::record(vec![("lp_snd".into(), Value::Erased)]));
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S3-03: Unmetered `Term::Ctor` field-type clone, `subst_top_bounded_eval`
+        //           pre-charge scan, & `collect_runtime_free_vars` contract suffix clone!
+        // ------------------------------------------------------------------
+        {
+            // (a) `Term::Ctor` 0-param inductive with 512 KiB type AST MUST NOT clone per iter!
+            let mut store = SpecStore::new();
+            let big_ty = Term::array_ty(
+                Term::prim(
+                    PrimOp::IntMulWrap(IntKind::U64),
+                    vec![
+                        Term::u64_val(0),
+                        Term::prim(PrimOp::BytesLen, vec![Term::BytesVal(vec![0u8; 524_288])]),
+                    ],
+                ),
+                Term::u64_ty(),
+            );
+            let empty_arr = Term::app(
+                Term::app(
+                    Term::app(Term::Global("array_tabulate".into()), Term::u64_ty()),
+                    Term::u64_val(0),
+                ),
+                Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)),
+            );
+            let mk_big = Term::Ctor {
+                data_name: "Big".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![empty_arr.clone()],
+            };
+            let big_data = Term::DataTy {
+                name: "Big".into(),
+                args: vec![],
+            };
+            let loop_term = Term::app(
+                Term::app(
+                    Term::app(
+                        Term::app(Term::Global("for_range".into()), big_data.clone()),
+                        Term::u64_val(2_000),
+                    ),
+                    mk_big.clone(),
+                ),
+                Term::lam(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::lam(Usage::Many, big_data.clone(), mk_big),
+                ),
+            );
+            let h = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Big"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::data_schema(vec![], vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::from_dotted("Big.MkBig"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::ctor_field(vec![(Usage::Many, big_ty.clone())], vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("run_big"),
+                        ClauseKind::Introduce {
+                            contract: big_data,
+                            body: SlotBody::term(
+                                loop_term,
+                                vec![ReadDep::interface(SlotPath::single("Big"))],
+                            ),
+                        },
+                    )),
+            );
+            let obj = glam_obj::resolve_object(&mut store, h).unwrap();
+            let t0 = std::time::Instant::now();
+            ObjectEvaluator::new(
+                obj,
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .eval_slot(&SlotPath::single("run_big"))
+            .expect("R8-S3-03a: 2000x 0-param Ctor must not clone 512KiB fty");
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R8-S3-03a: 2000x Ctor should borrow fty with 0 copies (took {:?})",
+                t0.elapsed()
+            );
+
+            // (b) `subst_top_bounded_eval` bailing out on > MAX_NODES MUST charge steps!
+            let mut store2 = SpecStore::new();
+            let huge_body = Term::BytesVal(vec![0u8; 5 * 1024 * 1024]); // > 65536*64 weight -> bails out!
+            let redex_ty = Term::app(
+                Term::lam(Usage::Many, Term::UnitTy, huge_body),
+                Term::UnitVal,
+            );
+            let let_loop = Term::app(
+                Term::app(
+                    Term::app(
+                        Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                        Term::u64_val(500),
+                    ),
+                    Term::u64_val(0),
+                ),
+                Term::lam(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::lam(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::let_in(Usage::Many, redex_ty, Term::UnitVal, Term::Var(1)),
+                    ),
+                ),
+            );
+            let h2 = store2.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("subst_bail"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(let_loop, vec![]),
+                },
+            )));
+            let obj2 = glam_obj::resolve_object(&mut store2, h2).unwrap();
+            let res2 = ObjectEvaluator::new(
+                obj2,
+                EvalConfig {
+                    max_steps: 20_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .eval_slot(&SlotPath::single("subst_bail"));
+            assert!(
+                matches!(res2, Err(EvalError::StepBudgetExhausted(_))),
+                "R8-S3-03b: subst_top_bounded_eval bailout scan must charge steps and hit StepBudgetExhausted, got {res2:?}"
+            );
+
+            // (c) `collect_runtime_free_vars` calling 32-arg global returning 512KiB Array type MUST NOT clone contract!
+            let mut store3 = SpecStore::new();
+            let mut f_contract = big_ty;
+            let mut f_body = empty_arr;
+            for _ in 0..32 {
+                f_contract = Term::pi(Usage::Many, Term::u64_ty(), f_contract);
+                f_body = Term::lam(Usage::Many, Term::u64_ty(), f_body);
+            }
+            let mut call_f = Term::Global("f32".into());
+            for _ in 0..32 {
+                call_f = Term::app(call_f, Term::u64_val(0));
+            }
+            let lz_loop = Term::app(
+                Term::app(
+                    Term::app(
+                        Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                        Term::u64_val(200),
+                    ),
+                    Term::u64_val(0),
+                ),
+                Term::lam(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::lam(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::let_in(
+                            Usage::Many,
+                            Term::UnitTy,
+                            Term::lazy_val(call_f),
+                            Term::Var(1),
+                        ),
+                    ),
+                ),
+            );
+            let h3 = store3.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("f32"),
+                        ClauseKind::Introduce {
+                            contract: f_contract,
+                            body: SlotBody::term(f_body, vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("run_f32"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(
+                                lz_loop,
+                                vec![ReadDep::interface(SlotPath::single("f32"))],
+                            ),
+                        },
+                    )),
+            );
+            let obj3 = glam_obj::resolve_object(&mut store3, h3).unwrap();
+            let t3 = std::time::Instant::now();
+            ObjectEvaluator::new(
+                obj3,
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .eval_slot(&SlotPath::single("run_f32"))
+            .expect("R8-S3-03c: 200x LazyVal calling 32-arg fn must not clone 512KiB return type");
+            assert!(
+                t3.elapsed().as_millis() < 1_000,
+                "R8-S3-03c: collect_runtime_free_vars must peel Pi without cloning contract suffix (took {:?})",
+                t3.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S3-04: `ObjectEvaluator::eval_term` MUST charge `env.len() / 16` steps
+        //           so `dir_tabulate_lazy` + `Dir::try_content_hash` cannot churn GB unmetered!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut body = Term::lazy_val(Term::Var(999));
+            for _ in 0..999 {
+                body = Term::let_in(Usage::Many, Term::u64_ty(), Term::u64_val(0), body);
+            }
+            body = Term::let_in(Usage::Many, Term::BytesTy, Term::BytesVal(vec![]), body);
+            let dir_term = Term::let_in(
+                Usage::Many,
+                Term::lazy_ty(Term::BytesTy),
+                body,
+                Term::app(
+                    Term::app(Term::Global("dir_tabulate_lazy".into()), Term::u64_val(400)),
+                    Term::lam(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::pair(
+                            Usage::Many,
+                            Term::prim(PrimOp::StrFromU64, vec![Term::Var(0)]),
+                            Term::Var(1),
+                            Term::sigma(Usage::Many, Term::StrTy, Term::lazy_ty(Term::BytesTy)),
+                        ),
+                    ),
+                ),
+            );
+            let h = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("dir_churn"),
+                ClauseKind::Introduce {
+                    contract: Term::Global("Dir".into()),
+                    body: SlotBody::term(dir_term, vec![]),
+                },
+            )));
+            let obj = glam_obj::resolve_object(&mut store, h).unwrap();
+            // 1,000 lets (~2.5k steps) + 400 dir_tabulate_lazy (~4k steps) = ~7k steps;
+            // forcing 400 entries with env_data.len() == 1000 MUST charge 400 * (1000/16) = 25,000 steps > 15,000!
+            let ev = ObjectEvaluator::new(
+                obj,
+                EvalConfig {
+                    max_steps: 15_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            let Some(dir) = ev
+                .eval_slot(&SlotPath::single("dir_churn"))
+                .expect("R8-S3-04 build dir")
+                .into_dir()
+            else {
+                panic!("expected Dir");
+            };
+            let res = dir.try_content_hash();
+            assert!(
+                res.is_err(),
+                "R8-S3-04: 400x EvalLazyBlob with 1000-slot env_data must charge env.len()/16 and exhaust max_steps=15000, got {res:?}"
+            );
+        }
+    }
 }
