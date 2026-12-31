@@ -650,7 +650,7 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R13-S4-01** | S4 | **High** | `glam-verify/src/lrat.rs:524-721` | Cubic `O(N^3)` and quadratic `O(N^2)` CPU DoS in `verify_lrat` on untrusted LRAT witnesses (`verify_rat_groups`, tautology hints, `iter_active`) | **FIXED** | `9dc3dcf` |
 | **R13-S4-02** | S4 | **High** | `glam-verify/src/vc.rs:1311-1341,1561-1658` | Cubic `O(N^3)` CPU DoS in `BuiltInSymbolicSolver::discharge_goal` and quadratic `O(N^2)` in `relevant_assumptions` | **FIXED** | `9dc3dcf` |
 | **R13-S4-03** | S4 | **High** | `glam-verify/src/vc_sexpr.rs:348-465` | Unmetered OOM/CPU bypass of `R12-S4-02` in `eval_hoare_prog` (`post`, `assert-eq`, `assert-ne`) cloning register ASTs inside `parse_pred`/`parse_expr` | **FIXED** | `9dc3dcf` |
-| **R13-S5-01** | S5 | **Medium** | `glam-obj/src/resolve.rs:794-827`, `glam-db/src/vcs.rs:4379-4784` | `orphan_schema_deps` omits stripping unlowered `@new:`/`@with:`/`@match:`/`@ctor:` prefixes, causing stale mutant cache hits on wire `SpecNode`s | **OPEN** | *(queued: R13-5)* |
+| **R13-S5-01** | S5 | **Medium** | `glam-obj/src/resolve.rs:794-827`, `glam-db/src/vcs.rs:4379-4784` | `orphan_schema_deps` omits stripping unlowered `@new:`/`@with:`/`@match:`/`@ctor:` prefixes, causing stale mutant cache hits on wire `SpecNode`s | **FIXED** | `93289e1` |
 
 ---
 
