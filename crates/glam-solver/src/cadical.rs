@@ -54,9 +54,14 @@ impl LratCollector {
 
     fn map_hint(&self, h: ClauseId) -> Option<i64> {
         if h.0 > 0 {
-            self.id_map.get(&h.0).map(|&id| id as i64)
-        } else if h.0 < 0 {
-            self.id_map.get(&(-h.0)).map(|&id| -(id as i64))
+            self.id_map.get(&h.0).and_then(|&id| i64::try_from(id).ok())
+        } else if let Some(pos) = h.0.checked_neg()
+            && pos > 0
+        {
+            self.id_map
+                .get(&pos)
+                .and_then(|&id| i64::try_from(id).ok())
+                .and_then(i64::checked_neg)
         } else {
             None
         }
