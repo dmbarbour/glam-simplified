@@ -3019,4 +3019,163 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r10_s4_linear_mul_fold_and_ld_sd_mem_sharing() {
+        use crate::hoare::reg;
+        use std::time::Instant;
+
+        // ------------------------------------------------------------------
+        // R10-S4-01 (HIGH): `SymExpr::simplify()` & `collect_linear*` MUST fold
+        // `Mul(Const(k), x)` modulo 2^64 so repeated linear `add`/`sub` stays `O(1)`!
+        // ------------------------------------------------------------------
+        {
+            let x = SymExpr::InitReg(reg::A0);
+            let five_x = SymExpr::Mul(Box::new(SymExpr::Const(5)), Box::new(x.clone()));
+            let six_x = SymExpr::bv_add(five_x, x.clone());
+            let expected_six_x = SymExpr::Mul(Box::new(SymExpr::Const(6)), Box::new(x.clone()));
+            assert_eq!(
+                six_x, expected_six_x,
+                "R10-S4-01a: (5*x) + x must fold to 6*x (not opaque Add(x, Mul(5, x)))"
+            );
+
+            // McCarthy read-over-write with scaled linear addresses (`5*p + 8 == 3*p + 2*p + 8`):
+            let p = SymExpr::Sym("p".into());
+            let addr1 = SymExpr::bv_add(
+                SymExpr::Mul(Box::new(SymExpr::Const(5)), Box::new(p.clone())),
+                SymExpr::Const(8),
+            );
+            let addr2 = SymExpr::bv_add(
+                SymExpr::bv_add(
+                    SymExpr::Mul(Box::new(SymExpr::Const(3)), Box::new(p.clone())),
+                    SymExpr::Mul(Box::new(SymExpr::Const(2)), Box::new(p)),
+                ),
+                SymExpr::Const(8),
+            );
+            let m = SymMem::store(SymMem::Init("m".into()), addr1, SymExpr::Const(77));
+            assert_eq!(
+                SymExpr::select(m, addr2),
+                SymExpr::Const(77),
+                "R10-S4-01b: linear_const_diff_presimplified must cancel Mul(Const, p) coefficients"
+            );
+
+            // 35 Fibonacci pairs (70 flat `add` ops) on a 2 MiB stack in `parse_vc_spec` AND `VerifiedFragBuilder`!
+            let handle = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut src = String::from("(hoare-prog \"fib70\" (ops");
+                    for _ in 0..35 {
+                        src.push_str(" (add a0 a0 a1) (add a1 a0 a1)");
+                    }
+                    src.push_str(") (post (= a0 a0)))");
+                    let t0 = Instant::now();
+                    let vcs = parse_vc_spec(&src).expect("R10-S4-01c parse_vc_spec fib70");
+                    assert_eq!(vcs.len(), 1);
+                    assert!(
+                        t0.elapsed().as_millis() < 250,
+                        "R10-S4-01c: 70-add fib parse_vc_spec took {:?}",
+                        t0.elapsed()
+                    );
+
+                    let entry = SymState::entry(vec![]);
+                    let mut b = VerifiedFragBuilder::new(entry);
+                    let t1 = Instant::now();
+                    for _ in 0..35 {
+                        b.emit_add(reg::A0, reg::A0, reg::A1);
+                        b.emit_add(reg::A1, reg::A0, reg::A1);
+                    }
+                    assert!(
+                        t1.elapsed().as_millis() < 250,
+                        "R10-S4-01d: 70-add fib VerifiedFragBuilder took {:?}",
+                        t1.elapsed()
+                    );
+                    // Exact Fibonacci coefficients modulo 2^64:
+                    let (mut ca0, mut ca1) = (1u64, 0u64);
+                    let (mut cb0, mut cb1) = (0u64, 1u64);
+                    for _ in 0..35 {
+                        ca0 = ca0.wrapping_add(cb0);
+                        ca1 = ca1.wrapping_add(cb1);
+                        cb0 = ca0.wrapping_add(cb0);
+                        cb1 = ca1.wrapping_add(cb1);
+                    }
+                    let expected_a0 = SymExpr::bv_add(
+                        SymExpr::Mul(Box::new(SymExpr::Const(ca0)), Box::new(SymExpr::InitReg(reg::A0))),
+                        SymExpr::Mul(Box::new(SymExpr::Const(ca1)), Box::new(SymExpr::InitReg(reg::A1))),
+                    );
+                    assert_eq!(
+                        b.state().reg(reg::A0),
+                        expected_a0,
+                        "R10-S4-01d: 70-add Fibonacci result must collapse to exact 2-atom linear form"
+                    );
+                })
+                .expect("spawn r10-s4-01 thread");
+            handle.join().expect("R10-S4-01 thread must not overflow");
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S4-02 (HIGH): 25 alternating `(ld, sd)` pairs with unknown aliasing
+        // MUST stay linear (no 2^25 OOM!) in both `parse_vc_spec` and `VerifiedFragBuilder`,
+        // AND oversized `hoare-prog` specs MUST fail closed cleanly under node budget!
+        // ------------------------------------------------------------------
+        {
+            // (a) 25-word unrolled memcpy in `parse_vc_spec` (51 ops):
+            let mut src = String::from(
+                "(hoare-prog \"memcpy25\" (pre (aligned a1 8) (aligned a2 8)) (ops (sd a0 a1 0)",
+            );
+            for i in 0..25 {
+                let off = i * 8;
+                src.push_str(&format!(" (ld t0 a2 {off}) (sd t0 a1 {})", off + 8));
+            }
+            src.push_str(") (post (= t0 t0)))");
+            let t0 = Instant::now();
+            let vcs = parse_vc_spec(&src).expect("R10-S4-02a parse_vc_spec memcpy25");
+            assert_eq!(vcs.len(), 52);
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R10-S4-02a: 25-word memcpy parse_vc_spec took {:?}",
+                t0.elapsed()
+            );
+
+            // (b) 25-word unrolled memcpy in `VerifiedFragBuilder` (51 ops):
+            let entry = SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::A1), 8),
+                Pred::aligned(SymExpr::InitReg(12), 8),
+            ]);
+            let mut b = VerifiedFragBuilder::new(entry);
+            let t1 = Instant::now();
+            b.emit_sd(reg::A0, reg::A1, 0);
+            for i in 0..25 {
+                let off = i * 8;
+                b.emit_ld(reg::T0, 12, off);
+                b.emit_sd(reg::T0, reg::A1, off + 8);
+            }
+            let frag = b.finish();
+            assert!(
+                t1.elapsed().as_millis() < 250,
+                "R10-S4-02b: 25-word memcpy VerifiedFragBuilder took {:?}",
+                t1.elapsed()
+            );
+            let solver = BuiltInSymbolicSolver;
+            let mut cache = VerifyCache::new();
+            verify_vc_set(&solver, &mut cache, &frag.vcs)
+                .expect("R10-S4-02b: 25-word memcpy alignment VCs must verify cleanly");
+
+            // (c) Pathological 400-pair unresolved load/store in `parse_vc_spec` fails closed under node cap!
+            let mut huge = String::from("(hoare-prog \"huge_mem\" (ops (sd a0 a1 0)");
+            for i in 0..400 {
+                huge.push_str(&format!(" (ld t0 a2 {}) (sd t0 a1 {})", i * 8, (i + 1) * 8));
+            }
+            huge.push_str("))");
+            let t2 = Instant::now();
+            assert!(
+                parse_vc_spec(&huge).is_err(),
+                "R10-S4-02c: oversized hoare-prog must fail closed cleanly under AST node budget"
+            );
+            assert!(
+                t2.elapsed().as_millis() < 500,
+                "R10-S4-02c: budget rejection took {:?}",
+                t2.elapsed()
+            );
+        }
+    }
 }

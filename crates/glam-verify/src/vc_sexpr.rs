@@ -143,6 +143,19 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
         return Err("`hoare-prog` requires a name".into());
     }
     let prog_name = str_or_atom(&args[0], "hoare-prog name")?;
+    let mut used_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    {
+        let mut sstack: Vec<&Sexpr> = args.iter().collect();
+        while let Some(node) = sstack.pop() {
+            match node {
+                Sexpr::Atom(a) | Sexpr::Str(a) => {
+                    used_names.insert(a.clone());
+                }
+                Sexpr::Bytes(_) => {}
+                Sexpr::List(items) => sstack.extend(items.iter()),
+            }
+        }
+    }
     let mut assumptions = Vec::new();
     let mut ops_list: Vec<&Sexpr> = Vec::new();
     let mut post_list: Vec<&Sexpr> = Vec::new();
@@ -183,8 +196,28 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
         }
     }
 
+    /// Cumulative AST node budget across symbolic state, assumptions, and emitted VCs (`R10-S4-02`).
+    const MAX_HOARE_PROG_NODES: usize = 65_536;
+    let mut total_nodes: usize = 0;
+    let mut assumptions_nodes: usize = 0;
+    let mut charge_nodes = |n: usize| -> Result<(), String> {
+        total_nodes = total_nodes.saturating_add(n);
+        if total_nodes > MAX_HOARE_PROG_NODES {
+            return Err(format!(
+                "hoare-prog '{prog_name}' exceeded symbolic AST node limit ({MAX_HOARE_PROG_NODES})"
+            ));
+        }
+        Ok(())
+    };
+    for p in &assumptions {
+        let pn = crate::vc::pred_node_count_capped(p, MAX_HOARE_PROG_NODES);
+        assumptions_nodes = assumptions_nodes.saturating_add(pn);
+        charge_nodes(pn)?;
+    }
+
     let mut st = ProgState::new();
     let mut assert_idx = 0usize;
+    let mut ld_seq = 0usize;
     for op in ops_list {
         let Sexpr::List(parts) = op else {
             return Err("`ops` item must be a list".into());
@@ -246,13 +279,23 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let off = parse_i64_sexpr(&parts[3])?;
                 let addr = add_signed(st.get_reg(rs_base), off);
                 assert_idx += 1;
+                let align_pred = Pred::aligned(addr.clone(), 8);
+                let vc_nodes = assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
+                    &align_pred,
+                    MAX_HOARE_PROG_NODES,
+                ));
+                charge_nodes(vc_nodes)?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::sd_{assert_idx}_align8"),
                     assumptions.clone(),
-                    Pred::aligned(addr.clone(), 8),
+                    align_pred,
                 ));
                 let val = st.get_reg(rs_val);
-                st.mem = SymMem::store(st.mem, addr, val);
+                st.mem = SymMem::store_presimplified(st.mem, addr, val);
+                charge_nodes(crate::vc::mem_node_count_capped(
+                    &st.mem,
+                    MAX_HOARE_PROG_NODES,
+                ))?;
             }
             "ld" | "load64" => {
                 expect_arity(mnem, parts, 3)?;
@@ -261,23 +304,60 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let off = parse_i64_sexpr(&parts[3])?;
                 let addr = add_signed(st.get_reg(rs_base), off);
                 assert_idx += 1;
+                let align_pred = Pred::aligned(addr.clone(), 8);
+                let vc_nodes = assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
+                    &align_pred,
+                    MAX_HOARE_PROG_NODES,
+                ));
+                charge_nodes(vc_nodes)?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::ld_{assert_idx}_align8"),
                     assumptions.clone(),
-                    Pred::aligned(addr.clone(), 8),
+                    align_pred,
                 ));
-                let val = SymExpr::select(st.mem.clone(), addr);
-                st.set_reg(rd, val);
+                let loaded = SymExpr::select(st.mem.clone(), addr);
+                // Bind unresolved `Select(Store(..), ..)` to a fresh symbolic `Param` + exact
+                // equality assumption so alternating `ld`/`sd` stays `O(N)` instead of `O(2^N)` (`R10-S4-02`)!
+                let reg_val = if matches!(&loaded, SymExpr::Select(m, _) if matches!(**m, SymMem::Store(..)))
+                {
+                    let pname = loop {
+                        ld_seq += 1;
+                        let cand = format!("__ld#{ld_seq}");
+                        if used_names.insert(cand.clone()) {
+                            break cand;
+                        }
+                    };
+                    let eq_pred = Pred::Eq(SymExpr::Param(pname.clone()), loaded);
+                    let pn = crate::vc::pred_node_count_capped(&eq_pred, MAX_HOARE_PROG_NODES);
+                    assumptions_nodes = assumptions_nodes.saturating_add(pn);
+                    charge_nodes(pn)?;
+                    assumptions.push(eq_pred);
+                    SymExpr::Param(pname)
+                } else {
+                    charge_nodes(crate::vc::expr_node_count_capped(
+                        &loaded,
+                        MAX_HOARE_PROG_NODES,
+                    ))?;
+                    loaded
+                };
+                st.set_reg(rd, reg_val);
             }
             "assert-aligned" => {
                 expect_arity(mnem, parts, 2)?;
                 let rs = parse_reg(&parts[1])?;
                 let a = parse_u64_sexpr(&parts[2])?;
                 assert_idx += 1;
+                let pred = Pred::aligned(st.get_reg(rs), a);
+                charge_nodes(
+                    assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
+                        &pred,
+                        MAX_HOARE_PROG_NODES,
+                    )),
+                )?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_aligned"),
                     assumptions.clone(),
-                    Pred::aligned(st.get_reg(rs), a),
+                    pred,
                 ));
             }
             "assert-eq" => {
@@ -285,10 +365,17 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let lhs = parse_expr(&parts[1], Some(&st), depth + 1)?;
                 let rhs = parse_expr(&parts[2], Some(&st), depth + 1)?;
                 assert_idx += 1;
+                let pred = Pred::eq(lhs, rhs);
+                charge_nodes(
+                    assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
+                        &pred,
+                        MAX_HOARE_PROG_NODES,
+                    )),
+                )?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_eq"),
                     assumptions.clone(),
-                    Pred::eq(lhs, rhs),
+                    pred,
                 ));
             }
             "assert-ne" => {
@@ -296,10 +383,17 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let lhs = parse_expr(&parts[1], Some(&st), depth + 1)?;
                 let rhs = parse_expr(&parts[2], Some(&st), depth + 1)?;
                 assert_idx += 1;
+                let pred = Pred::ne(lhs, rhs);
+                charge_nodes(
+                    assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
+                        &pred,
+                        MAX_HOARE_PROG_NODES,
+                    )),
+                )?;
                 out.push(VerificationCondition::new(
                     format!("{prog_name}::assert_{assert_idx}_ne"),
                     assumptions.clone(),
-                    Pred::ne(lhs, rhs),
+                    pred,
                 ));
             }
             other => return Err(format!("unknown symbolic op '{other}'")),
@@ -308,6 +402,12 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
 
     for (idx, p) in post_list.iter().enumerate() {
         let pred = parse_pred(p, Some(&st), depth + 1)?;
+        charge_nodes(
+            assumptions_nodes.saturating_add(crate::vc::pred_node_count_capped(
+                &pred,
+                MAX_HOARE_PROG_NODES,
+            )),
+        )?;
         out.push(VerificationCondition::new(
             format!("{prog_name}::post_{idx}"),
             assumptions.clone(),
