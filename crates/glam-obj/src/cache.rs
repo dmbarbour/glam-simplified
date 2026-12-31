@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash, WireWriter};
 use glam_kernel::{
-    CtorDecl, Env, Term, Usage, check, infer_with_locals, is_copyable_type, type_resource_mode,
-    whnf,
+    CtorDecl, Env, Term, Usage, check, infer_closed, infer_with_locals, is_copyable_type,
+    type_resource_mode, whnf,
 };
 
 use crate::ObjError;
@@ -368,27 +368,70 @@ fn check_resolved(
         )
     });
 
+    // Pass 1: Validate EVERY `Abstract` contract for closedness, valid sort, and non-escaping
+    // `BorrowTy` (`R6-S2-01`) AND enforce `:opaque` Match access control on `Abstract`/`DataDecl`/`StructDecl`
+    // using their preserved `impl_deps` (`R6-S2-09`) BEFORE checking any `Term` slot (so an invalid
+    // `Abstract` contract can NEVER insert a poisoned `FactHash` into `CheckCache`!).
     for (path, slot) in &obj.slots {
         match slot {
-            ResolvedSlot::Abstract { contract, .. } => {
-                // Enforce `:opaque` schema access control on raw `Term::Match` inside `Abstract` contracts (`R4-S2-03`).
+            ResolvedSlot::Abstract {
+                contract,
+                impl_deps,
+                ..
+            } => {
+                let abs_env_owned;
+                let abs_env: &Env = if impl_deps.is_empty() {
+                    &schema_env
+                } else {
+                    let mut e = schema_env.clone();
+                    let mut visited_impls = HashSet::new();
+                    for dp in impl_deps {
+                        insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
+                    }
+                    abs_env_owned = e;
+                    &abs_env_owned
+                };
+                // Wrapping as `Unit -> contract↑1` rejects free `Var(0)` (shifted to `Var(1)`),
+                // non-sort terms (`42`), AND escaping top-level `BorrowTy`s, while allowing
+                // valid functions accepting borrowed args (`&Tok -> U64`) (`R6-S2-01`)!
+                let wrapped = Term::pi(Usage::Many, Term::UnitTy, contract.shift(1, 0));
+                infer_closed(abs_env, &wrapped).map_err(|err| ObjError::KernelCheckFailed {
+                    slot: path.clone(),
+                    err,
+                })?;
                 if has_opaque_schema && term_has_match(contract) {
-                    verify_match_opacity(obj, path, &schema_env, contract, &BTreeSet::new())?;
+                    verify_match_opacity(obj, path, abs_env, contract, impl_deps)?;
                 }
             }
-            ResolvedSlot::DataDecl { params, ctors, .. } => {
-                // Enforce `:opaque` schema access control on raw `Term::Match` inside `DataDecl` params/ctors (`R4-S2-03`).
+            ResolvedSlot::DataDecl {
+                params,
+                ctors,
+                impl_deps,
+                ..
+            } => {
                 if has_opaque_schema {
+                    let d_env_owned;
+                    let d_env: &Env = if impl_deps.is_empty() {
+                        &schema_env
+                    } else {
+                        let mut e = schema_env.clone();
+                        let mut visited_impls = HashSet::new();
+                        for dp in impl_deps {
+                            insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
+                        }
+                        d_env_owned = e;
+                        &d_env_owned
+                    };
                     let mut locals = Vec::new();
                     for (pm, pty) in params {
                         if term_has_match(pty) {
                             verify_match_opacity_with_locals(
                                 obj,
                                 path,
-                                &schema_env,
+                                d_env,
                                 &mut locals,
                                 pty,
-                                &BTreeSet::new(),
+                                impl_deps,
                             )?;
                         }
                         locals.push((*pm, pty.clone()));
@@ -401,161 +444,180 @@ fn check_resolved(
                                 verify_match_opacity_with_locals(
                                     obj,
                                     path,
-                                    &schema_env,
+                                    d_env,
                                     &mut locals,
                                     fty,
-                                    &BTreeSet::new(),
+                                    impl_deps,
                                 )?;
                             }
                         }
                     }
                 }
             }
-            ResolvedSlot::StructDecl { fields, .. } => {
-                // Enforce `:opaque` schema access control on raw `Term::Match` inside `StructDecl` fields (`R4-S2-03`).
+            ResolvedSlot::StructDecl {
+                fields, impl_deps, ..
+            } => {
                 if has_opaque_schema {
+                    let s_env_owned;
+                    let s_env: &Env = if impl_deps.is_empty() {
+                        &schema_env
+                    } else {
+                        let mut e = schema_env.clone();
+                        let mut visited_impls = HashSet::new();
+                        for dp in impl_deps {
+                            insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
+                        }
+                        s_env_owned = e;
+                        &s_env_owned
+                    };
                     for (_, fty) in fields {
                         if term_has_match(fty) {
-                            verify_match_opacity(obj, path, &schema_env, fty, &BTreeSet::new())?;
+                            verify_match_opacity(obj, path, s_env, fty, impl_deps)?;
                         }
                     }
                 }
             }
-            ResolvedSlot::Term { layers, .. } => {
-                for (idx, layer) in layers.iter().enumerate() {
-                    let mut fh = FactHash::hasher();
-                    fh.write_digest(base_env_digest)
-                        .write_digest(layer.interface_hash.digest())
-                        .write_digest(layer.impl_hash.digest());
-                    if let Some(dd) = data_digest {
-                        fh.write_digest(dd);
+            ResolvedSlot::Term { .. } => {}
+        }
+    }
+
+    // Pass 2: Incrementally check all concrete `Term` slot layers.
+    for (path, slot) in &obj.slots {
+        if let ResolvedSlot::Term { layers, .. } = slot {
+            for (idx, layer) in layers.iter().enumerate() {
+                let mut fh = FactHash::hasher();
+                fh.write_digest(base_env_digest)
+                    .write_digest(layer.interface_hash.digest())
+                    .write_digest(layer.impl_hash.digest());
+                if let Some(dd) = data_digest {
+                    fh.write_digest(dd);
+                }
+                let fact_key = FactHash::from_digest(fh.finish());
+
+                // Even on cache hit, enforce `:opaque` access control on any `Term::Match`
+                // so a privileged `Secret.helper` cache entry cannot authorize an outside `steal`
+                // slot containing a raw `Term::Match` (`R3-S2-04`)!
+                let needs_opacity_check = has_opaque_schema
+                    && (term_has_match(&layer.term) || term_has_match(&layer.contract));
+
+                if cache.verified_facts.contains(&fact_key) && !needs_opacity_check {
+                    *cached_slots += 1;
+                    hit_facts.push(fact_key);
+                    continue;
+                }
+
+                // Elaborate minimal local kernel `Env` for this layer's exact footprint.
+                let mut local_env = env_with_data.clone();
+
+                let mut visited_impls = HashSet::new();
+                // Bind `@prior.<path>` to the preceding layer `layers[idx - 1]` when cooperative.
+                if layer.uses_prior && idx > 0 {
+                    let prev = &layers[idx - 1];
+                    let transparent_prior = layer
+                        .deps
+                        .iter()
+                        .any(|d| matches!(d, ReadDep::PriorImpl { path: bp, .. } if bp == path));
+                    if transparent_prior {
+                        // Unfolding `@prior` exposes lower layers' bodies in `whnf`, so
+                        // seed `local_env` with every lower layer's dependencies (AUD-043b).
+                        for lower in &layers[..idx] {
+                            for ldep in &lower.deps {
+                                match ldep {
+                                    ReadDep::Interface { path: dp, .. } => {
+                                        if !visited_impls.contains(dp)
+                                            && let Some(
+                                                ResolvedSlot::Abstract { contract: ct, .. }
+                                                | ResolvedSlot::Term { contract: ct, .. },
+                                            ) = obj.slots.get(dp)
+                                        {
+                                            local_env.insert_opaque(dp.to_dotted(), ct.clone());
+                                        }
+                                    }
+                                    ReadDep::Impl { path: dp, .. } => {
+                                        insert_impl_dep_transitive(
+                                            obj,
+                                            path,
+                                            dp,
+                                            &mut local_env,
+                                            &mut visited_impls,
+                                        )?;
+                                    }
+                                    ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => {}
+                                }
+                            }
+                        }
+                        let prev_term = elaborate_layers(path, &layers[..idx]);
+                        local_env.insert_transparent(
+                            path.prior_symbol(0),
+                            prev.contract.clone(),
+                            prev_term,
+                        );
+                    } else {
+                        local_env.insert_opaque(path.prior_symbol(0), prev.contract.clone());
                     }
-                    let fact_key = FactHash::from_digest(fh.finish());
+                }
 
-                    // Even on cache hit, enforce `:opaque` access control on any `Term::Match`
-                    // so a privileged `Secret.helper` cache entry cannot authorize an outside `steal`
-                    // slot containing a raw `Term::Match` (`R3-S2-04`)!
-                    let needs_opacity_check = has_opaque_schema
-                        && (term_has_match(&layer.term) || term_has_match(&layer.contract));
+                for dep in &layer.deps {
+                    match dep {
+                        ReadDep::Interface { path: dp, .. } => {
+                            let target =
+                                obj.slots
+                                    .get(dp)
+                                    .ok_or_else(|| ObjError::MissingDependency {
+                                        from: path.clone(),
+                                        missing: dp.clone(),
+                                    })?;
+                            match target {
+                                ResolvedSlot::Abstract { contract: ct, .. }
+                                | ResolvedSlot::Term { contract: ct, .. } => {
+                                    if !visited_impls.contains(dp) {
+                                        local_env.insert_opaque(dp.to_dotted(), ct.clone());
+                                    }
+                                }
+                                ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {
+                                }
+                            }
+                        }
+                        ReadDep::Impl { path: dp, .. } => {
+                            insert_impl_dep_transitive(
+                                obj,
+                                path,
+                                dp,
+                                &mut local_env,
+                                &mut visited_impls,
+                            )?;
+                        }
+                        ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => {}
+                    }
+                }
 
-                    if cache.verified_facts.contains(&fact_key) && !needs_opacity_check {
+                if needs_opacity_check {
+                    let impl_deps: BTreeSet<SlotPath> = layer
+                        .deps
+                        .iter()
+                        .filter_map(|d| match d {
+                            ReadDep::Impl { path: dp, .. } => Some(dp.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    verify_match_opacity(obj, path, &local_env, &layer.contract, &impl_deps)?;
+                    verify_match_opacity(obj, path, &local_env, &layer.term, &impl_deps)?;
+                    if cache.verified_facts.contains(&fact_key) {
                         *cached_slots += 1;
                         hit_facts.push(fact_key);
                         continue;
                     }
-
-                    // Elaborate minimal local kernel `Env` for this layer's exact footprint.
-                    let mut local_env = env_with_data.clone();
-
-                    let mut visited_impls = HashSet::new();
-                    // Bind `@prior.<path>` to the preceding layer `layers[idx - 1]` when cooperative.
-                    if layer.uses_prior && idx > 0 {
-                        let prev = &layers[idx - 1];
-                        let transparent_prior = layer.deps.iter().any(
-                            |d| matches!(d, ReadDep::PriorImpl { path: bp, .. } if bp == path),
-                        );
-                        if transparent_prior {
-                            // Unfolding `@prior` exposes lower layers' bodies in `whnf`, so
-                            // seed `local_env` with every lower layer's dependencies (AUD-043b).
-                            for lower in &layers[..idx] {
-                                for ldep in &lower.deps {
-                                    match ldep {
-                                        ReadDep::Interface { path: dp, .. } => {
-                                            if !visited_impls.contains(dp)
-                                                && let Some(
-                                                    ResolvedSlot::Abstract { contract: ct, .. }
-                                                    | ResolvedSlot::Term { contract: ct, .. },
-                                                ) = obj.slots.get(dp)
-                                            {
-                                                local_env.insert_opaque(dp.to_dotted(), ct.clone());
-                                            }
-                                        }
-                                        ReadDep::Impl { path: dp, .. } => {
-                                            insert_impl_dep_transitive(
-                                                obj,
-                                                path,
-                                                dp,
-                                                &mut local_env,
-                                                &mut visited_impls,
-                                            )?;
-                                        }
-                                        ReadDep::PriorInterface { .. }
-                                        | ReadDep::PriorImpl { .. } => {}
-                                    }
-                                }
-                            }
-                            let prev_term = elaborate_layers(path, &layers[..idx]);
-                            local_env.insert_transparent(
-                                path.prior_symbol(0),
-                                prev.contract.clone(),
-                                prev_term,
-                            );
-                        } else {
-                            local_env.insert_opaque(path.prior_symbol(0), prev.contract.clone());
-                        }
-                    }
-
-                    for dep in &layer.deps {
-                        match dep {
-                            ReadDep::Interface { path: dp, .. } => {
-                                let target = obj.slots.get(dp).ok_or_else(|| {
-                                    ObjError::MissingDependency {
-                                        from: path.clone(),
-                                        missing: dp.clone(),
-                                    }
-                                })?;
-                                match target {
-                                    ResolvedSlot::Abstract { contract: ct, .. }
-                                    | ResolvedSlot::Term { contract: ct, .. } => {
-                                        if !visited_impls.contains(dp) {
-                                            local_env.insert_opaque(dp.to_dotted(), ct.clone());
-                                        }
-                                    }
-                                    ResolvedSlot::DataDecl { .. }
-                                    | ResolvedSlot::StructDecl { .. } => {}
-                                }
-                            }
-                            ReadDep::Impl { path: dp, .. } => {
-                                insert_impl_dep_transitive(
-                                    obj,
-                                    path,
-                                    dp,
-                                    &mut local_env,
-                                    &mut visited_impls,
-                                )?;
-                            }
-                            ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => {}
-                        }
-                    }
-
-                    if needs_opacity_check {
-                        let impl_deps: BTreeSet<SlotPath> = layer
-                            .deps
-                            .iter()
-                            .filter_map(|d| match d {
-                                ReadDep::Impl { path: dp, .. } => Some(dp.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        verify_match_opacity(obj, path, &local_env, &layer.contract, &impl_deps)?;
-                        verify_match_opacity(obj, path, &local_env, &layer.term, &impl_deps)?;
-                        if cache.verified_facts.contains(&fact_key) {
-                            *cached_slots += 1;
-                            hit_facts.push(fact_key);
-                            continue;
-                        }
-                    }
-
-                    check(&local_env, &layer.term, &layer.contract).map_err(|err| {
-                        ObjError::KernelCheckFailed {
-                            slot: path.clone(),
-                            err,
-                        }
-                    })?;
-
-                    cache.verified_facts.insert(fact_key);
-                    *checked_slots += 1;
                 }
+
+                check(&local_env, &layer.term, &layer.contract).map_err(|err| {
+                    ObjError::KernelCheckFailed {
+                        slot: path.clone(),
+                        err,
+                    }
+                })?;
+
+                cache.verified_facts.insert(fact_key);
+                *checked_slots += 1;
             }
         }
     }

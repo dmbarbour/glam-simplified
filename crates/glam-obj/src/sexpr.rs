@@ -411,12 +411,32 @@ fn parse_surface_slot_ref(
                 "malformed prior slot path '{atom}'"
             )));
         }
-        return Ok((true, depth, SlotPath::from_dotted(after_u)));
+        let sp = SlotPath::from_dotted(after_u);
+        if sp
+            .0
+            .iter()
+            .any(|seg| !crate::path::is_valid_slot_segment(seg))
+        {
+            return Err(SexprError::elab(format!(
+                "invalid segment in prior slot path '{atom}'"
+            )));
+        }
+        return Ok((true, depth, sp));
     }
     if rest.is_empty() || rest.starts_with('.') || rest.ends_with('.') || rest.contains("..") {
         return Err(SexprError::elab(format!("malformed slot path '{atom}'")));
     }
-    Ok((false, depth, SlotPath::from_dotted(rest)))
+    let sp = SlotPath::from_dotted(rest);
+    if sp
+        .0
+        .iter()
+        .any(|seg| !crate::path::is_valid_slot_segment(seg))
+    {
+        return Err(SexprError::elab(format!(
+            "invalid segment in slot path '{atom}'"
+        )));
+    }
+    Ok((false, depth, sp))
 }
 
 fn parse_usage_marker(s: &Sexpr) -> Result<Usage, SexprError> {
@@ -457,7 +477,7 @@ fn validate_decl_slot_path(raw: &str, allow_dot: bool) -> Result<SlotPath, Sexpr
     if sp
         .0
         .iter()
-        .any(|seg| seg.is_empty() || seg.starts_with('_') || seg.starts_with('@'))
+        .any(|seg| !crate::path::is_valid_slot_segment(seg))
     {
         return Err(SexprError::elab(format!(
             "invalid declared slot path '{raw}'"
@@ -1454,6 +1474,8 @@ impl ElabCtx {
             )));
         }
         let mut steps = Vec::with_capacity(bindings.len());
+        let mut borrow_steps = 0usize;
+        let max_borrow_steps = crate::envelope::MAX_WIRE_DEPTH / 2;
         for b in bindings {
             let Sexpr::List(parts) = b else {
                 return Err(SexprError::elab("`:let*` binding must be a list"));
@@ -1478,6 +1500,12 @@ impl ElabCtx {
                 && matches!(&vp[2], Sexpr::Atom(a) if a == "as" || a == ":as")
                 && matches!(&vp[4], Sexpr::Atom(a) if a == "in" || a == ":in")
             {
+                borrow_steps += 1;
+                if borrow_steps > max_borrow_steps {
+                    return Err(SexprError::elab(format!(
+                        "`:let*` exceeds maximum nested `:borrow` steps ({max_borrow_steps})"
+                    )));
+                }
                 let (tm, tname) = parse_local_sigil(expect_atom(&vp[1], ":borrow target")?)?;
                 let target = self.elab_term(&vp[1])?;
                 let (bm, bname) = parse_local_sigil(expect_atom(&vp[3], ":borrow alias")?)?;
@@ -1496,6 +1524,12 @@ impl ElabCtx {
             } else if let Some((borrows, rewritten_obs)) =
                 extract_inline_borrows(val_sexpr, self.locals.len())
             {
+                borrow_steps += 1;
+                if borrow_steps > max_borrow_steps {
+                    return Err(SexprError::elab(format!(
+                        "`:let*` exceeds maximum nested `:borrow` steps ({max_borrow_steps})"
+                    )));
+                }
                 if borrows.len() > 1 {
                     return Err(SexprError::elab(
                         "single-call `&!var` sugar supports borrowing one linear variable per call (it may appear multiple times); nest explicit `(:borrow ...)` to borrow multiple distinct variables",
@@ -2255,6 +2289,11 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                     .ok_or_else(|| SexprError::elab("empty constructor"))?,
                 "constructor name",
             )?;
+            if !crate::path::is_valid_slot_segment(cname) {
+                return Err(SexprError::elab(format!(
+                    "invalid `:data` constructor name '{cname}'"
+                )));
+            }
             let (fields, fdeps) = parse_ctor_field_list_in_scope(&cparts[1..], &param_binders)?;
             sub.clauses.push(SlotClause::new(
                 SlotPath::single(cname),
@@ -2295,6 +2334,11 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                 return Err(SexprError::elab("`:struct` field must be `(name : Ty)`"));
             }
             let fname = expect_atom(&fparts[0], "struct field name")?;
+            if !crate::path::is_valid_slot_segment(fname) {
+                return Err(SexprError::elab(format!(
+                    "invalid `:struct` field name '{fname}'"
+                )));
+            }
             let mut ctx = ElabCtx::default();
             let fty = ctx.elab_term(&fparts[2])?;
             sub.clauses.push(SlotClause::new(
@@ -2738,7 +2782,9 @@ fn fmt_term(
                 } else {
                     out.push_str(&format!("_{rest}"));
                 }
-            } else if is_ambient_builtin_global(name) {
+            } else if is_ambient_builtin_global(name)
+                && !known_slots.contains(&SlotPath::from_dotted(name))
+            {
                 out.push_str(&fmt_ambient_global(name));
             } else {
                 let sp = SlotPath::from_dotted(name);
@@ -3627,10 +3673,12 @@ fn fmt_term(
             );
             out.push_str(&format!(" {b_name} ({t_name} {r_name}) "));
             let target_ty_hint = match &**target {
-                Term::Var(idx) => locals
-                    .len()
-                    .checked_sub(1 + *idx)
-                    .and_then(|pos| locals[pos].1.clone()),
+                Term::Var(idx) => locals.len().checked_sub(1 + *idx).and_then(|pos| {
+                    locals[pos]
+                        .1
+                        .as_ref()
+                        .map(|ty| ty.shift((*idx + 1) as isize, 0))
+                }),
                 _ => infer_term_type_in_locals(target, locals, known_data),
             };
             let borrow_ty_hint = target_ty_hint.clone().map(|ty| {
@@ -3719,10 +3767,14 @@ fn print_resolved_slot_with_data(
 ) -> String {
     let empty = BTreeSet::new();
     match slot {
-        ResolvedSlot::Abstract { contract, .. } => format!(
+        ResolvedSlot::Abstract {
+            contract,
+            impl_deps,
+            ..
+        } => format!(
             "(:abstract {} : {})",
             path.to_dotted(),
-            print_term_with_lookup(contract, &empty, &empty, known_slots, known_data)
+            print_term_with_lookup(contract, impl_deps, &empty, known_slots, known_data)
         ),
         ResolvedSlot::Term {
             contract, layers, ..

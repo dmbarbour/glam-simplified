@@ -98,6 +98,7 @@ pub enum ObjError {
     },
     WireDecode(HashError),
     EnvelopeDecode(String),
+    ResourceLimitExceeded(String),
     KernelCheckFailed {
         slot: SlotPath,
         err: KernelError,
@@ -4354,6 +4355,549 @@ mod tests {
             });
             check_object(&mut store, &mut cache, &Env::new(), sh2)
                 .expect("R5-S2-07: re-parsed 80-step :let* must typecheck");
+        }
+    }
+
+    #[test]
+    fn audit_r6_s2_abstract_lattice_subparent_dos_let_and_roundtrip() {
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+        let uri = |h: &SpecHash| format!("@{h}");
+
+        // ------------------------------------------------------------------
+        // R6-S2-01: Abstract contracts MUST be checked for closedness, sort,
+        //           and non-escaping BorrowTy (no `Term::Var(0)` -> universal falsehood)!
+        // ------------------------------------------------------------------
+        {
+            // (a) Wire open De Bruijn Var(0) inside Abstract contract
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let h = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("bad"),
+                        ClauseKind::Abstract {
+                            contract: Term::Var(0),
+                            deps: vec![],
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("pwn"),
+                        ClauseKind::Introduce {
+                            contract: Term::pi(Usage::Zero, Term::Type(0), Term::Var(0)),
+                            body: SlotBody::term(
+                                Term::lam(Usage::Zero, Term::Type(0), Term::Global("bad".into())),
+                                vec![ReadDep::interface(SlotPath::single("bad"))],
+                            ),
+                        },
+                    )),
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &Env::new(), h).is_err(),
+                "R6-S2-01a: wire Abstract with free Term::Var(0) must be rejected"
+            );
+            assert!(
+                cache.is_empty(),
+                "R6-S2-01a: rejected object must NOT poison CheckCache with pwn FactHash"
+            );
+
+            // (b) Non-sort Abstract contract (`42`)
+            let h_val = insert_tx(&mut store, "(:tx (:abstract bad : 42))");
+            assert!(
+                check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_val).is_err(),
+                "R6-S2-01b: Abstract with non-sort contract `42` must be rejected"
+            );
+
+            // (c) Escaping top-level BorrowTy Abstract contract
+            let h_bor = insert_tx(
+                &mut store,
+                "(:tx (:struct :unique Tok (id : :U64)) (:abstract fake : (:& Tok)))",
+            );
+            assert!(
+                check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_bor).is_err(),
+                "R6-S2-01c: Abstract with escaping top-level BorrowTy must be rejected"
+            );
+
+            // (d) Valid Abstract taking borrowed param and returning U64 MUST still pass!
+            let h_ok = insert_tx(
+                &mut store,
+                "(:tx (:struct :unique Tok (id : :U64)) (:abstract peek : (:-> ($ (:& Tok)) :U64)))",
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_ok)
+                .expect("R6-S2-01d: valid Abstract function taking &:Tok -> U64 must pass");
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-02: Conflict lattice symmetries for Abstract, Default, and
+        //           Remove+Introduce vs Abstract!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let left = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:override x : :U64 = 10))",
+                    uri(&base)
+                ),
+            );
+            let right = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:override x : :U64 = 20))",
+                    uri(&base)
+                ),
+            );
+
+            // (a) Right2(Right): Abstract (and Default) MUST NOT wipe Right's Exclusive branch!
+            for extra in ["(:abstract x : :U64)", "(:default x : :U64 = 30)"] {
+                let right2 = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) {extra})", uri(&right)),
+                );
+                let d1 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&left),
+                        uri(&right2)
+                    ),
+                );
+                let d2 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&right2),
+                        uri(&left)
+                    ),
+                );
+                assert!(
+                    matches!(
+                        resolve_object(&mut store, d1),
+                        Err(ObjError::DiamondConflict { .. })
+                    ),
+                    "R6-S2-02a ({extra}): [Left, Right2] must raise DiamondConflict"
+                );
+                assert!(
+                    matches!(
+                        resolve_object(&mut store, d2),
+                        Err(ObjError::DiamondConflict { .. })
+                    ),
+                    "R6-S2-02a ({extra}): [Right2, Left] must symmetrically raise DiamondConflict"
+                );
+            }
+
+            // (b) Remove vs Default MUST raise DiamondConflict in BOTH C3 orders!
+            let l_rem = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+            );
+            let r_def = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:default x : :U64 = 2))", uri(&base)),
+            );
+            let rd1 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&l_rem),
+                    uri(&r_def)
+                ),
+            );
+            let rd2 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&r_def),
+                    uri(&l_rem)
+                ),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, rd1),
+                    Err(ObjError::DiamondConflict { .. })
+                ),
+                "R6-S2-02b: [Remove, Default] must raise DiamondConflict"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, rd2),
+                    Err(ObjError::DiamondConflict { .. })
+                ),
+                "R6-S2-02b: [Default, Remove] must symmetrically raise DiamondConflict"
+            );
+
+            // (c) Remove + re-Introduce vs incomparable Abstract:
+            //     matching contract -> Ok(2) in BOTH orders; mismatch -> OverrideContractMismatch in BOTH orders!
+            let b_abs = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:abstract x : :U64))", uri(&base)),
+            );
+            let c_ok = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:introduce x : :U64 = 2))",
+                    uri(&l_rem)
+                ),
+            );
+            let ok1 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&b_abs),
+                    uri(&c_ok)
+                ),
+            );
+            let ok2 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&c_ok),
+                    uri(&b_abs)
+                ),
+            );
+            assert_eq!(
+                resolve_object(&mut store, ok1)
+                    .expect("R6-S2-02c ok1")
+                    .slots[&SlotPath::single("x")]
+                    .top_term(),
+                Some(&Term::u64_val(2))
+            );
+            assert_eq!(
+                resolve_object(&mut store, ok2)
+                    .expect("R6-S2-02c ok2")
+                    .slots[&SlotPath::single("x")]
+                    .top_term(),
+                Some(&Term::u64_val(2))
+            );
+
+            let c_bad = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:introduce x : :Bool = :true))",
+                    uri(&l_rem)
+                ),
+            );
+            let bad1 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&b_abs),
+                    uri(&c_bad)
+                ),
+            );
+            let bad2 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&c_bad),
+                    uri(&b_abs)
+                ),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, bad1),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R6-S2-02c bad1: must raise OverrideContractMismatch"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, bad2),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R6-S2-02c bad2: must symmetrically raise OverrideContractMismatch"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-03: Phase 2 sub-parent mounting MUST NOT pollute `ancestors[Base]`
+        //           and MUST NOT let an earlier `RemoveTree` delete a later `Extend` parent!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mixin = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 10))");
+
+            // (a) Base introduces A.x=1; Child attaches @Mixin to A AND resolves via Replace A.x=99
+            let base = insert_tx(&mut store, "(:tx (:introduce A.x : :U64 = 1))");
+            let child = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:extend A (:add-parent {})) (:replace A.x : :U64 = 99))",
+                    uri(&base),
+                    uri(&mixin)
+                ),
+            );
+            let obj = resolve_object(&mut store, child).expect(
+                "R6-S2-03a: Child Replace must cleanly resolve Base vs Child-mounted Mixin",
+            );
+            assert_eq!(
+                obj.slots[&SlotPath::from_dotted("A.x")].top_term(),
+                Some(&Term::u64_val(99))
+            );
+
+            // (b) Base has Abstract A.x; Child does (:remove-tree A) THEN (:extend A (:add-parent @Mixin))
+            let base_abs = insert_tx(&mut store, "(:tx (:abstract A.x : :U64))");
+            let child_rt = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:remove-tree A) (:extend A (:add-parent {})))",
+                    uri(&base_abs),
+                    uri(&mixin)
+                ),
+            );
+            let obj_rt = resolve_object(&mut store, child_rt)
+                .expect("R6-S2-03b: RemoveTree before Extend must not delete mounted Mixin");
+            assert_eq!(
+                obj_rt
+                    .slots
+                    .get(&SlotPath::from_dotted("A.x"))
+                    .and_then(|s| s.top_term()),
+                Some(&Term::u64_val(10)),
+                "R6-S2-03b: A.x from Mixin mounted after RemoveTree must survive as 10"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-04: Exponential OOM / DoS caps in C3, PathMap::compose, and
+        //           non-nominal `:struct` RecordTy inlining!
+        // ------------------------------------------------------------------
+        {
+            // (a) 25-node doubling ParentEdge::mount C3 DAG
+            let mut store = SpecStore::new();
+            let mut cur = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            for _ in 0..25 {
+                cur = store.insert(
+                    SpecNode::new()
+                        .with_parent(ParentEdge::Static {
+                            spec: cur.clone(),
+                            edge_map: EdgeMap::mount(["a"]),
+                        })
+                        .with_parent(ParentEdge::Static {
+                            spec: cur,
+                            edge_map: EdgeMap::mount(["b"]),
+                        }),
+                );
+            }
+            assert!(
+                resolve_object(&mut store, cur).is_err(),
+                "R6-S2-04a: 25-node doubling mount DAG must fail fast with ResourceLimitExceeded"
+            );
+
+            // (b) 24-node doubling strip-prefix PathMap::compose chain
+            let mut store2 = SpecStore::new();
+            let mut cur2 = insert_tx(&mut store2, "(:tx (:introduce x : :U64 = 1))");
+            let strip_em = EdgeMap::unified(
+                PathMap::identity()
+                    .with_prefix_rule(["a"], Some(Vec::<String>::new()))
+                    .with_prefix_rule(["b"], Some(Vec::<String>::new())),
+            );
+            for _ in 0..24 {
+                cur2 = store2.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                    spec: cur2,
+                    edge_map: strip_em.clone(),
+                }));
+            }
+            assert!(
+                resolve_object(&mut store2, cur2).is_err(),
+                "R6-S2-04b: 24-node strip-prefix PathMap::compose chain must fail fast"
+            );
+
+            // (c) 26-line exponential non-nominal `:struct` RecordTy DAG (`S0..S25`)
+            let mut store3 = SpecStore::new();
+            let mut s_src = String::from("(:tx (:struct S0 (a : :U64) (b : :U64))");
+            for i in 1..=25 {
+                s_src.push_str(&format!(
+                    " (:struct S{i} (a : ^S{}) (b : ^S{}))",
+                    i - 1,
+                    i - 1
+                ));
+            }
+            s_src.push(')');
+            let hs = insert_tx(&mut store3, &s_src);
+            assert!(
+                matches!(
+                    resolve_object(&mut store3, hs),
+                    Err(ObjError::ResourceLimitExceeded(_))
+                ),
+                "R6-S2-04c: exponential non-nominal struct DAG S0..S25 must fail fast with ResourceLimitExceeded"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-05: 4,000-step `:let*` chain with `:_` implicit synthesis on
+        //           a 2 MiB thread stack must succeed quickly without stack overflow!
+        // ------------------------------------------------------------------
+        {
+            let h = std::thread::Builder::new()
+                .name("r6-s2-05-let-4000".into())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut store = SpecStore::new();
+                    let mut src = String::from("(:tx (:introduce big : :U64 = (:let* (");
+                    for i in 0..4000 {
+                        if i == 0 {
+                            src.push_str("($x0 : :U64 1)");
+                        } else {
+                            src.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
+                        }
+                    }
+                    src.push_str(") (:let (~p : (:Eq :U64 $x0 $x0)) :_ $x3999))))");
+                    let tx = parse_tx_sexpr(&src).expect("parse 4000-step let*");
+                    let sh = store.insert(SpecNode {
+                        parents: tx.delta.add_parents,
+                        clauses: tx.delta.clauses,
+                    });
+                    check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh).expect(
+                        "R6-S2-05: 4000-step let* with implicit :_ must check on 2 MiB stack",
+                    );
+                })
+                .expect("spawn");
+            h.join().expect("R6-S2-05 thread must not overflow stack");
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-06: Strict `is_valid_slot_segment` parity across S-expr & wire!
+        // ------------------------------------------------------------------
+        {
+            assert!(
+                parse_tx_sexpr("(:tx (:introduce a:b : :U64 = 1))").is_err(),
+                "R6-S2-06: colon inside declared slot segment must be rejected"
+            );
+            assert!(
+                parse_tx_sexpr("(:tx (:data D () (a.b ($ :U64))))").is_err(),
+                "R6-S2-06: dot inside `:data` constructor name must be rejected"
+            );
+            assert!(
+                parse_tx_sexpr("(:tx (:struct S (a.b : :U64)))").is_err(),
+                "R6-S2-06: dot inside `:struct` field name must be rejected"
+            );
+            for bad_seg in ["a)b", "a(b", "a\"b", "a;b", "$x", "!x", "~x", "&x", "123"] {
+                let bad_node = SpecNode::new().with_clause(SlotClause::new(
+                    SlotPath::single(bad_seg),
+                    ClauseKind::Abstract {
+                        contract: Term::u64_ty(),
+                        deps: vec![],
+                    },
+                ));
+                let env = pack_spec_envelope(&bad_node, glam_hash::HashAlg::Blake3_256);
+                assert!(
+                    unpack_spec_envelope(&env).is_err(),
+                    "R6-S2-06: wire SlotPath segment '{bad_seg}' must be rejected on unpack"
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-07: Dead `UnresolvedLateBoundParent` check must fire on nonexistent target!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let h = insert_tx(
+                &mut store,
+                "(:tx (:extend Foo (:add-parent ^DoesNotExist) (:introduce x : :U64 = 1)))",
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, h),
+                    Err(ObjError::UnresolvedLateBoundParent(_))
+                ),
+                "R6-S2-07: (:add-parent ^DoesNotExist) must raise UnresolvedLateBoundParent"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-08: Phase 2 `local_spec` must NOT emit duplicate/orphan `Remove`
+        //           on idempotent diamond `Remove` vs `Remove`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let base = insert_tx(
+                &mut store,
+                "(:tx (:introduce Proto.x : :U64 = 1) (:introduce Proto.y : :U64 = 2))",
+            );
+            let l = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove Proto.x))", uri(&base)),
+            );
+            let r = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove Proto.x))", uri(&base)),
+            );
+            let host = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}) (:extend Copy (:add-parent ^Proto)))",
+                    uri(&l),
+                    uri(&r)
+                ),
+            );
+            let obj = resolve_object(&mut store, host)
+                .expect("R6-S2-08: Copy inheriting diamond-removed Proto must resolve cleanly");
+            assert!(!obj.slots.contains_key(&SlotPath::from_dotted("Copy.x")));
+            assert_eq!(
+                obj.slots[&SlotPath::from_dotted("Copy.y")].top_term(),
+                Some(&Term::u64_val(2))
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-09: `Abstract`/`DataDecl`/`StructDecl` contracts with `(:unfold Secret)`
+        //           must preserve `impl_deps` for `cache.rs` opacity checking!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let h = insert_tx(
+                &mut store,
+                "(:tx
+                  (:data :opaque Secret () (Mk ($ :U64)))
+                  (:abstract f : (:pi ($s : Secret)
+                    (:Eq :U64 (:match $s (:unfold Secret) :U64 (:arm Mk ($n) $n)) 0))))",
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), h)
+                .expect("R6-S2-09: Abstract contract with (:unfold Secret) must pass check_object");
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S2-10: `fmt_term` `Term::Borrow` with dependent `Term::Var(idx)` must
+        //           shift local type hint cleanly so printed `Match` inside `obs`
+        //           prints `B` (NOT fallback `A`) and round-trips cleanly!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let src = r#"(:tx
+                (:data A () (MkA ($ :U64)))
+                (:data B () (MkB ($ :U64)))
+                (:data Box ((~T : (:Type 0))) (Wrap ($ :U64)))
+                (:abstract to_b : (:pi ((~T : (:Type 0)) ($r : (:& (:Data Box ~T)))) B))
+                (:introduce f : (:pi ((~T : (:Type 0)) ($x : (:Data Box ~T)) ($flag : :Bool)) :U64) =
+                  (:lam ((~T : (:Type 0)) ($x : (:Data Box ~T)) ($flag : :Bool))
+                    (:borrow $x &rx (!x2 $v)
+                      (:match (to_b ~T &rx) B :U64 (:arm MkB ($k) $k))
+                      (:let ($unused : (:Data Box ~T)) !x2 $v)))))"#;
+            let h = insert_tx(&mut store, src);
+            let rep = check_object(&mut store, &mut cache, &Env::new(), h).expect("R6-S2-10 check");
+            let printed = print_resolved_object(&rep.resolved);
+            assert!(
+                printed.contains(") B :U64 (:arm MkB"),
+                "R6-S2-10: printed borrow match must preserve B (not fall back to A):\n{printed}"
+            );
+            let reparsed = parse_tx_sexpr(&printed).unwrap_or_else(|e| {
+                panic!("R6-S2-10: printed dependent borrow must re-parse cleanly: {e}\n{printed}")
+            });
+            let h2 = store.insert(SpecNode {
+                parents: reparsed.delta.add_parents,
+                clauses: reparsed.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &Env::new(), h2).unwrap_or_else(|e| {
+                panic!("R6-S2-10: re-parsed dependent borrow must typecheck: {e}\n{printed}")
+            });
         }
     }
 }

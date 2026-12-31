@@ -414,6 +414,27 @@ fn needs_synthesis(
 
 fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer]) -> Term {
     fn repl(term: &Term, target: &str, depth: usize) -> Term {
+        if matches!(term, Term::Let { .. }) {
+            let mut frames = Vec::new();
+            let mut cur = term;
+            let mut d = depth;
+            while let Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } = cur
+            {
+                frames.push((*mult, repl(ty, target, d), repl(val, target, d)));
+                d += 1;
+                cur = body;
+            }
+            let mut acc = repl(cur, target, d);
+            for (mult, ty, val) in frames.into_iter().rev() {
+                acc = Term::let_in(mult, ty, val, acc);
+            }
+            return acc;
+        }
         match term {
             Term::Var(i) => Term::Var(if *i >= depth { *i + 1 } else { *i }),
             Term::Global(n) if n == target => Term::Var(depth),
@@ -911,19 +932,42 @@ impl<'a> SynthCtx<'a> {
                 locals.pop();
                 Ok(Term::lam(*mult, sp, sb?))
             }
-            Term::Let {
-                mult,
-                ty,
-                val,
-                body,
-            } => {
-                let st = self.synth_term(locals, ty, None)?;
-                let sv = self.synth_term(locals, val, Some(&st))?;
-                locals.push((*mult, st.clone()));
-                let exp_b = expected.map(|e| e.shift(1, 0));
-                let sb = self.synth_term(locals, body, exp_b.as_ref());
-                locals.pop();
-                Ok(Term::let_in(*mult, st, sv, sb?))
+            Term::Let { .. } => {
+                // Iterate flat `Term::Let` spines on the heap and shift `expected` ONCE at the
+                // tail (`O(N)` instead of `O(N^2)` stack/clones, `R6-S2-05`)!
+                let base_len = locals.len();
+                let mut frames = Vec::new();
+                let mut cur = term;
+                let res = (|| -> Result<Term, ObjError> {
+                    while let Term::Let {
+                        mult,
+                        ty,
+                        val,
+                        body,
+                    } = cur
+                    {
+                        let st = self.synth_term(locals, ty, None)?;
+                        let sv = self.synth_term(locals, val, Some(&st))?;
+                        locals.push((*mult, st.clone()));
+                        frames.push((*mult, st, sv));
+                        cur = body;
+                    }
+                    let delta = frames.len() as isize;
+                    let exp_b = expected.map(|e| {
+                        if delta == 0 {
+                            e.clone()
+                        } else {
+                            e.shift(delta, 0)
+                        }
+                    });
+                    let mut acc = self.synth_term(locals, cur, exp_b.as_ref())?;
+                    for (mult, st, sv) in frames.into_iter().rev() {
+                        acc = Term::let_in(mult, st, sv, acc);
+                    }
+                    Ok(acc)
+                })();
+                locals.truncate(base_len);
+                res
             }
             Term::Pair {
                 fst_mult,
@@ -1799,11 +1843,17 @@ fn parse_meta(t: &Term) -> Option<usize> {
 }
 
 fn contains_meta(t: &Term) -> bool {
-    if parse_meta(t).is_some() {
-        return true;
+    let mut stack = vec![t];
+    while let Some(cur) = stack.pop() {
+        if parse_meta(cur).is_some() {
+            return true;
+        }
+        let _ = cur.try_visit_children(&mut |_, c| {
+            stack.push(c);
+            Ok::<(), ()>(())
+        });
     }
-    t.try_visit_children(&mut |_, c| if contains_meta(c) { Err(()) } else { Ok(()) })
-        .is_err()
+    false
 }
 
 fn subst_metas(t: &Term, sols: &BTreeMap<usize, Term>) -> Term {
@@ -1815,6 +1865,27 @@ fn subst_metas_at(t: &Term, sols: &BTreeMap<usize, Term>, init_depth: usize) -> 
         return t.clone();
     }
     fn walk(t: &Term, sols: &BTreeMap<usize, Term>, depth: usize) -> Term {
+        if matches!(t, Term::Let { .. }) {
+            let mut frames = Vec::new();
+            let mut cur = t;
+            let mut d = depth;
+            while let Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } = cur
+            {
+                frames.push((*mult, walk(ty, sols, d), walk(val, sols, d)));
+                d += 1;
+                cur = body;
+            }
+            let mut acc = walk(cur, sols, d);
+            for (mult, ty, val) in frames.into_iter().rev() {
+                acc = Term::let_in(mult, ty, val, acc);
+            }
+            return acc;
+        }
         if let Some(id) = parse_meta(t)
             && let Some(sol) = sols.get(&id)
         {
@@ -1830,31 +1901,46 @@ fn unshift_free(term: &Term, depth: usize) -> Option<Term> {
     if depth == 0 {
         return Some(term.clone());
     }
-    fn mentions_inner(t: &Term, inner: usize, cutoff: usize) -> bool {
-        match t {
-            Term::Var(i) => *i >= cutoff && *i < cutoff + inner,
-            _ => t
-                .try_visit_children(&mut |b, c| {
-                    if mentions_inner(c, inner, cutoff + b) {
-                        Err(())
-                    } else {
-                        Ok(())
-                    }
-                })
-                .is_err(),
+    let mut stack = vec![(term, 0usize)];
+    while let Some((cur, cutoff)) = stack.pop() {
+        match cur {
+            Term::Var(i) if *i >= cutoff && *i < cutoff + depth => return None,
+            _ => {
+                let _ = cur.try_visit_children(&mut |b, c| {
+                    stack.push((c, cutoff + b));
+                    Ok::<(), ()>(())
+                });
+            }
         }
     }
-    if mentions_inner(term, depth, 0) {
-        None
-    } else {
-        Some(term.shift(-(depth as isize), 0))
-    }
+    Some(term.shift(-(depth as isize), 0))
 }
 
 /// Simultaneous parameter substitution (`args[0]` = outermost `Var(k - 1)`,
 /// `args[k - 1]` = innermost `Var(0)`) preventing De Bruijn capture across multi-param types (AUD-046).
 fn subst_params(ty: &Term, args: &[Term]) -> Term {
     fn go(t: &Term, args: &[Term], cutoff: usize) -> Term {
+        if matches!(t, Term::Let { .. }) {
+            let mut frames = Vec::new();
+            let mut cur = t;
+            let mut c = cutoff;
+            while let Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } = cur
+            {
+                frames.push((*mult, go(ty, args, c), go(val, args, c)));
+                c += 1;
+                cur = body;
+            }
+            let mut acc = go(cur, args, c);
+            for (mult, ty, val) in frames.into_iter().rev() {
+                acc = Term::let_in(mult, ty, val, acc);
+            }
+            return acc;
+        }
         let k = args.len();
         match t {
             Term::Var(i) => {

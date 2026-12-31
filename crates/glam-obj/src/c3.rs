@@ -31,6 +31,11 @@ impl MappedSpec {
     }
 }
 
+/// Maximum distinct `MappedSpec` nodes / recursive visits allowed during one C3 linearization (`R6-S2-04`).
+pub const MAX_C3_NODES: usize = 8_192;
+/// Maximum MRO length allowed for any single linearized node (`R6-S2-04`).
+pub const MAX_C3_MRO_LEN: usize = 4_096;
+
 /// Linearize `root` (with `EdgeMap::identity()`) via C3 using static parent edges.
 ///
 /// Any `LateBound` edges present on `root` must have been resolved into concrete
@@ -38,7 +43,14 @@ impl MappedSpec {
 pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, ObjError> {
     let mut memo: HashMap<MappedSpec, Vec<MappedSpec>> = HashMap::new();
     let mut visiting: HashSet<SpecHash> = HashSet::new();
-    linearize_node(store, MappedSpec::root(root), &mut memo, &mut visiting)
+    let mut visited_budget: usize = 0;
+    linearize_node(
+        store,
+        MappedSpec::root(root),
+        &mut memo,
+        &mut visiting,
+        &mut visited_budget,
+    )
 }
 
 fn linearize_node(
@@ -46,9 +58,16 @@ fn linearize_node(
     node: MappedSpec,
     memo: &mut HashMap<MappedSpec, Vec<MappedSpec>>,
     visiting: &mut HashSet<SpecHash>,
+    visited_budget: &mut usize,
 ) -> Result<Vec<MappedSpec>, ObjError> {
     if let Some(cached) = memo.get(&node) {
         return Ok(cached.clone());
+    }
+    *visited_budget += 1;
+    if *visited_budget > MAX_C3_NODES || memo.len() >= MAX_C3_NODES {
+        return Err(ObjError::ResourceLimitExceeded(format!(
+            "C3 linearization exceeded maximum node limit ({MAX_C3_NODES})"
+        )));
     }
     if !visiting.insert(node.spec.clone()) {
         return Err(ObjError::InheritanceCycle(node.spec));
@@ -63,9 +82,13 @@ fn linearize_node(
     for edge in &spec_node.parents {
         match edge {
             ParentEdge::Static { spec, edge_map } => {
+                let composed_em = node
+                    .edge_map
+                    .try_compose(edge_map)
+                    .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
                 let ms = MappedSpec {
                     spec: spec.clone(),
-                    edge_map: node.edge_map.compose(edge_map),
+                    edge_map: composed_em,
                 };
                 if seen_direct.insert(ms.clone()) {
                     direct_parents.push(ms);
@@ -92,7 +115,7 @@ fn linearize_node(
     } else {
         let mut seqs: Vec<VecDeque<MappedSpec>> = Vec::with_capacity(direct_parents.len() + 1);
         for parent in &direct_parents {
-            let pmro = match linearize_node(store, parent.clone(), memo, visiting) {
+            let pmro = match linearize_node(store, parent.clone(), memo, visiting, visited_budget) {
                 Ok(p) => p,
                 Err(e) => {
                     visiting.remove(&node.spec);
@@ -110,6 +133,12 @@ fn linearize_node(
                 return Err(e);
             }
         };
+        if 1 + merged.len() > MAX_C3_MRO_LEN {
+            visiting.remove(&node.spec);
+            return Err(ObjError::ResourceLimitExceeded(format!(
+                "C3 MRO exceeded maximum length ({MAX_C3_MRO_LEN})"
+            )));
+        }
         let mut full = Vec::with_capacity(1 + merged.len());
         full.push(node.clone());
         full.extend(merged);

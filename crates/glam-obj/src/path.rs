@@ -201,6 +201,11 @@ pub struct ForbiddenPath {
     pub matched_prefix: Vec<String>,
 }
 
+/// Maximum number of explicit rules in any canonical or composed `PathMap` (`R6-S2-04`).
+pub const MAX_PATHMAP_RULES: usize = 2_048;
+/// Maximum number of path segments in a `PathMap` rule key/target (`R6-S2-04`).
+pub const MAX_PATH_SEGMENTS: usize = 256;
+
 /// Canonical greedy longest-prefix rewrite table: `Prefix -> Option<Prefix>`.
 ///
 /// - Unmatched keys fall back to the implicit identity rule `[] -> Some([])`.
@@ -258,7 +263,13 @@ impl PathMap {
     pub fn from_rules(
         rules: BTreeMap<Vec<String>, Option<Vec<String>>>,
     ) -> Result<Self, &'static str> {
+        if rules.len() > MAX_PATHMAP_RULES {
+            return Err("PathMap exceeds maximum rule limit");
+        }
         for (lhs, rhs) in &rules {
+            if lhs.len() > MAX_PATH_SEGMENTS {
+                return Err("PathMap LHS exceeds maximum segment depth");
+            }
             if !is_valid_key(lhs) {
                 return Err("PathMap LHS may contain empty segment only as terminal leaf marker");
             }
@@ -266,6 +277,9 @@ impl PathMap {
                 return Err("PathMap LHS contains invalid or reserved segment");
             }
             if let Some(target) = rhs {
+                if target.len() > MAX_PATH_SEGMENTS {
+                    return Err("PathMap RHS exceeds maximum segment depth");
+                }
                 if !is_valid_key(target) {
                     return Err(
                         "PathMap RHS may contain empty segment only as terminal leaf marker",
@@ -392,15 +406,13 @@ impl PathMap {
         Ok(key.to_vec())
     }
 
-    /// Exact associative composition:
-    /// `outer.compose(inner).apply_leaf(p) == inner.apply_leaf(p).and_then(|q| outer.apply_leaf(&q))`
-    /// for every concrete `SlotPath` `p`, returning a canonical pruned `PathMap`.
-    pub fn compose(&self, inner: &PathMap) -> PathMap {
+    /// Exact associative composition with bounded rule/depth limits (`R6-S2-04`).
+    pub fn try_compose(&self, inner: &PathMap) -> Result<PathMap, &'static str> {
         if self.is_identity() {
-            return inner.clone();
+            return Ok(inner.clone());
         }
         if inner.is_identity() {
-            return self.clone();
+            return Ok(self.clone());
         }
 
         // Materialize implicit `[] -> Some([])` in effective copies.
@@ -418,12 +430,24 @@ impl PathMap {
         for (p1, rhs1) in &inner_eff {
             let Some(q1) = rhs1 else {
                 result.insert(p1.clone(), None);
+                if result.len() > MAX_PATHMAP_RULES {
+                    return Err("PathMap composition exceeded rule limit");
+                }
                 continue;
             };
 
             // Base mapping of `p1` itself through `outer`.
             let base_img = self.apply_key_raw(q1).ok();
+            if base_img
+                .as_ref()
+                .is_some_and(|v| v.len() > MAX_PATH_SEGMENTS)
+            {
+                return Err("PathMap composition exceeded segment depth limit");
+            }
             result.insert(p1.clone(), base_img);
+            if result.len() > MAX_PATHMAP_RULES {
+                return Err("PathMap composition exceeded rule limit");
+            }
 
             // Leaf-exact rules own only `p1` itself; no strictly longer extensions exist.
             if is_leaf_key(p1) {
@@ -434,6 +458,9 @@ impl PathMap {
             for (p2, rhs2) in &outer_eff {
                 if p2.len() > q1.len() && p2.starts_with(q1) {
                     let suffix = &p2[q1.len()..];
+                    if p1.len() + suffix.len() > MAX_PATH_SEGMENTS {
+                        return Err("PathMap composition exceeded segment depth limit");
+                    }
                     let mut cand = Vec::with_capacity(p1.len() + suffix.len());
                     cand.extend(p1.iter().cloned());
                     cand.extend(suffix.iter().cloned());
@@ -443,12 +470,24 @@ impl PathMap {
                         (p1.len() + 1..=cand.len()).any(|len| inner_eff.contains_key(&cand[..len]));
                     if !shadowed {
                         result.insert(cand, rhs2.clone());
+                        if result.len() > MAX_PATHMAP_RULES {
+                            return Err("PathMap composition exceeded rule limit");
+                        }
                     }
                 }
             }
         }
 
-        prune_rules(result)
+        Ok(prune_rules(result))
+    }
+
+    /// Exact associative composition:
+    /// `outer.compose(inner).apply_leaf(p) == inner.apply_leaf(p).and_then(|q| outer.apply_leaf(&q))`
+    /// for every concrete `SlotPath` `p`, returning a canonical pruned `PathMap`.
+    pub fn compose(&self, inner: &PathMap) -> PathMap {
+        self.try_compose(inner).expect(
+            "PathMap::compose exceeded resource limit; use try_compose for untrusted inputs",
+        )
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
@@ -479,18 +518,25 @@ fn is_valid_key(key: &[String]) -> bool {
 }
 
 /// Validates a single non-empty `SlotPath` segment so `to_dotted()` <-> `from_dotted()`
-/// stays a strict bijection and internal/surface syntax markers cannot be smuggled on the wire (`R5-S2-02`).
+/// and wire <-> S-expression round-trips stay a strict bijection with zero syntax injection (`R5-S2-02`, `R6-S2-06`).
 pub fn is_valid_slot_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && !seg.starts_with('@')
-        && !seg.starts_with('_')
-        && !seg.bytes().any(|b| {
-            matches!(b, b'.' | b'^' | b':' | b'|')
-                || b.is_ascii_whitespace()
-                || b < 0x20
-                || b == 0x7f
-        })
-        && !seg.chars().any(char::is_whitespace)
+    let Some(&first) = seg.as_bytes().first() else {
+        return false;
+    };
+    if matches!(
+        first,
+        b'@' | b'_' | b'$' | b'!' | b'~' | b'&' | b'#' | b'-' | b'+' | b'0'..=b'9'
+    ) {
+        return false;
+    }
+    !seg.bytes().any(|b| {
+        matches!(
+            b,
+            b'.' | b'^' | b':' | b'|' | b'(' | b')' | b'"' | b';' | b'\\'
+        ) || b.is_ascii_whitespace()
+            || b < 0x20
+            || b == 0x7f
+    }) && !seg.chars().any(char::is_whitespace)
 }
 
 pub(crate) fn has_reserved_segment(key: &[String]) -> bool {
@@ -585,17 +631,24 @@ impl EdgeMap {
         }
     }
 
-    /// Exact pairwise associative composition: `(d2, r2) ∘ (d1, r1) = (d2 ∘ d1, r2 ∘ r1)`.
-    pub fn compose(&self, inner: &EdgeMap) -> EdgeMap {
+    /// Exact pairwise associative composition with bounded limits (`R6-S2-04`).
+    pub fn try_compose(&self, inner: &EdgeMap) -> Result<EdgeMap, &'static str> {
         match (self, inner) {
             (EdgeMap::Unified(outer), EdgeMap::Unified(inn)) => {
-                EdgeMap::Unified(outer.compose(inn))
+                Ok(EdgeMap::Unified(outer.try_compose(inn)?))
             }
-            _ => EdgeMap::split(
-                self.defs().compose(inner.defs()),
-                self.refs().compose(inner.refs()),
-            ),
+            _ => Ok(EdgeMap::split(
+                self.defs().try_compose(inner.defs())?,
+                self.refs().try_compose(inner.refs())?,
+            )),
         }
+    }
+
+    /// Exact pairwise associative composition: `(d2, r2) ∘ (d1, r1) = (d2 ∘ d1, r2 ∘ r1)`.
+    pub fn compose(&self, inner: &EdgeMap) -> EdgeMap {
+        self.try_compose(inner).expect(
+            "EdgeMap::compose exceeded resource limit; use try_compose for untrusted inputs",
+        )
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
