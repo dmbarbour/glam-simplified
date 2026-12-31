@@ -3776,4 +3776,175 @@ mod tests {
             let _ = whnf(&Env::new(), &t, 64);
         }
     }
+
+    #[test]
+    fn audit_r5_s1_rec_fieldcount_let_chain_subst_and_defeq_guard() {
+        // ------------------------------------------------------------------
+        // R5-S1-01: `Term::Rec` MUST validate `MatchArm.field_count` in `infer`
+        //           BEFORE `check_structural_rec` allocates `subs.extend(0..field_count)`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let nat_ty = Term::DataTy {
+                name: "Nat".into(),
+                args: vec![],
+            };
+            env.register_inductive(
+                "Nat",
+                vec![],
+                vec![
+                    CtorDecl {
+                        name: "Zero".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "Succ".into(),
+                        fields: vec![(Usage::Many, nat_ty.clone())],
+                    },
+                ],
+            )
+            .unwrap();
+            // `body` mentions shifted `rec_var` so BEFORE fix `check_structural_rec` runs first
+            // and returns `NonStructuralRecursion` (and OOMs on `u32::MAX`); AFTER fix `infer`
+            // runs first and returns `ArityMismatch` in O(1) time without touching `subs`!
+            let rec_bad_arity = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: Box::new(nat_ty),
+                ret_ty: Box::new(Term::UnitTy),
+                body: Box::new(Term::Match {
+                    scrutinee: Box::new(Term::Var(0)),
+                    ret_ty: Box::new(Term::UnitTy),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: 1000,
+                        body: Term::Var(1001),
+                    }],
+                }),
+            };
+            let err = infer_closed(&env, &rec_bad_arity).unwrap_err();
+            assert!(
+                matches!(err, KernelError::ArityMismatch { .. }),
+                "R5-S1-01a: infer must validate MatchArm.field_count before check_structural_rec, got {err:?}"
+            );
+            // Also verify `u32::MAX as usize` (wire-valid u32!) fails in O(1) without OOM:
+            let rec_u32_max = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: Box::new(Term::DataTy {
+                    name: "Nat".into(),
+                    args: vec![],
+                }),
+                ret_ty: Box::new(Term::UnitTy),
+                body: Box::new(Term::Match {
+                    scrutinee: Box::new(Term::Var(0)),
+                    ret_ty: Box::new(Term::UnitTy),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: u32::MAX as usize,
+                        body: Term::UnitVal,
+                    }],
+                }),
+            };
+            let err2 = infer_closed(&env, &rec_u32_max).unwrap_err();
+            assert!(
+                matches!(err2, KernelError::ArityMismatch { .. }),
+                "R5-S1-01b: u32::MAX field_count must reject in O(1) without OOM, got {err2:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S1-02: `infer_let_chain` fast-paths closed `body_ty` in O(N) AND charges
+        //           `INFER_STEPS` for open `body_ty` unwinds so 2,000 x 32k-node unwinds
+        //           never spin CPU without exhausting the step budget!
+        // ------------------------------------------------------------------
+        {
+            // (a) Closed `body_ty`: unwinds in O(N) fast!
+            let mut closed_t = Term::refl(Term::Type(0), Term::Var(0));
+            for _ in 0..13 {
+                closed_t = Term::let_in(
+                    Usage::Zero,
+                    Term::Type(0),
+                    Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
+                    closed_t,
+                );
+            }
+            closed_t = Term::let_in(Usage::Zero, Term::Type(0), Term::UnitTy, closed_t);
+            for _ in 0..2_000 {
+                closed_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, closed_t);
+            }
+            assert!(
+                infer_closed(&Env::new(), &closed_t).is_ok(),
+                "R5-S1-02a: closed body_ty under 2,000 outer Lets must finish fast in O(N)"
+            );
+
+            // (b) Open `body_ty` (references an outer lambda binder `Var(2014)`):
+            //     must charge `INFER_STEPS` and hit `ReductionFuelExhausted` quickly!
+            let mut open_t = Term::refl(Term::Type(0), Term::Var(0));
+            for _ in 0..13 {
+                open_t = Term::let_in(
+                    Usage::Zero,
+                    Term::Type(0),
+                    Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
+                    open_t,
+                );
+            }
+            // Bind `T0 = Var(2000)` (outer lambda param) so `body_ty` stays open through all 2,000 outer Lets!
+            open_t = Term::let_in(Usage::Zero, Term::Type(0), Term::Var(2000), open_t);
+            for _ in 0..2_000 {
+                open_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, open_t);
+            }
+            let wrapped = Term::lam(Usage::Zero, Term::Type(0), open_t);
+            let res = infer_closed(&Env::new(), &wrapped);
+            assert!(
+                matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                "R5-S1-02b: open 2000 x 32k-node Let unwind must charge INFER_STEPS and exhaust budget, got {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S1-03: `subst_top_bounded_with_fuel` on `hits == 0` must NOT shift `val`,
+        //           and `subst_params_bounded` must check `val` depth/nodes BEFORE shifting!
+        // ------------------------------------------------------------------
+        {
+            // Construct a 200-deep term (> MAX_SUBST_DEPTH = 128)
+            let mut deep_val = Term::UnitVal;
+            for _ in 0..200 {
+                deep_val = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, deep_val);
+            }
+            // hits == 0 -> must succeed without touching `deep_val`!
+            let dead_let = Term::let_in(Usage::Many, Term::UnitTy, deep_val.clone(), Term::UnitVal);
+            assert_eq!(whnf(&Env::new(), &dead_let, 64).unwrap(), Term::UnitVal);
+
+            // hits == 0 inside LetPair (`subst_params_bounded`) -> must NOT shift `deep_val`!
+            let dead_lp = Term::let_pair(
+                Term::pair(
+                    Usage::Many,
+                    deep_val,
+                    Term::UnitVal,
+                    Term::sigma(Usage::Many, Term::UnitTy, Term::UnitTy),
+                ),
+                Term::UnitVal,
+            );
+            assert_eq!(whnf(&Env::new(), &dead_lp, 64).unwrap(), Term::UnitVal);
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S1-04: `def_eq_with_locals` MUST reset `INFER_STEPS` via `DepthGuard`
+        //           so even immediately after an `infer_closed` hits `MAX_INFER_STEPS`,
+        //           `def_eq_with_locals` NEVER inherits a poisoned thread-local counter!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            // The R5-S1-02 call above just exited with `INFER_STEPS == MAX_INFER_STEPS`!
+            // Without `DepthGuard` in `def_eq`, this very first call immediately errors
+            // with `ReductionFuelExhausted`.
+            let a = Term::IntVal(IntKind::U8, 256);
+            let b = Term::IntVal(IntKind::U8, 0);
+            for i in 0..32 {
+                let eq = def_eq_with_locals(&env, &[], &a, &b).unwrap_or_else(|e| {
+                    panic!("R5-S1-04: def_eq_with_locals poisoned on call {i}: {e:?}")
+                });
+                assert!(eq);
+            }
+        }
+    }
 }
