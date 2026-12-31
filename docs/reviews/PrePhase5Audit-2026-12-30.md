@@ -500,6 +500,37 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 ---
 
+### Round 9 Active Findings Ledger (`864f74a` — 24 Actionable: 2 Critical, 18 High, 4 Medium)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R9-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:2663-2666,2799-2803` | `whnf_cow` on `Term::Borrow` substitutes owned `target` for `BorrowTy(T)`, breaking Subject Reduction, QTT linearity, & `Prop` proof irrelevance | **OPEN** | *(queued: R9-1)* |
+| **R9-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:2328-2357,1082-1091,1115-1135` | Missing `check_prop_borrow` in `Term::Rec` + level-0 `is_type_level(Nat -> Prop)` breaks Subject Reduction & escapes `BorrowTy` | **OPEN** | *(queued: R9-1)* |
+| **R9-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:479-510,446-451` | Exponential unmetered CPU hang in `is_flat_in_ctx` via non-recursive `:linear` inductive DAG (`0` `INFER_STEPS`) | **OPEN** | *(queued: R9-1)* |
+| **R9-S1-04** | S1 | **High** | `glam-kernel/src/check.rs:2486-2489,2525-2678,2779-2793` | Unmetered heap-churn & `PartialEq` DoS in non-`PrimOp` `whnf_cow` arms (`Force`/`Proj`/`If`/`TryAlt`/`IntExact`), `whnf()`, & `def_eq_inner` | **OPEN** | *(queued: R9-1)* |
+| **R9-S1-05** | S1 | **Medium** | `glam-kernel/src/term.rs:23-24`, `check.rs:357-361` | Recursive `#[derive(Debug)]` on `Term` overflows stack when formatting `KernelError` on deep `Let` chains / wire terms | **OPEN** | *(queued: R9-1)* |
+| **R9-S2-01** | S2 | **Critical** | `glam-obj/src/resolve.rs:790-845,5045-5070,1129-1165,3295-3365`, `path.rs:155-161` | QTT type soundness & `EdgeMap` virtualization bypass via dropped `contract_bundle_guards` on `Override` and `@root.` in `local_spec` | **OPEN** | *(queued: R9-2)* |
+| **R9-S2-02** | S2 | **Critical** | `glam-obj/src/resolve.rs:4191-4293,4345-4360,1129-1204` | Default-deny `EdgeMap.refs()` firewall bypass in Phase 2 (`remount_local_sym`) for ambient-named host subtrees (`:bundle`/`:using`) & wire `DataTy`/`Ctor` | **OPEN** | *(queued: R9-2)* |
+| **R9-S2-03** | S2 | **High** | `glam-obj/src/infer.rs:1676-1697,1894-1925,2307-2342` | Exponential OOM bomb in Phase 5.5 proof synthesis (`finalize_app_metas`/`finalize_ctor_metas`) via unbounded `subst_metas` | **OPEN** | *(queued: R9-2)* |
+| **R9-S2-04** | S2 | **High** | `glam-obj/src/resolve.rs:1071-1097,563-641,2740-2765`, `cache.rs:630-668`, `infer.rs:145-185` | Debug stack-overflow DoS across 4 unbounded recursive graph DFS passes (`collect_mapped_ancestors`, `lower_non_nominal_dfs`, `insert_impl_dep_transitive`/`add_impl`, `dfs_prefix`) | **OPEN** | *(queued: R9-2)* |
+| **R9-S2-05** | S2 | **High** | `glam-obj/src/resolve.rs:5039-5044,4693-4748` | Two conflict-lattice C3 order-independence violations (`Override(uses_prior)` checking `active_layers.is_empty()` & `Default(None)` under `currently_removed`) | **OPEN** | *(queued: R9-2)* |
+| **R9-S2-06** | S2 | **High** | `glam-obj/src/resolve.rs:2787-2789` | Phase 2 `has_newly_discovered` omits `prefix.starts_with(k)`, freezing stale `local_spec` for descendant prefixes | **OPEN** | *(queued: R9-2)* |
+| **R9-S2-07** | S2 | **Medium** | `glam-obj/src/sexpr.rs:1153-1180,1236-1240,1383`, `resolve.rs:5980,6583` | Wire round-trip corruption: `sexpr.rs`/`resolve.rs` accept invalid `:Record`/`:record`/`:proj`/`:arm` field names rejected by `unpack_spec_envelope` | **OPEN** | *(queued: R9-2)* |
+| **R9-S2-08** | S2 | **Medium** | `glam-obj/src/sexpr.rs:2835-2855,2903-2925,3364-3395`, `cache.rs:161,582`, `path.rs:28-34` | `print_resolved_object` & top-level `.` round-trip/resolution breaks (`@prior`, `.` global, non-alias `ReadDep::Impl` match target, flat >64-binder `:lam`/`:pi`) | **OPEN** | *(queued: R9-2)* |
+| **R9-S3-01** | S3 | **High** | `glam-eval/src/eval.rs:1256-1325,2102-2108,2595-2603` | `is_erased_type_in_scope` over-erases `Type 0`-sorted `ArrayTy`/`LazyTy`/`Sigma` (R8-S3-02 regression), crashing array builtins | **OPEN** | *(queued: R9-3)* |
+| **R9-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:3413-3442,2241-2246` | `invoke_sc_slots` crashes with `TypeError` on erased `Prop`/`Type`-returning callables in higher-order builtins | **OPEN** | *(queued: R9-3)* |
+| **R9-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:1384-1442,1519-1565` | `infer_erasure_type_hint`/`is_erased_proof_term_in_scope` ignore outer `env` `Record`/`Pair` values and `Term::App` return types | **OPEN** | *(queued: R9-3)* |
+| **R9-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:4028-4119,4201-4206,4286-4301` | `collect_runtime_free_vars` ignores `0`-erased args of local `Var`-headed `App`, `LetPair` `Sigma` erasure, & `Match` ctor field erasure | **OPEN** | *(queued: R9-3)* |
+| **R9-S3-05** | S3 | **High** | `glam-eval/src/eval.rs:1412-1418` | Unmetered `UnfoldTerm::into_owned()` clone of cached `Arc<Term>` in `infer_erasure_type_hint` (`BorrowTy`) | **OPEN** | *(queued: R9-3)* |
+| **R9-S3-06** | S3 | **Medium** | `glam-eval/src/eval.rs:640-646,1784-1787` | Intermediate `@layer.<k>.<slot>` evaluations unmemoized -> `O(2^L)` re-evaluation on cooperative `@prior` override chains | **OPEN** | *(queued: R9-3)* |
+| **R9-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:790-806,636-646,844-857` | `emit_relax_beqz` on `reg::SP` pins concrete `InitReg(SP)` without poisoning `frame_escaped`, bypassing spill-retention soundness | **OPEN** | *(queued: R9-4)* |
+| **R9-S4-02** | S4 | **High** | `glam-verify/src/vc.rs:297-299,483-507,577-586`, `vc_sexpr.rs:259`, `bitblast.rs:633` | Exponential `O(3^k)` CPU DoS in `SymExpr::simplify()` / `simplify_select()` bypassing decode/sexpr/bitblast limits | **OPEN** | *(queued: R9-4)* |
+| **R9-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:1277-1289,4253-4349` | `scoped_mutant_law_v5` omits `EdgeMap` firewalls/remaps (`AmbientGuard`, `LateBound` `EdgeMap`, `BundleGuard`) -> stale mutant-cache hits | **OPEN** | *(queued: R9-5)* |
+| **R9-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:4076-4177,4275-4307` | `compute_mutant_qtt_cone` omits forward/contract deps of `delta_writes` -> stale mutant-cache hits on `:abstract` overrides | **OPEN** | *(queued: R9-5)* |
+| **R9-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:1861-1865,2050-2275,3140-3189` | `diff_resolved_slot_paths` ignores `slot_provenance`, letting `land_draft` Tier 1 commutation commit unresolvable objects onto `head` | **OPEN** | *(queued: R9-5)* |
+
+---
+
 ## 12. Pre-Phase-5 Certification Scorecard
 
 Before retiring this review and opening Phase 5 implementation branches, every row below must record concrete, reproducible evidence:
