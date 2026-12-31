@@ -2671,4 +2671,539 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r5_s5_write_skew_mutant_cache_symlink_bundle_and_merge() {
+        use glam_hash::{CasEnvelope, ContentHash, Digest};
+        use glam_obj::SpecNode;
+        use glam_obj::sexpr::parse_tx_sexpr;
+        let home = temp_home("audit_r5_s5");
+        let db = GlamDb::open(&home).unwrap();
+
+        // ------------------------------------------------------------------
+        // R5-S5-01 (High): Asymmetric write-skew in `land_draft`!
+        // `base`: b=1, c=b, a=1, META.proof.p proving a == 1.
+        // Target overrides b=2; draft overrides a=c (so a -> c -> b = 2!).
+        // `land_draft` MUST NOT Tier-1 commute; it MUST escalate & fail Tier 2!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("skew5", None).unwrap();
+            db.commit_delta_on_ref(
+                "skew5",
+                "head",
+                parse_tx_sexpr(
+                    r#"(:tx
+                         (:introduce b : :U64 = 1)
+                         (:introduce c : :U64 = b)
+                         (:introduce a : :U64 = 1)
+                         (:introduce META.proof.p : :Str =
+                           (:str.concat "(vc \"p\" (goal (= " (:str.concat (:str.from-u64 a) " 1)))"))))"#,
+                )
+                .unwrap()
+                .delta,
+                "t",
+                "base",
+            )
+            .unwrap();
+            db.open_draft("skew5", "d1", "head").unwrap();
+            // Target mutates b = 2 (does NOT touch a or c's InterfaceHash/ImplHash!)
+            db.commit_delta_on_ref(
+                "skew5",
+                "head",
+                parse_tx_sexpr("(:tx (:override b = 2))").unwrap().delta,
+                "t",
+                "target b=2",
+            )
+            .unwrap();
+            // Draft mutates a = c (still 1 on draft because base b=1!)
+            db.commit_delta_on_ref(
+                "skew5",
+                "wip/d1",
+                parse_tx_sexpr("(:tx (:override a = c))").unwrap().delta,
+                "t",
+                "draft a=c",
+            )
+            .unwrap();
+            let outcome = db
+                .land_draft("skew5", "wip/d1", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(outcome, LandOutcome::Tier2VerificationFailed { .. }),
+                "R5-S5-01: asymmetric write-skew (draft a=c, target b=2 breaking META.proof.p) MUST fail Tier 2, got {outcome:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-02 (Medium): Stale `law_mutations` cache invalidation across
+        // RemoveTree, DataDecl reverse deps, open :data child mutations,
+        // ambient-builtin shadowing, and parent mutations!
+        // ------------------------------------------------------------------
+        {
+            // (a) RemoveTree mutant cache invalidation:
+            db.create_project("mut_rt", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "mut_rt",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:introduce cfg.x : :U64 = 16)
+                             (:introduce META.proof.p : :Str =
+                               (:str.concat "(vc \"p\" (goal (= " (:str.concat (:str.from-u64 cfg.x) " 16)))")))
+                             (:introduce META.mutant.rm : :Str = "(:remove-tree cfg)"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "c1",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "mut_rt", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(r1.killed, 1, "R5-S5-02a setup: rm killed by META.proof.p");
+            let c2 = db
+                .commit_delta_on_ref(
+                    "mut_rt",
+                    "head",
+                    parse_tx_sexpr("(:tx (:remove META.proof.p))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "c2 remove proof",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "mut_rt", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R5-S5-02a: removing META.proof.p must invalidate cached Killed for (:remove-tree cfg), got {r2:?}"
+            );
+
+            // (b) DataDecl reverse dependent cache invalidation:
+            db.create_project("mut_dd", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "mut_dd",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:introduce T : (:Type 0) = :U64)
+                             (:struct :linear Lin (x : :U64))
+                             (:data Box () (Mk ($ ^T)))
+                             (:introduce META.mutant.m : :Str = "(:mutant (:expect-qtt) (:override T = Lin))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "c1",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "mut_dd", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R5-S5-02b setup: m killed by unrestricted Box"
+            );
+            let c2 = db
+                .commit_delta_on_ref(
+                    "mut_dd",
+                    "head",
+                    parse_tx_sexpr("(:tx (:remove-tree Box))").unwrap().delta,
+                    "t",
+                    "c2 remove Box",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "mut_dd", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R5-S5-02b: removing DataDecl Box must invalidate cached Killed for (:override T = Lin), got {r2:?}"
+            );
+
+            // (c) Open :data child mutation cache invalidation:
+            db.create_project("mut_dc", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "mut_dc",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:data Color () (Red))
+                             (:introduce use_c : (:pi ($c : Color) :U64) =
+                               (:lam ($c : Color) (:match $c Color :U64 (:arm Red () 1))))
+                             (:introduce META.mutant.extra : :Str =
+                               "(:mutant (:expect-qtt) (:extend Color (:introduce Blue : (:ctor))))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "c1",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "mut_dc", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R5-S5-02c setup: extra ctor breaks use_c match"
+            );
+            let c2 = db
+                .commit_delta_on_ref(
+                    "mut_dc",
+                    "head",
+                    parse_tx_sexpr("(:tx (:remove use_c))").unwrap().delta,
+                    "t",
+                    "c2 remove use_c",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "mut_dc", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R5-S5-02c: removing use_c must invalidate cached Killed for (:introduce Color.Blue), got {r2:?}"
+            );
+
+            // (d) Ambient-builtin shadowing mutant cache invalidation:
+            db.create_project("mut_amb", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "mut_amb",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:introduce use_de : :Dir = :dir-empty)
+                             (:introduce META.mutant.shadow : :Str =
+                               "(:mutant (:expect-qtt) (:introduce dir_empty : :Bool = :true))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "c1",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "mut_amb", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R5-S5-02d setup: shadowing dir_empty with Bool kills use_de"
+            );
+            let c2 = db
+                .commit_delta_on_ref(
+                    "mut_amb",
+                    "head",
+                    parse_tx_sexpr("(:tx (:remove use_de))").unwrap().delta,
+                    "t",
+                    "c2 remove use_de",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "mut_amb", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R5-S5-02d: removing use_de must invalidate cached Killed for ambient dir_empty shadow, got {r2:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-03 (Medium): Symlink traversal rejection for Value::Bytes,
+        // fn_log_add, AND proofs/obligations.{cert,smt2}!
+        // ------------------------------------------------------------------
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // (a) Value::Bytes -> out/out.bin symlink:
+            db.create_project("sym_bytes", None).unwrap();
+            let cb = db
+                .commit_delta_on_ref(
+                    "sym_bytes",
+                    "head",
+                    parse_tx_sexpr(r#"(:tx (:introduce asm.result : :Bytes = #x"deadbeef"))"#)
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "bytes",
+                )
+                .unwrap();
+            let outside = temp_home("audit_r5_s5_sym_out");
+            let out_b = temp_home("audit_r5_s5_sym_bytes");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&out_b).unwrap();
+            let outside_target = outside.join("victim.bin");
+            std::fs::write(&outside_target, b"untouched").unwrap();
+            symlink(&outside_target, out_b.join("out.bin")).unwrap();
+            assert!(
+                db.extract_pure_artifacts(&cb, "sym_bytes", &out_b).is_err(),
+                "R5-S5-03a: Value::Bytes extraction MUST refuse symlink out/out.bin"
+            );
+            assert_eq!(std::fs::read(&outside_target).unwrap(), b"untouched");
+
+            // (b) fn_log_add + META.proof.* -> out/proofs symlink:
+            db.create_project("sym_pcc", None).unwrap();
+            let cp = db
+                .commit_delta_on_ref(
+                    "sym_pcc",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:introduce fn_log_add : :U64 = 0)
+                             (:introduce abi.stack_align : :U64 = 16)
+                             (:introduce META.proof.ok : :Str = "(vc \"ok\" (goal (= 1 1)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "pcc",
+                )
+                .unwrap();
+            let out_p = temp_home("audit_r5_s5_sym_pcc");
+            std::fs::create_dir_all(&out_p).unwrap();
+            symlink(&outside, out_p.join("proofs")).unwrap();
+            assert!(
+                db.extract_pure_artifacts(&cp, "sym_pcc", &out_p).is_err(),
+                "R5-S5-03b: fn_log_add / obligations extraction MUST refuse symlink out/proofs"
+            );
+            assert!(!outside.join("fn_log_add.cert").exists());
+            assert!(!outside.join("obligations.cert").exists());
+
+            // (c) Pure Dir + META.proof.* (without fn_log_add) -> out/proofs symlink:
+            db.create_project("sym_obl", None).unwrap();
+            let co = db
+                .commit_delta_on_ref(
+                    "sym_obl",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:introduce asm.result : :Dir = :dir-empty)
+                             (:introduce META.proof.ok : :Str = "(vc \"ok\" (goal (= 1 1)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "obl",
+                )
+                .unwrap();
+            let out_o = temp_home("audit_r5_s5_sym_obl");
+            std::fs::create_dir_all(&out_o).unwrap();
+            symlink(&outside, out_o.join("proofs")).unwrap();
+            assert!(
+                db.extract_pure_artifacts(&co, "sym_obl", &out_o).is_err(),
+                "R5-S5-03c: proofs/obligations extraction MUST refuse symlink out/proofs"
+            );
+            assert!(!outside.join("obligations.cert").exists());
+
+            let _ = std::fs::remove_dir_all(&outside);
+            let _ = std::fs::remove_dir_all(&out_b);
+            let _ = std::fs::remove_dir_all(&out_p);
+            let _ = std::fs::remove_dir_all(&out_o);
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-04 (Medium) + L3: Reject dangling / non-Spec Commit::root_spec
+        // in `import_bundle` AND `create_project(..., Some(src))`!
+        // ------------------------------------------------------------------
+        {
+            let bogus_spec = ContentHash::blake3(Digest::from_bytes([0x42u8; 32]));
+            let bad_commit = CommitNode {
+                parents: vec![],
+                root_spec: bogus_spec.clone(),
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: None,
+                author: "evil".into(),
+                message: "dangling root_spec".into(),
+                timestamp_s: 0,
+            };
+            let bad_commit_env =
+                crate::codec::pack_commit_envelope(&bad_commit, HashAlg::Blake3_256);
+            let bad_commit_h = bad_commit_env.content_hash();
+            let bad_bundle = encode_bundle(
+                &[bad_commit_env],
+                &[("dangling_proj".into(), "head".into(), bad_commit_h.clone())],
+            );
+            assert!(
+                db.import_bundle(&bad_bundle, None, &ProofImportMode::VerifyEager)
+                    .is_err(),
+                "R5-S5-04a: bundle commit with missing root_spec must be rejected in Phase 1"
+            );
+            assert!(
+                !db.backend().has_envelope(&bad_commit_h).unwrap(),
+                "R5-S5-04a: rejected dangling-root_spec bundle must not persist any envelopes"
+            );
+            assert!(
+                db.get_ref("dangling_proj", "head").unwrap().is_none(),
+                "R5-S5-04a: rejected bundle must not create ref"
+            );
+
+            // Also reject Commit pointing root_spec to a non-Spec (Artifact) envelope!
+            let non_spec_env = CasEnvelope::new(
+                NodeKind::Artifact,
+                HashAlg::Blake3_256,
+                vec![],
+                b"art".to_vec(),
+            );
+            let non_spec_h = non_spec_env.content_hash();
+            let wrong_kind_commit = CommitNode {
+                parents: vec![],
+                root_spec: non_spec_h.clone(),
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: None,
+                author: "evil".into(),
+                message: "non-spec root_spec".into(),
+                timestamp_s: 0,
+            };
+            let wk_env =
+                crate::codec::pack_commit_envelope(&wrong_kind_commit, HashAlg::Blake3_256);
+            let wk_h = wk_env.content_hash();
+            let wk_bundle = encode_bundle(
+                &[non_spec_env.clone(), wk_env],
+                &[("wk_proj".into(), "head".into(), wk_h.clone())],
+            );
+            assert!(
+                db.import_bundle(&wk_bundle, None, &ProofImportMode::VerifyEager)
+                    .is_err(),
+                "R5-S5-04b: bundle commit whose root_spec is Artifact (not Spec) must fail in Phase 1"
+            );
+            assert!(!db.backend().has_envelope(&wk_h).unwrap());
+
+            // L3: `create_project(..., Some(missing_or_non_commit))` MUST fail!
+            assert!(
+                db.create_project("bad_from_missing", Some(bogus_spec))
+                    .is_err(),
+                "R5-S5-L3: create_project with missing commit hash must fail"
+            );
+            let stored_art_h = db.backend().put_envelope(&non_spec_env).unwrap();
+            assert!(
+                db.create_project("bad_from_art", Some(stored_art_h))
+                    .is_err(),
+                "R5-S5-L3: create_project with non-Commit hash must fail"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-06 (Medium): `collect_draft_chain` MUST NOT silently drop
+        // `parents[1..]` when rebasing a multi-parent merge commit in a draft!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("merge_draft", None).unwrap();
+            let base_c = db
+                .commit_delta_on_ref(
+                    "merge_draft",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "base",
+                )
+                .unwrap();
+            db.open_draft("merge_draft", "side", "head").unwrap();
+            let side_c = db
+                .commit_delta_on_ref(
+                    "merge_draft",
+                    "wip/side",
+                    parse_tx_sexpr("(:tx (:introduce s : :U64 = 2))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "side s=2",
+                )
+                .unwrap();
+            db.open_draft("merge_draft", "merged", "head").unwrap();
+            // Advance target head with disjoint `t = 10`.
+            db.commit_delta_on_ref(
+                "merge_draft",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce t : :U64 = 10))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "target t=10",
+            )
+            .unwrap();
+            // Build multi-parent merge commit `M` with `parents = [base_c, side_c]`,
+            // `root_spec` containing {a=1, s=2, m=3}, and `delta: Some(Introduce(m=3))`.
+            let side_root = db.get_commit(&side_c).unwrap().root_spec;
+            let m_delta = parse_tx_sexpr("(:tx (:introduce m : :U64 = 3))")
+                .unwrap()
+                .delta;
+            let mut merged_node = SpecNode::new().with_parent(glam_obj::ParentEdge::static_parent(
+                glam_hash::SpecHash::from_content_hash(side_root),
+            ));
+            merged_node.clauses.extend(m_delta.clauses.iter().cloned());
+            let merged_spec = db.put_single_spec(&merged_node).unwrap();
+            let merge_c = db
+                .put_commit(&CommitNode {
+                    parents: vec![base_c.clone(), side_c],
+                    root_spec: merged_spec,
+                    delta: Some(m_delta),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("m")],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "t".into(),
+                    message: "merge side".into(),
+                    timestamp_s: 0,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "merge_draft".into(),
+                ref_name: "wip/merged".into(),
+                kind: RefKind::Draft,
+                commit_hash: merge_c,
+                base_commit: Some(base_c),
+                change_id: None,
+                updated_at: 0,
+            })
+            .unwrap();
+            assert!(
+                db.land_draft("merge_draft", "wip/merged", "head", LandPolicy::AutoRebase)
+                    .is_err(),
+                "R5-S5-06: rebasing multi-parent merge commit in draft onto diverged head must fail instead of dropping parents[1..]"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-L1: `format_term_brief` MUST handle 8,192-deep `Term::Let`
+        // spine on a 2 MiB thread stack with bounded output length!
+        // ------------------------------------------------------------------
+        {
+            let h = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut t = glam_kernel::Term::IntVal(glam_kernel::IntKind::U64, 0);
+                    for _ in 0..8192 {
+                        t = glam_kernel::Term::Let {
+                            mult: glam_kernel::Usage::Many,
+                            ty: Box::new(glam_kernel::Term::IntTy(glam_kernel::IntKind::U64)),
+                            val: Box::new(glam_kernel::Term::IntVal(glam_kernel::IntKind::U64, 1)),
+                            body: Box::new(t),
+                        };
+                    }
+                    let rendered = crate::codec::format_term_brief(&t);
+                    assert!(
+                        rendered.len() <= 1024,
+                        "R5-S5-L1: format_term_brief output must be bounded, got {} bytes",
+                        rendered.len()
+                    );
+                })
+                .unwrap();
+            h.join()
+                .expect("R5-S5-L1: 8192-deep format_term_brief must not overflow 2 MiB stack");
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

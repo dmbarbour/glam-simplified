@@ -17,6 +17,7 @@ use glam_hash::{CasEnvelope, ContentHash, NodeKind};
 use glam_verify::{VerifyOutcome, verify_witness_locally};
 
 const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_CLIENT_TOTAL_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PULL_ENVELOPES: usize = 100_000;
 
@@ -42,7 +43,7 @@ pub struct PullSummary {
 }
 
 #[derive(Debug)]
-struct RawHttpResp {
+pub(crate) struct RawHttpResp {
     status: u16,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
@@ -135,6 +136,23 @@ fn http_get(
     path: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<RawHttpResp, String> {
+    http_get_with_timeout(
+        base_url,
+        path,
+        extra_headers,
+        HTTP_CLIENT_TIMEOUT,
+        HTTP_CLIENT_TOTAL_DEADLINE,
+    )
+}
+
+pub(crate) fn http_get_with_timeout(
+    base_url: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    io_timeout: Duration,
+    total_deadline: Duration,
+) -> Result<RawHttpResp, String> {
+    let deadline = std::time::Instant::now() + total_deadline;
     let (addr, base_path) = parse_http_url(base_url)?;
     validate_http_token("path", path, true)?;
     let full_path = format!("{base_path}{path}");
@@ -155,7 +173,13 @@ fn http_get(
     let mut last_err: Option<std::io::Error> = None;
     let mut connected: Option<TcpStream> = None;
     for sock_addr in sock_addrs {
-        match TcpStream::connect_timeout(&sock_addr, HTTP_CLIENT_TIMEOUT) {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err(format!(
+                "HTTP request to {base_url}{path} exceeded total deadline ({total_deadline:?})"
+            ));
+        }
+        match TcpStream::connect_timeout(&sock_addr, rem.min(io_timeout)) {
             Ok(s) => {
                 connected = Some(s);
                 break;
@@ -171,11 +195,14 @@ fn http_get(
                 .unwrap_or_else(|| "no reachable address".into())
         )
     })?;
+    let write_rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if write_rem.is_zero() {
+        return Err(format!(
+            "HTTP request to {base_url}{path} exceeded total deadline ({total_deadline:?})"
+        ));
+    }
     stream
-        .set_read_timeout(Some(HTTP_CLIENT_TIMEOUT))
-        .map_err(|e| format!("set read timeout failed: {e}"))?;
-    stream
-        .set_write_timeout(Some(HTTP_CLIENT_TIMEOUT))
+        .set_write_timeout(Some(write_rem.min(io_timeout)))
         .map_err(|e| format!("set write timeout failed: {e}"))?;
 
     write!(
@@ -189,16 +216,39 @@ fn http_get(
     stream.write_all(b"\r\n").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
 
+    // Read response enforcing BOTH `MAX_HTTP_RESPONSE_BYTES` AND total `Instant` deadline
+    // against slow-drip servers (`R5-S5-07`)!
     let mut raw = Vec::new();
-    stream
-        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response failed: {e}"))?;
-    if raw.len() > MAX_HTTP_RESPONSE_BYTES {
-        return Err(format!(
-            "HTTP response exceeds {} byte safety cap",
-            MAX_HTTP_RESPONSE_BYTES
-        ));
+    let mut buf = [0u8; 8192];
+    let limit = MAX_HTTP_RESPONSE_BYTES + 1;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err(format!(
+                "HTTP response from {base_url}{path} exceeded total deadline ({total_deadline:?})"
+            ));
+        }
+        stream
+            .set_read_timeout(Some(rem.min(io_timeout)))
+            .map_err(|e| format!("set read timeout failed: {e}"))?;
+        let to_read = buf.len().min(limit.saturating_sub(raw.len()));
+        if to_read == 0 {
+            break;
+        }
+        match stream.read(&mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(format!(
+                        "HTTP response exceeds {} byte safety cap",
+                        MAX_HTTP_RESPONSE_BYTES
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read response failed: {e}")),
+        }
     }
 
     let header_end = raw
