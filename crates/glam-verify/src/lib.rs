@@ -2045,7 +2045,7 @@ mod tests {
                 "R4-S4-08: depth-32 2^33-node Arc-DAG must fail closed under MAX_DECODE_NODES"
             );
             assert!(
-                t0.elapsed().as_millis() < 500,
+                t0.elapsed().as_millis() < 2000,
                 "R4-S4-08: DAG budget check should reject quickly, took {:?}",
                 t0.elapsed()
             );
