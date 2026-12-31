@@ -16,7 +16,7 @@ use glam_kernel::{Env, Term};
 use glam_obj::{
     CheckCache, CheckReport, ClauseKind, MutantExpect, ParentEdge, ReadDep, ResolvedObject,
     ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, blast_radius,
-    check_object, eval_cone, eval_cone_hash, parse_mutant_sexpr, resolve_object,
+    check_object, eval_cone, parse_mutant_sexpr, resolve_object,
 };
 use glam_verify::{
     BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutationCache, MutationReport, Pred,
@@ -1093,7 +1093,8 @@ impl GlamDb {
             })
             .collect();
 
-        // Precompute all `*.META.proof.*` slot paths and their runtime `eval_cone` + hashes!
+        // Precompute all `*.META.proof.*` slot paths and their full transitive cones + hashes
+        // (including raw `Term::Global` refs such as shadowed `:wrap-cycles`/`:wrap-taint`, `R7-S5-L2`)!
         let proof_paths: Vec<SlotPath> = obj
             .slots
             .keys()
@@ -1102,19 +1103,19 @@ impl GlamDb {
             .collect();
         let base_cones: BTreeMap<SlotPath, BTreeSet<SlotPath>> = proof_paths
             .iter()
-            .map(|p| (p.clone(), eval_cone(&obj, p)))
+            .map(|p| (p.clone(), slot_transitive_deps(&obj, p)))
             .collect();
         let base_cone_hashes: Arc<BTreeMap<SlotPath, Digest>> = Arc::new(
             proof_paths
                 .iter()
-                .map(|p| (p.clone(), eval_cone_hash(&obj, p)))
+                .map(|p| (p.clone(), full_eval_cone_hash(&obj, p)))
                 .collect(),
         );
         let proof_paths_arc = Arc::new(proof_paths);
 
         // Build complete reverse-dependency adjacency map across ALL slot kinds
         // (`Term`, `DataDecl`, `StructDecl`, `Abstract`), raw refs (including ambient builtins),
-        // late-bound prefix inheritance (`^Proto`), and base-spec trait-bundle prefixes (`R5-S5-02`, `R6-S5-01`)!
+        // late-bound prefix inheritance (`^Proto`), and base-spec trait-bundle prefixes (`R5-S5-02`, `R6-S5-01`, `R7-S5-01`)!
         let mut rev_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
         let mut slot_refs_tmp = BTreeSet::new();
         for (sp, slot) in &obj.slots {
@@ -1132,15 +1133,17 @@ impl GlamDb {
         }
         let (late_bound_rev, base_trait_prefixes) =
             collect_store_late_bound_and_trait_deps(&base_store, &obj);
+        // Bind `root_sh` (committing to BOTH `root_node.parents` AND `root_node.clauses`) plus
+        // `obj.mro` for destructive parent-edit mutants (`R7-S5-02`).
         let root_parent_digest: Digest = {
-            let mut ph = glam_hash::CanonicalHasher::new(b"glam:root-parents:v1");
-            if let Some(root_node) = base_store.get(&root_sh) {
-                ph.write_usize(root_node.parents.len());
-                for pe in &root_node.parents {
-                    pe.encode(&mut ph);
-                }
-            } else {
-                ph.write_usize(0);
+            let mut ph = glam_hash::CanonicalHasher::new(b"glam:root-parents:v2");
+            let rch = root_sh.as_content_hash();
+            ph.write_u8(rch.alg.id()).write_bytes(&rch.bytes);
+            ph.write_usize(obj.mro.len());
+            for ms in &obj.mro {
+                let mch = ms.spec.as_content_hash();
+                ph.write_u8(mch.alg.id()).write_bytes(&mch.bytes);
+                ms.edge_map.encode(&mut ph);
             }
             ph.finish()
         };
@@ -1240,21 +1243,15 @@ impl GlamDb {
                 }
             };
 
-            let local_law_hash = compute_local_mutant_law_hash(
-                &obj,
-                &qtt_cone,
-                &expect,
-                &scope_proofs,
-                &base_cone_hashes,
-                has_fn_log_add,
-                align,
-                delta_has_destructive_parent_mut(&delta).then_some(root_parent_digest),
-            );
-            let mutant_id = format!("meta:{}:{spec_src}", path.to_dotted());
-            // Hydrate any external static parent specs referenced by this mutant delta (`R6-S5-02`).
+            // Hydrate any external static parent specs referenced by this mutant delta BEFORE
+            // hashing `local_law_hash` so parent availability participates in the cache key (`R6-S5-02`, `R7-S5-L1`).
             let mut store_clone = base_store.clone();
             let mut extra_static_parents = Vec::new();
             collect_delta_static_parents(&delta, &mut extra_static_parents);
+            extra_static_parents.sort();
+            extra_static_parents.dedup();
+            let mut ext_parent_states: Vec<(SpecHash, bool)> =
+                Vec::with_capacity(extra_static_parents.len());
             for ext_sh in extra_static_parents {
                 if store_clone.get(&ext_sh).is_none()
                     && self
@@ -1264,7 +1261,21 @@ impl GlamDb {
                 {
                     let _ = self.hydrate_spec_into(ext_sh.as_content_hash(), &mut store_clone);
                 }
+                let present = store_clone.get(&ext_sh).is_some();
+                ext_parent_states.push((ext_sh, present));
             }
+            let local_law_hash = compute_local_mutant_law_hash(
+                &obj,
+                &qtt_cone,
+                &expect,
+                &scope_proofs,
+                &base_cone_hashes,
+                has_fn_log_add,
+                align,
+                delta_has_destructive_parent_mut(&delta).then_some(root_parent_digest),
+                &ext_parent_states,
+            );
+            let mutant_id = format!("meta:{}:{spec_src}", path.to_dotted());
             let chk_seed = Arc::clone(&base_chk_arc);
             let vcache_seed = Arc::clone(&base_vcache_arc);
             let cone_hashes = Arc::clone(&base_cone_hashes);
@@ -1390,12 +1401,12 @@ impl GlamDb {
                     }
                     MutantExpect::AutoScoped => {
                         let rep = chk_res.map_err(|e| format!("killed by QTT kernel: {e}"))?;
-                        // Evaluate ONLY proof slots whose runtime `eval_cone_hash` actually changed!
+                        // Evaluate ONLY proof slots whose full transitive cone hash actually changed (`R7-S5-L2`)!
                         let changed_proofs: Vec<&SlotPath> = all_proofs
                             .iter()
                             .filter(|p| {
                                 cone_hashes.get(*p).copied()
-                                    != Some(eval_cone_hash(&rep.resolved, p))
+                                    != Some(full_eval_cone_hash(&rep.resolved, p))
                             })
                             .collect();
                         let mev = ObjectEvaluator::new(
@@ -3622,16 +3633,53 @@ fn collect_delta_static_parents(delta: &SpecDelta, out: &mut Vec<SpecHash>) {
     }
 }
 
+/// Content hash of every slot in `slot_transitive_deps(obj, root)`, including raw `Term::Global`
+/// references such as shadowed `:wrap-cycles`/`:wrap-taint` (`R7-S5-L2`).
+fn full_eval_cone_hash(obj: &ResolvedObject, root: &SlotPath) -> Digest {
+    let cone = slot_transitive_deps(obj, root);
+    let mut h = glam_hash::CanonicalHasher::new(b"glam:full-eval-cone:v1");
+    h.write_usize(cone.len());
+    for sp in &cone {
+        h.write_path(&sp.0);
+        if let Some(slot) = obj.slots.get(sp) {
+            h.write_u8(1).write_digest(slot.interface_hash().digest());
+            if let Some(ih) = slot.impl_hash() {
+                h.write_u8(1).write_digest(ih.digest());
+            } else {
+                h.write_u8(0);
+            }
+        } else {
+            h.write_u8(0);
+        }
+    }
+    h.finish()
+}
+
 /// Scan all hydrated `SpecNode`s reachable from `obj.mro` for:
-/// 1. `ParentEdge::LateBound` edges (`target_prefix -> [inheriting_prefixes...]`), and
-/// 2. Second-class trait/instance prefixes referenced by `@using:`/`@bundle:`/`@bundle-var:` sentinels.
+/// 1. `ParentEdge::LateBound` edges (`target_prefix -> {inheriting_prefixes...}`), and
+/// 2. Second-class trait/instance prefixes referenced by `@using:`/`@bundle:`/`@bundle-var:` sentinels,
 ///
-/// Ensures mutant QTT cones and caches never miss late-bound inheritance or trait-bundle consumers (`R6-S5-01`).
+/// then iteratively project nested late-bound edges & trait prefixes across outer late-bound
+/// inheritance (`Proto -> Copy`) so mutant cones never miss composed late-bound graphs (`R6-S5-01`, `R7-S5-01`).
 fn collect_store_late_bound_and_trait_deps(
     store: &SpecStore,
     obj: &ResolvedObject,
-) -> (BTreeMap<SlotPath, Vec<SlotPath>>, BTreeSet<SlotPath>) {
+) -> (BTreeMap<SlotPath, BTreeSet<SlotPath>>, BTreeSet<SlotPath>) {
     use glam_obj::{EdgeMap, GlobalSlotRef, parse_slot_symbol};
+
+    fn rewrite_prefix(path: &SlotPath, from: &SlotPath, to: &SlotPath) -> Option<SlotPath> {
+        if !path.starts_with(from) {
+            return None;
+        }
+        let rem = &path.0[from.0.len()..];
+        if to.0.len().saturating_add(rem.len()) > 256 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(to.0.len() + rem.len());
+        out.extend_from_slice(&to.0);
+        out.extend_from_slice(rem);
+        Some(SlotPath(out))
+    }
 
     fn collect_term_trait_pfxs(
         term: &Term,
@@ -3674,7 +3722,7 @@ fn collect_store_late_bound_and_trait_deps(
         clauses: &[SlotClause],
         raw_prefix: &SlotPath,
         edge_map: &EdgeMap,
-        late_rev: &mut BTreeMap<SlotPath, Vec<SlotPath>>,
+        late_rev: &mut BTreeMap<SlotPath, BTreeSet<SlotPath>>,
         trait_pfxs: &mut BTreeSet<SlotPath>,
         extra_static: &mut Vec<(SpecHash, EdgeMap)>,
     ) {
@@ -3706,7 +3754,7 @@ fn collect_store_late_bound_and_trait_deps(
                                     late_rev
                                         .entry(tgt_mapped)
                                         .or_default()
-                                        .push(inh_mapped.clone());
+                                        .insert(inh_mapped.clone());
                                 }
                             }
                             ParentEdge::Static {
@@ -3778,7 +3826,7 @@ fn collect_store_late_bound_and_trait_deps(
         }
     }
 
-    let mut late_rev: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
+    let mut late_rev: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
     let mut trait_pfxs: BTreeSet<SlotPath> = BTreeSet::new();
     let mut work: Vec<(SpecHash, EdgeMap)> = obj
         .mro
@@ -3810,34 +3858,84 @@ fn collect_store_late_bound_and_trait_deps(
             work.extend(extra);
         }
     }
+
+    // Project nested late-bound edges (`Proto.A -> Proto.B`) & trait prefixes (`Proto.Tr`)
+    // into every outer late-bound inheritor (`Copy -> ^Proto` => `Copy.A -> Copy.B`, `Copy.Tr`) (`R7-S5-01`).
+    const MAX_PROJECTED_ENTRIES: usize = 8_192;
+    let mut total_edges: usize = late_rev.values().map(BTreeSet::len).sum();
+    for _ in 0..32 {
+        let mut changed = false;
+        let edges_snap: Vec<(SlotPath, Vec<SlotPath>)> = late_rev
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+            .collect();
+        let traits_snap: Vec<SlotPath> = trait_pfxs.iter().cloned().collect();
+        for (outer_tgt, outer_inhs) in &edges_snap {
+            for tp in &traits_snap {
+                if tp.starts_with(outer_tgt) {
+                    for outer_inh in outer_inhs {
+                        if trait_pfxs.len() < MAX_PROJECTED_ENTRIES
+                            && let Some(proj_tp) = rewrite_prefix(tp, outer_tgt, outer_inh)
+                            && trait_pfxs.insert(proj_tp)
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (inner_tgt, inner_inhs) in &edges_snap {
+                for inner_inh in inner_inhs {
+                    if !inner_inh.starts_with(outer_tgt) || inner_inh == outer_tgt {
+                        continue;
+                    }
+                    for outer_inh in outer_inhs {
+                        if total_edges >= MAX_PROJECTED_ENTRIES {
+                            break;
+                        }
+                        if let Some(proj_inh) = rewrite_prefix(inner_inh, outer_tgt, outer_inh) {
+                            let proj_tgt = rewrite_prefix(inner_tgt, outer_tgt, outer_inh)
+                                .unwrap_or_else(|| inner_tgt.clone());
+                            if late_rev.entry(proj_tgt).or_default().insert(proj_inh) {
+                                total_edges += 1;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed || total_edges >= MAX_PROJECTED_ENTRIES {
+            break;
+        }
+    }
+
     (late_rev, trait_pfxs)
 }
 
 /// Compute the complete localized QTT / evaluation blast-radius cone of a mutant `delta`
 /// covering `RemoveTree` subtrees, open `:data`/`:struct` child mutations, `DataDecl`/`StructDecl`/
-/// `Abstract` reverse dependents, ambient-builtin shadowing, late-bound prefix inheritance,
-/// base-spec trait-bundle members, transitive schema `delta_reads`, and parent mutations (`R5-S5-02`, `R6-S5-01`).
+/// `Abstract` reverse dependents, ambient-builtin shadowing, composed/multi-hop late-bound prefix
+/// inheritance, base-spec trait-bundle members, transitive schema `delta_reads`, and parent
+/// mutations (`R5-S5-02`, `R6-S5-01`, `R7-S5-01`).
 fn compute_mutant_qtt_cone(
     obj: &ResolvedObject,
     rev_deps: &BTreeMap<SlotPath, Vec<SlotPath>>,
-    late_bound_rev: &BTreeMap<SlotPath, Vec<SlotPath>>,
+    late_bound_rev: &BTreeMap<SlotPath, BTreeSet<SlotPath>>,
     base_trait_prefixes: &BTreeSet<SlotPath>,
     delta: &SpecDelta,
     delta_writes: &[SlotPath],
     delta_reads: &[SlotPath],
 ) -> BTreeSet<SlotPath> {
+    let overlaps_base_trait = |p: &SlotPath| -> bool {
+        base_trait_prefixes
+            .iter()
+            .any(|tp| p.starts_with(tp) || tp.starts_with(p))
+    };
     let mut seeds: BTreeSet<SlotPath> = delta_writes.iter().cloned().collect();
     let remove_trees: BTreeSet<SlotPath> = collect_delta_remove_trees(delta).into_iter().collect();
     let touches_base_trait = !base_trait_prefixes.is_empty()
-        && (delta_writes.iter().any(|w| {
-            base_trait_prefixes
-                .iter()
-                .any(|tp| w.starts_with(tp) || tp.starts_with(w))
-        }) || remove_trees.iter().any(|rt| {
-            base_trait_prefixes
-                .iter()
-                .any(|tp| rt.starts_with(tp) || tp.starts_with(rt))
-        }));
+        && (delta_writes.iter().any(overlaps_base_trait)
+            || remove_trees.iter().any(overlaps_base_trait));
     if delta_has_parent_mut(delta) || delta_uses_trait_bundles(delta) || touches_base_trait {
         seeds.extend(obj.slots.keys().cloned());
     } else {
@@ -3866,9 +3964,18 @@ fn compute_mutant_qtt_cone(
 
     let mut qtt_cone: BTreeSet<SlotPath> = BTreeSet::new();
     let mut worklist: Vec<SlotPath> = seeds.into_iter().collect();
+    let mut reached_base_trait = touches_base_trait;
     while let Some(cur) = worklist.pop() {
         if !qtt_cone.insert(cur.clone()) {
             continue;
+        }
+        if !reached_base_trait && !base_trait_prefixes.is_empty() && overlaps_base_trait(&cur) {
+            reached_base_trait = true;
+            for sp in obj.slots.keys() {
+                if !qtt_cone.contains(sp) {
+                    worklist.push(sp.clone());
+                }
+            }
         }
         let (if_deps, im_deps) = blast_radius(obj, &cur);
         for d in if_deps.into_iter().chain(im_deps) {
@@ -3883,10 +3990,26 @@ fn compute_mutant_qtt_cone(
                 }
             }
         }
-        // Propagate across late-bound prefix inheritance (`Proto` -> `Copy`, `R6-S5-01`).
+        // Propagate across late-bound prefix inheritance on BOTH prefixes (supporting 0-live-slot
+        // intermediate hops `ProtoA -> ProtoB(0 slots) -> Child`) AND live slots (`R6-S5-01`, `R7-S5-01`).
         for (tgt_pfx, inh_pfxs) in late_bound_rev {
             if cur.starts_with(tgt_pfx) || tgt_pfx.starts_with(&cur) {
                 for inh in inh_pfxs {
+                    if !qtt_cone.contains(inh) {
+                        worklist.push(inh.clone());
+                    }
+                    if cur.starts_with(tgt_pfx) && cur.0.len() > tgt_pfx.0.len() {
+                        let rem = &cur.0[tgt_pfx.0.len()..];
+                        if inh.0.len().saturating_add(rem.len()) <= 256 {
+                            let mut proj = Vec::with_capacity(inh.0.len() + rem.len());
+                            proj.extend_from_slice(&inh.0);
+                            proj.extend_from_slice(rem);
+                            let proj_path = SlotPath(proj);
+                            if !qtt_cone.contains(&proj_path) {
+                                worklist.push(proj_path);
+                            }
+                        }
+                    }
                     for sp in obj.slots.keys() {
                         if sp.starts_with(inh) && !qtt_cone.contains(sp) {
                             worklist.push(sp.clone());
@@ -3914,9 +4037,10 @@ fn compute_local_mutant_law_hash(
     has_fn_log_add: bool,
     align: u64,
     root_parent_digest: Option<Digest>,
+    ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v3");
+    h.write_str("scoped_mutant_law_v4");
 
     // 1. Expectation tag & targets
     match expect {
@@ -3940,7 +4064,7 @@ fn compute_local_mutant_law_hash(
         }
     }
 
-    // 2. Local QTT footprint (`compute_mutant_qtt_cone`, `R5-S5-02`, `R6-S5-01`).
+    // 2. Local QTT footprint (`compute_mutant_qtt_cone`, `R5-S5-02`, `R6-S5-01`, `R7-S5-01`).
     h.write_usize(qtt_cone.len());
     for sp in qtt_cone {
         h.write_path(&sp.0);
@@ -3967,8 +4091,8 @@ fn compute_local_mutant_law_hash(
         }
     }
 
-    // 4. Hash full `abi.stack_align` evaluation cone (not just scalar `align`) whenever
-    //    `fn_log_add` is present and any slot in `abi.stack_align`'s transitive cone is touched (`R6-S5-01`).
+    // 4. Hash full `abi.stack_align` transitive cone whenever `fn_log_add` is present and
+    //    any slot in `abi.stack_align`'s transitive cone is touched (`R6-S5-01`, `R7-S5-L2`).
     let align_path = SlotPath::new(["abi", "stack_align"]);
     let align_affected = has_fn_log_add
         && (qtt_cone.contains(&align_path)
@@ -3976,16 +4100,25 @@ fn compute_local_mutant_law_hash(
     if align_affected {
         h.write_u8(1)
             .write_u64(align)
-            .write_digest(eval_cone_hash(obj, &align_path));
+            .write_digest(full_eval_cone_hash(obj, &align_path));
     } else {
         h.write_u8(0);
     }
 
-    // 5. Bind `root_sh`'s direct parent list for destructive parent-edit mutants (`R6-S5-02`).
+    // 5. Bind `root_sh` + `obj.mro` for destructive parent-edit mutants (`R6-S5-02`, `R7-S5-02`).
     if let Some(pd) = root_parent_digest {
         h.write_u8(1).write_digest(pd);
     } else {
         h.write_u8(0);
+    }
+
+    // 6. Bind external static parent hydration availability in `durable.sqlite` (`R7-S5-L1`).
+    h.write_usize(ext_parent_states.len());
+    for (sh, present) in ext_parent_states {
+        let ch = sh.as_content_hash();
+        h.write_u8(ch.alg.id())
+            .write_bytes(&ch.bytes)
+            .write_bool(*present);
     }
     GoalHash::from_digest(h.finish())
 }

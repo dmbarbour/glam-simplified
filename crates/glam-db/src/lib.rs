@@ -3445,4 +3445,314 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r7_s5_mutant_cone_latebound_parents_and_wrap_cycles() {
+        use glam_hash::{HashAlg, SpecHash};
+        use glam_obj::{SpecNode, parse_tx_sexpr};
+        let home = temp_home("r7_s5");
+        let db = GlamDb::open(&home).expect("open db");
+        let timeout = Duration::from_secs(5);
+
+        // ------------------------------------------------------------------
+        // R7-S5-01a (Trigger 1): Late-bound inheritance into a trait bundle
+        // (`TProto -> Tr`, `Inst` satisfies `Tr`) MUST invalidate mutant cache
+        // when `Inst.extra` is added in `v2`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r7_lb_trait", None).unwrap();
+            let v1 = db
+                .commit_delta_on_ref(
+                    "r7_lb_trait",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend TProto (:introduce val : :U64 = 1))
+                          (:extend Tr (:add-parent ^TProto))
+                          (:extend Inst (:introduce val : :U64 = 10))
+                          (:introduce use_tr : (:pi ((:using $t : Tr)) :U64)
+                            = (:lam ((:using $t : Tr)) $t.val))
+                          (:introduce caller : :U64 = (use_tr (:bundle Tr Inst)))
+                          (:introduce META.mutant.add_req : :Str
+                            = "(:mutant (:expect-qtt) (:introduce TProto.extra : :U64 = 0))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1",
+                )
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&v1, "r7_lb_trait", timeout).unwrap();
+            assert_eq!(r1.killed, 1, "R7-S5-01a: v1 mutant must be killed ({r1:?})");
+
+            let v2 = db
+                .commit_delta_on_ref(
+                    "r7_lb_trait",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce Inst.extra : :U64 = 42))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "v2",
+                )
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&v2, "r7_lb_trait", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R7-S5-01a: adding Inst.extra in v2 makes TProto.extra mutant survive (no stale cache hit!): {r2:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S5-01b (Trigger 2): Multi-hop late-bound inheritance through a
+        // 0-live-slot intermediate prefix (`ProtoA -> ProtoB(0 slots) -> Child`)
+        // MUST invalidate mutant cache when `Child.x` is absent in `v2`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r7_lb_hop_1", None).unwrap();
+            let v1 = db
+                .commit_delta_on_ref(
+                    "r7_lb_hop_1",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend ProtoA (:introduce keep : :U64 = 1))
+                          (:extend ProtoB (:add-parent ^ProtoA) (:remove keep))
+                          (:extend Child (:add-parent ^ProtoB) (:introduce x : :U64 = 1))
+                          (:introduce META.mutant.dup_x : :Str
+                            = "(:mutant (:expect-qtt) (:introduce ProtoA.x : :U64 = 2))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1",
+                )
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&v1, "r7_lb_hop_1", timeout).unwrap();
+            assert_eq!(r1.killed, 1, "R7-S5-01b: v1 mutant must be killed ({r1:?})");
+
+            db.create_project("r7_lb_hop_2", None).unwrap();
+            let v2 = db
+                .commit_delta_on_ref(
+                    "r7_lb_hop_2",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend ProtoA (:introduce keep : :U64 = 1))
+                          (:extend ProtoB (:add-parent ^ProtoA) (:remove keep))
+                          (:extend Child (:add-parent ^ProtoB))
+                          (:introduce META.mutant.dup_x : :Str
+                            = "(:mutant (:expect-qtt) (:introduce ProtoA.x : :U64 = 2))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v2",
+                )
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&v2, "r7_lb_hop_2", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R7-S5-01b: omitting Child.x across 0-slot ProtoB hop must make mutant survive (no stale cache hit!): {r2:?}"
+            );
+            assert_eq!(r2.cached, 0, "R7-S5-01b: v2 must NOT hit v1's Killed cache");
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S5-01c (Trigger 3): Nested trait-bundle inside an outer
+        // late-bound prototype (`Proto.{Tr, Inst, use_tr, caller}`, `Copy -> ^Proto`)
+        // MUST project `Copy.Tr`/`Copy.Inst` into `base_trait_prefixes` so
+        // mutating `Copy.Tr.extra` invalidates cache when `Copy.Inst.extra` is added!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r7_lb_nested_1", None).unwrap();
+            let v1 = db
+                .commit_delta_on_ref(
+                    "r7_lb_nested_1",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend Proto
+                            (:extend Tr (:introduce val : :U64 = 1))
+                            (:extend Inst (:introduce val : :U64 = 10))
+                            (:introduce use_tr : (:pi ((:using $t : Tr)) :U64)
+                              = (:lam ((:using $t : Tr)) $t.val))
+                            (:introduce caller : :U64 = (use_tr (:bundle Tr Inst))))
+                          (:extend Copy (:add-parent ^Proto))
+                          (:introduce META.mutant.copy_tr : :Str
+                            = "(:mutant (:expect-qtt) (:introduce Copy.Tr.extra : :U64 = 2))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&v1, "r7_lb_nested_1", timeout)
+                .unwrap();
+            assert_eq!(r1.killed, 1, "R7-S5-01c: v1 mutant must be killed ({r1:?})");
+
+            let v2 = db
+                .commit_delta_on_ref(
+                    "r7_lb_nested_1",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce Copy.Inst.extra : :U64 = 99))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "v2",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&v2, "r7_lb_nested_1", timeout)
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R7-S5-01c: adding Copy.Inst.extra under outer late-bound Copy -> ^Proto must make mutant survive: {r2:?}"
+            );
+            assert_eq!(r2.cached, 0, "R7-S5-01c: v2 must NOT hit v1's Killed cache");
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S5-02: Destructive parent-edit mutant cache key MUST distinguish
+        // commits with identical direct `parents` and resolved `slots` but
+        // different `root_node.clauses`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r7_par_clauses", None).unwrap();
+            let base = db
+                .commit_delta_on_ref(
+                    "r7_par_clauses",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:introduce x : :U64 = 1)
+                          (:introduce y : :U64 = x)
+                          (:introduce META.mutant.drop_parents : :Str
+                            = "(:mutant (:expect-qtt) (:replace-parents))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "base",
+                )
+                .unwrap();
+            db.open_draft("r7_par_clauses", "kill_br", "head").unwrap();
+            db.open_draft("r7_par_clauses", "surv_br", "head").unwrap();
+            let c_kill = db
+                .commit_delta_on_ref(
+                    "r7_par_clauses",
+                    "wip/kill_br",
+                    parse_tx_sexpr("(:tx (:replace y : :U64 = x))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "replace y",
+                )
+                .unwrap();
+            let c_surv = db
+                .commit_delta_on_ref(
+                    "r7_par_clauses",
+                    "wip/surv_br",
+                    SpecDelta::default(),
+                    "t",
+                    "empty delta",
+                )
+                .unwrap();
+            assert_ne!(base, c_kill);
+            let rk = db
+                .mutate_commit_laws(&c_kill, "r7_par_clauses", timeout)
+                .unwrap();
+            assert_eq!(rk.killed, 1, "R7-S5-02: C_kill must be killed ({rk:?})");
+            let rs = db
+                .mutate_commit_laws(&c_surv, "r7_par_clauses", timeout)
+                .unwrap();
+            assert_eq!(
+                rs.survived, 1,
+                "R7-S5-02: C_surv (empty root clauses) must survive (no stale cache hit from C_kill!): {rs:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S5-L1: External static parent availability in `durable.sqlite`
+        // MUST participate in `local_law_hash`!
+        // ------------------------------------------------------------------
+        {
+            let mut ext_node = SpecNode::new();
+            ext_node.clauses = parse_tx_sexpr("(:tx (:introduce ext_ok : :U64 = 7))")
+                .unwrap()
+                .delta
+                .clauses;
+            let ext_env = glam_obj::pack_spec_envelope(&ext_node, HashAlg::Blake3_256);
+            let ext_sh = SpecHash::from_content_hash(ext_env.content_hash());
+            db.create_project("r7_ext_avail", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r7_ext_avail",
+                    "head",
+                    parse_tx_sexpr(&format!(
+                        r#"(:tx
+                          (:introduce a : :U64 = 1)
+                          (:introduce META.mutant.add_ext : :Str
+                            = "(:mutant (:expect-qtt) (:add-parent @{ext_sh}))"))"#
+                    ))
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1",
+                )
+                .unwrap();
+            // Before `ext_env` is imported, `@ext_sh` is missing -> `UnknownSpec` -> Killed!
+            let r1 = db.mutate_commit_laws(&c1, "r7_ext_avail", timeout).unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R7-S5-L1: missing external static parent must kill mutant ({r1:?})"
+            );
+            // Now import `ext_env` into `durable.sqlite` and re-run on the SAME commit `c1`!
+            db.backend().put_envelope(&ext_env).unwrap();
+            let r2 = db.mutate_commit_laws(&c1, "r7_ext_avail", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R7-S5-L1: importing external parent must invalidate stale Killed cache hit ({r2:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S5-L2: `AutoScoped` `changed_proofs` MUST detect shadowed
+        // `:wrap-cycles` inside `META.proof.*`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r7_wrap_cycles", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r7_wrap_cycles",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:introduce wrap_cycles : (:-> :U64 :U64) = (:lam ($x : :U64) $x))
+                          (:introduce META.proof.p : :Str
+                            = (:str.concat "(vc \"wc\" (goal (= " (:str.concat (:str.from-u64 (:wrap-cycles 1)) " 1)))")))
+                          (:introduce META.mutant.break_wc : :Str
+                            = "(:mutant (:override wrap_cycles = (:lam ($x : :U64) 2)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1",
+                )
+                .unwrap();
+            db.verify_commit_hoare(&c1, "r7_wrap_cycles")
+                .expect("R7-S5-L2: base proof must verify");
+            let r1 = db
+                .mutate_commit_laws(&c1, "r7_wrap_cycles", timeout)
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R7-S5-L2: AutoScoped mutant overriding shadowed :wrap-cycles must kill META.proof.p ({r1:?})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
