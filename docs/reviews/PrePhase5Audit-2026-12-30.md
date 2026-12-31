@@ -565,6 +565,38 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 ---
 
+### Round 11 Active Findings Ledger (`6df1068` — 25 Actionable: 3 Critical, 19 High, 3 Medium)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R11-S1-01** | S1 | **Critical** | `glam-kernel/src/check.rs:759-808` | First-class runtime function escape & Subject Reduction failure via unshifted `self.ctx` in `TypeWalk::type_has` (`LetPair`, `Match`, `Rec`/`other`, `Borrow` fallback) | **OPEN** | *(queued: R11-1)* |
+| **R11-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:212,907-982,1476,2414` | Closed-term Subject Reduction failure: `validate_data_ty` & `validate_nested_data_tys` drop local `ctx` (`&[]`) and omit `Term::Borrow` | **OPEN** | *(queued: R11-1)* |
+| **R11-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:674-677,729-735,755-784,801-808` | Closed-term Subject Reduction failure: `TypeWalk::type_has` walks value-level terms and rejects non-escaping local `Lam(BorrowTy)` annotations | **OPEN** | *(queued: R11-1)* |
+| **R11-S1-04** | S1 | **High** | `glam-kernel/src/check.rs:591,786,895,899,2029` | Unmetered multi-GiB heap-churn DoS via `TypeWalk::with_ctx` (`ctx.to_vec()`), `Term::Global` (`d.ty.clone()`), and `TypeWalk::type_props` (`target.clone()`) | **OPEN** | *(queued: R11-1)* |
+| **R11-S1-05** | S1 | **High** | `glam-kernel/src/check.rs:660,814,936,1265,1368` | Debug stack overflow via `check_type_level_term` / `TypeWalk::type_has` mutual depth-reset amplification bypassing `DepthGuard` | **OPEN** | *(queued: R11-1)* |
+| **R11-S1-06** | S1 | **Medium** | `glam-kernel/src/check.rs:1090-1096,1860-1884,3096-3111` | Cross-call thread-local `INFER_STEPS` poisoning corrupts `type_resource_mode`, `is_copyable_type`, and `def_eq_with_locals` | **OPEN** | *(queued: R11-1)* |
+| **R11-S2-01** | S2 | **Critical** | `glam-obj/src/resolve.rs:3397-3420,4185-4207,6828-6848` | `R10-S2-02` `@sanitized#<id>` key breaks `BundleGuard` prefix stripping in `flatten_local_clauses`, bypassing `LateBound` firewalls & virtualization | **OPEN** | *(queued: R11-2)* |
+| **R11-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:3281,3322-3395,3780` | `R10-S2-02` `needs_sanitize` resurrects `RemoveTree`/`Remove`-deleted slots, drops nested `Extend` sub-parents, & triggers spurious `AmbiguousIntroduction` | **OPEN** | *(queued: R11-2)* |
+| **R11-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:5341-5365,5652-5679,5755-5815` | Conflict-lattice C3 order-independence violation (`Remove -> Abstract\|Default(Some) -> Override\|Introduce` vs `Abstract\|Default`) | **OPEN** | *(queued: R11-2)* |
+| **R11-S2-04** | S2 | **High** | `glam-obj/src/c3.rs:25-33,199-215`, `resolve.rs:456-491` | Multiplicative owned-`EdgeMap` deep-cloning OOM bomb (`O(K*L*R)` / `O(N^2*R)`) in `c3::linearize` and `resolve_object` Phase 0 | **OPEN** | *(queued: R11-2)* |
+| **R11-S2-05** | S2 | **Medium** | `glam-obj/src/resolve.rs:120-137`, `infer.rs:455-491`, `cache.rs:501-555` | `elaborate_layers` / `ResolvedSlot::elaborate_term` hardcodes `Usage::Many` for `@prior` `Let`-binders on `:linear`/`:unique` slots | **OPEN** | *(queued: R11-2)* |
+| **R11-S3-01** | S3 | **Critical** | `glam-eval/src/eval.rs:2114,2451,2916,4779` | Off-by-1 De Bruijn binder shift on `Term::Rec.ret_ty` silently evaluates well-typed `Rec` returning `42 : U64` to `Value::Erased` | **OPEN** | *(queued: R11-3)* |
+| **R11-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:4808-4810,4921-4926,5261-5289` | Missing De Bruijn `+fi`/`+1` shifts on `LocalTy` in `collect_runtime_free_vars` (`Match` fields & `Rec.arg_ty`) strip live runtime vars in `LazyVal` | **OPEN** | *(queued: R11-3)* |
+| **R11-S3-03** | S3 | **High** | `glam-eval/src/value.rs:212-218`, `eval.rs:2491,2619,2677,2707,2926,4684`, `artifact.rs:385` | `prop_family` metadata dropped across `LazyHandle`/`Force`/`LazyArtifact`, `LetPair`, `Match`, and `Borrow` | **OPEN** | *(queued: R11-3)* |
+| **R11-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:1477-1524,1675-1785,4591-4645` | `app_head_returns_prop` discards type-position `App` args; multi-stage dependent `Pi` spines un-substituted in `app_ret_type_is_erased`/`peel_pi_erased_args` | **OPEN** | *(queued: R11-3)* |
+| **R11-S3-05** | S3 | **High** | `glam-eval/src/eval.rs:1421,1581,2505,3005,3251,3340,3491` | Missing `0`-erasure for `Term::If`, un-instantiated polymorphic/dependent `Lam` args, and stuck `Term::Proj`/`Force`/`LetPair` in type position | **OPEN** | *(queued: R11-3)* |
+| **R11-S3-06** | S3 | **High** | `glam-eval/src/eval.rs:1205-1215,2306` | `unfold_type_head` omits `Term::Rec` on `Term::Ctor` and `Term::TryAlt`, breaking recursive type families & `is_function_global` | **OPEN** | *(queued: R11-3)* |
+| **R11-S3-07** | S3 | **Medium** | `glam-eval/src/eval.rs:1631-1663,1796-1817` | `lookup_env_val` / `infer_erasure_type_hint` fail on `Term::Proj` of outer-`env` record via `If`, `Force`, or `array_get` | **OPEN** | *(queued: R11-3)* |
+| **R11-S4-01** | S4 | **High** | `glam-verify/src/vc.rs:333-344,474-481`, `vc_value.rs:370-404` | Exponential `O(4^d)` AST/CPU OOM blowup in `rebuild_linear` cloning `SymAtom::Opaque` for `c in 2..=4` / `-c in 2..=4` | **OPEN** | *(queued: R11-4)* |
+| **R11-S4-02** | S4 | **High** | `glam-verify/src/hoare.rs:701,717,731-733` | Exponential `O(M^k)` AST/CPU OOM blowup in `emit_opaque_call_arity` re-storing raw unresolved `Select(Store(..), ..)` spill snapshots into `stack_mem` | **OPEN** | *(queued: R11-4)* |
+| **R11-S4-03** | S4 | **High** | `glam-verify/src/hoare.rs:569-593` | Exponential `O(2^k)` AST/CPU OOM blowup in `emit_ld` leaving nested `Select(Init(..), ..)` pointer-chases unbound without AST cap | **OPEN** | *(queued: R11-4)* |
+| **R11-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:4235-4247,4305-4368` | `compute_mutant_qtt_cone` does not climb from `LateBound`-propagated child slots to nested owning `:data`/`:struct` schemas | **OPEN** | *(queued: R11-5)* |
+| **R11-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:4211,4449-4475` | `compute_mutant_qtt_cone` does not propagate `delta_reads` forward through `late_bound_rev` to open-recursion inheritor overrides | **OPEN** | *(queued: R11-5)* |
+| **R11-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:4225-4233` | `compute_mutant_qtt_cone` omits `obj.slot_provenance` keys when seeding `RemoveTree` prefixes | **OPEN** | *(queued: R11-5)* |
+| **R11-S5-04** | S5 | **High** | `glam-db/src/vcs.rs:1094-1109,1205-1228,4580-4589` | `compute_local_mutant_law_hash` omits `full_eval_cone_hash` for non-`*.META.proof.*` targets of `(:expect-proof ...)` / `(:expect-vc ...)` | **OPEN** | *(queued: R11-5)* |
+
+---
+
 ## 12. Pre-Phase-5 Certification Scorecard
 
 Before retiring this review and opening Phase 5 implementation branches, every row below must record concrete, reproducible evidence:
