@@ -373,9 +373,10 @@ pub(crate) fn synthesize_object_implicits(
                 &done_abstracts,
             );
         }
+        crate::abelian::insert_used_obj_proof_builtins(&mut env, raw_ct);
         let mut locals = Vec::new();
         let mut synth = SynthCtx {
-            env: &env,
+            env: &mut env,
             data: lowered_data,
             structs: lowered_structs,
             impl_deps: ideps,
@@ -416,9 +417,10 @@ pub(crate) fn synthesize_object_implicits(
                 &done_terms,
                 &done_abstracts,
             );
+            crate::abelian::insert_used_obj_proof_builtins(&mut env, &raw_contract);
             let mut locals = Vec::new();
             let mut synth = SynthCtx {
-                env: &env,
+                env: &mut env,
                 data: lowered_data,
                 structs: lowered_structs,
                 impl_deps: &impl_deps,
@@ -527,9 +529,11 @@ pub(crate) fn synthesize_object_implicits(
                 }
             }
 
+            crate::abelian::insert_used_obj_proof_builtins(&mut env, &raw_term);
+            crate::abelian::insert_used_proof_builtins(&mut env, &resolved_contract);
             let mut locals = Vec::new();
             let mut synth = SynthCtx {
-                env: &env,
+                env: &mut env,
                 data: lowered_data,
                 structs: lowered_structs,
                 impl_deps: &impl_deps,
@@ -1323,7 +1327,7 @@ pub(crate) fn builtin_synth_env() -> Env {
 }
 
 struct SynthCtx<'a> {
-    env: &'a Env,
+    env: &'a mut Env,
     data: &'a BTreeMap<SlotPath, ResolvedDataInfo>,
     structs: &'a BTreeMap<SlotPath, ResolvedStructInfo>,
     impl_deps: &'a BTreeSet<SlotPath>,
@@ -2509,7 +2513,20 @@ impl<'a> SynthCtx<'a> {
         }
 
         self.synth_app_pass2(locals, &mut built_args, &mut sols)?;
-        self.finalize_app_metas(locals, s_head, &metas, built_args, &mut sols)
+        let out = self.finalize_app_metas(locals, s_head, &metas, built_args, &mut sols)?;
+        if let Some(exp) = expected {
+            let final_got = self.subst_metas_bounded(&cur_ty, &sols)?;
+            if !contains_meta(&final_got)
+                && !contains_meta(exp)
+                && !def_eq_with_locals(self.env, locals, &final_got, exp).unwrap_or(false)
+                && let Some(coerced) =
+                    crate::abelian::try_coerce_via_eq_subst(self.env, locals, &out, &final_got, exp)
+            {
+                crate::abelian::insert_used_proof_builtins(self.env, &coerced);
+                return Ok(coerced);
+            }
+        }
+        Ok(out)
     }
 
     #[inline(never)]
@@ -2550,7 +2567,7 @@ impl<'a> SynthCtx<'a> {
     }
 
     fn try_auto_proof(
-        &self,
+        &mut self,
         locals: &[(Usage, Term)],
         expected_ty: &Term,
     ) -> Result<Option<Term>, ObjError> {
@@ -2560,6 +2577,11 @@ impl<'a> SynthCtx<'a> {
             Term::Eq { ty, lhs, rhs } => {
                 if def_eq_with_locals(self.env, locals, lhs, rhs).unwrap_or(false) {
                     Ok(Some(Term::refl((**ty).clone(), (**lhs).clone())))
+                } else if let Some(pf) =
+                    crate::abelian::try_prove_eq(self.env, locals, ty, lhs, rhs)
+                {
+                    crate::abelian::insert_used_proof_builtins(self.env, &pf);
+                    Ok(Some(pf))
                 } else {
                     Ok(None)
                 }

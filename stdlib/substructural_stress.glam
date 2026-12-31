@@ -151,13 +151,13 @@
     (:override op      = (:lam (($x : :U64) ($y : :U64)) (:u64.add.wrap $x $y)))
     (:override law_id_left =
       (:lam ((~a : :U64))
-        (:refl :U64 ((:unfold op) (:unfold empty) ~a))))
+        (:let (~u : :U64) ((:unfold op) (:unfold empty) ~a) :_)))
     (:override law_id_right =
       (:lam ((~a : :U64))
-        (:refl :U64 ((:unfold op) ~a (:unfold empty)))))
+        (:let (~u : :U64) ((:unfold op) ~a (:unfold empty)) :_)))
     (:override law_assoc =
       (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
-        (:refl :U64 ((:unfold op) ((:unfold op) ~a ~b) ~c)))))
+        (:let (~u : :U64) ((:unfold op) ~a ~b) :_))))
 
   ; Instance 2 on the EXACT SAME CARRIER `:U64` — affine-shifted monoid `(10, \a b -> a + b - 10)`!
   ; Proves zero orphan rules, zero global coherence lock-in, and full kernel law proofs!
@@ -170,13 +170,13 @@
         (:u64.sub.wrap (:u64.add.wrap $x $y) 10)))
     (:override law_id_left =
       (:lam ((~a : :U64))
-        (:refl :U64 ((:unfold op) (:unfold empty) ~a))))
+        (:let (~u : :U64) ((:unfold op) (:unfold empty) ~a) :_)))
     (:override law_id_right =
       (:lam ((~a : :U64))
-        (:refl :U64 ((:unfold op) ~a (:unfold empty)))))
+        (:let (~u : :U64) ((:unfold op) ~a (:unfold empty)) :_)))
     (:override law_assoc =
       (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
-        (:refl :U64 ((:unfold op) ((:unfold op) ~a ~b) ~c)))))
+        (:let (~u : :U64) ((:unfold op) ~a ~b) :_))))
 
   ; Instance 3 on `:U32` — cross-carrier additive monoid `(0u32, +)`
   (:extend U32Sum
@@ -186,13 +186,13 @@
     (:override op      = (:lam (($x : :U32) ($y : :U32)) (:u32.add.wrap $x $y)))
     (:override law_id_left =
       (:lam ((~a : :U32))
-        (:refl :U32 ((:unfold op) (:unfold empty) ~a))))
+        (:let (~u : :U32) ((:unfold op) (:unfold empty) ~a) :_)))
     (:override law_id_right =
       (:lam ((~a : :U32))
-        (:refl :U32 ((:unfold op) ~a (:unfold empty)))))
+        (:let (~u : :U32) ((:unfold op) ~a (:unfold empty)) :_)))
     (:override law_assoc =
       (:lam ((~a : :U32) (~b : :U32) (~c : :U32))
-        (:refl :U32 ((:unfold op) ((:unfold op) ~a ~b) ~c)))))
+        (:let (~u : :U32) ((:unfold op) ~a ~b) :_))))
 
   ; Generic second-class algorithms parameterized by `(:using $m : ^Monoid)`!
   (:extend alg

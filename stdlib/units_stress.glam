@@ -5,7 +5,7 @@
 ; as QTT `0`-erased (`~`) `I32` parameters on open `:data Qty`. Demonstrates:
 ; - Transparent `:alias` dimensional types (`Bytes`, `Words`, `Cycles`, `Insns`, `Scalar`, ...),
 ; - Erased implicit-argument synthesis via `(:auto ...)` and `:_` (zero manual exponent passing),
-; - Sound symbolic Abelian-group normalization in `glam-kernel::def_eq` (`~b - ~b == 0i32`,
+; - Kernel-checked propositional Abelian-group synthesis (`~b - ~b == 0i32`,
 ;   `0i32 + ~b == ~b`, `~b1 + ~b2 == ~b2 + ~b1`, `(~b1 + ~b2) - ~b2 == ~b1`),
 ; - Complete QTT `0`-erasure at runtime (`Qty#0(1 fields)`).
 (:tx (:author "glam-stdlib")
@@ -105,7 +105,7 @@
       (:lam ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32) ($x : (:Data ^Qty ~b ~w ~c ~k)))
         (:auto add $x $x)))
 
-    ; Symbolic identity `0i32 + ~b == ~b` proven directly by `glam-kernel` Abelian `def_eq`!
+    ; Symbolic identity `0i32 + ~b == ~b` discharged via synthesized `:eq-subst` proof!
     (:introduce scale :
       (:pi ((~b : :I32) (~w : :I32) (~c : :I32) (~k : :I32))
         (:-> ($ ^Scalar) ($ (:Data ^Qty ~b ~w ~c ~k)) (:Data ^Qty ~b ~w ~c ~k))) =

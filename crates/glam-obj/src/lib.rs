@@ -4,6 +4,7 @@
 //! `Remove` / `RemoveTree`), cooperative `prior` chaining, open `:data` / `:struct` schemas
 //! with `:with`, and `InterfaceHash`/`ImplHash` incremental QTT verification caching.
 
+pub mod abelian;
 pub mod ast;
 pub mod c3;
 pub mod cache;
@@ -9899,5 +9900,157 @@ mod tests {
             check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh)
                 .expect("R14-S2-08: build_trait_infos must honor (:unfold ^Secret) impl_deps in trait members");
         }
+    }
+
+    #[test]
+    fn workstream_a1_propositional_abelian_synthesis_and_eq_subst_safety() {
+        use glam_hash::HashAlg;
+
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+
+        // 1. Complex symbolic Abelian group & exact-vs-wrap proofs synthesized for `:_` and kernel-checked!
+        let mut store = SpecStore::new();
+        let sh = insert_tx(
+            &mut store,
+            r#"(:tx
+              (:introduce thm_comm_cancel :
+                (:pi ((~a : :I32) (~b : :I32) (~c : :I32))
+                  (:Eq :I32
+                    (:i32.add.wrap 0i32 (:i32.add.wrap ~a ~b))
+                    (:i32.add.wrap (:i32.add.wrap ~b ~a) (:i32.sub.wrap ~c ~c)))) =
+                (:lam ((~a : :I32) (~b : :I32) (~c : :I32)) :_))
+              (:introduce thm_neg_add :
+                (:pi ((~a : :I32) (~b : :I32))
+                  (:Eq :I32
+                    (:i32.sub.wrap 0i32 (:i32.add.wrap ~a ~b))
+                    (:i32.sub.wrap (:i32.sub.wrap 0i32 ~b) ~a))) =
+                (:lam ((~a : :I32) (~b : :I32)) :_))
+              (:introduce thm_neg_sub :
+                (:pi ((~a : :I32) (~b : :I32))
+                  (:Eq :I32
+                    (:i32.sub.wrap 0i32 (:i32.sub.wrap ~a ~b))
+                    (:i32.sub.wrap ~b ~a))) =
+                (:lam ((~a : :I32) (~b : :I32)) :_))
+              (:introduce thm_u8_wrap :
+                (:pi ((~x : :U8))
+                  (:Eq :U8 (:u8.add.wrap (:u8.add.wrap 255u8 ~x) 1u8) ~x)) =
+                (:lam ((~x : :U8)) :_))
+              (:introduce thm_multi_cancel :
+                (:pi ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:Eq :U64
+                    (:u64.add.wrap (:u64.sub.wrap (:u64.add.wrap ~a ~b) ~c) (:u64.sub.wrap ~c ~b))
+                    ~a)) =
+                (:lam ((~a : :U64) (~b : :U64) (~c : :U64)) :_))
+              (:introduce thm_mul_exact :
+                (:pi ((~a : :U64) (~b : :U64) (~pf : (:Eq :Bool (:u64.mul.ok ~a ~b) :true)))
+                  (:Eq :U64 (:u64.mul.exact ~a ~b ~pf) (:u64.mul.wrap ~a ~b))) =
+                (:lam ((~a : :U64) (~b : :U64) (~pf : (:Eq :Bool (:u64.mul.ok ~a ~b) :true))) :_)))"#,
+        );
+        let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh)
+            .expect("A1: all symbolic Abelian & exact-eq-wrap propositional proofs must check");
+
+        // Print -> re-parse -> CasEnvelope roundtrip -> re-check!
+        let printed = print_resolved_object(&rep.resolved);
+        let tx2 = parse_tx_sexpr(&printed).unwrap_or_else(|e| {
+            panic!("A1: printed synthesized proofs must re-parse cleanly: {e}\n{printed}")
+        });
+        let node2 = SpecNode {
+            parents: tx2.delta.add_parents,
+            clauses: tx2.delta.clauses,
+        };
+        let env_packed = pack_spec_envelope(&node2, HashAlg::Blake3_256);
+        let node3 = unpack_spec_envelope(&env_packed)
+            .expect("A1: wire envelope roundtrip of proof builtins must succeed");
+        assert_eq!(node3, node2);
+        let sh3 = store.insert(node3);
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh3)
+            .expect("A1: roundtripped synthesized proofs must re-check cleanly");
+
+        // 2. False equations MUST be rejected!
+        for bad_src in [
+            "(:tx (:introduce bad : (:pi ((~a : :I32) (~b : :I32)) (:Eq :I32 (:i32.add.wrap ~a ~b) (:i32.sub.wrap ~a ~b))) = (:lam ((~a : :I32) (~b : :I32)) :_)))",
+            "(:tx (:introduce bad : (:pi ((~a : :I32)) (:Eq :I32 ~a (:i32.add.wrap ~a 1i32))) = (:lam ((~a : :I32)) :_)))",
+        ] {
+            let bad_h = insert_tx(&mut store, bad_src);
+            assert!(
+                check_object(&mut store, &mut CheckCache::new(), &Env::new(), bad_h).is_err(),
+                "A1: false equation MUST fail synthesis/check: {bad_src}"
+            );
+        }
+
+        // 3. Substructural (:linear / :unique) safety & borrow/closure non-escape on `:eq-subst`!
+        let lin_ok = insert_tx(
+            &mut store,
+            r#"(:tx
+              (:data :unique LinTok ((~n : :U64)) (Mk ($ :U64)))
+              (:introduce cast_lin :
+                (:pi ((~a : :U64) (~b : :U64))
+                  (:-> (! (:Data LinTok (:u64.add.wrap ~a ~b)))
+                       (:Data LinTok (:u64.add.wrap ~b ~a)))) =
+                (:lam ((~a : :U64) (~b : :U64) (!tok : (:Data LinTok (:u64.add.wrap ~a ~b))))
+                  (:eq-subst :U64 (:lam (~k : :U64) (:Data LinTok ~k))
+                    (:u64.add.wrap ~a ~b) (:u64.add.wrap ~b ~a) :_ !tok))))"#,
+        );
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), lin_ok)
+            .expect("A1: :eq-subst over :unique LinTok must check when used linearly");
+
+        // Duplicating `!tok` through `:eq-subst` MUST fail!
+        let lin_dup = insert_tx(
+            &mut store,
+            r#"(:tx
+              (:data :unique LinTok ((~n : :U64)) (Mk ($ :U64)))
+              (:introduce dup_lin :
+                (:pi ((~a : :U64) (~b : :U64))
+                  (:-> (! (:Data LinTok (:u64.add.wrap ~a ~b)))
+                       (:sigma (!p1 : (:Data LinTok (:u64.add.wrap ~b ~a)))
+                               (:Data LinTok (:u64.add.wrap ~b ~a))))) =
+                (:lam ((~a : :U64) (~b : :U64) (!tok : (:Data LinTok (:u64.add.wrap ~a ~b))))
+                  (:pair
+                    (! (:eq-subst :U64 (:lam (~k : :U64) (:Data LinTok ~k))
+                         (:u64.add.wrap ~a ~b) (:u64.add.wrap ~b ~a) :_ !tok))
+                    (:eq-subst :U64 (:lam (~k : :U64) (:Data LinTok ~k))
+                      (:u64.add.wrap ~a ~b) (:u64.add.wrap ~b ~a) :_ !tok)
+                    : (:sigma (!p1 : (:Data LinTok (:u64.add.wrap ~b ~a)))
+                              (:Data LinTok (:u64.add.wrap ~b ~a)))))))"#,
+        );
+        assert!(
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), lin_dup).is_err(),
+            "A1: duplicating :unique LinTok across :eq-subst MUST fail QTT linearity"
+        );
+
+        // Smuggling `BorrowTy` through `:eq-subst` motive MUST fail with `SecondClassBorrowEscaped`!
+        let bad_bor = insert_tx(
+            &mut store,
+            r#"(:tx
+              (:data :unique Tok () (Mk ($ :U64)))
+              (:introduce smuggle :
+                (:-> ($ (:& Tok)) (:& Tok)) =
+                (:lam (($b : (:& Tok)))
+                  (:eq-subst :U64 (:lam (~k : :U64) (:& Tok)) 0 0 (:refl :U64 0) $b))))"#,
+        );
+        assert!(
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), bad_bor).is_err(),
+            "A1: smuggling BorrowTy in :eq-subst motive MUST be rejected"
+        );
+
+        // Smuggling a first-class function through `:eq-subst` motive MUST fail!
+        let bad_fn = insert_tx(
+            &mut store,
+            r#"(:tx
+              (:introduce smuggle_fn :
+                (:-> ($ (:-> ($ :U64) :U64)) (:-> ($ :U64) :U64)) =
+                (:lam (($f : (:-> ($ :U64) :U64)))
+                  (:eq-subst :U64 (:lam (~k : :U64) (:-> ($ :U64) :U64)) 0 0 (:refl :U64 0) $f))))"#,
+        );
+        assert!(
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), bad_fn).is_err(),
+            "A1: smuggling first-class function in :eq-subst motive MUST be rejected"
+        );
     }
 }

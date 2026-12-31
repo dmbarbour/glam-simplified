@@ -723,6 +723,11 @@ fn builtin_spec(b: BuiltinId) -> Option<(usize, u32)> {
             Some((3, 0))
         }
         BuiltinId::DirTabulateLazy => Some((2, 0)),
+        BuiltinId::EqSubst => Some((6, 0b01_1111)),
+        BuiltinId::EqSubstProp => Some((6, 0b11_1111)),
+        BuiltinId::IntAddComm(_) | BuiltinId::IntSubEqAddNeg(_) => Some((2, 0b11)),
+        BuiltinId::IntAddAssoc(_) | BuiltinId::IntExactEqWrap(_, _) => Some((3, 0b111)),
+        BuiltinId::IntAddZero(_) | BuiltinId::IntAddNegCancel(_) => Some((1, 0b1)),
         BuiltinId::Dir
         | BuiltinId::Blob
         | BuiltinId::Cursor
@@ -3402,6 +3407,15 @@ impl ObjectEvaluator {
                         }
                         (BuiltinId::ArrayU32ToBytesLe, [_, _]) => {
                             return Some(UnfoldTerm::Owned(Term::BytesTy));
+                        }
+                        (BuiltinId::EqSubst, [_, _, _, _, _, v]) => {
+                            return self.infer_erasure_type_hint_ref(
+                                v,
+                                env,
+                                scope,
+                                depth - 1,
+                                small_only,
+                            );
                         }
                         _ => {}
                     }
@@ -6087,6 +6101,20 @@ impl ObjectEvaluator {
                 }
                 Value::dir(dir)
             }
+            BuiltinId::EqSubst => {
+                for _ in 0..5 {
+                    let _ = it.next().unwrap();
+                }
+                let slot =
+                    self.force_pending_arg(it.next().unwrap(), res_mult, depth, task_live)?;
+                if !args.is_empty() {
+                    return Err(EvalError::TypeError(
+                        "builtin `EqSubst` returned non-callable value with extra args".into(),
+                    ));
+                }
+                return Ok(slot);
+            }
+            b if b.is_proof_builtin() => Value::Unit,
             _ => return Err(EvalError::UnknownSlot(format!("{builtin:?}"))),
         };
         if !args.is_empty() {
@@ -6564,6 +6592,17 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 }
                 Ok(Some(Value::dir(dir)))
+            }
+            BuiltinId::EqSubst if spine.len() == 6 => Ok(Some(self.eval_inner(
+                spine[5],
+                env,
+                depth + 1,
+                task_live,
+            )?)),
+            b if b.is_proof_builtin()
+                && builtin_spec(b).is_some_and(|(arity, _)| spine.len() == arity) =>
+            {
+                Ok(Some(Value::Unit))
             }
             _ => Ok(None),
         }

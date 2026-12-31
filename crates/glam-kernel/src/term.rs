@@ -2,7 +2,7 @@
 
 use glam_hash::{CanonicalHasher, TermHash};
 
-use crate::prim::{IntKind, PrimOp};
+use crate::prim::{ArithOp, IntKind, PrimOp};
 use crate::usage::Usage;
 
 /// Pattern-match arm for inductive `data` elimination (`Match`).
@@ -16,37 +16,109 @@ pub struct MatchArm {
     pub body: Term,
 }
 
-/// Closed set of staged runtime intrinsics recognized by `glam-eval` and typed in `Env`.
+/// Closed set of staged runtime & proof intrinsics recognized by `glam-eval`/`glam-obj` and typed in `Env`.
 ///
 /// Structurally disjoint from user-defined `GlobalKey::Slot` names at the Rust type level.
-#[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BuiltinId {
-    Dir = 0,
-    Blob = 1,
-    Cursor = 2,
-    Obligation = 3,
-    DirEmpty = 4,
-    DirInsertBlob = 5,
-    DirInsertDir = 6,
-    DirInsertLazyBlob = 7,
-    DirTabulateLazy = 8,
-    ArrayTabulate = 9,
-    ArrayMap = 10,
-    ArrayGet = 11,
-    ArraySet = 12,
-    ArrayReduce = 13,
-    ArrayScan = 14,
-    ArrayU32ToBytesLe = 15,
-    ForRange = 16,
-    ForRangeLin = 17,
-    IterateUntil = 18,
-    ParPair = 19,
+    Dir,
+    Blob,
+    Cursor,
+    Obligation,
+    DirEmpty,
+    DirInsertBlob,
+    DirInsertDir,
+    DirInsertLazyBlob,
+    DirTabulateLazy,
+    ArrayTabulate,
+    ArrayMap,
+    ArrayGet,
+    ArraySet,
+    ArrayReduce,
+    ArrayScan,
+    ArrayU32ToBytesLe,
+    ForRange,
+    ForRangeLin,
+    IterateUntil,
+    ParPair,
+    EqSubst,
+    EqSubstProp,
+    IntAddComm(IntKind),
+    IntAddAssoc(IntKind),
+    IntAddZero(IntKind),
+    IntSubEqAddNeg(IntKind),
+    IntAddNegCancel(IntKind),
+    IntExactEqWrap(IntKind, ArithOp),
 }
 
 impl BuiltinId {
-    pub const fn tag(self) -> u16 {
-        self as u16
+    const FIXED: [Self; 22] = [
+        Self::Dir,
+        Self::Blob,
+        Self::Cursor,
+        Self::Obligation,
+        Self::DirEmpty,
+        Self::DirInsertBlob,
+        Self::DirInsertDir,
+        Self::DirInsertLazyBlob,
+        Self::DirTabulateLazy,
+        Self::ArrayTabulate,
+        Self::ArrayMap,
+        Self::ArrayGet,
+        Self::ArraySet,
+        Self::ArrayReduce,
+        Self::ArrayScan,
+        Self::ArrayU32ToBytesLe,
+        Self::ForRange,
+        Self::ForRangeLin,
+        Self::IterateUntil,
+        Self::ParPair,
+        Self::EqSubst,
+        Self::EqSubstProp,
+    ];
+
+    pub fn tag(self) -> u16 {
+        match self {
+            Self::IntAddComm(k) => 32 + k.tag() as u16,
+            Self::IntAddAssoc(k) => 40 + k.tag() as u16,
+            Self::IntAddZero(k) => 48 + k.tag() as u16,
+            Self::IntSubEqAddNeg(k) => 56 + k.tag() as u16,
+            Self::IntAddNegCancel(k) => 64 + k.tag() as u16,
+            Self::IntExactEqWrap(k, op) => 72 + (k.tag() as u16) * 3 + (op.tag() as u16),
+            other => Self::FIXED.iter().position(|&x| x == other).unwrap() as u16,
+        }
+    }
+
+    pub fn from_tag(tag: u16) -> Option<Self> {
+        if let Some(&b) = Self::FIXED.get(tag as usize) {
+            return Some(b);
+        }
+        Some(match tag {
+            32..=39 => Self::IntAddComm(IntKind::from_tag((tag - 32) as u8)?),
+            40..=47 => Self::IntAddAssoc(IntKind::from_tag((tag - 40) as u8)?),
+            48..=55 => Self::IntAddZero(IntKind::from_tag((tag - 48) as u8)?),
+            56..=63 => Self::IntSubEqAddNeg(IntKind::from_tag((tag - 56) as u8)?),
+            64..=71 => Self::IntAddNegCancel(IntKind::from_tag((tag - 64) as u8)?),
+            72..=95 => {
+                let d = (tag - 72) as u8;
+                Self::IntExactEqWrap(IntKind::from_tag(d / 3)?, ArithOp::from_tag(d % 3)?)
+            }
+            _ => return None,
+        })
+    }
+
+    pub const fn is_proof_builtin(self) -> bool {
+        matches!(
+            self,
+            Self::EqSubst
+                | Self::EqSubstProp
+                | Self::IntAddComm(_)
+                | Self::IntAddAssoc(_)
+                | Self::IntAddZero(_)
+                | Self::IntSubEqAddNeg(_)
+                | Self::IntAddNegCancel(_)
+                | Self::IntExactEqWrap(_, _)
+        )
     }
 }
 

@@ -55,7 +55,7 @@
         (:proj ((:unfold insn_shift_imm) ((:unfold insn_shift_imm) ~x ~a) ~b) imm)
         (:proj ((:unfold insn_shift_imm) ~x (:i32.add.wrap ~a ~b)) imm))) =
     (:lam ((~x : InsnRec) (~a : :I32) (~b : :I32))
-      (:refl :I32 (:i32.add.wrap (:proj ~x imm) (:i32.add.wrap ~a ~b)))))
+      :_))
 
   ; =========================================================================
   ; 2. Symbolic Kernel-Proved AoS <-> SoA Operational Refinement (`Insn3AoS` <-> `Insn3SoA`)
@@ -178,7 +178,7 @@
           ((:unfold abs) ((:unfold shift_imms_twice) ~s ~d1 ~d2))
           ((:unfold abs) ((:unfold shift_imms) ~s (:i32.add.wrap ~d1 ~d2))))) =
       (:lam ((~s : ^Insn3SoA) (~d1 : :I32) (~d2 : :I32))
-        (:refl ^Insn3AoS ((:unfold abs) ((:unfold shift_imms) ~s (:i32.add.wrap ~d1 ~d2)))))))
+        :_)))
 
   ; =========================================================================
   ; 3. Bit-Packed Machine Word Refinement (`PackedWord = U32` refining `InsnRec`)

@@ -178,34 +178,10 @@ fn read_ctor_ref(r: &mut WireReader<'_>) -> Result<ObjCtorRef, ObjError> {
 }
 
 fn builtin_from_wire_tag(tag: u32) -> Result<BuiltinId, ObjError> {
-    let b = match tag {
-        0 => BuiltinId::Dir,
-        1 => BuiltinId::Blob,
-        2 => BuiltinId::Cursor,
-        3 => BuiltinId::Obligation,
-        4 => BuiltinId::DirEmpty,
-        5 => BuiltinId::DirInsertBlob,
-        6 => BuiltinId::DirInsertDir,
-        7 => BuiltinId::DirInsertLazyBlob,
-        8 => BuiltinId::DirTabulateLazy,
-        9 => BuiltinId::ArrayTabulate,
-        10 => BuiltinId::ArrayMap,
-        11 => BuiltinId::ArrayGet,
-        12 => BuiltinId::ArraySet,
-        13 => BuiltinId::ArrayReduce,
-        14 => BuiltinId::ArrayScan,
-        15 => BuiltinId::ArrayU32ToBytesLe,
-        16 => BuiltinId::ForRange,
-        17 => BuiltinId::ForRangeLin,
-        18 => BuiltinId::IterateUntil,
-        19 => BuiltinId::ParPair,
-        _ => {
-            return Err(ObjError::EnvelopeDecode(format!(
-                "unknown BuiltinId wire tag {tag}"
-            )));
-        }
-    };
-    Ok(b)
+    u16::try_from(tag)
+        .ok()
+        .and_then(BuiltinId::from_tag)
+        .ok_or_else(|| ObjError::EnvelopeDecode(format!("unknown BuiltinId wire tag {tag}")))
 }
 
 pub fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, ObjError> {

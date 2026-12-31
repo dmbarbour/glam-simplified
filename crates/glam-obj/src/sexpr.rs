@@ -489,7 +489,55 @@ fn validate_decl_slot_path(raw: &str, allow_dot: bool) -> Result<SlotPath, Sexpr
     Ok(sp)
 }
 
+fn parse_int_kind_prefix(s: &str) -> Option<IntKind> {
+    match s {
+        "u8" => Some(IntKind::U8),
+        "u16" => Some(IntKind::U16),
+        "u32" => Some(IntKind::U32),
+        "u64" => Some(IntKind::U64),
+        "i8" => Some(IntKind::I8),
+        "i16" => Some(IntKind::I16),
+        "i32" => Some(IntKind::I32),
+        "i64" => Some(IntKind::I64),
+        _ => None,
+    }
+}
+
+fn int_kind_lower(k: IntKind) -> &'static str {
+    match k {
+        IntKind::U8 => "u8",
+        IntKind::U16 => "u16",
+        IntKind::U32 => "u32",
+        IntKind::U64 => "u64",
+        IntKind::I8 => "i8",
+        IntKind::I16 => "i16",
+        IntKind::I32 => "i32",
+        IntKind::I64 => "i64",
+    }
+}
+
 fn map_builtin_global(kw: &str) -> Option<BuiltinId> {
+    if let Some((prefix, rest)) = kw.split_once('.')
+        && let Some(k) = parse_int_kind_prefix(prefix)
+    {
+        return match rest {
+            "add.comm" => Some(BuiltinId::IntAddComm(k)),
+            "add.assoc" => Some(BuiltinId::IntAddAssoc(k)),
+            "add.zero" => Some(BuiltinId::IntAddZero(k)),
+            "sub.def" => Some(BuiltinId::IntSubEqAddNeg(k)),
+            "add.neg-cancel" | "add.neg_cancel" => Some(BuiltinId::IntAddNegCancel(k)),
+            "add.exact-eq-wrap" | "add.exact_eq_wrap" => {
+                Some(BuiltinId::IntExactEqWrap(k, ArithOp::Add))
+            }
+            "sub.exact-eq-wrap" | "sub.exact_eq_wrap" => {
+                Some(BuiltinId::IntExactEqWrap(k, ArithOp::Sub))
+            }
+            "mul.exact-eq-wrap" | "mul.exact_eq_wrap" => {
+                Some(BuiltinId::IntExactEqWrap(k, ArithOp::Mul))
+            }
+            _ => None,
+        };
+    }
     match kw {
         "Dir" => Some(BuiltinId::Dir),
         "Blob" => Some(BuiltinId::Blob),
@@ -511,32 +559,49 @@ fn map_builtin_global(kw: &str) -> Option<BuiltinId> {
         "for-range-lin" | "for_range_lin" => Some(BuiltinId::ForRangeLin),
         "iterate-until" | "iterate_until" => Some(BuiltinId::IterateUntil),
         "par-pair" | "par_pair" => Some(BuiltinId::ParPair),
+        "eq-subst" | "eq_subst" => Some(BuiltinId::EqSubst),
+        "eq-subst-prop" | "eq_subst_prop" => Some(BuiltinId::EqSubstProp),
         _ => None,
     }
 }
 
-fn format_builtin_id(b: BuiltinId) -> &'static str {
+fn format_builtin_id(b: BuiltinId) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     match b {
-        BuiltinId::Dir => ":Dir",
-        BuiltinId::Blob => ":Blob",
-        BuiltinId::Cursor => ":Cursor",
-        BuiltinId::Obligation => ":Obligation",
-        BuiltinId::DirEmpty => ":dir_empty",
-        BuiltinId::DirInsertBlob => ":dir_insert_blob",
-        BuiltinId::DirInsertDir => ":dir_insert_dir",
-        BuiltinId::DirInsertLazyBlob => ":dir_insert_lazy_blob",
-        BuiltinId::DirTabulateLazy => ":dir_tabulate_lazy",
-        BuiltinId::ArrayTabulate => ":array_tabulate",
-        BuiltinId::ArrayMap => ":array_map",
-        BuiltinId::ArrayGet => ":array_get",
-        BuiltinId::ArraySet => ":array_set",
-        BuiltinId::ArrayReduce => ":array_reduce",
-        BuiltinId::ArrayScan => ":array_scan",
-        BuiltinId::ArrayU32ToBytesLe => ":array_u32_to_bytes_le",
-        BuiltinId::ForRange => ":for_range",
-        BuiltinId::ForRangeLin => ":for_range_lin",
-        BuiltinId::IterateUntil => ":iterate_until",
-        BuiltinId::ParPair => ":par_pair",
+        BuiltinId::Dir => Cow::Borrowed(":Dir"),
+        BuiltinId::Blob => Cow::Borrowed(":Blob"),
+        BuiltinId::Cursor => Cow::Borrowed(":Cursor"),
+        BuiltinId::Obligation => Cow::Borrowed(":Obligation"),
+        BuiltinId::DirEmpty => Cow::Borrowed(":dir_empty"),
+        BuiltinId::DirInsertBlob => Cow::Borrowed(":dir_insert_blob"),
+        BuiltinId::DirInsertDir => Cow::Borrowed(":dir_insert_dir"),
+        BuiltinId::DirInsertLazyBlob => Cow::Borrowed(":dir_insert_lazy_blob"),
+        BuiltinId::DirTabulateLazy => Cow::Borrowed(":dir_tabulate_lazy"),
+        BuiltinId::ArrayTabulate => Cow::Borrowed(":array_tabulate"),
+        BuiltinId::ArrayMap => Cow::Borrowed(":array_map"),
+        BuiltinId::ArrayGet => Cow::Borrowed(":array_get"),
+        BuiltinId::ArraySet => Cow::Borrowed(":array_set"),
+        BuiltinId::ArrayReduce => Cow::Borrowed(":array_reduce"),
+        BuiltinId::ArrayScan => Cow::Borrowed(":array_scan"),
+        BuiltinId::ArrayU32ToBytesLe => Cow::Borrowed(":array_u32_to_bytes_le"),
+        BuiltinId::ForRange => Cow::Borrowed(":for_range"),
+        BuiltinId::ForRangeLin => Cow::Borrowed(":for_range_lin"),
+        BuiltinId::IterateUntil => Cow::Borrowed(":iterate_until"),
+        BuiltinId::ParPair => Cow::Borrowed(":par_pair"),
+        BuiltinId::EqSubst => Cow::Borrowed(":eq-subst"),
+        BuiltinId::EqSubstProp => Cow::Borrowed(":eq-subst-prop"),
+        BuiltinId::IntAddComm(k) => Cow::Owned(format!(":{}.add.comm", int_kind_lower(k))),
+        BuiltinId::IntAddAssoc(k) => Cow::Owned(format!(":{}.add.assoc", int_kind_lower(k))),
+        BuiltinId::IntAddZero(k) => Cow::Owned(format!(":{}.add.zero", int_kind_lower(k))),
+        BuiltinId::IntSubEqAddNeg(k) => Cow::Owned(format!(":{}.sub.def", int_kind_lower(k))),
+        BuiltinId::IntAddNegCancel(k) => {
+            Cow::Owned(format!(":{}.add.neg-cancel", int_kind_lower(k)))
+        }
+        BuiltinId::IntExactEqWrap(k, op) => Cow::Owned(format!(
+            ":{}.{}.exact-eq-wrap",
+            int_kind_lower(k),
+            op.name()
+        )),
     }
 }
 
@@ -3082,7 +3147,7 @@ fn fmt_term(
             }
         }
         Term::Global(key) => match key {
-            GlobalKey::Builtin(b) => out.push_str(format_builtin_id(*b)),
+            GlobalKey::Builtin(b) => out.push_str(&format_builtin_id(*b)),
             GlobalKey::Layer { idx, slot } => out.push_str(&format!("<layer#{idx}:{slot}>")),
             GlobalKey::Meta(id) => out.push_str(&format!("?{id}")),
             GlobalKey::Prior(rest) => {
