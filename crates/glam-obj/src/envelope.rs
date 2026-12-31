@@ -14,7 +14,7 @@ use glam_hash::{
     CasEnvelope, ContentHash, HashAlg, HashError, NodeKind, RefIdx, SpecHash, WireReader,
     WireWriter,
 };
-use glam_kernel::{ArithOp, BuiltinId, IntKind, PrimOp, ResourceMode, Usage};
+use glam_kernel::{ArithOp, BuiltinId, IntKind, PrimOp, ResourceMode, Sort, Usage};
 
 use crate::ObjError;
 use crate::ast::{ObjCtorRef, ObjMatchArm, ObjNamedMatchArm, ObjTerm, SchemaRef, SlotRef};
@@ -529,12 +529,23 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                 stack.push(WriteItem::Term(&arm.body));
             }
             WriteItem::Term(t) => match t {
-                ObjTerm::Type(u) => {
-                    w.write_u8(0).write_u32(*u);
-                }
-                ObjTerm::Prop => {
-                    w.write_u8(1);
-                }
+                ObjTerm::Sort(s) => match s {
+                    Sort::Val(u, m) if !m.is_substructural() => {
+                        w.write_u8(0).write_u32(*u);
+                    }
+                    Sort::Prop => {
+                        w.write_u8(1);
+                    }
+                    Sort::Val(u, m) => {
+                        w.write_u8(51).write_u32(*u).write_u8(m.tag());
+                    }
+                    Sort::Comp(u) => {
+                        w.write_u8(52).write_u32(*u);
+                    }
+                    Sort::Borrow(u) => {
+                        w.write_u8(53).write_u32(*u);
+                    }
+                },
                 ObjTerm::Var(i) => {
                     w.write_u8(2).write_u32(*i as u32);
                 }
@@ -989,8 +1000,23 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
         }
         let tag = r.read_u8().map_err(ObjError::WireDecode)?;
         let mut completed: ObjTerm = match tag {
-            0 => ObjTerm::Type(r.read_u32().map_err(ObjError::WireDecode)?),
-            1 => ObjTerm::Prop,
+            0 => ObjTerm::type_u(r.read_u32().map_err(ObjError::WireDecode)?),
+            1 => ObjTerm::prop(),
+            51 => {
+                let u = r.read_u32().map_err(ObjError::WireDecode)?;
+                let mtag = r.read_u8().map_err(ObjError::WireDecode)?;
+                let mode = ResourceMode::from_tag(mtag).ok_or_else(|| {
+                    ObjError::EnvelopeDecode(format!("invalid Sort::Val ResourceMode tag {mtag}"))
+                })?;
+                if !mode.is_substructural() {
+                    return Err(ObjError::EnvelopeDecode(format!(
+                        "non-canonical Sort::Val(UNRESTRICTED) tag {mtag}"
+                    )));
+                }
+                ObjTerm::val_sort(u, mode)
+            }
+            52 => ObjTerm::comp_sort(r.read_u32().map_err(ObjError::WireDecode)?),
+            53 => ObjTerm::borrow_sort(r.read_u32().map_err(ObjError::WireDecode)?),
             2 => ObjTerm::Var(r.read_u32().map_err(ObjError::WireDecode)? as usize),
             3 => ObjTerm::Slot(read_slot_ref(r)?),
             41 => {

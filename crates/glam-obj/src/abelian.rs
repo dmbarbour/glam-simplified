@@ -11,8 +11,8 @@
 //! never compromise soundness — they can only fail to synthesize a proof.
 
 use glam_kernel::{
-    ArithOp, BuiltinId, Env, GlobalKey, IntKind, PrimOp, Term, Usage, def_eq_with_locals,
-    infer_with_locals, whnf,
+    ArithOp, BuiltinId, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Term, Usage,
+    def_eq_with_locals, infer_with_locals, whnf,
 };
 
 const WHNF_FUEL: usize = 512;
@@ -21,16 +21,17 @@ const MAX_DIFF_DEPTH: usize = 32;
 const MAX_REWRITES: usize = 32;
 const MAX_SYNTH_NODES: usize = 16_384;
 
-/// Return the canonical `(Type, linear_type_params_mask)` kernel declaration for any proof builtin.
-pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
+/// Return the canonical kernel type declaration for any proof builtin.
+pub fn proof_builtin_decl(b: BuiltinId) -> Option<Term> {
+    let any_val0 = Term::val_sort(0, ResourceMode::LINEAR_UNIQUE);
     match b {
-        // Π (0 A : Type 0) (0 P : (0 _ : A) -> Type 0) (0 x : A) (0 y : A)
+        // Π (0 A : Val(0, LIN_UNIQ)) (0 P : (0 _ : A) -> Val(0, LIN_UNIQ)) (0 x : A) (0 y : A)
         //   (0 pf : Eq A x y) (1 v : P x) -> P y
         BuiltinId::EqSubst => {
-            let p_ty = Term::pi(Usage::Zero, Term::Var(0), Term::Type(0));
+            let p_ty = Term::pi(Usage::Zero, Term::Var(0), any_val0.clone());
             let ty = Term::pi(
                 Usage::Zero,
-                Term::Type(0),
+                any_val0,
                 Term::pi(
                     Usage::Zero,
                     p_ty,
@@ -53,16 +54,15 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     ),
                 ),
             );
-            // Bits 0 & 1: both `A` and `P` may be/return substructural (`:linear`/`:unique`) types.
-            Some((ty, 0b000011))
+            Some(ty)
         }
-        // Π (0 A : Type 0) (0 P : (0 _ : A) -> Prop) (0 x : A) (0 y : A)
+        // Π (0 A : Val(0, LIN_UNIQ)) (0 P : (0 _ : A) -> Prop) (0 x : A) (0 y : A)
         //   (0 pf : Eq A x y) (0 v : P x) -> P y
         BuiltinId::EqSubstProp => {
-            let p_ty = Term::pi(Usage::Zero, Term::Var(0), Term::Prop);
+            let p_ty = Term::pi(Usage::Zero, Term::Var(0), Term::prop());
             let ty = Term::pi(
                 Usage::Zero,
-                Term::Type(0),
+                any_val0,
                 Term::pi(
                     Usage::Zero,
                     p_ty,
@@ -85,8 +85,7 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     ),
                 ),
             );
-            // Bit 0: `A` may be substructural (equalities over erased linear/unique values).
-            Some((ty, 0b000001))
+            Some(ty)
         }
         // ∀ (0 x y : K). Eq K (x + y) (y + x)
         BuiltinId::IntAddComm(k) => {
@@ -104,7 +103,7 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     ),
                 ),
             );
-            Some((ty, 0))
+            Some(ty)
         }
         // ∀ (0 x y z : K). Eq K ((x + y) + z) (x + (y + z))
         BuiltinId::IntAddAssoc(k) => {
@@ -126,7 +125,7 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     ),
                 ),
             );
-            Some((ty, 0))
+            Some(ty)
         }
         // ∀ (0 x : K). Eq K (0 + x) x
         BuiltinId::IntAddZero(k) => {
@@ -140,7 +139,7 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     Term::Var(0),
                 ),
             );
-            Some((ty, 0))
+            Some(ty)
         }
         // ∀ (0 x y : K). Eq K (x - y) (x + (0 - y))
         BuiltinId::IntSubEqAddNeg(k) => {
@@ -158,7 +157,7 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     ),
                 ),
             );
-            Some((ty, 0))
+            Some(ty)
         }
         // ∀ (0 x : K). Eq K (x + (0 - x)) 0
         BuiltinId::IntAddNegCancel(k) => {
@@ -172,7 +171,7 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     Term::IntVal(k, 0),
                 ),
             );
-            Some((ty, 0))
+            Some(ty)
         }
         // ∀ (0 x y : K) (0 pf : Eq Bool (ok x y) true). Eq K (exact x y pf) (wrap x y)
         BuiltinId::IntExactEqWrap(k, op) => {
@@ -208,7 +207,7 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<(Term, u32)> {
                     ),
                 ),
             );
-            Some((ty, 0))
+            Some(ty)
         }
         _ => None,
     }
@@ -222,9 +221,9 @@ pub fn insert_used_proof_builtins(env: &mut Env, term: &Term) {
         if let Term::Global(GlobalKey::Builtin(b)) = cur
             && b.is_proof_builtin()
             && env.get(&GlobalKey::Builtin(*b)).is_none()
-            && let Some((ty, mask)) = proof_builtin_decl(*b)
+            && let Some(ty) = proof_builtin_decl(*b)
         {
-            env.insert_opaque_linear_poly(*b, ty, mask);
+            env.insert_opaque(*b, ty);
         }
         let _ = cur.try_visit_children(&mut |_, c| {
             stack.push(c);
@@ -241,9 +240,9 @@ pub fn insert_used_obj_proof_builtins(env: &mut Env, term: &crate::ast::ObjTerm)
         if let crate::ast::ObjTerm::Builtin(b) = cur
             && b.is_proof_builtin()
             && env.get(&GlobalKey::Builtin(*b)).is_none()
-            && let Some((ty, mask)) = proof_builtin_decl(*b)
+            && let Some(ty) = proof_builtin_decl(*b)
         {
-            env.insert_opaque_linear_poly(*b, ty, mask);
+            env.insert_opaque(*b, ty);
         }
         crate::ast::push_obj_children(cur, &mut children);
         stack.extend(children.iter().copied());

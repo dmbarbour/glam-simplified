@@ -2125,7 +2125,7 @@ mod tests {
             db.create_project("occ_lin", None).unwrap();
             let base = parse_tx_sexpr(
                 "(:tx
-                   (:alias Word = :U64)
+                   (:alias Word : (:Type 0 :linear) = :U64)
                    (:struct Wrap (val : ^Word))
                    (:data :linear Tok () (MkTok))
                    (:data Box () (MkBox)))",
@@ -2847,7 +2847,7 @@ mod tests {
                     "head",
                     parse_tx_sexpr(
                         r#"(:tx
-                             (:introduce T : (:Type 0) = :U64)
+                             (:introduce T : (:Type 0 :linear) = :U64)
                              (:struct :linear Lin (x : :U64))
                              (:data Box () (Mk ($ ^T)))
                              (:introduce META.mutant.m : :Str = "(:mutant (:expect-qtt) (:override T = Lin))"))"#,
@@ -5328,7 +5328,7 @@ mod tests {
                     parse_tx_sexpr(
                         r#"(:tx
                           (:struct :linear LinTok (v : :U64))
-                          (:introduce T : (:Type 0) = LinTok)
+                          (:introduce T : (:Type 0 :linear) = LinTok)
                           (:extend D (:introduce A : (:ctor ($ ^T))))
                           (:introduce META.mutant.mk_data : :Str
                             = "(:mutant (:expect-qtt) (:data D () (B)))"))"#,
@@ -5517,7 +5517,7 @@ mod tests {
         d1.clauses.push(glam_obj::SlotClause::new(
             SlotPath::from_dotted("D.A"),
             glam_obj::ClauseKind::Introduce {
-                contract: ObjTerm::Type(0),
+                contract: ObjTerm::type_u(0),
                 body: glam_obj::SlotBody::CtorField {
                     fields: vec![(glam_kernel::Usage::Zero, orphan_fty)],
                     deps: vec![],
@@ -5753,7 +5753,7 @@ mod tests {
             d1.clauses.push(glam_obj::SlotClause::new(
                 SlotPath::single("A"),
                 glam_obj::ClauseKind::Abstract {
-                    contract: ObjTerm::Type(0),
+                    contract: ObjTerm::type_u(0),
                     deps: vec![glam_obj::ReadDep::Impl {
                         depth: 0,
                         path: SlotPath::single("k"),

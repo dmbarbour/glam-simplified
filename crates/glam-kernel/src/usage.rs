@@ -120,4 +120,110 @@ impl ResourceMode {
     pub const fn join(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+    /// `true` iff every resource discipline bit in `self` is permitted by `other`.
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (self.0 & !other.0) == 0
+    }
+}
+
+/// Stratified universe sort separating proof-irrelevant propositions, first-order value
+/// types (indexed by `ResourceMode`), second-class computation (`Pi`) types, and
+/// non-escaping second-class borrow (`&T`) types by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Sort {
+    /// Proof-irrelevant, erased proposition universe.
+    Prop,
+    /// First-order, borrow-free value types at universe level `u` with resource discipline `mode`.
+    /// Default `:Type u` corresponds to `Sort::Val(u, ResourceMode::UNRESTRICTED)`.
+    Val(u32, ResourceMode),
+    /// Second-class computation / function types (`Pi` returning non-`Prop`).
+    Comp(u32),
+    /// Second-class borrowed types (`&T`). Cannot escape or be stored in first-order data.
+    Borrow(u32),
+}
+
+impl Sort {
+    pub const TYPE0: Self = Self::Val(0, ResourceMode::UNRESTRICTED);
+
+    /// Subsorting partial order `self <: other`:
+    /// - `Prop <: Prop`
+    /// - `Val(u, m1) <: Val(u, m2)` iff `m1 ⊆ m2`
+    /// - `Val(u, _) <: Comp(u)` and `Comp(u) <: Comp(u)`
+    /// - `Borrow(u) <: Borrow(u)`
+    pub const fn is_subsort_of(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Prop, Self::Prop) => true,
+            (Self::Val(u1, m1), Self::Val(u2, m2)) => u1 == u2 && m1.is_subset_of(m2),
+            (Self::Val(u1, _), Self::Comp(u2)) | (Self::Comp(u1), Self::Comp(u2)) => u1 == u2,
+            (Self::Borrow(u1), Self::Borrow(u2)) => u1 == u2,
+            _ => false,
+        }
+    }
+
+    /// Least upper bound in the sort partial order (if comparable).
+    pub const fn join(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Prop, Self::Prop) => Some(Self::Prop),
+            (Self::Val(u1, m1), Self::Val(u2, m2)) if u1 == u2 => Some(Self::Val(u1, m1.join(m2))),
+            (Self::Val(u1, _), Self::Comp(u2))
+            | (Self::Comp(u1), Self::Val(u2, _))
+            | (Self::Comp(u1), Self::Comp(u2))
+                if u1 == u2 =>
+            {
+                Some(Self::Comp(u1))
+            }
+            (Self::Borrow(u1), Self::Borrow(u2)) if u1 == u2 => Some(Self::Borrow(u1)),
+            _ => None,
+        }
+    }
+
+    pub const fn is_prop(self) -> bool {
+        matches!(self, Self::Prop)
+    }
+    pub const fn is_borrow(self) -> bool {
+        matches!(self, Self::Borrow(_))
+    }
+    pub const fn is_comp(self) -> bool {
+        matches!(self, Self::Comp(_))
+    }
+    /// `true` iff types of this sort are first-order and borrow-free (`Prop` or `Val`).
+    pub const fn is_first_order(self) -> bool {
+        matches!(self, Self::Prop | Self::Val(_, _))
+    }
+    /// Resource mode of inhabitants of a type `T : self`.
+    pub const fn mode(self) -> ResourceMode {
+        match self {
+            Self::Val(_, m) => m,
+            Self::Prop | Self::Comp(_) | Self::Borrow(_) => ResourceMode::UNRESTRICTED,
+        }
+    }
+    /// Universe level (`Prop` sits at level 0 for `max` calculations).
+    pub const fn level(self) -> u32 {
+        match self {
+            Self::Prop => 0,
+            Self::Val(u, _) | Self::Comp(u) | Self::Borrow(u) => u,
+        }
+    }
+    /// Sort of the universe term `Term::Sort(self)` itself:
+    /// - `Prop : Val(0, UNRESTRICTED)`
+    /// - `Val(u, _) : Val(u + 1, UNRESTRICTED)`
+    /// - `Comp(u) : Comp(u + 1)`
+    /// - `Borrow(u) : Borrow(u + 1)`
+    pub const fn sort_of_sort(self) -> Option<Self> {
+        match self {
+            Self::Prop => Some(Self::TYPE0),
+            Self::Val(u, _) => match u.checked_add(1) {
+                Some(n) => Some(Self::Val(n, ResourceMode::UNRESTRICTED)),
+                None => None,
+            },
+            Self::Comp(u) => match u.checked_add(1) {
+                Some(n) => Some(Self::Comp(n)),
+                None => None,
+            },
+            Self::Borrow(u) => match u.checked_add(1) {
+                Some(n) => Some(Self::Borrow(n)),
+                None => None,
+            },
+        }
+    }
 }

@@ -18,7 +18,7 @@ use std::fmt;
 
 use glam_hash::SpecHash;
 use glam_kernel::{
-    ArithOp, BuiltinId, CtorDecl, GlobalKey, IntKind, PrimOp, ResourceMode, Term, Usage,
+    ArithOp, BuiltinId, CtorDecl, GlobalKey, IntKind, PrimOp, ResourceMode, Sort, Term, Usage,
 };
 
 use crate::ast::{ObjCtorRef, ObjNamedMatchArm, ObjTerm, SchemaRef, SlotRef};
@@ -805,7 +805,7 @@ impl ElabCtx {
         if let Some(kw) = a.strip_prefix(':') {
             match kw {
                 "_" => return Ok(ObjTerm::Infer),
-                "Prop" => return Ok(ObjTerm::Prop),
+                "Prop" => return Ok(ObjTerm::prop()),
                 "Unit" => return Ok(ObjTerm::UnitTy),
                 "Bool" => return Ok(ObjTerm::BoolTy),
                 "true" => return Ok(ObjTerm::BoolVal(true)),
@@ -854,8 +854,10 @@ impl ElabCtx {
             && let Some(kw) = head.strip_prefix(':')
         {
             match kw {
-                "Type" | "auto" | "unfold" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16"
-                | "i32" | "i64" | "bytes" => return self.elab_kw_literals(head, kw, items),
+                "Type" | "Comp" | "Borrow" | "auto" | "unfold" | "u8" | "u16" | "u32" | "u64"
+                | "i8" | "i16" | "i32" | "i64" | "bytes" => {
+                    return self.elab_kw_literals(head, kw, items);
+                }
                 "pi" | "->" | "lam" | "let" | "let*" | "seq" | "sigma" | "prod" | "pair"
                 | "let-pair" | "rec" => return self.elab_kw_binders(kw, items),
                 "&" | "try-alt" | "borrow" | "speculate" | "bundle" | "if" | "Record"
@@ -883,14 +885,7 @@ impl ElabCtx {
         items: &[Sexpr],
     ) -> Result<ObjTerm, SexprError> {
         match kw {
-            "Type" => {
-                expect_len(":Type", items, 2)?;
-                let raw = parse_u64_expr(&items[1])?;
-                let u = u32::try_from(raw).map_err(|_| {
-                    SexprError::elab(format!("universe level {raw} exceeds u32::MAX"))
-                })?;
-                Ok(ObjTerm::Type(u))
-            }
+            "Type" | "Comp" | "Borrow" => elab_sort_kw(kw, items),
             "auto" => {
                 if items.len() < 2 {
                     return Err(SexprError::elab(
@@ -2315,7 +2310,7 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr, depth: usize) -> Result
             delta.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
                 ClauseKind::Introduce {
-                    contract: ObjTerm::Type(0),
+                    contract: ObjTerm::type_u(0),
                     body: SlotBody::data_schema_with(params, is_opaque, mode, deps),
                 },
             ));
@@ -2331,7 +2326,7 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr, depth: usize) -> Result
             delta.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
                 ClauseKind::Introduce {
-                    contract: ObjTerm::Type(0),
+                    contract: ObjTerm::type_u(0),
                     body: SlotBody::struct_schema_with(is_opaque, mode),
                 },
             ));
@@ -2526,23 +2521,36 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
     let verb = expect_atom(&parts[0], "clause verb")?;
 
     // Transparent type alias sugar:
-    // - `(:alias Name = TypeExpr)`
-    // - `(:alias (Name (~p1 : Ty1) ...) = TypeExpr)`
+    // - `(:alias Name [: Sort] = TypeExpr)`
+    // - `(:alias (Name (~p1 : Ty1) ...) [: Sort] = TypeExpr)`
     if verb == ":alias" {
-        if parts.len() != 4 || !matches!(&parts[2], Sexpr::Atom(a) if a == "=") {
+        let (sort_sexpr, body_sexpr) = if parts.len() == 4
+            && matches!(&parts[2], Sexpr::Atom(a) if a == "=")
+        {
+            (None, &parts[3])
+        } else if parts.len() == 6
+            && matches!(&parts[2], Sexpr::Atom(a) if a == ":")
+            && matches!(&parts[4], Sexpr::Atom(a) if a == "=")
+        {
+            (Some(&parts[3]), &parts[5])
+        } else {
             return Err(SexprError::elab(
-                "`:alias` syntax: `(:alias Name = TypeExpr)` or `(:alias (Name (~p : Ty) ...) = TypeExpr)`",
+                "`:alias` syntax: `(:alias Name [: Sort] = TypeExpr)` or `(:alias (Name (~p : Ty) ...) [: Sort] = TypeExpr)`",
             ));
-        }
+        };
         let mut ctx = ElabCtx::default();
         match &parts[1] {
             Sexpr::Atom(raw_path) => {
                 let path = validate_decl_slot_path(raw_path, true)?;
-                let body_ty = ctx.elab_term(&parts[3])?;
+                let contract = match sort_sexpr {
+                    Some(s) => ctx.elab_term(s)?,
+                    None => ObjTerm::type_u(0),
+                };
+                let body_ty = ctx.elab_term(body_sexpr)?;
                 return Ok(SlotClause::new(
                     path,
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract,
                         body: SlotBody::term(body_ty, ctx.into_read_deps()),
                     },
                 ));
@@ -2580,10 +2588,13 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                 ctx.ast_depth = saved_ast;
                 let extra = binders.len().saturating_sub(1);
                 ctx.ast_depth += extra;
-                let body_res = ctx.elab_term(&parts[3]);
+                let ret_sort_res = match sort_sexpr {
+                    Some(s) => ctx.elab_term(s),
+                    None => Ok(ObjTerm::type_u(0)),
+                };
+                let body_res = ret_sort_res.and_then(|rs| Ok((rs, ctx.elab_term(body_sexpr)?)));
                 ctx.ast_depth -= extra;
-                let mut body = body_res?;
-                let mut contract = ObjTerm::Type(0);
+                let (mut contract, mut body) = body_res?;
                 for (mult, pty) in binders.into_iter().rev() {
                     ctx.pop_local();
                     contract = ObjTerm::pi(mult, pty.clone(), contract);
@@ -2626,7 +2637,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
         sub.clauses.push(SlotClause::new(
             SlotPath(Vec::new()),
             ClauseKind::Introduce {
-                contract: ObjTerm::Type(0),
+                contract: ObjTerm::type_u(0),
                 body: SlotBody::data_schema_with(params, is_opaque, mode, pdeps),
             },
         ));
@@ -2651,7 +2662,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
             sub.clauses.push(SlotClause::new(
                 SlotPath::single(cname),
                 ClauseKind::Introduce {
-                    contract: ObjTerm::Type(0),
+                    contract: ObjTerm::type_u(0),
                     body: SlotBody::ctor_field(fields, fdeps),
                 },
             ));
@@ -2675,7 +2686,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
         sub.clauses.push(SlotClause::new(
             SlotPath(Vec::new()),
             ClauseKind::Introduce {
-                contract: ObjTerm::Type(0),
+                contract: ObjTerm::type_u(0),
                 body: SlotBody::struct_schema_with(is_opaque, mode),
             },
         ));
@@ -2697,7 +2708,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
             sub.clauses.push(SlotClause::new(
                 SlotPath::single(fname),
                 ClauseKind::Introduce {
-                    contract: ObjTerm::Type(0),
+                    contract: ObjTerm::type_u(0),
                     body: SlotBody::struct_field(fty, ctx.into_read_deps()),
                 },
             ));
@@ -2790,7 +2801,7 @@ fn parse_contract_and_body(
         if tag == ":ctor" {
             let (fields, deps) = parse_ctor_field_list(&items[1..])?;
             return Ok((
-                Some(ObjTerm::Type(0)),
+                Some(ObjTerm::type_u(0)),
                 SlotBody::ctor_field(fields, deps),
                 false,
             ));
@@ -2800,7 +2811,7 @@ fn parse_contract_and_body(
             let mut ctx = ElabCtx::default();
             let fty = ctx.elab_term(&items[1])?;
             return Ok((
-                Some(ObjTerm::Type(0)),
+                Some(ObjTerm::type_u(0)),
                 SlotBody::struct_field(fty, ctx.into_read_deps()),
                 false,
             ));
@@ -3095,6 +3106,70 @@ fn sigil_for_usage(u: Usage) -> char {
     }
 }
 
+#[inline(never)]
+fn elab_sort_kw(kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
+    match kw {
+        "Type" => {
+            if items.len() < 2 {
+                return Err(SexprError::elab(
+                    "`:Type` syntax: `(:Type u [:linear] [:unique])`",
+                ));
+            }
+            let raw = parse_u64_expr(&items[1])?;
+            let u = u32::try_from(raw)
+                .map_err(|_| SexprError::elab(format!("universe level {raw} exceeds u32::MAX")))?;
+            let mut mode = ResourceMode::UNRESTRICTED;
+            for m_item in &items[2..] {
+                let a = expect_atom(m_item, ":Type mode modifier")?;
+                match a {
+                    ":linear" if !mode.is_linear() => mode = mode.join(ResourceMode::LINEAR),
+                    ":unique" if !mode.is_unique() => mode = mode.join(ResourceMode::UNIQUE),
+                    _ => {
+                        return Err(SexprError::elab(format!(
+                            "invalid or duplicate `:Type` modifier '{a}' (expected `:linear` / `:unique`)"
+                        )));
+                    }
+                }
+            }
+            Ok(ObjTerm::val_sort(u, mode))
+        }
+        "Comp" => {
+            expect_len(":Comp", items, 2)?;
+            let raw = parse_u64_expr(&items[1])?;
+            let u = u32::try_from(raw)
+                .map_err(|_| SexprError::elab(format!("universe level {raw} exceeds u32::MAX")))?;
+            Ok(ObjTerm::comp_sort(u))
+        }
+        "Borrow" => {
+            expect_len(":Borrow", items, 2)?;
+            let raw = parse_u64_expr(&items[1])?;
+            let u = u32::try_from(raw)
+                .map_err(|_| SexprError::elab(format!("universe level {raw} exceeds u32::MAX")))?;
+            Ok(ObjTerm::borrow_sort(u))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn fmt_sort(s: Sort, out: &mut String) {
+    match s {
+        Sort::Prop => out.push_str(":Prop"),
+        Sort::Val(u, m) => {
+            out.push_str(&format!("(:Type {u}"));
+            if m.is_linear() {
+                out.push_str(" :linear");
+            }
+            if m.is_unique() {
+                out.push_str(" :unique");
+            }
+            out.push(')');
+        }
+        Sort::Comp(u) => out.push_str(&format!("(:Comp {u})")),
+        Sort::Borrow(u) => out.push_str(&format!("(:Borrow {u})")),
+    }
+}
+
 fn fmt_term(
     term: &Term,
     locals: &mut Vec<(String, Option<Term>)>,
@@ -3105,8 +3180,7 @@ fn fmt_term(
     out: &mut String,
 ) {
     match term {
-        Term::Type(u) => out.push_str(&format!("(:Type {u})")),
-        Term::Prop => out.push_str(":Prop"),
+        Term::Sort(s) => fmt_sort(*s, out),
         Term::UnitTy => out.push_str(":Unit"),
         Term::UnitVal => out.push_str("()"),
         Term::BoolTy => out.push_str(":Bool"),

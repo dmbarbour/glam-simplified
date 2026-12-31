@@ -14,13 +14,14 @@ pub mod usage;
 
 pub use check::{
     CtorDecl, Decl, Env, InductiveDecl, KernelError, check, def_eq_with_locals, infer_closed,
-    infer_with_locals, is_copyable_type, is_flat_type, type_resource_mode, whnf,
+    infer_with_locals, is_copyable_type, is_copyable_type_with_locals, is_flat_type,
+    type_resource_mode, whnf,
 };
 pub use prim::{
     ArithOp, IntKind, PrimOp, eval_add_carry, eval_arith_checked, eval_mul_wide, eval_sub_borrow,
 };
 pub use term::{BuiltinId, GlobalKey, MatchArm, Term};
-pub use usage::{ResourceMode, Usage};
+pub use usage::{ResourceMode, Sort, Usage};
 
 #[cfg(test)]
 mod tests {
@@ -28,14 +29,17 @@ mod tests {
 
     fn assembly_env() -> Env {
         let mut env = Env::new();
-        env.insert_opaque(GlobalKey::slot("Cursor"), Term::Type(0));
+        env.insert_opaque(
+            GlobalKey::slot("Cursor"),
+            Term::val_sort(0, ResourceMode::LINEAR),
+        );
         env.insert_opaque(
             GlobalKey::slot("Obligation"),
-            Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
+            Term::arrow(Usage::Zero, Term::prop(), Term::type_u(0)),
         );
         env.insert_opaque(
             GlobalKey::slot("LabelDef"),
-            Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
+            Term::arrow(Usage::Zero, Term::prop(), Term::type_u(0)),
         );
         env.insert_opaque(
             GlobalKey::slot("split"),
@@ -69,7 +73,7 @@ mod tests {
             GlobalKey::slot("discharge"),
             Term::pi(
                 Usage::Zero,
-                Term::Prop,
+                Term::prop(),
                 Term::pi(
                     Usage::One,
                     Term::app(Term::slot("Obligation"), Term::Var(0)),
@@ -77,12 +81,12 @@ mod tests {
                 ),
             ),
         );
-        env.insert_opaque(GlobalKey::slot("P"), Term::Prop);
+        env.insert_opaque(GlobalKey::slot("P"), Term::prop());
         env.insert_opaque(GlobalKey::slot("p1"), Term::slot("P"));
         env.insert_opaque(GlobalKey::slot("p2"), Term::slot("P"));
         env.insert_opaque(
             GlobalKey::slot("F"),
-            Term::arrow(Usage::Zero, Term::slot("P"), Term::Type(0)),
+            Term::arrow(Usage::Zero, Term::slot("P"), Term::type_u(0)),
         );
         env.insert_opaque(
             GlobalKey::slot("mk_f"),
@@ -372,7 +376,7 @@ mod tests {
 
         // `Lazy (U64 -> U64)` MUST be rejected (lazy thunks represent latent data, NOT functions!).
         assert!(matches!(
-            check(&env, &Term::lazy_ty(fn_ty.clone()), &Term::Type(0)),
+            check(&env, &Term::lazy_ty(fn_ty.clone()), &Term::type_u(0)),
             Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
         // `Array 4 (U64 -> U64)` MUST be rejected!
@@ -380,7 +384,7 @@ mod tests {
             check(
                 &env,
                 &Term::array_ty(Term::u64_val(4), fn_ty.clone()),
-                &Term::Type(0)
+                &Term::type_u(0)
             ),
             Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
@@ -389,7 +393,7 @@ mod tests {
             check(
                 &env,
                 &Term::RecordTy(vec![("f".into(), fn_ty.clone())]),
-                &Term::Type(0)
+                &Term::type_u(0)
             ),
             Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
@@ -406,11 +410,11 @@ mod tests {
             Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
         // Meanwhile `Lazy U64` and `Array 4 U64` PASS!
-        check(&env, &Term::lazy_ty(Term::u64_ty()), &Term::Type(0)).expect("Lazy U64 ok");
+        check(&env, &Term::lazy_ty(Term::u64_ty()), &Term::type_u(0)).expect("Lazy U64 ok");
         check(
             &env,
             &Term::array_ty(Term::u64_val(4), Term::u64_ty()),
-            &Term::Type(0),
+            &Term::type_u(0),
         )
         .expect("Array 4 U64 ok");
     }
@@ -1073,7 +1077,7 @@ mod tests {
         );
 
         // AUD-013: Extreme AST indices must return Err, never panic or wrap
-        assert!(infer_closed(&env, &Term::Type(u32::MAX)).is_err());
+        assert!(infer_closed(&env, &Term::type_u(u32::MAX)).is_err());
         assert!(infer_closed(&env, &Term::Var(usize::MAX)).is_err());
         let bad_match_rec = Term::Rec {
             mult: Usage::Many,
@@ -1100,7 +1104,7 @@ mod tests {
         let eq_false = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(false));
         env.register_inductive(
             "Cont",
-            vec![(Usage::Zero, Term::Type(0))],
+            vec![(Usage::Zero, Term::type_u(0))],
             vec![CtorDecl {
                 name: "MkCont".into(),
                 fields: vec![(
@@ -1136,10 +1140,10 @@ mod tests {
         let mut env_alias = Env::new();
         env_alias.insert_transparent(
             GlobalKey::slot("Neg"),
-            Term::arrow(Usage::Zero, Term::Type(0), Term::Type(0)),
+            Term::arrow(Usage::Zero, Term::type_u(0), Term::type_u(0)),
             Term::lam(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::arrow(Usage::Many, Term::Var(0), eq_false),
             ),
         );
@@ -1173,7 +1177,7 @@ mod tests {
                 vec![],
                 vec![CtorDecl {
                     name: "MkBoxU".into(),
-                    fields: vec![(Usage::Many, Term::Type(0))],
+                    fields: vec![(Usage::Many, Term::type_u(0))],
                 }],
             )
             .unwrap();
@@ -1187,7 +1191,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             boxu_sort,
-            Term::Type(1),
+            Term::type_u(1),
             "AUD-003c: inductive containing Type(0) must have sort Type(1), not Type(0)"
         );
 
@@ -1217,7 +1221,7 @@ mod tests {
         env_rose
             .register_inductive(
                 "List",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![
                     CtorDecl {
                         name: "Nil".into(),
@@ -1267,7 +1271,7 @@ mod tests {
         env_dep
             .register_inductive(
                 "Singleton",
-                vec![(Usage::Zero, Term::Type(0)), (Usage::Zero, Term::Var(0))],
+                vec![(Usage::Zero, Term::type_u(0)), (Usage::Zero, Term::Var(0))],
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
@@ -1283,7 +1287,7 @@ mod tests {
         );
         assert_eq!(
             dep_ok,
-            Ok(Term::Type(0)),
+            Ok(Term::type_u(0)),
             "AUD-014: dependent DataTy params must substitute earlier args"
         );
         let dep_bad = infer_closed(
@@ -1372,7 +1376,7 @@ mod tests {
         .unwrap();
         env.register_inductive_with_mode(
             "LinBox",
-            vec![(Usage::Zero, Term::Type(0))],
+            vec![(Usage::Zero, Term::type_u(0))],
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![(Usage::One, Term::Var(0))],
@@ -1495,7 +1499,7 @@ mod tests {
         // AUD-006: Polymorphic sigma_snd_usage must NOT duplicate snd of Σ(ω: U64). A
         let dup_snd = Term::lam(
             Usage::Zero,
-            Term::Type(0),
+            Term::type_u(0),
             Term::lam(
                 Usage::One,
                 Term::sigma(Usage::Many, u64_ty.clone(), Term::Var(0)),
@@ -1568,10 +1572,11 @@ mod tests {
             "AUD-007b: LazyVal must forbid capturing local closure over &T"
         );
 
-        // AUD-008a: Polymorphic Proj on BorrowTy({x: A}) must return BorrowTy(A), not owned A
-        let steal_poly = Term::lam(
+        // AUD-008a: Under stratified sorts, `A : Val(0, UNR)` is guaranteed copyable (safe to project),
+        // while `A : Val(0, LINEAR_UNIQUE)` MUST reject projecting `&{x: A}` as escaping borrow!
+        let steal_poly_sub = Term::lam(
             Usage::Zero,
-            Term::Type(0),
+            Term::val_sort(0, ResourceMode::LINEAR_UNIQUE),
             Term::lam(
                 Usage::Many,
                 Term::borrow_ty(Term::RecordTy(vec![("x".into(), Term::Var(0))])),
@@ -1579,8 +1584,8 @@ mod tests {
             ),
         );
         assert!(
-            infer_closed(&env, &steal_poly).is_err(),
-            "AUD-008a: Proj on &{{x: A}} must yield &A (rejected as escaping borrow return)"
+            infer_closed(&env, &steal_poly_sub).is_err(),
+            "AUD-008a: Proj on &{{x: A}} for substructural A must reject escaping borrow"
         );
 
         // AUD-008b: Monomorphic Proj on &{c: Cursor} must yield &Cursor, not owned Cursor
@@ -1632,10 +1637,12 @@ mod tests {
             "AUD-009a: linear closure capturing UniqBuf in TryAlt must be rejected"
         );
 
-        // AUD-009b: Polymorphic Var(0) captured owned in TryAlt must be rejected
+        // AUD-009b: Polymorphic `1 x : A` with `A : Val(0, LINEAR_UNIQUE)` (or `UNIQUE`)
+        // captured owned in `TryAlt` MUST be rejected (`UniqueCapturedInSpeculation`),
+        // while `A : Val(0, LINEAR)` is statically non-unique and allowed!
         let bad_try_poly = Term::lam(
             Usage::Zero,
-            Term::Type(0),
+            Term::val_sort(0, ResourceMode::LINEAR_UNIQUE),
             Term::lam(
                 Usage::One,
                 Term::Var(0),
@@ -1651,7 +1658,7 @@ mod tests {
         );
         assert!(
             infer_closed(&env, &bad_try_poly).is_err(),
-            "AUD-009b: polymorphic 1 x:A captured in TryAlt must be rejected"
+            "AUD-009b: polymorphic 1 x:A (A : Val(0, LIN_UNIQ)) captured in TryAlt must be rejected"
         );
 
         // AUD-009c: LinBox UniqBuf must inherit UNIQUE and be rejected in TryAlt
@@ -1701,10 +1708,37 @@ mod tests {
             "AUD-009d: 17-deep RecordTy wrapping UniqBuf must not be bindable at Usage::Many"
         );
 
-        // AUD-012: Non-uniform recursive `Weird (0 A:Type 0) = Base (1:A) | Wrap (1:Weird Cursor)`
-        env.register_inductive(
+        // AUD-012: Non-uniform unrestricted `Weird (0 A:Val(0, UNR)) = Base (1:A) | Wrap (1:Weird Cursor)`
+        // is now rejected IMMEDIATELY at `register_inductive` because `Cursor : Val(0, LINEAR) </: Val(0, UNR)`!
+        assert!(
+            env.register_inductive(
+                "Weird",
+                vec![(Usage::Zero, Term::type_u(0))],
+                vec![
+                    CtorDecl {
+                        name: "Base".into(),
+                        fields: vec![(Usage::One, Term::Var(0))],
+                    },
+                    CtorDecl {
+                        name: "Wrap".into(),
+                        fields: vec![(
+                            Usage::One,
+                            Term::DataTy {
+                                name: "Weird".into(),
+                                args: vec![cursor_ty.clone()],
+                            },
+                        )],
+                    },
+                ],
+            )
+            .is_err(),
+            "AUD-012: unrestricted Weird passing linear Cursor MUST be rejected at registration"
+        );
+        // And if Weird is declared `:linear` with `A : Val(0, LINEAR)`, `Weird U64` has sort `Val(0, LINEAR)`
+        // and STILL rejects binding at `Usage::Many`!
+        env.register_inductive_with_mode(
             "Weird",
-            vec![(Usage::Zero, Term::Type(0))],
+            vec![(Usage::Zero, Term::val_sort(0, ResourceMode::LINEAR))],
             vec![
                 CtorDecl {
                     name: "Base".into(),
@@ -1721,6 +1755,7 @@ mod tests {
                     )],
                 },
             ],
+            ResourceMode::LINEAR,
         )
         .unwrap();
         let weird_u64 = Term::DataTy {
@@ -1762,7 +1797,7 @@ mod tests {
 
         env.register_inductive(
             "OneBox",
-            vec![(Usage::Zero, Term::Type(0))],
+            vec![(Usage::Zero, Term::type_u(0))],
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![(Usage::Many, Term::Var(0))],
@@ -1787,7 +1822,7 @@ mod tests {
         // AUD-010a: Polymorphic closure smuggling via App(_, U64 -> U64) into RecordVal
         let mk_rec = Term::lam(
             Usage::Zero,
-            Term::Type(0),
+            Term::type_u(0),
             Term::lam(
                 Usage::Many,
                 Term::Var(0),
@@ -1823,24 +1858,30 @@ mod tests {
         );
 
         // AUD-010c: `U64 -> Prop` has sort Type(0), NOT Prop; must be rejected in RecordTy
-        let pred_fn_ty = Term::arrow(Usage::Many, u64_ty.clone(), Term::Prop);
+        let pred_fn_ty = Term::arrow(Usage::Many, u64_ty.clone(), Term::prop());
         let bad_pred_rec = Term::RecordTy(vec![("p".into(), pred_fn_ty)]);
         assert!(
             infer_closed(&env, &bad_pred_rec).is_err(),
             "AUD-010c: U64 -> Prop is a Type(0) function, not a Prop, and forbidden in RecordTy"
         );
 
-        // AUD-010d: Existential `Σ(0 A : Type 0). A` must reject packing U64 -> U64 or BorrowTy
-        let exist_ty = Term::sigma(Usage::Zero, Term::Type(0), Term::Var(0));
-        let bad_exist_fn = Term::pair(Usage::Zero, fn_ty.clone(), id_u64, exist_ty.clone());
+        // AUD-010d: Existential `Σ(0 A : Val(0, UNR)). A` rejects packing `U64 -> U64` (`Comp(0)`),
+        // while `Σ(0 A : Val(0, LINEAR_UNIQUE)). A` has sort `Val(1, LINEAR_UNIQUE)` and rejects `Usage::Many`!
+        let exist_ty = Term::sigma(Usage::Zero, Term::type_u(0), Term::Var(0));
+        let bad_exist_fn = Term::pair(Usage::Zero, fn_ty.clone(), id_u64, exist_ty);
         assert!(
             infer_closed(&env, &bad_exist_fn).is_err(),
             "AUD-010d: Existential Sigma must reject packing runtime function U64 -> U64"
         );
-        let bad_exist_many = Term::lam(Usage::Many, exist_ty, Term::UnitVal);
+        let exist_sub = Term::sigma(
+            Usage::Zero,
+            Term::val_sort(0, ResourceMode::LINEAR_UNIQUE),
+            Term::Var(0),
+        );
+        let bad_exist_many = Term::lam(Usage::Many, exist_sub, Term::UnitVal);
         assert!(
             infer_closed(&env, &bad_exist_many).is_err(),
-            "AUD-010d: Existential Sigma(0 A:Type 0). A must fail-closed against Usage::Many"
+            "AUD-010d: Existential Sigma(0 A:Val(0, LIN_UNIQ)). A must reject Usage::Many"
         );
         let _ = uniq_ty;
 
@@ -2030,9 +2071,9 @@ mod tests {
         env.register_inductive(
             "Triple",
             vec![
-                (Usage::Zero, Term::Type(0)),
-                (Usage::Zero, Term::Type(0)),
-                (Usage::Zero, Term::Type(0)),
+                (Usage::Zero, Term::type_u(0)),
+                (Usage::Zero, Term::type_u(0)),
+                (Usage::Zero, Term::type_u(0)),
             ],
             vec![CtorDecl {
                 name: "MkTriple".into(),
@@ -2086,7 +2127,7 @@ mod tests {
             check(&env, &bad_match, &u8_ty).is_err(),
             "Track 4.7: 3-param Match returning 1st field (U64) as U8 must be rejected"
         );
-        assert!(check(&env, &triple_ty, &Term::Type(0)).is_ok());
+        assert!(check(&env, &triple_ty, &Term::type_u(0)).is_ok());
 
         // 5. def_eq fails closed (`false`), never equates distinct functions!
         let f_distinct = Term::lam(
@@ -2130,10 +2171,10 @@ mod tests {
             env.register_inductive_with_mode(
                 "Swap",
                 vec![
-                    (Usage::Zero, Term::Type(0)),
-                    (Usage::Zero, Term::Type(0)),
-                    (Usage::Zero, Term::Type(0)),
-                    (Usage::Zero, Term::Type(0)),
+                    (Usage::Zero, Term::type_u(0)),
+                    (Usage::Zero, Term::type_u(0)),
+                    (Usage::Zero, Term::type_u(0)),
+                    (Usage::Zero, Term::type_u(0)),
                 ],
                 vec![
                     CtorDecl {
@@ -2151,7 +2192,7 @@ mod tests {
                                 Usage::One,
                                 Term::sigma(
                                     Usage::Zero,
-                                    Term::Type(0),
+                                    Term::type_u(0),
                                     Term::DataTy {
                                         name: "Swap".into(),
                                         args: vec![
@@ -2212,7 +2253,7 @@ mod tests {
             // (a) 2-type mutual group rotating 5 params takes > g_len + 1 iterations!
             let mut env = Env::new();
             env.register_inductive("Empty", vec![], vec![]).unwrap();
-            let ten_params = vec![(Usage::Zero, Term::Type(0)); 10];
+            let ten_params = vec![(Usage::Zero, Term::type_u(0)); 10];
             let a_spec: crate::check::InductiveSpec = (
                 "A".into(),
                 ten_params.clone(),
@@ -2308,7 +2349,7 @@ mod tests {
                 ),
                 (
                     "BoxB".into(),
-                    vec![(Usage::Zero, Term::Type(0))],
+                    vec![(Usage::Zero, Term::type_u(0))],
                     vec![CtorDecl {
                         name: "MkB".into(),
                         fields: vec![(Usage::Many, Term::Var(0))],
@@ -2402,7 +2443,10 @@ mod tests {
                 type_args: vec![],
                 fields: vec![],
             };
-            env.insert_opaque(GlobalKey::slot("Cursor"), Term::Type(0));
+            env.insert_opaque(
+                GlobalKey::slot("Cursor"),
+                Term::val_sort(0, ResourceMode::LINEAR),
+            );
             let cursor_ty = Term::slot("Cursor");
             env.insert_opaque(
                 GlobalKey::slot("mk_cursor"),
@@ -2432,7 +2476,7 @@ mod tests {
             // R2-S1-04 (1): Polymorphic Let duplicating UniqTok
             let dup_poly = Term::lam(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::lam(
                     Usage::Many,
                     Term::arrow(Usage::Many, Term::UnitTy, Term::Var(0)),
@@ -2462,7 +2506,7 @@ mod tests {
                     Usage::Many,
                     uniq_ty.clone(),
                     mk_uniq.clone(),
-                    Term::sigma(Usage::Many, Term::Type(0), Term::Var(0)),
+                    Term::sigma(Usage::Many, Term::type_u(0), Term::Var(0)),
                 ),
                 Term::RecordVal(vec![("a".into(), Term::Var(0)), ("b".into(), Term::Var(0))]),
             );
@@ -2507,7 +2551,7 @@ mod tests {
             let let_closure = Term::app(
                 Term::let_in(
                     Usage::Zero,
-                    Term::Type(0),
+                    Term::type_u(0),
                     Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
                     Term::lam(
                         Usage::Many,
@@ -2523,7 +2567,7 @@ mod tests {
             );
             let let_borrow_id = Term::let_in(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::borrow_ty(uniq_ty.clone()),
                 Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
             );
@@ -2537,7 +2581,7 @@ mod tests {
                 Usage::Many,
                 Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
                 Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)),
-                Term::sigma(Usage::Many, Term::Type(0), Term::Var(0)),
+                Term::sigma(Usage::Many, Term::type_u(0), Term::Var(0)),
             );
             assert!(
                 infer_closed(&env, &pair_closure).is_err(),
@@ -2548,7 +2592,7 @@ mod tests {
             let hk_bor = Term::app(
                 Term::lam(
                     Usage::Zero,
-                    Term::arrow(Usage::Many, Term::BoolTy, Term::Type(0)),
+                    Term::arrow(Usage::Many, Term::BoolTy, Term::type_u(0)),
                     Term::lam(
                         Usage::Many,
                         Term::app(Term::Var(0), Term::BoolVal(true)),
@@ -2565,7 +2609,7 @@ mod tests {
             // R2-S1-06: Nested DataTy validation (Outer -> Maybe (U64 -> U64) & OuterLin -> Maybe UniqTok)
             env.register_inductive(
                 "Maybe",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![
                     CtorDecl {
                         name: "None".into(),
@@ -2580,7 +2624,7 @@ mod tests {
             .unwrap();
             env.register_inductive(
                 "Outer",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![
                     CtorDecl {
                         name: "Empty".into(),
@@ -2601,7 +2645,7 @@ mod tests {
             .unwrap();
             env.register_inductive_with_mode(
                 "OuterLin",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![
                     CtorDecl {
                         name: "Empty".into(),
@@ -2682,7 +2726,7 @@ mod tests {
             let mut cyc_env = Env::new();
             cyc_env.insert_transparent(
                 GlobalKey::slot("LoopLazy"),
-                Term::Type(0),
+                Term::val_sort(0, ResourceMode::LINEAR),
                 Term::lazy_ty(Term::slot("LoopLazy")),
             );
             assert!(
@@ -2691,7 +2735,7 @@ mod tests {
                     &Term::RecordTy(vec![("x".into(), Term::slot("LoopLazy"))])
                 )
                 .is_err(),
-                "R2-S1-Low2: cyclic LoopLazy must fail closed cleanly without stack overflow"
+                "R2-S1-Low2: cyclic LoopLazy with WHNF sort refinement must fail closed cleanly without stack overflow"
             );
         }
 
@@ -2703,18 +2747,18 @@ mod tests {
             let mut env = Env::new();
             env.register_inductive(
                 "PBox",
-                vec![(Usage::Zero, Term::Prop)],
+                vec![(Usage::Zero, Term::prop())],
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
                 }],
             )
             .unwrap();
-            env.insert_opaque(GlobalKey::slot("P"), Term::Prop);
+            env.insert_opaque(GlobalKey::slot("P"), Term::prop());
             env.insert_opaque(GlobalKey::slot("p1"), Term::slot("P"));
             env.insert_opaque(
                 GlobalKey::slot("F"),
-                Term::arrow(Usage::Many, Term::slot("P"), Term::Type(0)),
+                Term::arrow(Usage::Many, Term::slot("P"), Term::type_u(0)),
             );
             let pbox_p = Term::DataTy {
                 name: "PBox".into(),
@@ -2722,7 +2766,7 @@ mod tests {
             };
             let m1 = Term::Match {
                 scrutinee: Term::Var(0).into(),
-                ret_ty: Term::Type(0).into(),
+                ret_ty: Term::type_u(0).into(),
                 arms: vec![MatchArm {
                     ctor_idx: 0,
                     field_count: 1,
@@ -2731,7 +2775,7 @@ mod tests {
             };
             let m2 = Term::Match {
                 scrutinee: Term::Var(0).into(),
-                ret_ty: Term::Type(0).into(),
+                ret_ty: Term::type_u(0).into(),
                 arms: vec![MatchArm {
                     ctor_idx: 0,
                     field_count: 1,
@@ -2801,7 +2845,7 @@ mod tests {
     #[test]
     fn audit_r3_s1_ctx_leak_poscheck_typelevel_sigma_fuel_and_params() {
         let u64_ty = Term::u64_ty();
-        let false_ty = Term::pi(Usage::Zero, Term::Prop, Term::Var(0));
+        let false_ty = Term::pi(Usage::Zero, Term::prop(), Term::Var(0));
 
         // ------------------------------------------------------------------
         // R3-S1-01: `push_match_arm_fields` ctx leak + swallowed `infer` in `def_eq`
@@ -2811,7 +2855,7 @@ mod tests {
             let mut env = Env::new();
             env.register_inductive_with_mode(
                 "Evil",
-                vec![(Usage::Zero, Term::Prop), (Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::prop()), (Usage::Zero, Term::type_u(0))],
                 vec![
                     CtorDecl {
                         name: "Mk0".into(),
@@ -2910,7 +2954,7 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
-            let sig_ty = Term::sigma(Usage::Zero, Term::Type(0), Term::UnitTy);
+            let sig_ty = Term::sigma(Usage::Zero, Term::type_u(0), Term::UnitTy);
             let bad_true = Term::DataTy {
                 name: "Bad".into(),
                 args: vec![Term::BoolVal(true)],
@@ -2943,7 +2987,7 @@ mod tests {
                 vec![],
                 vec![CtorDecl {
                     name: "MkBox".into(),
-                    fields: vec![(Usage::Zero, Term::Type(0))],
+                    fields: vec![(Usage::Zero, Term::type_u(0))],
                 }],
             )
             .unwrap();
@@ -2960,7 +3004,7 @@ mod tests {
                         Usage::Zero,
                         Term::Match {
                             scrutinee: Term::Var(0).into(),
-                            ret_ty: Term::Prop.into(),
+                            ret_ty: Term::prop().into(),
                             arms: vec![MatchArm {
                                 ctor_idx: 0,
                                 field_count: 1,
@@ -2996,7 +3040,7 @@ mod tests {
                 name: "Uniq".into(),
                 args: vec![],
             };
-            let pair_sig = Term::sigma(Usage::Many, Term::UnitTy, Term::Type(0));
+            let pair_sig = Term::sigma(Usage::Many, Term::UnitTy, Term::type_u(0));
             let p_uniq = Term::pair(Usage::Many, Term::UnitVal, uniq_ty.clone(), pair_sig);
             let t_uniq = Term::let_pair(
                 Term::If {
@@ -3008,7 +3052,7 @@ mod tests {
             );
             let dup_from_prod = Term::lam(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::lam(
                     Usage::Many,
                     Term::arrow(Usage::Many, Term::UnitTy, Term::Var(1)),
@@ -3047,7 +3091,7 @@ mod tests {
             );
 
             // R3-S1-03b: BorrowTy(Uniq) UAF via `Hold (Pair(Many, UnitVal, BorrowTy(Uniq), ...))`!
-            let pair_sig2 = Term::sigma(Usage::Many, Term::UnitTy, Term::Type(0));
+            let pair_sig2 = Term::sigma(Usage::Many, Term::UnitTy, Term::type_u(0));
             env.register_inductive_with_mode(
                 "Hold",
                 vec![(Usage::Many, pair_sig2.clone())],
@@ -3074,7 +3118,7 @@ mod tests {
             );
             let wrap_p = Term::lam(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::lam(
                     Usage::One,
                     Term::Var(0),
@@ -3166,7 +3210,7 @@ mod tests {
                 vec![],
                 vec![CtorDecl {
                     name: "MkBox".into(),
-                    fields: vec![(Usage::Zero, Term::Type(0))],
+                    fields: vec![(Usage::Zero, Term::type_u(0))],
                 }],
             )
             .unwrap();
@@ -3182,7 +3226,7 @@ mod tests {
                     fields: vec![uniq_ty.clone()],
                 }
                 .into(),
-                ret_ty: Term::Type(0).into(),
+                ret_ty: Term::type_u(0).into(),
                 arms: vec![MatchArm {
                     ctor_idx: 0,
                     field_count: 1,
@@ -3209,7 +3253,7 @@ mod tests {
             // Via `PairBox (A : Type 0) : LINEAR = MkPairBox (One, Sigma(Many, A, UnitTy))`!
             env.register_inductive_with_mode(
                 "PairBox",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkPairBox".into(),
                     fields: vec![(
@@ -3253,7 +3297,7 @@ mod tests {
                     vec![(
                         Usage::Zero,
                         Term::eq(
-                            Term::Type(0),
+                            Term::type_u(0),
                             Term::DataTy {
                                 name: "B".into(),
                                 args: vec![],
@@ -3272,7 +3316,7 @@ mod tests {
                     vec![],
                     vec![CtorDecl {
                         name: "MkB".into(),
-                        fields: vec![(Usage::Zero, Term::Type(0))],
+                        fields: vec![(Usage::Zero, Term::type_u(0))],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -3370,16 +3414,16 @@ mod tests {
             );
 
             // 28 nested Lets doubling AST via `body_ty.subst_top(val)` must return ReductionFuelExhausted, never OOM!
-            let mut oom_let = Term::refl(Term::Type(0), Term::Var(0));
+            let mut oom_let = Term::refl(Term::type_u(0), Term::Var(0));
             for _ in 0..28 {
                 oom_let = Term::let_in(
                     Usage::Zero,
-                    Term::Type(0),
+                    Term::type_u(0),
                     Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
                     oom_let,
                 );
             }
-            oom_let = Term::let_in(Usage::Zero, Term::Type(0), Term::UnitTy, oom_let);
+            oom_let = Term::let_in(Usage::Zero, Term::type_u(0), Term::UnitTy, oom_let);
             assert!(
                 matches!(
                     infer_closed(&env, &oom_let),
@@ -3520,10 +3564,10 @@ mod tests {
             let wrap = Term::Rec {
                 mult: Usage::Many,
                 arg_ty: nat_ty.clone().into(),
-                ret_ty: Term::Type(0).into(),
+                ret_ty: Term::type_u(0).into(),
                 body: Term::Match {
                     scrutinee: Term::Var(0).into(),
-                    ret_ty: Term::Type(0).into(),
+                    ret_ty: Term::type_u(0).into(),
                     arms: vec![
                         MatchArm {
                             ctor_idx: 0,
@@ -3545,7 +3589,7 @@ mod tests {
             };
             let dup_from_prod = Term::lam(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::lam(
                     Usage::One,
                     Term::arrow(Usage::Many, Term::UnitTy, Term::Var(0)),
@@ -3620,15 +3664,16 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R4-S1-04: Non-uniform polymorphic recursion `Grow16` MUST return
-        //           `ReductionFuelExhausted` cleanly instead of OOM!
+        // R4-S1-04: Non-uniform polymorphic recursion `Grow16` MUST check in O(1)
+        //           without exponential unrolling/OOM (and remain non-flat), while
+        //           negative nested `GrowBad` is rejected by positivity & sorts!
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
             let rec16 = Term::RecordTy((0..16).map(|i| (format!("f{i}"), Term::Var(0))).collect());
-            let res = env.register_inductive(
+            env.register_inductive(
                 "Grow16",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkGrow".into(),
                     fields: vec![(
@@ -3639,10 +3684,32 @@ mod tests {
                         },
                     )],
                 }],
+            )
+            .expect("R4-S1-04a: strictly-positive nested Grow16 checks in O(1) without OOM");
+            assert!(!is_flat_type(
+                &env,
+                &Term::DataTy {
+                    name: "Grow16".into(),
+                    args: vec![Term::u64_ty()],
+                }
+            ));
+            let neg_res = env.register_inductive(
+                "GrowBad",
+                vec![(Usage::Zero, Term::type_u(0))],
+                vec![CtorDecl {
+                    name: "MkBad".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::DataTy {
+                            name: "GrowBad".into(),
+                            args: vec![Term::arrow(Usage::Many, Term::Var(0), Term::u64_ty())],
+                        },
+                    )],
+                }],
             );
             assert!(
-                res.is_err(),
-                "R4-S1-04: non-uniform Grow16 must fail closed without OOM"
+                neg_res.is_err(),
+                "R4-S1-04b: negative nested GrowBad must be rejected"
             );
         }
 
@@ -3801,16 +3868,16 @@ mod tests {
         // ------------------------------------------------------------------
         {
             // (a) Closed `body_ty`: unwinds in O(N) fast!
-            let mut closed_t = Term::refl(Term::Type(0), Term::Var(0));
+            let mut closed_t = Term::refl(Term::type_u(0), Term::Var(0));
             for _ in 0..13 {
                 closed_t = Term::let_in(
                     Usage::Zero,
-                    Term::Type(0),
+                    Term::type_u(0),
                     Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
                     closed_t,
                 );
             }
-            closed_t = Term::let_in(Usage::Zero, Term::Type(0), Term::UnitTy, closed_t);
+            closed_t = Term::let_in(Usage::Zero, Term::type_u(0), Term::UnitTy, closed_t);
             for _ in 0..2_000 {
                 closed_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, closed_t);
             }
@@ -3821,21 +3888,21 @@ mod tests {
 
             // (b) Open `body_ty` (references an outer lambda binder `Var(2014)`):
             //     must charge `INFER_STEPS` and hit `ReductionFuelExhausted` quickly!
-            let mut open_t = Term::refl(Term::Type(0), Term::Var(0));
+            let mut open_t = Term::refl(Term::type_u(0), Term::Var(0));
             for _ in 0..13 {
                 open_t = Term::let_in(
                     Usage::Zero,
-                    Term::Type(0),
+                    Term::type_u(0),
                     Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
                     open_t,
                 );
             }
             // Bind `T0 = Var(2000)` (outer lambda param) so `body_ty` stays open through all 2,000 outer Lets!
-            open_t = Term::let_in(Usage::Zero, Term::Type(0), Term::Var(2000), open_t);
+            open_t = Term::let_in(Usage::Zero, Term::type_u(0), Term::Var(2000), open_t);
             for _ in 0..2_000 {
                 open_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, open_t);
             }
-            let wrapped = Term::lam(Usage::Zero, Term::Type(0), open_t);
+            let wrapped = Term::lam(Usage::Zero, Term::type_u(0), open_t);
             let res = infer_closed(&Env::new(), &wrapped);
             assert!(
                 matches!(res, Err(KernelError::ReductionFuelExhausted)),
@@ -4165,7 +4232,7 @@ mod tests {
             let bad_prop_bor_app = Term::app(
                 Term::lam(
                     Usage::Zero,
-                    Term::Prop,
+                    Term::prop(),
                     Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
                 ),
                 Term::borrow_ty(eq_tt),
@@ -4677,7 +4744,7 @@ mod tests {
                 "p".into(),
                 Term::array_ty(Term::u64_val(1), prop_fn_ty),
             )]);
-            let s4 = Term::sigma(Usage::Zero, Term::Prop, Term::Var(0));
+            let s4 = Term::sigma(Usage::Zero, Term::prop(), Term::Var(0));
             for (lbl, bad) in [("Sigma", s1), ("LazyTy", s2), ("ArrayTy", s3), ("Var", s4)] {
                 assert!(
                     infer_closed(&env, &Term::flat_proof(bad)).is_err(),
@@ -4750,8 +4817,8 @@ mod tests {
                 );
             }
             slow = Term::let_in(Usage::Many, Term::BytesTy, Term::BytesVal(vec![0u8]), slow);
-            check(&senv, &slow, &Term::Type(0)).expect("slow alias itself checks cleanly");
-            senv.insert_transparent(GlobalKey::slot("slow"), Term::Type(0), slow);
+            check(&senv, &slow, &Term::type_u(0)).expect("slow alias itself checks cleanly");
+            senv.insert_transparent(GlobalKey::slot("slow"), Term::type_u(0), slow);
 
             let mut chain = Term::UnitVal;
             for _ in 0..200 {
@@ -4810,10 +4877,10 @@ mod tests {
             let t_c = Term::app(
                 Term::lam(
                     Usage::Zero,
-                    Term::pi(Usage::Zero, Term::Type(0), Term::Prop),
+                    Term::pi(Usage::Zero, Term::type_u(0), Term::prop()),
                     Term::UnitVal,
                 ),
-                Term::lam(Usage::Zero, Term::Type(0), sig_prop),
+                Term::lam(Usage::Zero, Term::type_u(0), sig_prop),
             );
             assert!(
                 infer_closed(&env, &t_c).is_err(),
@@ -4861,12 +4928,12 @@ mod tests {
             );
 
             let mut fenv = Env::new();
-            fenv.insert_transparent(GlobalKey::slot("G31"), Term::Type(0), Term::UnitTy);
+            fenv.insert_transparent(GlobalKey::slot("G31"), Term::type_u(0), Term::UnitTy);
             for i in (0..31).rev() {
                 let next = Term::slot(format!("G{}", i + 1));
                 fenv.insert_transparent(
                     GlobalKey::slot(format!("G{i}")),
-                    Term::Type(0),
+                    Term::type_u(0),
                     Term::sigma(Usage::Many, next.clone(), next),
                 );
             }
@@ -4926,7 +4993,7 @@ mod tests {
                 vec![],
                 vec![CtorDecl {
                     name: "MkBox".into(),
-                    fields: vec![(Usage::Zero, Term::Type(0))],
+                    fields: vec![(Usage::Zero, Term::type_u(0))],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -4942,7 +5009,7 @@ mod tests {
                     type_args: vec![],
                     fields: vec![uniq_ty],
                 }),
-                ret_ty: Box::new(Term::RecordTy(vec![("t".into(), Term::Type(0))])),
+                ret_ty: Box::new(Term::RecordTy(vec![("t".into(), Term::type_u(0))])),
                 arms: vec![MatchArm {
                     ctor_idx: 0,
                     field_count: 1,
@@ -5092,7 +5159,7 @@ mod tests {
             let bad_rec = Term::Rec {
                 mult: Usage::Many,
                 arg_ty: nat_ty.clone().into(),
-                ret_ty: Term::Prop.into(),
+                ret_ty: Term::prop().into(),
                 body: Term::borrow_ty(eq_tt.clone()).into(),
             };
             assert!(
@@ -5101,7 +5168,7 @@ mod tests {
             );
             let sr_term = Term::let_in(
                 Usage::Many,
-                Term::arrow(Usage::Many, nat_ty, Term::Prop),
+                Term::arrow(Usage::Many, nat_ty, Term::prop()),
                 bad_rec,
                 Term::RecordVal(vec![("p".into(), Term::app(Term::Var(0), z_ctor))]),
             );
@@ -5139,12 +5206,12 @@ mod tests {
                 };
                 let mut fields = vec![(
                     "p".into(),
-                    Term::eq(Term::Type(0), Term::Var(0), Term::Var(0)),
+                    Term::eq(Term::type_u(0), Term::Var(0), Term::Var(0)),
                 )];
                 for k in 0..10 {
                     fields.push((format!("f{k}"), next.clone()));
                 }
-                let sig = Term::sigma(Usage::Zero, Term::Type(0), Term::RecordTy(fields));
+                let sig = Term::sigma(Usage::Zero, Term::type_u(0), Term::RecordTy(fields));
                 env.register_inductive_with_mode(
                     format!("D{i}"),
                     vec![],
@@ -5238,7 +5305,7 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let env = Env::new();
-            let prop_pi = Term::pi(Usage::Many, Term::Prop, Term::Var(0));
+            let prop_pi = Term::pi(Usage::Many, Term::prop(), Term::Var(0));
             let fn_ty = Term::arrow(Usage::Many, Term::UnitTy, Term::UnitTy);
             let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
 
@@ -5246,8 +5313,8 @@ mod tests {
                 ("Pi(Prop->Var0)", prop_pi.clone()),
                 ("IsFlat(Unit->Unit)", Term::is_flat(fn_ty.clone())),
                 (
-                    "Eq(Type0, Unit->Unit, Unit->Unit)",
-                    Term::eq(Term::Type(0), fn_ty.clone(), fn_ty),
+                    "Eq(Comp0, Unit->Unit, Unit->Unit)",
+                    Term::eq(Term::comp_sort(0), fn_ty.clone(), fn_ty),
                 ),
                 (
                     "Sigma(Zero, prop_pi, eq_tt)",
@@ -5256,7 +5323,7 @@ mod tests {
             ] {
                 let t = Term::let_in(
                     Usage::Zero,
-                    Term::Prop,
+                    Term::prop(),
                     ty_expr,
                     Term::RecordTy(vec![("p".into(), Term::Var(0))]),
                 );
@@ -5284,7 +5351,7 @@ mod tests {
             );
             let bad = Term::let_in(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 t_fn,
                 Term::RecordTy(vec![("f".into(), Term::Var(0))]),
             );
@@ -5297,7 +5364,7 @@ mod tests {
             let t_unit = Term::borrow(Term::UnitVal, Term::UnitVal, Term::UnitTy);
             let good = Term::let_in(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 t_unit,
                 Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
             );
@@ -5321,14 +5388,14 @@ mod tests {
             let t = Term::app(
                 Term::lam(
                     Usage::Zero,
-                    Term::Type(1),
+                    Term::type_u(1),
                     Term::lam(
                         Usage::Many,
                         Term::sigma(Usage::Many, Term::UnitTy, Term::Var(1)),
                         Term::let_pair(Term::Var(0), Term::UnitVal),
                     ),
                 ),
-                Term::Type(0),
+                Term::type_u(0),
             );
             assert!(
                 infer_closed(&env, &t).is_err(),
@@ -5341,7 +5408,8 @@ mod tests {
         // must abort multi-GiB heap-churn DoS rapidly with `ReductionFuelExhausted`!
         // ------------------------------------------------------------------
         {
-            // (a) `TypeWalk::with_visit` 4 MiB `DataTy` arg across 20,000 `RecordTy` fields:
+            // (a) `big_ty : Val(0, UNR)` completes in O(1) without cloning 4 MiB, while
+            //     non-bottom `big_ty_lin : Val(0, LINEAR)` triggers metered WHNF and aborts cleanly!
             let mut env = Env::new();
             env.register_inductive(
                 "BoxB",
@@ -5355,20 +5423,36 @@ mod tests {
             let payload = vec![0u8; 4_194_304];
             env.insert_transparent(
                 GlobalKey::slot("big_ty"),
-                Term::Type(0),
+                Term::type_u(0),
                 Term::DataTy {
                     name: "BoxB".into(),
                     args: vec![Term::BytesVal(payload.clone())],
                 },
             );
-            let fields: Vec<(String, Term)> = (0..2_000)
+            env.insert_transparent(
+                GlobalKey::slot("big_ty_lin"),
+                Term::val_sort(0, ResourceMode::LINEAR),
+                Term::DataTy {
+                    name: "BoxB".into(),
+                    args: vec![Term::BytesVal(payload.clone())],
+                },
+            );
+            let fields_unr: Vec<(String, Term)> = (0..2_000)
                 .map(|i| (format!("f{i}"), Term::slot("big_ty")))
                 .collect();
             let t0 = std::time::Instant::now();
-            let res_a = infer_closed(&env, &Term::RecordTy(fields));
+            assert_eq!(
+                infer_closed(&env, &Term::RecordTy(fields_unr)).unwrap(),
+                Term::type_u(0),
+                "R10-S1-04a: Val(0, UNR) RecordTy checks in O(1) without cloning 4 MiB payload"
+            );
+            let fields_lin: Vec<(String, Term)> = (0..2_000)
+                .map(|i| (format!("f{i}"), Term::slot("big_ty_lin")))
+                .collect();
+            let res_a = infer_closed(&env, &Term::RecordTy(fields_lin));
             assert!(
                 matches!(res_a, Err(KernelError::ReductionFuelExhausted)),
-                "R10-S1-04a: TypeWalk::with_visit must meter large DataTy args, got {res_a:?}"
+                "R10-S1-04a: metered WHNF on large DataTy args must abort cleanly, got {res_a:?}"
             );
             assert!(
                 t0.elapsed().as_millis() < 1_000,
@@ -5414,18 +5498,18 @@ mod tests {
                 .stack_size(2 * 1024 * 1024)
                 .spawn(|| {
                     let mut env = Env::new();
-                    env.insert_opaque(GlobalKey::slot("P"), Term::Prop);
+                    env.insert_opaque(GlobalKey::slot("P"), Term::prop());
                     env.insert_opaque(GlobalKey::slot("p1"), Term::slot("P"));
                     env.insert_opaque(GlobalKey::slot("p2"), Term::slot("P"));
                     env.insert_opaque(
                         GlobalKey::slot("F"),
-                        Term::arrow(Usage::Many, Term::slot("P"), Term::Type(0)),
+                        Term::arrow(Usage::Many, Term::slot("P"), Term::type_u(0)),
                     );
                     for j in (0..=25).rev() {
                         if j == 25 {
                             env.insert_transparent(
                                 GlobalKey::slot("A_25_0"),
-                                Term::Type(0),
+                                Term::type_u(0),
                                 Term::app(
                                     Term::slot("F"),
                                     Term::slot("p1"),
@@ -5433,7 +5517,7 @@ mod tests {
                             );
                             env.insert_transparent(
                                 GlobalKey::slot("B_25_0"),
-                                Term::Type(0),
+                                Term::type_u(0),
                                 Term::app(
                                     Term::slot("F"),
                                     Term::slot("p2"),
@@ -5446,22 +5530,22 @@ mod tests {
                                 Term::app(
                                     Term::lam(
                                         Usage::Zero,
-                                        Term::eq(Term::Type(0), next_a.clone(), next_b),
+                                        Term::eq(Term::type_u(0), next_a.clone(), next_b),
                                         Term::UnitVal,
                                     ),
-                                    Term::refl(Term::Type(0), next_a),
+                                    Term::refl(Term::type_u(0), next_a),
                                 ),
                                 Term::UnitVal,
                                 Term::slot("p1"),
                             );
                             env.insert_transparent(
                                 GlobalKey::slot(format!("A_{j}_0")),
-                                Term::Type(0),
+                                Term::type_u(0),
                                 Term::app(Term::slot("F"), term_a_j),
                             );
                             env.insert_transparent(
                                 GlobalKey::slot(format!("B_{j}_0")),
-                                Term::Type(0),
+                                Term::type_u(0),
                                 Term::app(
                                     Term::slot("F"),
                                     Term::slot("p2"),
@@ -5471,12 +5555,12 @@ mod tests {
                         for k in 1..=85 {
                             env.insert_transparent(
                                 GlobalKey::slot(format!("A_{j}_{k}")),
-                                Term::Type(0),
+                                Term::type_u(0),
                                 Term::lazy_ty(Term::slot(format!("A_{j}_{}", k - 1))),
                             );
                             env.insert_transparent(
                                 GlobalKey::slot(format!("B_{j}_{k}")),
-                                Term::Type(0),
+                                Term::type_u(0),
                                 Term::lazy_ty(Term::slot(format!("B_{j}_{}", k - 1))),
                             );
                         }
@@ -5509,7 +5593,7 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let env = Env::new();
-            let sig_ty = Term::sigma(Usage::Zero, Term::Type(0), Term::UnitTy);
+            let sig_ty = Term::sigma(Usage::Zero, Term::type_u(0), Term::UnitTy);
             let t_ty = Term::let_pair(
                 Term::Var(1),
                 Term::pi(Usage::Many, Term::UnitTy, Term::Var(2)),
@@ -5519,7 +5603,7 @@ mod tests {
                 sig_ty.clone(),
                 Term::lam(
                     Usage::Zero,
-                    Term::Prop,
+                    Term::prop(),
                     Term::lam(
                         Usage::One,
                         t_ty,
@@ -5546,7 +5630,7 @@ mod tests {
             let mut env = Env::new();
             env.register_inductive_with_mode(
                 "BoxP",
-                vec![(Usage::Zero, Term::Prop)],
+                vec![(Usage::Zero, Term::prop())],
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::One, Term::Var(0))],
@@ -5554,13 +5638,13 @@ mod tests {
                 ResourceMode::LINEAR,
             )
             .unwrap();
-            let p_to_p = Term::pi(Usage::Zero, Term::Prop, Term::Prop);
+            let p_to_p = Term::pi(Usage::Zero, Term::prop(), Term::prop());
             let body_fn = Term::lam(
                 Usage::Zero,
                 p_to_p,
                 Term::pi(
                     Usage::Zero,
-                    Term::Prop,
+                    Term::prop(),
                     Term::DataTy {
                         name: "BoxP".into(),
                         args: vec![Term::app(Term::Var(1), Term::Var(0))],
@@ -5569,7 +5653,7 @@ mod tests {
             );
             let arg_fn = Term::lam(
                 Usage::Zero,
-                Term::Prop,
+                Term::prop(),
                 Term::pi(Usage::Many, Term::UnitTy, Term::Var(1)),
             );
             let e = Term::app(body_fn, arg_fn);
@@ -5592,7 +5676,7 @@ mod tests {
             .unwrap();
             env.register_inductive(
                 "UnrBox",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
@@ -5601,7 +5685,7 @@ mod tests {
             .unwrap();
             env.register_inductive_with_mode(
                 "WrapBor",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkW".into(),
                     fields: vec![(
@@ -5693,14 +5777,18 @@ mod tests {
                 "R11-S1-04b: repeated Term::Global clone of 4 MiB type must exhaust metered fuel"
             );
 
-            // Vector C (`type_props` cloning 4 MiB Borrow.target -> must exhaust metered fuel!)
+            // Vector C (non-bottom sort triggering WHNF refinement on 4 MiB Borrow.target -> metered fuel!)
             let mut env2 = Env::new();
             let big_bor = Term::borrow(
                 Term::BytesVal(vec![0u8; 4 * 1024 * 1024]),
                 Term::UnitTy,
                 Term::Var(0),
             );
-            env2.insert_transparent(GlobalKey::slot("big_bor_ty"), Term::Type(0), big_bor);
+            env2.insert_transparent(
+                GlobalKey::slot("big_bor_ty"),
+                Term::val_sort(0, ResourceMode::LINEAR),
+                big_bor,
+            );
             let rec = Term::RecordTy(
                 (0..10)
                     .map(|i| {
@@ -5716,7 +5804,7 @@ mod tests {
                     infer_closed(&env2, &rec),
                     Err(KernelError::ReductionFuelExhausted)
                 ),
-                "R11-S1-04c: repeated type_props Borrow.target clone of 4 MiB must exhaust metered fuel"
+                "R11-S1-04c: repeated WHNF clone of 4 MiB Borrow.target must exhaust metered fuel"
             );
         }
 
@@ -5730,7 +5818,7 @@ mod tests {
                 .stack_size(2 * 1024 * 1024)
                 .spawn(|| {
                     let mut env = Env::new();
-                    let mut pi_tys = vec![Term::Type(0)];
+                    let mut pi_tys = vec![Term::type_u(0)];
                     for k in 1..=28 {
                         pi_tys.push(Term::pi(Usage::Many, Term::UnitTy, pi_tys[k - 1].clone()));
                     }
@@ -5748,23 +5836,20 @@ mod tests {
                         };
                         env.insert_transparent(
                             GlobalKey::slot(format!("L_{j}_0")),
-                            Term::Type(0),
+                            Term::type_u(0),
                             Term::borrow(target_j, Term::UnitVal, Term::UnitTy),
                         );
                         for k in 1..=28 {
                             env.insert_transparent(
                                 GlobalKey::slot(format!("L_{j}_{k}")),
-                                Term::Type(0),
+                                Term::type_u(0),
                                 Term::lazy_ty(Term::slot(format!("L_{j}_{}", k - 1))),
                             );
                         }
                         env.insert_transparent(
                             GlobalKey::slot(format!("C_{j}_0")),
-                            Term::Type(0),
-                            Term::RecordTy(vec![(
-                                "a".into(),
-                                Term::slot(format!("L_{j}_28")),
-                            )]),
+                            Term::type_u(0),
+                            Term::RecordTy(vec![("a".into(), Term::slot(format!("L_{j}_28")))]),
                         );
                         for (k, pty) in pi_tys.iter().enumerate().skip(1) {
                             env.insert_transparent(
@@ -5778,17 +5863,20 @@ mod tests {
                             );
                         }
                     }
-                    let term = Term::let_in(
-                        Usage::Zero,
-                        pi_28,
-                        Term::slot("C_0_28"),
-                        Term::UnitVal,
-                    );
-                    let res = infer_closed(&env, &term);
-                    assert!(
-                        matches!(res, Err(KernelError::ReductionFuelExhausted)),
-                        "R11-S1-05: mutual type_has/check_type_level_term amplification must fail closed via DepthGuard, got {res:?}"
-                    );
+                    let term =
+                        Term::let_in(Usage::Zero, pi_28, Term::slot("C_0_28"), Term::UnitVal);
+                    // Under stratified sorts, the old type_has/check_type_level_term amplification
+                    // completes in O(1) without overflowing; ALSO test a 100-deep LazyTy directly
+                    // against `DepthGuard` on the 2 MiB debug stack!
+                    assert_eq!(infer_closed(&env, &term).unwrap(), Term::UnitTy);
+                    let mut deep_lz = Term::u64_ty();
+                    for _ in 0..100 {
+                        deep_lz = Term::lazy_ty(deep_lz);
+                    }
+                    assert!(matches!(
+                        infer_closed(&env, &deep_lz),
+                        Err(KernelError::ReductionFuelExhausted)
+                    ));
                 })
                 .unwrap();
             h.join().expect(
@@ -5891,7 +5979,7 @@ mod tests {
             // (a) `Term::Proj` on `&{x: T}` with polymorphic `T`:
             let f_proj = Term::lam(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::lam(
                     Usage::Many,
                     Term::borrow_ty(Term::RecordTy(vec![("x".into(), Term::Var(0))])),
@@ -5913,7 +6001,7 @@ mod tests {
             // (b) `Term::Match` on `&Box(T)` with polymorphic `T`:
             env.register_inductive(
                 "Box",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
@@ -5922,7 +6010,7 @@ mod tests {
             .unwrap();
             let f_match = Term::lam(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::lam(
                     Usage::Many,
                     Term::borrow_ty(Term::DataTy {
@@ -5957,7 +6045,10 @@ mod tests {
             }
 
             // (c) Concrete non-copyable & opaque borrowed fields MUST still work cleanly!
-            env.insert_opaque(GlobalKey::slot("Cursor"), Term::Type(0));
+            env.insert_opaque(
+                GlobalKey::slot("Cursor"),
+                Term::val_sort(0, ResourceMode::LINEAR),
+            );
             let ok_cur = Term::lam(
                 Usage::Many,
                 Term::borrow_ty(Term::RecordTy(vec![("c".into(), Term::slot("Cursor"))])),
@@ -5994,7 +6085,7 @@ mod tests {
             .unwrap();
             env.register_inductive(
                 "UnrBox",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
@@ -6006,9 +6097,9 @@ mod tests {
                 vec![
                     (
                         Usage::Zero,
-                        Term::pi(Usage::Zero, Term::Type(0), Term::Type(0)),
+                        Term::pi(Usage::Zero, Term::type_u(0), Term::type_u(0)),
                     ),
-                    (Usage::Zero, Term::Type(0)),
+                    (Usage::Zero, Term::type_u(0)),
                 ],
                 vec![CtorDecl {
                     name: "MkWA".into(),
@@ -6035,13 +6126,13 @@ mod tests {
             let e_app = Term::app(
                 Term::lam(
                     Usage::Zero,
-                    Term::pi(Usage::Zero, Term::Type(0), Term::Type(0)),
+                    Term::pi(Usage::Zero, Term::type_u(0), Term::type_u(0)),
                     Term::DataTy {
                         name: "WrapApp".into(),
                         args: vec![Term::Var(0), lin_tok.clone()],
                     },
                 ),
-                Term::lam(Usage::Zero, Term::Type(0), Term::Var(0)),
+                Term::lam(Usage::Zero, Term::type_u(0), Term::Var(0)),
             );
             assert!(
                 infer_closed(&env, &e_app).is_err(),
@@ -6051,7 +6142,7 @@ mod tests {
             // (b) Direct `Borrow.target` holding `UnrBox(LinTok)`:
             env.register_inductive_with_mode(
                 "WrapBorTarget",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkWB".into(),
                     fields: vec![(
@@ -6084,7 +6175,7 @@ mod tests {
             // (c) `Usage::Zero` field holding `UnrBox(LinTok)`:
             env.register_inductive_with_mode(
                 "WrapZero",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkWZ".into(),
                     fields: vec![(
@@ -6175,13 +6266,13 @@ mod tests {
             // (1a) `Sigma(0, Type 0, (λ~_:Type 0. Unit) Var(0))` vs `Sigma(0, Type 0, Unit)`
             let t1 = Term::sigma(
                 Usage::Zero,
-                Term::Type(0),
+                Term::type_u(0),
                 Term::app(
-                    Term::lam(Usage::Zero, Term::Type(0), Term::UnitTy),
+                    Term::lam(Usage::Zero, Term::type_u(0), Term::UnitTy),
                     Term::Var(0),
                 ),
             );
-            let t2 = Term::sigma(Usage::Zero, Term::Type(0), Term::UnitTy);
+            let t2 = Term::sigma(Usage::Zero, Term::type_u(0), Term::UnitTy);
             assert!(def_eq_with_locals(&env, &[], &t1, &t2).unwrap());
             assert_eq!(
                 is_copyable_type(&env, &t1),
@@ -6281,7 +6372,7 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let env = Env::new();
-            let p_ty = Term::RecordTy(vec![("p".into(), Term::Prop)]);
+            let p_ty = Term::RecordTy(vec![("p".into(), Term::prop())]);
             let p_val = Term::RecordVal(vec![(
                 "p".into(),
                 Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal),
@@ -6317,7 +6408,7 @@ mod tests {
 
             // (2b) Opaque `X : Type(0)` with `x0 : X` in RecordTy/Proj/If/RecordVal:
             let mut env_x = Env::new();
-            env_x.insert_opaque(GlobalKey::slot("X"), Term::Type(0));
+            env_x.insert_opaque(GlobalKey::slot("X"), Term::type_u(0));
             env_x.insert_opaque(GlobalKey::slot("x0"), Term::slot("X"));
             let x_ty = Term::slot("X");
             let x0 = Term::slot("x0");
@@ -6388,7 +6479,7 @@ mod tests {
             .unwrap();
             env.register_inductive_with_mode(
                 "UnrPhantom",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkP".into(),
                     fields: vec![],
@@ -6398,7 +6489,7 @@ mod tests {
             .unwrap();
             env.register_inductive_with_mode(
                 "LinWrap",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![
                     CtorDecl {
                         name: "MkEmpty".into(),
@@ -6461,7 +6552,7 @@ mod tests {
                     else_br: Term::BoolTy.into(),
                 },
             );
-            let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::Type(0));
+            let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::type_u(0));
             let body = Term::lam(
                 Usage::Zero,
                 fn_ty,
@@ -6510,7 +6601,7 @@ mod tests {
                 p_ty.clone(),
                 Term::let_pair(Term::Var(0), Term::UnitTy),
             );
-            let fn_ty = Term::arrow(Usage::Many, p_ty.clone(), Term::Type(0));
+            let fn_ty = Term::arrow(Usage::Many, p_ty.clone(), Term::type_u(0));
             let e = Term::app(
                 Term::lam(
                     Usage::Zero,
@@ -6557,7 +6648,7 @@ mod tests {
             let env = Env::new();
             let r0 = Term::RecordTy(vec![]);
             let r0_val = Term::RecordVal(vec![]);
-            let fn_ty = Term::arrow(Usage::Many, r0.clone(), Term::Type(0));
+            let fn_ty = Term::arrow(Usage::Many, r0.clone(), Term::type_u(0));
 
             let e_reg = Term::lam(
                 Usage::Zero,
@@ -6661,7 +6752,7 @@ mod tests {
             let mut env = Env::new();
             env.insert_opaque(
                 GlobalKey::slot("UnrBox"),
-                Term::arrow(Usage::Zero, Term::Type(0), Term::Type(0)),
+                Term::arrow(Usage::Zero, Term::type_u(0), Term::type_u(0)),
             );
             env.register_inductive_with_mode(
                 "LinTok",
@@ -6675,7 +6766,7 @@ mod tests {
             .unwrap();
             env.register_inductive_with_mode(
                 "LinAppSneak",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkS".into(),
                     fields: vec![(Usage::One, Term::app(Term::slot("UnrBox"), Term::Var(0)))],
@@ -6683,11 +6774,11 @@ mod tests {
                 ResourceMode::LINEAR,
             )
             .unwrap();
-            let rec_ty = Term::RecordTy(vec![("t".into(), Term::Type(0))]);
+            let rec_ty = Term::RecordTy(vec![("t".into(), Term::type_u(0))]);
             let rec_a = Term::RecordVal(vec![("t".into(), Term::Var(0))]);
             env.register_inductive_with_mode(
                 "LinRecSneak",
-                vec![(Usage::Zero, Term::Type(0))],
+                vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkS".into(),
                     fields: vec![(Usage::Zero, Term::eq(rec_ty, rec_a.clone(), rec_a))],
@@ -6722,5 +6813,220 @@ mod tests {
                 "R14-S1-04b: LinRecSneak(LinTok) sneaking RecordVal(t=LinTok) MUST be rejected"
             );
         }
+    }
+
+    #[test]
+    fn stratified_sorts_subsorting_soundness_and_subject_reduction() {
+        let mut env = Env::new();
+        env.register_inductive_with_mode(
+            "LinTok",
+            vec![],
+            vec![CtorDecl {
+                name: "MkL".into(),
+                fields: vec![],
+            }],
+            ResourceMode::LINEAR,
+        )
+        .unwrap();
+        env.register_inductive_with_mode(
+            "UniqBuf",
+            vec![],
+            vec![CtorDecl {
+                name: "MkU".into(),
+                fields: vec![],
+            }],
+            ResourceMode::UNIQUE,
+        )
+        .unwrap();
+        let lin_ty = Term::DataTy {
+            name: "LinTok".into(),
+            args: vec![],
+        };
+        let uniq_ty = Term::DataTy {
+            name: "UniqBuf".into(),
+            args: vec![],
+        };
+
+        // 1. Exact sort inference across all 4 stratified sort families:
+        assert_eq!(
+            infer_closed(&env, &Term::u64_ty()).unwrap(),
+            Term::val_sort(0, ResourceMode::UNRESTRICTED)
+        );
+        assert_eq!(
+            infer_closed(&env, &lin_ty).unwrap(),
+            Term::val_sort(0, ResourceMode::LINEAR)
+        );
+        assert_eq!(
+            infer_closed(&env, &uniq_ty).unwrap(),
+            Term::val_sort(0, ResourceMode::UNIQUE)
+        );
+        assert_eq!(
+            infer_closed(
+                &env,
+                &Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty())
+            )
+            .unwrap(),
+            Term::comp_sort(0)
+        );
+        assert_eq!(
+            infer_closed(&env, &Term::borrow_ty(uniq_ty.clone())).unwrap(),
+            Term::borrow_sort(0)
+        );
+        // Sort of sorts preserves stratification (`Comp(u): Comp(u+1)`, `Borrow(u): Borrow(u+1)`):
+        assert_eq!(
+            infer_closed(&env, &Term::comp_sort(0)).unwrap(),
+            Term::comp_sort(1)
+        );
+        assert_eq!(
+            infer_closed(&env, &Term::borrow_sort(0)).unwrap(),
+            Term::borrow_sort(1)
+        );
+
+        // 2. Borrow universe CANNOT be equated or stored in data:
+        assert!(
+            infer_closed(
+                &env,
+                &Term::eq(
+                    Term::borrow_sort(0),
+                    Term::borrow_ty(Term::u64_ty()),
+                    Term::borrow_ty(Term::u64_ty())
+                )
+            )
+            .is_err(),
+            "Eq at Borrow(0) must be rejected"
+        );
+        assert!(
+            infer_closed(
+                &env,
+                &Term::RecordTy(vec![("c".into(), Term::comp_sort(0))])
+            )
+            .is_err(),
+            "RecordTy storing Comp(0) must be rejected"
+        );
+        assert!(
+            infer_closed(
+                &env,
+                &Term::RecordTy(vec![("b".into(), Term::borrow_sort(0))])
+            )
+            .is_err(),
+            "RecordTy storing Borrow(0) must be rejected"
+        );
+
+        // 3. Sort lattice join on `If`: `LinTok` join `UniqBuf` == `Val(0, LINEAR_UNIQUE)`,
+        //    and `U64` join `(U64 -> U64)` == `Comp(0)`, while `U64` join `&U64` fails!
+        let if_lin_uniq = Term::lam(
+            Usage::Many,
+            Term::BoolTy,
+            Term::If {
+                cond: Term::Var(0).into(),
+                then_br: lin_ty.clone().into(),
+                else_br: uniq_ty.clone().into(),
+            },
+        );
+        assert_eq!(
+            infer_closed(&env, &if_lin_uniq).unwrap(),
+            Term::arrow(
+                Usage::Many,
+                Term::BoolTy,
+                Term::val_sort(0, ResourceMode::LINEAR_UNIQUE)
+            )
+        );
+        let if_val_comp = Term::lam(
+            Usage::Many,
+            Term::BoolTy,
+            Term::If {
+                cond: Term::Var(0).into(),
+                then_br: Term::u64_ty().into(),
+                else_br: Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty()).into(),
+            },
+        );
+        assert_eq!(
+            infer_closed(&env, &if_val_comp).unwrap(),
+            Term::arrow(Usage::Many, Term::BoolTy, Term::comp_sort(0))
+        );
+        let bad_if_bor = Term::lam(
+            Usage::Many,
+            Term::BoolTy,
+            Term::If {
+                cond: Term::Var(0).into(),
+                then_br: Term::u64_ty().into(),
+                else_br: Term::borrow_ty(Term::u64_ty()).into(),
+            },
+        );
+        assert!(
+            infer_closed(&env, &bad_if_bor).is_err(),
+            "If cannot join Val(0, UNR) with Borrow(0)"
+        );
+
+        // 4. Polymorphic subsorting + Subject Reduction (`Val(0, UNR) <: Val(0, LINEAR_UNIQUE)`):
+        //    `poly_id : (0 A : Val(0, LINEAR_UNIQUE)) -> (1 x : A) -> A` accepts U64, LinTok, AND UniqBuf!
+        let poly_id = Term::lam(
+            Usage::Zero,
+            Term::val_sort(0, ResourceMode::LINEAR_UNIQUE),
+            Term::lam(Usage::One, Term::Var(0), Term::Var(0)),
+        );
+        for (ty, val) in [
+            (Term::u64_ty(), Term::u64_val(7)),
+            (
+                lin_ty.clone(),
+                Term::Ctor {
+                    data_name: "LinTok".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![],
+                },
+            ),
+            (
+                uniq_ty.clone(),
+                Term::Ctor {
+                    data_name: "UniqBuf".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![],
+                },
+            ),
+        ] {
+            let app = Term::app(Term::app(poly_id.clone(), ty.clone()), val);
+            let pre = infer_closed(&env, &app).expect("poly_id pre-whnf");
+            let red = whnf(&env, &app, 4096).unwrap();
+            let post = infer_closed(&env, &red).expect("poly_id post-whnf SR");
+            assert_eq!(pre, ty);
+            assert_eq!(post, ty);
+        }
+        // Rejects `U64 -> U64` (`Comp(0)`) and `&U64` (`Borrow(0)`):
+        assert!(
+            infer_closed(
+                &env,
+                &Term::app(
+                    poly_id.clone(),
+                    Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty())
+                )
+            )
+            .is_err()
+        );
+        assert!(infer_closed(&env, &Term::app(poly_id, Term::borrow_ty(Term::u64_ty()))).is_err());
+
+        // 5. Linear-only polymorphism in `TryAlt`: `A : Val(0, LINEAR)` is statically non-unique!
+        let prod_bu = Term::sigma(Usage::Many, Term::BoolTy, Term::u64_ty());
+        let ok_try_lin_poly = Term::lam(
+            Usage::Zero,
+            Term::val_sort(0, ResourceMode::LINEAR),
+            Term::lam(
+                Usage::One,
+                Term::Var(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::arrow(Usage::One, Term::Var(1), prod_bu),
+                    Term::try_alt(
+                        Term::app(Term::Var(0), Term::Var(1)),
+                        Term::app(Term::Var(0), Term::Var(1)),
+                    ),
+                ),
+            ),
+        );
+        infer_closed(&env, &ok_try_lin_poly)
+            .expect("A : Val(0, LINEAR) is statically non-unique and safe in TryAlt");
+        // Applying `ok_try_lin_poly` to `UniqBuf` MUST fail because `UNIQUE </= LINEAR`:
+        assert!(infer_closed(&env, &Term::app(ok_try_lin_poly, uniq_ty)).is_err());
     }
 }

@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash};
 use glam_kernel::{
     CtorDecl, Env, GlobalKey, Term, Usage, check, infer_closed, infer_with_locals,
-    is_copyable_type, type_resource_mode, whnf,
+    is_copyable_type_with_locals, type_resource_mode, whnf,
 };
 
 use crate::ObjError;
@@ -28,7 +28,6 @@ fn hash_base_env(env: &Env) -> Digest {
     h.write_usize(decls.len());
     for (key, decl) in decls {
         key.encode(&mut h);
-        h.write_u32(decl.linear_type_params_mask);
         decl.ty.encode(&mut h);
         match &decl.body {
             None => _ = h.write_u8(0),
@@ -886,7 +885,7 @@ fn verify_match_opacity_with_locals(
                 ctx.subst_budget.set(budget);
                 let inst = inst_raw.shift(fi as isize, 0);
                 let (u, ty) = if is_b && *fm != Usage::Zero {
-                    let bt = if is_copyable_type(ctx.env, &inst) {
+                    let bt = if is_copyable_type_with_locals(ctx.env, &locals[..n0], &inst) {
                         inst
                     } else {
                         Term::borrow_ty(inst)
@@ -1015,12 +1014,12 @@ fn verify_match_opacity_with_locals(
         r1?;
         if let Some(obs_ty_r) = obs_ty_res {
             let obs_ty = obs_ty_r?;
-            let target_u = if is_copyable_type(ctx.env, &tty) {
+            let target_u = if is_copyable_type_with_locals(ctx.env, locals, &tty) {
                 Usage::Many
             } else {
                 Usage::One
             };
-            let res_u = if is_copyable_type(ctx.env, &obs_ty) {
+            let res_u = if is_copyable_type_with_locals(ctx.env, locals, &obs_ty) {
                 Usage::Many
             } else {
                 Usage::One

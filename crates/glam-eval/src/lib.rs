@@ -1443,7 +1443,7 @@ mod tests {
                    (:introduce lookup : (:-> ($ :U64) :U64) = (:array-get :U64 4 tbl))
                    (:introduce test_partial_builtin_call : :U64 = (lookup 2))
 
-                   (:introduce FnTy : (:Type 0) = (:-> ($ :U64) :U64))
+                   (:introduce FnTy : (:Comp 0) = (:-> ($ :U64) :U64))
                    (:introduce inc : FnTy = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
                    (:introduce inc_alias : FnTy = inc)
                    (:introduce test_alias_fn : :U64
@@ -2085,7 +2085,7 @@ mod tests {
         {
             let (ev, _) = eval_src(
                 "(:tx
-                  (:introduce VecFn : (:-> ($ :U64) (:Type 0)) =
+                  (:introduce VecFn : (:-> ($ :U64) (:Comp 0)) =
                     (:lam ($n : :U64) (:-> ($ (:Array $n :U64)) :U64)))
                   (:introduce head4 : (VecFn 4) =
                     (:lam ($a : (:Array 4 :U64)) (:array-get :U64 4 $a 0)))
@@ -2170,7 +2170,7 @@ mod tests {
                   (:introduce out4 : :U64 =
                     (:borrow 42 &rx ($a ~pf) (:lam ($i : :U64) (:refl :U64 $i)) $a))
 
-                  (:introduce FnIf : (:-> ($ :U64) (:Type 0)) =
+                  (:introduce FnIf : (:-> ($ :U64) (:Comp 0)) =
                     (:lam ($n : :U64) (:if (:u64.eq $n 0) (:-> ($ :U64) :U64) :U64)))
                   (:introduce inc : (FnIf 0) = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
                   (:introduce inc2 : (FnIf 0) = (:if :true inc inc))
@@ -2620,7 +2620,7 @@ mod tests {
 
             // (d) Overridden `@prior` type alias for function type
             let src_d = r#"(:tx
-                (:introduce FnTy : (:Type 0) = (:-> ($ :U64) :U64))
+                (:introduce FnTy : (:Comp 0) = (:-> ($ :U64) :U64))
                 (:override FnTy = _FnTy)
                 (:introduce inc : (:-> ($ :U64) :U64) = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
                 (:introduce inc2 : FnTy = (:if :true inc inc))
@@ -2939,9 +2939,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("Bomb"),
                     ClauseKind::Introduce {
-                        contract: glam_obj::ObjTerm::Type(0),
+                        contract: glam_obj::ObjTerm::type_u(0),
                         body: SlotBody::data_schema(
-                            vec![(Usage::Zero, glam_obj::ObjTerm::Type(0))],
+                            vec![(Usage::Zero, glam_obj::ObjTerm::type_u(0))],
                             vec![],
                         ),
                     },
@@ -2949,7 +2949,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["Bomb", "Mk"]),
                     ClauseKind::Introduce {
-                        contract: glam_obj::ObjTerm::Type(0),
+                        contract: glam_obj::ObjTerm::type_u(0),
                         body: SlotBody::ctor_field(
                             vec![(Usage::Many, glam_obj::kernel_term_to_obj(&ty_bomb))],
                             vec![],
@@ -3562,21 +3562,21 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("BoxProof"),
                     ClauseKind::Introduce {
-                        contract: glam_obj::ObjTerm::Type(0),
+                        contract: glam_obj::ObjTerm::type_u(0),
                         body: SlotBody::data_schema(vec![], vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::from_dotted("BoxProof.MkBox"),
                     ClauseKind::Introduce {
-                        contract: glam_obj::ObjTerm::Type(0),
+                        contract: glam_obj::ObjTerm::type_u(0),
                         body: SlotBody::ctor_field(vec![(Usage::Many, k2o(&eq11))], vec![]),
                     },
                 ))
                 .with_clause(SlotClause::new(
                     SlotPath::single("Void"),
                     ClauseKind::Introduce {
-                        contract: glam_obj::ObjTerm::Type(0),
+                        contract: glam_obj::ObjTerm::type_u(0),
                         body: SlotBody::data_schema(vec![], vec![]),
                     },
                 ))
@@ -3585,13 +3585,13 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: k2o(&Term::pi(
                             Usage::Zero,
-                            Term::Prop,
+                            Term::prop(),
                             Term::pi(Usage::Many, Term::Var(0), Term::Var(1)),
                         )),
                         body: SlotBody::term(
                             k2o(&Term::lam(
                                 Usage::Zero,
-                                Term::Prop,
+                                Term::prop(),
                                 Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
                             )),
                             vec![],
@@ -3850,14 +3850,14 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("Big"),
                         ClauseKind::Introduce {
-                            contract: glam_obj::ObjTerm::Type(0),
+                            contract: glam_obj::ObjTerm::type_u(0),
                             body: SlotBody::data_schema(vec![], vec![]),
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::from_dotted("Big.MkBig"),
                         ClauseKind::Introduce {
-                            contract: glam_obj::ObjTerm::Type(0),
+                            contract: glam_obj::ObjTerm::type_u(0),
                             body: SlotBody::ctor_field(
                                 vec![(Usage::Many, glam_obj::kernel_term_to_obj(&big_ty))],
                                 vec![],
@@ -4283,7 +4283,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("BigRec"),
                         ClauseKind::Introduce {
-                            contract: glam_obj::ObjTerm::Type(0),
+                            contract: glam_obj::ObjTerm::type_u(0),
                             body: SlotBody::term(glam_obj::kernel_term_to_obj(&big_ty), vec![]),
                         },
                     ))
@@ -4843,9 +4843,9 @@ mod tests {
 
             let src_b = r#"(:tx
                 (:data Nat () (Z) (S ($ .)))
-                (:introduce fn_ty : (:-> ($ Nat) (:Type 0)) =
-                  (:rec ($go $n : Nat) -> (:Type 0)
-                    (:match $n Nat (:Type 0)
+                (:introduce fn_ty : (:-> ($ Nat) (:Comp 0)) =
+                  (:rec ($go $n : Nat) -> (:Comp 0)
+                    (:match $n Nat (:Comp 0)
                       (:arm Z () :U64)
                       (:arm S ($m) (:-> ($ :U64) :U64)))))
                 (:introduce fn_slot : (fn_ty (:ctor Nat.S (:ctor Nat.Z))) =
@@ -4992,7 +4992,7 @@ mod tests {
                     par_threshold: usize::MAX,
                 },
             );
-            let ex_sig = Term::sigma(Usage::Zero, Term::Type(0), Term::Var(0));
+            let ex_sig = Term::sigma(Usage::Zero, Term::type_u(0), Term::Var(0));
             let call_lp = Term::app(
                 Term::slot("id_ex"),
                 Term::pair(Usage::Zero, Term::u64_ty(), Term::u64_val(42), ex_sig),

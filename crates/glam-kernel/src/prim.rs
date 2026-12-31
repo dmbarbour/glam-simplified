@@ -234,7 +234,7 @@ impl PrimOp {
             | Self::IntXor(k)
             | Self::IntShl(k)
             | Self::IntShr(k) => (vec![IntTy(k), IntTy(k)], IntTy(k)),
-            Self::IntExact(k, _) => (vec![IntTy(k), IntTy(k), Term::Prop], IntTy(k)),
+            Self::IntExact(k, _) => (vec![IntTy(k), IntTy(k), Term::prop()], IntTy(k)),
             Self::IntArithOk(k, _)
             | Self::IntEq(k)
             | Self::IntNe(k)

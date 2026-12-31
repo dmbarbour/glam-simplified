@@ -568,11 +568,15 @@ fn fmt_term_brief_inner(
     }
     let next = depth + 1;
     match t {
-        Term::Type(u) => {
-            let _ = push_capped(out, &format!("Type {u}"), max_len, truncated);
-        }
-        Term::Prop => {
-            let _ = push_capped(out, "Prop", max_len, truncated);
+        Term::Sort(s) => {
+            let label = match s {
+                glam_kernel::Sort::Prop => "Prop".to_string(),
+                glam_kernel::Sort::Val(u, m) if !m.is_substructural() => format!("Type {u}"),
+                glam_kernel::Sort::Val(u, m) => format!("Type {u} {m:?}"),
+                glam_kernel::Sort::Comp(u) => format!("Comp {u}"),
+                glam_kernel::Sort::Borrow(u) => format!("Borrow {u}"),
+            };
+            let _ = push_capped(out, &label, max_len, truncated);
         }
         Term::Var(i) => {
             let _ = push_capped(out, &format!("#{i}"), max_len, truncated);

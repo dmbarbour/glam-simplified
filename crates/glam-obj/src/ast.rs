@@ -10,7 +10,9 @@
 //! and `256`-deep wire ASTs never overflow debug stacks.
 
 use glam_hash::CanonicalHasher;
-use glam_kernel::{BuiltinId, GlobalKey, IntKind, MatchArm, PrimOp, Term, Usage};
+use glam_kernel::{
+    BuiltinId, GlobalKey, IntKind, MatchArm, PrimOp, ResourceMode, Sort, Term, Usage,
+};
 
 use crate::ObjError;
 use crate::path::SlotPath;
@@ -136,8 +138,7 @@ pub struct ObjNamedMatchArm {
 #[derive(Eq)]
 pub enum ObjTerm {
     // --- Core QTT terms ---
-    Type(u32),
-    Prop,
+    Sort(Sort),
     Var(usize),
     Slot(SlotRef),
     Builtin(BuiltinId),
@@ -303,8 +304,7 @@ pub enum ObjTerm {
 
 fn clone_leaf(t: &ObjTerm) -> Option<ObjTerm> {
     Some(match t {
-        ObjTerm::Type(u) => ObjTerm::Type(*u),
-        ObjTerm::Prop => ObjTerm::Prop,
+        ObjTerm::Sort(s) => ObjTerm::Sort(*s),
         ObjTerm::Var(i) => ObjTerm::Var(*i),
         ObjTerm::Slot(r) => ObjTerm::Slot(r.clone()),
         ObjTerm::Builtin(b) => ObjTerm::Builtin(*b),
@@ -405,8 +405,13 @@ impl core::fmt::Debug for ObjTerm {
                 Dbg::T(t) => {
                     budget -= 1;
                     match t {
-                        Type(u) => write!(f, "Type({u})")?,
-                        Prop => f.write_str("Prop")?,
+                        Sort(s) => match s {
+                            glam_kernel::Sort::Prop => f.write_str("Prop")?,
+                            glam_kernel::Sort::Val(u, m) if !m.is_substructural() => {
+                                write!(f, "Type({u})")?
+                            }
+                            other => write!(f, "Sort({other:?})")?,
+                        },
                         Var(i) => write!(f, "Var({i})")?,
                         Slot(r) => write!(f, "Slot({r:?})")?,
                         Builtin(b) => write!(f, "Builtin({b:?})")?,
@@ -564,6 +569,24 @@ impl ObjTerm {
     pub const fn u8_ty() -> Self {
         ObjTerm::IntTy(IntKind::U8)
     }
+    pub const fn sort(s: Sort) -> Self {
+        ObjTerm::Sort(s)
+    }
+    pub const fn prop() -> Self {
+        ObjTerm::Sort(Sort::Prop)
+    }
+    pub const fn type_u(u: u32) -> Self {
+        ObjTerm::Sort(Sort::Val(u, ResourceMode::UNRESTRICTED))
+    }
+    pub const fn val_sort(u: u32, mode: ResourceMode) -> Self {
+        ObjTerm::Sort(Sort::Val(u, mode))
+    }
+    pub const fn comp_sort(u: u32) -> Self {
+        ObjTerm::Sort(Sort::Comp(u))
+    }
+    pub const fn borrow_sort(u: u32) -> Self {
+        ObjTerm::Sort(Sort::Borrow(u))
+    }
     pub const fn u8_val(n: u8) -> Self {
         ObjTerm::IntVal(IntKind::U8, n as u64)
     }
@@ -691,8 +714,7 @@ impl ObjTerm {
     pub fn is_leaf(&self) -> bool {
         matches!(
             self,
-            ObjTerm::Type(_)
-                | ObjTerm::Prop
+            ObjTerm::Sort(_)
                 | ObjTerm::Var(_)
                 | ObjTerm::Slot(_)
                 | ObjTerm::Builtin(_)
@@ -1029,7 +1051,7 @@ impl ObjTerm {
             return false;
         }
         match (self, other) {
-            (Type(a), Type(b)) => a == b,
+            (Sort(a), Sort(b)) => a == b,
             (Var(a), Var(b)) => a == b,
             (Slot(a), Slot(b)) => a == b,
             (Builtin(a), Builtin(b)) => a == b,
@@ -1363,8 +1385,17 @@ impl ObjTerm {
                     }
                 }
                 Enc::T(cur) => match cur {
-                    Type(u) => _ = h.write_u8(0).write_u32(*u),
-                    Prop => _ = h.write_u8(1),
+                    Sort(s) => match s {
+                        glam_kernel::Sort::Val(u, m) if !m.is_substructural() => {
+                            _ = h.write_u8(0).write_u32(*u);
+                        }
+                        glam_kernel::Sort::Prop => _ = h.write_u8(1),
+                        glam_kernel::Sort::Val(u, m) => {
+                            _ = h.write_u8(51).write_u32(*u).write_u8(m.tag());
+                        }
+                        glam_kernel::Sort::Comp(u) => _ = h.write_u8(52).write_u32(*u),
+                        glam_kernel::Sort::Borrow(u) => _ = h.write_u8(53).write_u32(*u),
+                    },
                     Var(i) => _ = h.write_u8(2).write_usize(*i),
                     Slot(r) => {
                         h.write_u8(3);
@@ -1555,8 +1586,7 @@ pub fn obj_term_to_kernel(root: &ObjTerm, caller: &SlotPath) -> Result<Term, Obj
     while let Some(op) = ops.pop() {
         match op {
             Op::Visit(cur) => match cur {
-                ObjTerm::Type(u) => vals.push(Term::Type(*u)),
-                ObjTerm::Prop => vals.push(Term::Prop),
+                ObjTerm::Sort(s) => vals.push(Term::Sort(*s)),
                 ObjTerm::Var(i) => vals.push(Term::Var(*i)),
                 ObjTerm::Slot(sr) => match sr {
                     SlotRef::Final { depth: 0, path } => {
@@ -1768,8 +1798,7 @@ pub fn kernel_term_to_obj(root: &Term) -> ObjTerm {
     while let Some(op) = ops.pop() {
         match op {
             Op::Visit(cur) => match cur {
-                Term::Type(u) => vals.push(ObjTerm::Type(*u)),
-                Term::Prop => vals.push(ObjTerm::Prop),
+                Term::Sort(s) => vals.push(ObjTerm::Sort(*s)),
                 Term::Var(i) => vals.push(ObjTerm::Var(*i)),
                 Term::Global(key) => match key {
                     GlobalKey::Slot(s) => vals.push(ObjTerm::slot(s)),
