@@ -4008,4 +4008,280 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r9_s3_erasure_callables_freevars_metering_and_layer_memo() {
+        use glam_kernel::{IntKind, PrimOp, Term, Usage};
+        use glam_obj::{
+            CheckCache, ClauseKind, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+            check_object, parse_tx_sexpr,
+        };
+
+        let run_slot = |src: &str, slot: &str, cfg: EvalConfig| -> Result<Value, EvalError> {
+            let tx = parse_tx_sexpr(src).expect("parse");
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), sh)
+                .expect("kernel check must pass");
+            let ev = ObjectEvaluator::new(rep.resolved, cfg);
+            ev.eval_slot(&SlotPath::from_dotted(slot))
+        };
+
+        // ------------------------------------------------------------------
+        // R9-S3-01: `Type 0`-sorted `ArrayTy`/`Sigma`/`LazyTy` (`Array 4 Prop`,
+        //           `Array 4 (Sigma 0 U64 (Eq U64 1 1))`) MUST NOT be over-erased!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:alias S = (:sigma (~_ : :U64) (:Eq :U64 1 1)))
+                (:introduce arr_s : (:Array 4 :U64) =
+                  (:let ($arr : (:Array 4 S))
+                    (:array-tabulate S 4 (:lam ($i : :U64) (:pair (~ 1) (:refl :U64 1) : S)))
+                    (:array-map S :U64 4 (:lam ($x : S) 42) $arr)))
+                (:introduce arr_prop : (:Array 4 :U64) =
+                  (:let ($arr : (:Array 4 :Prop))
+                    (:array-tabulate :Prop 4 (:lam ($i : :U64) (:Eq :U64 1 1)))
+                    (:array-map :Prop :U64 4 (:lam ($p : :Prop) 7) $arr)))
+                (:introduce out : :U64 =
+                  (:u64.add.wrap
+                    (:array-get :U64 4 arr_s 0)
+                    (:array-get :U64 4 arr_prop 0))))"#;
+            assert_eq!(
+                run_slot(src, "out", EvalConfig::default())
+                    .expect("R9-S3-01: Type 0 Array/Sigma/Prop must not be over-erased"),
+                Value::Int(IntKind::U64, 49)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S3-02: `invoke_sc_slots` MUST accept erased `Prop`/`Type`-returning
+        //           callables in `array_tabulate`, `array_map`, and `for_range`!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce f_loop : :Prop =
+                  (:for-range :Prop 4 (:Eq :U64 1 1) (:lam (($i : :U64) ($p : :Prop)) $p)))
+                (:introduce out : :U64 =
+                  (:let ($m : (:Array 4 :Prop))
+                    (:array-map :U64 :Prop 4
+                      (:lam ($i : :U64) (:Eq :U64 1 1))
+                      (:array-tabulate :U64 4 (:lam ($i : :U64) $i)))
+                    (:let (~p : :Prop) f_loop
+                      (:array-get :U64 4
+                        (:array-map :Prop :U64 4 (:lam ($x : :Prop) 11) $m)
+                        0)))))"#;
+            assert_eq!(
+                run_slot(src, "out", EvalConfig::default())
+                    .expect("R9-S3-02: invoke_sc_slots on erased Prop callables"),
+                Value::Int(IntKind::U64, 11)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S3-03: `RecordVal` proof lambdas projecting/unpacking outer `env`
+        //           `Record`/`Pair` values or `Term::App` return types MUST succeed!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce mk_rec : (:-> ($ :U64) (:Record (x :U64) (p (:Eq :U64 1 1)))) =
+                  (:lam ($n : :U64) (:record (x $n) (p (:refl :U64 1)))))
+                (:introduce out_rec : :U64 =
+                  (:let ($r : (:Record (x :U64) (p (:Eq :U64 1 1))))
+                    (:record (x 1) (p (:refl :U64 1)))
+                    (:proj (:record (a 10) (pf (:lam ($u : :U64) (:proj $r p)))) a)))
+                (:introduce out_pair : :U64 =
+                  (:let ($pr : (:sigma ($p : (:Eq :U64 1 1)) :U64))
+                    (:pair ($ (:refl :U64 1)) 1 : (:sigma ($p : (:Eq :U64 1 1)) :U64))
+                    (:proj (:record (a 20)
+                                    (pf (:lam ($u : :U64) (:let-pair ($p $x) $pr $p))))
+                           a)))
+                (:introduce out_app : :U64 =
+                  (:proj (:record (a 12) (pf (:lam ($u : :U64) (:proj (mk_rec $u) p)))) a))
+                (:introduce out : :U64 =
+                  (:u64.add.wrap (:u64.add.wrap out_rec out_pair) out_app)))"#;
+            assert_eq!(
+                run_slot(src, "out", EvalConfig::default())
+                    .expect("R9-S3-03: outer env Record/Pair & App in proof lambdas"),
+                Value::Int(IntKind::U64, 42)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S3-04: `collect_runtime_free_vars` MUST ignore `0`-erased args of
+        //           local `Var`-headed `App`, `LetPair` `Sigma`, & `Match` ctor fields!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:data PBox () (Mk ($ :U64) ($ (:-> (~ :U64) (:Eq :U64 1 1)))))
+                (:introduce out_var_app : :U64 =
+                  (:let ($outer : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                    (:force (:lazy
+                      (:let ($id_p : (:-> (~ :U64) ($ :U64) :U64))
+                        (:lam ((~_ : :U64) ($y : :U64)) $y)
+                        ($id_p ($outer 0) 10))))))
+                (:introduce out_letpair : :U64 =
+                  (:let ($outer : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                    (:proj (:force (:lazy
+                      (:let-pair ($g $n)
+                        (:pair ($ (:lam (~_ : :U64) (:refl :U64 1))) 15
+                          : (:sigma ($f : (:-> (~ :U64) (:Eq :U64 1 1))) :U64))
+                        (:record (a $n) (pf ($g ($outer 0))))))) a)))
+                (:introduce out_match : :U64 =
+                  (:let ($outer : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                    (:proj (:force (:lazy
+                      (:match (:ctor PBox.Mk 17 (:lam (~_ : :U64) (:refl :U64 1)))
+                              PBox (:Record (a :U64) (pf (:Eq :U64 1 1)))
+                        (:arm Mk ($n $g) (:record (a $n) (pf ($g ($outer 0)))))))) a)))
+                (:introduce out : :U64 =
+                  (:u64.add.wrap (:u64.add.wrap out_var_app out_letpair) out_match)))"#;
+            assert_eq!(
+                run_slot(src, "out", EvalConfig::default())
+                    .expect("R9-S3-04: LazyVal with local Var App / LetPair / Match erased args"),
+                Value::Int(IntKind::U64, 42)
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S3-05: `infer_erasure_type_hint` on `BorrowTy` MUST NOT clone cached
+        //           `Arc<Term>` via `into_owned()` (zero unmetered churn on 512 KiB `BigRec`)!
+        // ------------------------------------------------------------------
+        {
+            let big_ty = Term::RecordTy(vec![
+                (
+                    "huge".into(),
+                    Term::array_ty(
+                        Term::prim(
+                            PrimOp::BytesLen,
+                            vec![Term::BytesVal(vec![0u8; 512 * 1024])],
+                        ),
+                        Term::u64_ty(),
+                    ),
+                ),
+                (
+                    "p".into(),
+                    Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1)),
+                ),
+            ]);
+            let mut store = SpecStore::new();
+            let step_body = Term::borrow(
+                Term::Global("r".into()),
+                Term::RecordVal(vec![
+                    ("k".into(), Term::u64_val(1)),
+                    (
+                        "pf".into(),
+                        Term::lam(Usage::Many, Term::u64_ty(), Term::proj(Term::Var(1), "p")),
+                    ),
+                ]),
+                Term::proj(Term::Var(0), "k"),
+            );
+            let loop_term = Term::app(
+                Term::app(
+                    Term::app(
+                        Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                        Term::u64_val(1_500),
+                    ),
+                    Term::u64_val(0),
+                ),
+                Term::lam(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::lam(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::prim(
+                            PrimOp::IntAddWrap(IntKind::U64),
+                            vec![Term::Var(0), step_body],
+                        ),
+                    ),
+                ),
+            );
+            let h = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("BigRec"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::term(big_ty, vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("r"),
+                        ClauseKind::Introduce {
+                            contract: Term::Global("BigRec".into()),
+                            body: SlotBody::term(
+                                Term::RecordVal(vec![
+                                    (
+                                        "huge".into(),
+                                        Term::app(
+                                            Term::app(
+                                                Term::app(
+                                                    Term::Global("array_tabulate".into()),
+                                                    Term::u64_ty(),
+                                                ),
+                                                Term::u64_val(0),
+                                            ),
+                                            Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)),
+                                        ),
+                                    ),
+                                    ("p".into(), Term::refl(Term::u64_ty(), Term::u64_val(1))),
+                                ]),
+                                vec![],
+                            ),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("run"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(loop_term, vec![]),
+                        },
+                    )),
+            );
+            let obj = glam_obj::resolve_object(&mut store, h).unwrap();
+            let t0 = std::time::Instant::now();
+            let v = ObjectEvaluator::new(
+                obj,
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .eval_slot(&SlotPath::single("run"))
+            .expect("R9-S3-05: borrow proj of BigRec without cloning Arc<Term>");
+            assert_eq!(v, Value::Int(IntKind::U64, 1_500));
+            assert!(
+                t0.elapsed().as_millis() < 500,
+                "R9-S3-05: 1500x borrow proj on 512KiB BigRec must not clone 750MiB, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S3-06: 24-layer cooperative `@prior` override chain MUST memoize
+        //           intermediate `@layer.<k>.<slot>` evaluations (`O(24)`, not `O(2^24)`)!
+        // ------------------------------------------------------------------
+        {
+            let mut src = String::from("(:tx (:introduce x : :U64 = 1)");
+            for _ in 0..23 {
+                src.push_str(" (:override x = (:u64.add.wrap _x _x))");
+            }
+            src.push(')');
+            let v = run_slot(
+                &src,
+                "x",
+                EvalConfig {
+                    max_steps: 10_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .expect("R9-S3-06: 24-layer cooperative override chain must memoize @layer.<k>");
+            assert_eq!(v, Value::Int(IntKind::U64, 1 << 23));
+        }
+    }
 }
