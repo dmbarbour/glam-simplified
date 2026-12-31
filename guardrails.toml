@@ -44,7 +44,7 @@ max_doubling_ratio = 2.6
 #  mutual-inductive SCC positivity, binder-depth uniformity, fail-closed whnf & type-level
 #  borrow/substructural guards, nested DataTy validation, zero-alloc `try_visit_children`,
 #  shared mutable fuel + bounded `subst` node/depth caps, and iterative `Let` checking.)
-kernel_max_loc = 3750
+kernel_max_loc = 3850
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

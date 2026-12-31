@@ -133,6 +133,12 @@ impl ContentHash {
     }
 
     pub fn encode_wire(&self, w: &mut WireWriter) {
+        assert_eq!(
+            self.bytes.len(),
+            self.alg.digest_len(),
+            "ContentHash byte length mismatch for {:?}",
+            self.alg
+        );
         w.write_u8(self.alg.id());
         w.write_u8(self.bytes.len() as u8);
         w.write_raw(&self.bytes);
@@ -276,8 +282,16 @@ impl CasEnvelope {
                 h.update(&(Self::DOMAIN_TAG.len() as u64).to_le_bytes());
                 h.update(Self::DOMAIN_TAG);
                 h.update(&[self.kind.id(), self.hash_alg.id()]);
-                h.update(&(self.refs.len() as u32).to_le_bytes());
+                let ref_len =
+                    u32::try_from(self.refs.len()).expect("CasEnvelope refs length exceeds u32");
+                h.update(&ref_len.to_le_bytes());
                 for r in &self.refs {
+                    assert_eq!(
+                        r.bytes.len(),
+                        r.alg.digest_len(),
+                        "ContentHash ref byte length mismatch for {:?}",
+                        r.alg
+                    );
                     h.update(&[r.alg.id(), r.bytes.len() as u8]);
                     h.update(&r.bytes);
                 }
@@ -297,7 +311,8 @@ impl CasEnvelope {
         w.write_u8(1); // wire format version 1
         w.write_u8(self.kind.id());
         w.write_u8(self.hash_alg.id());
-        w.write_u32(self.refs.len() as u32);
+        let ref_len = u32::try_from(self.refs.len()).expect("CasEnvelope refs length exceeds u32");
+        w.write_u32(ref_len);
         for r in &self.refs {
             r.encode_wire(&mut w);
         }
