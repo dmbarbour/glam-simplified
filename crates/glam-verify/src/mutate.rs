@@ -240,7 +240,7 @@ pub fn run_law_mutations(
                         let _ = handle.join();
                     }
                     MutantOutcome::TimedOut {
-                        limit_ms: per_mutant_timeout.as_millis() as u64,
+                        limit_ms: u64::try_from(per_mutant_timeout.as_millis()).unwrap_or(u64::MAX),
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {

@@ -2064,4 +2064,377 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r5_s4_hoare_splice_bindings_escape_and_body_publish() {
+        use crate::hoare::reg;
+        use glam_eval::LabelId;
+        use std::collections::BTreeMap;
+
+        let solver = BuiltInSymbolicSolver;
+
+        // ------------------------------------------------------------------
+        // R5-S4-01a: `concat_verified` MUST forbid `bindings` from instantiating
+        // `body.builder_params` (opaque call returns)!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let (ref_skip, def_skip) = split_typed_label(LabelId::new(200, 1), None, vec![]);
+            let pro_frag = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]))
+            .finish();
+
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            body.emit_opaque_call("fn_returns_1", 16);
+            body.emit_relax_beqz(reg::A0, &ref_skip);
+            body.add_vc("reachable_false", Pred::False);
+            body.define_label(def_skip);
+            body.emit_ret();
+            let body_frag = body.finish();
+
+            let mut bindings = BTreeMap::new();
+            bindings.insert("fn_returns_1#1_ret".into(), SymExpr::Const(0));
+            let spliced = concat_verified(pro_frag, body_frag, &bindings);
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R5-S4-01a: bindings must NOT instantiate body's opaque-call builder param"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-01b: `concat_verified` MUST forbid `bindings` from instantiating
+        // `body.builder_params` (label-join havoc params)!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let (ref_join, def_join) = split_typed_label(LabelId::new(200, 2), None, vec![]);
+            let pro_frag = VerifiedFragBuilder::new(SymState::entry(vec![])).finish();
+
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            body.emit_li(reg::S0, 999);
+            body.emit_relax_j(&ref_join);
+            body.define_label(def_join);
+            body.add_vc(
+                "s0_preserved",
+                Pred::eq(body.state().reg(reg::S0), SymExpr::InitReg(reg::S0)),
+            );
+            body.emit_ret();
+            let body_frag = body.finish();
+
+            let mut bindings = BTreeMap::new();
+            bindings.insert("label#1_havoc_x8".into(), SymExpr::InitReg(reg::S0));
+            let spliced = concat_verified(pro_frag, body_frag, &bindings);
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R5-S4-01b: bindings must NOT instantiate body's label-havoc builder param"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-01c: `concat_verified` MUST forbid `bindings.values()` from
+        // capturing `body.builder_params` OR `body.builder_mems`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            pro.emit_li(reg::S0, 7);
+            let pro_frag = pro.finish();
+
+            let mut body_entry =
+                SymState::entry(vec![Pred::aligned(SymExpr::InitReg(reg::SP), 16)]);
+            body_entry.regs[reg::S0 as usize] = SymExpr::Param("guess".into());
+            let mut body = VerifiedFragBuilder::new(body_entry);
+            body.emit_opaque_call("fn_oracle", 16);
+            body.add_vc(
+                "predicted_future_call",
+                Pred::eq(body.state().reg(reg::A0), body.state().reg(reg::S0)),
+            );
+            body.emit_ret();
+            let body_frag = body.finish();
+
+            let mut bindings = BTreeMap::new();
+            bindings.insert("guess".into(), SymExpr::Param("fn_oracle#1_ret".into()));
+            let spliced = concat_verified(pro_frag, body_frag, &bindings);
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R5-S4-01c: bindings values must NOT capture body.builder_params"
+            );
+
+            // Also test capturing `body.builder_mems` in bindings value:
+            let pro2 = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]))
+            .finish();
+            let mut body2_entry =
+                SymState::entry(vec![Pred::aligned(SymExpr::InitReg(reg::SP), 16)]);
+            body2_entry.regs[reg::S0 as usize] = SymExpr::Param("mem_guess".into());
+            let mut body2 = VerifiedFragBuilder::new(body2_entry);
+            body2.emit_opaque_call("fn_oracle", 16);
+            body2.emit_ld(reg::T0, reg::SP, 0);
+            body2.add_vc(
+                "predicted_future_mem",
+                Pred::eq(body2.state().reg(reg::T0), body2.state().reg(reg::S0)),
+            );
+            body2.emit_ret();
+            let mut b2 = BTreeMap::new();
+            b2.insert(
+                "mem_guess".into(),
+                SymExpr::select(
+                    SymMem::Init("fn_oracle#1_mem".into()),
+                    SymExpr::InitReg(reg::SP),
+                ),
+            );
+            let spliced2 = concat_verified(pro2, body2.finish(), &b2);
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced2.vcs).is_err(),
+                "R5-S4-01c: bindings values must NOT capture body.builder_mems"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-02a: Two-call global stash MUST NOT retain caller spills!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_mv(reg::A0, reg::SP);
+            b.emit_opaque_call("fn_stash_ptr", 16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_load_pool(reg::A0, 100);
+            b.emit_opaque_call_arity("fn_clobber_global", 16, 1);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &b.finish().vcs).is_err(),
+                "R5-S4-02a: two-call global SP stash must disable caller spill retention"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-02b: Semantic aliasing (`a0 == sp - 16`) AND unconstrained `a0`
+        // MUST NOT retain caller spills!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::eq(
+                    SymExpr::InitReg(reg::A0),
+                    SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(16)),
+                ),
+            ]));
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_opaque_call("fn_zero_ptr", 16);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &b.finish().vcs).is_err(),
+                "R5-S4-02b: semantic aliasing assumption `a0 == sp - 16` must disable spill retention"
+            );
+
+            // Even WITHOUT any explicit equality assumption, unconstrained `InitReg(A0)` may alias!
+            let mut b2 = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b2.emit_addi(reg::SP, reg::SP, -16);
+            b2.emit_sd(reg::S0, reg::SP, 0);
+            b2.emit_opaque_call("fn_zero_ptr", 16);
+            b2.emit_ld(reg::T0, reg::SP, 0);
+            b2.add_vc(
+                "spill_intact_unconstrained_a0",
+                Pred::eq(b2.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &b2.finish().vcs).is_err(),
+                "R5-S4-02b: unconstrained arg register `InitReg(A0)` must disable spill retention"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-02c: Storing `sp` to memory before `define_label` MUST remain
+        // sticky across `define_label`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let sp_frame = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(16));
+            let mut regs = BTreeMap::new();
+            regs.insert(reg::SP, sp_frame.clone());
+            let mut stack = BTreeMap::new();
+            stack.insert(sp_frame.clone().simplify(), SymExpr::InitReg(reg::S0));
+            let (ref_l, def_l) = split_typed_label_with_contract(
+                LabelId::new(200, 3),
+                LabelContract {
+                    expected_regs: regs,
+                    expected_stack: stack,
+                    extra_pre: vec![Pred::aligned(sp_frame, 16)],
+                },
+            );
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(SymExpr::InitReg(reg::A1), 8),
+            ]));
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::SP, reg::A1, 0); // leaks SP into global memory!
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_relax_j(&ref_l);
+            b.define_label(def_l);
+            b.emit_load_pool(reg::A0, 100);
+            b.emit_opaque_call_arity("fn_clobber_global", 16, 1);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact_after_label",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &b.finish().vcs).is_err(),
+                "R5-S4-02c: memory SP escape before define_label must remain sticky"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-02d: Cross-fragment SP escape (`pro` leaks SP into `s1`, `body`
+        // retains spill) MUST fail `concat_verified`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let sp_frame = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(16));
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            pro.emit_addi(reg::SP, reg::SP, -16);
+            pro.emit_mv(reg::T0, reg::SP); // leaks SP into T0!
+            pro.emit_li(reg::T0, 0); // hides it from post_state!
+            pro.emit_sd(reg::S0, reg::SP, 0);
+            let pro_frag = pro.finish();
+
+            let mut body_entry = SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(sp_frame.clone(), 16),
+            ]);
+            body_entry.regs[reg::T0 as usize] = SymExpr::Const(0);
+            let mut body = VerifiedFragBuilder::new(body_entry);
+            body.require_entry_sp(sp_frame.clone());
+            body.require_entry_stack_slot(sp_frame, SymExpr::InitReg(reg::S0));
+            body.emit_load_pool(reg::A0, 100);
+            body.emit_opaque_call_arity("fn_report", 16, 1);
+            body.emit_ld(reg::T0, reg::SP, 0);
+            body.add_vc(
+                "cross_frag_spill",
+                Pred::eq(body.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let spliced = concat_verified(pro_frag, body.finish(), &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R5-S4-02d: SP escape in pro must invalidate spill retention in body"
+            );
+
+            // R5-S4-02e: Backward loop SP escape AFTER call MUST also invalidate spill retention!
+            let sp_loop = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(16));
+            let mut lregs = BTreeMap::new();
+            lregs.insert(reg::SP, sp_loop.clone());
+            let mut lstack = BTreeMap::new();
+            lstack.insert(sp_loop.clone().simplify(), SymExpr::InitReg(reg::S0));
+            let (ref_loop, def_loop) = split_typed_label_with_contract(
+                LabelId::new(200, 6),
+                LabelContract {
+                    expected_regs: lregs,
+                    expected_stack: lstack,
+                    extra_pre: vec![Pred::aligned(sp_loop, 16)],
+                },
+            );
+            let mut lp = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            lp.emit_addi(reg::SP, reg::SP, -16);
+            lp.emit_sd(reg::S0, reg::SP, 0);
+            lp.emit_relax_j(&ref_loop);
+            lp.define_label(def_loop);
+            lp.emit_load_pool(reg::A0, 100);
+            lp.emit_opaque_call_arity("fn_clobber_global", 16, 1);
+            lp.emit_ld(reg::T0, reg::SP, 0);
+            lp.add_vc(
+                "loop_spill_intact",
+                Pred::eq(lp.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            lp.emit_mv(reg::A0, reg::SP); // escapes on iteration 1 before jumping back!
+            lp.emit_opaque_call_arity("fn_stash_ptr", 16, 1);
+            lp.emit_relax_j(&ref_loop);
+            assert!(
+                verify_vc_set(&solver, &mut cache, &lp.finish().vcs).is_err(),
+                "R5-S4-02e: post-call SP escape on backward loop must fail verification"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-03: `concat_verified` MUST reject `body` containing
+        // `define_raw_label_and_publish` (even after dead fallthrough)!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let (ref_skip, def_skip) = split_typed_label(LabelId::new(200, 4), None, vec![]);
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            pro.emit_li(reg::T0, 0);
+            pro.emit_relax_beqz(reg::T0, &ref_skip); // dead fallthrough: 0 != 0
+            let pro_frag = pro.finish();
+
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![Pred::False]));
+            body.define_raw_label_and_publish(LabelId::new(200, 5), "exported_fn");
+            body.add_vc("anything_goes", Pred::False);
+            body.emit_ret();
+            body.define_label(def_skip);
+            body.emit_ret();
+            let body_frag = body.finish();
+
+            let spliced = concat_verified(pro_frag, body_frag, &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R5-S4-03: concat_verified must reject raw published entry labels inside trailing body"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S4-Low1: `concat_verified` MUST union `pro` & `body` `used_callee_saved`!
+        // ------------------------------------------------------------------
+        {
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            pro.emit_li(reg::S0, 1);
+            let pro_frag = pro.finish();
+
+            let mut body_entry = SymState::entry(vec![]);
+            body_entry.regs[reg::S0 as usize] = SymExpr::Const(1);
+            let mut body = VerifiedFragBuilder::new(body_entry);
+            body.emit_li(9, 2); // s1 = x9
+            let body_frag = body.finish();
+
+            let spliced = concat_verified(pro_frag, body_frag, &BTreeMap::new());
+            assert!(
+                spliced.post_state.used_callee_saved.contains(&reg::S0)
+                    && spliced.post_state.used_callee_saved.contains(&9),
+                "R5-S4-Low1: concat_verified must union used_callee_saved from both pro and body"
+            );
+        }
+    }
 }
