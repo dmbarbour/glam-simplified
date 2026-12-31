@@ -334,7 +334,7 @@ fn parse_request(stream: &TcpStream) -> Result<Option<HttpRequest>, ParseError> 
     }))
 }
 
-fn percent_decode_path(s: &str) -> Result<String, &'static str> {
+pub(crate) fn percent_decode_path(s: &str) -> Result<String, &'static str> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

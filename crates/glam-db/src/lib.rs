@@ -2267,4 +2267,408 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r4_s5_occ_traits_builtins_align_and_mutant_cache() {
+        use glam_obj::{SpecNode, parse_tx_sexpr};
+
+        let home = temp_home("audit_r4_s5_db");
+        let db = GlamDb::open(&home).unwrap();
+
+        // ------------------------------------------------------------------
+        // R4-S5-01: OCC Tier-1 bypass on `:using` / `:bundle` trait bundles
+        //           in BOTH landing orders!
+        // ------------------------------------------------------------------
+        for consumer_first in [false, true] {
+            let proj = if consumer_first {
+                "occ_trait_cf"
+            } else {
+                "occ_trait_tf"
+            };
+            db.create_project(proj, None).unwrap();
+            let base = parse_tx_sexpr(
+                "(:tx
+                   (:introduce T.op : (:-> ($ :U64) :U64) = (:lam ($x : :U64) $x))
+                   (:introduce I.op : (:-> ($ :U64) :U64) = (:lam ($x : :U64) $x)))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(proj, "head", base.delta, "b", "base")
+                .unwrap();
+            db.open_draft(proj, "add_member", "head").unwrap();
+            db.open_draft(proj, "add_consumer", "head").unwrap();
+
+            // Draft 1 adds a new trait member `T.extra` (which `I` lacks!).
+            let d_mem = parse_tx_sexpr("(:tx (:introduce T.extra : :U64 = 7))").unwrap();
+            // Draft 2 adds a `:using T` function + `(:bundle T I)` call (erased in Phase 5!).
+            let d_cons = parse_tx_sexpr(
+                "(:tx
+                   (:introduce apply_t : (:pi (:using $m : T) (:-> ($ :U64) :U64))
+                     = (:lam (:using $m : T) (:lam ($x : :U64) (T.op $x))))
+                   (:introduce use_i : :U64 = (apply_t (:bundle T I) 1)))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(proj, "wip/add_member", d_mem.delta, "a", "T.extra")
+                .unwrap();
+            db.commit_delta_on_ref(proj, "wip/add_consumer", d_cons.delta, "b", "use_i")
+                .unwrap();
+
+            let (first, second) = if consumer_first {
+                ("wip/add_consumer", "wip/add_member")
+            } else {
+                ("wip/add_member", "wip/add_consumer")
+            };
+            assert!(matches!(
+                db.land_draft(proj, first, "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res = db
+                .land_draft(proj, second, "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R4-S5-01 (consumer_first={consumer_first}): trait bundle + new trait member missing in I MUST fail Tier 2, got {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-02: OCC Tier-1 bypass via ambient builtin shadowing (`dir_empty`)
+        //           in BOTH landing orders!
+        // ------------------------------------------------------------------
+        for shadow_first in [false, true] {
+            let proj = if shadow_first {
+                "occ_builtin_sf"
+            } else {
+                "occ_builtin_uf"
+            };
+            db.create_project(proj, None).unwrap();
+            db.open_draft(proj, "use_builtin", "head").unwrap();
+            db.open_draft(proj, "shadow_builtin", "head").unwrap();
+
+            let d_use = parse_tx_sexpr("(:tx (:introduce out : :Dir = :dir-empty))").unwrap();
+            let d_shadow = parse_tx_sexpr("(:tx (:introduce dir_empty : :Bool = :true))").unwrap();
+            db.commit_delta_on_ref(proj, "wip/use_builtin", d_use.delta, "a", "use")
+                .unwrap();
+            db.commit_delta_on_ref(proj, "wip/shadow_builtin", d_shadow.delta, "b", "shadow")
+                .unwrap();
+
+            let (first, second) = if shadow_first {
+                ("wip/shadow_builtin", "wip/use_builtin")
+            } else {
+                ("wip/use_builtin", "wip/shadow_builtin")
+            };
+            assert!(matches!(
+                db.land_draft(proj, first, "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res = db
+                .land_draft(proj, second, "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R4-S5-02 (shadow_first={shadow_first}): ambient builtin shadowing `dir_empty` MUST fail Tier 2, got {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-03: OCC Tier-1 bypass on `fn_log_add` + absent `abi.stack_align`
+        //           in BOTH landing orders!
+        // ------------------------------------------------------------------
+        for fn_first in [false, true] {
+            let proj = if fn_first {
+                "occ_abs_align_ff"
+            } else {
+                "occ_abs_align_af"
+            };
+            db.create_project(proj, None).unwrap();
+            db.open_draft(proj, "add_fn", "head").unwrap();
+            db.open_draft(proj, "bad_align", "head").unwrap();
+
+            let d_fn = parse_tx_sexpr("(:tx (:introduce fn_log_add : :U64 = 0))").unwrap();
+            let d_al = parse_tx_sexpr("(:tx (:introduce abi.stack_align : :U64 = 12))").unwrap();
+            db.commit_delta_on_ref(proj, "wip/add_fn", d_fn.delta, "a", "fn_log_add")
+                .unwrap();
+            db.commit_delta_on_ref(proj, "wip/bad_align", d_al.delta, "b", "align=12")
+                .unwrap();
+
+            let (first, second) = if fn_first {
+                ("wip/add_fn", "wip/bad_align")
+            } else {
+                ("wip/bad_align", "wip/add_fn")
+            };
+            assert!(matches!(
+                db.land_draft(proj, first, "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res = db
+                .land_draft(proj, second, "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R4-S5-03 (fn_first={fn_first}): fn_log_add + absent abi.stack_align=12 MUST fail Tier 2 Hoare check, got {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-04: `collect_intervening_changes` MUST NOT trust empty write_set/read_set
+        //           on `delta: None` (changed root_spec) OR multi-parent merge commits!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("occ_nodelta_tgt", None).unwrap();
+            let c_base = db
+                .commit_delta_on_ref(
+                    "occ_nodelta_tgt",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce x : :U64 = 1))")
+                        .unwrap()
+                        .delta,
+                    "b",
+                    "base",
+                )
+                .unwrap();
+            db.open_draft("occ_nodelta_tgt", "d", "head").unwrap();
+            db.commit_delta_on_ref(
+                "occ_nodelta_tgt",
+                "wip/d",
+                parse_tx_sexpr("(:tx (:introduce y : :U64 = 2))")
+                    .unwrap()
+                    .delta,
+                "d",
+                "add y",
+            )
+            .unwrap();
+
+            // Hand-crafted target commit with `delta: None`, changed `root_spec` (also adds `y`!),
+            // and lied empty `write_set` / `read_set`!
+            let base_spec = db.get_commit(&c_base).unwrap().root_spec;
+            let tgt_doc = parse_tx_sexpr("(:tx (:introduce y : :U64 = 99))").unwrap();
+            let tgt_spec = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![glam_obj::ParentEdge::static_parent(
+                        glam_hash::SpecHash::from_content_hash(base_spec),
+                    )],
+                    clauses: tgt_doc.delta.clauses,
+                })
+                .unwrap();
+            let c_tgt = db
+                .put_commit(&CommitNode {
+                    parents: vec![c_base.clone()],
+                    root_spec: tgt_spec,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "ext".into(),
+                    message: "imported commit with delta: None".into(),
+                    timestamp_s: 2,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "occ_nodelta_tgt".into(),
+                ref_name: "head".into(),
+                kind: RefKind::Head,
+                commit_hash: c_tgt,
+                base_commit: None,
+                change_id: None,
+                updated_at: 2,
+            })
+            .unwrap();
+            let res = db
+                .land_draft("occ_nodelta_tgt", "wip/d", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier3WriteConflict { .. }),
+                "R4-S5-04a: delta:None target commit modifying y must trigger Tier3WriteConflict via semantic_diff fallback, got {res:?}"
+            );
+
+            // Multi-parent merge commit on target MUST NOT Tier-1 commute even if its own write_set is disjoint!
+            db.create_project("occ_merge_tgt", None).unwrap();
+            let m_base = db
+                .commit_delta_on_ref(
+                    "occ_merge_tgt",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                        .unwrap()
+                        .delta,
+                    "b",
+                    "base",
+                )
+                .unwrap();
+            db.open_draft("occ_merge_tgt", "d", "head").unwrap();
+            db.commit_delta_on_ref(
+                "occ_merge_tgt",
+                "wip/d",
+                parse_tx_sexpr("(:tx (:introduce z : :U64 = 3))")
+                    .unwrap()
+                    .delta,
+                "d",
+                "add z",
+            )
+            .unwrap();
+            let m_spec = db.get_commit(&m_base).unwrap().root_spec;
+            let c_merge = db
+                .put_commit(&CommitNode {
+                    parents: vec![m_base.clone(), m_base.clone()],
+                    root_spec: m_spec,
+                    delta: Some(SpecDelta::default()),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "merge".into(),
+                    message: "2-parent merge commit".into(),
+                    timestamp_s: 3,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "occ_merge_tgt".into(),
+                ref_name: "head".into(),
+                kind: RefKind::Head,
+                commit_hash: c_merge,
+                base_commit: None,
+                change_id: None,
+                updated_at: 3,
+            })
+            .unwrap();
+            let m_res = db
+                .land_draft("occ_merge_tgt", "wip/d", "head", LandPolicy::Tier1Only)
+                .unwrap();
+            assert!(
+                matches!(m_res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R4-S5-04b: multi-parent target commit must escalate out of Tier 1, got {m_res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-06: `abi.stack_align` present-but-abstract or non-U64 MUST fail
+        //           `verify_commit_hoare` and kill mutants (NEVER default to 16)!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("align_strict_abs", None).unwrap();
+            let c_abs = db
+                .commit_delta_on_ref(
+                    "align_strict_abs",
+                    "head",
+                    parse_tx_sexpr(
+                        "(:tx
+                           (:introduce fn_log_add : :U64 = 0)
+                           (:abstract abi.stack_align : :U64))",
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "abstract align",
+                )
+                .unwrap();
+            assert!(
+                db.verify_commit_hoare(&c_abs, "align_strict_abs").is_err(),
+                "R4-S5-06a: abstract abi.stack_align MUST fail verify_commit_hoare instead of defaulting to 16"
+            );
+
+            db.create_project("align_strict_bool", None).unwrap();
+            let c_bool = db
+                .commit_delta_on_ref(
+                    "align_strict_bool",
+                    "head",
+                    parse_tx_sexpr(
+                        "(:tx
+                           (:introduce fn_log_add : :U64 = 0)
+                           (:introduce abi.stack_align : :Bool = :true))",
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "bool align",
+                )
+                .unwrap();
+            assert!(
+                db.verify_commit_hoare(&c_bool, "align_strict_bool")
+                    .is_err(),
+                "R4-S5-06b: Bool abi.stack_align MUST fail verify_commit_hoare instead of defaulting to 16"
+            );
+
+            // Mutant replacing valid `abi.stack_align : :U64 = 16` with `:Bool = :true` MUST be killed!
+            db.create_project("align_strict_mut", None).unwrap();
+            let c_mut = db
+                .commit_delta_on_ref(
+                    "align_strict_mut",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:introduce fn_log_add : :U64 = 0)
+                             (:introduce abi.stack_align : :U64 = 16)
+                             (:introduce abi.META.mutant.bool_align : :Str =
+                               "(:replace abi.stack_align : :Bool = :true)"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "mutant bool align",
+                )
+                .unwrap();
+            let mrep = db
+                .mutate_commit_laws(&c_mut, "align_strict_mut", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                mrep.survived, 0,
+                "R4-S5-06c: mutant replacing abi.stack_align with Bool must be killed, got {mrep:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-07: Indirect `a -> abi.stack_align` mutant cache MUST invalidate
+        //           when `fn_log_add` is introduced!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("align_mut_cache", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "align_mut_cache",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:introduce a : :U64 = 16)
+                             (:introduce abi.stack_align : :U64 = a)
+                             (:introduce abi.META.mutant.bad_a : :Str =
+                               "(:override a = 12)"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "before fn_log_add",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "align_mut_cache", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r1.survived, 1,
+                "R4-S5-07 setup: without fn_log_add, bad_a mutant survives and caches verdict"
+            );
+
+            let c2 = db
+                .commit_delta_on_ref(
+                    "align_mut_cache",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce fn_log_add : :U64 = 0))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "add fn_log_add",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "align_mut_cache", Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(
+                r2.survived, 0,
+                "R4-S5-07: adding fn_log_add MUST invalidate cached Survived verdict for indirect `a -> abi.stack_align` mutant: {r2:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

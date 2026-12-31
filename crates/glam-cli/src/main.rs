@@ -1166,4 +1166,179 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r4_s5_cli_percent_decode_and_readonly_parents() {
+        let home = temp_dir("audit_r4_s5_cli");
+        let db = GlamDb::open(&home).unwrap();
+        let _ = seed_demo_projects(&db).unwrap();
+        db.create_project("demo+1", None).unwrap();
+
+        // ------------------------------------------------------------------
+        // R4-S5-08a: Remote `/v1/refs/demo%2B1/head` URL must NOT double-encode `%2B`!
+        // ------------------------------------------------------------------
+        {
+            let srv_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let srv_addr = srv_l.local_addr().unwrap();
+            let srv_home = home.clone();
+            let _srv = thread::spawn(move || {
+                for stream in srv_l.incoming().flatten() {
+                    let h = srv_home.clone();
+                    let _ = handle_connection(stream, &h, &[String::from("user")], false);
+                }
+            });
+
+            let dst_home = temp_dir("audit_r4_s5_cli_dst");
+            let dst_db = GlamDb::open(&dst_home).unwrap();
+            let url = format!("http://{srv_addr}/v1/refs/demo%2B1/head");
+            let res = layers::resolve_cli_layers(&dst_db, &[url], None);
+            assert!(
+                res.is_ok(),
+                "R4-S5-08a: percent-encoded /v1/refs/demo%2B1/head must decode before fetch_remote_ref: {res:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dst_home);
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-08b: `resolve_user_config_readonly` must hydrate static parents
+        //            referenced in inline `-u` delta (`:inherit @blake3-256:...`)!
+        // ------------------------------------------------------------------
+        {
+            let user_ref = db.get_ref("user", "head").unwrap().unwrap();
+            let (user_spec_cas, _) = db.resolve_cas_to_spec(&user_ref.commit_hash).unwrap();
+            let inline_u = format!(
+                "glam:(:tx (:add-parent @{user_spec_cas}) (:override conf.view.theme = \"light\"))"
+            );
+            let resolved = layers::resolve_user_config_readonly(&db, &[inline_u], false);
+            assert!(
+                resolved.is_ok() && resolved.as_ref().unwrap().is_some(),
+                "R4-S5-08b: resolve_user_config_readonly must hydrate static parents from delta.add_parents: {resolved:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-08c: `cmd_shell` must preserve `../` paths AND route explicit
+        //            `<ref>` arguments on non-`head` shell refs to `cur_proj`!
+        // ------------------------------------------------------------------
+        {
+            assert_eq!(
+                commands::parse_shell_initial_target("../my_layer.glam"),
+                ("../my_layer.glam".into(), "head".into()),
+                "R4-S5-08c: parse_shell_initial_target must not split ../ paths"
+            );
+            assert_eq!(
+                commands::parse_shell_initial_target("../my_layer"),
+                ("../my_layer".into(), "head".into()),
+                "R4-S5-08c: parse_shell_initial_target must not split ../ without .glam"
+            );
+            assert_eq!(
+                commands::shell_target_spec(&db, "main", "wip/a", &["check".into()]),
+                "main/wip/a",
+                "R4-S5-08c: `check` without explicit ref uses active cur_proj/cur_ref"
+            );
+            assert_eq!(
+                commands::shell_target_spec(&db, "main", "wip/a", &["check".into(), "head".into()]),
+                "main",
+                "R4-S5-08c: `check head` routes to cur_proj so `head` is resolved as ref"
+            );
+            assert_eq!(
+                commands::shell_target_spec(&db, "main", "wip/a", &["view".into(), "head".into()]),
+                "main",
+                "R4-S5-08c: `view head` routes to cur_proj"
+            );
+            assert_eq!(
+                commands::shell_target_spec(
+                    &db,
+                    "main",
+                    "wip/a",
+                    &["view".into(), "abi.stack_align".into()]
+                ),
+                "main/wip/a",
+                "R4-S5-08c: `view <slot>` keeps active cur_proj/cur_ref"
+            );
+            assert_eq!(
+                commands::shell_target_spec(
+                    &db,
+                    "main",
+                    "wip/a",
+                    &["eval".into(), "head".into(), "abi.stack_align".into()]
+                ),
+                "main",
+                "R4-S5-08c: `eval head <slot>` routes to cur_proj"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S5-05: `pull_cas_wavefront_with_limit` MUST abort immediately after
+        //           the 8-worker chunk that exceeds `max_pull_bytes` instead of
+        //           fetching all remaining chunks of the BFS wave!
+        // ------------------------------------------------------------------
+        {
+            use glam_db::StorageBackend;
+            use glam_hash::{CasEnvelope, HashAlg, NodeKind};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let src_home = temp_dir("audit_r4_s5_pull_src");
+            let src_db = GlamDb::open(&src_home).unwrap();
+            let mut child_hashes = Vec::new();
+            for i in 0u8..24 {
+                let mut payload = vec![i; 4096];
+                payload[0] = i;
+                let env =
+                    CasEnvelope::new(NodeKind::Artifact, HashAlg::Blake3_256, vec![], payload);
+                child_hashes.push(src_db.backend().put_envelope(&env).unwrap());
+            }
+            let root_env = CasEnvelope::new(
+                NodeKind::Artifact,
+                HashAlg::Blake3_256,
+                child_hashes,
+                b"wave-root".to_vec(),
+            );
+            let root_h = src_db.backend().put_envelope(&root_env).unwrap();
+
+            let req_count = Arc::new(AtomicUsize::new(0));
+            let srv_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let srv_addr = srv_l.local_addr().unwrap();
+            let srv_home = src_home.clone();
+            let rc_clone = Arc::clone(&req_count);
+            let _srv = thread::spawn(move || {
+                for stream in srv_l.incoming().flatten() {
+                    rc_clone.fetch_add(1, Ordering::Relaxed);
+                    let h = srv_home.clone();
+                    let _ = handle_connection(stream, &h, &[String::from("user")], false);
+                }
+            });
+
+            let dst_home = temp_dir("audit_r4_s5_pull_dst");
+            let dst_db = GlamDb::open(&dst_home).unwrap();
+            // Root (~825 B) + 1 chunk of 8 children (32 KiB) > 20 KiB cap -> MUST abort after chunk 1!
+            let res = http_client::pull_cas_wavefront_with_limit(
+                &dst_db,
+                &format!("http://{srv_addr}"),
+                &root_h,
+                "huge",
+                &ProofImportMode::VerifyEager,
+                20_000,
+            );
+            assert!(
+                res.is_err() && res.as_ref().unwrap_err().contains("cumulative safety cap"),
+                "R4-S5-05: pull exceeding max_pull_bytes must fail with safety cap error: {res:?}"
+            );
+            let served = req_count.load(Ordering::Relaxed);
+            assert!(
+                served <= 9,
+                "R4-S5-05: pull must abort right after chunk 1 (<= 9 HTTP GETs: 1 root + 8 children), NOT fetch all 25; served={served}"
+            );
+            assert!(
+                !dst_db.backend().has_envelope(&root_h).unwrap(),
+                "R4-S5-05: aborted pull must not persist any envelopes"
+            );
+
+            let _ = std::fs::remove_dir_all(&src_home);
+            let _ = std::fs::remove_dir_all(&dst_home);
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
