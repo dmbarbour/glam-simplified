@@ -1,0 +1,6 @@
+name = "glam_kernel"
+version = "0.1.0"
+defaultTargets = ["GlamKernel"]
+
+[[lean_lib]]
+name = "GlamKernel"
