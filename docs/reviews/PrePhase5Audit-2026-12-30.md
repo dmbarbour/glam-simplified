@@ -525,9 +525,9 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R9-S3-06** | S3 | **Medium** | `glam-eval/src/eval.rs:640-646,1784-1787` | Intermediate `@layer.<k>.<slot>` evaluations unmemoized -> `O(2^L)` re-evaluation on cooperative `@prior` override chains | **FIXED** | `20f8e77` |
 | **R9-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:790-806,636-646,844-857` | `emit_relax_beqz` on `reg::SP` pins concrete `InitReg(SP)` without poisoning `frame_escaped`, bypassing spill-retention soundness | **FIXED** | `45d0dc3` |
 | **R9-S4-02** | S4 | **High** | `glam-verify/src/vc.rs:297-299,483-507,577-586`, `vc_sexpr.rs:259`, `bitblast.rs:633` | Exponential `O(3^k)` CPU DoS in `SymExpr::simplify()` / `simplify_select()` bypassing decode/sexpr/bitblast limits | **FIXED** | `45d0dc3` |
-| **R9-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:1277-1289,4253-4349` | `scoped_mutant_law_v5` omits `EdgeMap` firewalls/remaps (`AmbientGuard`, `LateBound` `EdgeMap`, `BundleGuard`) -> stale mutant-cache hits | **OPEN** | *(queued: R9-5)* |
-| **R9-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:4076-4177,4275-4307` | `compute_mutant_qtt_cone` omits forward/contract deps of `delta_writes` -> stale mutant-cache hits on `:abstract` overrides | **OPEN** | *(queued: R9-5)* |
-| **R9-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:1861-1865,2050-2275,3140-3189` | `diff_resolved_slot_paths` ignores `slot_provenance`, letting `land_draft` Tier 1 commutation commit unresolvable objects onto `head` | **OPEN** | *(queued: R9-5)* |
+| **R9-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:1277-1289,4253-4349` | `scoped_mutant_law_v5` omits `EdgeMap` firewalls/remaps (`AmbientGuard`, `LateBound` `EdgeMap`, `BundleGuard`) -> stale mutant-cache hits | **FIXED** | `04c4d5a` |
+| **R9-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:4076-4177,4275-4307` | `compute_mutant_qtt_cone` omits forward/contract deps of `delta_writes` -> stale mutant-cache hits on `:abstract` overrides | **FIXED** | `04c4d5a` |
+| **R9-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:1861-1865,2050-2275,3140-3189` | `diff_resolved_slot_paths` ignores `slot_provenance`, letting `land_draft` Tier 1 commutation commit unresolvable objects onto `head` | **FIXED** | `04c4d5a` |
 
 ---
 
