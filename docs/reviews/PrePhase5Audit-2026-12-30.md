@@ -359,7 +359,7 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **Round 3** | `8556978` | 5 | 16 | 16 | **37** (+Lows) | **100% FIXED** | `71851c4`, `c7d6aca`, `252ead8`, `11803f1`, `851d8a1` |
 | **Round 4** | `13185a5` | 6 | 15 | 15 | **36** (+Lows) | **100% FIXED** | `9badb7d`, `bb4e3b4`, `c203caa`, `148f097`, `09aec06` |
 | **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
-| **Round 6** *(in progress)* | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **22/28 FIXED** (`S1`–`S3` done; `S4`, `S5` open) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`); `S4`–`S5` next |
+| **Round 6** *(in progress)* | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **25/28 FIXED** (`S1`–`S4` done; `S5` open: 0C/0H/3M) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`); `S5` next |
 
 *Workspace telemetry after Round 5 (`58e51f3`) and Wave R6-1 (`5295208`):*
 - **Coverage (`cargo llvm-cov --workspace --summary-only` at `58e51f3`)**: **85.71%** line coverage (`47,761` lines, `6,823` missed; `82.13%` regions; `78.77%` functions) — up from `82.06%` baseline.
@@ -422,9 +422,9 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R6-S3-05** | S3 | **High** | `glam-eval/src/artifact.rs:538-578` | `Dir::try_content_hash` fails to memoize shared `Arc<Dir>` and `BlobRope::SharedLeaf` | **FIXED** | `0045e2f` |
 | **R6-S3-06** | S3 | **High** | `glam-eval/src/value.rs:888-997`, `artifact.rs:821` | `Value::Display` & `Value::Debug` lack cumulative output byte caps (DAG OOM) | **FIXED** | `0045e2f` |
 | **R6-S3-07** | S3 | **Medium** | `glam-eval/src/eval.rs:985-1028,1166,1218,1495,1560` | Incomplete `0`/proof erasure (`LetPair` on erased `Sigma`, `Term::Rec`/proof-id `Lam`, applied `Proj`/`Force` heads) | **FIXED** | `0045e2f` |
-| **R6-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:539-541,574,812,1222` | `emit_opaque_call_arity` fails to set sticky `frame_escaped = true` when `!args_non_aliasing` | **OPEN** | *(queued: R6-4)* |
-| **R6-S4-02** | S4 | **Medium** | `glam-verify/src/hoare.rs:526,539-541` | `emit_opaque_call_arity` silently clamps `arg_count > 8` to `8`, retaining stack-passed arg slots | **OPEN** | *(queued: R6-4)* |
-| **R6-S4-03** | S4 | **Medium** | `glam-verify/src/hoare.rs:57-60,284-308,1090,1245` | `SymState::reg(0)`, `VerifiedFragBuilder::new`, `concat_verified` fail to hardwire RV64I `x0 == 0` | **OPEN** | *(queued: R6-4)* |
+| **R6-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:539-541,574,812,1222` | `emit_opaque_call_arity` fails to set sticky `frame_escaped = true` when `!args_non_aliasing` | **FIXED** | `b98a690` |
+| **R6-S4-02** | S4 | **Medium** | `glam-verify/src/hoare.rs:526,539-541` | `emit_opaque_call_arity` silently clamps `arg_count > 8` to `8`, retaining stack-passed arg slots | **FIXED** | `b98a690` |
+| **R6-S4-03** | S4 | **Medium** | `glam-verify/src/hoare.rs:57-60,284-308,1090,1245` | `SymState::reg(0)`, `VerifiedFragBuilder::new`, `concat_verified` fail to hardwire RV64I `x0 == 0` | **FIXED** | `b98a690` |
 | **R6-S5-01** | S5 | **Medium** | `glam-db/src/vcs.rs:1149-1215,3525-3656` | Mutant QTT cone / local law hash misses late-bound inheritance, trait-bundle members, transitive schema `delta_reads`, & `abi.stack_align` sibling cone | **OPEN** | *(queued: R6-5)* |
 | **R6-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1053,1218-1225` | `mutate_spec_laws` ignores `delta.remove_parents`/`replace_parents` and omits static-parent hydration | **OPEN** | *(queued: R6-5)* |
 | **R6-S5-03** | S5 | **Medium** | `glam-cli/src/http_client.rs:495-591`, `commands.rs:1864`, `layers.rs:124` | HTTP pull omits Phase-1 transitive `NodeKind::Spec` closure & `root_spec` verification before persisting envelopes/certs | **OPEN** | *(queued: R6-5)* |
@@ -438,10 +438,10 @@ Before retiring this review and opening Phase 5 implementation branches, every r
 | Gate | Pass Criterion | Measured Result | Status |
 |---|---|---|---|
 | **G1. Reachability & CLI/HTTP Honesty** | Zero unexamined dead passes; 100% CLI flags & HTTP routes verified with error paths | All 8 crates audited; CLI/HTTP hardened (`9d6a2ba`, `c1a13e5`); `R6-S5-03` pull closure remaining | `[~]` |
-| **G2. Multi-Pass Line-by-Line Review** | All 5 slices reviewed; 0 open `Critical`/`High`/`Medium` confirmed bugs | Rounds 1–5 closed (232 actionable); Round 6: 0C left, 1H / 5M open across `S4`–`S5` | `[~]` |
+| **G2. Multi-Pass Line-by-Line Review** | All 5 slices reviewed; 0 open `Critical`/`High`/`Medium` confirmed bugs | Rounds 1–5 closed (232 actionable); Round 6: 0C / 0H left, 3M open in `S5` | `[~]` |
 | **G3. Lexer/Parser/Roundtrip & Cache Torture** | 100% AST roundtrip parity; 0 cache-poisoning or false-invalidation bugs | Track 3 + `R6-S2` (`cd7c75b`) green; `R6-S5-01` mutant cache cone remaining | `[~]` |
 | **G4. Adversarial `glam-kernel` Soundness** | All 7 adversarial attack classes rejected; kernel simplicity budget reviewed | Rounds 1–6 `S1` 100% fixed (`5295208`); `glam-kernel` at `4,028` LOC (`<= 4050` guardrail; pending R7 convergence + simplification check) | `[~]` |
-| **G5. 3-Way Numerics & LRAT/SMT Integrity** | `whnf == eval == bitblast` across all 8 int widths; 0 forged LRAT accepted; `z3`/`cvc5` 100% agreement | Track 5 suite green (`55abe95`); 11/12 `glam-verify`/`solver` files clean at R6; `R6-S4-01..03` (`hoare.rs`) remaining | `[~]` |
+| **G5. 3-Way Numerics & LRAT/SMT Integrity** | `whnf == eval == bitblast` across all 8 int widths; 0 forged LRAT accepted; `z3`/`cvc5` 100% agreement | Track 5 + `R6-S4` (`b98a690`) + `z3`/`cvc5` differential 100% green (pending R7 check) | `[x]` |
 | **G6. Fuzzing & Structured Differential** | 0 crashes/hangs across 5 wire/parser fuzzers; 0 differential mismatches | Track 6 suite green (`55abe95`; caught & fixed `AUD-083`); final rerun scheduled in R7 | `[~]` |
 | **G7. Bottom-Up Binary & Disasm Audit** | `readelf` + independent disasm + real execution clean on `x86-64` & `RV64I` (`1T == 4T`) | Track 7 suite green (`55abe95`, `qemu-riscv64` + `objdump` + `readelf` verified) | `[x]` |
 | **G8. Concentric Scaling & Profiling** | Rings 0–4 `1x->8x <= 9.5x` (+ working `O(n^2)` negative control); `1T == 4T` determinism | Track 8 + `R6-S2`/`R6-S3` DoS/metering caps (`cd7c75b`, `0045e2f`) green | `[x]` |

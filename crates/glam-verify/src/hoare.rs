@@ -56,6 +56,9 @@ impl SymState {
 
     pub fn reg(&self, r: u8) -> SymExpr {
         assert!(r < 32, "RV64I register index {r} out of range 0..32");
+        if r == 0 {
+            return SymExpr::Const(0);
+        }
         self.regs[r as usize].clone()
     }
 
@@ -81,7 +84,13 @@ impl SymState {
 
     /// Instantiate symbolic parameters (e.g. `frame_sz := 16`) across the entire symbolic state.
     pub fn instantiate(&self, bindings: &BTreeMap<String, SymExpr>) -> SymState {
-        let regs = core::array::from_fn(|r| self.regs[r].instantiate(bindings));
+        let regs = core::array::from_fn(|r| {
+            if r == 0 {
+                SymExpr::Const(0)
+            } else {
+                self.regs[r].instantiate(bindings)
+            }
+        });
         let stack_mem = self.stack_mem.instantiate(bindings);
         let assumptions = self
             .assumptions
@@ -281,7 +290,17 @@ pub struct VerifiedFragBuilder {
 }
 
 impl VerifiedFragBuilder {
-    pub fn new(entry_state: SymState) -> Self {
+    pub fn new(mut entry_state: SymState) -> Self {
+        let mut vcs = VCSet::new();
+        // Enforce RV64I hardwired `x0 == 0` on custom entry states (`R6-S4-03`).
+        if entry_state.regs[0] != SymExpr::Const(0) {
+            vcs.push(VerificationCondition::new(
+                "entry_x0_must_be_zero",
+                Vec::new(),
+                Pred::False,
+            ));
+            entry_state.regs[0] = SymExpr::Const(0);
+        }
         let pre_assumptions = entry_state.assumptions.clone();
         let pre_entry_regs = entry_state.regs.clone();
         let pre_entry_mem = entry_state.stack_mem.clone();
@@ -319,7 +338,7 @@ impl VerifiedFragBuilder {
             pre_entry_regs,
             pre_entry_mem,
             state: entry_state,
-            vcs: VCSet::new(),
+            vcs,
             reachable: true,
             emitted: false,
             call_seq: 0,
@@ -536,9 +555,13 @@ impl VerifiedFragBuilder {
             Pred::aligned(cur_sp.clone(), stack_align),
         );
         // Check active argument registers for provable non-aliasing (`PoolAddr(_)`) BEFORE clobbering (`R5-S4-02`).
-        let active_args = arg_count.min(8);
-        let args_non_aliasing =
-            (0..active_args).all(|i| matches!(self.state.reg(reg::A0 + i), SymExpr::PoolAddr(_)));
+        // Calls with `arg_count > 8` pass arguments on the stack (`R6-S4-02`), and ANY call with
+        // `!args_non_aliasing` may stash a caller-aliasing pointer, so poison sticky `frame_escaped` (`R6-S4-01`)!
+        let args_non_aliasing = arg_count <= 8
+            && (0..arg_count).all(|i| matches!(self.state.reg(reg::A0 + i), SymExpr::PoolAddr(_)));
+        if !args_non_aliasing {
+            self.frame_escaped = true;
+        }
         // Mint strictly fresh per-call `Param` and `SymMem` names disjoint from all in-scope names (`R4-S4-05`).
         let seq = loop {
             self.call_seq += 1;
@@ -1230,6 +1253,18 @@ pub fn concat_verified(
     if combined_escaped && combined_retained {
         unconditional_vcs.push(VerificationCondition::new(
             "hoare_splice_escaped_frame_spill_retention",
+            Vec::new(),
+            Pred::False,
+        ));
+    }
+
+    // 0e. Enforce RV64I hardwired `x0 == 0` on spliced fragment states (`R6-S4-03`).
+    if pro.pre_entry_regs[0] != SymExpr::Const(0)
+        || body.pre_entry_regs[0] != SymExpr::Const(0)
+        || pro.post_state.regs[0] != SymExpr::Const(0)
+    {
+        unconditional_vcs.push(VerificationCondition::new(
+            "hoare_splice_x0_must_be_zero",
             Vec::new(),
             Pred::False,
         ));

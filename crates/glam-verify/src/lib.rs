@@ -2437,4 +2437,109 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r6_s4_hoare_opaque_call_escape_arity_and_x0() {
+        use crate::hoare::{SymState, VerifiedFragBuilder, concat_verified, reg};
+        use std::collections::BTreeMap;
+
+        let solver = BuiltInSymbolicSolver;
+
+        // ------------------------------------------------------------------
+        // R6-S4-01: `emit_opaque_call_arity` with `!args_non_aliasing` MUST set
+        //           sticky `frame_escaped = true` so a subsequent call (or earlier
+        //           call in the same fragment/splice) cannot retain caller spills!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            // Call 1 passes unknown `InitReg(A0)` (NOT `PoolAddr`) -> may stash alias!
+            b.emit_opaque_call_arity("fn_alias", 16, 1);
+            // Re-spill S0, then Call 2 passes `PoolAddr` -> MUST NOT retain spill because
+            // Call 1 set sticky `frame_escaped = true`!
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_load_pool(reg::A0, 100);
+            b.emit_opaque_call_arity("fn_clobber", 16, 1);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_after_unsafe_call",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &b.finish().vcs).is_err(),
+                "R6-S4-01: call with non-PoolAddr arg must poison frame_escaped and prevent later spill retention"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S4-02: `emit_opaque_call_arity(..., arg_count > 8)` passes args on
+        //           the stack and MUST NOT clamp to 8 / retain caller-frame spills!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            for i in 0..8u8 {
+                b.emit_load_pool(reg::A0 + i, 100 + u64::from(i));
+            }
+            // 9 arguments: 9th arg is passed on stack `[sp+0]`, aliasing the spill!
+            b.emit_opaque_call_arity("fn_nine_args", 16, 9);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_after_9arg_call",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &b.finish().vcs).is_err(),
+                "R6-S4-02: arg_count > 8 uses stack args and must NOT retain caller-frame spills"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S4-03: RV64I `x0` is hardwired to `0` across `SymState::reg(0)`,
+        //           `SymState::instantiate`, `VerifiedFragBuilder::new`, and `concat_verified`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut bad_state = SymState::entry(vec![]);
+            bad_state.regs[0] = SymExpr::Const(1);
+            // `SymState::reg(0)` must always read 0 regardless of direct struct mutation!
+            assert_eq!(
+                bad_state.reg(0),
+                SymExpr::Const(0),
+                "R6-S4-03a: SymState::reg(0) must always return Const(0)"
+            );
+            // `SymState::instantiate` must also enforce `regs[0] == Const(0)`!
+            let inst = bad_state.instantiate(&BTreeMap::new());
+            assert_eq!(
+                inst.regs[0],
+                SymExpr::Const(0),
+                "R6-S4-03b: SymState::instantiate must force regs[0] = Const(0)"
+            );
+            // `VerifiedFragBuilder::new` must reject corrupted `entry_state.regs[0] != 0` via VC!
+            let mut b = VerifiedFragBuilder::new(bad_state.clone());
+            b.add_vc("trivial", Pred::True);
+            assert!(
+                verify_vc_set(&solver, &mut cache, &b.finish().vcs).is_err(),
+                "R6-S4-03c: VerifiedFragBuilder::new with entry_state.regs[0] != 0 must fail verification"
+            );
+            // `concat_verified` with corrupted `body.pre_entry_regs[0] != 0` must fail verification!
+            let pro = VerifiedFragBuilder::new(SymState::entry(vec![])).finish();
+            let body = VerifiedFragBuilder::new(bad_state).finish();
+            let spliced = concat_verified(pro, body, &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R6-S4-03d: concat_verified with non-zero x0 in entry state must fail verification"
+            );
+        }
+    }
 }
