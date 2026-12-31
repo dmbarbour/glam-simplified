@@ -5177,4 +5177,230 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r12_s5_orphan_schema_cone_and_inconclusive_sat() {
+        use glam_obj::parse_tx_sexpr;
+        let home = temp_home("r12_s5");
+        let db = GlamDb::open(&home).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // ------------------------------------------------------------------
+        // R12-S5-01 (HIGH): Pre-existing orphan `:ctor` / `:field` clauses MUST
+        // enter `compute_mutant_qtt_cone` (plus their transitive deps) and hash
+        // their field payloads into `slot_provenance` so editing an orphan or
+        // its referenced type invalidates stale `Killed`/`Survived` cache hits!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r12_orphan_ctor", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r12_orphan_ctor",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend D (:introduce A : (:ctor ($ 42))))
+                          (:introduce META.mutant.mk_data : :Str
+                            = "(:mutant (:expect-qtt) (:data D () (B)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 bad orphan ctor",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "r12_orphan_ctor", timeout)
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R12-S5-01a setup: assembling DataDecl D with orphan A(42) fails QTT -> Killed ({r1:?})"
+            );
+
+            let c2 = db
+                .commit_delta_on_ref(
+                    "r12_orphan_ctor",
+                    "head",
+                    parse_tx_sexpr("(:tx (:extend D (:replace A : (:ctor ($ :U64)))))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "v2 valid orphan ctor",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "r12_orphan_ctor", timeout)
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R12-S5-01a: fixing orphan D.A to ($ :U64) MUST invalidate stale Killed cache ({r2:?})"
+            );
+            assert_eq!(r2.cached, 0, "R12-S5-01a: must not hit stale Killed cache");
+
+            // (b) Orphan referencing an edited type `T`:
+            db.create_project("r12_orphan_dep", None).unwrap();
+            let d1 = db
+                .commit_delta_on_ref(
+                    "r12_orphan_dep",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:struct :linear LinTok (v : :U64))
+                          (:introduce T : (:Type 0) = LinTok)
+                          (:extend D (:introduce A : (:ctor ($ ^T))))
+                          (:introduce META.mutant.mk_data : :Str
+                            = "(:mutant (:expect-qtt) (:data D () (B)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 T=LinTok",
+                )
+                .unwrap();
+            let rd1 = db
+                .mutate_commit_laws(&d1, "r12_orphan_dep", timeout)
+                .unwrap();
+            assert_eq!(
+                rd1.killed, 1,
+                "R12-S5-01b setup: unrestricted DataDecl D with linear orphan field T=LinTok fails QTT -> Killed ({rd1:?})"
+            );
+
+            let d2 = db
+                .commit_delta_on_ref(
+                    "r12_orphan_dep",
+                    "head",
+                    parse_tx_sexpr("(:tx (:override T = :U64))").unwrap().delta,
+                    "t",
+                    "v2 T=U64",
+                )
+                .unwrap();
+            let rd2 = db
+                .mutate_commit_laws(&d2, "r12_orphan_dep", timeout)
+                .unwrap();
+            assert_eq!(
+                rd2.survived, 1,
+                "R12-S5-01b: editing T referenced by orphan D.A MUST invalidate stale Killed cache ({rd2:?})"
+            );
+            assert_eq!(rd2.cached, 0, "R12-S5-01b: must not hit stale Killed cache");
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S5-02 (HIGH): Inconclusive Tier-2 bit-blast / SAT timeout MUST NOT
+        // be treated as `MutantOutcome::Killed`, MUST fail `all_caught()`, and
+        // MUST NOT poison `cache.sqlite`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r12_inconclusive_sat", None).unwrap();
+            let mut ops = String::new();
+            for i in 0..55u64 {
+                ops.push_str(&format!(" (ld t1 a0 {}) (add t0 t0 t1)", i * 8));
+            }
+            // 55 distinct memory reads exceed `BitBlastLimits::default().max_array_reads == 48`,
+            // and `(post (aligned t0 2))` bypasses Tier 1 so Tier 2 returns `Inconclusive`
+            // (`ArrayReadLimitExceeded`).
+            let proof_str = format!(
+                "(hoare-prog \"many_loads\" (pre (aligned a0 8)) (ops{ops}) (post (aligned t0 2)))"
+            );
+            let escaped_goal = proof_str.replace('\\', "\\\\").replace('"', "\\\"");
+            let tx_src = format!(
+                r#"(:tx
+                  (:introduce k : :U64 = 1)
+                  (:introduce META.proof.law : :Str = "{escaped_goal}")
+                  (:introduce META.mutant.equiv : :Str
+                    = "(:mutant (:expect-proof META.proof.law) (:override k = 2))")
+                  (:introduce META.mutant.exact : :Str
+                    = "(:mutant (:expect-vc META.proof.law \"many_loads::post_0\") (:override k = 3))"))"#
+            );
+            let c = db
+                .commit_delta_on_ref(
+                    "r12_inconclusive_sat",
+                    "head",
+                    parse_tx_sexpr(&tx_src).unwrap().delta,
+                    "t",
+                    "inconclusive bitblast vc",
+                )
+                .unwrap();
+            let root_spec = db.get_commit(&c).unwrap().root_spec;
+
+            // (a) Local Tier 1+2 solver without external SMT: 55 reads hits `ArrayReadLimitExceeded`.
+            let rep1 = db
+                .mutate_spec_laws_with_solver(
+                    &root_spec,
+                    "r12_inconclusive_sat",
+                    timeout,
+                    glam_solver::local_lrat_solver,
+                )
+                .unwrap();
+            assert_eq!(
+                rep1.killed, 0,
+                "R12-S5-02a: bit-blast limit skip MUST NOT be reported as Killed ({rep1:?})"
+            );
+            assert_eq!(
+                rep1.inconclusive, 2,
+                "R12-S5-02a: both expect-proof and expect-vc MUST report Inconclusive ({rep1:?})"
+            );
+            assert!(
+                !rep1.all_caught(),
+                "R12-S5-02a: inconclusive solver result MUST fail all_caught() ({rep1:?})"
+            );
+            // Must NOT poison persistent cache on a second run!
+            let rep2 = db
+                .mutate_spec_laws_with_solver(
+                    &root_spec,
+                    "r12_inconclusive_sat",
+                    timeout,
+                    glam_solver::local_lrat_solver,
+                )
+                .unwrap();
+            assert_eq!(
+                rep2.cached, 0,
+                "R12-S5-02a: inconclusive outcome MUST NOT be cached in cache.sqlite ({rep2:?})"
+            );
+
+            // (b) Solver timeout (`VerifyOutcome::Inconclusive { timed_out: true }`):
+            struct AlwaysTimeoutSolver;
+            impl glam_verify::SolverBackend for AlwaysTimeoutSolver {
+                fn name(&self) -> &'static str {
+                    "mock-timeout-solver"
+                }
+                fn solve(&self, vc: &VerificationCondition) -> glam_verify::VerifyOutcome {
+                    glam_verify::VerifyOutcome::Inconclusive {
+                        vc_name: vc.name.clone(),
+                        reason: "SAT discovery timed out".into(),
+                        timed_out: true,
+                    }
+                }
+            }
+            let rt1 = db
+                .mutate_spec_laws_with_solver(&root_spec, "r12_inconclusive_sat", timeout, |_| {
+                    AlwaysTimeoutSolver
+                })
+                .unwrap();
+            assert_eq!(
+                rt1.killed, 0,
+                "R12-S5-02b: SAT timeout MUST NOT be reported as Killed ({rt1:?})"
+            );
+            assert_eq!(
+                rt1.timed_out, 2,
+                "R12-S5-02b: SAT timeout MUST be reported as TimedOut ({rt1:?})"
+            );
+            assert!(
+                !rt1.all_caught(),
+                "R12-S5-02b: timed-out solver result MUST fail all_caught() ({rt1:?})"
+            );
+            let rt2 = db
+                .mutate_spec_laws_with_solver(&root_spec, "r12_inconclusive_sat", timeout, |_| {
+                    AlwaysTimeoutSolver
+                })
+                .unwrap();
+            assert_eq!(
+                rt2.cached, 0,
+                "R12-S5-02b: timed-out outcome MUST NOT be cached in cache.sqlite ({rt2:?})"
+            );
+            assert_eq!(rep2.killed, 0);
+            assert!(!rep2.all_caught());
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

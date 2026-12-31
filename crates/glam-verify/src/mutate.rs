@@ -25,10 +25,13 @@ pub enum MutantOutcome {
     /// Bad: the mutant harness panicked instead of cleanly catching the mutation.
     /// Never cached and never counted as a valid kill!
     Panicked { message: String },
+    /// Bad: solver hit a resource/bit-blast limit without proving validity OR a counterexample.
+    /// Never cached and never counted as a valid kill (`R12-S5-02`)!
+    Inconclusive { reason: String },
 }
 
-/// Signature of a cancellable law mutation check closure.
-pub type MutantCheckFn = Box<dyn Fn(&AtomicBool) -> Result<(), String> + Send + 'static>;
+/// Signature of a cancellable law mutation check closure returning a full `MutantOutcome`.
+pub type MutantCheckFn = Box<dyn Fn(&AtomicBool) -> MutantOutcome + Send + 'static>;
 
 /// One registered mutation test case targeting a named law.
 pub struct LawMutant {
@@ -60,6 +63,25 @@ impl LawMutant {
     ) -> Self
     where
         F: Fn(&AtomicBool) -> Result<(), String> + Send + 'static,
+    {
+        Self::new_outcome(name, law_hash, mutant_id, move |cancel| {
+            match check_fn(cancel) {
+                Ok(()) => MutantOutcome::Survived,
+                Err(reason) => MutantOutcome::Killed { reason },
+            }
+        })
+    }
+
+    /// Register a law mutant whose closure returns a structured `MutantOutcome` directly
+    /// (allowing inconclusive/timed-out solver exits to stay uncached and never masquerade as `Killed`, `R12-S5-02`).
+    pub fn new_outcome<F>(
+        name: impl Into<String>,
+        law_hash: GoalHash,
+        mutant_id: &str,
+        check_fn: F,
+    ) -> Self
+    where
+        F: Fn(&AtomicBool) -> MutantOutcome + Send + 'static,
     {
         let mut h = FactHash::hasher();
         h.write_digest(law_hash.digest()).write_str(mutant_id);
@@ -117,21 +139,25 @@ pub struct MutationReport {
     pub timed_out: usize,
     pub unexpected_timed_out: usize,
     pub panicked: usize,
+    pub inconclusive: usize,
     pub cached: usize,
     pub elapsed_ms: f64,
 }
 
 impl MutationReport {
-    /// Suite passes iff zero mutants survived, zero harnesses panicked, and zero unannotated
-    /// mutants timed out (`R2-S4-07`).
+    /// Suite passes iff zero mutants survived, zero harnesses panicked, zero inconclusive solver
+    /// outcomes occurred, and zero unannotated mutants timed out (`R2-S4-07`, `R12-S5-02`).
     pub fn all_caught(&self) -> bool {
-        self.survived == 0 && self.panicked == 0 && self.unexpected_timed_out == 0
+        self.survived == 0
+            && self.panicked == 0
+            && self.inconclusive == 0
+            && self.unexpected_timed_out == 0
     }
 
     /// Strict pass criterion: every mutant was explicitly killed (zero survived,
-    /// zero panicked, zero timed out).
+    /// zero panicked, zero inconclusive, zero timed out).
     pub fn all_killed_strict(&self) -> bool {
-        self.survived == 0 && self.panicked == 0 && self.timed_out == 0
+        self.survived == 0 && self.panicked == 0 && self.inconclusive == 0 && self.timed_out == 0
     }
 }
 
@@ -193,8 +219,7 @@ pub fn run_law_mutations(
                     check_fn(&cancel_worker)
                 }));
                 let outcome = match out {
-                    Ok(Ok(())) => MutantOutcome::Survived,
-                    Ok(Err(reason)) => MutantOutcome::Killed { reason },
+                    Ok(outcome) => outcome,
                     Err(payload) => {
                         let message = if let Some(s) = payload.downcast_ref::<&str>() {
                             (*s).to_string()
@@ -266,6 +291,7 @@ pub fn run_law_mutations(
     let mut timed_out = 0;
     let mut unexpected_timed_out = 0;
     let mut panicked = 0;
+    let mut inconclusive = 0;
     let mut cached = 0;
 
     for slot in outcomes.into_iter().flatten() {
@@ -280,7 +306,9 @@ pub fn run_law_mutations(
             cached += 1;
         } else if !matches!(
             outcome,
-            MutantOutcome::TimedOut { .. } | MutantOutcome::Panicked { .. }
+            MutantOutcome::TimedOut { .. }
+                | MutantOutcome::Panicked { .. }
+                | MutantOutcome::Inconclusive { .. }
         ) {
             cache.verdicts.insert(mhash, outcome.clone());
         }
@@ -294,6 +322,7 @@ pub fn run_law_mutations(
                 }
             }
             MutantOutcome::Panicked { .. } => panicked += 1,
+            MutantOutcome::Inconclusive { .. } => inconclusive += 1,
         }
         results.push((name, outcome));
     }
@@ -305,6 +334,7 @@ pub fn run_law_mutations(
         timed_out,
         unexpected_timed_out,
         panicked,
+        inconclusive,
         cached,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }

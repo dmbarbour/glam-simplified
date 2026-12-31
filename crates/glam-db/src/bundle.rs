@@ -279,7 +279,10 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                                     });
                                     proofs_verified_locally += 1;
                                 }
-                                VerifyOutcome::Refuted { vc_name, reason } => {
+                                VerifyOutcome::Refuted { vc_name, reason }
+                                | VerifyOutcome::Inconclusive {
+                                    vc_name, reason, ..
+                                } => {
                                     return Err(DbError::ProofVerificationFailed {
                                         goal: vc_name,
                                         reason,

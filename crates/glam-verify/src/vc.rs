@@ -1488,7 +1488,30 @@ pub struct ProofCertificate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyOutcome {
     Valid(ProofCertificate),
-    Refuted { vc_name: String, reason: String },
+    Refuted {
+        vc_name: String,
+        reason: String,
+    },
+    /// Solver hit a timeout or bit-blast resource limit without proving validity OR a counterexample (`R12-S5-02`).
+    Inconclusive {
+        vc_name: String,
+        reason: String,
+        timed_out: bool,
+    },
+}
+
+/// Detailed failure from verifying a `VCSet`, distinguishing real refutations from inconclusive/timed-out solvers (`R12-S5-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyFailure {
+    Refuted {
+        vc_name: String,
+        reason: String,
+    },
+    Inconclusive {
+        vc_name: String,
+        reason: String,
+        timed_out: bool,
+    },
 }
 
 /// Abstract solver/certificate backend boundary (built-in symbolic prover, Z3/cvc5, or LRAT checker).
@@ -1998,12 +2021,13 @@ pub struct VerifyReport {
     pub cached_count: usize,
 }
 
-/// Verify all VCs in `vc_set`, reusing cached certificates by semantic `GoalHash`.
-pub fn verify_vc_set<S: SolverBackend>(
+/// Verify all VCs in `vc_set`, reusing cached certificates by semantic `GoalHash` and
+/// distinguishing real refutations from inconclusive/timed-out solver exits (`R12-S5-02`).
+pub fn verify_vc_set_detailed<S: SolverBackend>(
     solver: &S,
     cache: &mut VerifyCache,
     vc_set: &VCSet,
-) -> Result<VerifyReport, (String, String)> {
+) -> Result<VerifyReport, VerifyFailure> {
     let mut certificates = Vec::with_capacity(vc_set.len());
     let mut solved_count = 0;
     let mut cached_count = 0;
@@ -2021,7 +2045,18 @@ pub fn verify_vc_set<S: SolverBackend>(
                 solved_count += 1;
             }
             VerifyOutcome::Refuted { vc_name, reason } => {
-                return Err((vc_name, reason));
+                return Err(VerifyFailure::Refuted { vc_name, reason });
+            }
+            VerifyOutcome::Inconclusive {
+                vc_name,
+                reason,
+                timed_out,
+            } => {
+                return Err(VerifyFailure::Inconclusive {
+                    vc_name,
+                    reason,
+                    timed_out,
+                });
             }
         }
     }
@@ -2030,5 +2065,19 @@ pub fn verify_vc_set<S: SolverBackend>(
         certificates,
         solved_count,
         cached_count,
+    })
+}
+
+/// Verify all VCs in `vc_set`, reusing cached certificates by semantic `GoalHash`.
+pub fn verify_vc_set<S: SolverBackend>(
+    solver: &S,
+    cache: &mut VerifyCache,
+    vc_set: &VCSet,
+) -> Result<VerifyReport, (String, String)> {
+    verify_vc_set_detailed(solver, cache, vc_set).map_err(|f| match f {
+        VerifyFailure::Refuted { vc_name, reason }
+        | VerifyFailure::Inconclusive {
+            vc_name, reason, ..
+        } => (vc_name, reason),
     })
 }

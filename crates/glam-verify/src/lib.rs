@@ -31,7 +31,8 @@ pub use search::{
 };
 pub use vc::{
     BuiltInSymbolicSolver, Pred, ProofCertificate, SolverBackend, SymExpr, SymMem, VCSet,
-    VerificationCondition, VerifyCache, VerifyOutcome, VerifyReport, verify_vc_set,
+    VerificationCondition, VerifyCache, VerifyFailure, VerifyOutcome, VerifyReport, verify_vc_set,
+    verify_vc_set_detailed,
 };
 pub use vc_sexpr::parse_vc_spec;
 pub use vc_value::{

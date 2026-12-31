@@ -243,13 +243,14 @@ impl ExternalSmtRunner {
                     .filter(|l| !l.is_empty() && !l.starts_with(';'))
                     .collect();
                 if non_comment_lines != ["unsat"] {
-                    return VerifyOutcome::Refuted {
+                    return VerifyOutcome::Inconclusive {
                         vc_name: vc.name.clone(),
                         reason: format!(
                             "{} returned unexpected extra output after unsat: {:?}",
                             self.kind.binary_name(),
                             non_comment_lines
                         ),
+                        timed_out: false,
                     };
                 }
                 VerifyOutcome::Valid(ProofCertificate {
@@ -300,12 +301,14 @@ impl ExternalSmtRunner {
                     ),
                 }
             }
-            Ok((status, _)) => VerifyOutcome::Refuted {
+            Ok((status, _)) => VerifyOutcome::Inconclusive {
                 vc_name: vc.name.clone(),
+                timed_out: status == "timeout",
                 reason: format!("{} returned '{}'", self.kind.binary_name(), status),
             },
-            Err(e) => VerifyOutcome::Refuted {
+            Err(e) => VerifyOutcome::Inconclusive {
                 vc_name: vc.name.clone(),
+                timed_out: e.contains("timed out"),
                 reason: e,
             },
         }
