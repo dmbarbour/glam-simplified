@@ -361,6 +361,7 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
 | **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **100% FIXED** (`S1`–`S5` all done) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
 | **Round 7** | `273e177` | 2 | 14 | 10 | **26** (+6L) | **100% FIXED** (`S1`–`S5` all done) | `aa9c6ca` (`S4`), `953fa70` (`S5`), `7f1d39d` (`S2`), `3a21a1f` (`S1`), `4de8f8a` (`S3`) |
+| **Round 8** *(in progress)* | `0e2d733` | 2 | 17 | 6 | **25** | **0/25 FIXED** (`S1`–`S5` queued) | *(queued: R8-1..R8-5)* |
 
 *Workspace telemetry after Round 7 (`4de8f8a`):*
 - **Coverage (`cargo llvm-cov --workspace --summary-only` at `273e177`)**: **85.94%** line coverage (`50,308` lines, `7,071` missed; `82.46%` regions; `79.16%` functions) — up from `82.06%` baseline (`+3.88%`).
@@ -464,6 +465,38 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R7-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1135-1146,1278-1300,3984` | Destructive parent-edit `root_parent_digest` omits `root_node.clauses` / `root_sh` | **FIXED** | `953fa70` |
 
 *(Also tracked & bundled with waves: `R7-S4-02` Low FIXED `aa9c6ca`, `R7-S5-L1..L2` Low FIXED `953fa70`, `R7-S2-11` Low FIXED `7f1d39d`, `R7-S3-L1..L2` Low FIXED `4de8f8a`.)*
+
+---
+
+### Round 8 Active Findings Ledger (`0e2d733` — 25 Actionable: 2 Critical, 17 High, 6 Medium)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R8-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1072-1086,1230-1244,1871-1884,2087,2312` | Closed-term Subject Reduction failure & `BorrowTy` escape via `Prop`-containing containers + `Term::Borrow` / `Sigma(Zero, ...)` | **OPEN** | *(queued: R8-1)* |
+| **R8-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:135-298,442-480,1362-1384,1722` | Unbounded exponential CPU hang (`>10^9` `whnf` calls) in `register_inductive_group` & `is_flat_type` missing shared `DepthGuard`/fuel | **OPEN** | *(queued: R8-1)* |
+| **R8-S1-03** | S1 | **High** | `glam-kernel/src/term.rs:213-233,808-963`, `check.rs:2483-2587` | Recursive `Term::clone` & `Term::encode`/`term_hash` stack-overflow on deep non-`Let` ASTs (`whnf_cow` clones before depth check) | **OPEN** | *(queued: R8-1)* |
+| **R8-S1-04** | S1 | **Medium** | `glam-kernel/src/check.rs:2204-2271,1245-1255` | Closed-term Subject Reduction failure via `Term::Match` on `:linear` inductive holding `Type(0)` | **OPEN** | *(queued: R8-1)* |
+| **R8-S1-05** | S1 | **Medium** | `glam-kernel/src/check.rs:2519-2548,887,1117,2255,2296,2790` | Unmetered heap-churn DoS in `whnf_cow` `BytesPushLe`/`BytesSlice`/`BytesEq`/`into_owned` & raw `.shift()` calls | **OPEN** | *(queued: R8-1)* |
+| **R8-S2-01** | S2 | **Critical** | `glam-obj/src/resolve.rs:1611-1628,3043-3056,3624,3844` | `EdgeMap` `forbid_leaf` firewall bypassed via `LateBound` sub-parent mount (`apply_dir_prefix` vs `apply_leaf` on empty relative path) | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-02** | S2 | **Critical** | `glam-obj/src/sexpr.rs:703`, `path.rs:403-413`, `resolve.rs:1794-1812` | Default-deny whitelist `EdgeMap.refs()` (`[] -> None`) bypassed for root slots shadowing ambient builtin names (`:Dir`, etc.) | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:1244-1279,1621-1628,5472-5486`, `path.rs:421-438` | `PathMap` subtree remap/virtualization rules bypassed by `(:bundle ...)` & `LateBound` mounts + unpruned `PathMap` in `forbid_overlay_under` | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-04** | S2 | **High** | `glam-obj/src/sexpr.rs:729`, `resolve.rs:5363,5879`, `infer.rs:942`, `cache.rs:755`, `c3.rs:52` | Debug stack-overflow DoS across monolithic recursive AST (`elab_list` 53 KiB/lvl, `synth_term` 41 KiB, `lower_term` 39 KiB) & unbounded DAG passes | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-05** | S2 | **High** | `glam-obj/src/infer.rs:169-203,1716-1865` | Exponential `2^N` CPU hang in `SynthCtx::unify_rec` & `insert_pending_impl_deps` bypassing `acyclic_aliases` filter | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-06** | S2 | **High** | `glam-obj/src/resolve.rs:4165-4733` | Four conflict-lattice C3 order-independence violations turning `Err` into `Ok` (`Remove`+`Abstract`/`Default` vs `Override`, duplicate `Introduce`, `PriorUndefined`, `Default(None)`) | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-07** | S2 | **High** | `glam-obj/src/resolve.rs:2120-2165,2740-2795` | Phase 2 `outer_has_static` ordering freezes `local_spec(A)` before host-declared nested sub-parents (`A.Inner`) | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-08** | S2 | **High** | `glam-obj/src/resolve.rs:2565-2588,3032-3037,3162-3206` | Deferred `local_remove_trees` use local `p_mro` order instead of host causal order | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-09** | S2 | **Medium** | `glam-obj/src/resolve.rs:914-920`, `infer.rs:150-166,1121` | Phase 5.5 Pass 1a drops `Abstract` `impl_deps`, falsely rejecting `(:abstract ... (:unfold OpaqueStruct) ... (:proj ...))` | **OPEN** | *(queued: R8-2)* |
+| **R8-S2-10** | S2 | **Medium** | `glam-obj/src/sexpr.rs:2659-2770,3525-3575,3883-3997` | `print_resolved_object` corrupts `Term::Match` scrutinizing `@prior.<slot>` and emits unparseable empty path for top-level `.` slots | **OPEN** | *(queued: R8-2)* |
+| **R8-S3-01** | S3 | **High** | `glam-eval/src/eval.rs:1846-1895,1685-1701,3598-3606` | `eval_lazy_val` drops `env_data` to `[]` when `inner` only references erased `Prop` local vars -> `UnboundVar`/`FirstClassFunctionEscaped` on `Force` | **OPEN** | *(queued: R8-3)* |
+| **R8-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:1159-1374,1685-1701` | `0`-erasure parity gaps in `is_erased_proof_term_in_scope`, `is_erased_type`, & `Term::Force` (`Match`/`Proj`/`Force`/`LetPair`/`Borrow`/polymorphic `Prop`/`Prop`-sorted wrappers) | **OPEN** | *(queued: R8-3)* |
+| **R8-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:893-960,1722-1727,3733,3746,3930-3936` | Unmetered `Term::clone()` & pre-charge AST scans in `Term::Ctor`, `subst_params_bounded_eval`, `subst_top_bounded_eval`, & `collect_runtime_free_vars` | **OPEN** | *(queued: R8-3)* |
+| **R8-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:1435-1439`, `artifact.rs:392-399` | `ObjectEvaluator::eval_term` omits `env.len() / 16` step charge on `LazyArtifact::EvalLazyBlob` (`~38 GiB` unmetered `Vec<EnvSlot>` churn) | **OPEN** | *(queued: R8-3)* |
+| **R8-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:914-958,1264-1276` | `pred_leaks_init_sp` / `expr_is_pure_sp_offset` bypasses `frame_escaped` via unconstrained `Pred::Aligned` modulus & correlated `Param` | **OPEN** | *(queued: R8-4)* |
+| **R8-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:3747-3759,3873-3905` | `collect_store_late_bound_and_trait_deps` discards `edge_map` on `ParentEdge::LateBound`, causing stale `scoped_mutant_law_v4` hits | **OPEN** | *(queued: R8-5)* |
+| **R8-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:3321-3367,1188-1197,4024-4026` | `collect_delta_reads` ignores raw `Term::Global` ambient builtins in mutant deltas, causing stale hits when builtins are shadowed | **OPEN** | *(queued: R8-5)* |
+| **R8-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:4068-4081` | `scoped_mutant_law_v4` omits `Default` vs `Introduce` (`is_default_only`) slot provenance | **OPEN** | *(queued: R8-5)* |
+| **R8-S5-04** | S5 | **Medium** | `glam-db/src/vcs.rs:1275,2997-3004` | `mutate_spec_laws` omits `root_parent_digest` for non-destructive `add_parents` mutants | **OPEN** | *(queued: R8-5)* |
+| **R8-S5-05** | S5 | **Medium** | `glam-db/src/vcs.rs:551-560,1255-1266` | `hydrate_spec_into` silently skips missing transitive `Spec` parents, poisoning `ext_parent_states` | **OPEN** | *(queued: R8-5)* |
 
 ---
 
