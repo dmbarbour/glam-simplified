@@ -2651,10 +2651,10 @@ fn infer_match_scrut_data(
     let mut is_borrowed = false;
     for _ in 0..16 {
         sty = glam_kernel::whnf(env, &sty, 4096).unwrap_or(sty);
-        match sty {
+        match &sty {
             Term::BorrowTy(inner) => {
                 is_borrowed = true;
-                sty = *inner;
+                sty = (**inner).clone();
             }
             Term::DataTy { name, args } => {
                 let key = if name == "." {
@@ -2663,7 +2663,7 @@ fn infer_match_scrut_data(
                     name.trim_start_matches('^')
                 };
                 if lookup.data.contains_key(key) {
-                    return Some((key.to_string(), args, is_borrowed));
+                    return Some((key.to_string(), args.clone(), is_borrowed));
                 }
                 return None;
             }
@@ -3168,8 +3168,10 @@ fn fmt_term(
                 glam_kernel::infer_with_locals(env, &k_locals, pair)
                     .ok()
                     .and_then(|pt| glam_kernel::whnf(env, &pt, 4096).ok())
-                    .and_then(|w| match w {
-                        Term::Sigma { fst_ty, snd_ty, .. } => Some((Some(*fst_ty), Some(*snd_ty))),
+                    .and_then(|w| match &w {
+                        Term::Sigma { fst_ty, snd_ty, .. } => {
+                            Some((Some((**fst_ty).clone()), Some((**snd_ty).clone())))
+                        }
                         _ => None,
                     })
                     .unwrap_or((None, None))

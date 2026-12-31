@@ -40,12 +40,11 @@ max_doubling_ratio = 2.6
 
 [tcb]
 # Source LOC cap (non-blank, non-comment lines) for `glam-kernel`
-# (Adjusted from 2500 -> 4050 across Pre-Phase-5 hardening Rounds 1-6, then trimmed to 3968 LOC
-#  [~677 statements / 388 match arms] in the Pre-Phase-5 kernel simplification pass by unifying
-#  `TypeWalk`, `map_let_spine`, `check_inductive_field`, `check_val_type_level`, zero-alloc
-#  `as_subterms`, `with_two_locals`/`with_rec_locals`/`with_ctx_rollback`, and removing redundant
-#  `InductiveDecl`/`ctors` clones and dead rollback state.)
-kernel_max_loc = 4000
+# (Trimmed to 3968 LOC [677 stmts / 388 arms] in Pre-Phase-5 kernel simplification `4524109`,
+#  then adjusted to 4300 [measured 4245 LOC / 745 stmts / 404 arms] in Wave R7-1 to replace
+#  recursive derived `PartialEq` & compiler `Drop` on the 41-variant `Term` AST with O(1)-stack
+#  iterative implementations + zero-clone `whnf_cow` [`R7-S1-07`/`R7-S1-08`].)
+kernel_max_loc = 4300
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

@@ -1771,16 +1771,36 @@ mod tests {
                     (:lam (($i : :U64) (!a : (:Array 4 :U64)))
                       (:let ($a2 : (:Array 4 :U64)) (:array-set :U64 4 !a 0 $i)
                         (:array-set :U64 4 !a 1 (:array-get :U64 4 $a2 0))))))))";
-            let (ev1, _) = eval_src(
-                src,
+            // After `R7-S1-01`, `glam-kernel` properly rejects all three multi-use `!` terms at
+            // `check_object` time (`MultiplicityViolation`), while `glam-eval` preserves defense-in-depth
+            // if evaluated directly on an unchecked `resolve_object` AST!
+            let mut st_r3 = SpecStore::new();
+            let tx_r3 = parse_tx_sexpr(src).expect("R3-S3-01 parse");
+            let h_r3 = st_r3.insert(SpecNode {
+                parents: tx_r3.delta.add_parents,
+                clauses: tx_r3.delta.clauses,
+            });
+            assert!(
+                check_object(
+                    &mut st_r3,
+                    &mut CheckCache::new(),
+                    &std_eval_env(),
+                    h_r3.clone()
+                )
+                .is_err(),
+                "R7-S1-01: kernel must reject multi-use Usage::One binders inside ω-bound lambdas"
+            );
+            let resolved_r3 = glam_obj::resolve_object(&mut st_r3, h_r3).expect("R3-S3-01 resolve");
+            let ev1 = ObjectEvaluator::new(
+                resolved_r3.clone(),
                 EvalConfig {
                     max_steps: 200_000,
                     threads: 1,
                     par_threshold: 64,
                 },
             );
-            let (ev2, _) = eval_src(
-                src,
+            let ev2 = ObjectEvaluator::new(
+                resolved_r3,
                 EvalConfig {
                     max_steps: 200_000,
                     threads: 2,

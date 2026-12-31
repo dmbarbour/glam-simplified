@@ -729,12 +729,14 @@ fn verify_match_opacity_with_locals(
         let mut is_b = false;
         for _ in 0..16 {
             sty = whnf(env, &sty, OPACITY_WHNF_FUEL)?;
-            match sty {
+            match &sty {
                 Term::BorrowTy(inner) => {
                     is_b = true;
-                    sty = *inner;
+                    sty = (**inner).clone();
                 }
-                Term::DataTy { name, args } => return Ok(Some((is_b, name, args))),
+                Term::DataTy { name, args } => {
+                    return Ok(Some((is_b, name.clone(), args.clone())));
+                }
                 _ => return Ok(None),
             }
         }
@@ -895,14 +897,14 @@ fn verify_match_opacity_with_locals(
                         fst_mult,
                         fst_ty,
                         snd_ty,
-                    } = w
+                    } = &w
                     else {
                         return Err(ObjError::KernelCheckFailed {
                             slot: caller.clone(),
                             err: glam_kernel::KernelError::ExpectedSigma(Box::new(w)),
                         });
                     };
-                    (fst_mult, *fst_ty, *snd_ty)
+                    (*fst_mult, (**fst_ty).clone(), (**snd_ty).clone())
                 } else {
                     (Usage::Many, Term::UnitTy, Term::UnitTy)
                 };

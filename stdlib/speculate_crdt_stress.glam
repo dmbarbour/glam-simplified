@@ -21,6 +21,13 @@
     (bytes : :Bytes)
     (count : :U64))
 
+  (:struct FrozenDelta
+    (patch : :Bytes)
+    (added : :U64))
+
+  (:extend FrozenDelta
+    (:introduce empty : . = (:new . (patch #x"") (added 0))))
+
   (:struct :opaque :unique BufDelta
     (patch : :Bytes)
     (added : :U64))
@@ -35,6 +42,12 @@
             (:new .
               (patch (:bytes.push-le.u8 $patch $b))
               (added (:u64.add.wrap $added 1)))))))
+
+    (:introduce freeze : (:-> (! .) ^FrozenDelta) =
+      (:lam ((!d : .))
+        (:match !d . ^FrozenDelta
+          (:arm Mk ($added $patch)
+            (:new ^FrozenDelta (patch $patch) (added $added))))))
 
     (:introduce drop : (:-> (! .) :Unit) =
       (:lam ((!d : .))
@@ -54,45 +67,45 @@
               (bytes (:bytes.push-le.u8 $bytes $v))
               (count (:u64.add.wrap $count 1)))))))
 
-    (:introduce apply_delta : (:-> (! .) (! ^BufDelta) .) =
-      (:lam ((!b : .) (!d : ^BufDelta))
+    (:introduce apply_delta : (:-> (! .) ($ ^FrozenDelta) .) =
+      (:lam ((!b : .) ($d : ^FrozenDelta))
         (:match !b . .
           (:arm Mk ($bytes $count)
-            (:match !d (:unfold ^BufDelta) .
-              (:arm Mk ($added $patch)
-                (:new .
-                  (bytes (:bytes.concat $bytes $patch))
-                  (count (:u64.add.wrap $count $added)))))))))
+            (:new .
+              (bytes (:bytes.concat $bytes (:proj $d patch)))
+              (count (:u64.add.wrap $count (:proj $d added))))))))
 
     (:introduce freeze : (:-> (! .) :Bytes) =
       (:lam ((!b : .))
         (:match !b . :Bytes (:arm Mk ($bytes $count) $bytes)))))
 
-  ; Primary branch allocates transient symbolic pairs + pushes into branch-local `!d`, then FAILS
-  ; (`false`), triggering `O(1)` bump-arena rewind! Fallback succeeds and commits `!win` ONCE into `!buf`.
+  ; Primary branch allocates transient symbolic pairs + pushes into branch-local `:unique !d`,
+  ; explicitly drops `!d` and FAILS (`false`), triggering `O(1)` bump-arena rewind!
+  ; Fallback succeeds, freezes `!d`, and commits `$win` ONCE into `!buf`.
   (:introduce demo_speculate_delta : :Bytes =
     (:let* (((!buf : CodeBuf) (CodeBuf.empty))
             ((!buf : CodeBuf) (CodeBuf.push_u8 !buf 0xAAu8))
             ((!buf : CodeBuf)
               (:speculate !buf as &rb with (!d : BufDelta) (BufDelta.empty)
-                ; Primary branch: builds transient symbolic work then rejects -> triggers arena rewind!
+                ; Primary branch: builds transient symbolic work then drops `!d` & rejects -> arena rewind!
                 (:let* ((($base_len : :U64) (CodeBuf.len &rb))
                         (($junk1 : (:prod :U64 :U64)) (:pair ($ $base_len) 111 : (:prod :U64 :U64)))
                         (($junk2 : (:prod :U64 :U64)) (:pair ($ $base_len) 222 : (:prod :U64 :U64)))
                         (($junk3 : (:prod (:prod :U64 :U64) (:prod :U64 :U64)))
                           (:pair ($ $junk1) $junk2 : (:prod (:prod :U64 :U64) (:prod :U64 :U64))))
                         ((!d : BufDelta) (BufDelta.push_u8 !d 0xFFu8))
-                        ((!d : BufDelta) (BufDelta.push_u8 !d 0xEEu8)))
-                  (:pair ($ :false) !d : (:prod :Bool BufDelta)))
-                ; Fallback branch: reads `&rb` cleanly and commits `[0x11, 0x22]`!
+                        ((!d : BufDelta) (BufDelta.push_u8 !d 0xEEu8))
+                        (($u : :Unit) (BufDelta.drop !d)))
+                  (:pair ($ :false) (FrozenDelta.empty) : (:prod :Bool FrozenDelta)))
+                ; Fallback branch: reads `&rb` cleanly, freezes `!d`, and commits `[0x11, 0x22]`!
                 (:let* ((($base_len : :U64) (CodeBuf.len &rb))
                         ((!d : BufDelta) (BufDelta.push_u8 !d (:u64.cast.u8 (:u64.add.wrap 0x10 $base_len))))
                         ((!d : BufDelta) (BufDelta.push_u8 !d 0x22u8)))
-                  (:pair ($ :true) !d : (:prod :Bool BufDelta)))
-                ($ok !win)
+                  (:pair ($ :true) (BufDelta.freeze !d) : (:prod :Bool FrozenDelta)))
+                ($ok $win)
                 (:if $ok
-                  (CodeBuf.apply_delta !buf !win)
-                  (:let ($u : :Unit) (BufDelta.drop !win) !buf)))))
+                  (CodeBuf.apply_delta !buf $win)
+                  !buf))))
       (CodeBuf.freeze !buf)))
 
   ; =========================================================================
@@ -100,6 +113,14 @@
   ; =========================================================================
   (:struct :opaque :unique RegBank
     (regs : (:Array 8 :U64)))
+
+  (:struct FrozenOverlay
+    (dirty : :U64)
+    (vals  : (:Array 8 :U64)))
+
+  (:extend FrozenOverlay
+    (:introduce empty : . =
+      (:new . (dirty 0) (vals (:array-tabulate :U64 8 (:lam (($i : :U64)) 0))))))
 
   (:struct :opaque :unique RegOverlay
     (dirty : :U64)
@@ -113,20 +134,20 @@
       (:lam ((&rb : (:& .)) ($idx : :U64))
         (:array-get :U64 8 (:proj &rb regs) $idx)))
 
-    (:introduce apply_overlay : (:-> (! .) (! ^RegOverlay) .) =
-      (:lam ((!rb : .) (!ov : ^RegOverlay))
+    (:introduce apply_overlay : (:-> (! .) ($ ^FrozenOverlay) .) =
+      (:lam ((!rb : .) ($ov : ^FrozenOverlay))
         (:match !rb . .
           (:arm Mk ($regs)
-            (:match !ov (:unfold ^RegOverlay) .
-              (:arm Mk ($dirty $vals)
-                (:new .
-                  (regs
-                    (:array-tabulate :U64 8
-                      (:lam (($i : :U64))
-                        (:let ($bit : :U64) (:u64.shl 1 $i)
-                          (:if (:u64.ne (:u64.and $dirty $bit) 0)
-                            (:array-get :U64 8 $vals $i)
-                            (:array-get :U64 8 $regs $i)))))))))))))
+            (:let* ((($dirty : :U64) (:proj $ov dirty))
+                    (($vals  : (:Array 8 :U64)) (:proj $ov vals)))
+              (:new .
+                (regs
+                  (:array-tabulate :U64 8
+                    (:lam (($i : :U64))
+                      (:let ($bit : :U64) (:u64.shl 1 $i)
+                        (:if (:u64.ne (:u64.and $dirty $bit) 0)
+                          (:array-get :U64 8 $vals $i)
+                          (:array-get :U64 8 $regs $i))))))))))))
 
     (:introduce sum_freeze : (:-> (! .) :U64) =
       (:lam ((!rb : .))
@@ -152,12 +173,18 @@
           (:array-get :U64 8 (:proj &ov vals) $idx)
           (^RegBank.get &base $idx))))
 
+    (:introduce freeze : (:-> (! .) ^FrozenOverlay) =
+      (:lam ((!ov : .))
+        (:match !ov . ^FrozenOverlay
+          (:arm Mk ($dirty $vals)
+            (:new ^FrozenOverlay (dirty $dirty) (vals $vals))))))
+
     (:introduce drop : (:-> (! .) :Unit) =
       (:lam ((!ov : .))
         (:match !ov . :Unit (:arm Mk ($d $v) ())))))
 
   ; Speculates random-access writes on `RegBank` (`[0,10,20,30,40,50,60,70]`, sum=280):
-  ; Primary tries writing reg[2]=999 then fails; fallback writes reg[2]=100 and reg[5]=200 (reading
+  ; Primary tries writing reg[2]=999 then drops `!ov` & fails; fallback writes reg[2]=100 and reg[5]=200 (reading
   ; `&rb` + `&!ov`!) -> final sum = 280 - 20 + 100 - 50 + 200 = 510!
   (:introduce demo_speculate_overlay : :U64 =
     (:let* (((!regs : RegBank) (RegBank.zeroed))
@@ -170,15 +197,18 @@
               (:speculate !regs as &rb with (!ov : RegOverlay) (RegOverlay.empty)
                 (:let* (((!ov : RegOverlay) (RegOverlay.write !ov 2 999))
                         (($v2 : :U64) (RegOverlay.read &rb &!ov 2)))
-                  (:pair ($ (:u64.lt $v2 500)) !ov : (:prod :Bool RegOverlay)))
+                  (:if (:u64.lt $v2 500)
+                    (:pair ($ :true) (RegOverlay.freeze !ov) : (:prod :Bool FrozenOverlay))
+                    (:let ($u : :Unit) (RegOverlay.drop !ov)
+                      (:pair ($ :false) (FrozenOverlay.empty) : (:prod :Bool FrozenOverlay)))))
                 (:let* (((!ov : RegOverlay) (RegOverlay.write !ov 2 100))
                         (($r5_orig : :U64) (RegOverlay.read &rb &!ov 5))
                         ((!ov : RegOverlay) (RegOverlay.write !ov 5 (:u64.add.wrap $r5_orig 150))))
-                  (:pair ($ :true) !ov : (:prod :Bool RegOverlay)))
-                ($ok !win)
+                  (:pair ($ :true) (RegOverlay.freeze !ov) : (:prod :Bool FrozenOverlay)))
+                ($ok $win)
                 (:if $ok
-                  (RegBank.apply_overlay !regs !win)
-                  (:let ($u : :Unit) (RegOverlay.drop !win) !regs)))))
+                  (RegBank.apply_overlay !regs $win)
+                  !regs))))
       (:u64.add.wrap (RegBank.sum_freeze !regs) $par_check)))
 
   ; =========================================================================
