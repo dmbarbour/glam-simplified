@@ -5200,4 +5200,217 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r13_s3_scope_lazy_tyhint_erased_and_match() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let run_slot = |src: &str, slot: &str, cfg: EvalConfig| -> Result<Value, EvalError> {
+            let tx = parse_tx_sexpr(src).expect("parse tx");
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep =
+                check_object(&mut store, &mut cache, &std_eval_env(), root).expect("check_object");
+            ObjectEvaluator::new(rep.resolved, cfg).eval_slot(&SlotPath::single(slot))
+        };
+        // ------------------------------------------------------------------
+        // R13-S3-01 (HIGH): `stuck_elim_is_prop` / `let_pair_prop_flags` /
+        // `app_head_returns_prop` MUST preserve local binder `LocalTy`s!
+        // ------------------------------------------------------------------
+        {
+            let src1 = r#"(:tx
+              (:introduce main : :U64 =
+                (:proj
+                  (:record
+                    (k 42)
+                    (pf (:lam (($r : (:Record (P :Prop))) (!x : (:proj $r P))) !x)))
+                  k)))"#;
+            let v1 = run_slot(src1, "main", EvalConfig::default())
+                .expect("R13-S3-01a: local-binder Proj(:Prop) proof lambda must erase cleanly");
+            assert_eq!(v1, Value::Int(IntKind::U64, 42));
+
+            let src2 = r#"(:tx
+              (:introduce main : :U64 =
+                (:proj
+                  (:record
+                    (k 42)
+                    (pf (:lam (($lz : (:Lazy :Prop)) (!x : (:force $lz))) !x)))
+                  k)))"#;
+            let v2 = run_slot(src2, "main", EvalConfig::default()).expect(
+                "R13-S3-01b: local-binder Force(:Lazy :Prop) proof lambda must erase cleanly",
+            );
+            assert_eq!(v2, Value::Int(IntKind::U64, 42));
+
+            let src3 = r#"(:tx
+              (:abstract pf : (:pi (($p : (:sigma ($n : :U64) :Prop))) (:let-pair ($n $P) $p $P)))
+              (:introduce main : :U64 =
+                (:proj (:record (k 42) (q pf)) k)))"#;
+            let v3 = run_slot(src3, "main", EvalConfig::default()).expect(
+                "R13-S3-01c: let_pair_prop_flags with local binder must erase abstract Prop slot",
+            );
+            assert_eq!(v3, Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S3-02 (HIGH): `LazyVal` MUST NOT be over-erased on `Lazy Prop`,
+        // AND `Force(lz : Lazy Prop)` MUST be erased without evaluating `lz`!
+        // ------------------------------------------------------------------
+        {
+            let src_a = r#"(:tx
+              (:introduce a : (:Lazy :Prop) = (:lazy (:Eq :U64 0 0)))
+              (:introduce b : (:Lazy :Prop) = (:if :true (:lazy (:Eq :U64 0 0)) (:lazy (:Eq :U64 0 0))))
+              (:introduce c : (:Lazy :Prop) = (:force (:lazy (:lazy (:Eq :U64 0 0)))))
+              (:introduce r1 : (:Record (x (:Lazy :Prop))) =
+                (:let ($lz : (:Lazy :Prop)) (:lazy (:Eq :U64 0 0)) (:record (x $lz))))
+              (:introduce r2 : (:Record (x (:Lazy :Prop))) =
+                (:record (x (:lazy (:Eq :U64 0 0))))))"#;
+            let mut store = SpecStore::new();
+            let tx = parse_tx_sexpr(src_a).unwrap();
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+                .expect("R13-S3-02a check");
+            let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+            let va = ev.eval_slot(&SlotPath::single("a")).unwrap();
+            let vb = ev.eval_slot(&SlotPath::single("b")).unwrap();
+            let vc = ev.eval_slot(&SlotPath::single("c")).unwrap();
+            let vr1 = ev.eval_slot(&SlotPath::single("r1")).unwrap();
+            let vr2 = ev.eval_slot(&SlotPath::single("r2")).unwrap();
+            assert!(
+                matches!(va, Value::Lazy(_)),
+                "R13-S3-02a: Lazy Prop must evaluate to Value::Lazy, got {va:?}"
+            );
+            assert_eq!(va, vb, "R13-S3-02a: a and b must evaluate identically");
+            assert_eq!(va, vc, "R13-S3-02a: a and c must evaluate identically");
+            assert_eq!(vr1, vr2, "R13-S3-02a: r1 and r2 must evaluate identically");
+
+            let src_b = r#"(:tx
+              (:abstract abs_lz : (:Lazy :Prop))
+              (:introduce main : :U64 =
+                (:proj (:record (k 42) (p (:force abs_lz))) k)))"#;
+            let vb2 = run_slot(src_b, "main", EvalConfig::default())
+                .expect("R13-S3-02b: Force(abs_lz : Lazy Prop) must be erased cleanly");
+            assert_eq!(vb2, Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S3-03 (HIGH): Complete `ty_hint` plumbing across `RecordVal`,
+        // `LazyVal`, `Eq`, `EnvSlot::SecondClass`, & `eval_app_spine_to_slot`!
+        // ------------------------------------------------------------------
+        {
+            // (3a) Borrow obs_slot with RecordVal
+            let src_3a = r#"(:tx
+              (:introduce main : :U64 =
+                (:borrow 0 &b ($t $r)
+                  (:record (P (:Eq :U64 0 0)))
+                  (:proj (:record (k 42) (q (:lam ((!x : (:proj $r P))) !x))) k))))"#;
+            let v3a = run_slot(src_3a, "main", EvalConfig::default())
+                .expect("R13-S3-03a: Borrow obs RecordVal must carry ty_hint");
+            assert_eq!(v3a, Value::Int(IntKind::U64, 42));
+
+            // (3b) Borrow target with LazyVal
+            let src_3b = r#"(:tx
+              (:introduce main : :U64 =
+                (:borrow (:lazy (:Eq :U64 0 0)) &b ($lz $v) 0
+                  (:proj (:record (k 42) (q (:lam ((!x : (:force $lz))) !x))) k))))"#;
+            let v3b = run_slot(src_3b, "main", EvalConfig::default())
+                .expect("R13-S3-03b: Borrow target LazyVal must carry ty_hint");
+            assert_eq!(v3b, Value::Int(IntKind::U64, 42));
+
+            // (3c) Local SecondClass function in env
+            let src_3c = r#"(:tx
+              (:introduce main : :U64 =
+                (:let ($h : (:-> ($ :U64) (:Record (P :Prop))))
+                  (:lam (($n : :U64)) (:record (P (:Eq :U64 0 0))))
+                  (:proj (:record (k 42) (q (:lam ((!x : (:proj ($h 0) P))) !x))) k))))"#;
+            let v3c = run_slot(src_3c, "main", EvalConfig::default())
+                .expect("R13-S3-03c: SecondClass env slot must preserve ty_hint");
+            assert_eq!(v3c, Value::Int(IntKind::U64, 42));
+
+            // (3d) Builtin `array_get` returning `{ P : Prop }` into Borrow
+            let src_3d = r#"(:tx
+              (:introduce main : :U64 =
+                (:let ($arr : (:Array 1 (:Record (P :Prop))))
+                  (:array-tabulate (:Record (P :Prop)) 1
+                    (:lam (($i : :U64)) (:record (P (:Eq :U64 0 0)))))
+                  (:borrow (:array-get (:Record (P :Prop)) 1 $arr 0) &b ($r2 $v) 0
+                    (:proj (:record (k 42) (q (:lam ((!x : (:proj $r2 P))) !x))) k)))))"#;
+            let v3d = run_slot(src_3d, "main", EvalConfig::default())
+                .expect("R13-S3-03d: array_get returning {P: Prop} must carry ty_hint");
+            assert_eq!(v3d, Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S3-04 (HIGH): `eval_app_spine_to_slot` & `eval_to_slot(Lam/Rec)`
+        // MUST preserve `prop_family` & `erased_type_val` on erased returns!
+        // ------------------------------------------------------------------
+        {
+            let src_4a = r#"(:tx
+              (:introduce mk_prop : (:-> ($ :U64) :Prop) =
+                (:lam (($n : :U64)) (:Eq :U64 0 0)))
+              (:introduce main : :U64 =
+                (:borrow (mk_prop 0) &b ($P $v) 0
+                  (:proj (:record (k 42) (q (:lam ((!x : $P)) !x))) k))))"#;
+            let v4a = run_slot(src_4a, "main", EvalConfig::default())
+                .expect("R13-S3-04a: App returning Prop in Borrow must preserve prop_family");
+            assert_eq!(v4a, Value::Int(IntKind::U64, 42));
+
+            let src_4b = r#"(:tx
+              (:introduce main : :U64 =
+                (:borrow (:lam (($n : :U64)) (:Eq :U64 0 0)) &b ($F $v) 0
+                  (:let ($P : :Prop) ($F 0)
+                    (:proj (:record (k 42) (q (:lam ((!x : ($F 0))) !x))) k)))))"#;
+            let v4b = run_slot(src_4b, "main", EvalConfig::default())
+                .expect("R13-S3-04b: Lam returning Prop in Borrow must preserve prop_family");
+            assert_eq!(v4b, Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S3-05 (MEDIUM): `eval_lazy_val` MUST retain outer `Bool`/`Data`/
+        // `Record` values referenced in dependent type annotations!
+        // ------------------------------------------------------------------
+        {
+            let src_5 = r#"(:tx
+              (:abstract abs_pf : (:pi (($b : :Bool)) (:if $b :Prop :U64)))
+              (:introduce mk_lazy : (:pi (($b : :Bool)) (:Lazy :U64)) =
+                (:lam (($b : :Bool))
+                  (:lazy
+                    (:let ($q : (:if $b :Prop :U64)) (abs_pf $b) 42))))
+              (:introduce main : :U64 =
+                (:force (mk_lazy :true))))"#;
+            let v5 = run_slot(src_5, "main", EvalConfig::default())
+                .expect("R13-S3-05: LazyVal must retain Bool $b used in dependent Let.ty");
+            assert_eq!(v5, Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S3-06 (MEDIUM): `Term::Match` in `is_erased_type_in_scope` /
+        // `is_prop_type_in_scope` MUST inspect known `Value::Data` in `env`!
+        // ------------------------------------------------------------------
+        {
+            let src_6 = r#"(:tx
+              (:data Flag () (On) (Off))
+              (:abstract abs_fn :
+                (:pi (($f : (:Data Flag)))
+                  (:match $f Flag (:Type 0) (:arm On () :Prop) (:arm Off () :U64))))
+              (:introduce mk :
+                (:pi (($f : (:Data Flag)))
+                  (:sigma (!x : (:match $f Flag (:Type 0) (:arm On () :Prop) (:arm Off () :U64))) :U64)) =
+                (:lam (($f : (:Data Flag)))
+                  (:pair (! (abs_fn $f)) 42
+                    : (:sigma (!x : (:match $f Flag (:Type 0) (:arm On () :Prop) (:arm Off () :U64))) :U64))))
+              (:introduce main : (:sigma (!x : :Prop) :U64) =
+                (mk (:ctor Flag.On))))"#;
+            let v6 = run_slot(src_6, "main", EvalConfig::default())
+                .expect("R13-S3-06: Match type over known Flag.On must erase Prop arm");
+            assert_eq!(v6, Value::pair(Value::Erased, Value::Int(IntKind::U64, 42)));
+        }
+    }
 }
