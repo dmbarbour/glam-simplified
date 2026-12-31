@@ -3302,4 +3302,567 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r4_s2_cycles_pathmap_opacity_replace_infer_printer_and_wire() {
+        use glam_hash::{CasEnvelope, HashAlg, NodeKind, WireWriter};
+        use glam_kernel::{IntKind, MatchArm};
+
+        let uri = |h: &SpecHash| format!("@{h}");
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+
+        // ------------------------------------------------------------------
+        // R4-S2-01: Cyclic `ReadDep::Interface` concrete Term slots MUST fail
+        // with `ObjError::SlotDependencyCycle` (preventing proof fabrication)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let h_self = insert_tx(
+                &mut store,
+                "(:tx (:introduce absurd : (:Eq :U64 0 1) = absurd))",
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, h_self),
+                    Err(ObjError::SlotDependencyCycle(_))
+                ),
+                "R4-S2-01: self-referential ReadDep::Interface slot must fail with SlotDependencyCycle"
+            );
+            let h_mutual = insert_tx(
+                &mut store,
+                "(:tx
+                  (:introduce a : :U64 = b)
+                  (:introduce b : :U64 = a))",
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, h_mutual),
+                    Err(ObjError::SlotDependencyCycle(_))
+                ),
+                "R4-S2-01: mutually cyclic ReadDep::Interface slots must fail with SlotDependencyCycle"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-02: `"@root"` (and reserved `@`-prefixed segments) MUST be
+        // rejected in PathMap rules, S-expr prefix patterns, wire envelopes,
+        // and `relativize_sym` (closing PathMap::forbid escape)!
+        // ------------------------------------------------------------------
+        {
+            let mut rules = std::collections::BTreeMap::new();
+            rules.insert(
+                vec!["dummy".to_string()],
+                Some(vec!["@root".to_string(), "secret".to_string()]),
+            );
+            assert!(
+                PathMap::from_rules(rules).is_err(),
+                "R4-S2-02: PathMap::from_rules must reject @root segment"
+            );
+            assert!(
+                parse_tx_sexpr(
+                    "(:tx (:add-parent @blake3-256:0000000000000000000000000000000000000000000000000000000000000000 (:map (:rule dummy \"@root.secret\"))))"
+                )
+                .is_err(),
+                "R4-S2-02: parse_tx_sexpr must reject @root in :map rule RHS"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-03: `verify_match_opacity` must match kernel borrow/field rules,
+        // use fuel 4096, fail closed on untypable Match, and inspect DataDecl/StructDecl/Abstract!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let host = insert_tx(
+                &mut store,
+                "(:tx
+                  (:data :opaque Secret () (Mk ($ :U64)))
+                  (:data Box () (Wrap ($ ^Secret))))",
+            );
+            // Defect 1: re-borrow in `Term::Borrow` extracting `:opaque Secret` without `:unfold`
+            let steal_reborrow = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host.clone()))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("steal"),
+                        ClauseKind::Introduce {
+                            contract: Term::arrow(
+                                Usage::Many,
+                                Term::borrow_ty(Term::DataTy {
+                                    name: "Box".into(),
+                                    args: vec![],
+                                }),
+                                Term::u64_ty(),
+                            ),
+                            body: SlotBody::term(
+                                Term::lam(
+                                    Usage::Many,
+                                    Term::borrow_ty(Term::DataTy {
+                                        name: "Box".into(),
+                                        args: vec![],
+                                    }),
+                                    Term::borrow(
+                                        Term::Var(0),
+                                        Term::Match {
+                                            scrutinee: Box::new(Term::Var(0)),
+                                            ret_ty: Box::new(Term::DataTy {
+                                                name: "Secret".into(),
+                                                args: vec![],
+                                            }),
+                                            arms: vec![MatchArm {
+                                                ctor_idx: 0,
+                                                field_count: 1,
+                                                body: Term::Var(0),
+                                            }],
+                                        },
+                                        Term::Match {
+                                            scrutinee: Box::new(Term::Var(0)),
+                                            ret_ty: Box::new(Term::u64_ty()),
+                                            arms: vec![MatchArm {
+                                                ctor_idx: 0,
+                                                field_count: 1,
+                                                body: Term::Var(0),
+                                            }],
+                                        },
+                                    ),
+                                ),
+                                vec![
+                                    ReadDep::interface(SlotPath::single("Box")),
+                                    ReadDep::interface(SlotPath::single("Secret")),
+                                ],
+                            ),
+                        },
+                    )),
+            );
+            assert!(
+                matches!(
+                    check_object(&mut store, &mut cache, &Env::new(), steal_reborrow),
+                    Err(ObjError::OpaqueTypeViolation { .. })
+                ),
+                "R4-S2-03(1): re-borrow + opaque Match MUST fail with OpaqueTypeViolation"
+            );
+
+            // Defect 2: borrowed match arm copyable field passed through `id : Secret -> Secret`
+            let steal_copy_arm = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host.clone()))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("id_s"),
+                        ClauseKind::Introduce {
+                            contract: Term::arrow(
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: "Secret".into(),
+                                    args: vec![],
+                                },
+                                Term::DataTy {
+                                    name: "Secret".into(),
+                                    args: vec![],
+                                },
+                            ),
+                            body: SlotBody::term(
+                                Term::lam(
+                                    Usage::Many,
+                                    Term::DataTy {
+                                        name: "Secret".into(),
+                                        args: vec![],
+                                    },
+                                    Term::Var(0),
+                                ),
+                                vec![ReadDep::interface(SlotPath::single("Secret"))],
+                            ),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("steal2"),
+                        ClauseKind::Introduce {
+                            contract: Term::arrow(
+                                Usage::Many,
+                                Term::borrow_ty(Term::DataTy {
+                                    name: "Box".into(),
+                                    args: vec![],
+                                }),
+                                Term::u64_ty(),
+                            ),
+                            body: SlotBody::term(
+                                Term::lam(
+                                    Usage::Many,
+                                    Term::borrow_ty(Term::DataTy {
+                                        name: "Box".into(),
+                                        args: vec![],
+                                    }),
+                                    Term::Match {
+                                        scrutinee: Box::new(Term::Var(0)),
+                                        ret_ty: Box::new(Term::u64_ty()),
+                                        arms: vec![MatchArm {
+                                            ctor_idx: 0,
+                                            field_count: 1,
+                                            body: Term::Match {
+                                                scrutinee: Box::new(Term::app(
+                                                    Term::Global("id_s".into()),
+                                                    Term::Var(0),
+                                                )),
+                                                ret_ty: Box::new(Term::u64_ty()),
+                                                arms: vec![MatchArm {
+                                                    ctor_idx: 0,
+                                                    field_count: 1,
+                                                    body: Term::Var(0),
+                                                }],
+                                            },
+                                        }],
+                                    },
+                                ),
+                                vec![
+                                    ReadDep::interface(SlotPath::single("Box")),
+                                    ReadDep::interface(SlotPath::single("Secret")),
+                                    ReadDep::interface(SlotPath::single("id_s")),
+                                ],
+                            ),
+                        },
+                    )),
+            );
+            assert!(
+                matches!(
+                    check_object(&mut store, &mut cache, &Env::new(), steal_copy_arm),
+                    Err(ObjError::OpaqueTypeViolation { .. })
+                ),
+                "R4-S2-03(2): borrowed match arm copyable field + opaque Match MUST fail with OpaqueTypeViolation"
+            );
+
+            // Defect 4: raw `Term::Match` on `:opaque Secret` inside an `Abstract` contract!
+            let steal_abs = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("abs_leak"),
+                        ClauseKind::Abstract {
+                            contract: Term::pi(
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: "Secret".into(),
+                                    args: vec![],
+                                },
+                                Term::eq(
+                                    Term::u64_ty(),
+                                    Term::Match {
+                                        scrutinee: Box::new(Term::Var(0)),
+                                        ret_ty: Box::new(Term::u64_ty()),
+                                        arms: vec![MatchArm {
+                                            ctor_idx: 0,
+                                            field_count: 1,
+                                            body: Term::Var(0),
+                                        }],
+                                    },
+                                    Term::u64_val(0),
+                                ),
+                            ),
+                            deps: vec![ReadDep::interface(SlotPath::single("Secret"))],
+                        },
+                    )),
+            );
+            assert!(
+                matches!(
+                    check_object(&mut store, &mut cache, &Env::new(), steal_abs),
+                    Err(ObjError::OpaqueTypeViolation { .. })
+                ),
+                "R4-S2-03(4): raw Term::Match on :opaque type inside Abstract contract MUST fail"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-04: `Replace` MUST respect ancestry (symmetric diamond conflict
+        // vs Remove/Override/Replace/Introduce) + defer OverrideContractMismatch!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let l_rem = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+            );
+            let r_rep = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:replace x : :U64 = 20))",
+                    uri(&base)
+                ),
+            );
+            let m_lr = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&l_rem),
+                    uri(&r_rep)
+                ),
+            );
+            let m_rl = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&r_rep),
+                    uri(&l_rem)
+                ),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, m_lr),
+                    Err(ObjError::DiamondConflict { .. })
+                ),
+                "R4-S2-04: [Remove, Replace] must raise DiamondConflict"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, m_rl),
+                    Err(ObjError::DiamondConflict { .. })
+                ),
+                "R4-S2-04: [Replace, Remove] must symmetrically raise DiamondConflict"
+            );
+
+            // Replace vs Replace diamond
+            let l_rep = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:replace x : :U64 = 10))",
+                    uri(&base)
+                ),
+            );
+            let rr_lr = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&l_rep),
+                    uri(&r_rep)
+                ),
+            );
+            let rr_rl = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}))",
+                    uri(&r_rep),
+                    uri(&l_rep)
+                ),
+            );
+            assert!(matches!(
+                resolve_object(&mut store, rr_lr),
+                Err(ObjError::DiamondConflict { .. })
+            ));
+            assert!(matches!(
+                resolve_object(&mut store, rr_rl),
+                Err(ObjError::DiamondConflict { .. })
+            ));
+
+            // Join Replace resolves L(Replace : Bool) vs R(Override : U64) in BOTH orders!
+            let l_bool = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:replace x : :Bool = :true))",
+                    uri(&base)
+                ),
+            );
+            let r_u64 = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:override x : :U64 = 2))",
+                    uri(&base)
+                ),
+            );
+            let join_lr = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 99))",
+                    uri(&l_bool),
+                    uri(&r_u64)
+                ),
+            );
+            let join_rl = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 99))",
+                    uri(&r_u64),
+                    uri(&l_bool)
+                ),
+            );
+            assert!(
+                resolve_object(&mut store, join_lr).is_ok(),
+                "R4-S2-04: join_lr should resolve"
+            );
+            assert!(
+                resolve_object(&mut store, join_rl).is_ok(),
+                "R4-S2-04: join_rl should resolve symmetrically"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-05: Phase 2 `local_spec` must propagate `RemoveTree` on inherited
+        // slots to downstream LateBound inheritors (no zombie C.y)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let h = insert_tx(
+                &mut store,
+                "(:tx
+                  (:extend A (:introduce x : :U64 = 1) (:introduce y : :U64 = 2))
+                  (:extend B (:add-parent ^A))
+                  (:remove-tree B.y)
+                  (:extend C (:add-parent ^B)))",
+            );
+            let obj = resolve_object(&mut store, h).expect("R4-S2-05 resolve");
+            assert!(obj.slots.contains_key(&SlotPath::from_dotted("C.x")));
+            assert!(
+                !obj.slots.contains_key(&SlotPath::from_dotted("C.y")),
+                "R4-S2-05: C inheriting B after (:remove-tree B.y) must NOT resurrect zombie C.y"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-06: `:alias` synthesis order must be topological, not alphabetical!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let h = insert_tx(
+                &mut store,
+                "(:tx
+                  (:introduce id : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T) =
+                    (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+                  (:data Box ((~n : :U64)) (Mk ($ :U64)))
+                  (:alias A = (:Record (eq (:Eq B (:ctor Box.Mk 1) (:ctor Box.Mk 1)))))
+                  (:alias B = (:Data Box (:auto id 4))))",
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), h).expect(
+                "R4-S2-06: alias A referencing alphabetically later synthesized alias B must pass",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-07 & R4-S2-08: `pre_mode_env` real DataDecl ctors + `build_print_env`
+        // nominal struct multiplicities & `ambient_synth_env()` roundtrip!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let h_wrap = insert_tx(
+                &mut store,
+                "(:tx
+                  (:data :linear Wrap ((~A : (:Type 0))) (Mk (! ~A)))
+                  (:struct :unique UniqBox (x : :U64))
+                  (:struct :linear :unique Holder (w : (:Data ^Wrap ^UniqBox))))",
+            );
+            let rep_w = check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_wrap)
+                .expect("R4-S2-08: linear:unique struct holding parameterized DataTy(UniqBox) must pass");
+            let printed_w = print_resolved_object(&rep_w.resolved);
+            let rt_w = insert_tx(&mut store, &format!("(:tx {printed_w})"));
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), rt_w)
+                .expect("R4-S2-08: printed Holder must round-trip cleanly");
+
+            let h_print = insert_tx(
+                &mut store,
+                "(:tx
+                  (:struct :linear Inner (x : :U64))
+                  (:struct :linear Outer (i : ^Inner))
+                  (:data :opaque Alpha () (A ($ :U64)))
+                  (:data Beta () (B ($ :U64)))
+                  (:introduce b_val : Beta = (:ctor Beta.B 42))
+                  (:introduce read_b : :U64 = (:match b_val Beta :U64 (:arm B ($x) $x))))",
+            );
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_print)
+                .expect("R4-S2-07: initial check must pass");
+            let printed = print_resolved_object(&rep.resolved);
+            assert!(
+                printed.contains("(:match b_val Beta :U64"),
+                "R4-S2-07: printer must infer Beta (not fallback Alpha), got:\n{printed}"
+            );
+            let roundtrip = insert_tx(&mut store, &format!("(:tx {printed})"));
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), roundtrip)
+                .expect("R4-S2-07: printed source must round-trip cleanly through check_object");
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-09: Multi-round `discovered_nested` must not leave LateBound
+        // inheritors of nested prefixes with stale/empty `local_spec`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let outer_proto = insert_tx(
+                &mut store,
+                "(:tx
+                  (:extend Helper (:introduce val : :U64 = 42))
+                  (:extend Inner (:add-parent ^Helper)))",
+            );
+            let host = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx
+                      (:extend A (:add-parent {}))
+                      (:extend A.Inner (:override val = 99))
+                      (:extend B (:add-parent ^A.Inner)))",
+                    uri(&outer_proto)
+                ),
+            );
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), host)
+                .expect("R4-S2-09: B inheriting ^A.Inner after nested discovery must pass");
+            assert_eq!(
+                rep.resolved.slots[&SlotPath::from_dotted("B.val")].top_term(),
+                Some(&Term::u64_val(99)),
+                "R4-S2-09: B.val must inherit A.Inner's overridden val = 99"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-10: Valid >= 256-step `:let*` chain MUST pack & unpack cleanly
+        // without hitting MAX_WIRE_DEPTH (while non-Let depth >= 256 is still rejected)!
+        // ------------------------------------------------------------------
+        {
+            let mut src = String::from("(:tx (:introduce big : :U64 = (:let* (");
+            for i in 0..300 {
+                if i == 0 {
+                    src.push_str("($x0 : :U64 1)");
+                } else {
+                    src.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
+                }
+            }
+            src.push_str(") $x299)))");
+            let tx = parse_tx_sexpr(&src).expect("R4-S2-10: parse 300-step :let*");
+            let spec = SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            };
+            let env = pack_spec_envelope(&spec, HashAlg::Blake3_256);
+            let unpacked = unpack_spec_envelope(&env)
+                .expect("R4-S2-10: 300-step :let* envelope must unpack cleanly");
+            assert_eq!(spec, unpacked);
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S2-L1 & R4-S2-L2: Canonical wire decoding (IntVal mask, @root::Ctor)
+        // and non-leading @root rejection in `validate_decl_slot_path`!
+        // ------------------------------------------------------------------
+        {
+            assert!(
+                parse_tx_sexpr("(:tx (:introduce a.@root : :U64 = 1))").is_err(),
+                "R4-S2-L2: non-leading @root segment must be rejected by S-expr parser"
+            );
+            // Non-canonical unmasked IntVal(U8, 0x1234) on wire must be rejected
+            let mut w = WireWriter::new();
+            w.write_u32(0); // 0 parents
+            w.write_u32(1); // 1 clause
+            w.write_u32(1).write_str("bad"); // SlotPath(["bad"])
+            w.write_u8(2); // ClauseKind::Introduce
+            w.write_u8(16).write_u8(IntKind::U8.tag()); // contract: U8
+            w.write_u8(0); // SlotBody::Term
+            w.write_u8(17).write_u8(IntKind::U8.tag()).write_u64(0x1234); // unmasked U8!
+            w.write_u32(0); // 0 deps
+            let bad_env =
+                CasEnvelope::new(NodeKind::Spec, HashAlg::Blake3_256, vec![], w.into_bytes());
+            assert!(
+                unpack_spec_envelope(&bad_env).is_err(),
+                "R4-S2-L1: unmasked IntVal(U8, 0x1234) must be rejected on wire decode"
+            );
+        }
+    }
 }
