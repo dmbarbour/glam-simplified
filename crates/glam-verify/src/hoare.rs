@@ -1398,8 +1398,8 @@ pub fn package_pcc_dir(
     );
 
     let mut root = Dir::new();
-    root.insert("bin", LazyArtifact::eager(Artifact::Dir(bin_dir)));
-    root.insert("proofs", LazyArtifact::eager(Artifact::Dir(proofs_dir)));
+    root.insert("bin", LazyArtifact::eager(Artifact::dir(bin_dir)));
+    root.insert("proofs", LazyArtifact::eager(Artifact::dir(proofs_dir)));
     Ok((root, bin_hash))
 }
 

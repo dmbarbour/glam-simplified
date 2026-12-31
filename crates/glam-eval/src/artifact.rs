@@ -17,14 +17,24 @@ use crate::value::{ArrayBuf, Value};
 /// Maximum number of blob entries materialized by `Dir::try_collect_blobs` to defeat
 /// exponential DAG zip-bombs (`2^40`-path DAG directories, `R4-S3-06`).
 pub const MAX_COLLECT_BLOBS: usize = 100_000;
+/// Maximum byte length of a single `Dir` entry name (`R5-S3-04`, `R5-S3-06`).
+pub const MAX_DIR_ENTRY_NAME_BYTES: usize = 4096;
+/// Maximum cumulative materialized path string bytes in `Dir::try_collect_blobs_bounded` (`R5-S3-06`).
+pub const MAX_COLLECT_PATH_BYTES: usize = 32 * 1024 * 1024;
 
 type LazyChunkFn = Arc<dyn Fn() -> Arc<[u8]> + Send + Sync>;
 
 /// Validate a single `Dir` entry name against path traversal, empty names,
-/// separators, and control characters (`AUD-056`).
+/// separators, control characters, and excessive length (`AUD-056`, `R5-S3-04`).
 pub fn validate_dir_entry_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(format!("invalid Dir entry name '{name}'"));
+    }
+    if name.len() > MAX_DIR_ENTRY_NAME_BYTES {
+        return Err(format!(
+            "Dir entry name exceeds {MAX_DIR_ENTRY_NAME_BYTES} byte limit (len={})",
+            name.len()
+        ));
     }
     if name.contains('/') || name.contains('\\') || name.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(format!(
@@ -285,11 +295,17 @@ impl Monoid for BlobRope {
     }
 }
 
-/// Primitive output artifact node: either a lazy `BlobRope` or a lazy `Dir`.
+/// Primitive output artifact node: either a lazy `BlobRope` or an `Arc`-shared lazy `Dir` (`R5-S3-04`).
 #[derive(Clone)]
 pub enum Artifact {
     Blob(BlobRope),
-    Dir(Dir),
+    Dir(Arc<Dir>),
+}
+
+impl Artifact {
+    pub fn dir(d: Dir) -> Self {
+        Artifact::Dir(Arc::new(d))
+    }
 }
 
 type LazyArtifactFn = Box<dyn FnOnce() -> Result<Artifact, String> + Send + Sync>;
@@ -410,6 +426,7 @@ impl LazyArtifact {
 #[derive(Clone, Default)]
 pub struct Dir {
     entries: BTreeMap<String, LazyArtifact>,
+    key_bytes: usize,
 }
 
 impl Dir {
@@ -425,7 +442,10 @@ impl Dir {
     ) -> Result<(), String> {
         let name = name.into();
         validate_dir_entry_name(&name)?;
-        self.entries.insert(name, entry);
+        let add_len = name.len();
+        if self.entries.insert(name, entry).is_none() {
+            self.key_bytes = self.key_bytes.saturating_add(add_len);
+        }
         Ok(())
     }
 
@@ -436,6 +456,11 @@ impl Dir {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Cumulative UTF-8 byte length of all direct entry names in this `Dir` (`R5-S3-04`).
+    pub fn key_bytes(&self) -> usize {
+        self.key_bytes
     }
 
     pub fn is_empty(&self) -> bool {
@@ -573,7 +598,7 @@ impl Dir {
     }
 
     /// Iteratively collect all `(path_segments, BlobRope)` leaves in sorted order up to
-    /// `max_entries`, propagating errors in `O(1)` Rust stack (`R3-S3-04`, `R4-S3-06`).
+    /// `max_entries`, bounding depth and cumulative path bytes to defeat DAG path bombs (`R3-S3-04`, `R4-S3-06`, `R5-S3-06`).
     pub fn try_collect_blobs_bounded(
         &self,
         max_entries: usize,
@@ -587,6 +612,8 @@ impl Dir {
         let mut visited_dirs: usize = 1;
         let max_dirs = max_entries.saturating_mul(2).max(256);
         let mut prefix: Vec<String> = Vec::new();
+        let mut prefix_bytes: usize = 0;
+        let mut total_path_bytes: usize = 0;
         let mut stack = vec![CollectFrame {
             entries: self.entries.iter().map(|(k, v)| (k.as_str(), v)).collect(),
             next_idx: 0,
@@ -604,6 +631,15 @@ impl Dir {
                                 "Dir exceeds maximum collectable blob entry limit ({max_entries})"
                             ));
                         }
+                        let leaf_path_bytes = prefix_bytes
+                            .saturating_add(name.len())
+                            .saturating_add(prefix.len().saturating_add(1).saturating_mul(24));
+                        total_path_bytes = total_path_bytes.saturating_add(leaf_path_bytes);
+                        if total_path_bytes > MAX_COLLECT_PATH_BYTES {
+                            return Err(format!(
+                                "Dir exceeds maximum collectable path byte limit ({MAX_COLLECT_PATH_BYTES})"
+                            ));
+                        }
                         let mut full = prefix.clone();
                         full.push(name.to_string());
                         out.push((full, b.clone()));
@@ -615,6 +651,7 @@ impl Dir {
                                 "Dir exceeds maximum collectable directory traversal limit ({max_dirs})"
                             ));
                         }
+                        prefix_bytes = prefix_bytes.saturating_add(name.len());
                         prefix.push(name.to_string());
                         stack.push(CollectFrame {
                             entries: sub.entries.iter().map(|(k, v)| (k.as_str(), v)).collect(),
@@ -625,8 +662,10 @@ impl Dir {
                 }
             } else {
                 let done = stack.pop().unwrap();
-                if done.pushed_name {
-                    prefix.pop();
+                if done.pushed_name
+                    && let Some(popped) = prefix.pop()
+                {
+                    prefix_bytes = prefix_bytes.saturating_sub(popped.len());
                 }
             }
         }
@@ -706,14 +745,14 @@ pub(crate) fn drop_values_and_dirs(
         } else if let Some(map) = dir_maps.pop() {
             for (_, mut lazy) in map {
                 if let Some(inner) = Arc::get_mut(&mut lazy.inner) {
-                    if let Some(Ok(Artifact::Dir(sub))) = inner.cache.get_mut()
+                    if let Some(Ok(Artifact::Dir(sub_arc))) = inner.cache.get_mut()
+                        && let Some(sub) = Arc::get_mut(sub_arc)
                         && !sub.entries.is_empty()
                     {
                         dir_maps.push(std::mem::take(&mut sub.entries));
                     }
-                    if let Ok(mut guard) = inner.thunk.lock()
-                        && let Some(LazyThunk::EvalLazyBlob { handle, .. }) = guard.take()
-                    {
+                    let mut guard = inner.thunk.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(LazyThunk::EvalLazyBlob { handle, .. }) = guard.take() {
                         vals.push(handle);
                     }
                 }

@@ -248,7 +248,7 @@ pub struct LazyHandle {
 /// `Data.fields`, `Array`, `Lazy`) are `Arc`-shared so `Value::clone()` is strictly `O(1)`
 /// (preventing deep-clone OOM and stack overflow while preserving `O(log N)` persistent trees,
 /// `R3-S3-03`, `R3-S3-05`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Value {
     /// Erased (`0`-multiplicity) proof or type witness — zero runtime computation!
     Erased,
@@ -870,10 +870,16 @@ impl Value {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fn fmt_bounded(v: &Value, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
-            if depth >= 16 {
+        fn fmt_bounded(
+            v: &Value,
+            f: &mut fmt::Formatter<'_>,
+            depth: usize,
+            rem: &mut usize,
+        ) -> fmt::Result {
+            if depth >= 16 || *rem == 0 {
                 return write!(f, "...");
             }
+            *rem -= 1;
             match v {
                 Value::Erased => write!(f, "<erased>"),
                 Value::Unit => write!(f, "()"),
@@ -893,16 +899,20 @@ impl fmt::Display for Value {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
+                        if *rem == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
                         write!(f, "{k}: ")?;
-                        fmt_bounded(v, f, depth + 1)?;
+                        fmt_bounded(v, f, depth + 1, rem)?;
                     }
                     write!(f, " }}")
                 }
                 Value::Pair(ab) => {
                     write!(f, "(")?;
-                    fmt_bounded(&ab.0, f, depth + 1)?;
+                    fmt_bounded(&ab.0, f, depth + 1, rem)?;
                     write!(f, ", ")?;
-                    fmt_bounded(&ab.1, f, depth + 1)?;
+                    fmt_bounded(&ab.1, f, depth + 1, rem)?;
                     write!(f, ")")
                 }
                 Value::Data {
@@ -916,6 +926,78 @@ impl fmt::Display for Value {
                 Value::Dir(d) => write!(f, "Dir({} entries)", d.len()),
             }
         }
-        fmt_bounded(self, f, 0)
+        let mut rem = 1024usize;
+        fmt_bounded(self, f, 0, &mut rem)
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn dbg_bounded(
+            v: &Value,
+            f: &mut fmt::Formatter<'_>,
+            depth: usize,
+            rem: &mut usize,
+        ) -> fmt::Result {
+            if depth >= 16 || *rem == 0 {
+                return write!(f, "...");
+            }
+            *rem -= 1;
+            match v {
+                Value::Erased => write!(f, "Erased"),
+                Value::Unit => write!(f, "Unit"),
+                Value::Bool(b) => write!(f, "Bool({b})"),
+                Value::Int(k, n) => write!(f, "Int({k:?}, {n})"),
+                Value::Str(s) => write!(f, "Str({s:?})"),
+                Value::Bytes(b) => write!(f, "Bytes({} B)", b.len()),
+                Value::Record(fields) => {
+                    write!(f, "Record([")?;
+                    for (i, (k, val)) in fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        if *rem == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
+                        write!(f, "({k:?}, ")?;
+                        dbg_bounded(val, f, depth + 1, rem)?;
+                        write!(f, ")")?;
+                    }
+                    write!(f, "])")
+                }
+                Value::Pair(ab) => {
+                    write!(f, "Pair(")?;
+                    dbg_bounded(&ab.0, f, depth + 1, rem)?;
+                    write!(f, ", ")?;
+                    dbg_bounded(&ab.1, f, depth + 1, rem)?;
+                    write!(f, ")")
+                }
+                Value::Data {
+                    data_name,
+                    ctor_idx,
+                    fields,
+                } => {
+                    write!(f, "Data({data_name}#{ctor_idx}, [")?;
+                    for (i, fld) in fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        if *rem == 0 {
+                            write!(f, "...")?;
+                            break;
+                        }
+                        dbg_bounded(fld, f, depth + 1, rem)?;
+                    }
+                    write!(f, "])")
+                }
+                Value::Array(buf) => write!(f, "Array(len={})", buf.len()),
+                Value::Lazy(_) => write!(f, "Lazy(<thunk>)"),
+                Value::Blob(b) => write!(f, "Blob({b:?})"),
+                Value::Dir(d) => write!(f, "Dir({d:?})"),
+            }
+        }
+        let mut rem = 1024usize;
+        dbg_bounded(self, f, 0, &mut rem)
     }
 }
