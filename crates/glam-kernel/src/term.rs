@@ -20,7 +20,7 @@ pub struct MatchArm {
 ///
 /// Local variable names are absent from the kernel AST so alpha-equivalent
 /// terms hash identically.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Term {
     Type(u32),
     Prop,
@@ -135,6 +135,47 @@ pub enum Term {
         primary: Box<Term>,
         fallback: Box<Term>,
     },
+}
+
+impl Clone for Term {
+    fn clone(&self) -> Self {
+        match self {
+            Term::Type(u) => Term::Type(*u),
+            Term::Prop => Term::Prop,
+            Term::Var(i) => Term::Var(*i),
+            Term::Global(s) => Term::Global(s.clone()),
+            Term::UnitTy => Term::UnitTy,
+            Term::UnitVal => Term::UnitVal,
+            Term::BoolTy => Term::BoolTy,
+            Term::BoolVal(b) => Term::BoolVal(*b),
+            Term::IntTy(k) => Term::IntTy(*k),
+            Term::IntVal(k, n) => Term::IntVal(*k, *n),
+            Term::StrTy => Term::StrTy,
+            Term::StrVal(s) => Term::StrVal(s.clone()),
+            Term::BytesTy => Term::BytesTy,
+            Term::BytesVal(b) => Term::BytesVal(b.clone()),
+            Term::Let { .. } => {
+                let mut frames: Vec<(Usage, Term, Term)> = Vec::new();
+                let mut cur = self;
+                while let Term::Let {
+                    mult,
+                    ty,
+                    val,
+                    body,
+                } = cur
+                {
+                    frames.push((*mult, (**ty).clone(), (**val).clone()));
+                    cur = body;
+                }
+                let mut acc = cur.clone();
+                while let Some((mult, ty, val)) = frames.pop() {
+                    acc = Term::let_in(mult, ty, val, acc);
+                }
+                acc
+            }
+            _ => self.map_children(&mut |_, c| c.clone()),
+        }
+    }
 }
 
 impl Term {
@@ -492,7 +533,29 @@ impl Term {
     }
 
     /// Shift free de Bruijn indices `>= cutoff` by `delta`.
+    /// Iteratively handles flat `Term::Let` spines in O(1) stack (`R6-S1-05`).
     pub fn shift(&self, delta: isize, cutoff: usize) -> Term {
+        if let Term::Let { .. } = self {
+            let mut frames: Vec<(Usage, Term, Term)> = Vec::new();
+            let mut cur = self;
+            let mut cut = cutoff;
+            while let Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } = cur
+            {
+                frames.push((*mult, ty.shift(delta, cut), val.shift(delta, cut)));
+                cut = cut.saturating_add(1);
+                cur = body;
+            }
+            let mut acc = cur.shift(delta, cut);
+            while let Some((mult, ty, val)) = frames.pop() {
+                acc = Term::let_in(mult, ty, val, acc);
+            }
+            return acc;
+        }
         if let Term::Var(i) = self {
             return Term::Var(if *i >= cutoff {
                 if delta >= 0 {
@@ -509,9 +572,35 @@ impl Term {
 
     /// Capture-avoiding substitution of `replacement` for de Bruijn index `target`.
     /// Tracks binder depth as an integer so `replacement` is shifted only at actual hits
-    /// (`O(|self| + hits * |replacement|)` instead of `O(binders * |replacement|)`).
+    /// (`O(|self| + hits * |replacement|)` instead of `O(binders * |replacement|)`), and
+    /// iterates flat `Term::Let` spines in O(1) stack (`R6-S1-05`).
     pub fn subst(&self, target: usize, replacement: &Term) -> Term {
         fn go(term: &Term, target: usize, depth: usize, replacement: &Term) -> Term {
+            if let Term::Let { .. } = term {
+                let mut frames: Vec<(Usage, Term, Term)> = Vec::new();
+                let mut cur = term;
+                let mut d = depth;
+                while let Term::Let {
+                    mult,
+                    ty,
+                    val,
+                    body,
+                } = cur
+                {
+                    frames.push((
+                        *mult,
+                        go(ty, target, d, replacement),
+                        go(val, target, d, replacement),
+                    ));
+                    d = d.saturating_add(1);
+                    cur = body;
+                }
+                let mut acc = go(cur, target, d, replacement);
+                while let Some((mult, ty, val)) = frames.pop() {
+                    acc = Term::let_in(mult, ty, val, acc);
+                }
+                return acc;
+            }
             if let Term::Var(i) = term {
                 return if *i == target.saturating_add(depth) {
                     if depth == 0 {

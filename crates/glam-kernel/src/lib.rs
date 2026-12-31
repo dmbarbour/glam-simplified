@@ -1165,7 +1165,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkCont".into(),
                 fields: vec![(
-                    Usage::Many,
+                    Usage::Zero,
                     Term::arrow(Usage::Many, Term::Var(0), eq_false.clone()),
                 )],
             }],
@@ -1210,7 +1210,7 @@ mod tests {
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![(
-                    Usage::Many,
+                    Usage::Zero,
                     Term::app(
                         Term::Global("Neg".into()),
                         Term::DataTy {
@@ -1369,7 +1369,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkA".into(),
                     fields: vec![(
-                        Usage::Many,
+                        Usage::Zero,
                         Term::arrow(
                             Usage::Many,
                             Term::DataTy {
@@ -2200,7 +2200,7 @@ mod tests {
                     CtorDecl {
                         name: "C0".into(),
                         fields: vec![(
-                            Usage::Many,
+                            Usage::Zero,
                             Term::arrow(Usage::Many, Term::Var(3), false_prop.clone()),
                         )],
                     },
@@ -2310,7 +2310,7 @@ mod tests {
                     CtorDecl {
                         name: "BBase".into(),
                         fields: vec![(
-                            Usage::Many,
+                            Usage::Zero,
                             Term::arrow(Usage::Many, Term::Var(9), false_prop.clone()),
                         )],
                     },
@@ -2403,7 +2403,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkB".into(),
                     fields: vec![(
-                        Usage::Many,
+                        Usage::Zero,
                         Term::arrow(
                             Usage::Many,
                             Term::DataTy {
@@ -3945,6 +3945,399 @@ mod tests {
                 });
                 assert!(eq);
             }
+        }
+    }
+
+    #[test]
+    fn audit_r6_s1_prop_erasure_type_clone_fuel_and_shift_stack() {
+        // ------------------------------------------------------------------
+        // R6-S1-01 & R6-S1-02 & R6-S1-L1: Prop-returning closures & Prop-typed
+        // expressions MUST NOT bypass borrow escape, IsFlat, or linear usage!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "UniqBuf",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBuf".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "LinOb",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkOb".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let uniq_ty = Term::DataTy {
+                name: "UniqBuf".into(),
+                args: vec![],
+            };
+            let lin_ty = Term::DataTy {
+                name: "LinOb".into(),
+                args: vec![],
+            };
+            env.insert_opaque(
+                "read_buf",
+                Term::arrow(
+                    Usage::Many,
+                    Term::borrow_ty(uniq_ty.clone()),
+                    Term::u64_ty(),
+                ),
+            );
+            env.insert_opaque(
+                "drop_buf",
+                Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
+            );
+            env.insert_opaque(
+                "discharge_ob",
+                Term::arrow(Usage::One, lin_ty.clone(), Term::u64_ty()),
+            );
+            let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            let prop_fn_ty = Term::arrow(Usage::Many, Term::UnitTy, eq_tt.clone());
+
+            // R6-S1-01a: Borrow UAF via LazyVal capturing Unit -> Eq Bool true true
+            let uaf_lazy = Term::lam(
+                Usage::One,
+                uniq_ty.clone(),
+                Term::borrow(
+                    Term::Var(0),
+                    Term::let_in(
+                        Usage::Many,
+                        prop_fn_ty.clone(),
+                        Term::lam(
+                            Usage::Many,
+                            Term::UnitTy,
+                            Term::let_in(
+                                Usage::Many,
+                                Term::u64_ty(),
+                                Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                            ),
+                        ),
+                        Term::lazy_val(Term::let_in(
+                            Usage::Many,
+                            eq_tt.clone(),
+                            Term::app(Term::Var(0), Term::UnitVal),
+                            Term::UnitVal,
+                        )),
+                    ),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                        Term::force(Term::Var(1)),
+                    ),
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &uaf_lazy,
+                    &Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy)
+                )
+                .is_err(),
+                "R6-S1-01a: LazyVal capturing Prop-returning closure must be rejected"
+            );
+
+            // R6-S1-01b: Borrow UAF via RecordVal storing Unit -> Eq Bool true true
+            let uaf_rec = Term::lam(
+                Usage::One,
+                uniq_ty.clone(),
+                Term::borrow(
+                    Term::Var(0),
+                    Term::RecordVal(vec![(
+                        "p".into(),
+                        Term::lam(
+                            Usage::Many,
+                            Term::UnitTy,
+                            Term::let_in(
+                                Usage::Many,
+                                Term::u64_ty(),
+                                Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                            ),
+                        ),
+                    )]),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                        Term::let_in(
+                            Usage::Many,
+                            eq_tt.clone(),
+                            Term::app(Term::proj(Term::Var(1), "p"), Term::UnitVal),
+                            Term::UnitVal,
+                        ),
+                    ),
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &uaf_rec,
+                    &Term::arrow(Usage::One, uniq_ty, Term::UnitTy)
+                )
+                .is_err(),
+                "R6-S1-01b: RecordVal storing Prop-returning closure must be rejected"
+            );
+
+            // R6-S1-01c: FlatProof on RecordTy containing Unit -> Eq MUST fail!
+            let bad_flat = Term::flat_proof(Term::RecordTy(vec![("p".into(), prop_fn_ty)]));
+            assert!(
+                infer_closed(&env, &bad_flat).is_err(),
+                "R6-S1-01c: RecordTy containing Prop-returning Pi must NOT be IsFlat"
+            );
+
+            // R6-S1-02a: Silent linear drop via Borrow.obs (both Lam AND non-Lam Prop!)
+            let drop_via_borrow_lam = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::borrow(
+                    Term::UnitVal,
+                    Term::lam(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::let_in(
+                            Usage::Many,
+                            Term::u64_ty(),
+                            Term::app(Term::Global("discharge_ob".into()), Term::Var(2)),
+                            Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                        ),
+                    ),
+                    Term::UnitVal,
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &drop_via_borrow_lam,
+                    &Term::arrow(Usage::One, lin_ty.clone(), Term::UnitTy)
+                )
+                .is_err(),
+                "R6-S1-02a: Borrow.obs suspended Prop lambda must NOT drop Usage::One LinOb"
+            );
+
+            let drop_via_borrow_eq = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::borrow(
+                    Term::UnitVal,
+                    Term::let_in(
+                        Usage::Many,
+                        Term::u64_ty(),
+                        Term::app(Term::Global("discharge_ob".into()), Term::Var(1)),
+                        Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                    ),
+                    Term::UnitVal,
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &drop_via_borrow_eq,
+                    &Term::arrow(Usage::One, lin_ty.clone(), Term::UnitTy)
+                )
+                .is_err(),
+                "R6-S1-02a2: Borrow.obs erased Prop Eq must NOT discharge Usage::One LinOb"
+            );
+
+            // R6-S1-02b: Silent linear drop via RecordVal + Proj (both Lam AND non-Lam Prop!)
+            let drop_via_proj_lam = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::proj(
+                    Term::RecordVal(vec![
+                        ("keep".into(), Term::UnitVal),
+                        (
+                            "leak".into(),
+                            Term::lam(
+                                Usage::Many,
+                                Term::UnitTy,
+                                Term::let_in(
+                                    Usage::Many,
+                                    Term::u64_ty(),
+                                    Term::app(Term::Global("discharge_ob".into()), Term::Var(1)),
+                                    Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                                ),
+                            ),
+                        ),
+                    ]),
+                    "keep",
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &drop_via_proj_lam,
+                    &Term::arrow(Usage::One, lin_ty.clone(), Term::UnitTy)
+                )
+                .is_err(),
+                "R6-S1-02b: RecordVal+Proj suspended Prop lambda must NOT drop Usage::One LinOb"
+            );
+
+            let drop_via_proj_eq = Term::lam(
+                Usage::One,
+                lin_ty.clone(),
+                Term::proj(
+                    Term::RecordVal(vec![
+                        ("keep".into(), Term::UnitVal),
+                        (
+                            "leak".into(),
+                            Term::let_in(
+                                Usage::Many,
+                                Term::u64_ty(),
+                                Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                            ),
+                        ),
+                    ]),
+                    "keep",
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &drop_via_proj_eq,
+                    &Term::arrow(Usage::One, lin_ty, Term::UnitTy)
+                )
+                .is_err(),
+                "R6-S1-02b2: RecordVal+Proj erased Prop Eq must NOT drop Usage::One LinOb"
+            );
+
+            // R6-S1-L1: Prop-sorted BorrowTy(Eq ...) must be rejected in RecordTy & App(Lam(Zero, Prop, ...))!
+            let bad_prop_bor_rec =
+                Term::RecordTy(vec![("b".into(), Term::borrow_ty(eq_tt.clone()))]);
+            assert!(
+                infer_closed(&env, &bad_prop_bor_rec).is_err(),
+                "R6-S1-L1a: RecordTy with BorrowTy(Eq) must be rejected"
+            );
+            let bad_prop_bor_app = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    Term::Prop,
+                    Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
+                ),
+                Term::borrow_ty(eq_tt),
+            );
+            assert!(
+                infer_closed(&env, &bad_prop_bor_app).is_err(),
+                "R6-S1-L1b: Lam(Zero, Prop, ...) must reject BorrowTy(Eq) argument"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S1-03: Type-cloning OOM amplification via Term::Var.shift + Borrow + RecordVal
+        //           MUST hit ReductionFuelExhausted cleanly without GB allocation!
+        // ------------------------------------------------------------------
+        {
+            let big = Term::StrVal("a".repeat(100_000));
+            let eq_ty = Term::eq(Term::StrTy, big, Term::StrVal(String::new()));
+            let mut body =
+                Term::RecordVal((0..40).map(|i| (format!("f{i}"), Term::Var(1))).collect());
+            for _ in 0..8 {
+                body = Term::borrow(
+                    Term::RecordVal(vec![("a".into(), Term::Var(1)), ("b".into(), Term::Var(1))]),
+                    Term::UnitVal,
+                    body,
+                );
+            }
+            body = Term::borrow(
+                Term::RecordVal(vec![("a".into(), Term::Var(0)), ("b".into(), Term::Var(0))]),
+                Term::UnitVal,
+                body,
+            );
+            let term = Term::lam(Usage::Many, eq_ty, body);
+            let res = infer_closed(&Env::new(), &term);
+            assert!(
+                matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                "R6-S1-03: exponential type-cloning via Borrow+RecordVal must fail closed under MAX_SUBST_NODES, got {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S1-04: Zero-fuel truncation (`out_nodes / 128 == 0`) in
+        //           `subst_top_bounded_with_fuel` (`Some(f)` branch) MUST NOT
+        //           allow 2000 x 2000 free substitutions in `subst_params_bounded`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let p_cnt = 120usize;
+            let f_cnt = 60usize;
+            let params: Vec<(Usage, Term)> =
+                (0..p_cnt).map(|_| (Usage::Zero, Term::UnitTy)).collect();
+            let mut rec_fields: Vec<(String, Term)> =
+                (0..119).map(|i| (format!("u{i}"), Term::UnitTy)).collect();
+            rec_fields.push((
+                "dep".into(),
+                Term::eq(Term::UnitTy, Term::Var(p_cnt - 1), Term::UnitVal),
+            ));
+            let field_ty = Term::RecordTy(rec_fields);
+            let fields: Vec<(Usage, Term)> = (0..f_cnt)
+                .map(|_| (Usage::Zero, field_ty.clone()))
+                .collect();
+            env.register_inductive(
+                "Wide",
+                params,
+                vec![CtorDecl {
+                    name: "MkWide".into(),
+                    fields,
+                }],
+            )
+            .unwrap();
+            let mut val_fields: Vec<(String, Term)> =
+                (0..119).map(|i| (format!("u{i}"), Term::UnitVal)).collect();
+            val_fields.push(("dep".into(), Term::refl(Term::UnitTy, Term::UnitVal)));
+            let field_val = Term::RecordVal(val_fields);
+            let ctor_term = Term::Ctor {
+                data_name: "Wide".into(),
+                ctor_idx: 0,
+                type_args: vec![Term::UnitVal; p_cnt],
+                fields: vec![field_val; f_cnt],
+            };
+            let t0 = std::time::Instant::now();
+            let res = infer_closed(&env, &ctor_term);
+            assert!(
+                matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                "R6-S1-04: 400x400 subst_params_bounded must exhaust DEFAULT_FUEL instead of charging 0 fuel, got {res:?}"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 2_000,
+                "R6-S1-04: fuel exhaustion should trigger quickly, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S1-05: 7,500-deep `Term::Let` spine inside `Eq` accessed via
+        //           `Term::Var(0)` and `pop_type` MUST NOT stack-overflow on a 2 MiB stack!
+        // ------------------------------------------------------------------
+        {
+            let h = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut e = Term::UnitVal;
+                    for _ in 0..3_000 {
+                        e = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, e);
+                    }
+                    let t = Term::lam(
+                        Usage::Many,
+                        Term::eq(Term::UnitTy, e, Term::UnitVal),
+                        Term::Var(0),
+                    );
+                    let _ = infer_closed(&Env::new(), &t);
+                })
+                .unwrap();
+            h.join().expect(
+                "R6-S1-05: 7,500-deep Term::Let inside Eq must not stack-overflow 2 MiB stack",
+            );
         }
     }
 }
