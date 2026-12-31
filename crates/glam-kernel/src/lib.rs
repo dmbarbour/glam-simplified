@@ -3446,4 +3446,334 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r4_s1_typehas_pi_depth_defeq_fuel_subst_and_overflow() {
+        let u64_ty = Term::u64_ty();
+
+        // ------------------------------------------------------------------
+        // R4-S1-01: `type_has_rec` MUST check `pi = true` on `DataTy` and stuck
+        //           eliminators (`If`/`Match`/`LetPair`), blocking closure escape & UAF!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let fn_ty = Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone());
+            let field_ty = Term::If {
+                cond: Term::Var(0).into(),
+                then_br: fn_ty.clone().into(),
+                else_br: Term::UnitTy.into(),
+            };
+            assert!(
+                env.register_inductive_with_mode(
+                    "FunBox",
+                    vec![(Usage::Zero, Term::BoolTy)],
+                    vec![CtorDecl {
+                        name: "MkFunBox".into(),
+                        fields: vec![(Usage::One, field_ty.clone())],
+                    }],
+                    ResourceMode::LINEAR,
+                )
+                .is_err(),
+                "R4-S1-01a: FunBox hiding Pi inside If branch must be rejected at registration"
+            );
+            // Also Sigma(Many, BoolTy, If(Var(0), U64 -> U64, UnitTy)) must be rejected!
+            let bad_sig = Term::sigma(Usage::Many, Term::BoolTy, field_ty);
+            assert!(
+                infer_closed(&env, &bad_sig).is_err(),
+                "R4-S1-01b: Sigma hiding Pi inside stuck If branch must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S1-02: `check_type_level_sub` MUST fail closed when `infer` hits
+        //           `MAX_INFER_DEPTH` (must NOT duplicate `:unique` resource)!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "Uniq",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkUniq".into(),
+                    fields: vec![(Usage::Many, u64_ty.clone())],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            env.register_inductive(
+                "Nat",
+                vec![],
+                vec![
+                    CtorDecl {
+                        name: "Z".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "S".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "Nat".into(),
+                                args: vec![],
+                            },
+                        )],
+                    },
+                ],
+            )
+            .unwrap();
+            let uniq_ty = Term::DataTy {
+                name: "Uniq".into(),
+                args: vec![],
+            };
+            let nat_ty = Term::DataTy {
+                name: "Nat".into(),
+                args: vec![],
+            };
+            let z_val = Term::Ctor {
+                data_name: "Nat".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            };
+            let s_val = |n: Term| Term::Ctor {
+                data_name: "Nat".into(),
+                ctor_idx: 1,
+                type_args: vec![],
+                fields: vec![n],
+            };
+            let nat_to_nat = Term::arrow(Usage::Many, nat_ty.clone(), nat_ty.clone());
+            let double_into = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: nat_ty.clone().into(),
+                ret_ty: nat_to_nat.clone().into(),
+                body: Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: nat_to_nat.into(),
+                    arms: vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 0,
+                            body: Term::lam(Usage::Many, nat_ty.clone(), Term::Var(0)),
+                        },
+                        MatchArm {
+                            ctor_idx: 1,
+                            field_count: 1,
+                            body: Term::lam(
+                                Usage::Many,
+                                nat_ty.clone(),
+                                Term::app(
+                                    Term::app(Term::Var(3), Term::Var(1)),
+                                    s_val(s_val(Term::Var(0))),
+                                ),
+                            ),
+                        },
+                    ],
+                }
+                .into(),
+            };
+            let dbl = |x: Term| Term::app(Term::app(double_into.clone(), x), z_val.clone());
+            let n9 = (0..9).fold(z_val.clone(), |acc, _| s_val(acc));
+            let n144 = dbl(dbl(dbl(dbl(n9))));
+            let wrap = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: nat_ty.clone().into(),
+                ret_ty: Term::Type(0).into(),
+                body: Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: Term::Type(0).into(),
+                    arms: vec![
+                        MatchArm {
+                            ctor_idx: 0,
+                            field_count: 0,
+                            body: uniq_ty.clone(),
+                        },
+                        MatchArm {
+                            ctor_idx: 1,
+                            field_count: 1,
+                            body: Term::If {
+                                cond: Term::Var(3).into(),
+                                then_br: Term::app(Term::Var(2), Term::Var(0)).into(),
+                                else_br: Term::UnitTy.into(),
+                            },
+                        },
+                    ],
+                }
+                .into(),
+            };
+            let dup_from_prod = Term::lam(
+                Usage::Zero,
+                Term::Type(0),
+                Term::lam(
+                    Usage::One,
+                    Term::arrow(Usage::Many, Term::UnitTy, Term::Var(0)),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::Var(1),
+                        Term::app(Term::Var(0), Term::UnitVal),
+                        Term::pair(
+                            Usage::One,
+                            Term::Var(0),
+                            Term::Var(0),
+                            Term::sigma(Usage::One, Term::Var(2), Term::Var(3)),
+                        ),
+                    ),
+                ),
+            );
+            let dup_uniq = Term::lam(
+                Usage::One,
+                uniq_ty.clone(),
+                Term::app(
+                    Term::app(
+                        Term::lam(
+                            Usage::Many,
+                            Term::BoolTy,
+                            Term::app(dup_from_prod, Term::app(wrap, n144)),
+                        ),
+                        Term::BoolVal(true),
+                    ),
+                    Term::lam(Usage::Many, Term::UnitTy, Term::Var(1)),
+                ),
+            );
+            assert!(
+                check(
+                    &env,
+                    &dup_uniq,
+                    &Term::arrow(
+                        Usage::One,
+                        uniq_ty.clone(),
+                        Term::sigma(Usage::One, uniq_ty.clone(), uniq_ty),
+                    ),
+                )
+                .is_err(),
+                "R4-S1-02: check_type_level_sub hitting MAX_INFER_DEPTH must fail closed, not duplicate :unique!"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S1-03: 20-nested `Refl` term must NOT trigger 5^20 `def_eq` DoS!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let f = Term::lam(
+                Usage::Zero,
+                Term::eq(u64_ty.clone(), Term::u64_val(0), Term::u64_val(0)),
+                Term::u64_val(0),
+            );
+            let mut x = Term::u64_val(0);
+            for _ in 0..20 {
+                x = Term::app(f.clone(), Term::refl(u64_ty.clone(), x));
+            }
+            let t0 = std::time::Instant::now();
+            let res = infer_closed(&env, &x);
+            assert!(
+                res.is_ok(),
+                "R4-S1-03: valid 20-nested Refl term must check"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 200,
+                "R4-S1-03: 20-nested Refl term must not trigger exponential def_eq, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S1-04: Non-uniform polymorphic recursion `Grow16` MUST return
+        //           `ReductionFuelExhausted` cleanly instead of OOM!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let rec16 = Term::RecordTy((0..16).map(|i| (format!("f{i}"), Term::Var(0))).collect());
+            let res = env.register_inductive(
+                "Grow16",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkGrow".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::DataTy {
+                            name: "Grow16".into(),
+                            args: vec![rec16],
+                        },
+                    )],
+                }],
+            );
+            assert!(
+                res.is_err(),
+                "R4-S1-04: non-uniform Grow16 must fail closed without OOM"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S1-05: Large `StrVal`/`BytesVal` amplification via nested Lets must
+        //           exhaust `MAX_SUBST_NODES` instead of allocating gigabytes!
+        // ------------------------------------------------------------------
+        {
+            let big = Term::StrVal("a".repeat(100_000));
+            let rec_of = |k: usize| {
+                Term::RecordVal((0..k).map(|i| (format!("f{i}"), Term::Var(0))).collect())
+            };
+            let ty_of = |k: usize, t: Term| {
+                Term::RecordTy((0..k).map(|i| (format!("f{i}"), t.clone())).collect())
+            };
+            let t1 = ty_of(16, Term::StrTy);
+            let t2 = ty_of(16, t1.clone());
+            let t3 = ty_of(16, t2.clone());
+            let t4 = ty_of(14, t3.clone());
+            let amp = Term::let_in(
+                Usage::Many,
+                Term::StrTy,
+                big,
+                Term::let_in(
+                    Usage::Many,
+                    t1,
+                    rec_of(16),
+                    Term::let_in(
+                        Usage::Many,
+                        t2,
+                        rec_of(16),
+                        Term::let_in(
+                            Usage::Many,
+                            t3,
+                            rec_of(16),
+                            Term::let_in(Usage::Many, t4, rec_of(14), Term::Var(0)),
+                        ),
+                    ),
+                ),
+            );
+            assert!(
+                matches!(
+                    whnf(&Env::new(), &amp, 4096),
+                    Err(KernelError::ReductionFuelExhausted)
+                ),
+                "R4-S1-05: 100KB StrVal amplification must exhaust MAX_SUBST_NODES without GB OOM"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S1-06: `MatchArm { field_count: usize::MAX }` must NOT overflow/panic
+        //           in `term_nodes_and_var` / `whnf`!
+        // ------------------------------------------------------------------
+        {
+            let inner = Term::Match {
+                scrutinee: Term::UnitVal.into(),
+                ret_ty: Term::UnitTy.into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::Var(usize::MAX),
+                }],
+            };
+            let outer = Term::Match {
+                scrutinee: Term::UnitVal.into(),
+                ret_ty: Term::UnitTy.into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: usize::MAX,
+                    body: inner,
+                }],
+            };
+            let t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, outer);
+            let _ = whnf(&Env::new(), &t, 64);
+        }
+    }
 }
