@@ -2970,4 +2970,416 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r7_s3_metering_lazy_erasure_and_prior() {
+        use glam_kernel::{IntKind, PrimOp, Term, Usage};
+        use glam_obj::{
+            CheckCache, ClauseKind, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
+            check_object, parse_tx_sexpr,
+        };
+        use std::sync::Arc;
+
+        let run_slot = |src: &str, slot: &str, cfg: EvalConfig| -> Result<Value, EvalError> {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), h)
+                .unwrap_or_else(|e| panic!("check failed: {e:?}\n{src}"));
+            ObjectEvaluator::new(rep.resolved, cfg).eval_slot(&SlotPath::single(slot))
+        };
+
+        // ------------------------------------------------------------------
+        // R7-S3-01: Unmetered `StrVal`/`BytesVal` cloning & `LazyVal` AST cloning
+        //           MUST charge steps against `max_steps`!
+        // ------------------------------------------------------------------
+        {
+            let big_str = "a".repeat(32_768);
+            let src = format!(
+                r#"(:tx
+                (:introduce str_loop : :U64 =
+                  (:for-range :U64 200 0
+                    (:lam (($i : :U64) ($acc : :U64))
+                      (:let ($s : :Str) "{big_str}"
+                        (:u64.add.wrap $acc 1))))))"#
+            );
+            let res = run_slot(
+                &src,
+                "str_loop",
+                EvalConfig {
+                    max_steps: 20_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert!(
+                matches!(res, Err(EvalError::StepBudgetExhausted(_))),
+                "R7-S3-01a: 200x 32KiB StrVal clone loop must charge bytes/64 and hit StepBudgetExhausted, got {res:?}"
+            );
+
+            // Large LazyVal AST cloned in a loop must charge inner AST weight!
+            fn balanced_add(depth: usize) -> String {
+                if depth == 0 {
+                    "1".to_string()
+                } else {
+                    let sub = balanced_add(depth - 1);
+                    format!("(:u64.add.wrap {sub} {sub})")
+                }
+            }
+            let big_expr = balanced_add(6); // 63 PrimOps + 64 IntVals = 127 nodes (~253 weighted)
+            let src_lazy = format!(
+                r#"(:tx
+                (:introduce lazy_loop : :U64 =
+                  (:for-range :U64 400 0
+                    (:lam (($i : :U64) ($acc : :U64))
+                      (:let ($l : (:Lazy :U64)) (:lazy {big_expr})
+                        (:u64.add.wrap $acc 1))))))"#
+            );
+            let res_l = run_slot(
+                &src_lazy,
+                "lazy_loop",
+                EvalConfig {
+                    max_steps: 6_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert!(
+                matches!(res_l, Err(EvalError::StepBudgetExhausted(_))),
+                "R7-S3-01b: 400x LazyVal cloning large AST must charge AST work and hit StepBudgetExhausted, got {res_l:?}"
+            );
+
+            // Large RecordVal & Proj scan in a loop must charge field/key overhead!
+            let mut rec_ty = String::from("(:Record");
+            let mut rec_val = String::from("(:record");
+            for i in 0..64 {
+                let k = format!("field_{i:02}_{}", "k".repeat(120));
+                rec_ty.push_str(&format!(" ({k} :U64)"));
+                rec_val.push_str(&format!(" ({k} {i})"));
+            }
+            rec_ty.push(')');
+            rec_val.push(')');
+            let last_k = format!("field_63_{}", "k".repeat(120));
+            let src_rec = format!(
+                r#"(:tx
+                (:introduce big_rec : {rec_ty} = {rec_val})
+                (:introduce proj_loop : :U64 =
+                  (:for-range :U64 500 0
+                    (:lam (($i : :U64) ($acc : :U64))
+                      (:u64.add.wrap $acc (:proj big_rec {last_k}))))))"#
+            );
+            let res_r = run_slot(
+                &src_rec,
+                "proj_loop",
+                EvalConfig {
+                    max_steps: 5_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert!(
+                matches!(res_r, Err(EvalError::StepBudgetExhausted(_))),
+                "R7-S3-01c: 500x Proj over 64-field record must charge scan steps and hit StepBudgetExhausted, got {res_r:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S3-02: `eval_lazy_val` MUST run a single metered free-var scan
+        //           and propagate `StepBudgetExhausted` instead of swallowing it!
+        // ------------------------------------------------------------------
+        {
+            fn sum_vars(lo: usize, hi: usize) -> String {
+                if lo == hi {
+                    format!("$x{lo}")
+                } else {
+                    let mid = (lo + hi) / 2;
+                    format!(
+                        "(:u64.add.wrap {} {})",
+                        sum_vars(lo, mid),
+                        sum_vars(mid + 1, hi)
+                    )
+                }
+            }
+            let mut src = String::from("(:tx (:introduce lazy_env : :U64 = (:let* (");
+            for i in 0..120 {
+                src.push_str(&format!("(($x{i} : :U64) {i}) "));
+            }
+            let body = sum_vars(0, 39);
+            src.push_str(&format!(
+                ") (:let ($l : (:Lazy :U64)) (:lazy {body}) (:force $l)))))"
+            ));
+            // Must succeed cleanly under generous budget and hit StepBudgetExhausted under tight budget.
+            let ok = run_slot(
+                &src,
+                "lazy_env",
+                EvalConfig {
+                    max_steps: 50_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .expect("R7-S3-02 ok");
+            assert_eq!(ok, Value::Int(IntKind::U64, 39 * 40 / 2));
+
+            // Budget of 265 passes the 120 Let bindings (~245 steps) and exhausts specifically inside `eval_lazy_val`!
+            let err = run_slot(
+                &src,
+                "lazy_env",
+                EvalConfig {
+                    max_steps: 265,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert!(
+                matches!(err, Err(EvalError::StepBudgetExhausted(_))),
+                "R7-S3-02: metered eval_lazy_val scan must fail with StepBudgetExhausted, got {err:?}"
+            );
+
+            // `unfold_type_head` exhausting budget inside `eval_lazy_val` MUST propagate `StepBudgetExhausted`!
+            let src_unfold = r#"(:tx
+                (:introduce t0 : (:Type 0) = :U64)
+                (:introduce t1 : (:Type 0) = t0)
+                (:introduce t2 : (:Type 0) = t1)
+                (:introduce t3 : (:Type 0) = t2)
+                (:introduce t4 : (:Type 0) = t3)
+                (:introduce t5 : (:Type 0) = t4)
+                (:introduce t6 : (:Type 0) = t5)
+                (:introduce t7 : (:Type 0) = t6)
+                (:introduce t8 : (:Type 0) = t7)
+                (:introduce lz_alias : (:Lazy :U64) =
+                  (:lazy (:let ($a : t8) 1 $a))))"#;
+            let err_u = run_slot(
+                src_unfold,
+                "lz_alias",
+                EvalConfig {
+                    max_steps: 5,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert!(
+                matches!(err_u, Err(EvalError::StepBudgetExhausted(_))),
+                "R7-S3-02b: unfold_type_head inside eval_lazy_val must propagate StepBudgetExhausted, got {err_u:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S3-03: `runtime_var_uses_at_most_one` MUST be bounded/metered so
+        //           a 3,000-step `Usage::One` Let chain (both scalar & Array) runs in linear time!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            // (a) Scalar 3,000-step Usage::One Let chain
+            let mut term = Term::Var(0);
+            for _ in 0..3_000 {
+                term = Term::let_in(
+                    Usage::One,
+                    Term::u64_ty(),
+                    Term::prim(
+                        PrimOp::IntAddWrap(IntKind::U64),
+                        vec![Term::Var(0), Term::u64_val(1)],
+                    ),
+                    term,
+                );
+            }
+            term = Term::let_in(Usage::One, Term::u64_ty(), Term::u64_val(0), term);
+            // (b) Non-scalar Array 3,000-step Usage::One Let chain (bypasses scalar fast path!)
+            let arr_ty = Term::array_ty(Term::u64_val(1), Term::u64_ty());
+            let mut arr_term = Term::app(
+                Term::app(
+                    Term::app(
+                        Term::app(Term::Global("array_get".into()), Term::u64_ty()),
+                        Term::u64_val(1),
+                    ),
+                    Term::Var(0),
+                ),
+                Term::u64_val(0),
+            );
+            for _ in 0..3_000 {
+                arr_term = Term::let_in(Usage::One, arr_ty.clone(), Term::Var(0), arr_term);
+            }
+            let init_arr = Term::app(
+                Term::app(
+                    Term::app(Term::Global("array_tabulate".into()), Term::u64_ty()),
+                    Term::u64_val(1),
+                ),
+                Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(42)),
+            );
+            arr_term = Term::let_in(Usage::One, arr_ty, init_arr, arr_term);
+            let h = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("lin_chain"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(term, vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("arr_lin_chain"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(arr_term, vec![]),
+                        },
+                    )),
+            );
+            let obj = glam_obj::resolve_object(&mut store, h).expect("resolve lin_chain");
+            let ev = ObjectEvaluator::new(
+                obj,
+                EvalConfig {
+                    max_steps: 500_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            let t0 = std::time::Instant::now();
+            let v = ev
+                .eval_slot(&SlotPath::single("lin_chain"))
+                .expect("R7-S3-03a eval");
+            assert_eq!(v, Value::Int(IntKind::U64, 3_000));
+            let v_arr = ev
+                .eval_slot(&SlotPath::single("arr_lin_chain"))
+                .expect("R7-S3-03b eval");
+            assert_eq!(v_arr, Value::Int(IntKind::U64, 42));
+            assert!(
+                t0.elapsed().as_millis() < 1500,
+                "R7-S3-03: 3,000-step linear Let chains must stay O(N) & metered, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S3-04: `is_erased_proof_term_in_scope` MUST consult runtime `env`
+        //           `Value::Erased` slots AND support binder depth >= 64!
+        // ------------------------------------------------------------------
+        {
+            // (a) Proof lambda capturing an `env`-bound erased Prop inside RecordVal
+            let src_env = r#"(:tx
+                (:introduce cap_prop : :U64 =
+                  (:let ($p : (:Eq :Bool :true :true)) (:refl :Bool :true)
+                    (:let ($r : (:Record (v :U64) (pf (:-> ($ :U64) (:Eq :Bool :true :true)))))
+                      (:record (v 77) (pf (:lam (($x : :U64)) $p)))
+                      (:proj $r v)))))"#;
+            let v = run_slot(src_env, "cap_prop", EvalConfig::default())
+                .expect("R7-S3-04a: proof lambda capturing env-bound erased Prop must not fail with FirstClassFunctionEscaped");
+            assert_eq!(v, Value::Int(IntKind::U64, 77));
+
+            // (b) Proof lambda nested under 70 Let bindings (>= 64 bits!) returning outer $p
+            let mut src_deep = String::from(
+                "(:tx (:introduce deep_prop : :U64 = (:let ($p : (:Eq :Bool :true :true)) (:refl :Bool :true) (:let* (",
+            );
+            for i in 0..70 {
+                src_deep.push_str(&format!("(($k{i} : :U64) {i}) "));
+            }
+            src_deep.push_str(
+                ") (:let ($r : (:Record (v :U64) (pf (:-> ($ :U64) (:Eq :Bool :true :true))))) (:record (v 99) (pf (:lam (($x : :U64)) $p))) (:proj $r v))))))",
+            );
+            let v2 = run_slot(&src_deep, "deep_prop", EvalConfig::default()).expect(
+                "R7-S3-04b: proof lambda under 70 Lets (>=64 bits) capturing $p must succeed",
+            );
+            assert_eq!(v2, Value::Int(IntKind::U64, 99));
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S3-05: `LazyVal` calling `@prior` (`@layer.<k>.<slot>`) function with
+        //           a `Usage::Zero` function parameter MUST NOT fail!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let base = {
+                let tx = parse_tx_sexpr(
+                    r#"(:tx
+                    (:introduce helper : (:pi ((~g : (:-> ($ :U64) :U64)) ($x : :U64)) :U64) =
+                      (:lam ((~g : (:-> ($ :U64) :U64)) ($x : :U64)) (:u64.add.wrap $x 1))))"#,
+                )
+                .unwrap();
+                store.insert(SpecNode {
+                    parents: tx.delta.add_parents,
+                    clauses: tx.delta.clauses,
+                })
+            };
+            let der = {
+                let tx = parse_tx_sexpr(&format!(
+                    r#"(:tx
+                    (:add-parent @{base})
+                    (:override helper : (:pi ((~g : (:-> ($ :U64) :U64)) ($x : :U64)) :U64) =
+                      (:lam ((~g : (:-> ($ :U64) :U64)) ($x : :U64))
+                        (:let ($lz : (:Lazy :U64)) (:lazy (_helper ~g $x))
+                          (:u64.add.wrap (:force $lz) 10))))
+                    (:introduce id : (:-> ($ :U64) :U64) = (:lam (($n : :U64)) $n))
+                    (:introduce out : :U64 = (helper id 5)))"#
+                ))
+                .unwrap();
+                store.insert(SpecNode {
+                    parents: tx.delta.add_parents,
+                    clauses: tx.delta.clauses,
+                })
+            };
+            let rep =
+                check_object(&mut store, &mut cache, &std_eval_env(), der).expect("R7-S3-05 check");
+            let v = ObjectEvaluator::new(rep.resolved, EvalConfig::default())
+                .eval_slot(&SlotPath::single("out"))
+                .expect("R7-S3-05: LazyVal calling @prior with 0-erased fn arg must succeed");
+            assert_eq!(v, Value::Int(IntKind::U64, 16));
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S3-L1: `ArrayBuf::set_in_place` overwriting one copy of a shared
+        //           `Arc` pair MUST preserve exact `symbolic_node_count == 1`!
+        // ------------------------------------------------------------------
+        {
+            let shared = Value::pair(Value::Int(IntKind::U64, 1), Value::Int(IntKind::U64, 2));
+            let mut buf = ArrayBuf::from_values(vec![shared.clone(), shared]);
+            assert_eq!(
+                crate::arena::symbolic_node_count(&Value::Array(Arc::new(buf.clone()))),
+                1
+            );
+            buf.set_in_place(0, Value::Int(IntKind::U64, 0)).unwrap();
+            assert_eq!(
+                crate::arena::symbolic_node_count(&Value::Array(Arc::new(buf))),
+                1,
+                "R7-S3-L1: overwriting one of two aliases of a shared Pair must still report 1 live symbolic node"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S3-L2: `Dir::try_collect_blobs_bounded` MUST enforce path-byte cap
+        //           on `Dir` descent (not just at `Blob` leaves)!
+        // ------------------------------------------------------------------
+        {
+            // Compact 14-level shared-Arc binary DAG of empty Dirs with 4KiB names:
+            // ~32,766 Dir visits (< max_dirs = 200,000) and ~131 MiB cumulative path bytes (> 32 MiB cap),
+            // using only ~112 KiB of RAM to construct!
+            let seg_a = format!("a_{}", "d".repeat(4_000));
+            let seg_b = format!("b_{}", "d".repeat(4_000));
+            let mut cur = Arc::new(Dir::new());
+            for _ in 0..14 {
+                let mut parent = Dir::new();
+                parent
+                    .try_insert(
+                        seg_a.clone(),
+                        LazyArtifact::eager(Artifact::Dir(Arc::clone(&cur))),
+                    )
+                    .unwrap();
+                parent
+                    .try_insert(
+                        seg_b.clone(),
+                        LazyArtifact::eager(Artifact::Dir(Arc::clone(&cur))),
+                    )
+                    .unwrap();
+                cur = Arc::new(parent);
+            }
+            let res = cur.try_collect_blobs_bounded(100_000);
+            assert!(
+                res.as_ref().is_err_and(|e| e.contains("path byte limit")),
+                "R7-S3-L2: empty-Dir DAG exceeding MAX_COLLECT_PATH_BYTES must reject with path byte limit, got {res:?}"
+            );
+        }
+    }
 }
