@@ -20,6 +20,7 @@ const META_PREFIX: &str = "@meta:";
 const WHNF_FUEL: usize = 512;
 const MAX_AUTO_IMPLICITS: usize = 128;
 const MAX_UNIFY_DEPTH: usize = 64;
+const MAX_UNIFY_STEPS: usize = 4_096;
 
 /// True iff `contract` is a type-level synonym (`Type u` or `Pi(..., Type u)`).
 pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
@@ -35,6 +36,7 @@ pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
 pub(crate) fn synthesize_object_implicits(
     lowered_terms: &mut BTreeMap<SlotPath, PendingTermSlot>,
     lowered_abstracts: &mut BTreeMap<SlotPath, Term>,
+    abstract_impl_deps: &BTreeMap<SlotPath, BTreeSet<SlotPath>>,
     lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     type_aliases: &BTreeSet<SlotPath>,
@@ -135,31 +137,9 @@ pub(crate) fn synthesize_object_implicits(
         .cloned()
         .collect();
 
-    // Pass 1a: Synthesize implicits inside abstract contracts and refresh `base_env` (AUD-047b, R2-S2-07).
-    let abs_paths: Vec<SlotPath> = lowered_abstracts.keys().cloned().collect();
-    let empty_impls = BTreeSet::new();
-    for ap in abs_paths {
-        let raw_ct = lowered_abstracts[&ap].clone();
-        if !needs_synthesis(&raw_ct, lowered_data, has_nominal_structs) {
-            continue;
-        }
-        let mut locals = Vec::new();
-        let mut synth = SynthCtx {
-            env: &base_env,
-            data: lowered_data,
-            structs: lowered_structs,
-            impl_deps: &empty_impls,
-            slot: &ap,
-            next_meta: 0,
-        };
-        let resolved_ct = synth.synth_term(&mut locals, &raw_ct, None)?;
-        base_env.insert_opaque(ap.to_dotted(), resolved_ct.clone());
-        lowered_abstracts.insert(ap, resolved_ct);
-    }
-
-    let insert_pending_impl_deps =
+    let insert_pending_impl_paths =
         |env: &mut Env,
-         deps: &[ReadDep],
+         impl_paths: &BTreeSet<SlotPath>,
          lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
          lowered_abstracts: &BTreeMap<SlotPath, Term>| {
             fn add_impl(
@@ -167,16 +147,31 @@ pub(crate) fn synthesize_object_implicits(
                 env: &mut Env,
                 lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
                 lowered_abstracts: &BTreeMap<SlotPath, Term>,
+                type_aliases: &BTreeSet<SlotPath>,
+                acyclic_aliases: &BTreeSet<SlotPath>,
                 visited: &mut BTreeSet<SlotPath>,
             ) {
                 if !visited.insert(dp.clone()) {
                     return;
                 }
                 if let Some(pt) = lowered_terms.get(dp) {
+                    // NEVER insert cyclic `:alias`es transparently into `whnf` (`R8-S2-05`)!
+                    if type_aliases.contains(dp) && !acyclic_aliases.contains(dp) {
+                        env.insert_opaque(dp.to_dotted(), pt.contract.clone());
+                        return;
+                    }
                     for l in &pt.layers {
                         for d in &l.deps {
                             if let ReadDep::Impl { path: sub, .. } = d {
-                                add_impl(sub, env, lowered_terms, lowered_abstracts, visited);
+                                add_impl(
+                                    sub,
+                                    env,
+                                    lowered_terms,
+                                    lowered_abstracts,
+                                    type_aliases,
+                                    acyclic_aliases,
+                                    visited,
+                                );
                             }
                         }
                     }
@@ -187,12 +182,46 @@ pub(crate) fn synthesize_object_implicits(
                 }
             }
             let mut visited = BTreeSet::new();
-            for d in deps {
-                if let ReadDep::Impl { path: dp, .. } = d {
-                    add_impl(dp, env, lowered_terms, lowered_abstracts, &mut visited);
-                }
+            for dp in impl_paths {
+                add_impl(
+                    dp,
+                    env,
+                    lowered_terms,
+                    lowered_abstracts,
+                    type_aliases,
+                    &acyclic_aliases,
+                    &mut visited,
+                );
             }
         };
+
+    // Pass 1a: Synthesize implicits inside abstract contracts (preserving `abstract_impl_deps`
+    // so `(:unfold OpaqueStruct)` + `(:proj ...)` works in `:abstract`, `R8-S2-09`) and refresh `base_env`.
+    let abs_paths: Vec<SlotPath> = lowered_abstracts.keys().cloned().collect();
+    let empty_impls = BTreeSet::new();
+    for ap in abs_paths {
+        let raw_ct = lowered_abstracts[&ap].clone();
+        if !needs_synthesis(&raw_ct, lowered_data, has_nominal_structs) {
+            continue;
+        }
+        let ideps = abstract_impl_deps.get(&ap).unwrap_or(&empty_impls);
+        let mut env = base_env.clone();
+        if !ideps.is_empty() {
+            insert_pending_impl_paths(&mut env, ideps, lowered_terms, lowered_abstracts);
+        }
+        let mut locals = Vec::new();
+        let mut synth = SynthCtx {
+            env: &env,
+            data: lowered_data,
+            structs: lowered_structs,
+            impl_deps: ideps,
+            slot: &ap,
+            next_meta: 0,
+        };
+        let resolved_ct = synth.synth_term(&mut locals, &raw_ct, None)?;
+        base_env.insert_opaque(ap.to_dotted(), resolved_ct.clone());
+        lowered_abstracts.insert(ap, resolved_ct);
+    }
 
     // Pass 1b: Synthesize all term contracts first and refresh `base_env` before Pass 2 bodies (R2-S2-07)!
     for path in &paths {
@@ -207,7 +236,7 @@ pub(crate) fn synthesize_object_implicits(
             if !needs_ct {
                 continue;
             }
-            let (raw_contract, deps, impl_deps) = {
+            let (raw_contract, impl_deps) = {
                 let l = &lowered_terms[path].layers[idx];
                 let ideps: BTreeSet<SlotPath> = l
                     .deps
@@ -217,10 +246,10 @@ pub(crate) fn synthesize_object_implicits(
                         _ => None,
                     })
                     .collect();
-                (l.contract.clone(), l.deps.clone(), ideps)
+                (l.contract.clone(), ideps)
             };
             let mut env = base_env.clone();
-            insert_pending_impl_deps(&mut env, &deps, lowered_terms, lowered_abstracts);
+            insert_pending_impl_paths(&mut env, &impl_deps, lowered_terms, lowered_abstracts);
             let mut locals = Vec::new();
             let mut synth = SynthCtx {
                 env: &env,
@@ -283,15 +312,7 @@ pub(crate) fn synthesize_object_implicits(
             if !needs_tm {
                 continue;
             }
-            let (
-                uses_prior,
-                prev_contract,
-                prev_body,
-                resolved_contract,
-                raw_term,
-                deps,
-                impl_deps,
-            ) = {
+            let (uses_prior, prev_contract, prev_body, resolved_contract, raw_term, impl_deps) = {
                 let pt = &lowered_terms[&path];
                 let l = &pt.layers[idx];
                 let pc = (l.uses_prior && idx > 0).then(|| pt.layers[idx - 1].contract.clone());
@@ -315,12 +336,11 @@ pub(crate) fn synthesize_object_implicits(
                     pb,
                     l.contract.clone(),
                     l.term.clone(),
-                    l.deps.clone(),
                     ideps,
                 )
             };
             let mut env = base_env.clone();
-            insert_pending_impl_deps(&mut env, &deps, lowered_terms, lowered_abstracts);
+            insert_pending_impl_paths(&mut env, &impl_deps, lowered_terms, lowered_abstracts);
             if uses_prior && let Some(pc) = prev_contract {
                 if let Some(pb) = prev_body {
                     env.insert_transparent(path.prior_symbol(0), pc, pb);
@@ -922,236 +942,33 @@ impl<'a> SynthCtx<'a> {
             });
         }
 
+        // Dispatch heavy arms into `#[inline(never)]` helpers so debug stack frames stay `< 2 KiB` (`R8-S2-04`)!
         match term {
-            Term::Lam {
-                mult,
-                param_ty,
-                body,
-            } => {
-                let sp = self.synth_term(locals, param_ty, None)?;
-                let exp_body = expected.and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
-                    Term::Pi { body_ty, .. } => Some((**body_ty).clone()),
-                    _ => None,
-                });
-                locals.push((*mult, sp.clone()));
-                let sb = self.synth_term(locals, body, exp_body.as_ref());
-                locals.pop();
-                Ok(Term::lam(*mult, sp, sb?))
-            }
-            Term::Let { .. } => {
-                // Iterate flat `Term::Let` spines on the heap and shift `expected` ONCE at the
-                // tail (`O(N)` instead of `O(N^2)` stack/clones, `R6-S2-05`)!
-                let base_len = locals.len();
-                let mut frames = Vec::new();
-                let mut cur = term;
-                let res = (|| -> Result<Term, ObjError> {
-                    while let Term::Let {
-                        mult,
-                        ty,
-                        val,
-                        body,
-                    } = cur
-                    {
-                        let st = self.synth_term(locals, ty, None)?;
-                        let sv = self.synth_term(locals, val, Some(&st))?;
-                        locals.push((*mult, st.clone()));
-                        frames.push((*mult, st, sv));
-                        cur = body;
-                    }
-                    let delta = frames.len() as isize;
-                    let exp_b = expected.map(|e| {
-                        if delta == 0 {
-                            e.clone()
-                        } else {
-                            e.shift(delta, 0)
-                        }
-                    });
-                    let mut acc = self.synth_term(locals, cur, exp_b.as_ref())?;
-                    for (mult, st, sv) in frames.into_iter().rev() {
-                        acc = Term::let_in(mult, st, sv, acc);
-                    }
-                    Ok(acc)
-                })();
-                locals.truncate(base_len);
-                res
-            }
-            Term::Pair {
-                fst_mult,
-                fst,
-                snd,
-                sigma_ty,
-            } => {
-                let sst = self.synth_term(locals, sigma_ty, None)?;
-                let (exp_fst, exp_snd_tmpl) = match whnf(self.env, &sst, WHNF_FUEL).ok().as_ref() {
-                    Some(Term::Sigma { fst_ty, snd_ty, .. }) => {
-                        (Some((**fst_ty).clone()), Some((**snd_ty).clone()))
-                    }
-                    _ => (None, None),
-                };
-                let sf = self.synth_term(locals, fst, exp_fst.as_ref())?;
-                let exp_snd = exp_snd_tmpl.map(|s| s.subst_top(&sf));
-                let ss = self.synth_term(locals, snd, exp_snd.as_ref())?;
-                Ok(Term::pair(*fst_mult, sf, ss, sst))
-            }
-            Term::LetPair { pair, body } => {
-                let sp = self.synth_term(locals, pair, None)?;
-                let pair_ty = infer_with_locals(self.env, locals, &sp)
-                    .ok()
-                    .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok());
-                if let Some(Term::Sigma {
-                    fst_mult,
-                    fst_ty,
-                    snd_ty,
-                }) = pair_ty.as_ref()
-                {
-                    locals.push((*fst_mult, (**fst_ty).clone()));
-                    locals.push((Usage::Many, (**snd_ty).clone()));
-                    let exp_b = expected.map(|e| e.shift(2, 0));
-                    let sb = self.synth_term(locals, body, exp_b.as_ref());
-                    locals.pop();
-                    locals.pop();
-                    Ok(Term::let_pair(sp, sb?))
-                } else {
-                    Ok(Term::let_pair(sp, (**body).clone()))
-                }
-            }
+            Term::Lam { .. } => self.synth_lam_spine(locals, term, expected),
+            Term::Pi { .. } => self.synth_pi_spine(locals, term),
+            Term::Let { .. } => self.synth_let_spine(locals, term, expected),
+            Term::LazyVal(_)
+            | Term::Force(_)
+            | Term::LazyTy(_)
+            | Term::BorrowTy(_)
+            | Term::IsFlat(_)
+            | Term::FlatProof(_) => self.synth_unary_spine(locals, term, expected),
+            Term::Pair { .. } => self.synth_pair(locals, term),
+            Term::LetPair { pair, body } => self.synth_let_pair(locals, pair, body, expected),
             Term::If {
                 cond,
                 then_br,
                 else_br,
-            } => Ok(Term::If {
-                cond: Box::new(self.synth_term(locals, cond, Some(&Term::BoolTy))?),
-                then_br: Box::new(self.synth_term(locals, then_br, expected)?),
-                else_br: Box::new(self.synth_term(locals, else_br, expected)?),
-            }),
-            Term::PrimOp { op, args } => {
-                if let PrimOp::IntExact(k, aop) = op
-                    && args.len() == 3
-                {
-                    let a0 = self.synth_term(locals, &args[0], Some(&Term::IntTy(*k)))?;
-                    let a1 = self.synth_term(locals, &args[1], Some(&Term::IntTy(*k)))?;
-                    let ok_ty = Term::eq(
-                        Term::BoolTy,
-                        Term::prim(PrimOp::IntArithOk(*k, *aop), vec![a0.clone(), a1.clone()]),
-                        Term::BoolVal(true),
-                    );
-                    let a2 = self.synth_term(locals, &args[2], Some(&ok_ty))?;
-                    return Ok(Term::prim(*op, vec![a0, a1, a2]));
-                }
-                let (arg_tys, _) = op.signature();
-                let mut out = Vec::with_capacity(args.len());
-                for (i, a) in args.iter().enumerate() {
-                    out.push(self.synth_term(locals, a, arg_tys.get(i))?);
-                }
-                Ok(Term::prim(*op, out))
-            }
-            Term::RecordVal(fields) => {
-                let exp_fields: BTreeMap<String, Term> = expected
-                    .and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
-                        Term::RecordTy(fs) => Some(fs.iter().cloned().collect()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                let mut out = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    out.push((k.clone(), self.synth_term(locals, v, exp_fields.get(k))?));
-                }
-                Ok(Term::RecordVal(out))
-            }
-            Term::Proj { expr, field } => {
-                let s_expr = self.synth_term(locals, expr, None)?;
-                if let Ok(ety) = infer_with_locals(self.env, locals, &s_expr)
-                    && let Ok(w) = whnf(self.env, &ety, WHNF_FUEL)
-                {
-                    let (is_borrowed, inner) = match &w {
-                        Term::BorrowTy(b) => (
-                            true,
-                            whnf(self.env, b, WHNF_FUEL).unwrap_or_else(|_| (**b).clone()),
-                        ),
-                        _ => (false, w),
-                    };
-                    if let Term::DataTy { name, .. } = &inner {
-                        let sp = SlotPath::from_dotted(name);
-                        if let Some(sinfo) = self.structs.get(&sp)
-                            && sinfo.is_nominal()
-                        {
-                            check_opaque_access(self.slot, &sp, sinfo.is_opaque, self.impl_deps)?;
-                            let Some((idx, (_, fty))) = sinfo
-                                .fields
-                                .iter()
-                                .enumerate()
-                                .find(|(_, (k, _))| k == field)
-                            else {
-                                return Err(ObjError::UnknownField {
-                                    schema: sp,
-                                    field: field.clone(),
-                                });
-                            };
-                            if is_borrowed && !is_copyable_type(self.env, fty) {
-                                return Err(self.err(format!(
-                                    "cannot project non-copyable field `{field}` from borrowed nominal struct `{}`; use `(:match &x ...)` directly",
-                                    sp.to_dotted()
-                                )));
-                            }
-                            let ret_ty = fty.clone();
-                            let m = sinfo.fields.len();
-                            return Ok(Term::Match {
-                                scrutinee: Box::new(s_expr),
-                                ret_ty: Box::new(ret_ty),
-                                arms: vec![MatchArm {
-                                    ctor_idx: 0,
-                                    field_count: m,
-                                    body: Term::Var(m - 1 - idx),
-                                }],
-                            });
-                        }
-                    }
-                }
-                Ok(Term::proj(s_expr, field.clone()))
-            }
+            } => self.synth_if(locals, cond, then_br, else_br, expected),
+            Term::PrimOp { op, args } => self.synth_primop(locals, *op, args),
+            Term::RecordVal(fields) => self.synth_record_val(locals, fields, expected),
+            Term::Proj { expr, field } => self.synth_proj(locals, expr, field),
             Term::Borrow { target, obs, cont } => {
-                let s_target = self.synth_term(locals, target, None)?;
-                let target_ty =
-                    infer_with_locals(self.env, locals, &s_target).unwrap_or(Term::UnitTy);
-                let borrow_ty = match whnf(self.env, &target_ty, WHNF_FUEL) {
-                    Ok(b @ Term::BorrowTy(_)) => b,
-                    Ok(other) => Term::borrow_ty(other),
-                    Err(_) => Term::borrow_ty(target_ty.clone()),
-                };
-                locals.push((Usage::Many, borrow_ty));
-                let s_obs = self.synth_term(locals, obs, None);
-                let obs_ty_outer = s_obs
-                    .as_ref()
-                    .ok()
-                    .and_then(|o| infer_with_locals(self.env, locals, o).ok())
-                    .map(|t| t.shift(-1, 0))
-                    .unwrap_or(Term::UnitTy);
-                locals.pop();
-                let s_obs = s_obs?;
-                locals.push((Usage::One, target_ty));
-                locals.push((Usage::Many, obs_ty_outer.shift(1, 0)));
-                let exp_c = expected.map(|e| e.shift(2, 0));
-                let s_cont = self.synth_term(locals, cont, exp_c.as_ref());
-                locals.pop();
-                locals.pop();
-                Ok(Term::borrow(s_target, s_obs, s_cont?))
+                self.synth_borrow(locals, target, obs, cont, expected)
             }
-            Term::TryAlt { primary, fallback } => Ok(Term::try_alt(
-                self.synth_term(locals, primary, expected)?,
-                self.synth_term(locals, fallback, expected)?,
-            )),
-            Term::LazyVal(inner) => {
-                let exp_in = expected.and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
-                    Term::LazyTy(t) => Some((**t).clone()),
-                    _ => None,
-                });
-                Ok(Term::lazy_val(self.synth_term(
-                    locals,
-                    inner,
-                    exp_in.as_ref(),
-                )?))
+            Term::TryAlt { primary, fallback } => {
+                self.synth_try_alt(locals, primary, fallback, expected)
             }
-            Term::Force(inner) => Ok(Term::force(self.synth_term(locals, inner, None)?)),
             Term::Ctor {
                 data_name,
                 ctor_idx,
@@ -1168,89 +985,572 @@ impl<'a> SynthCtx<'a> {
                 arg_ty,
                 ret_ty,
                 body,
-            } => {
-                let sa = self.synth_term(locals, arg_ty, None)?;
-                locals.push((*mult, sa.clone()));
-                let sr = self.synth_term(locals, ret_ty, None);
-                locals.pop();
-                let sr = sr?;
-                let fn_ty = Term::pi(*mult, sa.clone(), sr.clone());
-                locals.push((Usage::Many, fn_ty));
-                locals.push((*mult, sa.shift(1, 0)));
-                let exp_b = sr.shift(1, 1);
-                let sb = self.synth_term(locals, body, Some(&exp_b));
-                locals.pop();
-                locals.pop();
-                Ok(Term::Rec {
-                    mult: *mult,
-                    arg_ty: Box::new(sa),
-                    ret_ty: Box::new(sr),
-                    body: Box::new(sb?),
-                })
-            }
-            Term::Pi {
-                mult,
-                param_ty,
-                body_ty,
-            } => {
-                let sp = self.synth_term(locals, param_ty, None)?;
-                locals.push((*mult, sp.clone()));
-                let sb = self.synth_term(locals, body_ty, None);
-                locals.pop();
-                Ok(Term::pi(*mult, sp, sb?))
-            }
+            } => self.synth_rec(locals, *mult, arg_ty, ret_ty, body),
             Term::Sigma {
                 fst_mult,
                 fst_ty,
                 snd_ty,
-            } => {
-                let sf = self.synth_term(locals, fst_ty, None)?;
-                locals.push((*fst_mult, sf.clone()));
-                let ss = self.synth_term(locals, snd_ty, None);
-                locals.pop();
-                Ok(Term::sigma(*fst_mult, sf, ss?))
-            }
-            Term::Eq { ty, lhs, rhs } => {
-                let st = self.synth_term(locals, ty, None)?;
-                let sl = self.synth_term(locals, lhs, Some(&st))?;
-                let sr = self.synth_term(locals, rhs, Some(&st))?;
-                Ok(Term::eq(st, sl, sr))
-            }
-            Term::Refl { ty, val } => {
-                let st = self.synth_term(locals, ty, None)?;
-                let sv = self.synth_term(locals, val, Some(&st))?;
-                Ok(Term::refl(st, sv))
-            }
-            Term::RecordTy(fields) => {
-                let mut out = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    out.push((k.clone(), self.synth_term(locals, v, None)?));
-                }
-                Ok(Term::RecordTy(out))
-            }
-            Term::ArrayTy { len, elem_ty } => Ok(Term::array_ty(
-                self.synth_term(locals, len, Some(&Term::u64_ty()))?,
-                self.synth_term(locals, elem_ty, None)?,
-            )),
-            Term::LazyTy(inner) => Ok(Term::lazy_ty(self.synth_term(locals, inner, None)?)),
-            Term::BorrowTy(inner) => Ok(Term::borrow_ty(self.synth_term(locals, inner, None)?)),
-            Term::IsFlat(inner) => Ok(Term::is_flat(self.synth_term(locals, inner, None)?)),
-            Term::FlatProof(inner) => Ok(Term::flat_proof(self.synth_term(locals, inner, None)?)),
-            Term::DataTy { name, args } => {
-                let mut out = Vec::with_capacity(args.len());
-                for a in args {
-                    out.push(self.synth_term(locals, a, None)?);
-                }
-                Ok(Term::DataTy {
-                    name: name.clone(),
-                    args: out,
-                })
-            }
+            } => self.synth_sigma(locals, *fst_mult, fst_ty, snd_ty),
+            Term::Eq { ty, lhs, rhs } => self.synth_eq(locals, ty, lhs, rhs),
+            Term::Refl { ty, val } => self.synth_refl(locals, ty, val),
+            Term::RecordTy(fields) => self.synth_record_ty(locals, fields),
+            Term::ArrayTy { len, elem_ty } => self.synth_array_ty(locals, len, elem_ty),
+            Term::DataTy { name, args } => self.synth_data_ty(locals, name, args),
             Term::App { .. } => self.synth_app_spine(locals, term, expected),
             _ => Ok(term.clone()),
         }
     }
 
+    #[inline(never)]
+    fn synth_if(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        cond: &Term,
+        then_br: &Term,
+        else_br: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        Ok(Term::If {
+            cond: Box::new(self.synth_term(locals, cond, Some(&Term::BoolTy))?),
+            then_br: Box::new(self.synth_term(locals, then_br, expected)?),
+            else_br: Box::new(self.synth_term(locals, else_br, expected)?),
+        })
+    }
+
+    #[inline(never)]
+    fn synth_try_alt(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        primary: &Term,
+        fallback: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        Ok(Term::try_alt(
+            self.synth_term(locals, primary, expected)?,
+            self.synth_term(locals, fallback, expected)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn synth_sigma(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        fst_mult: Usage,
+        fst_ty: &Term,
+        snd_ty: &Term,
+    ) -> Result<Term, ObjError> {
+        let sf = self.synth_term(locals, fst_ty, None)?;
+        locals.push((fst_mult, sf.clone()));
+        let ss = self.synth_term(locals, snd_ty, None);
+        locals.pop();
+        Ok(Term::sigma(fst_mult, sf, ss?))
+    }
+
+    #[inline(never)]
+    fn synth_eq(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        ty: &Term,
+        lhs: &Term,
+        rhs: &Term,
+    ) -> Result<Term, ObjError> {
+        let st = self.synth_term(locals, ty, None)?;
+        let sl = self.synth_term(locals, lhs, Some(&st))?;
+        let sr = self.synth_term(locals, rhs, Some(&st))?;
+        Ok(Term::eq(st, sl, sr))
+    }
+
+    #[inline(never)]
+    fn synth_refl(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        ty: &Term,
+        val: &Term,
+    ) -> Result<Term, ObjError> {
+        let st = self.synth_term(locals, ty, None)?;
+        let sv = self.synth_term(locals, val, Some(&st))?;
+        Ok(Term::refl(st, sv))
+    }
+
+    #[inline(never)]
+    fn synth_record_ty(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        fields: &[(String, Term)],
+    ) -> Result<Term, ObjError> {
+        let mut out = Vec::with_capacity(fields.len());
+        for (k, v) in fields {
+            out.push((k.clone(), self.synth_term(locals, v, None)?));
+        }
+        Ok(Term::RecordTy(out))
+    }
+
+    #[inline(never)]
+    fn synth_array_ty(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        len: &Term,
+        elem_ty: &Term,
+    ) -> Result<Term, ObjError> {
+        Ok(Term::array_ty(
+            self.synth_term(locals, len, Some(&Term::u64_ty()))?,
+            self.synth_term(locals, elem_ty, None)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn synth_data_ty(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        name: &str,
+        args: &[Term],
+    ) -> Result<Term, ObjError> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            out.push(self.synth_term(locals, a, None)?);
+        }
+        Ok(Term::DataTy {
+            name: name.to_string(),
+            args: out,
+        })
+    }
+
+    #[inline(never)]
+    fn synth_lam_spine(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let base_len = locals.len();
+        let mut frames = Vec::new();
+        let mut cur = term;
+        let mut cur_exp = expected.cloned();
+        let res = (|| -> Result<Term, ObjError> {
+            while let Term::Lam {
+                mult,
+                param_ty,
+                body,
+            } = cur
+            {
+                let sp = self.synth_term(locals, param_ty, None)?;
+                cur_exp =
+                    cur_exp
+                        .as_ref()
+                        .and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
+                            Term::Pi { body_ty, .. } => Some((**body_ty).clone()),
+                            _ => None,
+                        });
+                locals.push((*mult, sp.clone()));
+                frames.push((*mult, sp));
+                cur = body;
+            }
+            let mut acc = self.synth_term(locals, cur, cur_exp.as_ref())?;
+            for (mult, sp) in frames.into_iter().rev() {
+                acc = Term::lam(mult, sp, acc);
+            }
+            Ok(acc)
+        })();
+        locals.truncate(base_len);
+        res
+    }
+
+    #[inline(never)]
+    fn synth_pi_spine(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+    ) -> Result<Term, ObjError> {
+        let base_len = locals.len();
+        let mut frames = Vec::new();
+        let mut cur = term;
+        let res = (|| -> Result<Term, ObjError> {
+            while let Term::Pi {
+                mult,
+                param_ty,
+                body_ty,
+            } = cur
+            {
+                let sp = self.synth_term(locals, param_ty, None)?;
+                locals.push((*mult, sp.clone()));
+                frames.push((*mult, sp));
+                cur = body_ty;
+            }
+            let mut acc = self.synth_term(locals, cur, None)?;
+            for (mult, sp) in frames.into_iter().rev() {
+                acc = Term::pi(mult, sp, acc);
+            }
+            Ok(acc)
+        })();
+        locals.truncate(base_len);
+        res
+    }
+
+    #[inline(never)]
+    fn synth_unary_spine(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        #[derive(Clone, Copy)]
+        enum Kind {
+            LazyVal,
+            Force,
+            LazyTy,
+            BorrowTy,
+            IsFlat,
+            FlatProof,
+        }
+        let mut frames = Vec::new();
+        let mut cur = term;
+        let mut cur_exp = expected.cloned();
+        loop {
+            match cur {
+                Term::LazyVal(inner) => {
+                    cur_exp = cur_exp.as_ref().and_then(|e| {
+                        match &whnf(self.env, e, WHNF_FUEL).ok()? {
+                            Term::LazyTy(t) => Some((**t).clone()),
+                            _ => None,
+                        }
+                    });
+                    frames.push(Kind::LazyVal);
+                    cur = inner;
+                }
+                Term::Force(inner) => {
+                    cur_exp = None;
+                    frames.push(Kind::Force);
+                    cur = inner;
+                }
+                Term::LazyTy(inner) => {
+                    cur_exp = None;
+                    frames.push(Kind::LazyTy);
+                    cur = inner;
+                }
+                Term::BorrowTy(inner) => {
+                    cur_exp = None;
+                    frames.push(Kind::BorrowTy);
+                    cur = inner;
+                }
+                Term::IsFlat(inner) => {
+                    cur_exp = None;
+                    frames.push(Kind::IsFlat);
+                    cur = inner;
+                }
+                Term::FlatProof(inner) => {
+                    cur_exp = None;
+                    frames.push(Kind::FlatProof);
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+        let mut acc = self.synth_term(locals, cur, cur_exp.as_ref())?;
+        for k in frames.into_iter().rev() {
+            acc = match k {
+                Kind::LazyVal => Term::lazy_val(acc),
+                Kind::Force => Term::force(acc),
+                Kind::LazyTy => Term::lazy_ty(acc),
+                Kind::BorrowTy => Term::borrow_ty(acc),
+                Kind::IsFlat => Term::is_flat(acc),
+                Kind::FlatProof => Term::flat_proof(acc),
+            };
+        }
+        Ok(acc)
+    }
+
+    #[inline(never)]
+    fn synth_let_spine(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let base_len = locals.len();
+        let mut frames = Vec::new();
+        let mut cur = term;
+        let res = (|| -> Result<Term, ObjError> {
+            while let Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } = cur
+            {
+                let st = self.synth_term(locals, ty, None)?;
+                let sv = self.synth_term(locals, val, Some(&st))?;
+                locals.push((*mult, st.clone()));
+                frames.push((*mult, st, sv));
+                cur = body;
+            }
+            let delta = frames.len() as isize;
+            let exp_b = expected.map(|e| {
+                if delta == 0 {
+                    e.clone()
+                } else {
+                    e.shift(delta, 0)
+                }
+            });
+            let mut acc = self.synth_term(locals, cur, exp_b.as_ref())?;
+            for (mult, st, sv) in frames.into_iter().rev() {
+                acc = Term::let_in(mult, st, sv, acc);
+            }
+            Ok(acc)
+        })();
+        locals.truncate(base_len);
+        res
+    }
+
+    #[inline(never)]
+    fn synth_pair(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        term: &Term,
+    ) -> Result<Term, ObjError> {
+        let Term::Pair {
+            fst_mult,
+            fst,
+            snd,
+            sigma_ty,
+        } = term
+        else {
+            unreachable!()
+        };
+        let sst = self.synth_term(locals, sigma_ty, None)?;
+        let (exp_fst, exp_snd_tmpl) = match whnf(self.env, &sst, WHNF_FUEL).ok().as_ref() {
+            Some(Term::Sigma { fst_ty, snd_ty, .. }) => {
+                (Some((**fst_ty).clone()), Some((**snd_ty).clone()))
+            }
+            _ => (None, None),
+        };
+        let sf = self.synth_term(locals, fst, exp_fst.as_ref())?;
+        let exp_snd = exp_snd_tmpl.map(|s| s.subst_top(&sf));
+        let ss = self.synth_term(locals, snd, exp_snd.as_ref())?;
+        Ok(Term::pair(*fst_mult, sf, ss, sst))
+    }
+
+    #[inline(never)]
+    fn synth_let_pair(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        pair: &Term,
+        body: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let sp = self.synth_term(locals, pair, None)?;
+        let pair_ty = infer_with_locals(self.env, locals, &sp)
+            .ok()
+            .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok());
+        if let Some(Term::Sigma {
+            fst_mult,
+            fst_ty,
+            snd_ty,
+        }) = pair_ty.as_ref()
+        {
+            locals.push((*fst_mult, (**fst_ty).clone()));
+            locals.push((Usage::Many, (**snd_ty).clone()));
+            let exp_b = expected.map(|e| e.shift(2, 0));
+            let sb = self.synth_term(locals, body, exp_b.as_ref());
+            locals.pop();
+            locals.pop();
+            Ok(Term::let_pair(sp, sb?))
+        } else {
+            Ok(Term::let_pair(sp, body.clone()))
+        }
+    }
+
+    #[inline(never)]
+    fn synth_primop(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        op: PrimOp,
+        args: &[Term],
+    ) -> Result<Term, ObjError> {
+        if let PrimOp::IntExact(k, aop) = op
+            && args.len() == 3
+        {
+            let a0 = self.synth_term(locals, &args[0], Some(&Term::IntTy(k)))?;
+            let a1 = self.synth_term(locals, &args[1], Some(&Term::IntTy(k)))?;
+            let ok_ty = Term::eq(
+                Term::BoolTy,
+                Term::prim(PrimOp::IntArithOk(k, aop), vec![a0.clone(), a1.clone()]),
+                Term::BoolVal(true),
+            );
+            let a2 = self.synth_term(locals, &args[2], Some(&ok_ty))?;
+            return Ok(Term::prim(op, vec![a0, a1, a2]));
+        }
+        let (arg_tys, _) = op.signature();
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            out.push(self.synth_term(locals, a, arg_tys.get(i))?);
+        }
+        Ok(Term::prim(op, out))
+    }
+
+    #[inline(never)]
+    fn synth_record_val(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        fields: &[(String, Term)],
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let exp_fields: BTreeMap<String, Term> = expected
+            .and_then(|e| match &whnf(self.env, e, WHNF_FUEL).ok()? {
+                Term::RecordTy(fs) => Some(fs.iter().cloned().collect()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(fields.len());
+        for (k, v) in fields {
+            out.push((k.clone(), self.synth_term(locals, v, exp_fields.get(k))?));
+        }
+        Ok(Term::RecordVal(out))
+    }
+
+    #[inline(never)]
+    fn synth_proj(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        expr: &Term,
+        field: &str,
+    ) -> Result<Term, ObjError> {
+        let s_expr = self.synth_term(locals, expr, None)?;
+        if let Ok(ety) = infer_with_locals(self.env, locals, &s_expr)
+            && let Ok(w) = whnf(self.env, &ety, WHNF_FUEL)
+        {
+            let (is_borrowed, inner) = match &w {
+                Term::BorrowTy(b) => (
+                    true,
+                    whnf(self.env, b, WHNF_FUEL).unwrap_or_else(|_| (**b).clone()),
+                ),
+                _ => (false, w),
+            };
+            if let Term::DataTy { name, .. } = &inner {
+                let sp = SlotPath::from_dotted(name);
+                if let Some(sinfo) = self.structs.get(&sp)
+                    && sinfo.is_nominal()
+                {
+                    check_opaque_access(self.slot, &sp, sinfo.is_opaque, self.impl_deps)?;
+                    let Some((idx, (_, fty))) = sinfo
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (k, _))| k == field)
+                    else {
+                        return Err(ObjError::UnknownField {
+                            schema: sp,
+                            field: field.to_string(),
+                        });
+                    };
+                    if is_borrowed && !is_copyable_type(self.env, fty) {
+                        return Err(self.err(format!(
+                            "cannot project non-copyable field `{field}` from borrowed nominal struct `{}`; use `(:match &x ...)` directly",
+                            sp.to_dotted()
+                        )));
+                    }
+                    let ret_ty = fty.clone();
+                    let m = sinfo.fields.len();
+                    return Ok(Term::Match {
+                        scrutinee: Box::new(s_expr),
+                        ret_ty: Box::new(ret_ty),
+                        arms: vec![MatchArm {
+                            ctor_idx: 0,
+                            field_count: m,
+                            body: Term::Var(m - 1 - idx),
+                        }],
+                    });
+                }
+            }
+        }
+        Ok(Term::proj(s_expr, field.to_string()))
+    }
+
+    #[inline(never)]
+    fn synth_borrow(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        target: &Term,
+        obs: &Term,
+        cont: &Term,
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let s_target = self.synth_term(locals, target, None)?;
+        let target_ty = infer_with_locals(self.env, locals, &s_target).unwrap_or(Term::UnitTy);
+        let borrow_ty = match whnf(self.env, &target_ty, WHNF_FUEL) {
+            Ok(b @ Term::BorrowTy(_)) => b,
+            Ok(other) => Term::borrow_ty(other),
+            Err(_) => Term::borrow_ty(target_ty.clone()),
+        };
+        locals.push((Usage::Many, borrow_ty));
+        let s_obs = self.synth_term(locals, obs, None);
+        let obs_ty_outer = s_obs
+            .as_ref()
+            .ok()
+            .and_then(|o| infer_with_locals(self.env, locals, o).ok())
+            .map(|t| t.shift(-1, 0))
+            .unwrap_or(Term::UnitTy);
+        locals.pop();
+        let s_obs = s_obs?;
+        locals.push((Usage::One, target_ty));
+        locals.push((Usage::Many, obs_ty_outer.shift(1, 0)));
+        let exp_c = expected.map(|e| e.shift(2, 0));
+        let s_cont = self.synth_term(locals, cont, exp_c.as_ref());
+        locals.pop();
+        locals.pop();
+        Ok(Term::borrow(s_target, s_obs, s_cont?))
+    }
+
+    #[inline(never)]
+    fn synth_rec(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        mult: Usage,
+        arg_ty: &Term,
+        ret_ty: &Term,
+        body: &Term,
+    ) -> Result<Term, ObjError> {
+        let sa = self.synth_term(locals, arg_ty, None)?;
+        locals.push((mult, sa.clone()));
+        let sr = self.synth_term(locals, ret_ty, None);
+        locals.pop();
+        let sr = sr?;
+        let fn_ty = Term::pi(mult, sa.clone(), sr.clone());
+        locals.push((Usage::Many, fn_ty));
+        locals.push((mult, sa.shift(1, 0)));
+        let exp_b = sr.shift(1, 1);
+        let sb = self.synth_term(locals, body, Some(&exp_b));
+        locals.pop();
+        locals.pop();
+        Ok(Term::Rec {
+            mult,
+            arg_ty: Box::new(sa),
+            ret_ty: Box::new(sr),
+            body: Box::new(sb?),
+        })
+    }
+
+    #[inline(never)]
+    fn synth_match_scrut_info(
+        &self,
+        locals: &[(Usage, Term)],
+        s_scrut: &Term,
+    ) -> Option<(bool, Vec<CtorDecl>, Vec<Term>)> {
+        let t = infer_with_locals(self.env, locals, s_scrut).ok()?;
+        let w = whnf(self.env, &t, WHNF_FUEL).ok()?;
+        let (is_borrowed, inner) = match &w {
+            Term::BorrowTy(b) => (true, whnf(self.env, b, WHNF_FUEL).ok()?),
+            _ => (false, w),
+        };
+        match &inner {
+            Term::DataTy { name, args } => {
+                let decl = self.env.get_inductive(name)?.clone();
+                Some((is_borrowed, decl.ctors, args.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
     fn synth_match(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
@@ -1260,22 +1560,7 @@ impl<'a> SynthCtx<'a> {
     ) -> Result<Term, ObjError> {
         let s_scrut = self.synth_term(locals, scrutinee, None)?;
         let s_ret_ty = self.synth_term(locals, ret_ty, None)?;
-        let scrut_info = infer_with_locals(self.env, locals, &s_scrut)
-            .ok()
-            .and_then(|t| whnf(self.env, &t, WHNF_FUEL).ok())
-            .and_then(|w| {
-                let (is_borrowed, inner) = match &w {
-                    Term::BorrowTy(b) => (true, whnf(self.env, b, WHNF_FUEL).ok()?),
-                    _ => (false, w),
-                };
-                match &inner {
-                    Term::DataTy { name, args } => {
-                        let decl = self.env.get_inductive(name)?.clone();
-                        Some((is_borrowed, decl.ctors, args.clone()))
-                    }
-                    _ => None,
-                }
-            });
+        let scrut_info = self.synth_match_scrut_info(locals, &s_scrut);
         let mut s_arms = Vec::with_capacity(arms.len());
         for arm in arms {
             let exp_body = s_ret_ty.shift(arm.field_count as isize, 0);
@@ -1324,68 +1609,105 @@ impl<'a> SynthCtx<'a> {
         })
     }
 
-    fn synth_ctor(
+    #[inline(never)]
+    fn synth_ctor_no_data(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
         data_name: &str,
         ctor_idx: usize,
         type_args: &[Term],
         fields: &[Term],
-        expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         let sp = SlotPath::from_dotted(data_name);
-        let Some(info) = self.data.get(&sp) else {
-            let mut s_ta = Vec::with_capacity(type_args.len());
-            for ta in type_args {
-                s_ta.push(self.synth_term(locals, ta, None)?);
-            }
-            let mut s_fields = Vec::with_capacity(fields.len());
-            let s_info = self.structs.get(&sp);
-            for (i, f) in fields.iter().enumerate() {
-                let exp_f = s_info.and_then(|si| si.fields.get(i)).map(|(_, ty)| ty);
-                s_fields.push(self.synth_term(locals, f, exp_f)?);
-            }
-            return Ok(Term::Ctor {
-                data_name: data_name.to_string(),
-                ctor_idx,
-                type_args: s_ta,
-                fields: s_fields,
-            });
-        };
-        let eff_ta: Vec<Term> = if type_args.is_empty() && !info.params.is_empty() {
-            vec![Term::Global("@infer".into()); info.params.len()]
-        } else {
-            type_args.to_vec()
-        };
-        let has_infer = eff_ta
-            .iter()
-            .any(|t| matches!(t, Term::Global(g) if g == "@infer"));
-        if !has_infer {
-            // Synthesize any nested `(:auto ...)` / `:_` / nominal `:proj` inside explicit `type_args` (`R3-S2-09`)!
-            let mut s_ta = Vec::with_capacity(eff_ta.len());
-            for (i, ta) in eff_ta.iter().enumerate() {
-                let exp_pta = info
-                    .params
-                    .get(i)
-                    .map(|(_, pty)| subst_params(pty, &s_ta[..i]));
-                s_ta.push(self.synth_term(locals, ta, exp_pta.as_ref())?);
-            }
-            let mut s_fields = Vec::with_capacity(fields.len());
-            let ctor: Option<&CtorDecl> = info.ctors.get(ctor_idx);
-            for (i, f) in fields.iter().enumerate() {
-                let exp_f = ctor
-                    .and_then(|c| c.fields.get(i))
-                    .map(|(_, fty)| subst_params(fty, &s_ta));
-                s_fields.push(self.synth_term(locals, f, exp_f.as_ref())?);
-            }
-            return Ok(Term::Ctor {
-                data_name: data_name.to_string(),
-                ctor_idx,
-                type_args: s_ta,
-                fields: s_fields,
-            });
+        let mut s_ta = Vec::with_capacity(type_args.len());
+        for ta in type_args {
+            s_ta.push(self.synth_term(locals, ta, None)?);
         }
+        let mut s_fields = Vec::with_capacity(fields.len());
+        let s_info = self.structs.get(&sp);
+        for (i, f) in fields.iter().enumerate() {
+            let exp_f = s_info.and_then(|si| si.fields.get(i)).map(|(_, ty)| ty);
+            s_fields.push(self.synth_term(locals, f, exp_f)?);
+        }
+        Ok(Term::Ctor {
+            data_name: data_name.to_string(),
+            ctor_idx,
+            type_args: s_ta,
+            fields: s_fields,
+        })
+    }
 
+    #[inline(never)]
+    fn synth_ctor_explicit(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        data_name: &str,
+        ctor_idx: usize,
+        info: &ResolvedDataInfo,
+        eff_ta: &[Term],
+        fields: &[Term],
+    ) -> Result<Term, ObjError> {
+        // Synthesize any nested `(:auto ...)` / `:_` / nominal `:proj` inside explicit `type_args` (`R3-S2-09`)!
+        let mut s_ta = Vec::with_capacity(eff_ta.len());
+        for (i, ta) in eff_ta.iter().enumerate() {
+            let exp_pta = info
+                .params
+                .get(i)
+                .map(|(_, pty)| subst_params(pty, &s_ta[..i]));
+            s_ta.push(self.synth_term(locals, ta, exp_pta.as_ref())?);
+        }
+        let mut s_fields = Vec::with_capacity(fields.len());
+        let ctor: Option<&CtorDecl> = info.ctors.get(ctor_idx);
+        for (i, f) in fields.iter().enumerate() {
+            let exp_f = ctor
+                .and_then(|c| c.fields.get(i))
+                .map(|(_, fty)| subst_params(fty, &s_ta));
+            s_fields.push(self.synth_term(locals, f, exp_f.as_ref())?);
+        }
+        Ok(Term::Ctor {
+            data_name: data_name.to_string(),
+            ctor_idx,
+            type_args: s_ta,
+            fields: s_fields,
+        })
+    }
+
+    #[inline(never)]
+    fn finalize_ctor_metas(
+        &self,
+        locals: &[(Usage, Term)],
+        data_name: &str,
+        meta_ids: &[(usize, Term)],
+        pat_ta: &[Term],
+        sols: &mut BTreeMap<usize, Term>,
+    ) -> Result<Vec<Term>, ObjError> {
+        for (id, mty) in meta_ids {
+            if !sols.contains_key(id) {
+                let resolved_mty = subst_metas(mty, sols);
+                if let Some(pf) = self.try_auto_proof(locals, &resolved_mty)? {
+                    sols.insert(*id, pf);
+                } else {
+                    return Err(self.err(format!(
+                        "could not infer type argument for `:ctor {data_name}`"
+                    )));
+                }
+            }
+        }
+        Ok(pat_ta.iter().map(|t| subst_metas(t, sols)).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn synth_ctor_infer(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        data_name: &str,
+        ctor_idx: usize,
+        info: &ResolvedDataInfo,
+        eff_ta: &[Term],
+        fields: &[Term],
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
         let mut meta_ids: Vec<(usize, Term)> = Vec::new();
         let mut pat_ta: Vec<Term> = Vec::with_capacity(eff_ta.len());
         for (i, ta) in eff_ta.iter().enumerate() {
@@ -1429,20 +1751,8 @@ impl<'a> SynthCtx<'a> {
             s_fields.push(sf);
         }
 
-        for (id, mty) in &meta_ids {
-            if !sols.contains_key(id) {
-                let resolved_mty = subst_metas(mty, &sols);
-                if let Some(pf) = self.try_auto_proof(locals, &resolved_mty)? {
-                    sols.insert(*id, pf);
-                } else {
-                    return Err(self.err(format!(
-                        "could not infer type argument for `:ctor {data_name}`"
-                    )));
-                }
-            }
-        }
-
-        let final_ta: Vec<Term> = pat_ta.iter().map(|t| subst_metas(t, &sols)).collect();
+        let final_ta =
+            self.finalize_ctor_metas(locals, data_name, &meta_ids, &pat_ta, &mut sols)?;
         Ok(Term::Ctor {
             data_name: data_name.to_string(),
             ctor_idx,
@@ -1451,6 +1761,284 @@ impl<'a> SynthCtx<'a> {
         })
     }
 
+    #[inline(never)]
+    fn synth_ctor(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        data_name: &str,
+        ctor_idx: usize,
+        type_args: &[Term],
+        fields: &[Term],
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let sp = SlotPath::from_dotted(data_name);
+        let Some(info) = self.data.get(&sp) else {
+            return self.synth_ctor_no_data(locals, data_name, ctor_idx, type_args, fields);
+        };
+        let eff_ta: Vec<Term> = if type_args.is_empty() && !info.params.is_empty() {
+            vec![Term::Global("@infer".into()); info.params.len()]
+        } else {
+            type_args.to_vec()
+        };
+        let has_infer = eff_ta
+            .iter()
+            .any(|t| matches!(t, Term::Global(g) if g == "@infer"));
+        if !has_infer {
+            self.synth_ctor_explicit(locals, data_name, ctor_idx, info, &eff_ta, fields)
+        } else {
+            self.synth_ctor_infer(locals, data_name, ctor_idx, info, &eff_ta, fields, expected)
+        }
+    }
+
+    #[inline(never)]
+    fn synth_app_plain(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        s_head: Term,
+        raw_args: &[&Term],
+    ) -> Result<Term, ObjError> {
+        let mut cur_ty = infer_with_locals(self.env, locals, &s_head).ok();
+        let mut out = s_head;
+        for a in raw_args {
+            let param_exp =
+                cur_ty
+                    .as_ref()
+                    .and_then(|t| match &whnf(self.env, t, WHNF_FUEL).ok()? {
+                        Term::Pi { param_ty, .. } => Some((**param_ty).clone()),
+                        _ => None,
+                    });
+            let sa = self.synth_term(locals, a, param_exp.as_ref())?;
+            cur_ty = cur_ty.and_then(|t| match &whnf(self.env, &t, WHNF_FUEL).ok()? {
+                Term::Pi { body_ty, .. } => Some(body_ty.subst_top(&sa)),
+                _ => None,
+            });
+            out = Term::app(out, sa);
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn build_auto_eff_args(
+        &mut self,
+        head_ty: &Term,
+        raw_args: &[&Term],
+        expected: Option<&Term>,
+    ) -> Result<Vec<Term>, ObjError> {
+        let mut eff_args: Vec<Term> = Vec::new();
+        let mut probe_ty = head_ty.clone();
+        let mut exp_idx = 0usize;
+        let mut inserted_implicits = 0usize;
+        while exp_idx < raw_args.len() {
+            let w = whnf(self.env, &probe_ty, WHNF_FUEL)
+                .map_err(|e| self.err(format!("whnf failed during `:auto`: {e}")))?;
+            let Term::Pi { mult, body_ty, .. } = &w else {
+                return Err(self.err(format!(
+                    "`:auto` callee expects fewer arguments (got {} explicit)",
+                    raw_args.len()
+                )));
+            };
+            if *mult == Usage::Zero {
+                inserted_implicits += 1;
+                if inserted_implicits > MAX_AUTO_IMPLICITS {
+                    return Err(self.err(format!(
+                        "`:auto` exceeded max implicit binder count ({MAX_AUTO_IMPLICITS})"
+                    )));
+                }
+                let (_, dummy_meta) = self.fresh_meta();
+                eff_args.push(Term::Global("@infer".into()));
+                probe_ty = body_ty.subst_top(&dummy_meta);
+            } else {
+                eff_args.push(raw_args[exp_idx].clone());
+                probe_ty = body_ty.subst_top(raw_args[exp_idx]);
+                exp_idx += 1;
+            }
+        }
+        // Also insert trailing `Usage::Zero` binders (e.g. proof obligations `~pf : Eq ...`)
+        // unless the expected type itself expects a `Usage::Zero` `Pi`!
+        let exp_wants_zero_pi = expected
+            .and_then(|e| whnf(self.env, e, WHNF_FUEL).ok())
+            .is_some_and(|w| {
+                matches!(
+                    w,
+                    Term::Pi {
+                        mult: Usage::Zero,
+                        ..
+                    }
+                )
+            });
+        if !exp_wants_zero_pi {
+            while let Ok(w) = whnf(self.env, &probe_ty, WHNF_FUEL) {
+                let Term::Pi {
+                    mult: Usage::Zero,
+                    body_ty,
+                    ..
+                } = &w
+                else {
+                    break;
+                };
+                inserted_implicits += 1;
+                if inserted_implicits > MAX_AUTO_IMPLICITS {
+                    return Err(self.err(format!(
+                        "`:auto` exceeded max trailing implicit binder count ({MAX_AUTO_IMPLICITS})"
+                    )));
+                }
+                let (_, dummy_meta) = self.fresh_meta();
+                eff_args.push(Term::Global("@infer".into()));
+                probe_ty = body_ty.subst_top(&dummy_meta);
+            }
+        }
+        Ok(eff_args)
+    }
+
+    #[inline(never)]
+    fn finalize_app_metas(
+        &self,
+        locals: &[(Usage, Term)],
+        s_head: Term,
+        metas: &[(usize, Term)],
+        built_args: Vec<(Option<(Term, Term)>, Term)>,
+        sols: &mut BTreeMap<usize, Term>,
+    ) -> Result<Term, ObjError> {
+        // Re-solve proof metas (`Eq` via `def_eq` -> `Refl`, `IsFlat` -> `FlatProof`) in order!
+        for (id, raw_mty) in metas {
+            if !sols.contains_key(id) {
+                let resolved_mty = subst_metas(raw_mty, sols);
+                if contains_meta(&resolved_mty) {
+                    return Err(self.err(format!(
+                        "unsolved implicit argument ?{id} (dependent type still has unsolved metas: {resolved_mty:?})"
+                    )));
+                }
+                if let Some(pf) = self.try_auto_proof(locals, &resolved_mty)? {
+                    sols.insert(*id, pf);
+                } else {
+                    return Err(self.err(format!(
+                        "could not synthesize implicit argument ?{id} of type {resolved_mty:?}"
+                    )));
+                }
+            }
+        }
+        let mut out = s_head;
+        for (_, a) in built_args {
+            out = Term::app(out, subst_metas(&a, sols));
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn synth_app_pass2(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        built_args: &mut [(Option<(Term, Term)>, Term)],
+        sols: &mut BTreeMap<usize, Term>,
+    ) -> Result<(), ObjError> {
+        for (deferred, slot_arg) in built_args {
+            if let Some((raw_arg, raw_pty)) = deferred.take() {
+                let exp_p = subst_metas(&raw_pty, sols);
+                let exp_clean = (!contains_meta(&exp_p)).then_some(&exp_p);
+                let sa = self.synth_term(locals, &raw_arg, exp_clean)?;
+                if let Ok(got_ty) = infer_with_locals(self.env, locals, &sa) {
+                    self.unify(locals, &exp_p, &got_ty, 0, sols)?;
+                }
+                if let Some(pid) = parse_meta(slot_arg) {
+                    sols.insert(pid, sa.clone());
+                }
+                *slot_arg = sa;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn synth_app_next_pi(
+        &self,
+        cur_ty: &Term,
+        sols: &BTreeMap<usize, Term>,
+    ) -> Result<(Usage, Term, Term), ObjError> {
+        let cur_sub = subst_metas(cur_ty, sols);
+        let w = whnf(self.env, &cur_sub, WHNF_FUEL)
+            .map_err(|e| self.err(format!("whnf failed in application: {e}")))?;
+        let Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+        } = &w
+        else {
+            return Err(self.err(format!(
+                "expected Pi while synthesizing implicit args, got {w:?}"
+            )));
+        };
+        Ok((*mult, (**param_ty).clone(), (**body_ty).clone()))
+    }
+
+    #[inline(never)]
+    fn synth_app_infer(
+        &mut self,
+        locals: &mut Vec<(Usage, Term)>,
+        s_head: Term,
+        is_auto: bool,
+        raw_args: &[&Term],
+        expected: Option<&Term>,
+    ) -> Result<Term, ObjError> {
+        let head_ty = infer_with_locals(self.env, locals, &s_head).map_err(|e| {
+            self.err(format!(
+                "cannot infer callee type for implicit synthesis: {e}"
+            ))
+        })?;
+        let eff_args = if is_auto {
+            self.build_auto_eff_args(&head_ty, raw_args, expected)?
+        } else {
+            raw_args.iter().map(|a| (*a).clone()).collect()
+        };
+
+        let mut cur_ty = head_ty;
+        let mut sols: BTreeMap<usize, Term> = BTreeMap::new();
+        let mut metas: Vec<(usize, Term)> = Vec::new();
+        let mut built_args: Vec<(Option<(Term, Term)>, Term)> = Vec::with_capacity(eff_args.len());
+
+        for arg in &eff_args {
+            let (mult, param_ty, body_ty) = self.synth_app_next_pi(&cur_ty, &sols)?;
+            if matches!(arg, Term::Global(g) if g == "@infer") {
+                if mult != Usage::Zero {
+                    return Err(
+                        self.err("`:_` / `:auto` can only synthesize `0`-erased (`~`) parameters")
+                    );
+                }
+                let (id, m) = self.fresh_meta();
+                metas.push((id, param_ty));
+                built_args.push((None, m.clone()));
+                cur_ty = body_ty.subst_top(&m);
+            } else {
+                let p_sub = subst_metas(&param_ty, &sols);
+                let p_has_meta = contains_meta(&p_sub);
+                let exp_arg = (!p_has_meta).then_some(&p_sub);
+                match self.synth_term(locals, arg, exp_arg) {
+                    Ok(sa) => {
+                        if let Ok(got_ty) = infer_with_locals(self.env, locals, &sa) {
+                            self.unify(locals, &p_sub, &got_ty, 0, &mut sols)?;
+                        }
+                        built_args.push((None, sa.clone()));
+                        cur_ty = body_ty.subst_top(&sa);
+                    }
+                    Err(_) if p_has_meta => {
+                        let (_, placeholder) = self.fresh_meta();
+                        built_args.push((Some((arg.clone(), param_ty)), placeholder.clone()));
+                        cur_ty = body_ty.subst_top(&placeholder);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        if let Some(exp) = expected {
+            let ret_sub = subst_metas(&cur_ty, &sols);
+            self.unify(locals, &ret_sub, exp, 0, &mut sols)?;
+        }
+
+        self.synth_app_pass2(locals, &mut built_args, &mut sols)?;
+        self.finalize_app_metas(locals, s_head, &metas, built_args, &mut sols)
+    }
+
+    #[inline(never)]
     fn synth_app_spine(
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
@@ -1481,205 +2069,10 @@ impl<'a> SynthCtx<'a> {
                 .iter()
                 .any(|a| matches!(a, Term::Global(g) if g == "@infer"));
         if !has_infer {
-            // Even without holes at this level, propagate expected parameter types downward!
-            let mut cur_ty = infer_with_locals(self.env, locals, &s_head).ok();
-            let mut out = s_head;
-            for a in raw_args {
-                let param_exp =
-                    cur_ty
-                        .as_ref()
-                        .and_then(|t| match &whnf(self.env, t, WHNF_FUEL).ok()? {
-                            Term::Pi { param_ty, .. } => Some((**param_ty).clone()),
-                            _ => None,
-                        });
-                let sa = self.synth_term(locals, a, param_exp.as_ref())?;
-                cur_ty = cur_ty.and_then(|t| match &whnf(self.env, &t, WHNF_FUEL).ok()? {
-                    Term::Pi { body_ty, .. } => Some(body_ty.subst_top(&sa)),
-                    _ => None,
-                });
-                out = Term::app(out, sa);
-            }
-            return Ok(out);
-        }
-
-        let head_ty = infer_with_locals(self.env, locals, &s_head).map_err(|e| {
-            self.err(format!(
-                "cannot infer callee type for implicit synthesis: {e}"
-            ))
-        })?;
-
-        // Build effective argument list (for `:auto`, interleave `@infer` for every `Usage::Zero` Pi binder!).
-        let mut eff_args: Vec<Term> = Vec::new();
-        if is_auto {
-            let mut probe_ty = head_ty.clone();
-            let mut exp_idx = 0usize;
-            let mut inserted_implicits = 0usize;
-            while exp_idx < raw_args.len() {
-                let w = whnf(self.env, &probe_ty, WHNF_FUEL)
-                    .map_err(|e| self.err(format!("whnf failed during `:auto`: {e}")))?;
-                let Term::Pi { mult, body_ty, .. } = &w else {
-                    return Err(self.err(format!(
-                        "`:auto` callee expects fewer arguments (got {} explicit)",
-                        raw_args.len()
-                    )));
-                };
-                if *mult == Usage::Zero {
-                    inserted_implicits += 1;
-                    if inserted_implicits > MAX_AUTO_IMPLICITS {
-                        return Err(self.err(format!(
-                            "`:auto` exceeded max implicit binder count ({MAX_AUTO_IMPLICITS})"
-                        )));
-                    }
-                    let (_, dummy_meta) = self.fresh_meta();
-                    eff_args.push(Term::Global("@infer".into()));
-                    probe_ty = body_ty.subst_top(&dummy_meta);
-                } else {
-                    eff_args.push(raw_args[exp_idx].clone());
-                    probe_ty = body_ty.subst_top(raw_args[exp_idx]);
-                    exp_idx += 1;
-                }
-            }
-            // Also insert trailing `Usage::Zero` binders (e.g. proof obligations `~pf : Eq ...`)
-            // unless the expected type itself expects a `Usage::Zero` `Pi`!
-            let exp_wants_zero_pi = expected
-                .and_then(|e| whnf(self.env, e, WHNF_FUEL).ok())
-                .is_some_and(|w| {
-                    matches!(
-                        w,
-                        Term::Pi {
-                            mult: Usage::Zero,
-                            ..
-                        }
-                    )
-                });
-            if !exp_wants_zero_pi {
-                while let Ok(w) = whnf(self.env, &probe_ty, WHNF_FUEL) {
-                    let Term::Pi {
-                        mult: Usage::Zero,
-                        body_ty,
-                        ..
-                    } = &w
-                    else {
-                        break;
-                    };
-                    inserted_implicits += 1;
-                    if inserted_implicits > MAX_AUTO_IMPLICITS {
-                        return Err(self.err(format!(
-                            "`:auto` exceeded max trailing implicit binder count ({MAX_AUTO_IMPLICITS})"
-                        )));
-                    }
-                    let (_, dummy_meta) = self.fresh_meta();
-                    eff_args.push(Term::Global("@infer".into()));
-                    probe_ty = body_ty.subst_top(&dummy_meta);
-                }
-            }
+            self.synth_app_plain(locals, s_head, raw_args)
         } else {
-            eff_args.extend(raw_args.iter().map(|a| (*a).clone()));
+            self.synth_app_infer(locals, s_head, is_auto, raw_args, expected)
         }
-
-        // Solve `@infer` holes along the `Pi` telescope using argument types + expected return type!
-        let mut cur_ty = head_ty;
-        let mut sols: BTreeMap<usize, Term> = BTreeMap::new();
-        let mut metas: Vec<(usize, Term)> = Vec::new();
-        let mut built_args: Vec<(Option<(Term, Term)>, Term)> = Vec::with_capacity(eff_args.len());
-
-        for arg in &eff_args {
-            let cur_sub = subst_metas(&cur_ty, &sols);
-            let w = whnf(self.env, &cur_sub, WHNF_FUEL)
-                .map_err(|e| self.err(format!("whnf failed in application: {e}")))?;
-            let Term::Pi {
-                mult,
-                param_ty,
-                body_ty,
-            } = &w
-            else {
-                return Err(self.err(format!(
-                    "expected Pi while synthesizing implicit args, got {w:?}"
-                )));
-            };
-            if matches!(arg, Term::Global(g) if g == "@infer") {
-                if *mult != Usage::Zero {
-                    return Err(
-                        self.err("`:_` / `:auto` can only synthesize `0`-erased (`~`) parameters")
-                    );
-                }
-                let (id, m) = self.fresh_meta();
-                metas.push((id, (**param_ty).clone()));
-                built_args.push((None, m.clone()));
-                cur_ty = body_ty.subst_top(&m);
-            } else {
-                let p_sub = subst_metas(param_ty, &sols);
-                let p_has_meta = contains_meta(&p_sub);
-                let exp_arg = (!p_has_meta).then_some(&p_sub);
-                match self.synth_term(locals, arg, exp_arg) {
-                    Ok(sa) => {
-                        if let Ok(got_ty) = infer_with_locals(self.env, locals, &sa) {
-                            self.unify(locals, &p_sub, &got_ty, 0, &mut sols)?;
-                        }
-                        built_args.push((None, sa.clone()));
-                        cur_ty = body_ty.subst_top(&sa);
-                    }
-                    Err(_) if p_has_meta => {
-                        // Defer synthesis until later arguments / expected return type solve metas!
-                        let (_, placeholder) = self.fresh_meta();
-                        built_args.push((
-                            Some((arg.clone(), (**param_ty).clone())),
-                            placeholder.clone(),
-                        ));
-                        cur_ty = body_ty.subst_top(&placeholder);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        // Also unify the call's return type against `expected` (solves return-determined metas like `(:auto uom.mk 8)`!).
-        if let Some(exp) = expected {
-            let ret_sub = subst_metas(&cur_ty, &sols);
-            self.unify(locals, &ret_sub, exp, 0, &mut sols)?;
-        }
-
-        // Pass 2: synthesize any deferred explicit arguments now that metas are solved!
-        for (deferred, slot_arg) in &mut built_args {
-            if let Some((raw_arg, raw_pty)) = deferred.take() {
-                let exp_p = subst_metas(&raw_pty, &sols);
-                let exp_clean = (!contains_meta(&exp_p)).then_some(&exp_p);
-                let sa = self.synth_term(locals, &raw_arg, exp_clean)?;
-                if let Ok(got_ty) = infer_with_locals(self.env, locals, &sa) {
-                    self.unify(locals, &exp_p, &got_ty, 0, &mut sols)?;
-                }
-                if let Some(pid) = parse_meta(slot_arg) {
-                    sols.insert(pid, sa.clone());
-                }
-                *slot_arg = sa;
-            }
-        }
-
-        // Re-solve proof metas (`Eq` via `def_eq` -> `Refl`, `IsFlat` -> `FlatProof`) in order!
-        for (id, raw_mty) in &metas {
-            if !sols.contains_key(id) {
-                let resolved_mty = subst_metas(raw_mty, &sols);
-                if contains_meta(&resolved_mty) {
-                    return Err(self.err(format!(
-                        "unsolved implicit argument ?{id} (dependent type still has unsolved metas: {resolved_mty:?})"
-                    )));
-                }
-                if let Some(pf) = self.try_auto_proof(locals, &resolved_mty)? {
-                    sols.insert(*id, pf);
-                } else {
-                    return Err(self.err(format!(
-                        "could not synthesize implicit argument ?{id} of type {resolved_mty:?}"
-                    )));
-                }
-            }
-        }
-
-        // Rebuild final fully explicit application spine!
-        let mut out = s_head;
-        for (_, a) in built_args {
-            out = Term::app(out, subst_metas(&a, &sols));
-        }
-        Ok(out)
     }
 
     fn try_auto_proof(
@@ -1709,7 +2102,8 @@ impl<'a> SynthCtx<'a> {
     }
 
     /// First-order structural unification of `pat` (containing `@meta:<id>`) against `tgt`
-    /// at binder nesting `depth` relative to the metas' creation scope.
+    /// at binder nesting `depth` relative to the metas' creation scope (step-bounded against
+    /// exponential `2^N` doubling-alias DAGs, `R8-S2-05`).
     fn unify(
         &self,
         locals: &mut Vec<(Usage, Term)>,
@@ -1718,9 +2112,11 @@ impl<'a> SynthCtx<'a> {
         depth: usize,
         sols: &mut BTreeMap<usize, Term>,
     ) -> Result<(), ObjError> {
-        self.unify_rec(locals, pat, tgt, depth, 0, sols)
+        let mut steps = 0usize;
+        self.unify_rec(locals, pat, tgt, depth, 0, &mut steps, sols)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn unify_rec(
         &self,
         locals: &mut Vec<(Usage, Term)>,
@@ -1728,8 +2124,18 @@ impl<'a> SynthCtx<'a> {
         tgt: &Term,
         depth: usize,
         rec_depth: usize,
+        steps: &mut usize,
         sols: &mut BTreeMap<usize, Term>,
     ) -> Result<(), ObjError> {
+        if !contains_meta(pat) {
+            return Ok(());
+        }
+        *steps += 1;
+        if *steps > MAX_UNIFY_STEPS {
+            return Err(self.err(format!(
+                "implicit unification exceeded max step budget ({MAX_UNIFY_STEPS})"
+            )));
+        }
         if rec_depth >= MAX_UNIFY_DEPTH {
             return Err(self.err(format!(
                 "implicit unification exceeded max recursion depth ({MAX_UNIFY_DEPTH})"
@@ -1780,7 +2186,7 @@ impl<'a> SynthCtx<'a> {
                 if n1 == n2 && a1.len() == a2.len() =>
             {
                 for (x, y) in a1.iter().zip(a2.iter()) {
-                    self.unify_rec(locals, x, y, depth, next_rd, sols)?;
+                    self.unify_rec(locals, x, y, depth, next_rd, steps, sols)?;
                 }
             }
             (
@@ -1793,8 +2199,8 @@ impl<'a> SynthCtx<'a> {
                     elem_ty: e2,
                 },
             ) => {
-                self.unify_rec(locals, l1, l2, depth, next_rd, sols)?;
-                self.unify_rec(locals, e1, e2, depth, next_rd, sols)?;
+                self.unify_rec(locals, l1, l2, depth, next_rd, steps, sols)?;
+                self.unify_rec(locals, e1, e2, depth, next_rd, steps, sols)?;
             }
             (
                 Term::Sigma {
@@ -1808,9 +2214,9 @@ impl<'a> SynthCtx<'a> {
                     snd_ty: s2,
                 },
             ) if m1 == m2 => {
-                self.unify_rec(locals, f1, f2, depth, next_rd, sols)?;
+                self.unify_rec(locals, f1, f2, depth, next_rd, steps, sols)?;
                 locals.push((*m2, (**f2).clone()));
-                let r = self.unify_rec(locals, s1, s2, depth + 1, next_rd, sols);
+                let r = self.unify_rec(locals, s1, s2, depth + 1, next_rd, steps, sols);
                 locals.pop();
                 r?;
             }
@@ -1826,23 +2232,23 @@ impl<'a> SynthCtx<'a> {
                     body_ty: b2,
                 },
             ) if m1 == m2 => {
-                self.unify_rec(locals, p1, p2, depth, next_rd, sols)?;
+                self.unify_rec(locals, p1, p2, depth, next_rd, steps, sols)?;
                 locals.push((*m2, (**p2).clone()));
-                let r = self.unify_rec(locals, b1, b2, depth + 1, next_rd, sols);
+                let r = self.unify_rec(locals, b1, b2, depth + 1, next_rd, steps, sols);
                 locals.pop();
                 r?;
             }
             (Term::RecordTy(f1), Term::RecordTy(f2)) if f1.len() == f2.len() => {
                 for ((k1, t1), (k2, t2)) in f1.iter().zip(f2.iter()) {
                     if k1 == k2 {
-                        self.unify_rec(locals, t1, t2, depth, next_rd, sols)?;
+                        self.unify_rec(locals, t1, t2, depth, next_rd, steps, sols)?;
                     }
                 }
             }
             (Term::LazyTy(a), Term::LazyTy(b))
             | (Term::IsFlat(a), Term::IsFlat(b))
             | (Term::BorrowTy(a), Term::BorrowTy(b)) => {
-                self.unify_rec(locals, a, b, depth, next_rd, sols)?;
+                self.unify_rec(locals, a, b, depth, next_rd, steps, sols)?;
             }
             (
                 Term::Eq {
@@ -1856,19 +2262,19 @@ impl<'a> SynthCtx<'a> {
                     rhs: r2,
                 },
             ) => {
-                self.unify_rec(locals, t1, t2, depth, next_rd, sols)?;
-                self.unify_rec(locals, l1, l2, depth, next_rd, sols)?;
-                self.unify_rec(locals, r1, r2, depth, next_rd, sols)?;
+                self.unify_rec(locals, t1, t2, depth, next_rd, steps, sols)?;
+                self.unify_rec(locals, l1, l2, depth, next_rd, steps, sols)?;
+                self.unify_rec(locals, r1, r2, depth, next_rd, steps, sols)?;
             }
             (Term::App { fun: f1, arg: a1 }, Term::App { fun: f2, arg: a2 }) => {
-                self.unify_rec(locals, f1, f2, depth, next_rd, sols)?;
-                self.unify_rec(locals, a1, a2, depth, next_rd, sols)?;
+                self.unify_rec(locals, f1, f2, depth, next_rd, steps, sols)?;
+                self.unify_rec(locals, a1, a2, depth, next_rd, steps, sols)?;
             }
             (Term::PrimOp { op: o1, args: a1 }, Term::PrimOp { op: o2, args: a2 })
                 if o1 == o2 && a1.len() == a2.len() =>
             {
                 for (x, y) in a1.iter().zip(a2.iter()) {
-                    self.unify_rec(locals, x, y, depth, next_rd, sols)?;
+                    self.unify_rec(locals, x, y, depth, next_rd, steps, sols)?;
                 }
             }
             _ => {}

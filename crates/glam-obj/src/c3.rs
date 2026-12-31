@@ -36,118 +36,124 @@ pub const MAX_C3_NODES: usize = 8_192;
 /// Maximum MRO length allowed for any single linearized node (`R6-S2-04`).
 pub const MAX_C3_MRO_LEN: usize = 4_096;
 
-/// Linearize `root` (with `EdgeMap::identity()`) via C3 using static parent edges.
+/// Linearize `root` (with `EdgeMap::identity()`) via iterative C3 using static parent edges
+/// (`O(1)` Rust call stack even for `MAX_C3_MRO_LEN = 4_096` linear parent chains, `R8-S2-04`).
 ///
 /// Any `LateBound` edges present on `root` must have been resolved into concrete
 /// `Static` edges first (see `resolve::resolve_object`).
 pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, ObjError> {
+    enum Frame {
+        Enter(MappedSpec),
+        Exit {
+            node: MappedSpec,
+            direct_parents: Vec<MappedSpec>,
+        },
+    }
+
+    let root_ms = MappedSpec::root(root);
     let mut memo: HashMap<MappedSpec, Vec<MappedSpec>> = HashMap::new();
     let mut visiting: HashSet<SpecHash> = HashSet::new();
     let mut visited_budget: usize = 0;
-    linearize_node(
-        store,
-        MappedSpec::root(root),
-        &mut memo,
-        &mut visiting,
-        &mut visited_budget,
-    )
-}
+    let mut stack: Vec<Frame> = vec![Frame::Enter(root_ms.clone())];
 
-fn linearize_node(
-    store: &SpecStore,
-    node: MappedSpec,
-    memo: &mut HashMap<MappedSpec, Vec<MappedSpec>>,
-    visiting: &mut HashSet<SpecHash>,
-    visited_budget: &mut usize,
-) -> Result<Vec<MappedSpec>, ObjError> {
-    if let Some(cached) = memo.get(&node) {
-        return Ok(cached.clone());
-    }
-    *visited_budget += 1;
-    if *visited_budget > MAX_C3_NODES || memo.len() >= MAX_C3_NODES {
-        return Err(ObjError::ResourceLimitExceeded(format!(
-            "C3 linearization exceeded maximum node limit ({MAX_C3_NODES})"
-        )));
-    }
-    if !visiting.insert(node.spec.clone()) {
-        return Err(ObjError::InheritanceCycle(node.spec));
-    }
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(node) => {
+                if memo.contains_key(&node) {
+                    continue;
+                }
+                visited_budget += 1;
+                if visited_budget > MAX_C3_NODES || memo.len() >= MAX_C3_NODES {
+                    return Err(ObjError::ResourceLimitExceeded(format!(
+                        "C3 linearization exceeded maximum node limit ({MAX_C3_NODES})"
+                    )));
+                }
+                if !visiting.insert(node.spec.clone()) {
+                    return Err(ObjError::InheritanceCycle(node.spec));
+                }
+                let spec_node = store
+                    .get(&node.spec)
+                    .ok_or_else(|| ObjError::UnknownSpec(node.spec.clone()))?;
 
-    let spec_node = store
-        .get(&node.spec)
-        .ok_or_else(|| ObjError::UnknownSpec(node.spec.clone()))?;
+                let mut direct_parents = Vec::with_capacity(spec_node.parents.len());
+                let mut seen_direct = HashSet::with_capacity(spec_node.parents.len());
+                for edge in &spec_node.parents {
+                    match edge {
+                        ParentEdge::Static { spec, edge_map } => {
+                            let composed_em = node
+                                .edge_map
+                                .try_compose(edge_map)
+                                .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
+                            let ms = MappedSpec {
+                                spec: spec.clone(),
+                                edge_map: composed_em,
+                            };
+                            if seen_direct.insert(ms.clone()) {
+                                direct_parents.push(ms);
+                            }
+                        }
+                        ParentEdge::LateBound {
+                            depth, target_slot, ..
+                        } => {
+                            if *depth > 0 {
+                                return Err(ObjError::ExcessParentDepth {
+                                    prefix: crate::path::SlotPath(Vec::new()),
+                                    depth: *depth,
+                                    target: target_slot.clone(),
+                                });
+                            }
+                            return Err(ObjError::UnresolvedLateBoundParent(target_slot.clone()));
+                        }
+                    }
+                }
 
-    let mut direct_parents = Vec::with_capacity(spec_node.parents.len());
-    let mut seen_direct = HashSet::with_capacity(spec_node.parents.len());
-    for edge in &spec_node.parents {
-        match edge {
-            ParentEdge::Static { spec, edge_map } => {
-                let composed_em = node
-                    .edge_map
-                    .try_compose(edge_map)
-                    .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?;
-                let ms = MappedSpec {
-                    spec: spec.clone(),
-                    edge_map: composed_em,
-                };
-                if seen_direct.insert(ms.clone()) {
-                    direct_parents.push(ms);
+                if direct_parents.is_empty() {
+                    visiting.remove(&node.spec);
+                    memo.insert(node.clone(), vec![node]);
+                } else {
+                    let parents_to_push = direct_parents.clone();
+                    stack.push(Frame::Exit {
+                        node,
+                        direct_parents,
+                    });
+                    for p in parents_to_push.into_iter().rev() {
+                        if !memo.contains_key(&p) {
+                            stack.push(Frame::Enter(p));
+                        }
+                    }
                 }
             }
-            ParentEdge::LateBound {
-                depth, target_slot, ..
+            Frame::Exit {
+                node,
+                direct_parents,
             } => {
                 visiting.remove(&node.spec);
-                if *depth > 0 {
-                    return Err(ObjError::ExcessParentDepth {
-                        prefix: crate::path::SlotPath(Vec::new()),
-                        depth: *depth,
-                        target: target_slot.clone(),
-                    });
+                let mut seqs: Vec<VecDeque<MappedSpec>> =
+                    Vec::with_capacity(direct_parents.len() + 1);
+                for parent in &direct_parents {
+                    let pmro = memo
+                        .get(parent)
+                        .expect("child parent MRO populated before Exit")
+                        .clone();
+                    seqs.push(VecDeque::from(pmro));
                 }
-                return Err(ObjError::UnresolvedLateBoundParent(target_slot.clone()));
+                seqs.push(VecDeque::from(direct_parents));
+
+                let merged = c3_merge(seqs, node.spec.clone())?;
+                if 1 + merged.len() > MAX_C3_MRO_LEN {
+                    return Err(ObjError::ResourceLimitExceeded(format!(
+                        "C3 MRO exceeded maximum length ({MAX_C3_MRO_LEN})"
+                    )));
+                }
+                let mut full = Vec::with_capacity(1 + merged.len());
+                full.push(node.clone());
+                full.extend(merged);
+                memo.insert(node, full);
             }
         }
     }
 
-    let mro = if direct_parents.is_empty() {
-        vec![node.clone()]
-    } else {
-        let mut seqs: Vec<VecDeque<MappedSpec>> = Vec::with_capacity(direct_parents.len() + 1);
-        for parent in &direct_parents {
-            let pmro = match linearize_node(store, parent.clone(), memo, visiting, visited_budget) {
-                Ok(p) => p,
-                Err(e) => {
-                    visiting.remove(&node.spec);
-                    return Err(e);
-                }
-            };
-            seqs.push(VecDeque::from(pmro));
-        }
-        seqs.push(VecDeque::from(direct_parents));
-
-        let merged = match c3_merge(seqs, node.spec.clone()) {
-            Ok(m) => m,
-            Err(e) => {
-                visiting.remove(&node.spec);
-                return Err(e);
-            }
-        };
-        if 1 + merged.len() > MAX_C3_MRO_LEN {
-            visiting.remove(&node.spec);
-            return Err(ObjError::ResourceLimitExceeded(format!(
-                "C3 MRO exceeded maximum length ({MAX_C3_MRO_LEN})"
-            )));
-        }
-        let mut full = Vec::with_capacity(1 + merged.len());
-        full.push(node.clone());
-        full.extend(merged);
-        full
-    };
-
-    visiting.remove(&node.spec);
-    memo.insert(node, mro.clone());
-    Ok(mro)
+    Ok(memo.remove(&root_ms).unwrap_or_else(|| vec![root_ms]))
 }
 
 /// Standard C3 merge using `O(1)` tail-occurrence reference counts so total

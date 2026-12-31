@@ -229,8 +229,14 @@ pub struct ResolvedObject {
 }
 
 /// Guard pairing a Phase-1/2 rewritten `@bundle:` instance path (`mapped_inst`) with its
-/// pre-remap path (`orig_inst`) and originating `EdgeMap.refs()` firewall (`R7-S2-02`).
-type BundleGuard = (SlotPath, SlotPath, PathMap);
+/// pre-remap path (`orig_inst`), enclosing Phase-2 target prefix (`target_prefix`), and
+/// originating `EdgeMap.refs()` map (`R7-S2-02`, `R8-S2-03`).
+type BundleGuard = (SlotPath, SlotPath, SlotPath, PathMap);
+
+/// Guard recording an ambient builtin global (`:Dir`, `:dir-empty`, etc.) that bypassed a
+/// default-deny or remapping `EdgeMap.refs()` in Phase 1/2 so Phase 5 rejects it if the host
+/// object shadows that ambient builtin name (`R8-S2-02`).
+type AmbientGuard = (SlotPath, Vec<String>);
 
 /// A flattened, prefix-resolved, `EdgeMap`-mapped leaf clause ready for lattice resolution.
 #[derive(Clone, Debug)]
@@ -241,17 +247,21 @@ struct FlatClause {
     /// If attached by a Phase-2 `SubParentOp`, tracks `(op.source, op.order)` so an earlier
     /// same-spec `RemoveTree` does not spuriously delete a later sibling `Extend` parent!
     origin_op: Option<(MappedSpec, (usize, usize))>,
-    /// `@bundle:` firewall guards captured when `source.edge_map.refs()` has forbid rules (`R7-S2-02`).
+    /// `@bundle:` firewall/virtualization guards whenever `source.edge_map.refs()` is non-identity (`R7-S2-02`, `R8-S2-03`).
     bundle_guards: Vec<BundleGuard>,
+    /// Ambient-builtin firewall guards checked in Phase 5 against `all_known_slots` (`R8-S2-02`).
+    ambient_guards: Vec<AmbientGuard>,
 }
 
 /// Deferred `RemoveTree` operation expanded after Phase 2 inheritance so inherited subtrees
-/// are removed cleanly and diamond conflict ordering stays symmetric (AUD-041).
+/// are removed cleanly and diamond conflict ordering stays symmetric (AUD-041, R8-S2-08).
 #[derive(Clone, Debug)]
 struct RemoveTreeOp {
     source: MappedSpec,
     prefix: SlotPath,
     order: (usize, usize),
+    /// Host attaching `SubParentOp` origin when deferred from a mounted static sub-parent (`R8-S2-08`).
+    origin_op: Option<(MappedSpec, (usize, usize))>,
 }
 
 #[derive(Clone, Debug)]
@@ -411,10 +421,12 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     let mut struct_headers: BTreeMap<SlotPath, (bool, ResourceMode)> = BTreeMap::new();
     let mut struct_fields: BTreeMap<SlotPath, (Term, Vec<ReadDep>)> = BTreeMap::new();
     let mut slot_provenance: BTreeMap<SlotPath, u8> = BTreeMap::new();
+    let mut surviving_ambient_guards: Vec<AmbientGuard> = Vec::new();
 
     for (path, stream) in &clauses_by_path {
-        let (outcome, prov) = resolve_single_slot_clauses(path, stream, &ancestors)?;
+        let (outcome, prov, amb_guards) = resolve_single_slot_clauses(path, stream, &ancestors)?;
         slot_provenance.insert(path.clone(), prov);
+        surviving_ambient_guards.extend(amb_guards);
         match outcome {
             SlotOutcome::Removed => {}
             SlotOutcome::Abstract(contract, deps, guards) => {
@@ -523,6 +535,18 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         .chain(raw_struct_schemas.keys())
         .cloned()
         .collect();
+
+    // Enforce default-deny / remapped `EdgeMap.refs()` firewalls against host root slots
+    // shadowing ambient builtin names (`:Dir`, `:Cursor`, `:dir-empty`, etc., `R8-S2-02`)!
+    for (amb_path, matched_prefix) in surviving_ambient_guards {
+        if all_known_slots.contains(&amb_path) {
+            return Err(ObjError::ForbiddenPath {
+                path: amb_path,
+                matched_prefix,
+                role: "reference",
+            });
+        }
+    }
 
     // 5.1: Topologically lower non-nominal `:struct` field types bottom-up (O(V + E), rejecting
     // cyclic non-nominal structs with `SlotDependencyCycle` AND bounding cumulative expanded
@@ -941,6 +965,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     crate::infer::synthesize_object_implicits(
         &mut lowered_terms,
         &mut lowered_abstracts,
+        &abstract_impl_deps,
         &lowered_data,
         &lowered_structs,
         &type_aliases,
@@ -1099,8 +1124,8 @@ fn resolve_clause_dep_targets(deps: &[ReadDep], raw_prefix: &SlotPath) -> HashSe
     out
 }
 
-/// Capture `(mapped_inst, orig_inst, refs_map)` guards for every `@bundle:<Trait>|<Inst>` in `term`
-/// whenever `edge_map.refs()` carries explicit forbid (`None`) rules (`R7-S2-02`).
+/// Capture `(mapped_inst, orig_inst, target_prefix, refs_map)` guards for every
+/// `@bundle:<Trait>|<Inst>` in `term` whenever `edge_map.refs()` is non-identity (`R7-S2-02`, `R8-S2-03`).
 fn collect_term_bundle_guards(
     term: &Term,
     raw_prefix: &SlotPath,
@@ -1108,7 +1133,7 @@ fn collect_term_bundle_guards(
     edge_map: &EdgeMap,
     out: &mut Vec<BundleGuard>,
 ) {
-    if !edge_map.refs().has_forbids() {
+    if edge_map.refs().is_identity() {
         return;
     }
     let mut stack = vec![term];
@@ -1118,19 +1143,57 @@ fn collect_term_bundle_guards(
             && let Some((_, i_sym)) = rest.split_once('|')
             && let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(i_sym)
             && let Ok(orig_inst) = SlotPath::resolve_relative(raw_prefix, depth, &path)
+            && let Ok(rel) = edge_map.refs().apply_dir_prefix(&orig_inst)
         {
-            let mapped_rel = if orig_inst.is_empty() {
-                edge_map.refs().apply_dir_prefix(&orig_inst)
+            let mapped_inst = if target_prefix.is_empty() {
+                rel
             } else {
-                edge_map.refs().apply_leaf(&orig_inst)
+                target_prefix.join(&rel)
             };
-            if let Ok(rel) = mapped_rel {
-                let mapped_inst = if target_prefix.is_empty() {
-                    rel
-                } else {
-                    target_prefix.join(&rel)
-                };
-                out.push((mapped_inst, orig_inst, edge_map.refs().clone()));
+            out.push((
+                mapped_inst,
+                orig_inst,
+                target_prefix.clone(),
+                edge_map.refs().clone(),
+            ));
+        }
+        let _ = cur.try_visit_children(&mut |_, c| -> Result<(), ()> {
+            stack.push(c);
+            Ok(())
+        });
+    }
+}
+
+/// Capture ambient builtin globals (`:Dir`, `:dir-empty`, etc.) referenced under a non-identity
+/// `EdgeMap.refs()` so Phase 5 rejects binding them to a host-shadowed root slot (`R8-S2-02`).
+fn collect_term_ambient_guards(
+    term: &Term,
+    raw_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+    defined_in_spec: &HashSet<SlotPath>,
+    out: &mut Vec<AmbientGuard>,
+) {
+    if edge_map.refs().is_identity() {
+        return;
+    }
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        if let Term::Global(g) = cur
+            && is_ambient_builtin_global(g)
+        {
+            let builtin_sp = SlotPath::from_dotted(g);
+            let shadowed = SlotPath::resolve_relative(raw_prefix, 0, &builtin_sp)
+                .ok()
+                .is_some_and(|p| defined_in_spec.contains(&p));
+            if !shadowed {
+                match edge_map.refs().apply_leaf(&builtin_sp) {
+                    Err(f) => out.push((builtin_sp, f.matched_prefix)),
+                    Ok(mapped) if mapped != builtin_sp => {
+                        let pfx = builtin_sp.0.clone();
+                        out.push((builtin_sp, pfx));
+                    }
+                    Ok(_) => {}
+                }
             }
         }
         let _ = cur.try_visit_children(&mut |_, c| -> Result<(), ()> {
@@ -1147,7 +1210,7 @@ fn collect_body_bundle_guards(
     edge_map: &EdgeMap,
     out: &mut Vec<BundleGuard>,
 ) {
-    if !edge_map.refs().has_forbids() {
+    if edge_map.refs().is_identity() {
         return;
     }
     match body {
@@ -1166,6 +1229,37 @@ fn collect_body_bundle_guards(
         }
         SlotBody::StructField { field_ty, .. } => {
             collect_term_bundle_guards(field_ty, raw_prefix, target_prefix, edge_map, out);
+        }
+        SlotBody::StructSchema { .. } => {}
+    }
+}
+
+fn collect_body_ambient_guards(
+    body: &SlotBody,
+    raw_prefix: &SlotPath,
+    edge_map: &EdgeMap,
+    defined_in_spec: &HashSet<SlotPath>,
+    out: &mut Vec<AmbientGuard>,
+) {
+    if edge_map.refs().is_identity() {
+        return;
+    }
+    match body {
+        SlotBody::Term { term, .. } => {
+            collect_term_ambient_guards(term, raw_prefix, edge_map, defined_in_spec, out);
+        }
+        SlotBody::DataSchema { params, .. } => {
+            for (_, ty) in params {
+                collect_term_ambient_guards(ty, raw_prefix, edge_map, defined_in_spec, out);
+            }
+        }
+        SlotBody::CtorField { fields, .. } => {
+            for (_, ty) in fields {
+                collect_term_ambient_guards(ty, raw_prefix, edge_map, defined_in_spec, out);
+            }
+        }
+        SlotBody::StructField { field_ty, .. } => {
+            collect_term_ambient_guards(field_ty, raw_prefix, edge_map, defined_in_spec, out);
         }
         SlotBody::StructSchema { .. } => {}
     }
@@ -1282,6 +1376,7 @@ fn flatten_clauses(
                     source: ms.clone(),
                     prefix: mapped_prefix,
                     order,
+                    origin_op: None,
                 });
             }
             ClauseKind::Remove => {
@@ -1303,6 +1398,7 @@ fn flatten_clauses(
                         order,
                         origin_op: None,
                         bundle_guards: Vec::new(),
+                        ambient_guards: Vec::new(),
                     });
             }
             ClauseKind::Abstract { contract, deps } => {
@@ -1314,6 +1410,8 @@ fn flatten_clauses(
                     }
                 })?;
                 let mut bundle_guards = Vec::new();
+                let mut ambient_guards = Vec::new();
+                let clause_deps = resolve_clause_dep_targets(deps, raw_prefix);
                 collect_term_bundle_guards(
                     contract,
                     raw_prefix,
@@ -1321,7 +1419,13 @@ fn flatten_clauses(
                     &ms.edge_map,
                     &mut bundle_guards,
                 );
-                let clause_deps = resolve_clause_dep_targets(deps, raw_prefix);
+                collect_term_ambient_guards(
+                    contract,
+                    raw_prefix,
+                    &ms.edge_map,
+                    &clause_deps,
+                    &mut ambient_guards,
+                );
                 let (m_ct, m_deps) = transform_term_and_deps(
                     contract,
                     deps,
@@ -1345,6 +1449,7 @@ fn flatten_clauses(
                         order,
                         origin_op: None,
                         bundle_guards,
+                        ambient_guards,
                     });
             }
             ClauseKind::Default { contract, body } => {
@@ -1356,6 +1461,8 @@ fn flatten_clauses(
                     }
                 })?;
                 let mut bundle_guards = Vec::new();
+                let mut ambient_guards = Vec::new();
+                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
                 if let Some(c) = contract {
                     collect_term_bundle_guards(
                         c,
@@ -1363,6 +1470,13 @@ fn flatten_clauses(
                         &empty_target,
                         &ms.edge_map,
                         &mut bundle_guards,
+                    );
+                    collect_term_ambient_guards(
+                        c,
+                        raw_prefix,
+                        &ms.edge_map,
+                        &clause_deps,
+                        &mut ambient_guards,
                     );
                 }
                 collect_body_bundle_guards(
@@ -1372,7 +1486,13 @@ fn flatten_clauses(
                     &ms.edge_map,
                     &mut bundle_guards,
                 );
-                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
+                collect_body_ambient_guards(
+                    body,
+                    raw_prefix,
+                    &ms.edge_map,
+                    &clause_deps,
+                    &mut ambient_guards,
+                );
                 let m_ct = match contract {
                     Some(c) => Some(transform_term_only(
                         c,
@@ -1406,6 +1526,7 @@ fn flatten_clauses(
                         order,
                         origin_op: None,
                         bundle_guards,
+                        ambient_guards,
                     });
             }
             ClauseKind::Introduce { contract, body } => {
@@ -1417,12 +1538,21 @@ fn flatten_clauses(
                     }
                 })?;
                 let mut bundle_guards = Vec::new();
+                let mut ambient_guards = Vec::new();
+                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
                 collect_term_bundle_guards(
                     contract,
                     raw_prefix,
                     &empty_target,
                     &ms.edge_map,
                     &mut bundle_guards,
+                );
+                collect_term_ambient_guards(
+                    contract,
+                    raw_prefix,
+                    &ms.edge_map,
+                    &clause_deps,
+                    &mut ambient_guards,
                 );
                 collect_body_bundle_guards(
                     body,
@@ -1431,7 +1561,13 @@ fn flatten_clauses(
                     &ms.edge_map,
                     &mut bundle_guards,
                 );
-                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
+                collect_body_ambient_guards(
+                    body,
+                    raw_prefix,
+                    &ms.edge_map,
+                    &clause_deps,
+                    &mut ambient_guards,
+                );
                 let m_ct = transform_term_only(
                     contract,
                     raw_prefix,
@@ -1462,6 +1598,7 @@ fn flatten_clauses(
                         order,
                         origin_op: None,
                         bundle_guards,
+                        ambient_guards,
                     });
             }
             ClauseKind::Override {
@@ -1477,6 +1614,8 @@ fn flatten_clauses(
                     }
                 })?;
                 let mut bundle_guards = Vec::new();
+                let mut ambient_guards = Vec::new();
+                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
                 if let Some(c) = contract {
                     collect_term_bundle_guards(
                         c,
@@ -1484,6 +1623,13 @@ fn flatten_clauses(
                         &empty_target,
                         &ms.edge_map,
                         &mut bundle_guards,
+                    );
+                    collect_term_ambient_guards(
+                        c,
+                        raw_prefix,
+                        &ms.edge_map,
+                        &clause_deps,
+                        &mut ambient_guards,
                     );
                 }
                 collect_body_bundle_guards(
@@ -1493,7 +1639,13 @@ fn flatten_clauses(
                     &ms.edge_map,
                     &mut bundle_guards,
                 );
-                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
+                collect_body_ambient_guards(
+                    body,
+                    raw_prefix,
+                    &ms.edge_map,
+                    &clause_deps,
+                    &mut ambient_guards,
+                );
                 let m_ct = match contract {
                     Some(c) => Some(transform_term_only(
                         c,
@@ -1528,6 +1680,7 @@ fn flatten_clauses(
                         order,
                         origin_op: None,
                         bundle_guards,
+                        ambient_guards,
                     });
             }
             ClauseKind::Replace { contract, body } => {
@@ -1539,12 +1692,21 @@ fn flatten_clauses(
                     }
                 })?;
                 let mut bundle_guards = Vec::new();
+                let mut ambient_guards = Vec::new();
+                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
                 collect_term_bundle_guards(
                     contract,
                     raw_prefix,
                     &empty_target,
                     &ms.edge_map,
                     &mut bundle_guards,
+                );
+                collect_term_ambient_guards(
+                    contract,
+                    raw_prefix,
+                    &ms.edge_map,
+                    &clause_deps,
+                    &mut ambient_guards,
                 );
                 collect_body_bundle_guards(
                     body,
@@ -1553,7 +1715,13 @@ fn flatten_clauses(
                     &ms.edge_map,
                     &mut bundle_guards,
                 );
-                let clause_deps = resolve_clause_dep_targets(body_deps(body), raw_prefix);
+                collect_body_ambient_guards(
+                    body,
+                    raw_prefix,
+                    &ms.edge_map,
+                    &clause_deps,
+                    &mut ambient_guards,
+                );
                 let m_ct = transform_term_only(
                     contract,
                     raw_prefix,
@@ -1584,6 +1752,7 @@ fn flatten_clauses(
                         order,
                         origin_op: None,
                         bundle_guards,
+                        ambient_guards,
                     });
             }
         }
@@ -1626,12 +1795,15 @@ fn map_parent_edge(
                     matched_prefix: f.matched_prefix,
                     role: "late-bound-parent",
                 })?;
-            // Project any descendant forbid (`None`) rules under `abs_in_spec` onto the
-            // `LateBound` edge so mounting a target subtree cannot leak forbidden child slots (`R7-S2-02`)!
-            let forbid_overlay = outer_edge_map.refs().forbid_overlay_under(&abs_in_spec);
-            let eff_edge_map = if forbid_overlay.has_forbids() {
+            // Project any descendant forbid (`None`) or virtualization/remap rules under `abs_in_spec`
+            // onto the `LateBound` edge so mounting a target subtree cannot leak forbidden or shadowed
+            // host child slots (`R7-S2-02`, `R8-S2-03`)!
+            let restrict_overlay = outer_edge_map
+                .refs()
+                .restrict_overlay_under(&abs_in_spec, &mapped);
+            let eff_edge_map = if !restrict_overlay.is_identity() {
                 edge_map
-                    .try_compose(&EdgeMap::unified(forbid_overlay))
+                    .try_compose(&EdgeMap::unified(restrict_overlay))
                     .map_err(|m| ObjError::ResourceLimitExceeded(m.to_string()))?
             } else {
                 edge_map.clone()
@@ -1790,9 +1962,439 @@ fn transform_term_and_deps(
     Ok((mapped_term, mapped_deps))
 }
 
+/// Iterative `O(1)`-stack symbol mapper over `Term` (`Global`, `DataTy.name`, `Ctor.data_name`),
+/// shared by Phase 1 (`transform_term_only`) and Phase 2 (`remount_local_term`) so deeply nested
+/// terms (`256`-deep wire ASTs, etc.) never overflow debug stacks (`R8-S2-04`).
+fn map_term_symbols<F>(root: &Term, mut map_sym: F) -> Result<Term, ObjError>
+where
+    F: FnMut(&str, bool) -> Result<String, ObjError>,
+{
+    enum Work<'a> {
+        Enter(&'a Term),
+        BuildPi(Usage),
+        BuildLam(Usage),
+        BuildApp,
+        BuildLet(Usage),
+        BuildSigma(Usage),
+        BuildPair(Usage),
+        BuildLetPair,
+        BuildIf,
+        BuildPrimOp(glam_kernel::PrimOp, usize),
+        BuildEq,
+        BuildRefl,
+        BuildRecordTy(Vec<String>),
+        BuildRecordVal(Vec<String>),
+        BuildProj(String),
+        BuildArrayTy,
+        BuildLazyTy,
+        BuildLazyVal,
+        BuildForce,
+        BuildIsFlat,
+        BuildFlatProof,
+        BuildDataTy(String, usize),
+        BuildCtor(String, usize, usize, usize),
+        BuildMatch(Vec<(usize, usize)>),
+        BuildRec(Usage),
+        BuildBorrowTy,
+        BuildBorrow,
+        BuildTryAlt,
+    }
+
+    let mut work: Vec<Work<'_>> = vec![Work::Enter(root)];
+    let mut vals: Vec<Term> = Vec::new();
+
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Enter(t) => match t {
+                Term::Type(_)
+                | Term::Prop
+                | Term::Var(_)
+                | Term::UnitTy
+                | Term::UnitVal
+                | Term::BoolTy
+                | Term::BoolVal(_)
+                | Term::IntTy(_)
+                | Term::IntVal(_, _)
+                | Term::StrTy
+                | Term::StrVal(_)
+                | Term::BytesTy
+                | Term::BytesVal(_) => vals.push(t.clone()),
+                Term::Global(name) => vals.push(Term::Global(map_sym(name, false)?)),
+                Term::Pi {
+                    mult,
+                    param_ty,
+                    body_ty,
+                } => {
+                    work.push(Work::BuildPi(*mult));
+                    work.push(Work::Enter(body_ty));
+                    work.push(Work::Enter(param_ty));
+                }
+                Term::Lam {
+                    mult,
+                    param_ty,
+                    body,
+                } => {
+                    work.push(Work::BuildLam(*mult));
+                    work.push(Work::Enter(body));
+                    work.push(Work::Enter(param_ty));
+                }
+                Term::App { fun, arg } => {
+                    work.push(Work::BuildApp);
+                    work.push(Work::Enter(arg));
+                    work.push(Work::Enter(fun));
+                }
+                Term::Let {
+                    mult,
+                    ty,
+                    val,
+                    body,
+                } => {
+                    work.push(Work::BuildLet(*mult));
+                    work.push(Work::Enter(body));
+                    work.push(Work::Enter(val));
+                    work.push(Work::Enter(ty));
+                }
+                Term::Sigma {
+                    fst_mult,
+                    fst_ty,
+                    snd_ty,
+                } => {
+                    work.push(Work::BuildSigma(*fst_mult));
+                    work.push(Work::Enter(snd_ty));
+                    work.push(Work::Enter(fst_ty));
+                }
+                Term::Pair {
+                    fst_mult,
+                    fst,
+                    snd,
+                    sigma_ty,
+                } => {
+                    work.push(Work::BuildPair(*fst_mult));
+                    work.push(Work::Enter(sigma_ty));
+                    work.push(Work::Enter(snd));
+                    work.push(Work::Enter(fst));
+                }
+                Term::LetPair { pair, body } => {
+                    work.push(Work::BuildLetPair);
+                    work.push(Work::Enter(body));
+                    work.push(Work::Enter(pair));
+                }
+                Term::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    work.push(Work::BuildIf);
+                    work.push(Work::Enter(else_br));
+                    work.push(Work::Enter(then_br));
+                    work.push(Work::Enter(cond));
+                }
+                Term::PrimOp { op, args } => {
+                    work.push(Work::BuildPrimOp(*op, args.len()));
+                    for a in args.iter().rev() {
+                        work.push(Work::Enter(a));
+                    }
+                }
+                Term::Eq { ty, lhs, rhs } => {
+                    work.push(Work::BuildEq);
+                    work.push(Work::Enter(rhs));
+                    work.push(Work::Enter(lhs));
+                    work.push(Work::Enter(ty));
+                }
+                Term::Refl { ty, val } => {
+                    work.push(Work::BuildRefl);
+                    work.push(Work::Enter(val));
+                    work.push(Work::Enter(ty));
+                }
+                Term::RecordTy(fs) => {
+                    let names: Vec<String> = fs.iter().map(|(k, _)| k.clone()).collect();
+                    work.push(Work::BuildRecordTy(names));
+                    for (_, v) in fs.iter().rev() {
+                        work.push(Work::Enter(v));
+                    }
+                }
+                Term::RecordVal(fs) => {
+                    let names: Vec<String> = fs.iter().map(|(k, _)| k.clone()).collect();
+                    work.push(Work::BuildRecordVal(names));
+                    for (_, v) in fs.iter().rev() {
+                        work.push(Work::Enter(v));
+                    }
+                }
+                Term::Proj { expr, field } => {
+                    work.push(Work::BuildProj(field.clone()));
+                    work.push(Work::Enter(expr));
+                }
+                Term::ArrayTy { len, elem_ty } => {
+                    work.push(Work::BuildArrayTy);
+                    work.push(Work::Enter(elem_ty));
+                    work.push(Work::Enter(len));
+                }
+                Term::LazyTy(inner) => {
+                    work.push(Work::BuildLazyTy);
+                    work.push(Work::Enter(inner));
+                }
+                Term::LazyVal(inner) => {
+                    work.push(Work::BuildLazyVal);
+                    work.push(Work::Enter(inner));
+                }
+                Term::Force(inner) => {
+                    work.push(Work::BuildForce);
+                    work.push(Work::Enter(inner));
+                }
+                Term::IsFlat(inner) => {
+                    work.push(Work::BuildIsFlat);
+                    work.push(Work::Enter(inner));
+                }
+                Term::FlatProof(inner) => {
+                    work.push(Work::BuildFlatProof);
+                    work.push(Work::Enter(inner));
+                }
+                Term::DataTy { name, args } => {
+                    let m_name = map_sym(name, true)?;
+                    work.push(Work::BuildDataTy(m_name, args.len()));
+                    for a in args.iter().rev() {
+                        work.push(Work::Enter(a));
+                    }
+                }
+                Term::Ctor {
+                    data_name,
+                    ctor_idx,
+                    type_args,
+                    fields,
+                } => {
+                    let m_dn = if let Some((dp, cn)) = data_name.split_once("::") {
+                        format!("{}::{cn}", map_sym(dp, true)?)
+                    } else {
+                        map_sym(data_name, true)?
+                    };
+                    work.push(Work::BuildCtor(
+                        m_dn,
+                        *ctor_idx,
+                        type_args.len(),
+                        fields.len(),
+                    ));
+                    for f in fields.iter().rev() {
+                        work.push(Work::Enter(f));
+                    }
+                    for a in type_args.iter().rev() {
+                        work.push(Work::Enter(a));
+                    }
+                }
+                Term::Match {
+                    scrutinee,
+                    ret_ty,
+                    arms,
+                } => {
+                    let meta: Vec<(usize, usize)> =
+                        arms.iter().map(|a| (a.ctor_idx, a.field_count)).collect();
+                    work.push(Work::BuildMatch(meta));
+                    for a in arms.iter().rev() {
+                        work.push(Work::Enter(&a.body));
+                    }
+                    work.push(Work::Enter(ret_ty));
+                    work.push(Work::Enter(scrutinee));
+                }
+                Term::Rec {
+                    mult,
+                    arg_ty,
+                    ret_ty,
+                    body,
+                } => {
+                    work.push(Work::BuildRec(*mult));
+                    work.push(Work::Enter(body));
+                    work.push(Work::Enter(ret_ty));
+                    work.push(Work::Enter(arg_ty));
+                }
+                Term::BorrowTy(inner) => {
+                    work.push(Work::BuildBorrowTy);
+                    work.push(Work::Enter(inner));
+                }
+                Term::Borrow { target, obs, cont } => {
+                    work.push(Work::BuildBorrow);
+                    work.push(Work::Enter(cont));
+                    work.push(Work::Enter(obs));
+                    work.push(Work::Enter(target));
+                }
+                Term::TryAlt { primary, fallback } => {
+                    work.push(Work::BuildTryAlt);
+                    work.push(Work::Enter(fallback));
+                    work.push(Work::Enter(primary));
+                }
+            },
+            Work::BuildPi(m) => {
+                let b = vals.pop().unwrap();
+                let p = vals.pop().unwrap();
+                vals.push(Term::pi(m, p, b));
+            }
+            Work::BuildLam(m) => {
+                let b = vals.pop().unwrap();
+                let p = vals.pop().unwrap();
+                vals.push(Term::lam(m, p, b));
+            }
+            Work::BuildApp => {
+                let a = vals.pop().unwrap();
+                let f = vals.pop().unwrap();
+                vals.push(Term::app(f, a));
+            }
+            Work::BuildLet(m) => {
+                let b = vals.pop().unwrap();
+                let v = vals.pop().unwrap();
+                let ty = vals.pop().unwrap();
+                vals.push(Term::let_in(m, ty, v, b));
+            }
+            Work::BuildSigma(m) => {
+                let s = vals.pop().unwrap();
+                let f = vals.pop().unwrap();
+                vals.push(Term::sigma(m, f, s));
+            }
+            Work::BuildPair(m) => {
+                let st = vals.pop().unwrap();
+                let s = vals.pop().unwrap();
+                let f = vals.pop().unwrap();
+                vals.push(Term::pair(m, f, s, st));
+            }
+            Work::BuildLetPair => {
+                let b = vals.pop().unwrap();
+                let p = vals.pop().unwrap();
+                vals.push(Term::let_pair(p, b));
+            }
+            Work::BuildIf => {
+                let e = vals.pop().unwrap();
+                let t = vals.pop().unwrap();
+                let c = vals.pop().unwrap();
+                vals.push(Term::If {
+                    cond: Box::new(c),
+                    then_br: Box::new(t),
+                    else_br: Box::new(e),
+                });
+            }
+            Work::BuildPrimOp(op, n) => {
+                let start = vals.len() - n;
+                let args = vals.split_off(start);
+                vals.push(Term::prim(op, args));
+            }
+            Work::BuildEq => {
+                let r = vals.pop().unwrap();
+                let l = vals.pop().unwrap();
+                let ty = vals.pop().unwrap();
+                vals.push(Term::eq(ty, l, r));
+            }
+            Work::BuildRefl => {
+                let v = vals.pop().unwrap();
+                let ty = vals.pop().unwrap();
+                vals.push(Term::refl(ty, v));
+            }
+            Work::BuildRecordTy(names) => {
+                let start = vals.len() - names.len();
+                let vs = vals.split_off(start);
+                vals.push(Term::RecordTy(names.into_iter().zip(vs).collect()));
+            }
+            Work::BuildRecordVal(names) => {
+                let start = vals.len() - names.len();
+                let vs = vals.split_off(start);
+                vals.push(Term::RecordVal(names.into_iter().zip(vs).collect()));
+            }
+            Work::BuildProj(field) => {
+                let e = vals.pop().unwrap();
+                vals.push(Term::proj(e, field));
+            }
+            Work::BuildArrayTy => {
+                let et = vals.pop().unwrap();
+                let l = vals.pop().unwrap();
+                vals.push(Term::array_ty(l, et));
+            }
+            Work::BuildLazyTy => {
+                let i = vals.pop().unwrap();
+                vals.push(Term::lazy_ty(i));
+            }
+            Work::BuildLazyVal => {
+                let i = vals.pop().unwrap();
+                vals.push(Term::lazy_val(i));
+            }
+            Work::BuildForce => {
+                let i = vals.pop().unwrap();
+                vals.push(Term::force(i));
+            }
+            Work::BuildIsFlat => {
+                let i = vals.pop().unwrap();
+                vals.push(Term::is_flat(i));
+            }
+            Work::BuildFlatProof => {
+                let i = vals.pop().unwrap();
+                vals.push(Term::flat_proof(i));
+            }
+            Work::BuildDataTy(name, n) => {
+                let start = vals.len() - n;
+                let args = vals.split_off(start);
+                vals.push(Term::DataTy { name, args });
+            }
+            Work::BuildCtor(data_name, ctor_idx, n_ta, n_f) => {
+                let f_start = vals.len() - n_f;
+                let fields = vals.split_off(f_start);
+                let ta_start = vals.len() - n_ta;
+                let type_args = vals.split_off(ta_start);
+                vals.push(Term::Ctor {
+                    data_name,
+                    ctor_idx,
+                    type_args,
+                    fields,
+                });
+            }
+            Work::BuildMatch(meta) => {
+                let a_start = vals.len() - meta.len();
+                let bodies = vals.split_off(a_start);
+                let ret_ty = vals.pop().unwrap();
+                let scrutinee = vals.pop().unwrap();
+                let arms = meta
+                    .into_iter()
+                    .zip(bodies)
+                    .map(|((ctor_idx, field_count), body)| MatchArm {
+                        ctor_idx,
+                        field_count,
+                        body,
+                    })
+                    .collect();
+                vals.push(Term::Match {
+                    scrutinee: Box::new(scrutinee),
+                    ret_ty: Box::new(ret_ty),
+                    arms,
+                });
+            }
+            Work::BuildRec(mult) => {
+                let body = vals.pop().unwrap();
+                let ret_ty = vals.pop().unwrap();
+                let arg_ty = vals.pop().unwrap();
+                vals.push(Term::Rec {
+                    mult,
+                    arg_ty: Box::new(arg_ty),
+                    ret_ty: Box::new(ret_ty),
+                    body: Box::new(body),
+                });
+            }
+            Work::BuildBorrowTy => {
+                let i = vals.pop().unwrap();
+                vals.push(Term::borrow_ty(i));
+            }
+            Work::BuildBorrow => {
+                let cont = vals.pop().unwrap();
+                let obs = vals.pop().unwrap();
+                let target = vals.pop().unwrap();
+                vals.push(Term::borrow(target, obs, cont));
+            }
+            Work::BuildTryAlt => {
+                let fb = vals.pop().unwrap();
+                let pr = vals.pop().unwrap();
+                vals.push(Term::try_alt(pr, fb));
+            }
+        }
+    }
+    Ok(vals.pop().expect("map_term_symbols root"))
+}
+
 /// Resolve relative lexical `depth` against `raw_prefix` and apply `edge_map` to EVERY slot
-/// reference inside `term` (including `Term::Global`, `Term::Ctor` sentinel names,
-/// `@match:<data>` and `@with:<struct>` sentinels, and `Term::DataTy` names!).
+/// reference inside `term` iteratively (`O(1)` stack, enforcing `apply_leaf` on concrete empty
+/// paths and `apply_dir_prefix` only for `@using:`/`@bundle:`/`@bundle-var:` directory prefixes,
+/// `R8-S2-01`, `R8-S2-04`).
 fn transform_term_only(
     term: &Term,
     raw_prefix: &SlotPath,
@@ -1801,9 +2403,11 @@ fn transform_term_only(
     edge_map: &EdgeMap,
     defined_in_spec: &HashSet<SlotPath>,
 ) -> Result<Term, ObjError> {
-    // Map one relative slot reference `(is_prior, depth, path)` strictly within `raw_prefix`,
-    // then apply `edge_map` (`depth > raw_prefix.len()` is forbidden!).
-    let map_slot_ref = |is_prior: bool, depth: usize, rel: &SlotPath| -> Result<String, ObjError> {
+    let map_slot_ref = |is_prior: bool,
+                        depth: usize,
+                        rel: &SlotPath,
+                        is_dir_prefix: bool|
+     -> Result<String, ObjError> {
         let abs_in_spec = SlotPath::resolve_relative(raw_prefix, depth, rel).map_err(|_| {
             ObjError::ExcessParentDepth {
                 prefix: raw_prefix.clone(),
@@ -1820,35 +2424,20 @@ fn transform_term_only(
         } else {
             edge_map.refs()
         };
-        if abs_in_spec.is_empty() {
-            let res = pm
-                .apply_dir_prefix(&abs_in_spec)
-                .map_err(|f| ObjError::ForbiddenPath {
-                    path: f.path,
-                    matched_prefix: f.matched_prefix,
-                    role: if is_prior {
-                        "prior-reference"
-                    } else {
-                        "reference"
-                    },
-                })?;
-            return Ok(if is_prior {
-                res.prior_symbol(0)
-            } else {
-                res.final_symbol(0)
-            });
+        let res = if is_dir_prefix {
+            pm.apply_dir_prefix(&abs_in_spec)
+        } else {
+            pm.apply_leaf(&abs_in_spec)
         }
-        let res = pm
-            .apply_leaf(&abs_in_spec)
-            .map_err(|f| ObjError::ForbiddenPath {
-                path: f.path,
-                matched_prefix: f.matched_prefix,
-                role: if is_prior {
-                    "prior-reference"
-                } else {
-                    "reference"
-                },
-            })?;
+        .map_err(|f| ObjError::ForbiddenPath {
+            path: f.path,
+            matched_prefix: f.matched_prefix,
+            role: if is_prior {
+                "prior-reference"
+            } else {
+                "reference"
+            },
+        })?;
         Ok(if is_prior {
             res.prior_symbol(0)
         } else {
@@ -1856,164 +2445,70 @@ fn transform_term_only(
         })
     };
 
-    fn walk<F>(
-        term: &Term,
-        raw_prefix: &SlotPath,
-        edge_map: &EdgeMap,
-        defined_in_spec: &HashSet<SlotPath>,
-        map_ref: &F,
-    ) -> Result<Term, ObjError>
-    where
-        F: Fn(bool, usize, &SlotPath) -> Result<String, ObjError>,
-    {
-        match term {
-            Term::Global(name) => {
-                for pfx in ["@match:", "@with:", "@new:", "@using:", "@bundle-var:"] {
-                    if let Some(rest) = name.strip_prefix(pfx) {
-                        if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest)
-                        {
-                            let mapped = map_ref(false, depth, &path)?;
-                            return Ok(Term::Global(format!("{pfx}{mapped}")));
-                        }
-                        return Ok(term.clone());
+    map_term_symbols(term, |name, is_data_head| {
+        if !is_data_head {
+            for pfx in ["@match:", "@with:", "@new:"] {
+                if let Some(rest) = name.strip_prefix(pfx) {
+                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest) {
+                        let mapped = map_slot_ref(false, depth, &path, false)?;
+                        return Ok(format!("{pfx}{mapped}"));
                     }
+                    return Ok(name.to_string());
                 }
-                if let Some(rest) = name.strip_prefix("@bundle:")
-                    && let Some((t_sym, i_sym)) = rest.split_once('|')
-                {
-                    let mt = match parse_slot_symbol(t_sym) {
-                        Some(GlobalSlotRef::Final { depth, path }) => map_ref(false, depth, &path)?,
-                        _ => t_sym.to_string(),
-                    };
-                    let mi = match parse_slot_symbol(i_sym) {
-                        Some(GlobalSlotRef::Final { depth, path }) => map_ref(false, depth, &path)?,
-                        _ => i_sym.to_string(),
-                    };
-                    return Ok(Term::Global(format!("@bundle:{mt}|{mi}")));
-                }
-                if is_ambient_builtin_global(name) {
-                    let builtin_sp = SlotPath::from_dotted(name);
-                    if let Some(matched_prefix) = edge_map.refs().explicit_forbid_match(&builtin_sp)
-                    {
-                        return Err(ObjError::ForbiddenPath {
-                            path: builtin_sp,
-                            matched_prefix,
-                            role: "reference",
-                        });
-                    }
-                    let abs_cand = SlotPath::resolve_relative(raw_prefix, 0, &builtin_sp).ok();
-                    let shadowed = abs_cand
-                        .as_ref()
-                        .is_some_and(|p| defined_in_spec.contains(p));
-                    if !shadowed {
-                        return Ok(term.clone());
-                    }
-                }
-                if let Some(gref) = parse_slot_symbol(name) {
-                    match gref {
-                        GlobalSlotRef::Final { depth, path } => {
-                            return Ok(Term::Global(map_ref(false, depth, &path)?));
-                        }
-                        GlobalSlotRef::Prior { depth, path } => {
-                            return Ok(Term::Global(map_ref(true, depth, &path)?));
-                        }
-                    }
-                }
-                Ok(term.clone())
             }
-            Term::DataTy { name, args } => {
-                let mut m_args = Vec::with_capacity(args.len());
-                for a in args {
-                    m_args.push(walk(a, raw_prefix, edge_map, defined_in_spec, map_ref)?);
-                }
-                let m_name =
-                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(name) {
-                        map_ref(false, depth, &path)?
-                    } else {
-                        name.clone()
-                    };
-                Ok(Term::DataTy {
-                    name: m_name,
-                    args: m_args,
-                })
-            }
-            Term::Ctor {
-                data_name,
-                ctor_idx,
-                type_args,
-                fields,
-            } => {
-                let mut m_ta = Vec::with_capacity(type_args.len());
-                for a in type_args {
-                    m_ta.push(walk(a, raw_prefix, edge_map, defined_in_spec, map_ref)?);
-                }
-                let mut m_fields = Vec::with_capacity(fields.len());
-                for f in fields {
-                    m_fields.push(walk(f, raw_prefix, edge_map, defined_in_spec, map_ref)?);
-                }
-                let m_dn = if let Some((dpart, cname)) = data_name.split_once("::") {
-                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(dpart) {
-                        format!("{}::{cname}", map_ref(false, depth, &path)?)
-                    } else {
-                        data_name.clone()
+            for pfx in ["@using:", "@bundle-var:"] {
+                if let Some(rest) = name.strip_prefix(pfx) {
+                    if let Some(GlobalSlotRef::Final { depth, path }) = parse_slot_symbol(rest) {
+                        let mapped = map_slot_ref(false, depth, &path, true)?;
+                        return Ok(format!("{pfx}{mapped}"));
                     }
-                } else if let Some(GlobalSlotRef::Final { depth, path }) =
-                    parse_slot_symbol(data_name)
-                {
-                    map_ref(false, depth, &path)?
-                } else {
-                    data_name.clone()
+                    return Ok(name.to_string());
+                }
+            }
+            if let Some(rest) = name.strip_prefix("@bundle:")
+                && let Some((t_sym, i_sym)) = rest.split_once('|')
+            {
+                let mt = match parse_slot_symbol(t_sym) {
+                    Some(GlobalSlotRef::Final { depth, path }) => {
+                        map_slot_ref(false, depth, &path, true)?
+                    }
+                    _ => t_sym.to_string(),
                 };
-                Ok(Term::Ctor {
-                    data_name: m_dn,
-                    ctor_idx: *ctor_idx,
-                    type_args: m_ta,
-                    fields: m_fields,
-                })
-            }
-            Term::Let { .. } => {
-                let mut frames = Vec::new();
-                let mut cur = term;
-                while let Term::Let {
-                    mult,
-                    ty,
-                    val,
-                    body,
-                } = cur
-                {
-                    frames.push((
-                        *mult,
-                        walk(ty, raw_prefix, edge_map, defined_in_spec, map_ref)?,
-                        walk(val, raw_prefix, edge_map, defined_in_spec, map_ref)?,
-                    ));
-                    cur = body;
-                }
-                let mut acc = walk(cur, raw_prefix, edge_map, defined_in_spec, map_ref)?;
-                for (mult, ty, val) in frames.into_iter().rev() {
-                    acc = Term::let_in(mult, ty, val, acc);
-                }
-                Ok(acc)
-            }
-            _ => {
-                let mut err: Option<ObjError> = None;
-                let res = term.map_children(&mut |_, child| {
-                    if err.is_some() {
-                        return child.clone();
+                let mi = match parse_slot_symbol(i_sym) {
+                    Some(GlobalSlotRef::Final { depth, path }) => {
+                        map_slot_ref(false, depth, &path, true)?
                     }
-                    match walk(child, raw_prefix, edge_map, defined_in_spec, map_ref) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            err = Some(e);
-                            child.clone()
-                        }
-                    }
-                });
-                if let Some(e) = err { Err(e) } else { Ok(res) }
+                    _ => i_sym.to_string(),
+                };
+                return Ok(format!("@bundle:{mt}|{mi}"));
+            }
+            if is_ambient_builtin_global(name) {
+                let builtin_sp = SlotPath::from_dotted(name);
+                if let Some(matched_prefix) = edge_map.refs().explicit_forbid_match(&builtin_sp) {
+                    return Err(ObjError::ForbiddenPath {
+                        path: builtin_sp,
+                        matched_prefix,
+                        role: "reference",
+                    });
+                }
+                let abs_cand = SlotPath::resolve_relative(raw_prefix, 0, &builtin_sp).ok();
+                let shadowed = abs_cand
+                    .as_ref()
+                    .is_some_and(|p| defined_in_spec.contains(p));
+                if !shadowed {
+                    return Ok(name.to_string());
+                }
             }
         }
-    }
-
-    walk(term, raw_prefix, edge_map, defined_in_spec, &map_slot_ref)
+        if let Some(gref) = parse_slot_symbol(name) {
+            match gref {
+                GlobalSlotRef::Final { depth, path } => map_slot_ref(false, depth, &path, false),
+                GlobalSlotRef::Prior { depth, path } => map_slot_ref(true, depth, &path, false),
+            }
+        } else {
+            Ok(name.to_string())
+        }
+    })
 }
 
 /// Ambient kernel/eval builtins that are NOT object slots (never remapped by `PathMap`).
@@ -2283,7 +2778,8 @@ fn resolve_sub_prefix_inheritance(
         let mut discovered_nested: BTreeMap<SlotPath, Vec<SubParentOp>> = BTreeMap::new();
         let mut deferred_prefixes: BTreeSet<SlotPath> = BTreeSet::new();
 
-        for prefix in order {
+        for (ord_idx, prefix_ref) in order.iter().enumerate() {
+            let prefix = prefix_ref.clone();
             let raw_edges = eff_parents.get(&prefix).cloned().unwrap_or_default();
             // If an enclosing static parent in this round just discovered nested `SubParentOp`s
             // for `prefix` (or a sub-prefix of `prefix`), or if a `LateBound` target was deferred,
@@ -2594,9 +3090,6 @@ fn resolve_sub_prefix_inheritance(
                     mounted_inherited_sources.push((prefix.clone(), ms.clone(), auths));
                 }
                 for (mp, mut inh_stream) in inherited_by_path {
-                    for (k, fc) in inh_stream.iter_mut().enumerate() {
-                        fc.order = (0, k);
-                    }
                     mounted_inherited_by_path
                         .entry(mp.clone())
                         .or_default()
@@ -2617,14 +3110,21 @@ fn resolve_sub_prefix_inheritance(
 
             // If mounting `prefix`'s own static/late-bound parents just discovered nested
             // `SubParentOp`s under `prefix` (e.g. `A -> @Outer` discovering `A.Mid -> @Inner`),
-            // defer freezing `prefix`'s `local_spec` until those nested sub-parents resolve (`R5-S2-03`)!
+            // OR `prefix` is a `LateBound` target with unresolved host-declared descendant
+            // sub-parents later in this round's `order` (`A -> @Base` + `A.Inner -> ^^Proto` +
+            // `B -> ^A`, `R8-S2-07`), defer freezing `prefix`'s `local_spec` until those nested
+            // sub-parents resolve (`R5-S2-03`, `R8-S2-07`)!
             let discovered_under_self = newly_discovered_here
                 .keys()
                 .any(|k| k == &prefix || k.starts_with(&prefix));
+            let has_unresolved_desc = late_targets.contains(&prefix)
+                && order[ord_idx + 1..]
+                    .iter()
+                    .any(|d| d != &prefix && d.starts_with(&prefix));
             for (k, ops) in newly_discovered_here {
                 discovered_nested.entry(k).or_default().extend(ops);
             }
-            if discovered_under_self {
+            if discovered_under_self || has_unresolved_desc {
                 deferred_local_builds.insert(prefix.clone(), rel_edges);
                 discovered_nested.entry(prefix.clone()).or_default();
                 deferred_prefixes.insert(prefix);
@@ -2792,7 +3292,7 @@ fn resolve_sub_prefix_inheritance(
                 let has_parent_def = effective_inherited.get(full_p).is_some_and(|inh_stream| {
                     !matches!(
                         resolve_single_slot_clauses(full_p, inh_stream, ancestors),
-                        Ok((SlotOutcome::Removed, _))
+                        Ok((SlotOutcome::Removed, _, _))
                     )
                 });
 
@@ -2881,7 +3381,7 @@ fn resolve_sub_prefix_inheritance(
                 }
                 if matches!(
                     resolve_single_slot_clauses(inh_p, inh_stream, ancestors),
-                    Ok((SlotOutcome::Removed, _))
+                    Ok((SlotOutcome::Removed, _, _))
                 ) {
                     continue;
                 }
@@ -3025,18 +3525,14 @@ fn flatten_local_clauses(
                     source: mounted_source.clone(),
                     prefix: mounted_prefix,
                     order,
+                    origin_op: origin_op.cloned(),
                 });
             }
             _ => {
-                let rel_mapped = if raw_full.is_empty() {
-                    edge_map.defs().apply_dir_prefix(&raw_full).map_err(|f| {
-                        ObjError::ForbiddenPath {
-                            path: f.path,
-                            matched_prefix: f.matched_prefix,
-                            role: "inherited-subobject",
-                        }
-                    })?
-                } else {
+                // ALWAYS use `apply_leaf` for concrete leaf clauses (including empty relative
+                // path `SlotPath([])` inside `local_spec(Vault.secret)` so `[""] -> None`
+                // from `forbid_leaf` is enforced, `R8-S2-01`)!
+                let rel_mapped =
                     edge_map
                         .defs()
                         .apply_leaf(&raw_full)
@@ -3044,60 +3540,8 @@ fn flatten_local_clauses(
                             path: f.path,
                             matched_prefix: f.matched_prefix,
                             role: "inherited-subobject",
-                        })?
-                };
+                        })?;
                 let mounted_path = target_prefix.join(&rel_mapped);
-                let mut bundle_guards = Vec::new();
-                if edge_map.refs().has_forbids() {
-                    match &cl.kind {
-                        ClauseKind::Abstract { contract, .. } => {
-                            collect_term_bundle_guards(
-                                contract,
-                                raw_sub_prefix,
-                                target_prefix,
-                                edge_map,
-                                &mut bundle_guards,
-                            );
-                        }
-                        ClauseKind::Default { contract, body }
-                        | ClauseKind::Override { contract, body, .. } => {
-                            if let Some(c) = contract {
-                                collect_term_bundle_guards(
-                                    c,
-                                    raw_sub_prefix,
-                                    target_prefix,
-                                    edge_map,
-                                    &mut bundle_guards,
-                                );
-                            }
-                            collect_body_bundle_guards(
-                                body,
-                                raw_sub_prefix,
-                                target_prefix,
-                                edge_map,
-                                &mut bundle_guards,
-                            );
-                        }
-                        ClauseKind::Introduce { contract, body }
-                        | ClauseKind::Replace { contract, body } => {
-                            collect_term_bundle_guards(
-                                contract,
-                                raw_sub_prefix,
-                                target_prefix,
-                                edge_map,
-                                &mut bundle_guards,
-                            );
-                            collect_body_bundle_guards(
-                                body,
-                                raw_sub_prefix,
-                                target_prefix,
-                                edge_map,
-                                &mut bundle_guards,
-                            );
-                        }
-                        ClauseKind::Remove | ClauseKind::RemoveTree | ClauseKind::Extend(_) => {}
-                    }
-                }
                 let clause_deps = match &cl.kind {
                     ClauseKind::Abstract { deps, .. } => {
                         resolve_clause_dep_targets(deps, raw_sub_prefix)
@@ -3112,6 +3556,93 @@ fn flatten_local_clauses(
                         HashSet::new()
                     }
                 };
+                let mut bundle_guards = Vec::new();
+                let mut ambient_guards = Vec::new();
+                if !edge_map.refs().is_identity() {
+                    match &cl.kind {
+                        ClauseKind::Abstract { contract, .. } => {
+                            collect_term_bundle_guards(
+                                contract,
+                                raw_sub_prefix,
+                                target_prefix,
+                                edge_map,
+                                &mut bundle_guards,
+                            );
+                            collect_term_ambient_guards(
+                                contract,
+                                raw_sub_prefix,
+                                edge_map,
+                                &clause_deps,
+                                &mut ambient_guards,
+                            );
+                        }
+                        ClauseKind::Default { contract, body }
+                        | ClauseKind::Override { contract, body, .. } => {
+                            if let Some(c) = contract {
+                                collect_term_bundle_guards(
+                                    c,
+                                    raw_sub_prefix,
+                                    target_prefix,
+                                    edge_map,
+                                    &mut bundle_guards,
+                                );
+                                collect_term_ambient_guards(
+                                    c,
+                                    raw_sub_prefix,
+                                    edge_map,
+                                    &clause_deps,
+                                    &mut ambient_guards,
+                                );
+                            }
+                            collect_body_bundle_guards(
+                                body,
+                                raw_sub_prefix,
+                                target_prefix,
+                                edge_map,
+                                &mut bundle_guards,
+                            );
+                            collect_body_ambient_guards(
+                                body,
+                                raw_sub_prefix,
+                                edge_map,
+                                &clause_deps,
+                                &mut ambient_guards,
+                            );
+                        }
+                        ClauseKind::Introduce { contract, body }
+                        | ClauseKind::Replace { contract, body } => {
+                            collect_term_bundle_guards(
+                                contract,
+                                raw_sub_prefix,
+                                target_prefix,
+                                edge_map,
+                                &mut bundle_guards,
+                            );
+                            collect_term_ambient_guards(
+                                contract,
+                                raw_sub_prefix,
+                                edge_map,
+                                &clause_deps,
+                                &mut ambient_guards,
+                            );
+                            collect_body_bundle_guards(
+                                body,
+                                raw_sub_prefix,
+                                target_prefix,
+                                edge_map,
+                                &mut bundle_guards,
+                            );
+                            collect_body_ambient_guards(
+                                body,
+                                raw_sub_prefix,
+                                edge_map,
+                                &clause_deps,
+                                &mut ambient_guards,
+                            );
+                        }
+                        ClauseKind::Remove | ClauseKind::RemoveTree | ClauseKind::Extend(_) => {}
+                    }
+                }
                 let mounted_kind = remount_local_clause_kind(
                     &cl.kind,
                     raw_sub_prefix,
@@ -3129,6 +3660,7 @@ fn flatten_local_clauses(
                     order,
                     origin_op: origin_op.cloned(),
                     bundle_guards,
+                    ambient_guards,
                 });
             }
         }
@@ -3156,7 +3688,22 @@ fn apply_deferred_remove_trees(
     ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
 ) {
     for (rt_idx, rt) in remove_trees.iter().enumerate() {
-        let rt_eff = (rt.order.0, rt.order.1, 1usize);
+        // Use host attaching `origin_op` causal order for deferred sub-parent `RemoveTree`s (`R8-S2-08`).
+        let rt_eff = match &rt.origin_op {
+            Some((_, orig_ord)) => (orig_ord.0, orig_ord.1, 0usize),
+            None => (rt.order.0, rt.order.1, 1usize),
+        };
+        let cl_after_rt = |cl: &FlatClause| -> bool {
+            let cl_eff = effective_order(cl);
+            if cl_eff != rt_eff {
+                return cl_eff > rt_eff;
+            }
+            // Same causal mounting bucket: place strictly later same-spec clauses and strict
+            // descendants AFTER `rt`, keeping ancestors BEFORE `rt` (`R8-S2-08`).
+            (cl.source == rt.source && cl.order > rt.order)
+                || (cl.source != rt.source
+                    && is_ancestor_or_same(&rt.source, &cl.source, ancestors))
+        };
         let matching_paths: Vec<SlotPath> = clauses_by_path
             .iter()
             .filter(|(p, stream)| {
@@ -3179,36 +3726,32 @@ fn apply_deferred_remove_trees(
         if matching_paths.is_empty() {
             if !rts_retracted_sub_parent.contains(&rt_idx) {
                 let stream = clauses_by_path.entry(rt.prefix.clone()).or_default();
-                let insert_pos = stream
-                    .iter()
-                    .position(|cl| effective_order(cl) > rt_eff)
-                    .unwrap_or(stream.len());
+                let insert_pos = stream.iter().position(cl_after_rt).unwrap_or(stream.len());
                 stream.insert(
                     insert_pos,
                     FlatClause {
                         source: rt.source.clone(),
                         kind: FlatClauseKind::Remove,
                         order: rt.order,
-                        origin_op: None,
+                        origin_op: rt.origin_op.clone(),
                         bundle_guards: Vec::new(),
+                        ambient_guards: Vec::new(),
                     },
                 );
             }
         } else {
             for mp in matching_paths {
                 let stream = clauses_by_path.entry(mp).or_default();
-                let insert_pos = stream
-                    .iter()
-                    .position(|cl| effective_order(cl) > rt_eff)
-                    .unwrap_or(stream.len());
+                let insert_pos = stream.iter().position(cl_after_rt).unwrap_or(stream.len());
                 stream.insert(
                     insert_pos,
                     FlatClause {
                         source: rt.source.clone(),
                         kind: FlatClauseKind::Remove,
                         order: rt.order,
-                        origin_op: None,
+                        origin_op: rt.origin_op.clone(),
                         bundle_guards: Vec::new(),
+                        ambient_guards: Vec::new(),
                     },
                 );
             }
@@ -3652,8 +4195,9 @@ fn remount_local_sym(
     edge_map: &EdgeMap,
     defined_in_spec: &HashSet<SlotPath>,
     allow_root_anchor: bool,
+    is_dir_prefix: bool,
 ) -> Result<String, ObjError> {
-    for pfx in ["@match:", "@with:", "@new:", "@using:", "@bundle-var:"] {
+    for pfx in ["@match:", "@with:", "@new:"] {
         if let Some(rest) = sym.strip_prefix(pfx) {
             return Ok(format!(
                 "{pfx}{}",
@@ -3664,6 +4208,23 @@ fn remount_local_sym(
                     edge_map,
                     defined_in_spec,
                     allow_root_anchor,
+                    false,
+                )?
+            ));
+        }
+    }
+    for pfx in ["@using:", "@bundle-var:"] {
+        if let Some(rest) = sym.strip_prefix(pfx) {
+            return Ok(format!(
+                "{pfx}{}",
+                remount_local_sym(
+                    rest,
+                    raw_sub_prefix,
+                    target_prefix,
+                    edge_map,
+                    defined_in_spec,
+                    allow_root_anchor,
+                    true,
                 )?
             ));
         }
@@ -3680,6 +4241,7 @@ fn remount_local_sym(
                 edge_map,
                 defined_in_spec,
                 allow_root_anchor,
+                true,
             )?,
             remount_local_sym(
                 i_sym,
@@ -3688,6 +4250,7 @@ fn remount_local_sym(
                 edge_map,
                 defined_in_spec,
                 allow_root_anchor,
+                true,
             )?
         ));
     }
@@ -3748,7 +4311,7 @@ fn remount_local_sym(
         } else {
             edge_map.refs()
         };
-        let mapped = if abs_in_sub.is_empty() {
+        let mapped = if is_dir_prefix {
             pm.apply_dir_prefix(&abs_in_sub)
         } else {
             pm.apply_leaf(&abs_in_sub)
@@ -3787,164 +4350,17 @@ fn remount_local_term(
     defined_in_spec: &HashSet<SlotPath>,
     allow_root_anchor: bool,
 ) -> Result<Term, ObjError> {
-    if matches!(term, Term::Let { .. }) {
-        let mut frames = Vec::new();
-        let mut cur = term;
-        while let Term::Let {
-            mult,
-            ty,
-            val,
-            body,
-        } = cur
-        {
-            frames.push((
-                *mult,
-                remount_local_term(
-                    ty,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                )?,
-                remount_local_term(
-                    val,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                )?,
-            ));
-            cur = body;
-        }
-        let mut acc = remount_local_term(
-            cur,
+    map_term_symbols(term, |sym, _| {
+        remount_local_sym(
+            sym,
             raw_sub_prefix,
             target_prefix,
             edge_map,
             defined_in_spec,
             allow_root_anchor,
-        )?;
-        for (mult, ty, val) in frames.into_iter().rev() {
-            acc = Term::let_in(mult, ty, val, acc);
-        }
-        return Ok(acc);
-    }
-    match term {
-        Term::Global(name) => Ok(Term::Global(remount_local_sym(
-            name,
-            raw_sub_prefix,
-            target_prefix,
-            edge_map,
-            defined_in_spec,
-            allow_root_anchor,
-        )?)),
-        Term::DataTy { name, args } => {
-            let mut ma = Vec::with_capacity(args.len());
-            for a in args {
-                ma.push(remount_local_term(
-                    a,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                )?);
-            }
-            Ok(Term::DataTy {
-                name: remount_local_sym(
-                    name,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                )?,
-                args: ma,
-            })
-        }
-        Term::Ctor {
-            data_name,
-            ctor_idx,
-            type_args,
-            fields,
-        } => {
-            let mut mta = Vec::with_capacity(type_args.len());
-            for a in type_args {
-                mta.push(remount_local_term(
-                    a,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                )?);
-            }
-            let mut mf = Vec::with_capacity(fields.len());
-            for f in fields {
-                mf.push(remount_local_term(
-                    f,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                )?);
-            }
-            let new_dn = if let Some((dp, cn)) = data_name.split_once("::") {
-                format!(
-                    "{}::{cn}",
-                    remount_local_sym(
-                        dp,
-                        raw_sub_prefix,
-                        target_prefix,
-                        edge_map,
-                        defined_in_spec,
-                        allow_root_anchor,
-                    )?
-                )
-            } else {
-                remount_local_sym(
-                    data_name,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                )?
-            };
-            Ok(Term::Ctor {
-                data_name: new_dn,
-                ctor_idx: *ctor_idx,
-                type_args: mta,
-                fields: mf,
-            })
-        }
-        _ => {
-            let mut err: Option<ObjError> = None;
-            let res = term.map_children(&mut |_, child| {
-                if err.is_some() {
-                    return child.clone();
-                }
-                match remount_local_term(
-                    child,
-                    raw_sub_prefix,
-                    target_prefix,
-                    edge_map,
-                    defined_in_spec,
-                    allow_root_anchor,
-                ) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        err = Some(e);
-                        child.clone()
-                    }
-                }
-            });
-            if let Some(e) = err { Err(e) } else { Ok(res) }
-        }
-    }
+            false,
+        )
+    })
 }
 
 fn remount_local_deps(
@@ -3978,20 +4394,18 @@ fn remount_local_deps(
             } else {
                 edge_map.refs()
             };
-            let rel = if abs_in_sub.is_empty() {
-                pm.apply_dir_prefix(&abs_in_sub)
-            } else {
-                pm.apply_leaf(&abs_in_sub)
-            }
-            .map_err(|f| ObjError::ForbiddenPath {
-                path: f.path,
-                matched_prefix: f.matched_prefix,
-                role: if d.is_prior() {
-                    "prior-reference"
-                } else {
-                    "reference"
-                },
-            })?;
+            // Always use `apply_leaf` on concrete `ReadDep`s (even empty relative path, `R8-S2-01`).
+            let rel = pm
+                .apply_leaf(&abs_in_sub)
+                .map_err(|f| ObjError::ForbiddenPath {
+                    path: f.path,
+                    matched_prefix: f.matched_prefix,
+                    role: if d.is_prior() {
+                        "prior-reference"
+                    } else {
+                        "reference"
+                    },
+                })?;
             out.push(d.with_depth_and_path(0, target_prefix.join(&rel)));
         }
     }
@@ -4009,6 +4423,7 @@ pub(crate) struct PendingLayer {
     pub(crate) deps: Vec<ReadDep>,
     pub(crate) uses_prior: bool,
     pub(crate) bundle_guards: Vec<BundleGuard>,
+    ambient_guards: Vec<AmbientGuard>,
 }
 
 pub(crate) struct PendingTermSlot {
@@ -4078,13 +4493,13 @@ fn supersedes_branch(
 /// Return indices in `history` of maximal causal ancestors of `cl` (clauses strictly preceding
 /// `cl` in causal order that are not superseded by any later causal ancestor of `cl`, `R7-S2-07`).
 fn maximal_causal_ancestors(
-    history: &[(usize, BranchAction, Option<Term>)],
+    history: &[(usize, BranchAction, Option<Term>, bool)],
     clauses: &[FlatClause],
     cl: &FlatClause,
     ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
 ) -> Vec<usize> {
     let mut anc_indices: Vec<usize> = Vec::new();
-    for (hi, &(ci, act, _)) in history.iter().enumerate() {
+    for (hi, &(ci, act, _, _)) in history.iter().enumerate() {
         let prev = &clauses[ci];
         if supersedes_branch(&prev.source, act, prev.order, cl, ancestors) {
             anc_indices.push(hi);
@@ -4094,7 +4509,7 @@ fn maximal_causal_ancestors(
         .iter()
         .copied()
         .filter(|&hi| {
-            let (ci, act_i, _) = history[hi];
+            let (ci, act_i, _, _) = history[hi];
             let prev_i = &clauses[ci];
             !anc_indices.iter().any(|&hj| {
                 hj > hi && {
@@ -4110,22 +4525,26 @@ fn resolve_single_slot_clauses(
     path: &SlotPath,
     clauses: &[FlatClause],
     ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
-) -> Result<(SlotOutcome, u8), ObjError> {
+) -> Result<(SlotOutcome, u8, Vec<AmbientGuard>), ObjError> {
     let mut ever_declared = false;
     let mut currently_removed = false;
     let mut strong_introducers: Vec<MappedSpec> = Vec::new();
     let mut contract: Option<Term> = None;
     let mut contract_bundle_guards: Vec<BundleGuard> = Vec::new();
+    let mut contract_ambient_guards: Vec<AmbientGuard> = Vec::new();
     let mut abstract_deps: Vec<ReadDep> = Vec::new();
     let mut active_layers: Vec<PendingLayer> = Vec::new();
     let mut active_data_schema: Option<DataHeaderWithDeps> = None;
     let mut active_ctor_field: Option<TypedFieldsWithDeps> = None;
     let mut active_struct_schema: Option<(bool, ResourceMode)> = None;
     let mut active_struct_field: Option<(Term, Vec<ReadDep>)> = None;
+    let mut active_schema_ambient_guards: Vec<AmbientGuard> = Vec::new();
     let mut is_default_only = false;
     type ActiveBranch = (MappedSpec, BranchAction, Option<Term>, (usize, usize));
     let mut active_branches: Vec<ActiveBranch> = Vec::new();
-    let mut history: Vec<(usize, BranchAction, Option<Term>)> = Vec::with_capacity(clauses.len());
+    // `(cl_idx, action, causal_contract, has_concrete_term_at_point)`
+    let mut history: Vec<(usize, BranchAction, Option<Term>, bool)> =
+        Vec::with_capacity(clauses.len());
     let mut pending_conflict: Option<(SpecHash, SpecHash)> = None;
     let mut pending_ambiguous: Option<(SpecHash, SpecHash)> = None;
     let mut pending_contract_mismatch: Option<(Term, Term)> = None;
@@ -4135,23 +4554,26 @@ fn resolve_single_slot_clauses(
                           ds: &mut Option<DataHeaderWithDeps>,
                           cf: &mut Option<TypedFieldsWithDeps>,
                           ss: &mut Option<(bool, ResourceMode)>,
-                          sf: &mut Option<(Term, Vec<ReadDep>)>| {
+                          sf: &mut Option<(Term, Vec<ReadDep>)>,
+                          sag: &mut Vec<AmbientGuard>| {
         layers.clear();
         *ds = None;
         *cf = None;
         *ss = None;
         *sf = None;
+        sag.clear();
     };
 
     for (cl_idx, cl) in clauses.iter().enumerate() {
         let max_ancs = maximal_causal_ancestors(&history, clauses, cl, ancestors);
         let anc_contract =
-            |max_ancs: &[usize], history: &[(usize, BranchAction, Option<Term>)]| -> Option<Term> {
-                max_ancs.iter().find_map(|&hi| history[hi].2.clone())
-            };
+            |max_ancs: &[usize],
+             history: &[(usize, BranchAction, Option<Term>, bool)]|
+             -> Option<Term> { max_ancs.iter().find_map(|&hi| history[hi].2.clone()) };
+        let anc_has_concrete = max_ancs.iter().any(|&hi| history[hi].3);
         let check_anc_contract = |new_c: &Term,
                                   max_ancs: &[usize],
-                                  history: &[(usize, BranchAction, Option<Term>)]|
+                                  history: &[(usize, BranchAction, Option<Term>, bool)]|
          -> Result<(), ObjError> {
             for &hi in max_ancs {
                 if let Some(anc_c) = &history[hi].2
@@ -4173,13 +4595,11 @@ fn resolve_single_slot_clauses(
                 // of incomparable siblings (`R7-S2-07b`).
                 check_anc_contract(c, &max_ancs, &history)?;
                 ever_declared = true;
-                // Non-writing `Abstract` MUST NOT prune ancestor `Exclusive`/`Cooperative` branches,
-                // otherwise `Right: Override` + `Right2(Right): Abstract` hides `DiamondConflict`
-                // against `Left: Override` in one C3 order (`R6-S2-02`)!
+                // Non-writing `Abstract` MUST NOT prune ancestor `Exclusive`, `Cooperative`, OR
+                // `Removed` branches, otherwise `Remove` + `Abstract` hides `DiamondConflict`
+                // against sibling `Override`/`Abstract` in one C3 order (`R6-S2-02`, `R8-S2-06`)!
                 active_branches.retain(|(prev, act, _, pord)| {
-                    if *act == BranchAction::Abstract
-                        || (currently_removed && *act == BranchAction::Removed)
-                    {
+                    if *act == BranchAction::Abstract {
                         !supersedes_branch(prev, *act, *pord, cl, ancestors)
                     } else {
                         true
@@ -4188,18 +4608,21 @@ fn resolve_single_slot_clauses(
                 let has_incomparable = active_branches.iter().any(|(prev, act, _, pord)| {
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
                 });
+                // Check for incomparable `Removed` sibling symmetrically regardless of `currently_removed` (`R8-S2-06`)!
+                if let Some((prev, _, _, _)) =
+                    active_branches.iter().find(|(prev, act, _, pord)| {
+                        !supersedes_branch(prev, *act, *pord, cl, ancestors)
+                            && branches_conflict(*act, BranchAction::Abstract)
+                    })
+                {
+                    pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
+                }
                 if currently_removed {
-                    if let Some((prev, _, _, _)) =
-                        active_branches.iter().find(|(prev, act, _, pord)| {
-                            !supersedes_branch(prev, *act, *pord, cl, ancestors)
-                                && branches_conflict(*act, BranchAction::Abstract)
-                        })
-                    {
-                        pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
-                    } else if pending_conflict.is_none() {
+                    if pending_conflict.is_none() {
                         currently_removed = false;
                         contract = Some(c.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
+                        contract_ambient_guards = cl.ambient_guards.clone();
                         abstract_deps = deps.clone();
                     }
                     active_branches.push((
@@ -4231,6 +4654,7 @@ fn resolve_single_slot_clauses(
                 } else {
                     contract = Some(c.clone());
                     contract_bundle_guards = cl.bundle_guards.clone();
+                    contract_ambient_guards = cl.ambient_guards.clone();
                     abstract_deps = deps.clone();
                     active_branches.push((
                         cl.source.clone(),
@@ -4239,19 +4663,23 @@ fn resolve_single_slot_clauses(
                         cl.order,
                     ));
                 }
-                history.push((cl_idx, BranchAction::Abstract, Some(c.clone())));
+                history.push((
+                    cl_idx,
+                    BranchAction::Abstract,
+                    Some(c.clone()),
+                    anc_has_concrete,
+                ));
             }
             FlatClauseKind::Default { contract: c, body } => {
                 if let Some(ct) = c {
                     check_anc_contract(ct, &max_ancs, &history)?;
                 }
                 ever_declared = true;
-                // Prune ONLY superseded `Abstract` (and superseded `Removed` when reviving);
-                // NEVER prune ancestor `Exclusive`/`Cooperative` branches (`R6-S2-02`)!
-                active_branches.retain(|(prev, act, _, pord)| {
-                    if *act == BranchAction::Abstract
-                        || (currently_removed && *act == BranchAction::Removed)
-                    {
+                // Prune ONLY superseded `Abstract` branches whose contract is not strictly stronger
+                // than `c` (`Default(None)` MUST NOT erase ancestor `Default(Some(C))` constraint,
+                // and NEVER prune `Exclusive`/`Cooperative`/`Removed` branches, `R6-S2-02`, `R8-S2-06`)!
+                active_branches.retain(|(prev, act, prev_c, pord)| {
+                    if *act == BranchAction::Abstract && (c.is_some() || prev_c.is_none()) {
                         !supersedes_branch(prev, *act, *pord, cl, ancestors)
                     } else {
                         true
@@ -4261,27 +4689,30 @@ fn resolve_single_slot_clauses(
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
                 });
                 let causal_c = c.clone().or_else(|| anc_contract(&max_ancs, &history));
+                let has_concrete_here = matches!(body, SlotBody::Term { .. }) || anc_has_concrete;
+                let has_incomp_conflict = active_branches.iter().find(|(prev, act, _, pord)| {
+                    !supersedes_branch(prev, *act, *pord, cl, ancestors)
+                        && branches_conflict(*act, BranchAction::Abstract)
+                });
+                if let Some((prev, _, _, _)) = has_incomp_conflict {
+                    pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
+                }
                 if currently_removed {
-                    if let Some((prev, _, _, _)) =
-                        active_branches.iter().find(|(prev, act, _, pord)| {
-                            !supersedes_branch(prev, *act, *pord, cl, ancestors)
-                                && branches_conflict(*act, BranchAction::Abstract)
-                        })
-                    {
-                        pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
+                    if has_incomp_conflict.is_some() {
                         active_branches.push((
                             cl.source.clone(),
                             BranchAction::Abstract,
                             c.clone(),
                             cl.order,
                         ));
-                        history.push((cl_idx, BranchAction::Abstract, causal_c));
+                        history.push((cl_idx, BranchAction::Abstract, causal_c, has_concrete_here));
                         continue;
                     }
                     if let Some(ct) = c {
                         currently_removed = false;
                         contract = Some(ct.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
+                        contract_ambient_guards = cl.ambient_guards.clone();
                         active_branches.push((
                             cl.source.clone(),
                             BranchAction::Abstract,
@@ -4294,6 +4725,7 @@ fn resolve_single_slot_clauses(
                             &mut active_ctor_field,
                             &mut active_struct_schema,
                             &mut active_struct_field,
+                            &mut active_schema_ambient_guards,
                         );
                         apply_body(
                             body,
@@ -4301,15 +4733,17 @@ fn resolve_single_slot_clauses(
                             ct.clone(),
                             false,
                             &cl.bundle_guards,
+                            &cl.ambient_guards,
                             &mut active_layers,
                             &mut active_data_schema,
                             &mut active_ctor_field,
                             &mut active_struct_schema,
                             &mut active_struct_field,
+                            &mut active_schema_ambient_guards,
                         );
                         is_default_only = true;
                     }
-                    history.push((cl_idx, BranchAction::Abstract, causal_c));
+                    history.push((cl_idx, BranchAction::Abstract, causal_c, has_concrete_here));
                     continue;
                 }
                 if let Some(ct) = c {
@@ -4332,6 +4766,7 @@ fn resolve_single_slot_clauses(
                     } else {
                         contract = Some(ct.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
+                        contract_ambient_guards = cl.ambient_guards.clone();
                     }
                 }
                 // Record ONLY `c.clone()` (never ambient `contract`) so `Default(None)` does NOT
@@ -4355,6 +4790,7 @@ fn resolve_single_slot_clauses(
                         &mut active_ctor_field,
                         &mut active_struct_schema,
                         &mut active_struct_field,
+                        &mut active_schema_ambient_guards,
                     );
                     apply_body(
                         body,
@@ -4362,17 +4798,34 @@ fn resolve_single_slot_clauses(
                         contract.clone().unwrap_or(Term::Type(0)),
                         false,
                         &cl.bundle_guards,
+                        &cl.ambient_guards,
                         &mut active_layers,
                         &mut active_data_schema,
                         &mut active_ctor_field,
                         &mut active_struct_schema,
                         &mut active_struct_field,
+                        &mut active_schema_ambient_guards,
                     );
                     is_default_only = true;
                 }
-                history.push((cl_idx, BranchAction::Abstract, causal_c));
+                history.push((cl_idx, BranchAction::Abstract, causal_c, has_concrete_here));
             }
             FlatClauseKind::Introduce { contract: c, body } => {
+                // If ANY maximal causal ancestor of `Introduce` is already a strong concrete branch
+                // (`Exclusive` or `Cooperative`), re-introducing over it is unconditionally
+                // `AmbiguousIntroduction` regardless of sibling `Remove` + join `Replace` (`R8-S2-06`)!
+                if let Some(&hi) = max_ancs.iter().find(|&&hi| {
+                    matches!(
+                        history[hi].1,
+                        BranchAction::Exclusive | BranchAction::Cooperative
+                    )
+                }) {
+                    return Err(ObjError::AmbiguousIntroduction {
+                        path: path.clone(),
+                        first: clauses[history[hi].0].source.spec.clone(),
+                        second: cl.source.spec.clone(),
+                    });
+                }
                 check_anc_contract(c, &max_ancs, &history)?;
                 // Record whether any concrete (`Exclusive`/`Cooperative`) branch was active BEFORE
                 // pruning ancestors so `Introduce` cannot silently resolve a `Remove`-vs-`Override`
@@ -4422,11 +4875,6 @@ fn resolve_single_slot_clauses(
                     }
                 }
                 if currently_removed {
-                    // Check surviving incomparable branches symmetrically (`R6-S2-02`, `R3-S2-11`):
-                    // - Any surviving non-`Abstract` branch conflicts with `Introduce` (`Exclusive`).
-                    // - If ONLY `Abstract` branches remain AND no concrete (`Exclusive`/`Cooperative`)
-                    //   branch participated in a `Remove`-vs-`Override` diamond, clear the transient
-                    //   `Remove`-vs-`Abstract` conflict and validate every surviving `Abstract` contract!
                     if let Some((prev, _, _, _)) = active_branches
                         .iter()
                         .find(|(_, act, _, _)| branches_conflict(*act, BranchAction::Exclusive))
@@ -4455,6 +4903,7 @@ fn resolve_single_slot_clauses(
                 ever_declared = true;
                 contract = Some(c.clone());
                 contract_bundle_guards = cl.bundle_guards.clone();
+                contract_ambient_guards = cl.ambient_guards.clone();
                 is_default_only = false;
                 active_branches.push((
                     cl.source.clone(),
@@ -4468,6 +4917,7 @@ fn resolve_single_slot_clauses(
                     &mut active_ctor_field,
                     &mut active_struct_schema,
                     &mut active_struct_field,
+                    &mut active_schema_ambient_guards,
                 );
                 apply_body(
                     body,
@@ -4475,13 +4925,20 @@ fn resolve_single_slot_clauses(
                     c.clone(),
                     false,
                     &cl.bundle_guards,
+                    &cl.ambient_guards,
                     &mut active_layers,
                     &mut active_data_schema,
                     &mut active_ctor_field,
                     &mut active_struct_schema,
                     &mut active_struct_field,
+                    &mut active_schema_ambient_guards,
                 );
-                history.push((cl_idx, BranchAction::Exclusive, Some(c.clone())));
+                history.push((
+                    cl_idx,
+                    BranchAction::Exclusive,
+                    Some(c.clone()),
+                    matches!(body, SlotBody::Term { .. }),
+                ));
             }
             FlatClauseKind::Override {
                 contract: c,
@@ -4500,6 +4957,16 @@ fn resolve_single_slot_clauses(
                 {
                     return Err(ObjError::OverrideUndefined(path.clone()));
                 }
+                // If `uses_prior` on a `Term` body has causal ancestors that ALL lack a concrete
+                // term layer (e.g. `Abstract`-only ancestor), fail unconditionally with `PriorUndefined`
+                // BEFORE `currently_removed` short-circuit so sibling `Remove` + `Replace` cannot mask it (`R8-S2-06`)!
+                if matches!(body, SlotBody::Term { .. })
+                    && *uses_prior
+                    && !max_ancs.is_empty()
+                    && !anc_has_concrete
+                {
+                    return Err(ObjError::PriorUndefined(path.clone()));
+                }
                 if let Some(new_c) = c {
                     check_anc_contract(new_c, &max_ancs, &history)?;
                 }
@@ -4514,11 +4981,9 @@ fn resolve_single_slot_clauses(
                     BranchAction::Exclusive
                 };
                 let causal_c = c.clone().or_else(|| anc_contract(&max_ancs, &history));
+                let has_concrete_here = matches!(body, SlotBody::Term { .. }) || anc_has_concrete;
 
                 if currently_removed {
-                    // If `Remove` was an ancestor (no incomparable branch left), overriding a
-                    // removed slot is `OverrideUndefined`! If `Remove` was on an incomparable
-                    // diamond branch, record symmetric `DiamondConflict`!
                     if let Some((prev, _, _, _)) = active_branches
                         .iter()
                         .find(|(_, act, _, _)| *act == BranchAction::Removed)
@@ -4530,7 +4995,7 @@ fn resolve_single_slot_clauses(
                             causal_c.clone(),
                             cl.order,
                         ));
-                        history.push((cl_idx, cur_action, causal_c));
+                        history.push((cl_idx, cur_action, causal_c, has_concrete_here));
                         continue;
                     }
                     return Err(ObjError::OverrideUndefined(path.clone()));
@@ -4540,8 +5005,6 @@ fn resolve_single_slot_clauses(
                     if let Some(existing_c) = &contract
                         && existing_c != new_c
                     {
-                        // Defer contract mismatch when an incomparable sibling branch is in flight so
-                        // a descendant join `Replace`/`Remove` resolves symmetrically in both C3 orders (`R4-S2-04`)!
                         if !active_branches.is_empty() {
                             if pending_contract_mismatch.is_none() {
                                 pending_contract_mismatch =
@@ -4557,6 +5020,7 @@ fn resolve_single_slot_clauses(
                     }
                     contract = Some(new_c.clone());
                     contract_bundle_guards = cl.bundle_guards.clone();
+                    contract_ambient_guards = cl.ambient_guards.clone();
                 }
 
                 // Check for competing incomparable branches symmetrically (AUD-042b)!
@@ -4589,6 +5053,7 @@ fn resolve_single_slot_clauses(
                         &mut active_ctor_field,
                         &mut active_struct_schema,
                         &mut active_struct_field,
+                        &mut active_schema_ambient_guards,
                     );
                 }
                 apply_body(
@@ -4597,26 +5062,25 @@ fn resolve_single_slot_clauses(
                     layer_ct,
                     *uses_prior,
                     &cl.bundle_guards,
+                    &cl.ambient_guards,
                     &mut active_layers,
                     &mut active_data_schema,
                     &mut active_ctor_field,
                     &mut active_struct_schema,
                     &mut active_struct_field,
+                    &mut active_schema_ambient_guards,
                 );
-                history.push((cl_idx, cur_action, causal_c));
+                history.push((cl_idx, cur_action, causal_c, has_concrete_here));
             }
             FlatClauseKind::Replace { contract: c, body } => {
                 if !ever_declared {
                     return Err(ObjError::OverrideUndefined(path.clone()));
                 }
-                // Prune ONLY causally superseded ancestor/same-spec branches & introducers so
-                // `Replace` never silently clobbers incomparable siblings (`R4-S2-04`, `R5-S2-05`).
                 active_branches.retain(|(prev, act, _, pord)| {
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
                 });
                 strong_introducers.retain(|si| !is_ancestor_or_same(si, &cl.source, ancestors));
 
-                // Check ALL surviving incomparable branches' contracts before clearing mismatch (`R5-S2-05`).
                 let mismatch_branch = active_branches
                     .iter()
                     .find_map(|(_, _, bc, _)| bc.as_ref().filter(|b| *b != c).cloned());
@@ -4636,7 +5100,6 @@ fn resolve_single_slot_clauses(
                         pending_contract_mismatch = Some((existing_c, c.clone()));
                     }
                 } else {
-                    // `cl.source` causally dominates every prior conflicting/ambiguous/mismatching branch!
                     pending_conflict = None;
                     pending_ambiguous = None;
                     pending_contract_mismatch = None;
@@ -4656,12 +5119,14 @@ fn resolve_single_slot_clauses(
                 }
                 contract = Some(c.clone());
                 contract_bundle_guards = cl.bundle_guards.clone();
+                contract_ambient_guards = cl.ambient_guards.clone();
                 clear_concrete(
                     &mut active_layers,
                     &mut active_data_schema,
                     &mut active_ctor_field,
                     &mut active_struct_schema,
                     &mut active_struct_field,
+                    &mut active_schema_ambient_guards,
                 );
                 apply_body(
                     body,
@@ -4669,20 +5134,25 @@ fn resolve_single_slot_clauses(
                     c.clone(),
                     false,
                     &cl.bundle_guards,
+                    &cl.ambient_guards,
                     &mut active_layers,
                     &mut active_data_schema,
                     &mut active_ctor_field,
                     &mut active_struct_schema,
                     &mut active_struct_field,
+                    &mut active_schema_ambient_guards,
                 );
-                history.push((cl_idx, BranchAction::Exclusive, Some(c.clone())));
+                history.push((
+                    cl_idx,
+                    BranchAction::Exclusive,
+                    Some(c.clone()),
+                    matches!(body, SlotBody::Term { .. }),
+                ));
             }
             FlatClauseKind::Remove => {
                 if !ever_declared {
                     return Err(ObjError::RemoveUndefined(path.clone()));
                 }
-                // If EVERY maximal causal ancestor of this `Remove` already removed the slot,
-                // double-removing is unconditionally `RemoveUndefined` in BOTH C3 orders (`R7-S2-07c`)!
                 if !max_ancs.is_empty()
                     && max_ancs
                         .iter()
@@ -4690,19 +5160,15 @@ fn resolve_single_slot_clauses(
                 {
                     return Err(ObjError::RemoveUndefined(path.clone()));
                 }
-                // Prune any branches & introducers that are ancestors (or same spec) of `cl.source`.
                 active_branches.retain(|(prev, act, _, pord)| {
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
                 });
                 strong_introducers.retain(|si| !is_ancestor_or_same(si, &cl.source, ancestors));
 
-                // If slot was already cleanly removed by an *ancestor* (no incomparable sibling
-                // branches and no pending diamond conflict to resolve), removing again is `RemoveUndefined`!
                 if currently_removed && pending_conflict.is_none() && active_branches.is_empty() {
                     return Err(ObjError::RemoveUndefined(path.clone()));
                 }
 
-                // Check for incomparable sibling non-Removed branch symmetrically!
                 if let Some((prev, _, _, _)) = active_branches
                     .iter()
                     .find(|(_, act, _, _)| branches_conflict(*act, BranchAction::Removed))
@@ -4718,6 +5184,7 @@ fn resolve_single_slot_clauses(
                 currently_removed = true;
                 contract = None;
                 contract_bundle_guards.clear();
+                contract_ambient_guards.clear();
                 abstract_deps.clear();
                 is_default_only = false;
                 clear_concrete(
@@ -4726,8 +5193,9 @@ fn resolve_single_slot_clauses(
                     &mut active_ctor_field,
                     &mut active_struct_schema,
                     &mut active_struct_field,
+                    &mut active_schema_ambient_guards,
                 );
-                history.push((cl_idx, BranchAction::Removed, None));
+                history.push((cl_idx, BranchAction::Removed, None, false));
             }
         }
     }
@@ -4761,19 +5229,32 @@ fn resolve_single_slot_clauses(
         | (u8::from(contract.is_some()) << 2);
 
     if currently_removed {
-        return Ok((SlotOutcome::Removed, prov));
+        return Ok((SlotOutcome::Removed, prov, Vec::new()));
+    }
+    let mut surviving_amb = contract_ambient_guards;
+    surviving_amb.extend(active_schema_ambient_guards);
+    for l in &active_layers {
+        surviving_amb.extend(l.ambient_guards.iter().cloned());
     }
     if let Some((params, is_opaque, mode, deps)) = active_data_schema {
-        return Ok((SlotOutcome::DataSchema(params, is_opaque, mode, deps), prov));
+        return Ok((
+            SlotOutcome::DataSchema(params, is_opaque, mode, deps),
+            prov,
+            surviving_amb,
+        ));
     }
     if let Some((fields, deps)) = active_ctor_field {
-        return Ok((SlotOutcome::CtorField(fields, deps), prov));
+        return Ok((SlotOutcome::CtorField(fields, deps), prov, surviving_amb));
     }
     if let Some((is_opaque, mode)) = active_struct_schema {
-        return Ok((SlotOutcome::StructSchema(is_opaque, mode), prov));
+        return Ok((
+            SlotOutcome::StructSchema(is_opaque, mode),
+            prov,
+            surviving_amb,
+        ));
     }
     if let Some((fty, deps)) = active_struct_field {
-        return Ok((SlotOutcome::StructField(fty, deps), prov));
+        return Ok((SlotOutcome::StructField(fty, deps), prov, surviving_amb));
     }
     if !active_layers.is_empty() {
         let ct = contract.unwrap_or(Term::Type(0));
@@ -4785,12 +5266,14 @@ fn resolve_single_slot_clauses(
                 contract_bundle_guards,
             }),
             prov,
+            surviving_amb,
         ));
     }
     let ct = contract.ok_or_else(|| ObjError::OverrideUndefined(path.clone()))?;
     Ok((
         SlotOutcome::Abstract(ct, abstract_deps, contract_bundle_guards),
         prov,
+        surviving_amb,
     ))
 }
 
@@ -4801,11 +5284,13 @@ fn apply_body(
     layer_ct: Term,
     uses_prior: bool,
     bundle_guards: &[BundleGuard],
+    ambient_guards: &[AmbientGuard],
     active_layers: &mut Vec<PendingLayer>,
     active_data_schema: &mut Option<DataHeaderWithDeps>,
     active_ctor_field: &mut Option<TypedFieldsWithDeps>,
     active_struct_schema: &mut Option<(bool, ResourceMode)>,
     active_struct_field: &mut Option<(Term, Vec<ReadDep>)>,
+    active_schema_ambient_guards: &mut Vec<AmbientGuard>,
 ) {
     match body {
         SlotBody::Term { term, deps } => {
@@ -4816,6 +5301,7 @@ fn apply_body(
                 deps: deps.clone(),
                 uses_prior,
                 bundle_guards: bundle_guards.to_vec(),
+                ambient_guards: ambient_guards.to_vec(),
             };
             if uses_prior {
                 active_layers.push(layer);
@@ -4830,15 +5316,19 @@ fn apply_body(
             deps,
         } => {
             *active_data_schema = Some((params.clone(), *is_opaque, *mode, deps.clone()));
+            *active_schema_ambient_guards = ambient_guards.to_vec();
         }
         SlotBody::CtorField { fields, deps } => {
             *active_ctor_field = Some((fields.clone(), deps.clone()));
+            *active_schema_ambient_guards = ambient_guards.to_vec();
         }
         SlotBody::StructSchema { is_opaque, mode } => {
             *active_struct_schema = Some((*is_opaque, *mode));
+            *active_schema_ambient_guards = ambient_guards.to_vec();
         }
         SlotBody::StructField { field_ty, deps } => {
             *active_struct_field = Some((field_ty.clone(), deps.clone()));
+            *active_schema_ambient_guards = ambient_guards.to_vec();
         }
     }
 }
@@ -5341,255 +5831,50 @@ fn expand_using_binder_body(
 
 fn lower_term(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
     ctx.charge(1)?;
-    // Iterate flat `Term::Let` spines on the heap so accepted `MAX_LET_CHAIN` spines
-    // never exhaust the Rust call stack (`R5-S2-07`).
-    if matches!(term, Term::Let { .. }) {
-        let mut frames = Vec::new();
-        let mut cur = term;
-        while let Term::Let {
-            mult,
-            ty,
-            val,
-            body,
-        } = cur
-        {
-            ctx.charge(1)?;
-            frames.push((*mult, lower_term(ty, ctx)?, lower_term(val, ctx)?));
-            cur = body;
-        }
-        let mut acc = lower_term(cur, ctx)?;
-        for (mult, ty, val) in frames.into_iter().rev() {
-            acc = Term::let_in(mult, ty, val, acc);
-        }
-        return Ok(acc);
-    }
+    // Peel unary wrappers, `Let`, non-`@using:` `Lam`/`Pi`, and plain `App` spines iteratively
+    // and split every heavy sentinel arm into `#[inline(never)]` helpers so debug stack frames
+    // stay `< 1.5 KiB` and `256`-deep wire ASTs / 60-arg calls run in `O(1)` stack (`R8-S2-04`)!
     match term {
-        // 0a. Second-class trait binder in `:pi`: `Pi(_, Global("@using:<Trait>"), body_ty)` -> flattened Pi telescope!
+        Term::Type(_)
+        | Term::Prop
+        | Term::Var(_)
+        | Term::UnitTy
+        | Term::UnitVal
+        | Term::BoolTy
+        | Term::BoolVal(_)
+        | Term::IntTy(_)
+        | Term::IntVal(_, _)
+        | Term::StrTy
+        | Term::StrVal(_)
+        | Term::BytesTy
+        | Term::BytesVal(_) => Ok(term.clone()),
+        Term::Let { .. } => lower_let_spine(term, ctx),
+        Term::LazyVal(_)
+        | Term::Force(_)
+        | Term::LazyTy(_)
+        | Term::BorrowTy(_)
+        | Term::IsFlat(_)
+        | Term::FlatProof(_)
+        | Term::Proj { .. } => lower_unary_spine(term, ctx),
         Term::Pi {
             param_ty, body_ty, ..
         } if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) => {
-            let Term::Global(g) = &**param_ty else {
-                unreachable!()
-            };
-            let tpath = SlotPath::from_dotted(g.strip_prefix("@using:").unwrap());
-            let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
-                return Err(ObjError::InvalidTraitBundle {
-                    slot: ctx.caller.clone(),
-                    reason: format!("unknown trait '{}'", tpath.to_dotted()),
-                });
-            };
-            let expanded =
-                expand_using_binder_body(body_ty, &tpath, &tinfo, ctx.traits, ctx.caller, 0)?;
-            let mut acc = lower_term(&expanded, ctx)?;
-            let mut mglobals = BTreeSet::new();
-            for m in tinfo.members.iter().rev() {
-                crate::infer::collect_term_globals(&m.contract, &mut mglobals);
-                acc = Term::pi(m.usage, m.contract.clone(), acc);
-            }
-            for mg in mglobals {
-                let mgsp = SlotPath::from_dotted(&mg);
-                if ctx.known_slots.contains(&mgsp) {
-                    ctx.bundle_deps.push(mgsp);
-                }
-            }
-            Ok(acc)
+            lower_pi_using(param_ty, body_ty, ctx)
         }
-
-        // 0b. Second-class trait binder in `:lam`: `Lam(_, Global("@using:<Trait>"), body)` -> flattened Lam telescope!
-        Term::Lam { param_ty, body, .. } if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) =>
-        {
-            let Term::Global(g) = &**param_ty else {
-                unreachable!()
-            };
-            let tpath = SlotPath::from_dotted(g.strip_prefix("@using:").unwrap());
-            let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
-                return Err(ObjError::InvalidTraitBundle {
-                    slot: ctx.caller.clone(),
-                    reason: format!("unknown trait '{}'", tpath.to_dotted()),
-                });
-            };
-            let expanded =
-                expand_using_binder_body(body, &tpath, &tinfo, ctx.traits, ctx.caller, 0)?;
-            let mut acc = lower_term(&expanded, ctx)?;
-            let mut mglobals = BTreeSet::new();
-            for m in tinfo.members.iter().rev() {
-                crate::infer::collect_term_globals(&m.contract, &mut mglobals);
-                acc = Term::lam(m.usage, m.contract.clone(), acc);
-            }
-            for mg in mglobals {
-                let mgsp = SlotPath::from_dotted(&mg);
-                if ctx.known_slots.contains(&mgsp) {
-                    ctx.bundle_deps.push(mgsp);
-                }
-            }
-            Ok(acc)
+        Term::Pi { .. } => lower_pi_spine(term, ctx),
+        Term::Lam { param_ty, body, .. } if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) => {
+            lower_lam_using(param_ty, body, ctx)
         }
-
-        // 0c. Trait bundle application: `App(fun, Global("@bundle:<Trait>|<Inst>"))` -> spliced member args!
+        Term::Lam { .. } => lower_lam_spine(term, ctx),
         Term::App { fun, arg } if matches!(&**arg, Term::Global(g) if g.starts_with("@bundle:")) => {
-            let Term::Global(g) = &**arg else {
-                unreachable!()
-            };
-            let (t_sym, i_sym) = g
-                .strip_prefix("@bundle:")
-                .unwrap()
-                .split_once('|')
-                .ok_or_else(|| ObjError::InvalidTraitBundle {
-                    slot: ctx.caller.clone(),
-                    reason: format!("malformed bundle sentinel '{g}'"),
-                })?;
-            let tpath = SlotPath::from_dotted(t_sym);
-            let ipath = SlotPath::from_dotted(i_sym);
-            let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
-                return Err(ObjError::InvalidTraitBundle {
-                    slot: ctx.caller.clone(),
-                    reason: format!("unknown trait '{}'", tpath.to_dotted()),
-                });
-            };
-            let mut acc = lower_term(fun, ctx)?;
-            for m in &tinfo.members {
-                // Enforce enclosing `EdgeMap.refs()` firewalls on every synthesized bundle member
-                // so `(:bundle Trait Inst)` cannot leak forbidden child slots (`R7-S2-02`).
-                for (g_mapped, g_orig, g_refs) in ctx.bundle_guards {
-                    if *g_mapped == ipath {
-                        let orig_member = g_orig.join(&SlotPath::single(&m.name));
-                        if let Err(f) = g_refs.apply_leaf(&orig_member) {
-                            return Err(ObjError::ForbiddenPath {
-                                path: f.path,
-                                matched_prefix: f.matched_prefix,
-                                role: "bundle-member",
-                            });
-                        }
-                    }
-                }
-                let mpath = ipath.join(&SlotPath::single(&m.name));
-                if !ctx.known_slots.contains(&mpath) {
-                    return Err(ObjError::InvalidTraitBundle {
-                        slot: ctx.caller.clone(),
-                        reason: format!(
-                            "instance '{}' is missing member '{}' required by trait '{}'",
-                            ipath.to_dotted(),
-                            m.name,
-                            tpath.to_dotted()
-                        ),
-                    });
-                }
-                ctx.bundle_deps.push(mpath.clone());
-                // Lower schema members (`:struct`/`:data`) cleanly when passed in bundles (AUD-044a).
-                let lowered_member = lower_term(&Term::Global(mpath.to_dotted()), ctx)?;
-                acc = Term::app(acc, lowered_member);
-            }
-            Ok(acc)
+            lower_bundle(fun, arg, ctx)
         }
-
-        // 1. Named `:match` sentinel: `App(Global("@match:<DataPath>"), RecordVal([("__scrut__", s), ("__motive__", m), ("arm:<Ctor>", lam_body)...]))`
         Term::App { fun, arg } if matches!(&**fun, Term::Global(g) if g.starts_with("@match:")) => {
-            let Term::Global(g) = &**fun else {
-                unreachable!()
-            };
-            let dpath = SlotPath::from_dotted(g.strip_prefix("@match:").unwrap());
-            let Term::RecordVal(entries) = &**arg else {
-                return Err(ObjError::NotADataSchema(dpath));
-            };
-            // Allow matching either a `:data` schema OR a nominal `:struct` (`:arm Mk (...)`)!
-            let (is_opaque, ctor_map): (bool, BTreeMap<String, (usize, usize)>) =
-                if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
-                    (
-                        dinfo.is_opaque,
-                        dinfo
-                            .ctor_index
-                            .iter()
-                            .map(|(n, &idx)| (n.clone(), (idx, dinfo.ctors[idx].fields.len())))
-                            .collect(),
-                    )
-                } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
-                    && sinfo.is_nominal()
-                {
-                    let mut m = BTreeMap::new();
-                    m.insert("Mk".to_string(), (0, sinfo.fields.len()));
-                    (sinfo.is_opaque, m)
-                } else {
-                    return Err(ObjError::NotADataSchema(dpath));
-                };
-            check_opaque_access(ctx.caller, &dpath, is_opaque, ctx.impl_deps)?;
-            let mut scrut: Option<Term> = None;
-            let mut motive: Option<Term> = None;
-            let mut arms: Vec<MatchArm> = Vec::new();
-            for (k, v) in entries {
-                if k == "__scrut__" {
-                    scrut = Some(lower_term(v, ctx)?);
-                } else if k == "__motive__" {
-                    motive = Some(lower_term(v, ctx)?);
-                } else if let Some(cname) = k.strip_prefix("arm:") {
-                    let Some(&(cidx, arity)) = ctor_map.get(cname) else {
-                        return Err(ObjError::UnknownCtor {
-                            data: dpath.clone(),
-                            ctor: cname.to_string(),
-                        });
-                    };
-                    let body_raw = peel_arm_lambdas(v, arity)?;
-                    let body = lower_term(&body_raw, ctx)?;
-                    arms.push(MatchArm {
-                        ctor_idx: cidx,
-                        field_count: arity,
-                        body,
-                    });
-                }
-            }
-            arms.sort_by_key(|a| a.ctor_idx);
-            Ok(Term::Match {
-                scrutinee: Box::new(scrut.ok_or_else(|| ObjError::NotADataSchema(dpath.clone()))?),
-                ret_ty: Box::new(motive.ok_or(ObjError::NotADataSchema(dpath))?),
-                arms,
-            })
+            lower_match_sentinel(fun, arg, ctx)
         }
-
-        // 2a. Nominal/Record `:new` sentinel: `App(Global("@new:<StructPath>"), RecordVal(fields))`
         Term::App { fun, arg } if matches!(&**fun, Term::Global(g) if g.starts_with("@new:")) => {
-            let Term::Global(g) = &**fun else {
-                unreachable!()
-            };
-            let spath = SlotPath::from_dotted(g.strip_prefix("@new:").unwrap());
-            let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
-                return Err(ObjError::NotAStructSchema(spath));
-            };
-            check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
-            let Term::RecordVal(raw_fields) = &**arg else {
-                return Err(ObjError::NotAStructSchema(spath));
-            };
-            let mut provided: BTreeMap<String, Term> = BTreeMap::new();
-            for (fname, fval) in raw_fields {
-                if !sinfo.field_set.contains(fname) {
-                    return Err(ObjError::UnknownField {
-                        schema: spath.clone(),
-                        field: fname.clone(),
-                    });
-                }
-                provided.insert(fname.clone(), lower_term(fval, ctx)?);
-            }
-            let mut ordered = Vec::with_capacity(sinfo.fields.len());
-            for (fname, _) in &sinfo.fields {
-                let val = provided
-                    .remove(fname)
-                    .ok_or_else(|| ObjError::UnknownField {
-                        schema: spath.clone(),
-                        field: format!("missing required field '{fname}'"),
-                    })?;
-                ordered.push((fname.clone(), val));
-            }
-            if sinfo.is_nominal() {
-                Ok(Term::Ctor {
-                    data_name: spath.to_dotted(),
-                    ctor_idx: 0,
-                    type_args: Vec::new(),
-                    fields: ordered.into_iter().map(|(_, v)| v).collect(),
-                })
-            } else {
-                Ok(Term::RecordVal(ordered))
-            }
+            lower_new_sentinel(fun, arg, ctx)
         }
-
-        // 2b. Polymorphic `:with` sentinel: `App(App(Global("@with:<StructPath>"), scrut), RecordVal(updates))`
         Term::App { fun, arg }
             if matches!(
                 &**fun,
@@ -5597,254 +5882,844 @@ fn lower_term(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
                     if matches!(&**inner, Term::Global(g) if g.starts_with("@with:"))
             ) =>
         {
-            let Term::App {
-                fun: inner,
-                arg: scrut_raw,
-            } = &**fun
-            else {
-                unreachable!()
-            };
-            let Term::Global(g) = &**inner else {
-                unreachable!()
-            };
-            let spath = SlotPath::from_dotted(g.strip_prefix("@with:").unwrap());
-            let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
-                return Err(ObjError::NotAStructSchema(spath));
-            };
-            check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
-            let Term::RecordVal(raw_updates) = &**arg else {
-                return Err(ObjError::NotAStructSchema(spath));
-            };
-            let mut updates: BTreeMap<String, Term> = BTreeMap::new();
-            for (fname, fval) in raw_updates {
-                if !sinfo.field_set.contains(fname) {
-                    return Err(ObjError::UnknownField {
-                        schema: spath.clone(),
-                        field: fname.clone(),
-                    });
-                }
-                let lowered_val = lower_term(fval, ctx)?;
-                updates.insert(fname.clone(), lowered_val);
-            }
-            let scrut = lower_term(scrut_raw, ctx)?;
-            if sinfo.is_nominal() {
-                // Nominal `:opaque`/`:linear`/`:unique` `:struct`: lower `:with` to a linear-safe 1-arm `Match`!
-                let m = sinfo.fields.len();
-                let mut ctor_fields = Vec::with_capacity(m);
-                for (i, (fname, _)) in sinfo.fields.iter().enumerate() {
-                    if let Some(uval) = updates.get(fname) {
-                        ctor_fields.push(shift_vars(uval, m, 0));
-                    } else {
-                        ctor_fields.push(Term::Var(m - 1 - i));
-                    }
-                }
-                return Ok(Term::Match {
-                    scrutinee: Box::new(scrut),
-                    ret_ty: Box::new(Term::DataTy {
-                        name: spath.to_dotted(),
-                        args: Vec::new(),
-                    }),
-                    arms: vec![MatchArm {
-                        ctor_idx: 0,
-                        field_count: m,
-                        body: Term::Ctor {
-                            data_name: spath.to_dotted(),
-                            ctor_idx: 0,
-                            type_args: Vec::new(),
-                            fields: ctor_fields,
-                        },
-                    }],
-                });
-            }
-            let mut out_fields = Vec::with_capacity(sinfo.fields.len());
-            for (fname, _) in &sinfo.fields {
-                if let Some(uval) = updates.get(fname) {
-                    // Shift free vars up by 1 because `Let` binds `Var(0) = scrut`.
-                    out_fields.push((fname.clone(), shift_vars(uval, 1, 0)));
-                } else {
-                    out_fields.push((
-                        fname.clone(),
-                        Term::Proj {
-                            expr: Box::new(Term::Var(0)),
-                            field: fname.clone(),
-                        },
-                    ));
-                }
-            }
-            let struct_cost = ctx
-                .struct_node_counts
-                .get(&spath)
-                .copied()
-                .unwrap_or(sinfo.fields.len());
-            ctx.charge(struct_cost)?;
-            Ok(Term::let_in(
-                Usage::Many,
-                Term::RecordTy(sinfo.fields.clone()),
-                scrut,
-                Term::RecordVal(out_fields),
-            ))
+            lower_with_sentinel(fun, arg, ctx)
         }
-
-        // 3. Named constructor application: `Term::Ctor { data_name: "<DataPath>::<CtorName>", ctor_idx: usize::MAX, .. }`
+        Term::App { .. } => lower_app_spine(term, ctx),
         Term::Ctor {
             data_name,
             ctor_idx,
             type_args,
             fields,
-        } => {
-            let mut l_ta = Vec::with_capacity(type_args.len());
-            for a in type_args {
-                l_ta.push(lower_term(a, ctx)?);
-            }
-            let mut l_fields = Vec::with_capacity(fields.len());
-            for f in fields {
-                l_fields.push(lower_term(f, ctx)?);
-            }
-            if let Some((dpart, cname)) = data_name.split_once("::") {
-                let dpath = SlotPath::from_dotted(dpart);
-                if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
-                    check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
-                    let Some(&resolved_idx) = dinfo.ctor_index.get(cname) else {
-                        return Err(ObjError::UnknownCtor {
-                            data: dpath,
-                            ctor: cname.to_string(),
-                        });
-                    };
-                    Ok(Term::Ctor {
-                        data_name: dpath.to_dotted(),
-                        ctor_idx: resolved_idx,
-                        type_args: l_ta,
-                        fields: l_fields,
-                    })
-                } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
-                    && sinfo.is_nominal()
-                    && cname == "Mk"
-                {
-                    check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
-                    Ok(Term::Ctor {
-                        data_name: dpath.to_dotted(),
-                        ctor_idx: 0,
-                        type_args: l_ta,
-                        fields: l_fields,
-                    })
-                } else {
-                    Err(ObjError::NotADataSchema(dpath))
-                }
-            } else {
-                let dpath = SlotPath::from_dotted(data_name);
-                if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
-                    check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
-                } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
-                    && sinfo.is_nominal()
-                {
-                    check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
-                }
-                Ok(Term::Ctor {
-                    data_name: data_name.clone(),
-                    ctor_idx: *ctor_idx,
-                    type_args: l_ta,
-                    fields: l_fields,
-                })
-            }
-        }
+        } => lower_ctor(data_name, *ctor_idx, type_args, fields, ctx),
+        Term::Global(name) => lower_global(name, term, ctx),
+        Term::RecordVal(fields) => lower_record_val(fields, ctx),
+        _ => lower_compound(term, ctx),
+    }
+}
 
-        // 4. Parameterized `DataSchema` type application (`App(Global(D), arg)` -> `DataTy { name: D, args }`)
-        Term::App { fun, arg } => {
-            // Check if spine head is a `DataSchema` name.
-            if let Some((dpath, mut raw_args)) = extract_data_app_spine(term, ctx.data_schemas) {
-                let mut l_args = Vec::with_capacity(raw_args.len());
-                for a in raw_args.drain(..) {
-                    l_args.push(lower_term(&a, ctx)?);
-                }
-                return Ok(Term::DataTy {
-                    name: dpath.to_dotted(),
-                    args: l_args,
-                });
-            }
-            Ok(Term::App {
-                fun: Box::new(lower_term(fun, ctx)?),
-                arg: Box::new(lower_term(arg, ctx)?),
-            })
-        }
+#[inline(never)]
+fn lower_let_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let mut frames = Vec::new();
+    let mut cur = term;
+    while let Term::Let {
+        mult,
+        ty,
+        val,
+        body,
+    } = cur
+    {
+        ctx.charge(1)?;
+        frames.push((*mult, lower_term(ty, ctx)?, lower_term(val, ctx)?));
+        cur = body;
+    }
+    let mut acc = lower_term(cur, ctx)?;
+    for (mult, ty, val) in frames.into_iter().rev() {
+        acc = Term::let_in(mult, ty, val, acc);
+    }
+    Ok(acc)
+}
 
-        // 5. Bare schema type reference (`Global("Expr")` -> `DataTy`, `Global("MutBuf")` -> nominal `DataTy`, `Global("Rv64State")` -> `RecordTy`)!
-        // User-declared schemas take precedence over ambient names (Absolute Control).
-        Term::Global(name) => {
-            if name.starts_with("@bundle:")
-                || name.starts_with("@using:")
-                || name.starts_with("@bundle-var:")
-                || name.starts_with("@match:")
-                || name.starts_with("@with:")
-                || name.starts_with("@new:")
-            {
-                return Err(ObjError::InvalidTraitBundle {
-                    slot: ctx.caller.clone(),
-                    reason: format!(
-                        "unconsumed lowering sentinel '{name}' used outside valid application position"
-                    ),
-                });
+#[inline(never)]
+fn lower_unary_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    enum UnaryFrame<'a> {
+        LazyVal,
+        Force,
+        LazyTy,
+        BorrowTy,
+        IsFlat,
+        FlatProof,
+        Proj(&'a str),
+    }
+    let mut frames = Vec::new();
+    let mut cur = term;
+    loop {
+        match cur {
+            Term::LazyVal(c) => {
+                ctx.charge(1)?;
+                frames.push(UnaryFrame::LazyVal);
+                cur = c;
             }
-            if !name.starts_with('@') && !name.starts_with('^') {
-                let sp = SlotPath::from_dotted(name);
-                if ctx.data_schemas.contains_key(&sp) {
-                    return Ok(Term::DataTy {
-                        name: sp.to_dotted(),
-                        args: Vec::new(),
-                    });
-                }
-                if let Some(sinfo) = ctx.struct_schemas.get(&sp) {
-                    if sinfo.is_nominal() {
-                        return Ok(Term::DataTy {
-                            name: sp.to_dotted(),
-                            args: Vec::new(),
-                        });
-                    }
-                    let struct_cost = ctx
-                        .struct_node_counts
-                        .get(&sp)
-                        .copied()
-                        .unwrap_or(sinfo.fields.len());
-                    ctx.charge(struct_cost)?;
-                    return Ok(Term::RecordTy(sinfo.fields.clone()));
-                }
+            Term::Force(c) => {
+                ctx.charge(1)?;
+                frames.push(UnaryFrame::Force);
+                cur = c;
             }
-            Ok(term.clone())
-        }
-
-        // 5b. Validate lowered `RecordVal` field names so `@match:` sentinels (`__scrut__`,
-        // `__motive__`, `arm:*`) cannot leak outside valid `@match:` lowering (`R7-S2-10`).
-        Term::RecordVal(fields) => {
-            let mut out = Vec::with_capacity(fields.len());
-            for (k, v) in fields {
-                if !crate::path::is_valid_slot_segment(k) {
-                    return Err(ObjError::UnknownField {
-                        schema: ctx.caller.clone(),
-                        field: k.clone(),
-                    });
-                }
-                out.push((k.clone(), lower_term(v, ctx)?));
+            Term::LazyTy(c) => {
+                ctx.charge(1)?;
+                frames.push(UnaryFrame::LazyTy);
+                cur = c;
             }
-            Ok(Term::RecordVal(out))
-        }
-
-        // 6. Recurse into all other term shapes.
-        _ => {
-            let mut err: Option<ObjError> = None;
-            let res = term.map_children(&mut |_, child| {
-                if err.is_some() {
-                    return child.clone();
-                }
-                match lower_term(child, ctx) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        err = Some(e);
-                        child.clone()
-                    }
-                }
-            });
-            if let Some(e) = err { Err(e) } else { Ok(res) }
+            Term::BorrowTy(c) => {
+                ctx.charge(1)?;
+                frames.push(UnaryFrame::BorrowTy);
+                cur = c;
+            }
+            Term::IsFlat(c) => {
+                ctx.charge(1)?;
+                frames.push(UnaryFrame::IsFlat);
+                cur = c;
+            }
+            Term::FlatProof(c) => {
+                ctx.charge(1)?;
+                frames.push(UnaryFrame::FlatProof);
+                cur = c;
+            }
+            Term::Proj { expr, field } => {
+                ctx.charge(1)?;
+                frames.push(UnaryFrame::Proj(field));
+                cur = expr;
+            }
+            _ => break,
         }
     }
+    let mut acc = lower_term(cur, ctx)?;
+    for fr in frames.into_iter().rev() {
+        acc = match fr {
+            UnaryFrame::LazyVal => Term::lazy_val(acc),
+            UnaryFrame::Force => Term::force(acc),
+            UnaryFrame::LazyTy => Term::lazy_ty(acc),
+            UnaryFrame::BorrowTy => Term::borrow_ty(acc),
+            UnaryFrame::IsFlat => Term::is_flat(acc),
+            UnaryFrame::FlatProof => Term::flat_proof(acc),
+            UnaryFrame::Proj(f) => Term::proj(acc, f.to_string()),
+        };
+    }
+    Ok(acc)
+}
+
+#[inline(never)]
+fn lower_pi_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let mut frames = Vec::new();
+    let mut cur = term;
+    while let Term::Pi {
+        mult,
+        param_ty,
+        body_ty,
+    } = cur
+    {
+        if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) {
+            break;
+        }
+        ctx.charge(1)?;
+        frames.push((*mult, lower_term(param_ty, ctx)?));
+        cur = body_ty;
+    }
+    let mut acc = lower_term(cur, ctx)?;
+    for (mult, pty) in frames.into_iter().rev() {
+        acc = Term::pi(mult, pty, acc);
+    }
+    Ok(acc)
+}
+
+#[inline(never)]
+fn lower_lam_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let mut frames = Vec::new();
+    let mut cur = term;
+    while let Term::Lam {
+        mult,
+        param_ty,
+        body,
+    } = cur
+    {
+        if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) {
+            break;
+        }
+        ctx.charge(1)?;
+        frames.push((*mult, lower_term(param_ty, ctx)?));
+        cur = body;
+    }
+    let mut acc = lower_term(cur, ctx)?;
+    for (mult, pty) in frames.into_iter().rev() {
+        acc = Term::lam(mult, pty, acc);
+    }
+    Ok(acc)
+}
+
+#[inline(never)]
+fn lower_app_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    if let Some((dpath, mut raw_args)) = extract_data_app_spine(term, ctx.data_schemas) {
+        let mut l_args = Vec::with_capacity(raw_args.len());
+        for a in raw_args.drain(..) {
+            l_args.push(lower_term(&a, ctx)?);
+        }
+        return Ok(Term::DataTy {
+            name: dpath.to_dotted(),
+            args: l_args,
+        });
+    }
+    let mut args = Vec::new();
+    let mut cur = term;
+    while let Term::App { fun, arg } = cur {
+        if matches!(&**arg, Term::Global(g) if g.starts_with("@bundle:"))
+            || matches!(&**fun, Term::Global(g) if g.starts_with("@match:") || g.starts_with("@new:"))
+            || matches!(&**fun, Term::App { fun: inner, .. } if matches!(&**inner, Term::Global(g) if g.starts_with("@with:")))
+        {
+            break;
+        }
+        ctx.charge(1)?;
+        args.push(arg);
+        cur = fun;
+    }
+    let mut acc = lower_term(cur, ctx)?;
+    for a in args.into_iter().rev() {
+        let la = lower_term(a, ctx)?;
+        acc = Term::app(acc, la);
+    }
+    Ok(acc)
+}
+
+#[inline(never)]
+fn lower_pi_using(
+    param_ty: &Term,
+    body_ty: &Term,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    let Term::Global(g) = param_ty else {
+        unreachable!()
+    };
+    let tpath = SlotPath::from_dotted(g.strip_prefix("@using:").unwrap());
+    let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+        return Err(ObjError::InvalidTraitBundle {
+            slot: ctx.caller.clone(),
+            reason: format!("unknown trait '{}'", tpath.to_dotted()),
+        });
+    };
+    let expanded = expand_using_binder_body(body_ty, &tpath, &tinfo, ctx.traits, ctx.caller, 0)?;
+    let mut acc = lower_term(&expanded, ctx)?;
+    let mut mglobals = BTreeSet::new();
+    for m in tinfo.members.iter().rev() {
+        crate::infer::collect_term_globals(&m.contract, &mut mglobals);
+        acc = Term::pi(m.usage, m.contract.clone(), acc);
+    }
+    for mg in mglobals {
+        let mgsp = SlotPath::from_dotted(&mg);
+        if ctx.known_slots.contains(&mgsp) {
+            ctx.bundle_deps.push(mgsp);
+        }
+    }
+    Ok(acc)
+}
+
+#[inline(never)]
+fn lower_lam_using(param_ty: &Term, body: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let Term::Global(g) = param_ty else {
+        unreachable!()
+    };
+    let tpath = SlotPath::from_dotted(g.strip_prefix("@using:").unwrap());
+    let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+        return Err(ObjError::InvalidTraitBundle {
+            slot: ctx.caller.clone(),
+            reason: format!("unknown trait '{}'", tpath.to_dotted()),
+        });
+    };
+    let expanded = expand_using_binder_body(body, &tpath, &tinfo, ctx.traits, ctx.caller, 0)?;
+    let mut acc = lower_term(&expanded, ctx)?;
+    let mut mglobals = BTreeSet::new();
+    for m in tinfo.members.iter().rev() {
+        crate::infer::collect_term_globals(&m.contract, &mut mglobals);
+        acc = Term::lam(m.usage, m.contract.clone(), acc);
+    }
+    for mg in mglobals {
+        let mgsp = SlotPath::from_dotted(&mg);
+        if ctx.known_slots.contains(&mgsp) {
+            ctx.bundle_deps.push(mgsp);
+        }
+    }
+    Ok(acc)
+}
+
+#[inline(never)]
+fn lower_bundle(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let Term::Global(g) = arg else { unreachable!() };
+    let (t_sym, i_sym) = g
+        .strip_prefix("@bundle:")
+        .unwrap()
+        .split_once('|')
+        .ok_or_else(|| ObjError::InvalidTraitBundle {
+            slot: ctx.caller.clone(),
+            reason: format!("malformed bundle sentinel '{g}'"),
+        })?;
+    let tpath = SlotPath::from_dotted(t_sym);
+    let ipath = SlotPath::from_dotted(i_sym);
+    let Some(tinfo) = ctx.traits.get(&tpath).cloned() else {
+        return Err(ObjError::InvalidTraitBundle {
+            slot: ctx.caller.clone(),
+            reason: format!("unknown trait '{}'", tpath.to_dotted()),
+        });
+    };
+    let mut acc = lower_term(fun, ctx)?;
+    for m in &tinfo.members {
+        // Enforce BOTH forbid (`None`) AND subtree virtualization/remap (`Some(target)`) rules
+        // from enclosing `EdgeMap.refs()` on every synthesized bundle member (`R7-S2-02`, `R8-S2-03`).
+        let mut mpath = ipath.join(&SlotPath::single(&m.name));
+        for (g_mapped, g_orig, g_target_pfx, g_refs) in ctx.bundle_guards {
+            if *g_mapped == ipath {
+                let orig_member = g_orig.join(&SlotPath::single(&m.name));
+                match g_refs.apply_leaf(&orig_member) {
+                    Err(f) => {
+                        return Err(ObjError::ForbiddenPath {
+                            path: f.path,
+                            matched_prefix: f.matched_prefix,
+                            role: "bundle-member",
+                        });
+                    }
+                    Ok(remapped) => {
+                        mpath = if g_target_pfx.is_empty() {
+                            remapped
+                        } else {
+                            g_target_pfx.join(&remapped)
+                        };
+                    }
+                }
+            }
+        }
+        if !ctx.known_slots.contains(&mpath) {
+            return Err(ObjError::InvalidTraitBundle {
+                slot: ctx.caller.clone(),
+                reason: format!(
+                    "instance '{}' is missing member '{}' required by trait '{}'",
+                    ipath.to_dotted(),
+                    m.name,
+                    tpath.to_dotted()
+                ),
+            });
+        }
+        ctx.bundle_deps.push(mpath.clone());
+        let lowered_member = lower_term(&Term::Global(mpath.to_dotted()), ctx)?;
+        acc = Term::app(acc, lowered_member);
+    }
+    Ok(acc)
+}
+
+#[inline(never)]
+fn lower_match_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let Term::Global(g) = fun else { unreachable!() };
+    let dpath = SlotPath::from_dotted(g.strip_prefix("@match:").unwrap());
+    let Term::RecordVal(entries) = arg else {
+        return Err(ObjError::NotADataSchema(dpath));
+    };
+    let (is_opaque, ctor_map): (bool, BTreeMap<String, (usize, usize)>) =
+        if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
+            (
+                dinfo.is_opaque,
+                dinfo
+                    .ctor_index
+                    .iter()
+                    .map(|(n, &idx)| (n.clone(), (idx, dinfo.ctors[idx].fields.len())))
+                    .collect(),
+            )
+        } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
+            && sinfo.is_nominal()
+        {
+            let mut m = BTreeMap::new();
+            m.insert("Mk".to_string(), (0, sinfo.fields.len()));
+            (sinfo.is_opaque, m)
+        } else {
+            return Err(ObjError::NotADataSchema(dpath));
+        };
+    check_opaque_access(ctx.caller, &dpath, is_opaque, ctx.impl_deps)?;
+    let mut scrut: Option<Term> = None;
+    let mut motive: Option<Term> = None;
+    let mut arms: Vec<MatchArm> = Vec::new();
+    for (k, v) in entries {
+        if k == "__scrut__" {
+            scrut = Some(lower_term(v, ctx)?);
+        } else if k == "__motive__" {
+            motive = Some(lower_term(v, ctx)?);
+        } else if let Some(cname) = k.strip_prefix("arm:") {
+            let Some(&(cidx, arity)) = ctor_map.get(cname) else {
+                return Err(ObjError::UnknownCtor {
+                    data: dpath.clone(),
+                    ctor: cname.to_string(),
+                });
+            };
+            let body_raw = peel_arm_lambdas(v, arity)?;
+            let body = lower_term(&body_raw, ctx)?;
+            arms.push(MatchArm {
+                ctor_idx: cidx,
+                field_count: arity,
+                body,
+            });
+        }
+    }
+    arms.sort_by_key(|a| a.ctor_idx);
+    Ok(Term::Match {
+        scrutinee: Box::new(scrut.ok_or_else(|| ObjError::NotADataSchema(dpath.clone()))?),
+        ret_ty: Box::new(motive.ok_or(ObjError::NotADataSchema(dpath))?),
+        arms,
+    })
+}
+
+#[inline(never)]
+fn lower_new_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let Term::Global(g) = fun else { unreachable!() };
+    let spath = SlotPath::from_dotted(g.strip_prefix("@new:").unwrap());
+    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+        return Err(ObjError::NotAStructSchema(spath));
+    };
+    check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
+    let Term::RecordVal(raw_fields) = arg else {
+        return Err(ObjError::NotAStructSchema(spath));
+    };
+    let mut provided: BTreeMap<String, Term> = BTreeMap::new();
+    for (fname, fval) in raw_fields {
+        if !sinfo.field_set.contains(fname) {
+            return Err(ObjError::UnknownField {
+                schema: spath.clone(),
+                field: fname.clone(),
+            });
+        }
+        provided.insert(fname.clone(), lower_term(fval, ctx)?);
+    }
+    let mut ordered = Vec::with_capacity(sinfo.fields.len());
+    for (fname, _) in &sinfo.fields {
+        let val = provided
+            .remove(fname)
+            .ok_or_else(|| ObjError::UnknownField {
+                schema: spath.clone(),
+                field: format!("missing required field '{fname}'"),
+            })?;
+        ordered.push((fname.clone(), val));
+    }
+    if sinfo.is_nominal() {
+        Ok(Term::Ctor {
+            data_name: spath.to_dotted(),
+            ctor_idx: 0,
+            type_args: Vec::new(),
+            fields: ordered.into_iter().map(|(_, v)| v).collect(),
+        })
+    } else {
+        Ok(Term::RecordVal(ordered))
+    }
+}
+
+#[inline(never)]
+fn lower_with_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let Term::App {
+        fun: inner,
+        arg: scrut_raw,
+    } = fun
+    else {
+        unreachable!()
+    };
+    let Term::Global(g) = &**inner else {
+        unreachable!()
+    };
+    let spath = SlotPath::from_dotted(g.strip_prefix("@with:").unwrap());
+    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+        return Err(ObjError::NotAStructSchema(spath));
+    };
+    check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
+    let Term::RecordVal(raw_updates) = arg else {
+        return Err(ObjError::NotAStructSchema(spath));
+    };
+    let mut updates: BTreeMap<String, Term> = BTreeMap::new();
+    for (fname, fval) in raw_updates {
+        if !sinfo.field_set.contains(fname) {
+            return Err(ObjError::UnknownField {
+                schema: spath.clone(),
+                field: fname.clone(),
+            });
+        }
+        let lowered_val = lower_term(fval, ctx)?;
+        updates.insert(fname.clone(), lowered_val);
+    }
+    let scrut = lower_term(scrut_raw, ctx)?;
+    if sinfo.is_nominal() {
+        let m = sinfo.fields.len();
+        let mut ctor_fields = Vec::with_capacity(m);
+        for (i, (fname, _)) in sinfo.fields.iter().enumerate() {
+            if let Some(uval) = updates.get(fname) {
+                ctor_fields.push(shift_vars(uval, m, 0));
+            } else {
+                ctor_fields.push(Term::Var(m - 1 - i));
+            }
+        }
+        return Ok(Term::Match {
+            scrutinee: Box::new(scrut),
+            ret_ty: Box::new(Term::DataTy {
+                name: spath.to_dotted(),
+                args: Vec::new(),
+            }),
+            arms: vec![MatchArm {
+                ctor_idx: 0,
+                field_count: m,
+                body: Term::Ctor {
+                    data_name: spath.to_dotted(),
+                    ctor_idx: 0,
+                    type_args: Vec::new(),
+                    fields: ctor_fields,
+                },
+            }],
+        });
+    }
+    let mut out_fields = Vec::with_capacity(sinfo.fields.len());
+    for (fname, _) in &sinfo.fields {
+        if let Some(uval) = updates.get(fname) {
+            out_fields.push((fname.clone(), shift_vars(uval, 1, 0)));
+        } else {
+            out_fields.push((
+                fname.clone(),
+                Term::Proj {
+                    expr: Box::new(Term::Var(0)),
+                    field: fname.clone(),
+                },
+            ));
+        }
+    }
+    let struct_cost = ctx
+        .struct_node_counts
+        .get(&spath)
+        .copied()
+        .unwrap_or(sinfo.fields.len());
+    ctx.charge(struct_cost)?;
+    Ok(Term::let_in(
+        Usage::Many,
+        Term::RecordTy(sinfo.fields.clone()),
+        scrut,
+        Term::RecordVal(out_fields),
+    ))
+}
+
+#[inline(never)]
+fn lower_ctor(
+    data_name: &str,
+    ctor_idx: usize,
+    type_args: &[Term],
+    fields: &[Term],
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    let mut l_ta = Vec::with_capacity(type_args.len());
+    for a in type_args {
+        l_ta.push(lower_term(a, ctx)?);
+    }
+    let mut l_fields = Vec::with_capacity(fields.len());
+    for f in fields {
+        l_fields.push(lower_term(f, ctx)?);
+    }
+    if let Some((dpart, cname)) = data_name.split_once("::") {
+        let dpath = SlotPath::from_dotted(dpart);
+        if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
+            check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
+            let Some(&resolved_idx) = dinfo.ctor_index.get(cname) else {
+                return Err(ObjError::UnknownCtor {
+                    data: dpath,
+                    ctor: cname.to_string(),
+                });
+            };
+            Ok(Term::Ctor {
+                data_name: dpath.to_dotted(),
+                ctor_idx: resolved_idx,
+                type_args: l_ta,
+                fields: l_fields,
+            })
+        } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
+            && sinfo.is_nominal()
+            && cname == "Mk"
+        {
+            check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
+            Ok(Term::Ctor {
+                data_name: dpath.to_dotted(),
+                ctor_idx: 0,
+                type_args: l_ta,
+                fields: l_fields,
+            })
+        } else {
+            Err(ObjError::NotADataSchema(dpath))
+        }
+    } else {
+        let dpath = SlotPath::from_dotted(data_name);
+        if let Some(dinfo) = ctx.data_schemas.get(&dpath) {
+            check_opaque_access(ctx.caller, &dpath, dinfo.is_opaque, ctx.impl_deps)?;
+        } else if let Some(sinfo) = ctx.struct_schemas.get(&dpath)
+            && sinfo.is_nominal()
+        {
+            check_opaque_access(ctx.caller, &dpath, sinfo.is_opaque, ctx.impl_deps)?;
+        }
+        Ok(Term::Ctor {
+            data_name: data_name.to_string(),
+            ctor_idx,
+            type_args: l_ta,
+            fields: l_fields,
+        })
+    }
+}
+
+#[inline(never)]
+fn lower_global(name: &str, term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    if name.starts_with("@bundle:")
+        || name.starts_with("@using:")
+        || name.starts_with("@bundle-var:")
+        || name.starts_with("@match:")
+        || name.starts_with("@with:")
+        || name.starts_with("@new:")
+    {
+        return Err(ObjError::InvalidTraitBundle {
+            slot: ctx.caller.clone(),
+            reason: format!(
+                "unconsumed lowering sentinel '{name}' used outside valid application position"
+            ),
+        });
+    }
+    if !name.starts_with('@') && !name.starts_with('^') {
+        let sp = SlotPath::from_dotted(name);
+        if ctx.data_schemas.contains_key(&sp) {
+            return Ok(Term::DataTy {
+                name: sp.to_dotted(),
+                args: Vec::new(),
+            });
+        }
+        if let Some(sinfo) = ctx.struct_schemas.get(&sp) {
+            if sinfo.is_nominal() {
+                return Ok(Term::DataTy {
+                    name: sp.to_dotted(),
+                    args: Vec::new(),
+                });
+            }
+            let struct_cost = ctx
+                .struct_node_counts
+                .get(&sp)
+                .copied()
+                .unwrap_or(sinfo.fields.len());
+            ctx.charge(struct_cost)?;
+            return Ok(Term::RecordTy(sinfo.fields.clone()));
+        }
+    }
+    Ok(term.clone())
+}
+
+#[inline(never)]
+fn lower_record_val(fields: &[(String, Term)], ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let mut out = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        if !crate::path::is_valid_slot_segment(k) {
+            return Err(ObjError::UnknownField {
+                schema: ctx.caller.clone(),
+                field: k.clone(),
+            });
+        }
+        out.push((k.clone(), lower_term(v, ctx)?));
+    }
+    Ok(Term::RecordVal(out))
+}
+
+#[inline(never)]
+fn lower_compound(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    // Dispatch each compound variant to a tiny `#[inline(never)]` leaf helper so debug stack
+    // frames stay `<= 1.5 KiB/level` even for 256-deep wire `If`/`Pair`/`Borrow` trees (`R8-S2-04`)!
+    match term {
+        Term::Sigma {
+            fst_mult,
+            fst_ty,
+            snd_ty,
+        } => lower_c_sigma(*fst_mult, fst_ty, snd_ty, ctx),
+        Term::Pair {
+            fst_mult,
+            fst,
+            snd,
+            sigma_ty,
+        } => lower_c_pair(*fst_mult, fst, snd, sigma_ty, ctx),
+        Term::LetPair { pair, body } => lower_c_let_pair(pair, body, ctx),
+        Term::If {
+            cond,
+            then_br,
+            else_br,
+        } => lower_c_if(cond, then_br, else_br, ctx),
+        Term::PrimOp { op, args } => lower_c_primop(*op, args, ctx),
+        Term::Eq { ty, lhs, rhs } => lower_c_eq(ty, lhs, rhs, ctx),
+        Term::Refl { ty, val } => lower_c_refl(ty, val, ctx),
+        Term::RecordTy(fs) => lower_c_record_ty(fs, ctx),
+        Term::ArrayTy { len, elem_ty } => lower_c_array_ty(len, elem_ty, ctx),
+        Term::DataTy { name, args } => lower_c_data_ty(name, args, ctx),
+        Term::Match {
+            scrutinee,
+            ret_ty,
+            arms,
+        } => lower_c_match(scrutinee, ret_ty, arms, ctx),
+        Term::Rec {
+            mult,
+            arg_ty,
+            ret_ty,
+            body,
+        } => lower_c_rec(*mult, arg_ty, ret_ty, body, ctx),
+        Term::Borrow { target, obs, cont } => lower_c_borrow(target, obs, cont, ctx),
+        Term::TryAlt { primary, fallback } => lower_c_try_alt(primary, fallback, ctx),
+        _ => Ok(term.clone()),
+    }
+}
+
+#[inline(never)]
+fn lower_c_sigma(
+    fst_mult: Usage,
+    fst_ty: &Term,
+    snd_ty: &Term,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    Ok(Term::sigma(
+        fst_mult,
+        lower_term(fst_ty, ctx)?,
+        lower_term(snd_ty, ctx)?,
+    ))
+}
+
+#[inline(never)]
+fn lower_c_pair(
+    fst_mult: Usage,
+    fst: &Term,
+    snd: &Term,
+    sigma_ty: &Term,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    Ok(Term::pair(
+        fst_mult,
+        lower_term(fst, ctx)?,
+        lower_term(snd, ctx)?,
+        lower_term(sigma_ty, ctx)?,
+    ))
+}
+
+#[inline(never)]
+fn lower_c_let_pair(pair: &Term, body: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    Ok(Term::let_pair(
+        lower_term(pair, ctx)?,
+        lower_term(body, ctx)?,
+    ))
+}
+
+#[inline(never)]
+fn lower_c_if(
+    cond: &Term,
+    then_br: &Term,
+    else_br: &Term,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    Ok(Term::If {
+        cond: Box::new(lower_term(cond, ctx)?),
+        then_br: Box::new(lower_term(then_br, ctx)?),
+        else_br: Box::new(lower_term(else_br, ctx)?),
+    })
+}
+
+#[inline(never)]
+fn lower_c_primop(
+    op: glam_kernel::PrimOp,
+    args: &[Term],
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(lower_term(a, ctx)?);
+    }
+    Ok(Term::prim(op, out))
+}
+
+#[inline(never)]
+fn lower_c_eq(ty: &Term, lhs: &Term, rhs: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    Ok(Term::eq(
+        lower_term(ty, ctx)?,
+        lower_term(lhs, ctx)?,
+        lower_term(rhs, ctx)?,
+    ))
+}
+
+#[inline(never)]
+fn lower_c_refl(ty: &Term, val: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    Ok(Term::refl(lower_term(ty, ctx)?, lower_term(val, ctx)?))
+}
+
+#[inline(never)]
+fn lower_c_record_ty(fs: &[(String, Term)], ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let mut out = Vec::with_capacity(fs.len());
+    for (k, v) in fs {
+        out.push((k.clone(), lower_term(v, ctx)?));
+    }
+    Ok(Term::RecordTy(out))
+}
+
+#[inline(never)]
+fn lower_c_array_ty(len: &Term, elem_ty: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    Ok(Term::array_ty(
+        lower_term(len, ctx)?,
+        lower_term(elem_ty, ctx)?,
+    ))
+}
+
+#[inline(never)]
+fn lower_c_data_ty(name: &str, args: &[Term], ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        out.push(lower_term(a, ctx)?);
+    }
+    Ok(Term::DataTy {
+        name: name.to_string(),
+        args: out,
+    })
+}
+
+#[inline(never)]
+fn lower_c_match(
+    scrutinee: &Term,
+    ret_ty: &Term,
+    arms: &[MatchArm],
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    let s = lower_term(scrutinee, ctx)?;
+    let r = lower_term(ret_ty, ctx)?;
+    let mut la = Vec::with_capacity(arms.len());
+    for a in arms {
+        la.push(MatchArm {
+            ctor_idx: a.ctor_idx,
+            field_count: a.field_count,
+            body: lower_term(&a.body, ctx)?,
+        });
+    }
+    Ok(Term::Match {
+        scrutinee: Box::new(s),
+        ret_ty: Box::new(r),
+        arms: la,
+    })
+}
+
+#[inline(never)]
+fn lower_c_rec(
+    mult: Usage,
+    arg_ty: &Term,
+    ret_ty: &Term,
+    body: &Term,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    Ok(Term::Rec {
+        mult,
+        arg_ty: Box::new(lower_term(arg_ty, ctx)?),
+        ret_ty: Box::new(lower_term(ret_ty, ctx)?),
+        body: Box::new(lower_term(body, ctx)?),
+    })
+}
+
+#[inline(never)]
+fn lower_c_borrow(
+    target: &Term,
+    obs: &Term,
+    cont: &Term,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    Ok(Term::borrow(
+        lower_term(target, ctx)?,
+        lower_term(obs, ctx)?,
+        lower_term(cont, ctx)?,
+    ))
+}
+
+#[inline(never)]
+fn lower_c_try_alt(
+    primary: &Term,
+    fallback: &Term,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<Term, ObjError> {
+    Ok(Term::try_alt(
+        lower_term(primary, ctx)?,
+        lower_term(fallback, ctx)?,
+    ))
 }
 
 fn extract_data_app_spine(
@@ -5946,154 +6821,182 @@ fn compute_layer_and_impl_hashes(
     terms: &BTreeMap<SlotPath, PendingTermSlot>,
     iface_hashes: &BTreeMap<SlotPath, InterfaceHash>,
 ) -> Result<(LayerMap, BTreeMap<SlotPath, ImplHash>), ObjError> {
+    enum HashFrame<'a> {
+        Enter(&'a SlotPath),
+        Exit(&'a SlotPath),
+    }
+
     let mut impl_out: BTreeMap<SlotPath, ImplHash> = BTreeMap::new();
     let mut layer_out: LayerMap = BTreeMap::new();
     let mut visiting: BTreeSet<SlotPath> = BTreeSet::new();
+    let mut stack: Vec<HashFrame<'_>> = Vec::new();
 
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
-        path: &SlotPath,
-        terms: &BTreeMap<SlotPath, PendingTermSlot>,
-        iface_hashes: &BTreeMap<SlotPath, InterfaceHash>,
-        impl_out: &mut BTreeMap<SlotPath, ImplHash>,
-        layer_out: &mut LayerMap,
-        visiting: &mut BTreeSet<SlotPath>,
-    ) -> Result<ImplHash, ObjError> {
-        if let Some(&h) = impl_out.get(path) {
-            return Ok(h);
+    // Iterative post-order DFS over the slot dependency DAG (`O(1)` Rust stack even for
+    // 10,000+ chained slots, `R8-S2-04`) while preserving exact cycle & missing-dep errors!
+    for root_p in terms.keys() {
+        if impl_out.contains_key(root_p) {
+            continue;
         }
-        if !visiting.insert(path.clone()) {
-            return Err(ObjError::SlotDependencyCycle(path.clone()));
-        }
-
-        let slot = &terms[path];
-        let mut built_layers = Vec::with_capacity(slot.layers.len());
-        let mut prev_iface: Option<InterfaceHash> = None;
-        let mut prev_impl: Option<ImplHash> = None;
-
-        for layer in &slot.layers {
-            let layer_iface = hash_interface(&layer.contract);
-            let mut h = ImplHash::hasher();
-            h.write_digest(layer_iface.digest());
-            layer.term.encode(&mut h);
-            h.write_bool(layer.uses_prior);
-            // Always bind `path` and `prev_iface` whenever `uses_prior` is true (even if a Rust
-            // API caller omitted `ReadDep::Prior*`), closing cross-slot FactHash collisions (`R3-S2-12`).
-            if layer.uses_prior {
-                let Some(pih) = prev_iface else {
-                    return Err(ObjError::PriorUndefined(path.clone()));
-                };
-                path.encode(&mut h);
-                h.write_digest(pih.digest());
-            }
-
-            let mut sorted_deps = layer.deps.clone();
-            sorted_deps.sort();
-            sorted_deps.dedup();
-            h.write_usize(sorted_deps.len());
-
-            for dep in &sorted_deps {
-                match dep {
-                    ReadDep::Interface { path: dp, .. } => {
-                        let dep_ih = iface_hashes.get(dp).copied().ok_or_else(|| {
-                            ObjError::MissingDependency {
-                                from: path.clone(),
-                                missing: dp.clone(),
+        stack.push(HashFrame::Enter(root_p));
+        while let Some(frame) = stack.pop() {
+            match frame {
+                HashFrame::Enter(path) => {
+                    if impl_out.contains_key(path) {
+                        continue;
+                    }
+                    if !visiting.insert(path.clone()) {
+                        return Err(ObjError::SlotDependencyCycle(path.clone()));
+                    }
+                    stack.push(HashFrame::Exit(path));
+                    let slot = &terms[path];
+                    let mut child_deps: Vec<&SlotPath> = Vec::new();
+                    for layer in &slot.layers {
+                        let mut sorted_deps = layer.deps.clone();
+                        sorted_deps.sort();
+                        sorted_deps.dedup();
+                        for dep in &sorted_deps {
+                            match dep {
+                                ReadDep::Interface { path: dp, .. }
+                                | ReadDep::Impl { path: dp, .. } => {
+                                    if !iface_hashes.contains_key(dp) && !impl_out.contains_key(dp)
+                                    {
+                                        return Err(ObjError::MissingDependency {
+                                            from: path.clone(),
+                                            missing: dp.clone(),
+                                        });
+                                    }
+                                    if let Some((key_ref, _)) = terms.get_key_value(dp) {
+                                        if visiting.contains(key_ref) {
+                                            return Err(ObjError::SlotDependencyCycle(
+                                                key_ref.clone(),
+                                            ));
+                                        }
+                                        if !impl_out.contains_key(key_ref) {
+                                            child_deps.push(key_ref);
+                                        }
+                                    }
+                                }
+                                ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => {}
                             }
-                        })?;
-                        // Reject cycles across `ReadDep::Interface` among concrete `Term` slots
-                        // so unguarded self/mutual recursion cannot fabricate QTT proofs or bypass
-                        // `Term::Rec` totality (`R4-S2-01`) — while still hashing ONLY `dep_ih`!
-                        if terms.contains_key(dp) && !impl_out.contains_key(dp) {
-                            visit(dp, terms, iface_hashes, impl_out, layer_out, visiting)?;
                         }
-                        h.write_u8(0);
-                        dp.encode(&mut h);
-                        h.write_digest(dep_ih.digest());
                     }
-                    ReadDep::Impl { path: dp, .. } => {
-                        let dep_mh = if let Some(&cached) = impl_out.get(dp) {
-                            cached
-                        } else if terms.contains_key(dp) {
-                            visit(dp, terms, iface_hashes, impl_out, layer_out, visiting)?
-                        } else if let Some(&ih) = iface_hashes.get(dp) {
-                            ImplHash::from_digest(ih.digest())
-                        } else {
-                            return Err(ObjError::MissingDependency {
-                                from: path.clone(),
-                                missing: dp.clone(),
-                            });
-                        };
-                        h.write_u8(1);
-                        dp.encode(&mut h);
-                        h.write_digest(dep_mh.digest());
+                    for dp in child_deps.into_iter().rev() {
+                        stack.push(HashFrame::Enter(dp));
                     }
-                    ReadDep::PriorInterface { path: dp, .. } => {
-                        if dp != path {
-                            return Err(ObjError::PriorUndefined(dp.clone()));
+                }
+                HashFrame::Exit(path) => {
+                    visiting.remove(path);
+                    if impl_out.contains_key(path) {
+                        continue;
+                    }
+                    let slot = &terms[path];
+                    let mut built_layers = Vec::with_capacity(slot.layers.len());
+                    let mut prev_iface: Option<InterfaceHash> = None;
+                    let mut prev_impl: Option<ImplHash> = None;
+
+                    for layer in &slot.layers {
+                        let layer_iface = hash_interface(&layer.contract);
+                        let mut h = ImplHash::hasher();
+                        h.write_digest(layer_iface.digest());
+                        layer.term.encode(&mut h);
+                        h.write_bool(layer.uses_prior);
+                        if layer.uses_prior {
+                            let Some(pih) = prev_iface else {
+                                return Err(ObjError::PriorUndefined(path.clone()));
+                            };
+                            path.encode(&mut h);
+                            h.write_digest(pih.digest());
                         }
-                        let Some(pih) = prev_iface else {
-                            return Err(ObjError::PriorUndefined(dp.clone()));
-                        };
-                        h.write_u8(2);
-                        dp.encode(&mut h);
-                        h.write_digest(pih.digest());
-                    }
-                    ReadDep::PriorImpl { path: dp, .. } => {
-                        if dp != path {
-                            return Err(ObjError::PriorUndefined(dp.clone()));
+
+                        let mut sorted_deps = layer.deps.clone();
+                        sorted_deps.sort();
+                        sorted_deps.dedup();
+                        h.write_usize(sorted_deps.len());
+
+                        for dep in &sorted_deps {
+                            match dep {
+                                ReadDep::Interface { path: dp, .. } => {
+                                    let dep_ih =
+                                        iface_hashes.get(dp).copied().ok_or_else(|| {
+                                            ObjError::MissingDependency {
+                                                from: path.clone(),
+                                                missing: dp.clone(),
+                                            }
+                                        })?;
+                                    h.write_u8(0);
+                                    dp.encode(&mut h);
+                                    h.write_digest(dep_ih.digest());
+                                }
+                                ReadDep::Impl { path: dp, .. } => {
+                                    let dep_mh = if let Some(&cached) = impl_out.get(dp) {
+                                        cached
+                                    } else if let Some(&ih) = iface_hashes.get(dp) {
+                                        ImplHash::from_digest(ih.digest())
+                                    } else {
+                                        return Err(ObjError::MissingDependency {
+                                            from: path.clone(),
+                                            missing: dp.clone(),
+                                        });
+                                    };
+                                    h.write_u8(1);
+                                    dp.encode(&mut h);
+                                    h.write_digest(dep_mh.digest());
+                                }
+                                ReadDep::PriorInterface { path: dp, .. } => {
+                                    if dp != path {
+                                        return Err(ObjError::PriorUndefined(dp.clone()));
+                                    }
+                                    let Some(pih) = prev_iface else {
+                                        return Err(ObjError::PriorUndefined(dp.clone()));
+                                    };
+                                    h.write_u8(2);
+                                    dp.encode(&mut h);
+                                    h.write_digest(pih.digest());
+                                }
+                                ReadDep::PriorImpl { path: dp, .. } => {
+                                    if dp != path {
+                                        return Err(ObjError::PriorUndefined(dp.clone()));
+                                    }
+                                    let Some(pmh) = prev_impl else {
+                                        return Err(ObjError::PriorUndefined(dp.clone()));
+                                    };
+                                    h.write_u8(3);
+                                    dp.encode(&mut h);
+                                    h.write_digest(pmh.digest());
+                                }
+                            }
                         }
-                        let Some(pmh) = prev_impl else {
-                            return Err(ObjError::PriorUndefined(dp.clone()));
+
+                        let layer_impl = ImplHash::from_digest(h.finish());
+                        let cum_impl = match prev_impl {
+                            None => layer_impl,
+                            Some(prev_c) => {
+                                let mut ch = ImplHash::hasher();
+                                ch.write_u8(0xff);
+                                ch.write_digest(prev_c.digest());
+                                ch.write_digest(layer_impl.digest());
+                                ImplHash::from_digest(ch.finish())
+                            }
                         };
-                        h.write_u8(3);
-                        dp.encode(&mut h);
-                        h.write_digest(pmh.digest());
+                        built_layers.push(SlotLayer {
+                            source_spec: layer.source_spec.clone(),
+                            contract: layer.contract.clone(),
+                            term: layer.term.clone(),
+                            deps: sorted_deps,
+                            uses_prior: layer.uses_prior,
+                            interface_hash: layer_iface,
+                            impl_hash: layer_impl,
+                        });
+                        prev_iface = Some(layer_iface);
+                        prev_impl = Some(cum_impl);
                     }
+
+                    let final_impl = prev_impl.expect("at least one layer");
+                    layer_out.insert(path.clone(), built_layers);
+                    impl_out.insert(path.clone(), final_impl);
                 }
             }
-
-            let layer_impl = ImplHash::from_digest(h.finish());
-            let cum_impl = match prev_impl {
-                None => layer_impl,
-                Some(prev_c) => {
-                    let mut ch = ImplHash::hasher();
-                    ch.write_u8(0xff);
-                    ch.write_digest(prev_c.digest());
-                    ch.write_digest(layer_impl.digest());
-                    ImplHash::from_digest(ch.finish())
-                }
-            };
-            built_layers.push(SlotLayer {
-                source_spec: layer.source_spec.clone(),
-                contract: layer.contract.clone(),
-                term: layer.term.clone(),
-                deps: sorted_deps,
-                uses_prior: layer.uses_prior,
-                interface_hash: layer_iface,
-                impl_hash: layer_impl,
-            });
-            prev_iface = Some(layer_iface);
-            prev_impl = Some(cum_impl);
         }
-
-        visiting.remove(path);
-        let final_impl = prev_impl.expect("at least one layer");
-        layer_out.insert(path.clone(), built_layers);
-        impl_out.insert(path.clone(), final_impl);
-        Ok(final_impl)
-    }
-
-    let keys: Vec<SlotPath> = terms.keys().cloned().collect();
-    for p in keys {
-        visit(
-            &p,
-            terms,
-            iface_hashes,
-            &mut impl_out,
-            &mut layer_out,
-            &mut visiting,
-        )?;
     }
 
     Ok((layer_out, impl_out))

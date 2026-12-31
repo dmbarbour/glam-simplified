@@ -742,93 +742,248 @@ fn verify_match_opacity_with_locals(
         }
         Ok(None)
     }
-    fn walk(
-        obj: &ResolvedObject,
-        caller: &SlotPath,
-        env: &Env,
+    struct OpacityCtx<'a> {
+        obj: &'a ResolvedObject,
+        caller: &'a SlotPath,
+        env: &'a Env,
+        impl_deps: &'a BTreeSet<SlotPath>,
+    }
+
+    #[inline(never)]
+    fn walk_match(
+        ctx: &OpacityCtx<'_>,
         locals: &mut Vec<(Usage, Term)>,
-        term: &Term,
-        impl_deps: &BTreeSet<SlotPath>,
+        scrutinee: &Term,
+        ret_ty: &Term,
+        arms: &[glam_kernel::MatchArm],
     ) -> Result<(), ObjError> {
+        walk(ctx, locals, scrutinee)?;
+        walk(ctx, locals, ret_ty)?;
+        // Fail closed: a well-typed `Term::Match` must always infer an inductive scrutinee (`R4-S2-03`).
+        let sty = infer_with_locals(ctx.env, locals, scrutinee).map_err(|err| {
+            ObjError::KernelCheckFailed {
+                slot: ctx.caller.clone(),
+                err,
+            }
+        })?;
+        let (is_b, name, args) = unwrap_data_ty(ctx.env, sty.clone())
+            .map_err(|err| ObjError::KernelCheckFailed {
+                slot: ctx.caller.clone(),
+                err,
+            })?
+            .ok_or_else(|| ObjError::KernelCheckFailed {
+                slot: ctx.caller.clone(),
+                err: glam_kernel::KernelError::ExpectedInductive(Box::new(sty)),
+            })?;
+        let dpath = SlotPath::from_dotted(&name);
+        let is_opaque = matches!(
+            ctx.obj.slots.get(&dpath),
+            Some(
+                ResolvedSlot::DataDecl {
+                    is_opaque: true,
+                    ..
+                } | ResolvedSlot::StructDecl {
+                    is_opaque: true,
+                    ..
+                }
+            )
+        );
+        if is_opaque && !ctx.caller.starts_with(&dpath) && !ctx.impl_deps.contains(&dpath) {
+            return Err(ObjError::OpaqueTypeViolation {
+                slot: ctx.caller.clone(),
+                opaque_type: dpath,
+            });
+        }
+        for arm in arms {
+            let n0 = locals.len();
+            let decl = ctx
+                .env
+                .get_inductive(&name)
+                .ok_or_else(|| ObjError::KernelCheckFailed {
+                    slot: ctx.caller.clone(),
+                    err: glam_kernel::KernelError::UnknownInductive(name.clone()),
+                })?;
+            let c = decl
+                .ctors
+                .get(arm.ctor_idx)
+                .ok_or_else(|| ObjError::KernelCheckFailed {
+                    slot: ctx.caller.clone(),
+                    err: glam_kernel::KernelError::UnknownCtor(name.clone(), arm.ctor_idx),
+                })?;
+            for (fi, (fm, ft)) in c.fields.iter().enumerate() {
+                let inst = subst_params(ft, &args).shift(fi as isize, 0);
+                let (u, ty) = if is_b && *fm != Usage::Zero {
+                    let bt = if is_copyable_type(ctx.env, &inst) {
+                        inst
+                    } else {
+                        Term::borrow_ty(inst)
+                    };
+                    (Usage::Many, bt)
+                } else {
+                    (*fm, inst)
+                };
+                locals.push((u, ty));
+            }
+            let res = walk(ctx, locals, &arm.body);
+            locals.truncate(n0);
+            res?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn walk_let_pair(
+        ctx: &OpacityCtx<'_>,
+        locals: &mut Vec<(Usage, Term)>,
+        pair: &Term,
+        body: &Term,
+    ) -> Result<(), ObjError> {
+        walk(ctx, locals, pair)?;
+        let (fm, ft, st) = if term_has_match(body) {
+            let pt = infer_with_locals(ctx.env, locals, pair).map_err(|err| {
+                ObjError::KernelCheckFailed {
+                    slot: ctx.caller.clone(),
+                    err,
+                }
+            })?;
+            let w = whnf(ctx.env, &pt, OPACITY_WHNF_FUEL).map_err(|err| {
+                ObjError::KernelCheckFailed {
+                    slot: ctx.caller.clone(),
+                    err,
+                }
+            })?;
+            let Term::Sigma {
+                fst_mult,
+                fst_ty,
+                snd_ty,
+            } = &w
+            else {
+                return Err(ObjError::KernelCheckFailed {
+                    slot: ctx.caller.clone(),
+                    err: glam_kernel::KernelError::ExpectedSigma(Box::new(w)),
+                });
+            };
+            (*fst_mult, (**fst_ty).clone(), (**snd_ty).clone())
+        } else {
+            (Usage::Many, Term::UnitTy, Term::UnitTy)
+        };
+        locals.push((fm, ft));
+        locals.push((Usage::Many, st));
+        let res = walk(ctx, locals, body);
+        locals.pop();
+        locals.pop();
+        res
+    }
+
+    #[inline(never)]
+    fn walk_rec(
+        ctx: &OpacityCtx<'_>,
+        locals: &mut Vec<(Usage, Term)>,
+        mult: Usage,
+        arg_ty: &Term,
+        ret_ty: &Term,
+        body: &Term,
+    ) -> Result<(), ObjError> {
+        walk(ctx, locals, arg_ty)?;
+        locals.push((mult, arg_ty.clone()));
+        let r1 = walk(ctx, locals, ret_ty);
+        locals.pop();
+        r1?;
+        locals.push((Usage::Many, Term::pi(mult, arg_ty.clone(), ret_ty.clone())));
+        locals.push((mult, arg_ty.shift(1, 0)));
+        let r2 = walk(ctx, locals, body);
+        locals.pop();
+        locals.pop();
+        r2
+    }
+
+    #[inline(never)]
+    fn walk_borrow(
+        ctx: &OpacityCtx<'_>,
+        locals: &mut Vec<(Usage, Term)>,
+        target: &Term,
+        obs: &Term,
+        cont: &Term,
+    ) -> Result<(), ObjError> {
+        walk(ctx, locals, target)?;
+        if !term_has_match(obs) && !term_has_match(cont) {
+            return Ok(());
+        }
+        let tty = infer_with_locals(ctx.env, locals, target).map_err(|err| {
+            ObjError::KernelCheckFailed {
+                slot: ctx.caller.clone(),
+                err,
+            }
+        })?;
+        let borrow_ty = match whnf(ctx.env, &tty, OPACITY_WHNF_FUEL).map_err(|err| {
+            ObjError::KernelCheckFailed {
+                slot: ctx.caller.clone(),
+                err,
+            }
+        })? {
+            b @ Term::BorrowTy(_) => b,
+            other => Term::borrow_ty(other),
+        };
+        locals.push((Usage::Many, borrow_ty));
+        let r1 = walk(ctx, locals, obs);
+        let obs_ty_res = if r1.is_ok() && term_has_match(cont) {
+            Some(
+                infer_with_locals(ctx.env, locals, obs)
+                    .map(|t| t.shift(-1, 0))
+                    .map_err(|err| ObjError::KernelCheckFailed {
+                        slot: ctx.caller.clone(),
+                        err,
+                    }),
+            )
+        } else {
+            None
+        };
+        locals.pop();
+        r1?;
+        if let Some(obs_ty_r) = obs_ty_res {
+            let obs_ty = obs_ty_r?;
+            let target_u = if is_copyable_type(ctx.env, &tty) {
+                Usage::Many
+            } else {
+                Usage::One
+            };
+            let res_u = if is_copyable_type(ctx.env, &obs_ty) {
+                Usage::Many
+            } else {
+                Usage::One
+            };
+            locals.push((target_u, tty));
+            locals.push((res_u, obs_ty.shift(1, 0)));
+            let r2 = walk(ctx, locals, cont);
+            locals.pop();
+            locals.pop();
+            r2?;
+        }
+        Ok(())
+    }
+
+    fn walk(
+        ctx: &OpacityCtx<'_>,
+        locals: &mut Vec<(Usage, Term)>,
+        mut term: &Term,
+    ) -> Result<(), ObjError> {
+        // Peel non-binding unary wrappers iteratively (`O(1)` stack for 256-deep `LazyVal` etc., `R8-S2-04`).
+        while let Term::LazyVal(c)
+        | Term::Force(c)
+        | Term::LazyTy(c)
+        | Term::BorrowTy(c)
+        | Term::IsFlat(c)
+        | Term::FlatProof(c)
+        | Term::Proj { expr: c, .. } = term
+        {
+            term = c;
+        }
         match term {
             Term::Match {
                 scrutinee,
                 ret_ty,
                 arms,
-            } => {
-                walk(obj, caller, env, locals, scrutinee, impl_deps)?;
-                walk(obj, caller, env, locals, ret_ty, impl_deps)?;
-                // Fail closed: a well-typed `Term::Match` must always infer an inductive scrutinee (`R4-S2-03`).
-                let sty = infer_with_locals(env, locals, scrutinee).map_err(|err| {
-                    ObjError::KernelCheckFailed {
-                        slot: caller.clone(),
-                        err,
-                    }
-                })?;
-                let (is_b, name, args) = unwrap_data_ty(env, sty.clone())
-                    .map_err(|err| ObjError::KernelCheckFailed {
-                        slot: caller.clone(),
-                        err,
-                    })?
-                    .ok_or_else(|| ObjError::KernelCheckFailed {
-                        slot: caller.clone(),
-                        err: glam_kernel::KernelError::ExpectedInductive(Box::new(sty)),
-                    })?;
-                let dpath = SlotPath::from_dotted(&name);
-                let is_opaque = matches!(
-                    obj.slots.get(&dpath),
-                    Some(
-                        ResolvedSlot::DataDecl {
-                            is_opaque: true,
-                            ..
-                        } | ResolvedSlot::StructDecl {
-                            is_opaque: true,
-                            ..
-                        }
-                    )
-                );
-                if is_opaque && !caller.starts_with(&dpath) && !impl_deps.contains(&dpath) {
-                    return Err(ObjError::OpaqueTypeViolation {
-                        slot: caller.clone(),
-                        opaque_type: dpath,
-                    });
-                }
-                for arm in arms {
-                    let n0 = locals.len();
-                    let decl =
-                        env.get_inductive(&name)
-                            .ok_or_else(|| ObjError::KernelCheckFailed {
-                                slot: caller.clone(),
-                                err: glam_kernel::KernelError::UnknownInductive(name.clone()),
-                            })?;
-                    let c = decl.ctors.get(arm.ctor_idx).ok_or_else(|| {
-                        ObjError::KernelCheckFailed {
-                            slot: caller.clone(),
-                            err: glam_kernel::KernelError::UnknownCtor(name.clone(), arm.ctor_idx),
-                        }
-                    })?;
-                    for (fi, (fm, ft)) in c.fields.iter().enumerate() {
-                        let inst = subst_params(ft, &args).shift(fi as isize, 0);
-                        // Mirror `glam-kernel`'s `push_match_arm_fields` / `borrow_field_ty` exactly (`R4-S2-03`):
-                        // copyable fields stay unborrowed, substructural fields borrow with `Usage::Many`!
-                        let (u, ty) = if is_b && *fm != Usage::Zero {
-                            let bt = if is_copyable_type(env, &inst) {
-                                inst
-                            } else {
-                                Term::borrow_ty(inst)
-                            };
-                            (Usage::Many, bt)
-                        } else {
-                            (*fm, inst)
-                        };
-                        locals.push((u, ty));
-                    }
-                    let res = walk(obj, caller, env, locals, &arm.body, impl_deps);
-                    locals.truncate(n0);
-                    res?;
-                }
-                Ok(())
-            }
+            } => walk_match(ctx, locals, scrutinee, ret_ty, arms),
             Term::Pi {
                 mult,
                 param_ty,
@@ -839,9 +994,9 @@ fn verify_match_opacity_with_locals(
                 param_ty,
                 body: body_ty,
             } => {
-                walk(obj, caller, env, locals, param_ty, impl_deps)?;
+                walk(ctx, locals, param_ty)?;
                 locals.push((*mult, (**param_ty).clone()));
-                let res = walk(obj, caller, env, locals, body_ty, impl_deps);
+                let res = walk(ctx, locals, body_ty);
                 locals.pop();
                 res
             }
@@ -850,14 +1005,13 @@ fn verify_match_opacity_with_locals(
                 fst_ty,
                 snd_ty,
             } => {
-                walk(obj, caller, env, locals, fst_ty, impl_deps)?;
+                walk(ctx, locals, fst_ty)?;
                 locals.push((*fst_mult, (**fst_ty).clone()));
-                let res = walk(obj, caller, env, locals, snd_ty, impl_deps);
+                let res = walk(ctx, locals, snd_ty);
                 locals.pop();
                 res
             }
             Term::Let { .. } => {
-                // Iterate flat `Term::Let` spines without consuming stack frames (`R5-S2-07`).
                 let base_n = locals.len();
                 let mut cur = term;
                 let res = (|| -> Result<(), ObjError> {
@@ -868,138 +1022,34 @@ fn verify_match_opacity_with_locals(
                         body,
                     } = cur
                     {
-                        walk(obj, caller, env, locals, ty, impl_deps)?;
-                        walk(obj, caller, env, locals, val, impl_deps)?;
+                        walk(ctx, locals, ty)?;
+                        walk(ctx, locals, val)?;
                         locals.push((*mult, (**ty).clone()));
                         cur = body;
                     }
-                    walk(obj, caller, env, locals, cur, impl_deps)
+                    walk(ctx, locals, cur)
                 })();
                 locals.truncate(base_n);
                 res
             }
-            Term::LetPair { pair, body } => {
-                walk(obj, caller, env, locals, pair, impl_deps)?;
-                let (fm, ft, st) = if term_has_match(body) {
-                    let pt = infer_with_locals(env, locals, pair).map_err(|err| {
-                        ObjError::KernelCheckFailed {
-                            slot: caller.clone(),
-                            err,
-                        }
-                    })?;
-                    let w = whnf(env, &pt, OPACITY_WHNF_FUEL).map_err(|err| {
-                        ObjError::KernelCheckFailed {
-                            slot: caller.clone(),
-                            err,
-                        }
-                    })?;
-                    let Term::Sigma {
-                        fst_mult,
-                        fst_ty,
-                        snd_ty,
-                    } = &w
-                    else {
-                        return Err(ObjError::KernelCheckFailed {
-                            slot: caller.clone(),
-                            err: glam_kernel::KernelError::ExpectedSigma(Box::new(w)),
-                        });
-                    };
-                    (*fst_mult, (**fst_ty).clone(), (**snd_ty).clone())
-                } else {
-                    (Usage::Many, Term::UnitTy, Term::UnitTy)
-                };
-                locals.push((fm, ft));
-                locals.push((Usage::Many, st));
-                let res = walk(obj, caller, env, locals, body, impl_deps);
-                locals.pop();
-                locals.pop();
-                res
-            }
+            Term::LetPair { pair, body } => walk_let_pair(ctx, locals, pair, body),
             Term::Rec {
                 mult,
                 arg_ty,
                 ret_ty,
                 body,
-            } => {
-                walk(obj, caller, env, locals, arg_ty, impl_deps)?;
-                locals.push((*mult, (**arg_ty).clone()));
-                let r1 = walk(obj, caller, env, locals, ret_ty, impl_deps);
-                locals.pop();
-                r1?;
-                locals.push((
-                    Usage::Many,
-                    Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone()),
-                ));
-                locals.push((*mult, arg_ty.shift(1, 0)));
-                let r2 = walk(obj, caller, env, locals, body, impl_deps);
-                locals.pop();
-                locals.pop();
-                r2
-            }
-            Term::Borrow { target, obs, cont } => {
-                walk(obj, caller, env, locals, target, impl_deps)?;
-                if !term_has_match(obs) && !term_has_match(cont) {
-                    return Ok(());
-                }
-                let tty = infer_with_locals(env, locals, target).map_err(|err| {
-                    ObjError::KernelCheckFailed {
-                        slot: caller.clone(),
-                        err,
-                    }
-                })?;
-                // Match `glam-kernel`'s idempotent re-borrow rule (`BorrowTy(T) -> BorrowTy(T)`, `R4-S2-03`)!
-                let borrow_ty = match whnf(env, &tty, OPACITY_WHNF_FUEL).map_err(|err| {
-                    ObjError::KernelCheckFailed {
-                        slot: caller.clone(),
-                        err,
-                    }
-                })? {
-                    b @ Term::BorrowTy(_) => b,
-                    other => Term::borrow_ty(other),
-                };
-                locals.push((Usage::Many, borrow_ty));
-                let r1 = walk(obj, caller, env, locals, obs, impl_deps);
-                let obs_ty_res = if r1.is_ok() && term_has_match(cont) {
-                    Some(
-                        infer_with_locals(env, locals, obs)
-                            .map(|t| t.shift(-1, 0))
-                            .map_err(|err| ObjError::KernelCheckFailed {
-                                slot: caller.clone(),
-                                err,
-                            }),
-                    )
-                } else {
-                    None
-                };
-                locals.pop();
-                r1?;
-                if let Some(obs_ty_r) = obs_ty_res {
-                    let obs_ty = obs_ty_r?;
-                    let target_u = if is_copyable_type(env, &tty) {
-                        Usage::Many
-                    } else {
-                        Usage::One
-                    };
-                    let res_u = if is_copyable_type(env, &obs_ty) {
-                        Usage::Many
-                    } else {
-                        Usage::One
-                    };
-                    locals.push((target_u, tty));
-                    locals.push((res_u, obs_ty.shift(1, 0)));
-                    let r2 = walk(obj, caller, env, locals, cont, impl_deps);
-                    locals.pop();
-                    locals.pop();
-                    r2?;
-                }
-                Ok(())
-            }
-            other => {
-                other.try_visit_children(&mut |_, c| walk(obj, caller, env, locals, c, impl_deps))
-            }
+            } => walk_rec(ctx, locals, *mult, arg_ty, ret_ty, body),
+            Term::Borrow { target, obs, cont } => walk_borrow(ctx, locals, target, obs, cont),
+            other => other.try_visit_children(&mut |_, c| walk(ctx, locals, c)),
         }
     }
-    walk(obj, caller, local_env, locals, term, impl_deps)
+    let ctx = OpacityCtx {
+        obj,
+        caller,
+        env: local_env,
+        impl_deps,
+    };
+    walk(&ctx, locals, term)
 }
 
 /// Inspect a single slot's exact blast radius: all slots in `obj` whose footprint
