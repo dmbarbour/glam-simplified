@@ -1341,4 +1341,179 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r5_s5_shell_flags_http_deadline_and_pull_root_spec() {
+        let home = temp_dir("audit_r5_s5_cli");
+        let db = GlamDb::open(&home).unwrap();
+        let _ = seed_demo_projects(&db).unwrap();
+
+        // ------------------------------------------------------------------
+        // R5-S5-05 (Medium): `shell_target_spec` MUST recognize `--out`, `-t`,
+        // and `-e` as value-taking flags so `main/align-32` is NOT downgraded to `main`!
+        // ------------------------------------------------------------------
+        {
+            for cmd in [
+                vec!["extract".into(), "--out".into(), "/tmp/out32".into()],
+                vec!["export".into(), "--out".into(), "/tmp/b32.glam".into()],
+                vec![
+                    "extract".into(),
+                    "-t".into(),
+                    "asm.result".into(),
+                    "-o".into(),
+                    "/tmp/out32".into(),
+                ],
+                vec![
+                    "extract".into(),
+                    "-e".into(),
+                    "bin/rv64_probe.bin".into(),
+                    "-o".into(),
+                    "/tmp/out32".into(),
+                ],
+            ] {
+                assert_eq!(
+                    commands::shell_target_spec(&db, "main", "align-32", &cmd),
+                    "main/align-32",
+                    "R5-S5-05: {cmd:?} on main/align-32 must NOT route to main/head"
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-L4: `cmd_pull` MUST reject a remote `/v1/refs/` JSON whose
+        // advertised `root_spec` does not match the pulled Commit's `root_spec`!
+        // ------------------------------------------------------------------
+        {
+            use glam_db::StorageBackend;
+            use std::io::{Read, Write};
+            let src_home = temp_dir("audit_r5_s5_pull_mismatch_src");
+            let src_db = GlamDb::open(&src_home).unwrap();
+            let _ = seed_demo_projects(&src_db).unwrap();
+            let head_h = src_db.get_ref("main", "head").unwrap().unwrap().commit_hash;
+            let fake_root_spec =
+                glam_hash::ContentHash::blake3(glam_hash::Digest::from_bytes([0x99u8; 32]));
+
+            let srv_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let srv_addr = srv_l.local_addr().unwrap();
+            let srv_home = src_home.clone();
+            let head_clone = head_h.clone();
+            let fake_clone = fake_root_spec.clone();
+            let _srv = thread::spawn(move || {
+                for mut stream in srv_l.incoming().flatten() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /v1/refs/main/head ") {
+                        let body = format!(
+                            "{{\"project\":\"main\",\"ref\":\"head\",\"commit\":\"{head_clone}\",\"root_spec\":\"{fake_clone}\"}}"
+                        );
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    } else if let Some(rest) = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|p| p.strip_prefix("/v1/cas/"))
+                    {
+                        let alg_hex = rest.replace('/', ":");
+                        if let Ok(ch) = glam_hash::ContentHash::parse(&alg_hex)
+                            && let Ok(sdb) = GlamDb::open(&srv_home)
+                            && let Ok(Some(env)) = sdb.backend().get_envelope(&ch)
+                        {
+                            let wire = env.encode_wire();
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                wire.len()
+                            );
+                            let _ = stream.write_all(&wire);
+                            continue;
+                        }
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                        );
+                    }
+                }
+            });
+
+            let dst_home = temp_dir("audit_r5_s5_pull_mismatch_dst");
+            let ctx = CliContext {
+                home: dst_home.clone(),
+                projects: vec!["main".into()],
+                users: vec![],
+                pure: true,
+                macro_stack: vec![],
+            };
+            let res = commands::dispatch(
+                &ctx,
+                &[
+                    "pull".into(),
+                    format!("http://{srv_addr}"),
+                    "main/head".into(),
+                ],
+            );
+            assert!(
+                res.is_err(),
+                "R5-S5-L4: pull with mismatched remote JSON root_spec vs commit.root_spec must fail: {res:?}"
+            );
+            let _ = std::fs::remove_dir_all(&src_home);
+            let _ = std::fs::remove_dir_all(&dst_home);
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-07 (Medium): `http_get_with_timeout` MUST enforce total `Instant`
+        // deadline against a slow-drip server sending 1 byte every 40ms!
+        // ------------------------------------------------------------------
+        {
+            use std::io::Write;
+            use std::time::Duration;
+            let drip_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let drip_addr = drip_l.local_addr().unwrap();
+            let _drip = thread::spawn(move || {
+                if let Ok((mut stream, _)) = drip_l.accept() {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n");
+                    for _ in 0..40 {
+                        if stream.write_all(b"x").is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                }
+            });
+            let t0 = std::time::Instant::now();
+            let res = http_client::http_get_with_timeout(
+                &format!("http://{drip_addr}"),
+                "/slow",
+                &[],
+                Duration::from_secs(5),
+                Duration::from_millis(250),
+            );
+            assert!(
+                res.is_err(),
+                "R5-S5-07: slow-drip response must abort at total deadline: {res:?}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "R5-S5-07: slow-drip abort took {:?}, expected ~250ms",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S5-L2: `apply_shell_cd` handles `../abi`, `a/b/../c`, and dotted paths!
+        // ------------------------------------------------------------------
+        {
+            let mut cwd = vec!["foo".to_string(), "bar".to_string()];
+            commands::apply_shell_cd(&mut cwd, "../abi");
+            assert_eq!(cwd, vec!["foo", "abi"], "R5-S5-L2: cd ../abi");
+            commands::apply_shell_cd(&mut cwd, "/a/b/../c.d");
+            assert_eq!(cwd, vec!["a", "c", "d"], "R5-S5-L2: cd /a/b/../c.d");
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

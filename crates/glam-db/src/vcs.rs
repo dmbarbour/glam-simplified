@@ -27,8 +27,8 @@ use glam_verify::{
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
 use crate::bundle::{
-    CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode, decode_and_import_bundle_full,
-    encode_bundle, validate_ref_target,
+    CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode,
+    decode_and_import_bundle_with_refs, encode_bundle, validate_ref_target,
 };
 use crate::codec::{
     WitnessPayload, format_term_brief, pack_commit_envelope, pack_witness_envelope,
@@ -667,6 +667,28 @@ impl GlamDb {
             )));
         }
         let commit_h = if let Some(src) = from_commit {
+            // Validate `from_commit` exists, is a valid `Commit`, and has a valid `Spec` root (`R5-S5-L3`).
+            let env = self
+                .backend
+                .get_envelope(&src)?
+                .ok_or_else(|| DbError::UnknownCasNode(src.clone()))?;
+            if env.kind != NodeKind::Commit {
+                return Err(DbError::UnexpectedNodeKind {
+                    expected: NodeKind::Commit.name(),
+                    found: env.kind.name(),
+                });
+            }
+            let c = unpack_commit_envelope(&env)?;
+            let root_env = self
+                .backend
+                .get_envelope(&c.root_spec)?
+                .ok_or_else(|| DbError::UnknownCasNode(c.root_spec.clone()))?;
+            if root_env.kind != NodeKind::Spec {
+                return Err(DbError::UnexpectedNodeKind {
+                    expected: NodeKind::Spec.name(),
+                    found: root_env.kind.name(),
+                });
+            }
             src
         } else {
             let empty_spec = SpecNode::new().with_clause(SlotClause::new(
@@ -1070,6 +1092,25 @@ impl GlamDb {
         );
         let proof_paths_arc = Arc::new(proof_paths);
 
+        // Build complete reverse-dependency adjacency map across ALL slot kinds
+        // (`Term`, `DataDecl`, `StructDecl`, `Abstract`) AND raw refs (including ambient
+        // builtins) so `qtt_cone` and `scope_proofs` never return stale cached kills (`R5-S5-02`)!
+        let mut rev_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
+        let mut slot_refs_tmp = BTreeSet::new();
+        for (sp, slot) in &obj.slots {
+            slot_refs_tmp.clear();
+            for dep in slot.all_deps() {
+                slot_refs_tmp.insert(dep.path().clone());
+            }
+            collect_slot_raw_refs(slot, &mut slot_refs_tmp);
+            for dep_path in &slot_refs_tmp {
+                rev_deps
+                    .entry(dep_path.clone())
+                    .or_default()
+                    .push(sp.clone());
+            }
+        }
+
         let ev = ObjectEvaluator::new(
             obj.clone(),
             EvalConfig {
@@ -1108,7 +1149,8 @@ impl GlamDb {
             let expect = mspec.expect;
             let delta_writes = collect_delta_writes(&delta);
             let delta_reads = collect_delta_reads(&delta);
-            let write_set: BTreeSet<SlotPath> = delta_writes.iter().cloned().collect();
+            let qtt_cone =
+                compute_mutant_qtt_cone(&obj, &rev_deps, &delta, &delta_writes, &delta_reads);
 
             let scope_proofs: Vec<SlotPath> = match &expect {
                 MutantExpect::QttError => Vec::new(),
@@ -1140,7 +1182,7 @@ impl GlamDb {
                         .filter(|p| {
                             base_cones
                                 .get(*p)
-                                .is_some_and(|c| !c.is_disjoint(&write_set))
+                                .is_some_and(|c| !c.is_disjoint(&qtt_cone))
                         })
                         .cloned()
                         .collect();
@@ -1159,8 +1201,7 @@ impl GlamDb {
 
             let local_law_hash = compute_local_mutant_law_hash(
                 &obj,
-                &delta_writes,
-                &delta_reads,
+                &qtt_cone,
                 &expect,
                 &scope_proofs,
                 &base_cone_hashes,
@@ -1458,6 +1499,50 @@ impl GlamDb {
             None
         };
 
+        // Shared symlink- and traversal-safe destination builder for ALL extract paths
+        // (`Value::Dir`, `Value::Bytes`, `fn_log_add`, AND `proofs/obligations.{cert,smt2}`, `R5-S5-03`)!
+        let safe_dest = |segs: &[&str]| -> Result<PathBuf, DbError> {
+            if segs.is_empty() {
+                return Err(DbError::InvalidInput("empty extract path".into()));
+            }
+            if out_dir
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(DbError::InvalidInput(format!(
+                    "refusing to traverse symlink at '{}'",
+                    out_dir.display()
+                )));
+            }
+            fs::create_dir_all(out_dir)?;
+            let canon_out = fs::canonicalize(out_dir)?;
+            let mut cur = canon_out.clone();
+            for (i, s) in segs.iter().enumerate() {
+                glam_eval::validate_dir_entry_name(s).map_err(DbError::InvalidInput)?;
+                cur.push(s);
+                if cur
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(DbError::InvalidInput(format!(
+                        "refusing to traverse symlink at '{}'",
+                        cur.display()
+                    )));
+                }
+                if i + 1 < segs.len() {
+                    fs::create_dir_all(&cur)?;
+                    let resolved = fs::canonicalize(&cur)?;
+                    if !resolved.starts_with(&canon_out) {
+                        return Err(DbError::InvalidInput(format!(
+                            "extract path escapes output directory: '{}'",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+            Ok(cur)
+        };
+
         // 1. Evaluate pure-glam target slot (default `asm.result`, or explicit `--target <slot>`).
         if obj.slots.contains_key(out_slot) {
             let ev = ObjectEvaluator::new(obj.clone(), EvalConfig::default());
@@ -1466,39 +1551,6 @@ impl GlamDb {
             })?;
             match &val {
                 Value::Dir(dir) => {
-                    fs::create_dir_all(out_dir)?;
-                    let canon_out = fs::canonicalize(out_dir)?;
-                    let safe_dest = |segs: &[&str]| -> Result<PathBuf, DbError> {
-                        if segs.is_empty() {
-                            return Err(DbError::InvalidInput("empty extract path".into()));
-                        }
-                        let mut cur = canon_out.clone();
-                        for (i, s) in segs.iter().enumerate() {
-                            glam_eval::validate_dir_entry_name(s).map_err(DbError::InvalidInput)?;
-                            cur.push(s);
-                            if cur
-                                .symlink_metadata()
-                                .is_ok_and(|m| m.file_type().is_symlink())
-                            {
-                                return Err(DbError::InvalidInput(format!(
-                                    "refusing to traverse symlink at '{}'",
-                                    cur.display()
-                                )));
-                            }
-                            if i + 1 < segs.len() {
-                                fs::create_dir_all(&cur)?;
-                                let resolved = fs::canonicalize(&cur)?;
-                                if !resolved.starts_with(&canon_out) {
-                                    return Err(DbError::InvalidInput(format!(
-                                        "extract path escapes output directory: '{}'",
-                                        cur.display()
-                                    )));
-                                }
-                            }
-                        }
-                        Ok(cur)
-                    };
-
                     if let Some(rel) = entry_path {
                         let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
                         for s in &segs {
@@ -1549,8 +1601,7 @@ impl GlamDb {
                     let bh = blob.content_hash();
                     primary_hash = Some(bh);
                     self.backend.put_artifact_blob(bh, project, bytes)?;
-                    fs::create_dir_all(out_dir)?;
-                    let dest = out_dir.join("out.bin");
+                    let dest = safe_dest(&["out.bin"])?;
                     fs::write(&dest, bytes.as_slice())?;
                     written.push(dest);
                 }
@@ -1585,13 +1636,7 @@ impl GlamDb {
                     let bytes = blob.to_bytes();
                     self.backend
                         .put_artifact_blob(blob.content_hash(), project, &bytes)?;
-                    let mut dest = out_dir.to_path_buf();
-                    for seg in rel {
-                        dest.push(seg);
-                    }
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
+                    let dest = safe_dest(rel)?;
                     fs::write(&dest, &bytes)?;
                     written.push(dest);
                 }
@@ -1616,17 +1661,14 @@ impl GlamDb {
                 smt_txt.push_str(&vc.to_smt2_query());
                 smt_txt.push('\n');
             }
-            for (rel_path, content) in [
-                ("proofs/obligations.cert", cert_txt.into_bytes()),
-                ("proofs/obligations.smt2", smt_txt.into_bytes()),
+            for (rel_segs, content) in [
+                (&["proofs", "obligations.cert"][..], cert_txt.into_bytes()),
+                (&["proofs", "obligations.smt2"][..], smt_txt.into_bytes()),
             ] {
                 let blob = glam_eval::BlobRope::from_bytes(content.clone());
                 self.backend
                     .put_artifact_blob(blob.content_hash(), project, &content)?;
-                let dest = out_dir.join(rel_path);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                let dest = safe_dest(rel_segs)?;
                 fs::write(&dest, &content)?;
                 written.push(dest);
             }
@@ -2036,6 +2078,14 @@ impl GlamDb {
                 if target_touched(obs) {
                     continue;
                 }
+                // Symmetric write-skew detection on `draft_resolved` (`R5-S5-01`):
+                // catches `draft` redirecting `a -> c -> b` while `target` mutates `b`!
+                let cone = slot_transitive_deps(&draft_resolved, obs);
+                let hits_draft = draft_touched(obs) || cone.iter().any(&draft_touched);
+                let hits_target = cone.iter().any(&target_touched);
+                if hits_draft && hits_target && !changed_deps.contains(obs) {
+                    changed_deps.push(obs.clone());
+                }
                 raw_refs.clear();
                 collect_slot_raw_refs(slot, &mut raw_refs);
                 for r in &raw_refs {
@@ -2363,6 +2413,11 @@ impl GlamDb {
         let mut has_destructive_parent_mut = false;
         let mut has_missing_delta = false;
         for (_, c) in chain {
+            // Multi-parent merge commits cannot be faithfully rebased onto a diverged target
+            // by replaying only `c.delta` (`R5-S5-06`).
+            if c.parents.len() > 1 {
+                has_missing_delta = true;
+            }
             if let Some(d) = c.delta {
                 if delta_has_parent_mut(&d) {
                     has_parent_mut = true;
@@ -2724,16 +2779,18 @@ impl GlamDb {
         mode: &ProofImportMode,
     ) -> Result<ImportSummary, DbError> {
         let project_hint = project_override.map(|(p, _)| p).unwrap_or("imported");
-        let summary = decode_and_import_bundle_full(
+        let summary = decode_and_import_bundle_with_refs(
             &self.backend,
             bytes,
             project_hint,
             project_override,
             protected_users,
             mode,
+            true,
+            now_unix_s(),
         )?;
 
-        let mut refs_to_bind: Vec<(String, String, ContentHash)> = Vec::new();
+        let mut refs_to_refresh: Vec<(String, String, ContentHash)> = Vec::new();
         if let Some((proj, ref_name)) = project_override {
             let commit_h = summary
                 .ref_hints
@@ -2745,23 +2802,14 @@ impl GlamDb {
                         "bundle contains no commit envelope to bind to '{proj}/{ref_name}'"
                     ))
                 })?;
-            refs_to_bind.push((proj.to_string(), ref_name.to_string(), commit_h));
+            refs_to_refresh.push((proj.to_string(), ref_name.to_string(), commit_h));
         } else {
             for (proj, ref_name, commit_h) in &summary.ref_hints {
-                refs_to_bind.push((proj.clone(), ref_name.clone(), commit_h.clone()));
+                refs_to_refresh.push((proj.clone(), ref_name.clone(), commit_h.clone()));
             }
         }
 
-        for (proj, ref_name, commit_h) in refs_to_bind {
-            self.backend.upsert_ref(&RefEntry {
-                project: proj.clone(),
-                ref_name: ref_name.clone(),
-                kind: RefKind::Head,
-                commit_hash: commit_h.clone(),
-                base_commit: None,
-                change_id: None,
-                updated_at: now_unix_s(),
-            })?;
+        for (proj, ref_name, commit_h) in refs_to_refresh {
             self.refresh_discovery_for_ref(&proj, &ref_name, &commit_h)?;
         }
         Ok(summary)
@@ -3472,11 +3520,75 @@ fn build_discovery_records(
 /// - the `eval_cone_hash` of ONLY its targeted/affected `*.META.proof.*` slots.
 ///
 /// Explicitly excludes whole-object `root_sh` so unrelated edits never bust mutant caches!
+/// Compute the complete localized QTT / evaluation blast-radius cone of a mutant `delta`
+/// covering `RemoveTree` subtrees, open `:data`/`:struct` child mutations, `DataDecl`/`StructDecl`/
+/// `Abstract` reverse dependents, ambient-builtin shadowing, and parent/trait-bundle mutations (`R5-S5-02`).
+fn compute_mutant_qtt_cone(
+    obj: &ResolvedObject,
+    rev_deps: &BTreeMap<SlotPath, Vec<SlotPath>>,
+    delta: &SpecDelta,
+    delta_writes: &[SlotPath],
+    delta_reads: &[SlotPath],
+) -> BTreeSet<SlotPath> {
+    let mut seeds: BTreeSet<SlotPath> = delta_writes.iter().cloned().collect();
+    if delta_has_parent_mut(delta) || delta_uses_trait_bundles(delta) {
+        seeds.extend(obj.slots.keys().cloned());
+    } else {
+        // Expand `RemoveTree` prefixes to every existing slot beneath them.
+        let remove_trees: BTreeSet<SlotPath> =
+            collect_delta_remove_trees(delta).into_iter().collect();
+        if !remove_trees.is_empty() {
+            for sp in obj.slots.keys() {
+                if path_under_any_prefix(sp, &remove_trees) {
+                    seeds.insert(sp.clone());
+                }
+            }
+        }
+        // Map open `:data`/`:struct` child mutations (`D.Extra`, `S.f`) to their owning parent schema.
+        for w in delta_writes {
+            let mut cur = w.parent();
+            while let Some(par) = cur {
+                if matches!(
+                    obj.slots.get(&par),
+                    Some(ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. })
+                ) {
+                    seeds.insert(par.clone());
+                }
+                cur = par.parent();
+            }
+        }
+    }
+
+    let mut qtt_cone: BTreeSet<SlotPath> = BTreeSet::new();
+    let mut worklist: Vec<SlotPath> = seeds.into_iter().collect();
+    while let Some(cur) = worklist.pop() {
+        if !qtt_cone.insert(cur.clone()) {
+            continue;
+        }
+        let (if_deps, im_deps) = blast_radius(obj, &cur);
+        for d in if_deps.into_iter().chain(im_deps) {
+            if !qtt_cone.contains(&d) {
+                worklist.push(d);
+            }
+        }
+        if let Some(revs) = rev_deps.get(&cur) {
+            for d in revs {
+                if !qtt_cone.contains(d) {
+                    worklist.push(d.clone());
+                }
+            }
+        }
+    }
+    for rp in delta_reads {
+        qtt_cone.extend(eval_cone(obj, rp));
+    }
+    qtt_cone
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_local_mutant_law_hash(
     obj: &ResolvedObject,
-    delta_writes: &[SlotPath],
-    delta_reads: &[SlotPath],
+    qtt_cone: &BTreeSet<SlotPath>,
     expect: &MutantExpect,
     scope_proofs: &[SlotPath],
     base_cone_hashes: &BTreeMap<SlotPath, Digest>,
@@ -3484,7 +3596,7 @@ fn compute_local_mutant_law_hash(
     align: u64,
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v1");
+    h.write_str("scoped_mutant_law_v2");
 
     // 1. Expectation tag & targets
     match expect {
@@ -3508,26 +3620,9 @@ fn compute_local_mutant_law_hash(
         }
     }
 
-    // 2. Local QTT footprint: mutated slots + their TRANSITIVE reverse QTT blast radius
-    //    (BFS closure — AUD-081) + mutant's own reads.
-    let mut qtt_cone: BTreeSet<SlotPath> = BTreeSet::new();
-    let mut worklist: Vec<SlotPath> = delta_writes.to_vec();
-    while let Some(cur) = worklist.pop() {
-        if !qtt_cone.insert(cur.clone()) {
-            continue;
-        }
-        let (if_deps, im_deps) = blast_radius(obj, &cur);
-        for d in if_deps.into_iter().chain(im_deps) {
-            if !qtt_cone.contains(&d) {
-                worklist.push(d);
-            }
-        }
-    }
-    for rp in delta_reads {
-        qtt_cone.extend(eval_cone(obj, rp));
-    }
+    // 2. Local QTT footprint (`compute_mutant_qtt_cone`, `R5-S5-02`).
     h.write_usize(qtt_cone.len());
-    for sp in &qtt_cone {
+    for sp in qtt_cone {
         h.write_path(&sp.0);
         if let Some(slot) = obj.slots.get(sp) {
             h.write_u8(1).write_digest(slot.interface_hash().digest());

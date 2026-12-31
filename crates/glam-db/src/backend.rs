@@ -53,6 +53,21 @@ pub trait StorageBackend {
     fn get_envelope(&self, hash: &ContentHash) -> Result<Option<CasEnvelope>, DbError>;
     fn has_envelope(&self, hash: &ContentHash) -> Result<bool, DbError>;
 
+    /// Persist a batch of CAS envelopes and ref updates atomically in one durable transaction (`R5-S5-L5`).
+    fn put_envelopes_and_refs_atomic(
+        &self,
+        envelopes: &[CasEnvelope],
+        refs: &[RefEntry],
+    ) -> Result<(), DbError> {
+        for env in envelopes {
+            self.put_envelope(env)?;
+        }
+        for r in refs {
+            self.upsert_ref(r)?;
+        }
+        Ok(())
+    }
+
     fn get_ref(&self, project: &str, ref_name: &str) -> Result<Option<RefEntry>, DbError>;
     fn list_refs(&self, project: Option<&str>) -> Result<Vec<RefEntry>, DbError>;
     fn list_projects(&self) -> Result<Vec<String>, DbError>;
@@ -318,6 +333,68 @@ impl StorageBackend for SqliteBackend {
             ],
         )?;
         Ok(hash)
+    }
+
+    fn put_envelopes_and_refs_atomic(
+        &self,
+        envelopes: &[CasEnvelope],
+        refs: &[RefEntry],
+    ) -> Result<(), DbError> {
+        self.durable.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<(), DbError> {
+            let now = now_unix_s() as i64;
+            for env in envelopes {
+                let hash = env.content_hash();
+                let key = hash.to_storage_key();
+                let refs_blob = encode_refs_blob(&env.refs);
+                let byte_len = (refs_blob.len() + env.body.len()) as i64;
+                self.durable.execute(
+                    "INSERT OR IGNORE INTO cas_nodes(hash, alg, kind, refs_blob, body_blob, byte_len, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        key,
+                        env.hash_alg.id() as i64,
+                        env.kind.id() as i64,
+                        refs_blob,
+                        &env.body,
+                        byte_len,
+                        now,
+                    ],
+                )?;
+            }
+            for entry in refs {
+                self.durable.execute(
+                    "INSERT INTO refs(project, ref_name, kind, commit_hash, base_commit, change_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(project, ref_name) DO UPDATE SET
+                        kind = excluded.kind,
+                        commit_hash = excluded.commit_hash,
+                        base_commit = excluded.base_commit,
+                        change_id = excluded.change_id,
+                        updated_at = excluded.updated_at",
+                    params![
+                        &entry.project,
+                        &entry.ref_name,
+                        entry.kind.as_str(),
+                        entry.commit_hash.to_storage_key(),
+                        entry.base_commit.as_ref().map(ContentHash::to_storage_key),
+                        &entry.change_id,
+                        entry.updated_at as i64,
+                    ],
+                )?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.durable.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.durable.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     fn get_envelope(&self, hash: &ContentHash) -> Result<Option<CasEnvelope>, DbError> {

@@ -20,6 +20,8 @@
 //!   (never treated as proven until checked on demand).
 //! - `ProofImportMode::TrustExternal`: opt-in `--trust-proofs` (`TrustedExternally`).
 
+use std::collections::{HashMap, HashSet};
+
 use glam_hash::blake3;
 use glam_hash::{CasEnvelope, ContentHash, Digest, NodeKind, WireReader, WireWriter};
 use glam_verify::{VerifyOutcome, verify_witness_locally};
@@ -27,7 +29,7 @@ use glam_verify::{VerifyOutcome, verify_witness_locally};
 use crate::backend::StorageBackend;
 use crate::codec::{unpack_commit_envelope, unpack_witness_envelope};
 use crate::error::DbError;
-use crate::types::{StoredProofCert, VerificationStatus};
+use crate::types::{CommitNode, RefEntry, RefKind, StoredProofCert, VerificationStatus};
 
 pub const BUNDLE_MAGIC: &[u8; 8] = b"GLAMBND1";
 pub const BUNDLE_VERSION: u16 = 1;
@@ -166,6 +168,34 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
     protected_users: &[&str],
     mode: &ProofImportMode,
 ) -> Result<ImportSummary, DbError> {
+    decode_and_import_bundle_with_refs(
+        backend,
+        bytes,
+        project_hint,
+        project_override,
+        protected_users,
+        mode,
+        false,
+        0,
+    )
+}
+
+/// Full atomic Phase-1/Phase-2 `glam-bundle-v1` decoder & importer (`R2-S5-06`, `R5-S5-04`, `R5-S5-L5`):
+/// validates checksum, all envelope wire encodings, `Commit` bodies AND their transitive
+/// `NodeKind::Spec` closures, all proofs, `--as` target existence/commit-kind, and protected
+/// user profile names in Phase 1 BEFORE committing envelopes (and optionally refs) atomically
+/// in one durable SQLite `BEGIN IMMEDIATE ... COMMIT` transaction!
+#[allow(clippy::too_many_arguments)]
+pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
+    backend: &B,
+    bytes: &[u8],
+    project_hint: &str,
+    project_override: Option<(&str, &str)>,
+    protected_users: &[&str],
+    mode: &ProofImportMode,
+    bind_refs: bool,
+    ref_timestamp_s: u64,
+) -> Result<ImportSummary, DbError> {
     if let Some((proj, ref_name)) = project_override {
         validate_ref_target(proj, ref_name)?;
     }
@@ -197,8 +227,9 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
     let _flags = r.read_u16()?;
     let record_count = r.read_u32()? as usize;
 
-    let mut staged_envelopes = Vec::new();
-    let mut staged_kinds = std::collections::HashMap::new();
+    let mut staged_envelopes: Vec<CasEnvelope> = Vec::new();
+    let mut staged_by_hash: HashMap<ContentHash, usize> = HashMap::new();
+    let mut staged_commits: HashMap<ContentHash, CommitNode> = HashMap::new();
     let mut staged_certs = Vec::new();
     let mut proofs_verified_locally = 0usize;
     let mut proofs_marked_unverified = 0usize;
@@ -215,10 +246,10 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
                 let env_hash = env.content_hash();
                 if env.kind == NodeKind::Commit {
                     // Reject corrupt Commit bodies in Phase 1 before writing anything (`R2-S5-06`).
-                    unpack_commit_envelope(&env)?;
+                    let commit_node = unpack_commit_envelope(&env)?;
+                    staged_commits.insert(env_hash.clone(), commit_node);
                     last_commit = Some(env_hash.clone());
                 }
-                staged_kinds.insert(env_hash, env.kind);
 
                 // `NodeKind::Spec` nodes are imported 100% zero-parse (`SpecHash == CasEnvelope::content_hash()`).
                 if env.kind == NodeKind::Witness {
@@ -282,6 +313,8 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
                         }
                     }
                 }
+                let idx = staged_envelopes.len();
+                staged_by_hash.insert(env_hash, idx);
                 staged_envelopes.push(env);
             }
             0x02 => {
@@ -305,13 +338,60 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
         )));
     }
 
+    // Zero-parse transitive `NodeKind::Spec` closure verification (`R5-S5-04`).
+    let check_spec_closure = |root_spec: &ContentHash, label: &str| -> Result<(), DbError> {
+        let mut visited: HashSet<ContentHash> = HashSet::new();
+        let mut work: Vec<ContentHash> = vec![root_spec.clone()];
+        while let Some(sh) = work.pop() {
+            if !visited.insert(sh.clone()) {
+                continue;
+            }
+            if let Some(&idx) = staged_by_hash.get(&sh) {
+                let env = &staged_envelopes[idx];
+                if env.kind != NodeKind::Spec {
+                    return Err(DbError::InvalidBundle(format!(
+                        "commit for '{label}' references {} envelope {sh} where Spec was required",
+                        env.kind.name()
+                    )));
+                }
+                for parent in &env.refs {
+                    work.push(parent.clone());
+                }
+            } else if let Some(existing) = backend.get_envelope(&sh)? {
+                if existing.kind != NodeKind::Spec {
+                    return Err(DbError::InvalidBundle(format!(
+                        "commit for '{label}' references {} envelope {sh} where Spec was required",
+                        existing.kind.name()
+                    )));
+                }
+                for parent in existing.refs {
+                    work.push(parent);
+                }
+            } else {
+                return Err(DbError::InvalidBundle(format!(
+                    "commit for '{label}' references missing Spec envelope {sh}"
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    // Validate every staged `Commit`'s `root_spec` closure in Phase 1 (`R5-S5-04`).
+    for (ch, commit_node) in &staged_commits {
+        check_spec_closure(&commit_node.root_spec, &ch.to_string())?;
+    }
+
     let check_commit_hash = |commit_hash: &ContentHash, label: &str| -> Result<(), DbError> {
-        if let Some(&k) = staged_kinds.get(commit_hash) {
+        if let Some(&idx) = staged_by_hash.get(commit_hash) {
+            let k = staged_envelopes[idx].kind;
             if k != NodeKind::Commit {
                 return Err(DbError::InvalidBundle(format!(
                     "target hash {commit_hash} for '{label}' is {}, expected commit",
                     k.name()
                 )));
+            }
+            if let Some(c) = staged_commits.get(commit_hash) {
+                check_spec_closure(&c.root_spec, label)?;
             }
             return Ok(());
         }
@@ -326,11 +406,13 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
                 existing.kind.name()
             )));
         }
-        unpack_commit_envelope(&existing)?;
+        let c = unpack_commit_envelope(&existing)?;
+        check_spec_closure(&c.root_spec, label)?;
         Ok(())
     };
 
     // Validate `--as` target OR every `0x02` ref hint in Phase 1 BEFORE persisting anything!
+    let mut staged_ref_entries: Vec<RefEntry> = Vec::new();
     if let Some((proj, ref_name)) = project_override {
         let commit_h = ref_hints
             .first()
@@ -342,6 +424,17 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
                 ))
             })?;
         check_commit_hash(&commit_h, &format!("{proj}/{ref_name}"))?;
+        if bind_refs {
+            staged_ref_entries.push(RefEntry {
+                project: proj.to_string(),
+                ref_name: ref_name.to_string(),
+                kind: RefKind::Head,
+                commit_hash: commit_h,
+                base_commit: None,
+                change_id: None,
+                updated_at: ref_timestamp_s,
+            });
+        }
     } else {
         for (proj, ref_name, commit_hash) in &ref_hints {
             validate_ref_target(proj, ref_name)?;
@@ -351,14 +444,23 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
                 )));
             }
             check_commit_hash(commit_hash, &format!("{proj}/{ref_name}"))?;
+            if bind_refs {
+                staged_ref_entries.push(RefEntry {
+                    project: proj.clone(),
+                    ref_name: ref_name.clone(),
+                    kind: RefKind::Head,
+                    commit_hash: commit_hash.clone(),
+                    base_commit: None,
+                    change_id: None,
+                    updated_at: ref_timestamp_s,
+                });
+            }
         }
     }
 
-    // Phase 2: All records, commits, proofs, and ref targets validated — persist atomically!
+    // Phase 2: All records, commits, Spec closures, proofs, and ref targets validated — persist atomically!
     let envelopes_imported = staged_envelopes.len();
-    for env in &staged_envelopes {
-        backend.put_envelope(env)?;
-    }
+    backend.put_envelopes_and_refs_atomic(&staged_envelopes, &staged_ref_entries)?;
     for cert in &staged_certs {
         backend.put_proof_cert(cert)?;
     }

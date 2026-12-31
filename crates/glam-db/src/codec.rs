@@ -513,135 +513,310 @@ pub fn unpack_witness_envelope(env: &CasEnvelope) -> Result<WitnessPayload, DbEr
 }
 
 /// Format a `Term` concisely for human/AI queries, diffs, and the discovery index.
+/// Concise human/AI-readable rendering of a `Term` for discovery & HTTP views.
+///
+/// Enforces strict recursion depth and output-byte limits and iteratively collapses
+/// `Term::Let` spines so deep `:let*` chains (`MAX_LET_CHAIN = 8192`) can never overflow
+/// worker thread stacks or bloat HTML/discovery rows (`R5-S5-L1`).
 pub fn format_term_brief(t: &Term) -> String {
+    const MAX_DEPTH: usize = 24;
+    const MAX_LEN: usize = 512;
+    let mut out = String::new();
+    let mut truncated = false;
+    fmt_term_brief_inner(t, 0, MAX_DEPTH, MAX_LEN, &mut out, &mut truncated);
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+fn push_capped(out: &mut String, s: &str, max_len: usize, truncated: &mut bool) -> bool {
+    if *truncated {
+        return false;
+    }
+    if out.len() + s.len() <= max_len {
+        out.push_str(s);
+        true
+    } else {
+        let rem = max_len.saturating_sub(out.len());
+        if rem > 0 {
+            let mut end = rem;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&s[..end]);
+        }
+        *truncated = true;
+        false
+    }
+}
+
+fn fmt_term_brief_inner(
+    t: &Term,
+    depth: usize,
+    max_depth: usize,
+    max_len: usize,
+    out: &mut String,
+    truncated: &mut bool,
+) {
+    if *truncated {
+        return;
+    }
+    if depth >= max_depth {
+        push_capped(out, "...", max_len, truncated);
+        return;
+    }
+    let next = depth + 1;
     match t {
-        Term::Type(u) => format!("Type {u}"),
-        Term::Prop => "Prop".into(),
-        Term::Var(i) => format!("#{i}"),
-        Term::Global(s) => s.clone(),
+        Term::Type(u) => {
+            let _ = push_capped(out, &format!("Type {u}"), max_len, truncated);
+        }
+        Term::Prop => {
+            let _ = push_capped(out, "Prop", max_len, truncated);
+        }
+        Term::Var(i) => {
+            let _ = push_capped(out, &format!("#{i}"), max_len, truncated);
+        }
+        Term::Global(s) => {
+            let _ = push_capped(out, s, max_len, truncated);
+        }
         Term::Pi {
             mult,
             param_ty,
             body_ty,
-        } => format!(
-            "({mult} _) : {} -> {}",
-            format_term_brief(param_ty),
-            format_term_brief(body_ty)
-        ),
+        } => {
+            if push_capped(out, &format!("({mult} _) : "), max_len, truncated) {
+                fmt_term_brief_inner(param_ty, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " -> ", max_len, truncated) {
+                fmt_term_brief_inner(body_ty, next, max_depth, max_len, out, truncated);
+            }
+        }
         Term::Lam {
             mult,
             param_ty,
             body,
-        } => format!(
-            "\\({mult} _ : {}) -> {}",
-            format_term_brief(param_ty),
-            format_term_brief(body)
-        ),
-        Term::App { fun, arg } => {
-            format!("({} {})", format_term_brief(fun), format_term_brief(arg))
+        } => {
+            if push_capped(out, &format!("\\({mult} _ : "), max_len, truncated) {
+                fmt_term_brief_inner(param_ty, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, ") -> ", max_len, truncated) {
+                fmt_term_brief_inner(body, next, max_depth, max_len, out, truncated);
+            }
         }
-        Term::Let {
-            mult,
-            ty,
-            val,
-            body,
-        } => format!(
-            "let ({mult} _ : {}) = {} in {}",
-            format_term_brief(ty),
-            format_term_brief(val),
-            format_term_brief(body)
-        ),
+        Term::App { fun, arg } => {
+            if push_capped(out, "(", max_len, truncated) {
+                fmt_term_brief_inner(fun, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " ", max_len, truncated) {
+                fmt_term_brief_inner(arg, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
+        }
+        Term::Let { .. } => {
+            // Iteratively traverse flat `Term::Let` spines in O(1) stack (`R5-S5-L1`).
+            let mut cur = t;
+            let mut steps = 0usize;
+            while let Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } = cur
+            {
+                if *truncated || steps >= max_depth {
+                    let _ = push_capped(out, "...", max_len, truncated);
+                    return;
+                }
+                if push_capped(out, &format!("let ({mult} _ : "), max_len, truncated) {
+                    fmt_term_brief_inner(ty, next, max_depth, max_len, out, truncated);
+                }
+                if push_capped(out, ") = ", max_len, truncated) {
+                    fmt_term_brief_inner(val, next, max_depth, max_len, out, truncated);
+                }
+                if !push_capped(out, " in ", max_len, truncated) {
+                    return;
+                }
+                cur = body;
+                steps += 1;
+            }
+            fmt_term_brief_inner(cur, next, max_depth, max_len, out, truncated);
+        }
         Term::Sigma {
             fst_mult,
             fst_ty,
             snd_ty,
-        } => format!(
-            "({fst_mult} _ : {}) * {}",
-            format_term_brief(fst_ty),
-            format_term_brief(snd_ty)
-        ),
+        } => {
+            if push_capped(out, &format!("({fst_mult} _ : "), max_len, truncated) {
+                fmt_term_brief_inner(fst_ty, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, ") * ", max_len, truncated) {
+                fmt_term_brief_inner(snd_ty, next, max_depth, max_len, out, truncated);
+            }
+        }
         Term::Pair { fst, snd, .. } => {
-            format!("({}, {})", format_term_brief(fst), format_term_brief(snd))
+            if push_capped(out, "(", max_len, truncated) {
+                fmt_term_brief_inner(fst, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, ", ", max_len, truncated) {
+                fmt_term_brief_inner(snd, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
         }
         Term::LetPair { pair, body } => {
-            format!(
-                "let (_, _) = {} in {}",
-                format_term_brief(pair),
-                format_term_brief(body)
-            )
+            if push_capped(out, "let (_, _) = ", max_len, truncated) {
+                fmt_term_brief_inner(pair, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " in ", max_len, truncated) {
+                fmt_term_brief_inner(body, next, max_depth, max_len, out, truncated);
+            }
         }
-        Term::UnitTy => "Unit".into(),
-        Term::UnitVal => "()".into(),
-        Term::BoolTy => "Bool".into(),
-        Term::BoolVal(b) => b.to_string(),
+        Term::UnitTy => {
+            let _ = push_capped(out, "Unit", max_len, truncated);
+        }
+        Term::UnitVal => {
+            let _ = push_capped(out, "()", max_len, truncated);
+        }
+        Term::BoolTy => {
+            let _ = push_capped(out, "Bool", max_len, truncated);
+        }
+        Term::BoolVal(b) => {
+            let _ = push_capped(out, &b.to_string(), max_len, truncated);
+        }
         Term::If {
             cond,
             then_br,
             else_br,
-        } => format!(
-            "if {} then {} else {}",
-            format_term_brief(cond),
-            format_term_brief(then_br),
-            format_term_brief(else_br)
-        ),
-        Term::IntTy(k) => k.name().into(),
+        } => {
+            if push_capped(out, "if ", max_len, truncated) {
+                fmt_term_brief_inner(cond, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " then ", max_len, truncated) {
+                fmt_term_brief_inner(then_br, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " else ", max_len, truncated) {
+                fmt_term_brief_inner(else_br, next, max_depth, max_len, out, truncated);
+            }
+        }
+        Term::IntTy(k) => {
+            let _ = push_capped(out, k.name(), max_len, truncated);
+        }
         Term::IntVal(k, n) => {
-            if *k == IntKind::U64 {
+            let s = if *k == IntKind::U64 {
                 n.to_string()
             } else if k.is_signed() {
                 format!("{}:{}", k.as_i64(*n), k.name())
             } else {
                 format!("{}:{}", k.normalize(*n), k.name())
-            }
+            };
+            let _ = push_capped(out, &s, max_len, truncated);
         }
-        Term::StrTy => "Str".into(),
+        Term::StrTy => {
+            let _ = push_capped(out, "Str", max_len, truncated);
+        }
         Term::StrVal(s) => {
-            if s.chars().count() > 64 {
+            let rendered = if s.chars().count() > 64 {
                 let prefix: String = s.chars().take(64).collect();
                 format!("{prefix:?}...")
             } else {
                 format!("{s:?}")
+            };
+            let _ = push_capped(out, &rendered, max_len, truncated);
+        }
+        Term::BytesTy => {
+            let _ = push_capped(out, "Bytes", max_len, truncated);
+        }
+        Term::BytesVal(b) => {
+            let _ = push_capped(out, &format!("Bytes({} B)", b.len()), max_len, truncated);
+        }
+        Term::PrimOp { op, args } => {
+            if push_capped(out, &format!("({op:?}"), max_len, truncated) {
+                for a in args {
+                    if !push_capped(out, " ", max_len, truncated) {
+                        return;
+                    }
+                    fmt_term_brief_inner(a, next, max_depth, max_len, out, truncated);
+                }
+                let _ = push_capped(out, ")", max_len, truncated);
             }
         }
-        Term::BytesTy => "Bytes".into(),
-        Term::BytesVal(b) => format!("Bytes({} B)", b.len()),
-        Term::PrimOp { op, args } => {
-            let parts: Vec<String> = args.iter().map(format_term_brief).collect();
-            format!("({op:?} {})", parts.join(" "))
-        }
         Term::RecordTy(fields) => {
-            let parts: Vec<String> = fields
-                .iter()
-                .map(|(k, v)| format!("{k}: {}", format_term_brief(v)))
-                .collect();
-            format!("{{ {} }}", parts.join(", "))
+            if push_capped(out, "{ ", max_len, truncated) {
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 && !push_capped(out, ", ", max_len, truncated) {
+                        return;
+                    }
+                    if push_capped(out, &format!("{k}: "), max_len, truncated) {
+                        fmt_term_brief_inner(v, next, max_depth, max_len, out, truncated);
+                    }
+                }
+                let _ = push_capped(out, " }", max_len, truncated);
+            }
         }
         Term::RecordVal(fields) => {
-            let parts: Vec<String> = fields
-                .iter()
-                .map(|(k, v)| format!("{k} = {}", format_term_brief(v)))
-                .collect();
-            format!("{{ {} }}", parts.join(", "))
+            if push_capped(out, "{ ", max_len, truncated) {
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 && !push_capped(out, ", ", max_len, truncated) {
+                        return;
+                    }
+                    if push_capped(out, &format!("{k} = "), max_len, truncated) {
+                        fmt_term_brief_inner(v, next, max_depth, max_len, out, truncated);
+                    }
+                }
+                let _ = push_capped(out, " }", max_len, truncated);
+            }
         }
-        Term::Proj { expr, field } => format!("{}.{field}", format_term_brief(expr)),
+        Term::Proj { expr, field } => {
+            fmt_term_brief_inner(expr, next, max_depth, max_len, out, truncated);
+            let _ = push_capped(out, &format!(".{field}"), max_len, truncated);
+        }
         Term::ArrayTy { len, elem_ty } => {
-            format!(
-                "Array {} {}",
-                format_term_brief(len),
-                format_term_brief(elem_ty)
-            )
+            if push_capped(out, "Array ", max_len, truncated) {
+                fmt_term_brief_inner(len, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " ", max_len, truncated) {
+                fmt_term_brief_inner(elem_ty, next, max_depth, max_len, out, truncated);
+            }
         }
-        Term::LazyTy(inner) => format!("Lazy {}", format_term_brief(inner)),
-        Term::LazyVal(inner) => format!("lazy({})", format_term_brief(inner)),
-        Term::Force(expr) => format!("force({})", format_term_brief(expr)),
-        Term::IsFlat(ty) => format!("IsFlat {}", format_term_brief(ty)),
-        Term::FlatProof(ty) => format!("flat({})", format_term_brief(ty)),
+        Term::LazyTy(inner) => {
+            if push_capped(out, "Lazy ", max_len, truncated) {
+                fmt_term_brief_inner(inner, next, max_depth, max_len, out, truncated);
+            }
+        }
+        Term::LazyVal(inner) => {
+            if push_capped(out, "lazy(", max_len, truncated) {
+                fmt_term_brief_inner(inner, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
+        }
+        Term::Force(expr) => {
+            if push_capped(out, "force(", max_len, truncated) {
+                fmt_term_brief_inner(expr, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
+        }
+        Term::IsFlat(ty) => {
+            if push_capped(out, "IsFlat ", max_len, truncated) {
+                fmt_term_brief_inner(ty, next, max_depth, max_len, out, truncated);
+            }
+        }
+        Term::FlatProof(ty) => {
+            if push_capped(out, "flat(", max_len, truncated) {
+                fmt_term_brief_inner(ty, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
+        }
         Term::DataTy { name, args } => {
             if args.is_empty() {
-                name.clone()
-            } else {
-                let parts: Vec<String> = args.iter().map(format_term_brief).collect();
-                format!("({name} {})", parts.join(" "))
+                let _ = push_capped(out, name, max_len, truncated);
+            } else if push_capped(out, &format!("({name}"), max_len, truncated) {
+                for a in args {
+                    if !push_capped(out, " ", max_len, truncated) {
+                        return;
+                    }
+                    fmt_term_brief_inner(a, next, max_depth, max_len, out, truncated);
+                }
+                let _ = push_capped(out, ")", max_len, truncated);
             }
         }
         Term::Ctor {
@@ -650,36 +825,69 @@ pub fn format_term_brief(t: &Term) -> String {
             fields,
             ..
         } => {
-            let parts: Vec<String> = fields.iter().map(format_term_brief).collect();
-            format!("{data_name}#{ctor_idx}({})", parts.join(", "))
+            if push_capped(out, &format!("{data_name}#{ctor_idx}("), max_len, truncated) {
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 && !push_capped(out, ", ", max_len, truncated) {
+                        return;
+                    }
+                    fmt_term_brief_inner(f, next, max_depth, max_len, out, truncated);
+                }
+                let _ = push_capped(out, ")", max_len, truncated);
+            }
         }
         Term::Match {
             scrutinee, arms, ..
-        } => format!(
-            "match {} ({} arms)",
-            format_term_brief(scrutinee),
-            arms.len()
-        ),
-        Term::Rec { arg_ty, ret_ty, .. } => format!(
-            "rec({} -> {})",
-            format_term_brief(arg_ty),
-            format_term_brief(ret_ty)
-        ),
-        Term::Eq { lhs, rhs, .. } => {
-            format!("{} == {}", format_term_brief(lhs), format_term_brief(rhs))
+        } => {
+            if push_capped(out, "match ", max_len, truncated) {
+                fmt_term_brief_inner(scrutinee, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, &format!(" ({} arms)", arms.len()), max_len, truncated);
         }
-        Term::Refl { val, .. } => format!("refl({})", format_term_brief(val)),
-        Term::BorrowTy(inner) => format!("&{}", format_term_brief(inner)),
-        Term::Borrow { target, obs, cont } => format!(
-            "borrow {} as & in {} ; {}",
-            format_term_brief(target),
-            format_term_brief(obs),
-            format_term_brief(cont)
-        ),
-        Term::TryAlt { primary, fallback } => format!(
-            "try-alt({}, {})",
-            format_term_brief(primary),
-            format_term_brief(fallback)
-        ),
+        Term::Rec { arg_ty, ret_ty, .. } => {
+            if push_capped(out, "rec(", max_len, truncated) {
+                fmt_term_brief_inner(arg_ty, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " -> ", max_len, truncated) {
+                fmt_term_brief_inner(ret_ty, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
+        }
+        Term::Eq { lhs, rhs, .. } => {
+            fmt_term_brief_inner(lhs, next, max_depth, max_len, out, truncated);
+            if push_capped(out, " == ", max_len, truncated) {
+                fmt_term_brief_inner(rhs, next, max_depth, max_len, out, truncated);
+            }
+        }
+        Term::Refl { val, .. } => {
+            if push_capped(out, "refl(", max_len, truncated) {
+                fmt_term_brief_inner(val, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
+        }
+        Term::BorrowTy(inner) => {
+            if push_capped(out, "&", max_len, truncated) {
+                fmt_term_brief_inner(inner, next, max_depth, max_len, out, truncated);
+            }
+        }
+        Term::Borrow { target, obs, cont } => {
+            if push_capped(out, "borrow ", max_len, truncated) {
+                fmt_term_brief_inner(target, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " as & in ", max_len, truncated) {
+                fmt_term_brief_inner(obs, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, " ; ", max_len, truncated) {
+                fmt_term_brief_inner(cont, next, max_depth, max_len, out, truncated);
+            }
+        }
+        Term::TryAlt { primary, fallback } => {
+            if push_capped(out, "try-alt(", max_len, truncated) {
+                fmt_term_brief_inner(primary, next, max_depth, max_len, out, truncated);
+            }
+            if push_capped(out, ", ", max_len, truncated) {
+                fmt_term_brief_inner(fallback, next, max_depth, max_len, out, truncated);
+            }
+            let _ = push_capped(out, ")", max_len, truncated);
+        }
     }
 }

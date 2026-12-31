@@ -1881,7 +1881,29 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 env.kind.name()
             ));
         }
-        glam_db::unpack_commit_envelope(&env).map_err(|e| e.to_string())?;
+        let commit = glam_db::unpack_commit_envelope(&env).map_err(|e| e.to_string())?;
+        if commit.root_spec != sh {
+            return Err(format!(
+                "remote ref '{rproj}/{rref}' advertised root_spec {sh} != commit.root_spec {}",
+                commit.root_spec
+            ));
+        }
+        let spec_env = db
+            .get_envelope(&commit.root_spec)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "pulled commit root_spec {} missing from store",
+                    commit.root_spec
+                )
+            })?;
+        if spec_env.kind != NodeKind::Spec {
+            return Err(format!(
+                "pulled commit root_spec {} is {}, expected spec",
+                commit.root_spec,
+                spec_env.kind.name()
+            ));
+        }
 
         db.upsert_remote_ref(&RemoteRefEntry {
             remote: remote_name.clone(),
@@ -1925,7 +1947,23 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 env.kind.name()
             ));
         }
-        glam_db::unpack_commit_envelope(&env).map_err(|e| e.to_string())?;
+        let commit = glam_db::unpack_commit_envelope(&env).map_err(|e| e.to_string())?;
+        let spec_env = db
+            .get_envelope(&commit.root_spec)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "pulled commit root_spec {} missing from store",
+                    commit.root_spec
+                )
+            })?;
+        if spec_env.kind != NodeKind::Spec {
+            return Err(format!(
+                "pulled commit root_spec {} is {}, expected spec",
+                commit.root_spec,
+                spec_env.kind.name()
+            ));
+        }
         db.upsert_ref(&RefEntry {
             project: local_proj.clone(),
             ref_name: local_ref.clone(),
@@ -2301,7 +2339,17 @@ pub(crate) fn shell_target_spec(
         let tok = tokens[i].as_str();
         if matches!(
             tok,
-            "--timeout-ms" | "--threads" | "--target" | "-o" | "--output" | "--entry"
+            "--timeout-ms"
+                | "--threads"
+                | "-t"
+                | "--target"
+                | "-o"
+                | "--out"
+                | "--output"
+                | "-e"
+                | "--entry"
+                | "--as"
+                | "--trust-proofs"
         ) {
             i += 2;
             continue;
@@ -2332,6 +2380,27 @@ pub(crate) fn shell_target_spec(
         cur_ref.to_string()
     } else {
         format!("{cur_proj}/{cur_ref}")
+    }
+}
+
+pub(crate) fn apply_shell_cd(cwd_prefix: &mut Vec<String>, seg: &str) {
+    if seg.starts_with('/') {
+        cwd_prefix.clear();
+    }
+    for part in seg.trim_start_matches('/').split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                cwd_prefix.pop();
+            }
+            dotted => {
+                for s in dotted.split('.') {
+                    if !s.is_empty() {
+                        cwd_prefix.push(s.to_string());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2393,21 +2462,7 @@ fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
             "cd" => match tokens.get(1).map(String::as_str) {
                 None | Some("/") => cwd_prefix.clear(),
-                Some("..") => {
-                    cwd_prefix.pop();
-                }
-                Some(seg) => {
-                    if seg.starts_with('/') {
-                        cwd_prefix.clear();
-                    }
-                    for s in seg.trim_start_matches('/').split(['/', '.']) {
-                        if s == ".." {
-                            cwd_prefix.pop();
-                        } else if !s.is_empty() && s != "." {
-                            cwd_prefix.push(s.to_string());
-                        }
-                    }
-                }
+                Some(seg) => apply_shell_cd(&mut cwd_prefix, seg),
             },
             "ls" => {
                 if let Ok((_, _, ch)) = db.resolve_target(&cur_proj, Some(&cur_ref))
