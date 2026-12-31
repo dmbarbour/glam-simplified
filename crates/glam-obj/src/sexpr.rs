@@ -532,6 +532,9 @@ struct ElabCtx {
     deps: BTreeMap<(bool, usize, SlotPath), bool>,
     /// Current recursion depth inside `elab_term` (guarded against deep stack overflow, AUD-055b).
     elab_depth: usize,
+    /// Current non-`Let` core `Term` AST depth (tracks flat binder/app spines separately from
+    /// S-expr nesting depth so 64+ flat binders round-trip cleanly within `MAX_ELAB_DEPTH = 64`, `R13-S2-09`).
+    ast_depth: usize,
 }
 
 impl ElabCtx {
@@ -629,10 +632,10 @@ impl ElabCtx {
 
     fn check_flat_chain(&self, kind: &str, added: usize) -> Result<(), SexprError> {
         const MAX_NON_LET_DEPTH: usize = 128;
-        if self.elab_depth.saturating_add(added) > MAX_NON_LET_DEPTH {
+        if self.ast_depth.saturating_add(added.saturating_sub(1)) > MAX_NON_LET_DEPTH {
             return Err(SexprError::elab(format!(
                 "`{kind}` chain depth ({} + {added}) exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})",
-                self.elab_depth
+                self.ast_depth
             )));
         }
         Ok(())
@@ -640,6 +643,7 @@ impl ElabCtx {
 
     fn elab_term(&mut self, s: &Sexpr) -> Result<Term, SexprError> {
         const MAX_ELAB_DEPTH: usize = 64;
+        const MAX_NON_LET_DEPTH: usize = 128;
         if self.elab_depth == 0 {
             // Iterative O(1)-stack pre-check so hostilely deep S-exprs never enter recursive elaboration.
             let mut stack: Vec<(&Sexpr, usize)> = vec![(s, 0)];
@@ -661,7 +665,13 @@ impl ElabCtx {
                 "term nesting exceeds max elaboration depth ({MAX_ELAB_DEPTH})"
             )));
         }
+        if self.ast_depth >= MAX_NON_LET_DEPTH {
+            return Err(SexprError::elab(format!(
+                "term AST depth exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})"
+            )));
+        }
         self.elab_depth += 1;
+        self.ast_depth += 1;
         let res = match s {
             Sexpr::Str(v) => Ok(Term::StrVal(v.clone())),
             Sexpr::Bytes(b) => Ok(Term::BytesVal(b.clone())),
@@ -669,6 +679,7 @@ impl ElabCtx {
             Sexpr::List(items) => self.elab_list(items),
         };
         self.elab_depth -= 1;
+        self.ast_depth -= 1;
         res
     }
 
@@ -800,7 +811,8 @@ impl ElabCtx {
                 }
                 let added = items.len() - 1;
                 self.check_flat_chain(":auto", added)?;
-                self.elab_depth += added;
+                let extra = added.saturating_sub(1);
+                self.ast_depth += extra;
                 let res = (|| {
                     let mut acc =
                         Term::app(Term::Global("@auto".into()), self.elab_term(&items[1])?);
@@ -809,7 +821,7 @@ impl ElabCtx {
                     }
                     Ok(acc)
                 })();
-                self.elab_depth -= added;
+                self.ast_depth -= extra;
                 res
             }
             "unfold" => {
@@ -858,9 +870,10 @@ impl ElabCtx {
                     }
                     return Err(e);
                 }
-                self.elab_depth += added;
+                let extra = added.saturating_sub(1);
+                self.ast_depth += extra;
                 let body_res = self.elab_term(&items[2]);
-                self.elab_depth -= added;
+                self.ast_depth -= extra;
                 let mut body_ty = match body_res {
                     Ok(b) => b,
                     Err(e) => {
@@ -882,7 +895,8 @@ impl ElabCtx {
                 }
                 let added = items.len() - 2;
                 self.check_flat_chain(":->", added)?;
-                self.elab_depth += added;
+                let extra = added.saturating_sub(1);
+                self.ast_depth += extra;
                 let res = (|| {
                     let mut acc = self.elab_term(items.last().unwrap())?;
                     for param in items[1..items.len() - 1].iter().rev() {
@@ -900,7 +914,7 @@ impl ElabCtx {
                     }
                     Ok(acc)
                 })();
-                self.elab_depth -= added;
+                self.ast_depth -= extra;
                 res
             }
             "lam" => {
@@ -913,9 +927,10 @@ impl ElabCtx {
                     }
                     return Err(e);
                 }
-                self.elab_depth += added;
+                let extra = added.saturating_sub(1);
+                self.ast_depth += extra;
                 let body_res = self.elab_term(&items[2]);
-                self.elab_depth -= added;
+                self.ast_depth -= extra;
                 let mut body = match body_res {
                     Ok(b) => b,
                     Err(e) => {
@@ -1429,9 +1444,10 @@ impl ElabCtx {
                         self.push_local(vm, vn.clone())?;
                         arm_binders.push(vm);
                     }
-                    self.elab_depth += added;
+                    let extra = added.saturating_sub(1);
+                    self.ast_depth += extra;
                     let body_res = self.elab_term(&ap[3]);
-                    self.elab_depth -= added;
+                    self.ast_depth -= extra;
                     let mut body = match body_res {
                         Ok(b) => b,
                         Err(e) => {
@@ -1468,7 +1484,8 @@ impl ElabCtx {
         }
         let added = items.len() - 2;
         self.check_flat_chain(lbl, added)?;
-        self.elab_depth += added;
+        let extra = added.saturating_sub(1);
+        self.ast_depth += extra;
         let res = (|| {
             let mut acc = self.elab_term(&items[1])?;
             for next in &items[2..] {
@@ -1477,7 +1494,7 @@ impl ElabCtx {
             }
             Ok(acc)
         })();
-        self.elab_depth -= added;
+        self.ast_depth -= extra;
         res
     }
 
@@ -1494,7 +1511,8 @@ impl ElabCtx {
     fn elab_curried_app(&mut self, items: &[Sexpr]) -> Result<Term, SexprError> {
         let added = items.len().saturating_sub(1);
         self.check_flat_chain("app", added)?;
-        self.elab_depth += added;
+        let extra = added.saturating_sub(1);
+        self.ast_depth += extra;
         let res = (|| {
             let mut fun = self.elab_term(&items[0])?;
             for arg in &items[1..] {
@@ -1503,7 +1521,7 @@ impl ElabCtx {
             }
             Ok(fun)
         })();
-        self.elab_depth -= added;
+        self.ast_depth -= extra;
         res
     }
 
@@ -2374,9 +2392,10 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                     ctx.push_local(mult, name)?;
                     binders.push((mult, pty));
                 }
-                ctx.elab_depth += binders.len();
+                let extra = binders.len().saturating_sub(1);
+                ctx.ast_depth += extra;
                 let mut body = ctx.elab_term(&parts[3])?;
-                ctx.elab_depth -= binders.len();
+                ctx.ast_depth -= extra;
                 let mut contract = Term::Type(0);
                 for (mult, pty) in binders.into_iter().rev() {
                     ctx.pop_local();

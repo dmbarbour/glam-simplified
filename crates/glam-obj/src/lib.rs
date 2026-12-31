@@ -8848,4 +8848,482 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r13_s2_wire_pathmap_local_spec_backfill_scc_and_sexpr() {
+        use crate::envelope::{pack_spec_envelope, unpack_spec_envelope};
+        use crate::path::parse_slot_symbol;
+        use crate::sexpr::{parse_term_sexpr, parse_tx_sexpr, print_term};
+        use glam_hash::HashAlg;
+        use glam_kernel::{Env, Term, Usage};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).expect("parse tx");
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+
+        // ------------------------------------------------------------------
+        // R13-S2-01 (HIGH): `expand_using_binder_body` MUST meter against
+        // `LowerCtx` AND validate `@bundle-var:` targets via `parse_nonempty_sentinel_path`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut node = SpecNode::new();
+            // Trait T with 500 members:
+            for i in 0..500usize {
+                node = node.with_clause(SlotClause::new(
+                    SlotPath::new(["T", &format!("m{i}")]),
+                    ClauseKind::Abstract {
+                        contract: Term::u64_ty(),
+                        deps: vec![],
+                    },
+                ));
+            }
+            // Body with 1,000 calls forwarding `(:bundle T $t)` -> 1,000 * 500 * 2 = 1,000,000 > MAX_LOWERED_NODES!
+            let fwd = Term::app(Term::Global("@bundle-var:T".into()), Term::Var(0));
+            let single_call = Term::app(Term::u64_val(0), fwd);
+            let fields: Vec<(String, Term)> = (0..1_000usize)
+                .map(|i| (format!("f{i}"), single_call.clone()))
+                .collect();
+            let body = Term::RecordVal(fields);
+            node = node.with_clause(SlotClause::new(
+                SlotPath::single("bomb"),
+                ClauseKind::Introduce {
+                    contract: Term::pi(
+                        Usage::Many,
+                        Term::Global("@using:T".into()),
+                        Term::u64_ty(),
+                    ),
+                    body: SlotBody::term(
+                        Term::lam(Usage::Many, Term::Global("@using:T".into()), body),
+                        vec![],
+                    ),
+                },
+            ));
+            let sh = store.insert(node);
+            let t0 = std::time::Instant::now();
+            let res = resolve_object(&mut store, sh);
+            assert!(
+                matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
+                "R13-S2-01: expand_using_binder_body must meter bundle expansions (got {res:?})"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 3_000,
+                "R13-S2-01: metered rejection took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-02 (HIGH): `PathMap::try_compose` MUST use prefix-range scan
+        // (`O(R log R)` on disjoint maps) AND bound cumulative compose work!
+        // ------------------------------------------------------------------
+        {
+            let mut r_in = BTreeMap::new();
+            let mut r_out = BTreeMap::new();
+            for i in 0..2_000usize {
+                r_in.insert(vec![format!("in{i:04}")], Some(vec![format!("mid{i:04}")]));
+                r_out.insert(vec![format!("out{i:04}")], Some(vec![format!("dst{i:04}")]));
+            }
+            let pm_in = PathMap::from_rules(r_in).unwrap();
+            let pm_out = PathMap::from_rules(r_out).unwrap();
+            let t0 = std::time::Instant::now();
+            let _ = pm_out.try_compose(&pm_in);
+            assert!(
+                t0.elapsed().as_millis() < 200,
+                "R13-S2-02a: disjoint 2k x 2k PathMap::try_compose took {:?} (expected O(R log R))",
+                t0.elapsed()
+            );
+
+            // Hostile 2k-rule `inner` collapsing every key to `[]` composed under 2k-rule `outer`:
+            let mut collapse_in = BTreeMap::new();
+            for i in 0..2_000usize {
+                collapse_in.insert(vec![format!("c{i:04}")], Some(vec![]));
+            }
+            let pm_col = PathMap::from_rules(collapse_in).unwrap();
+            let t1 = std::time::Instant::now();
+            let r = pm_out.try_compose(&pm_col);
+            assert!(
+                r.is_err(),
+                "R13-S2-02b: collapsing 2k x 2k PathMap::try_compose must hit rule/work limit"
+            );
+            assert!(
+                t1.elapsed().as_millis() < 200,
+                "R13-S2-02b: hostile collapsing try_compose took {:?}",
+                t1.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-03 (HIGH): `parse_slot_symbol` & `envelope.rs` MUST reject
+        // empty segments, reserved/injected chars, `#` on wire `@bundle:`, & overlong paths!
+        // ------------------------------------------------------------------
+        {
+            for bad in [
+                "a..b",
+                "a.",
+                "..",
+                "@prior.",
+                "a.@root",
+                "Foo) (Bar",
+                "foo#bar",
+                &vec!["a"; 260].join("."),
+            ] {
+                assert!(
+                    parse_slot_symbol(bad).is_none(),
+                    "R13-S2-03a: parse_slot_symbol must reject malformed symbol '{bad}'"
+                );
+            }
+            for bad_global in [
+                "a..b",
+                "Foo) (Bar",
+                "@bundle:T|I#forged",
+                "@ctor:bad",
+                "@layer.0.foo",
+            ] {
+                let node = SpecNode::new().with_clause(SlotClause::new(
+                    SlotPath::single("x"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::Global(bad_global.into()), vec![]),
+                    },
+                ));
+                let env = pack_spec_envelope(&node, HashAlg::Blake3_256);
+                let dec = unpack_spec_envelope(&env);
+                assert!(
+                    dec.is_err(),
+                    "R13-S2-03b: unpack_spec_envelope must reject malformed Global '{bad_global}'"
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-04 (HIGH): `local_spec` nested `replace_parents` MUST preserve
+        // `LateBound` guard lineage AND `remove_parents` MUST NOT wipe sibling parents!
+        // ------------------------------------------------------------------
+        {
+            // (4b) `remove_parents` on A.Child MUST NOT wipe Sib's parent P3 when B inherits [Sib, ^A]:
+            let mut store = SpecStore::new();
+            let p1 = insert_tx(&mut store, "(:tx (:introduce from_p1 : :U64 = 1))");
+            let p2 = insert_tx(&mut store, "(:tx (:introduce from_p2 : :U64 = 2))");
+            let p3 = insert_tx(&mut store, "(:tx (:introduce from_p3 : :U64 = 3))");
+            let base = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("Child"),
+                ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![
+                        ParentEdge::static_parent(p1.clone()),
+                        ParentEdge::static_parent(p2),
+                    ],
+                    ..SpecDelta::default()
+                }),
+            )));
+            let sib = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("Child"),
+                ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::static_parent(p3)],
+                    ..SpecDelta::default()
+                }),
+            )));
+            let host = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("A"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::static_parent(base)],
+                            clauses: vec![SlotClause::new(
+                                SlotPath::single("Child"),
+                                ClauseKind::Extend(SpecDelta {
+                                    remove_parents: vec![p1],
+                                    ..SpecDelta::default()
+                                }),
+                            )],
+                            ..SpecDelta::default()
+                        }),
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("B"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![
+                                ParentEdge::static_parent(sib),
+                                ParentEdge::late_bound_at(1, SlotPath::single("A")),
+                            ],
+                            ..SpecDelta::default()
+                        }),
+                    )),
+            );
+            let obj = resolve_object(&mut store, host).expect("R13-S2-04b resolve");
+            assert!(
+                obj.slots
+                    .contains_key(&SlotPath::new(["B", "Child", "from_p3"])),
+                "R13-S2-04b: remove_parents on A.Child must NOT wipe sibling parent P3 in B.Child"
+            );
+            assert!(
+                obj.slots
+                    .contains_key(&SlotPath::new(["B", "Child", "from_p2"])),
+                "R13-S2-04b: surviving parent P2 must be inherited in B.Child"
+            );
+            assert!(
+                !obj.slots
+                    .contains_key(&SlotPath::new(["B", "Child", "from_p1"])),
+                "R13-S2-04b: removed parent P1 must remain removed in B.Child"
+            );
+
+            // (4a) `replace_parents` with LateBound prototype under restricted firewall MUST preserve guard lineage:
+            let mut store2 = SpecStore::new();
+            let secret = insert_tx(&mut store2, "(:tx (:introduce s : :U64 = 9))");
+            let use_secret = insert_tx(&mut store2, "(:tx (:introduce leak : :U64 = s))");
+            let firewall = EdgeMap::unified(PathMap::identity().forbid_prefix(["s"]));
+            let host2 = store2.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(secret))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Proto"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::static_parent(use_secret)],
+                            ..SpecDelta::default()
+                        }),
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("A"),
+                        ClauseKind::Extend(SpecDelta {
+                            clauses: vec![SlotClause::new(
+                                SlotPath::single("Child"),
+                                ClauseKind::Extend(SpecDelta {
+                                    replace_parents: Some(vec![ParentEdge::LateBound {
+                                        depth: 2,
+                                        target_slot: SlotPath::single("Proto"),
+                                        edge_map: firewall,
+                                    }]),
+                                    ..SpecDelta::default()
+                                }),
+                            )],
+                            ..SpecDelta::default()
+                        }),
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("B"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::late_bound_at(1, SlotPath::single("A"))],
+                            ..SpecDelta::default()
+                        }),
+                    )),
+            );
+            let res2 = resolve_object(&mut store2, host2);
+            assert!(
+                matches!(res2, Err(ObjError::ForbiddenPath { .. })),
+                "R13-S2-04a: nested replace_parents LateBound firewall must not be dropped (got {res2:?})"
+            );
+
+            // (4a-ii) `replace_parents` carrying a `LateBound` prototype with a virtualized `BundleGuard`
+            // (`Impl -> RealImpl` under `Proto`): `B` inheriting `^A` MUST preserve `replace_late_origins`
+            // so `B.Child.use_k` resolves to `RealImpl.k` (99) instead of failing or reading unvirtualized `Impl.k`!
+            let mut store3 = SpecStore::new();
+            let real_impl = insert_tx(
+                &mut store3,
+                r#"(:tx
+                  (:extend Tr (:abstract k : :U64))
+                  (:extend RealImpl (:introduce k : :U64 = 99))
+                  (:introduce apply_tr : (:pi ((:using $t : Tr)) :U64) =
+                    (:lam ((:using $t : Tr)) $t.k)))"#,
+            );
+            let proto_src = insert_tx(
+                &mut store3,
+                r#"(:tx
+                  (:introduce use_k : :U64 = (apply_tr (:bundle Tr Impl))))"#,
+            );
+            let virt = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity().with_prefix_rule(["Impl"], Some(["RealImpl"])),
+            );
+            let host3 = store3.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Proto"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![
+                                ParentEdge::static_parent(real_impl),
+                                ParentEdge::mapped(proto_src, virt),
+                            ],
+                            ..SpecDelta::default()
+                        }),
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("A"),
+                        ClauseKind::Extend(SpecDelta {
+                            clauses: vec![SlotClause::new(
+                                SlotPath::single("Child"),
+                                ClauseKind::Extend(SpecDelta {
+                                    replace_parents: Some(vec![ParentEdge::late_bound_at(
+                                        2,
+                                        SlotPath::single("Proto"),
+                                    )]),
+                                    ..SpecDelta::default()
+                                }),
+                            )],
+                            ..SpecDelta::default()
+                        }),
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("B"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::late_bound_at(1, SlotPath::single("A"))],
+                            ..SpecDelta::default()
+                        }),
+                    )),
+            );
+            let rep3 = check_object(&mut store3, &mut CheckCache::new(), &Env::new(), host3)
+                .expect("R13-S2-04a-ii: replace_parents LateBound BundleGuard lineage must survive into B.Child");
+            assert!(
+                rep3.resolved
+                    .slots
+                    .contains_key(&SlotPath::new(["B", "Child", "use_k"])),
+                "R13-S2-04a-ii: B.Child.use_k must resolve cleanly via preserved BundleGuard"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-05 (HIGH): `Default(None) -> Override(None)` followed by
+        // `Abstract(C)` / `Default(Some(C))` / `Override(Some(C))` MUST backfill!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let a = insert_tx(&mut store, "(:tx (:default x = 1))");
+            let b = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(a))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                            uses_prior: false,
+                        },
+                    )),
+            );
+            let c = insert_tx(&mut store, "(:tx (:abstract x : :U64))");
+            let r1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(b.clone()))
+                    .with_parent(ParentEdge::static_parent(c.clone())),
+            );
+            let r2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(c))
+                    .with_parent(ParentEdge::static_parent(b)),
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), r1)
+                .expect("R13-S2-05: Root1 [B, C] must check cleanly");
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), r2).expect(
+                "R13-S2-05: Root2 [C, B] must backfill Default(None)->Override(None) contract cleanly",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-06 (HIGH): `build_synth_env` & `build_mode_env` MUST register
+        // inductives by topological SCC (not atomically)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Tag () (A) (B))
+                  (:data Indexed ((~t : ^Tag) (~pf : (:Eq ^Tag ~t (:ctor ^Tag.A)))) (Mk ($ :U64)))
+                  (:struct :opaque Wrap (t : ^Tag))
+                  (:introduce w : Wrap = (:new (:unfold Wrap) (t (:ctor Tag.A))))
+                  (:override w =
+                    (:let ($a : Wrap) _w
+                      (:let ($b : Wrap) _w $a)))
+                  (:introduce id_u64 : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T) =
+                    (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+                  (:introduce auto_tag : Wrap = (:auto id_u64 w)))"#,
+            );
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh).expect(
+                "R13-S2-06: SCC registration in build_mode_env & build_synth_env must succeed",
+            );
+            if let Some(ResolvedSlot::Term { layers, .. }) =
+                rep.resolved.slots.get(&SlotPath::single("w"))
+            {
+                assert_eq!(
+                    layers[1].prior_mult,
+                    Usage::Many,
+                    "R13-S2-06: Wrap over unrestricted Tag must have prior_mult == Usage::Many"
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-07 (MEDIUM): Multi-layer cooperative `@prior` type aliases
+        // MUST be elaborated in `build_mode_env`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :linear Tok (v : :U64))
+                  (:introduce MyLin : (:Type 0) = Tok)
+                  (:override MyLin = (:sigma (!x : _MyLin) :U64))
+                  (:introduce v : MyLin =
+                    (:pair (! (:new Tok (v 1))) 2 : (:sigma (!x : Tok) :U64)))
+                  (:override v = _v)
+                  (:extend Tr
+                    (:abstract tok : ^MyLin))
+                  (:introduce use_tr : (:pi ((:using $t : Tr)) MyLin) =
+                    (:lam ((:using $t : Tr)) $t.tok)))"#,
+            );
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh)
+                .expect("R13-S2-07: multi-layer @prior linear type alias must check cleanly");
+            if let Some(ResolvedSlot::Term { layers, .. }) =
+                rep.resolved.slots.get(&SlotPath::single("v"))
+            {
+                assert_eq!(
+                    layers[1].prior_mult,
+                    Usage::One,
+                    "R13-S2-07: multi-layer @prior linear alias MyLin must yield prior_mult == Usage::One"
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-08 (MEDIUM): `Abstract` contract `ReadDep::Impl` (`:unfold`)
+        // MUST survive when realized by `Default(None)` / `Override(None)`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce T : (:Type 0) = :U64)
+                  (:abstract f : (:unfold T))
+                  (:default f = 42))"#,
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh).expect(
+                "R13-S2-08: Abstract (:unfold T) ReadDep::Impl must survive into Default(None) slot",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S2-09 (MEDIUM): 64-binder & 65-binder `:lam`/`:pi` flat spines
+        // MUST round-trip cleanly through `print_term_sexpr` -> `parse_term_sexpr`!
+        // ------------------------------------------------------------------
+        {
+            for n in [64usize, 65usize, 96usize] {
+                let mut t = Term::Var(0);
+                for _ in 0..n {
+                    t = Term::lam(Usage::Many, Term::u64_ty(), t);
+                }
+                let empty = BTreeSet::new();
+                let printed = print_term(&t, &empty, &empty, &empty);
+                let (parsed, _) = parse_term_sexpr(&printed).unwrap_or_else(|e| {
+                    panic!("R13-S2-09: {n}-binder Lam failed round-trip parse: {e:?}\n{printed}")
+                });
+                assert_eq!(parsed, t, "R13-S2-09: {n}-binder Lam round-trip mismatch");
+            }
+        }
+    }
 }

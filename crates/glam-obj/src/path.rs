@@ -157,19 +157,30 @@ pub enum GlobalSlotRef {
     Prior { depth: usize, path: SlotPath },
 }
 
-/// Parse a canonical `Term::Global` slot symbol (`a.b`, `.`, `^a.b`, `@prior.a.b`, `^@prior.a.b`).
-///
-/// Returns `None` for special lowering sentinels (`@ctor:...`, `@match:...`, `@with:...`,
-/// `@local...`) and for ambient kernel builtins when caller filters them.
-pub fn parse_slot_symbol(name: &str) -> Option<GlobalSlotRef> {
-    if name.starts_with("@ctor:")
-        || name.starts_with("@match:")
-        || name.starts_with("@with:")
-        || name.starts_with("@root.")
-    {
+fn parse_validated_dotted_path(s: &str) -> Option<SlotPath> {
+    if s.is_empty() {
         return None;
     }
+    let mut segs = Vec::new();
+    for seg in s.split('.') {
+        if segs.len() >= MAX_PATH_SEGMENTS || !is_valid_slot_segment(seg) {
+            return None;
+        }
+        segs.push(seg.to_string());
+    }
+    Some(SlotPath(segs))
+}
+
+/// Parse a canonical `Term::Global` slot symbol (`a.b`, `.`, `^a.b`, `@prior.a.b`, `^@prior.a.b`).
+///
+/// Validates every segment with `is_valid_slot_segment` and enforces `MAX_PATH_SEGMENTS` on both
+/// path segments and `^` escape depth (`R13-S2-03`). Returns `None` for lowering sentinels
+/// (`@ctor:...`, `@match:...`, `@with:...`, `@root...`) and malformed/empty-segment paths.
+pub fn parse_slot_symbol(name: &str) -> Option<GlobalSlotRef> {
     let depth = name.bytes().take_while(|&b| b == b'^').count();
+    if depth > MAX_PATH_SEGMENTS {
+        return None;
+    }
     let rest = &name[depth..];
     if rest == "@prior" {
         return Some(GlobalSlotRef::Prior {
@@ -178,10 +189,8 @@ pub fn parse_slot_symbol(name: &str) -> Option<GlobalSlotRef> {
         });
     }
     if let Some(p) = rest.strip_prefix("@prior.") {
-        return Some(GlobalSlotRef::Prior {
-            depth,
-            path: SlotPath::from_dotted(p),
-        });
+        let path = parse_validated_dotted_path(p)?;
+        return Some(GlobalSlotRef::Prior { depth, path });
     }
     if rest == "." {
         return Some(GlobalSlotRef::Final {
@@ -192,10 +201,8 @@ pub fn parse_slot_symbol(name: &str) -> Option<GlobalSlotRef> {
     if rest.is_empty() || rest.starts_with('@') {
         return None;
     }
-    Some(GlobalSlotRef::Final {
-        depth,
-        path: SlotPath::from_dotted(rest),
-    })
+    let path = parse_validated_dotted_path(rest)?;
+    Some(GlobalSlotRef::Final { depth, path })
 }
 
 impl fmt::Display for SlotPath {
@@ -215,6 +222,9 @@ pub struct ForbiddenPath {
 pub const MAX_PATHMAP_RULES: usize = 2_048;
 /// Maximum number of path segments in a `PathMap` rule key/target (`R6-S2-04`).
 pub const MAX_PATH_SEGMENTS: usize = 256;
+
+/// Maximum work units permitted in a single standalone `PathMap::try_compose` (`R13-S2-02`).
+pub const MAX_SINGLE_COMPOSE_WORK: usize = 65_536;
 
 /// Canonical greedy longest-prefix rewrite table: `Prefix -> Option<Prefix>`.
 ///
@@ -463,8 +473,12 @@ impl PathMap {
         Ok(key.to_vec())
     }
 
-    /// Exact associative composition with bounded rule/depth limits (`R6-S2-04`).
-    pub fn try_compose(&self, inner: &PathMap) -> Result<PathMap, &'static str> {
+    /// Exact associative composition with bounded rule/depth AND cumulative work limits (`R6-S2-04`, `R13-S2-02`).
+    pub fn try_compose_metered(
+        &self,
+        inner: &PathMap,
+        work_budget: &mut usize,
+    ) -> Result<PathMap, &'static str> {
         if self.is_identity() {
             return Ok(inner.clone());
         }
@@ -472,7 +486,17 @@ impl PathMap {
             return Ok(self.clone());
         }
 
+        let mut charge = |cost: usize| -> Result<(), &'static str> {
+            let c = cost.max(1);
+            if c > *work_budget {
+                return Err("PathMap composition exceeded cumulative work limit");
+            }
+            *work_budget -= c;
+            Ok(())
+        };
+
         // Materialize implicit `[] -> Some([])` in effective copies.
+        charge(self.rules.len() + inner.rules.len() + 2)?;
         let mut inner_eff = inner.rules.clone();
         inner_eff
             .entry(Vec::new())
@@ -485,6 +509,7 @@ impl PathMap {
         let mut result: BTreeMap<Vec<String>, Option<Vec<String>>> = BTreeMap::new();
 
         for (p1, rhs1) in &inner_eff {
+            charge(p1.len() + 1)?;
             let Some(q1) = rhs1 else {
                 result.insert(p1.clone(), None);
                 if result.len() > MAX_PATHMAP_RULES {
@@ -494,6 +519,7 @@ impl PathMap {
             };
 
             // Base mapping of `p1` itself through `outer`.
+            charge(q1.len() + 1)?;
             let base_img = self.apply_key_raw(q1).ok();
             if base_img
                 .as_ref()
@@ -511,31 +537,43 @@ impl PathMap {
                 continue;
             }
 
-            // Refine for every rule `p2` in `outer_eff` strictly extending `q1` (`p2 = q1 ++ suffix`).
-            for (p2, rhs2) in &outer_eff {
-                if p2.len() > q1.len() && p2.starts_with(q1) {
-                    let suffix = &p2[q1.len()..];
-                    if p1.len() + suffix.len() > MAX_PATH_SEGMENTS {
-                        return Err("PathMap composition exceeded segment depth limit");
-                    }
-                    let mut cand = Vec::with_capacity(p1.len() + suffix.len());
-                    cand.extend(p1.iter().cloned());
-                    cand.extend(suffix.iter().cloned());
+            // Prefix-range scan: all keys `p2` starting with `q1` are contiguous in `BTreeMap`
+            // starting at `q1`, dropping disjoint composition from `O(R^2)` to `O(R log R)` (`R13-S2-02`)!
+            for (p2, rhs2) in outer_eff.range(q1.clone()..) {
+                if !p2.starts_with(q1) {
+                    break;
+                }
+                if p2.len() == q1.len() {
+                    continue;
+                }
+                let suffix = &p2[q1.len()..];
+                charge(p1.len() + suffix.len() + 1)?;
+                if p1.len() + suffix.len() > MAX_PATH_SEGMENTS {
+                    return Err("PathMap composition exceeded segment depth limit");
+                }
+                let mut cand = Vec::with_capacity(p1.len() + suffix.len());
+                cand.extend(p1.iter().cloned());
+                cand.extend(suffix.iter().cloned());
 
-                    // Skip if a strictly longer rule in `inner_eff` shadows `cand` (it owns that region!).
-                    let shadowed =
-                        (p1.len() + 1..=cand.len()).any(|len| inner_eff.contains_key(&cand[..len]));
-                    if !shadowed {
-                        result.insert(cand, rhs2.clone());
-                        if result.len() > MAX_PATHMAP_RULES {
-                            return Err("PathMap composition exceeded rule limit");
-                        }
+                // Skip if a strictly longer rule in `inner_eff` shadows `cand` (it owns that region!).
+                let shadowed =
+                    (p1.len() + 1..=cand.len()).any(|len| inner_eff.contains_key(&cand[..len]));
+                if !shadowed {
+                    result.insert(cand, rhs2.clone());
+                    if result.len() > MAX_PATHMAP_RULES {
+                        return Err("PathMap composition exceeded rule limit");
                     }
                 }
             }
         }
 
         Ok(prune_rules(result))
+    }
+
+    /// Exact associative composition with bounded rule/depth/work limits (`R6-S2-04`, `R13-S2-02`).
+    pub fn try_compose(&self, inner: &PathMap) -> Result<PathMap, &'static str> {
+        let mut budget = MAX_SINGLE_COMPOSE_WORK;
+        self.try_compose_metered(inner, &mut budget)
     }
 
     /// Exact associative composition:
@@ -589,7 +627,7 @@ pub fn is_valid_slot_segment(seg: &str) -> bool {
     !seg.bytes().any(|b| {
         matches!(
             b,
-            b'.' | b'^' | b':' | b'|' | b'(' | b')' | b'"' | b';' | b'\\'
+            b'.' | b'^' | b':' | b'|' | b'#' | b'(' | b')' | b'"' | b';' | b'\\'
         ) || b.is_ascii_whitespace()
             || b < 0x20
             || b == 0x7f
@@ -693,17 +731,27 @@ impl EdgeMap {
         self.defs().rules.len() + self.refs().rules.len()
     }
 
-    /// Exact pairwise associative composition with bounded limits (`R6-S2-04`).
-    pub fn try_compose(&self, inner: &EdgeMap) -> Result<EdgeMap, &'static str> {
+    /// Exact pairwise associative composition with bounded limits & shared work budget (`R13-S2-02`).
+    pub fn try_compose_metered(
+        &self,
+        inner: &EdgeMap,
+        work_budget: &mut usize,
+    ) -> Result<EdgeMap, &'static str> {
         match (self, inner) {
-            (EdgeMap::Unified(outer), EdgeMap::Unified(inn)) => {
-                Ok(EdgeMap::Unified(outer.try_compose(inn)?))
-            }
+            (EdgeMap::Unified(outer), EdgeMap::Unified(inn)) => Ok(EdgeMap::Unified(
+                outer.try_compose_metered(inn, work_budget)?,
+            )),
             _ => Ok(EdgeMap::split(
-                self.defs().try_compose(inner.defs())?,
-                self.refs().try_compose(inner.refs())?,
+                self.defs().try_compose_metered(inner.defs(), work_budget)?,
+                self.refs().try_compose_metered(inner.refs(), work_budget)?,
             )),
         }
+    }
+
+    /// Exact pairwise associative composition with bounded limits (`R6-S2-04`, `R13-S2-02`).
+    pub fn try_compose(&self, inner: &EdgeMap) -> Result<EdgeMap, &'static str> {
+        let mut budget = MAX_SINGLE_COMPOSE_WORK * 2;
+        self.try_compose_metered(inner, &mut budget)
     }
 
     /// Exact pairwise associative composition: `(d2, r2) ∘ (d1, r1) = (d2 ∘ d1, r2 ∘ r1)`.
