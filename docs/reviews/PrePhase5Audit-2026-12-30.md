@@ -654,6 +654,35 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 ---
 
+### Round 14 Active Findings Ledger (`7ebb2a6` — 22 Actionable: 1 Critical, 14 High, 7 Medium)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R14-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:3282-3325,3688-3690,3876-3959` | `abelian_eq` vs `whnf_primop` mismatch breaks `def_eq` congruence, Closed-Term Subject Reduction, and Type Regularity (`x - x == 0`) | **OPEN** | *(queued: R14-1)* |
+| **R14-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:2380,2639,2777-2790,3358-3375` | `Prop`-sorted `Sigma` + `LetPair` large/value elimination breaks `def_eq` congruence, Closed-Term Subject Reduction, and Type Regularity | **OPEN** | *(queued: R14-1)* |
+| **R14-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:3710-3734,3844-3857` | One-sided syntactic Record-eta (and `Pi`-into-eta-record) violates `def_eq` transitivity, Closed-Term Subject Reduction, and Type Regularity | **OPEN** | *(queued: R14-1)* |
+| **R14-S1-04** | S1 | **Medium** | `glam-kernel/src/check.rs:1277-1422` | `TypeWalk::validate_nested_data_tys` omits type-level/substructural checks on `App`, `Pair`, `RecordVal`, `LazyVal`, `Ctor`, and `Borrow` | **OPEN** | *(queued: R14-1)* |
+| **R14-S2-01** | S2 | **High** | `glam-obj/src/sexpr.rs:864-928,1639-1700,1918-1934,2386-2398` | `sexpr.rs` `ast_depth` metering bypassed by `push_binder_telescope` / `:alias` and nested `(:let* ...)` `:borrow` chains | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:7126,7541-7572,7785-7814` | Unmetered Phase-5 AST/RAM amplification in nominal `lower_with_sentinel` and unweighted `StrVal`/`BytesVal` cloning in `expand_using_binder_body` | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-03** | S2 | **High** | `glam-obj/src/path.rs:482-487`, `resolve.rs:3388-3491,4249` | `PathMap::try_compose_metered` identity fast-path charges zero work & Phase-2 `seed_proto_lineage` runs unmetered exponential `try_compose` | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-04** | S2 | **High** | `glam-obj/src/infer.rs:527-542` | `partition_inductives_by_scc` omits `def.ty` of opaque/non-alias slots (alphabetical `UnknownInductive` rejection & wrong `ResourceMode`) | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-05** | S2 | **High** | `glam-obj/src/resolve.rs:5566,6022,6120-6160,6513-6523` | Contract `ReadDep::Impl` (`:unfold`) dropped across `Introduce`/`Default`/`Replace` -> `Override(None)` and C3 order-dependence in `Abstract`-vs-`Introduce` | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-06** | S2 | **Medium** | `glam-obj/src/resolve.rs:5238-5244` | `remount_local_sym` omits `R13-S2-03` malformed-`Global` rejection in Phase-2 static sub-parents | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-07** | S2 | **Medium** | `glam-obj/src/resolve.rs:5968-6016` | Conflict-lattice C3 order-dependence in `Introduce` vs `Remove + Introduce` diamond (`AmbiguousIntroduction` vs `DiamondConflict`) | **OPEN** | *(queued: R14-2)* |
+| **R14-S2-08** | S2 | **Medium** | `glam-obj/src/resolve.rs:6858,6924,6946` | `build_trait_infos` drops `impl_deps` and `bundle_guards` when lowering trait member contracts and type aliases | **OPEN** | *(queued: R14-2)* |
+| **R14-S3-01** | S3 | **Critical** | `glam-eval/src/eval.rs:2707-2721` | Cross-scope De Bruijn capture in `infer_erasure_type_hint_ref` (`EnvSlot::SecondClass` fallback) silently erases live runtime values to `Value::Erased` | **OPEN** | *(queued: R14-3)* |
+| **R14-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:3333-3334,3860,6794` | Over-broad `Term::LazyVal(_) => false` breaks erasure of `Prop`-sorted `LazyVal`s (`FirstClassFunctionEscaped` & β-equivalence violation) | **OPEN** | *(queued: R14-3)* |
+| **R14-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:240-245,3090-3111,4724-4726,4836-4882` | Missing `ty_hint` on `Usage::One` args in `eval_app_spine_to_slot` & dependent `RecordTy`s with open sibling fields crashes proof lambdas | **OPEN** | *(queued: R14-3)* |
+| **R14-S3-04** | S3 | **Medium** | `glam-eval/src/eval.rs:1828-1872,2168-2213` | `Term::Match` discards constructor `fields` and `Term::LetPair` ignores `Value::Pair` in `is_erased_type_in_scope` / `is_prop_type_in_scope` | **OPEN** | *(queued: R14-3)* |
+| **R14-S3-05** | S3 | **Medium** | `glam-eval/src/eval.rs:1813,2154,2456-2492,4126-4134` | `PrimOp` conditions on known `env` values in dependent type `If`s fail to fold, and `eval_lazy_val` drops `Value::Int`/`Unit`/`Str`/`Bytes` | **OPEN** | *(queued: R14-3)* |
+| **R14-S4-01** | S4 | **High** | `glam-verify/src/vc.rs:1713-1734,1765-1780` | Remaining `O(D * M * \|goal\|)` and `O(K * M)` CPU DoS in `BuiltInSymbolicSolver::discharge_goal_indexed` (`sym_substs` & sibling `Implies`) | **OPEN** | *(queued: R14-4)* |
+| **R14-S4-02** | S4 | **High** | `glam-verify/src/vc_sexpr.rs:138-145,268-347` | Unmetered `st.get_reg` in `eval_hoare_prog` `ops` loop allows ~8,000x `MAX_HOARE_PROG_NODES` bypass via cancelling `sub`/`add` | **OPEN** | *(queued: R14-4)* |
+| **R14-S4-03** | S4 | **Medium** | `glam-verify/src/lrat.rs:429-431,476-488,556,801-817` | `ClauseDb::lit_occ` lazy pruning breaks RAT completeness and amplifies work on reused deleted LRAT clause IDs | **OPEN** | *(queued: R14-4)* |
+| **R14-S5-01** | S5 | **High** | `glam-obj/src/resolve.rs:946-1112,7650-7937`, `glam-db/src/vcs.rs:1162-1174,3395-3455,4633-4784` | Phase-5 lowering erases non-nominal `:struct`/`@new:`/`@with:`/`@match:` schema refs from `Abstract`/`StructDecl`/`DataDecl`, causing stale mutant cache hits | **OPEN** | *(queued: R14-5)* |
+| **R14-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:3219-3251,1162-1174`, `glam-obj/src/resolve.rs:102-109` | `collect_slot_raw_refs` omits `impl_deps` on `Abstract`/`DataDecl`/`StructDecl`, causing stale `Killed`/`Survived` mutant cache hits | **OPEN** | *(queued: R14-5)* |
+
+---
+
 ## 12. Pre-Phase-5 Certification Scorecard
 
 Before retiring this review and opening Phase 5 implementation branches, every row below must record concrete, reproducible evidence:
