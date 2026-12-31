@@ -560,7 +560,20 @@ impl Term {
                 v.encode(h);
             }
         }
-        match self {
+        let mut cur = self;
+        while let Term::Let {
+            mult: m,
+            ty,
+            val: v,
+            body: b,
+        } = cur
+        {
+            h.write_u8(7).write_u8(m.tag());
+            ty.encode(h);
+            v.encode(h);
+            cur = b;
+        }
+        match cur {
             Term::Type(u) => _ = h.write_u8(0).write_u32(*u),
             Term::Prop => _ = h.write_u8(1),
             Term::Var(i) => _ = h.write_u8(2).write_usize(*i),
@@ -576,12 +589,7 @@ impl Term {
                 body: b,
             } => enc_u(h, 5, *m, &[p, b]),
             Term::App { fun: f, arg: a } => enc(h, 6, &[f, a]),
-            Term::Let {
-                mult: m,
-                ty,
-                val: v,
-                body: b,
-            } => enc_u(h, 7, *m, &[ty, v, b]),
+            Term::Let { .. } => unreachable!("handled iteratively above"),
             Term::Sigma {
                 fst_mult: m,
                 fst_ty: a,

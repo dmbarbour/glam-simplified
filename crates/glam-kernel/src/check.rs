@@ -431,6 +431,7 @@ fn check_mult(binder_depth: usize, declared: Usage, consumed: Usage) -> Result<(
 }
 
 pub fn check(env: &Env, term: &Term, expected_ty: &Term) -> Result<(), KernelError> {
+    let _guard = DepthGuard::enter()?;
     let mut ctx = Vec::new();
     let mode = if matches!(ensure_sort(env, &mut ctx, expected_ty)?, Term::Prop) {
         Usage::Zero
@@ -1440,11 +1441,12 @@ fn term_nodes_and_var(
     term: &Term,
     target: Option<usize>,
     limit: usize,
-) -> Option<(usize, usize, usize)> {
+) -> Option<(usize, usize, usize, bool)> {
     let mut stack = vec![(term, 0usize, 0usize)];
     let mut nodes = 0usize;
     let mut hits = 0usize;
     let mut max_hit_or_ast_d = 0usize;
+    let mut has_free = false;
     while let Some((cur, d, ast_d)) = stack.pop() {
         let weight = match cur {
             Term::StrVal(s) => 1 + s.len() / 64,
@@ -1457,29 +1459,33 @@ fn term_nodes_and_var(
         }
         if target.is_none() {
             max_hit_or_ast_d = max_hit_or_ast_d.max(ast_d);
-        } else if let (Some(t), Term::Var(v)) = (target, cur)
-            && *v == t.saturating_add(d)
-        {
-            hits += 1;
-            max_hit_or_ast_d = max_hit_or_ast_d.max(ast_d);
+        } else if let (Some(t), Term::Var(v)) = (target, cur) {
+            if *v >= d {
+                has_free = true;
+            }
+            if *v == t.saturating_add(d) {
+                hits += 1;
+                max_hit_or_ast_d = max_hit_or_ast_d.max(ast_d);
+            }
         }
         let _ = cur.try_visit_children(&mut |delta, c| {
             stack.push((c, d.saturating_add(delta), ast_d + 1));
             Ok::<(), ()>(())
         });
     }
-    Some((nodes, hits, max_hit_or_ast_d))
+    Some((nodes, hits, max_hit_or_ast_d, has_free))
 }
 
 fn subst_top_bounded_with_fuel(
     body: &Term,
     val: &Term,
+    val_shift: isize,
     fuel: Option<&mut usize>,
-) -> Result<Term, KernelError> {
-    let (bn, hits, max_hit_d) = term_nodes_and_var(body, Some(0), MAX_SUBST_NODES)
+) -> Result<(Term, bool), KernelError> {
+    let (bn, hits, max_hit_d, has_free) = term_nodes_and_var(body, Some(0), MAX_SUBST_NODES)
         .ok_or(KernelError::ReductionFuelExhausted)?;
     let out_nodes = if hits > 0 {
-        let (vn, _, val_d) = term_nodes_and_var(val, None, MAX_SUBST_NODES)
+        let (vn, _, val_d, _) = term_nodes_and_var(val, None, MAX_SUBST_NODES)
             .ok_or(KernelError::ReductionFuelExhausted)?;
         if max_hit_d.saturating_add(val_d) > MAX_SUBST_DEPTH {
             return Err(KernelError::ReductionFuelExhausted);
@@ -1492,16 +1498,29 @@ fn subst_top_bounded_with_fuel(
         return Err(KernelError::ReductionFuelExhausted);
     }
     if let Some(f) = fuel {
-        let cost = out_nodes / 128;
         *f = f
-            .checked_sub(cost)
+            .checked_sub(out_nodes / 128)
             .ok_or(KernelError::ReductionFuelExhausted)?;
+    } else {
+        charge_infer_steps((out_nodes / 16).max(1))?;
     }
-    Ok(body.subst_top(val))
+    if hits == 0 {
+        return Ok(if has_free {
+            (body.shift(-1, 0), false)
+        } else {
+            (body.clone(), true)
+        });
+    }
+    let res = if val_shift == 0 {
+        body.subst_top(val)
+    } else {
+        body.subst_top(&val.shift(val_shift, 0))
+    };
+    Ok((res, false))
 }
 
 fn subst_top_bounded(body: &Term, val: &Term) -> Result<Term, KernelError> {
-    subst_top_bounded_with_fuel(body, val, None)
+    Ok(subst_top_bounded_with_fuel(body, val, 0, None)?.0)
 }
 
 fn subst_params_bounded(ty: &Term, args: &[Term], fuel: &mut usize) -> Result<Term, KernelError> {
@@ -1513,7 +1532,7 @@ fn subst_params_bounded(ty: &Term, args: &[Term], fuel: &mut usize) -> Result<Te
         .rev()
         .enumerate()
         .try_fold(ty.clone(), |cur, (i, arg)| {
-            subst_top_bounded_with_fuel(&cur, &arg.shift((k - 1 - i) as isize, 0), Some(fuel))
+            Ok(subst_top_bounded_with_fuel(&cur, arg, (k - 1 - i) as isize, Some(fuel))?.0)
         })
 }
 
@@ -1593,6 +1612,9 @@ fn check_structural_rec(
             check_structural_rec(ret_ty, rec_var, arg_var, subterms, depth - 1)?;
             let dec = matches!(&**scrutinee, Term::Var(v) if *v == arg_var || subterms.contains(v));
             for arm in arms {
+                if arm.field_count > MAX_SUBST_NODES {
+                    return Err(KernelError::ReductionFuelExhausted);
+                }
                 let (nr, na, mut subs) =
                     shift_rec_state(rec_var, arg_var, subterms, arm.field_count)?;
                 if dec {
@@ -1620,15 +1642,43 @@ thread_local! {
 const MAX_INFER_DEPTH: usize = 96;
 const MAX_INFER_STEPS: usize = 250_000;
 
-fn charge_infer_step() -> Result<(), KernelError> {
+fn charge_infer_steps(delta: usize) -> Result<(), KernelError> {
     INFER_STEPS.with(|s| {
-        let next = s.get() + 1;
+        let next = s.get().saturating_add(delta);
         if next > MAX_INFER_STEPS {
             return Err(KernelError::ReductionFuelExhausted);
         }
         s.set(next);
         Ok(())
     })
+}
+
+fn charge_infer_step() -> Result<(), KernelError> {
+    charge_infer_steps(1)
+}
+
+struct DepthGuard;
+impl DepthGuard {
+    fn enter() -> Result<Self, KernelError> {
+        let depth = INFER_DEPTH.with(|d| {
+            let next = d.get() + 1;
+            d.set(next);
+            if next == 1 {
+                INFER_STEPS.with(|s| s.set(0));
+            }
+            next
+        });
+        if depth > MAX_INFER_DEPTH {
+            INFER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            return Err(KernelError::ReductionFuelExhausted);
+        }
+        Ok(DepthGuard)
+    }
+}
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        INFER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 /// Core bidirectional/synthesis QTT judgment:
@@ -1639,24 +1689,7 @@ fn infer(
     term: &Term,
     mode: Usage,
 ) -> Result<(Term, UsageVec), KernelError> {
-    struct DepthGuard;
-    impl Drop for DepthGuard {
-        fn drop(&mut self) {
-            INFER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        }
-    }
-    let depth = INFER_DEPTH.with(|d| {
-        let next = d.get() + 1;
-        d.set(next);
-        if next == 1 {
-            INFER_STEPS.with(|s| s.set(0));
-        }
-        next
-    });
-    let _guard = DepthGuard;
-    if depth > MAX_INFER_DEPTH {
-        return Err(KernelError::ReductionFuelExhausted);
-    }
+    let _guard = DepthGuard::enter()?;
     charge_infer_step()?;
 
     // Iterate nested `Term::Let` chains on the heap so long `:seq` blocks never blow the Rust stack.
@@ -1810,7 +1843,8 @@ fn infer_let_chain(
     mode: Usage,
 ) -> Result<(Term, UsageVec), KernelError> {
     let base_n = ctx.len();
-    let mut frames: Vec<(usize, Usage, &Term, UsageVec)> = Vec::new();
+    let mut frames: Vec<(usize, Usage, &Term)> = Vec::new();
+    let mut acc_u = UsageVec::zeros(base_n);
     let mut cur = term;
     let res = (|| -> Result<(Term, UsageVec), KernelError> {
         while let Term::Let {
@@ -1820,6 +1854,7 @@ fn infer_let_chain(
             body,
         } = cur
         {
+            charge_infer_steps((ctx.len() / 128).max(1))?;
             let _ = ensure_sort(env, ctx, ty)?;
             ensure_binding_mult(env, *mult, ty)?;
             let bind_mode = mode * *mult;
@@ -1828,21 +1863,32 @@ fn infer_let_chain(
             if is_type_level(env, ctx, ty)? {
                 check_type_level_term(env, ctx, val, false, "Let.TypeVal", 32)?;
             }
-            frames.push((ctx.len(), bind_mode, val, val_u));
+            for (a, v) in acc_u.0.iter_mut().zip(val_u.0.iter()) {
+                *a = *a + *v;
+            }
+            frames.push((ctx.len(), bind_mode, val));
+            acc_u.0.push(Usage::Zero);
             ctx.push(LocalEntry {
                 mult: bind_mode,
                 ty: (**ty).clone(),
             });
             cur = body;
         }
-        let (mut body_ty, mut body_u) = infer(env, ctx, cur, mode)?;
-        while let Some((n_idx, bind_mode, val, val_u)) = frames.pop() {
-            ctx.pop();
-            check_mult(n_idx, bind_mode, body_u.pop_last())?;
-            body_ty = subst_top_bounded(&body_ty, val)?;
-            body_u = val_u.add(&body_u);
+        let (mut body_ty, body_u) = infer(env, ctx, cur, mode)?;
+        for (a, b) in acc_u.0.iter_mut().zip(body_u.0.iter()) {
+            *a = *a + *b;
         }
-        Ok((body_ty, body_u))
+        let mut body_ty_closed = is_base_closed(&body_ty);
+        while let Some((n_idx, bind_mode, val)) = frames.pop() {
+            ctx.pop();
+            check_mult(n_idx, bind_mode, acc_u.pop_last())?;
+            if !body_ty_closed {
+                let (next_ty, closed) = subst_top_bounded_with_fuel(&body_ty, val, 0, None)?;
+                body_ty = next_ty;
+                body_ty_closed = closed || is_base_closed(&body_ty);
+            }
+        }
+        Ok((body_ty, acc_u))
     })();
     ctx.truncate(base_n);
     res
@@ -2193,7 +2239,6 @@ fn infer_complex(
             }
             let fn_ty = Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone());
             let _ = ensure_sort(env, ctx, &fn_ty)?;
-            check_structural_rec(body, 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
             let arg_use = mode * *mult;
             let body_u = with_local(ctx, Usage::Many, fn_ty.clone(), |ctx| {
                 with_local(ctx, arg_use, arg_ty.shift(1, 0), |ctx| {
@@ -2204,6 +2249,7 @@ fn infer_complex(
                     Ok(body_u)
                 })
             })?;
+            check_structural_rec(body, 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
             for (i, e) in ctx.iter().enumerate() {
                 if body_u.0[i] != Usage::Zero {
                     check_mult(i, e.mult, Usage::Many)?;
@@ -2342,7 +2388,9 @@ fn whnf_inner(env: &Env, term: &Term, fuel: &mut usize, depth: usize) -> Result<
                 None => return Ok(cur),
             },
             Term::App { fun, arg } => match whnf_inner(env, &fun, fuel, depth - 1)? {
-                Term::Lam { body, .. } => subst_top_bounded_with_fuel(&body, &arg, Some(fuel))?,
+                Term::Lam { body, .. } => {
+                    subst_top_bounded_with_fuel(&body, &arg, 0, Some(fuel))?.0
+                }
                 f @ Term::Rec { .. } => {
                     let a = whnf_inner(env, &arg, fuel, depth - 1)?;
                     if let (true, Term::Rec { body, .. }) = (matches!(a, Term::Ctor { .. }), &f) {
@@ -2353,7 +2401,9 @@ fn whnf_inner(env: &Env, term: &Term, fuel: &mut usize, depth: usize) -> Result<
                 }
                 other => return Ok(Term::app(other, *arg)),
             },
-            Term::Let { val, body, .. } => subst_top_bounded_with_fuel(&body, &val, Some(fuel))?,
+            Term::Let { val, body, .. } => {
+                subst_top_bounded_with_fuel(&body, &val, 0, Some(fuel))?.0
+            }
             Term::LetPair { pair, body } => match whnf_inner(env, &pair, fuel, depth - 1)? {
                 Term::Pair { fst, snd, .. } => subst_params_bounded(&body, &[*fst, *snd], fuel)?,
                 p => return Ok(Term::let_pair(p, *body)),
@@ -2431,7 +2481,7 @@ fn whnf_inner(env: &Env, term: &Term, fuel: &mut usize, depth: usize) -> Result<
                 }
             }
             Term::Borrow { target, obs, cont } => {
-                let r = subst_top_bounded_with_fuel(&obs, &target, Some(fuel))?;
+                let r = subst_top_bounded_with_fuel(&obs, &target, 0, Some(fuel))?.0;
                 subst_params_bounded(&cont, &[*target, r], fuel)?
             }
             Term::TryAlt { primary, fallback } => {
@@ -2532,6 +2582,7 @@ fn def_eq(
     b: &Term,
     mut fuel: usize,
 ) -> Result<bool, KernelError> {
+    let _guard = DepthGuard::enter()?;
     def_eq_inner(env, ctx, a, b, &mut fuel, MAX_WHNF_DEPTH)
 }
 
