@@ -361,7 +361,7 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
 | **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **100% FIXED** (`S1`–`S5` all done) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
 | **Round 7** | `273e177` | 2 | 14 | 10 | **26** (+6L) | **100% FIXED** (`S1`–`S5` all done) | `aa9c6ca` (`S4`), `953fa70` (`S5`), `7f1d39d` (`S2`), `3a21a1f` (`S1`), `4de8f8a` (`S3`) |
-| **Round 8** *(in progress)* | `0e2d733` | 2 | 17 | 6 | **25** | **1/25 FIXED** (`S4` done; `S1`/`S2`/`S3`/`S5` queued) | `bf669cc` (`S4`) |
+| **Round 8** *(in progress)* | `0e2d733` | 2 | 17 | 6 | **25** | **6/25 FIXED** (`S1`/`S4` done; `S2`/`S3`/`S5` queued) | `bf669cc` (`S4`), `e3b3a5e` (`S1`) |
 
 *Workspace telemetry after Round 7 (`4de8f8a`):*
 - **Coverage (`cargo llvm-cov --workspace --summary-only` at `273e177`)**: **85.94%** line coverage (`50,308` lines, `7,071` missed; `82.46%` regions; `79.16%` functions) — up from `82.06%` baseline (`+3.88%`).
@@ -472,11 +472,11 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 | ID | Slice | Severity | Location | Summary | Status | Fix Commit |
 |---|---|---|---|---|---|---|
-| **R8-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1072-1086,1230-1244,1871-1884,2087,2312` | Closed-term Subject Reduction failure & `BorrowTy` escape via `Prop`-containing containers + `Term::Borrow` / `Sigma(Zero, ...)` | **OPEN** | *(queued: R8-1)* |
-| **R8-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:135-298,442-480,1362-1384,1722` | Unbounded exponential CPU hang (`>10^9` `whnf` calls) in `register_inductive_group` & `is_flat_type` missing shared `DepthGuard`/fuel | **OPEN** | *(queued: R8-1)* |
-| **R8-S1-03** | S1 | **High** | `glam-kernel/src/term.rs:213-233,808-963`, `check.rs:2483-2587` | Recursive `Term::clone` & `Term::encode`/`term_hash` stack-overflow on deep non-`Let` ASTs (`whnf_cow` clones before depth check) | **OPEN** | *(queued: R8-1)* |
-| **R8-S1-04** | S1 | **Medium** | `glam-kernel/src/check.rs:2204-2271,1245-1255` | Closed-term Subject Reduction failure via `Term::Match` on `:linear` inductive holding `Type(0)` | **OPEN** | *(queued: R8-1)* |
-| **R8-S1-05** | S1 | **Medium** | `glam-kernel/src/check.rs:2519-2548,887,1117,2255,2296,2790` | Unmetered heap-churn DoS in `whnf_cow` `BytesPushLe`/`BytesSlice`/`BytesEq`/`into_owned` & raw `.shift()` calls | **OPEN** | *(queued: R8-1)* |
+| **R8-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1072-1086,1230-1244,1871-1884,2087,2312` | Closed-term Subject Reduction failure & `BorrowTy` escape via `Prop`-containing containers + `Term::Borrow` / `Sigma(Zero, ...)` | **FIXED** | `e3b3a5e` |
+| **R8-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:135-298,442-480,1362-1384,1722` | Unbounded exponential CPU hang (`>10^9` `whnf` calls) in `register_inductive_group` & `is_flat_type` missing shared `DepthGuard`/fuel | **FIXED** | `e3b3a5e` |
+| **R8-S1-03** | S1 | **High** | `glam-kernel/src/term.rs:213-233,808-963`, `check.rs:2483-2587` | Recursive `Term::clone` & `Term::encode`/`term_hash` stack-overflow on deep non-`Let` ASTs (`whnf_cow` clones before depth check) | **FIXED** | `e3b3a5e` |
+| **R8-S1-04** | S1 | **Medium** | `glam-kernel/src/check.rs:2204-2271,1245-1255` | Closed-term Subject Reduction failure via `Term::Match` on `:linear` inductive holding `Type(0)` | **FIXED** | `e3b3a5e` |
+| **R8-S1-05** | S1 | **Medium** | `glam-kernel/src/check.rs:2519-2548,887,1117,2255,2296,2790` | Unmetered heap-churn DoS in `whnf_cow` `BytesPushLe`/`BytesSlice`/`BytesEq`/`into_owned` & raw `.shift()` calls | **FIXED** | `e3b3a5e` |
 | **R8-S2-01** | S2 | **Critical** | `glam-obj/src/resolve.rs:1611-1628,3043-3056,3624,3844` | `EdgeMap` `forbid_leaf` firewall bypassed via `LateBound` sub-parent mount (`apply_dir_prefix` vs `apply_leaf` on empty relative path) | **OPEN** | *(queued: R8-2)* |
 | **R8-S2-02** | S2 | **Critical** | `glam-obj/src/sexpr.rs:703`, `path.rs:403-413`, `resolve.rs:1794-1812` | Default-deny whitelist `EdgeMap.refs()` (`[] -> None`) bypassed for root slots shadowing ambient builtin names (`:Dir`, etc.) | **OPEN** | *(queued: R8-2)* |
 | **R8-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:1244-1279,1621-1628,5472-5486`, `path.rs:421-438` | `PathMap` subtree remap/virtualization rules bypassed by `(:bundle ...)` & `LateBound` mounts + unpruned `PathMap` in `forbid_overlay_under` | **OPEN** | *(queued: R8-2)* |
