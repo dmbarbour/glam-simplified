@@ -221,11 +221,13 @@ pub struct ResolvedObject {
     pub mro: Vec<MappedSpec>,
     pub slots: BTreeMap<SlotPath, ResolvedSlot>,
     pub unfulfilled_abstracts: Vec<SlotPath>,
-    /// Compact Phase-3 lattice provenance bitmask per declared path (bit 0 = `default_only`,
-    /// bit 1 = `currently_removed`, bit 2 = `has_explicit_contract`) so mutant caches distinguish
-    /// `:default` vs `:introduce`, removed vs absent, and contract-less vs contracted `:default`
-    /// without perturbing `InterfaceHash`/`ImplHash` (`R8-S5-03`).
-    pub slot_provenance: BTreeMap<SlotPath, u8>,
+    /// Deterministic Phase-3 conflict-lattice provenance digest per declared path (encoding
+    /// `default_only`, `currently_removed`, `has_explicit_contract`, `contract_replaced`,
+    /// `active_layers.len()`, clause-kind sequence, and causal-ancestry DAG without `SpecHash`
+    /// dependence) so mutant caches and `land_draft` detect `:default` vs `:introduce`, removed
+    /// vs absent, and diamond sibling overrides (even same-value overrides!) without perturbing
+    /// unrelated-slot cache reuse (`R8-S5-03`, `R10-S5-01`, `R10-S5-03`).
+    pub slot_provenance: BTreeMap<SlotPath, Digest>,
     /// Canonical content digest of all active non-identity `EdgeMap` firewalls/remaps (MRO + Phase 2),
     /// surviving `AmbientGuard`s, and `BundleGuard`s so downstream mutant caches invalidate whenever
     /// any access-control or virtualization firewall changes without perturbing unrelated leaf edits (`R9-S5-01`).
@@ -573,7 +575,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     let mut ctor_fields: BTreeMap<SlotPath, TypedFieldsWithDeps> = BTreeMap::new();
     let mut struct_headers: BTreeMap<SlotPath, (bool, ResourceMode)> = BTreeMap::new();
     let mut struct_fields: BTreeMap<SlotPath, (Term, Vec<ReadDep>)> = BTreeMap::new();
-    let mut slot_provenance: BTreeMap<SlotPath, u8> = BTreeMap::new();
+    let mut slot_provenance: BTreeMap<SlotPath, Digest> = BTreeMap::new();
     let mut surviving_ambient_guards: Vec<AmbientGuard> = Vec::new();
 
     for (path, stream) in &clauses_by_path {
@@ -1168,16 +1170,14 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             },
         );
     }
-    // Compute deterministic `firewall_digest` over active non-identity `EdgeMap`s & surviving guards (`R9-S5-01`).
-    let mut fh = CanonicalHasher::new(b"glam:resolved-firewall:v1");
-    let non_id_mro: Vec<&EdgeMap> = mro
-        .iter()
-        .map(|ms| &ms.edge_map)
-        .filter(|em| !em.is_identity())
-        .collect();
+    // Compute deterministic `firewall_digest` over active non-identity `EdgeMap`s & surviving guards (`R9-S5-01`, `R10-S5-02`).
+    let mut fh = CanonicalHasher::new(b"glam:resolved-firewall:v2");
+    let non_id_mro: Vec<&MappedSpec> = mro.iter().filter(|ms| !ms.edge_map.is_identity()).collect();
     fh.write_usize(non_id_mro.len());
-    for em in non_id_mro {
-        em.encode(&mut fh);
+    for ms in non_id_mro {
+        let ch = ms.spec.as_content_hash();
+        fh.write_u8(ch.alg.id()).write_bytes(&ch.bytes);
+        ms.edge_map.encode(&mut fh);
     }
     fh.write_usize(phase2_firewall_edges.len());
     for (pfx, tgt, em) in &phase2_firewall_edges {
@@ -5254,7 +5254,7 @@ fn resolve_single_slot_clauses(
     path: &SlotPath,
     clauses: &[FlatClause],
     ancestors: &HashMap<MappedSpec, HashSet<MappedSpec>>,
-) -> Result<(SlotOutcome, u8, Vec<AmbientGuard>), ObjError> {
+) -> Result<(SlotOutcome, Digest, Vec<AmbientGuard>), ObjError> {
     let mut ever_declared = false;
     let mut currently_removed = false;
     let mut strong_introducers: Vec<MappedSpec> = Vec::new();
@@ -6020,9 +6020,57 @@ fn resolve_single_slot_clauses(
         });
     }
 
-    let prov: u8 = u8::from(!currently_removed && is_default_only)
-        | (u8::from(currently_removed) << 1)
-        | (u8::from(contract.is_some()) << 2);
+    let mut ph = CanonicalHasher::new(b"glam:slot-provenance:v2");
+    ph.write_bool(!currently_removed && is_default_only)
+        .write_bool(currently_removed)
+        .write_bool(contract.is_some())
+        .write_bool(contract_replaced)
+        .write_usize(active_layers.len())
+        .write_usize(clauses.len());
+    for cl in clauses {
+        match &cl.kind {
+            FlatClauseKind::Default { contract: ct, .. } => {
+                ph.write_u8(1).write_bool(ct.is_some());
+            }
+            FlatClauseKind::Introduce { .. } => {
+                ph.write_u8(2);
+            }
+            FlatClauseKind::Abstract { .. } => {
+                ph.write_u8(3);
+            }
+            FlatClauseKind::Override {
+                contract: ct,
+                uses_prior,
+                ..
+            } => {
+                ph.write_u8(4)
+                    .write_bool(*uses_prior)
+                    .write_bool(ct.is_some());
+            }
+            FlatClauseKind::Replace { .. } => {
+                ph.write_u8(5);
+            }
+            FlatClauseKind::Remove => {
+                ph.write_u8(6);
+            }
+        }
+    }
+    if clauses.len() <= 32 {
+        for i in 1..clauses.len() {
+            for j in 0..i {
+                let same = clauses[j].source == clauses[i].source;
+                let anc = is_ancestor_or_same(&clauses[j].source, &clauses[i].source, ancestors);
+                ph.write_u8(u8::from(same) | (u8::from(anc) << 1));
+            }
+        }
+    } else {
+        for i in 1..clauses.len() {
+            let same = clauses[i - 1].source == clauses[i].source;
+            let anc = is_ancestor_or_same(&clauses[i - 1].source, &clauses[i].source, ancestors);
+            ph.write_u8(u8::from(same) | (u8::from(anc) << 1));
+        }
+    }
+    let prov = ph.finish();
 
     if currently_removed {
         return Ok((SlotOutcome::Removed, prov, Vec::new()));
