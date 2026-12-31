@@ -137,30 +137,75 @@ pub enum Term {
     },
 }
 
-fn map_let_spine<'a>(
-    term: &'a Term,
+fn clone_leaf(t: &Term) -> Option<Term> {
+    Some(match t {
+        Term::Type(u) => Term::Type(*u),
+        Term::Prop => Term::Prop,
+        Term::Var(i) => Term::Var(*i),
+        Term::Global(s) => Term::Global(s.clone()),
+        Term::UnitTy => Term::UnitTy,
+        Term::UnitVal => Term::UnitVal,
+        Term::BoolTy => Term::BoolTy,
+        Term::BoolVal(b) => Term::BoolVal(*b),
+        Term::IntTy(k) => Term::IntTy(*k),
+        Term::IntVal(k, n) => Term::IntVal(*k, *n),
+        Term::StrTy => Term::StrTy,
+        Term::StrVal(s) => Term::StrVal(s.clone()),
+        Term::BytesTy => Term::BytesTy,
+        Term::BytesVal(b) => Term::BytesVal(b.clone()),
+        _ => return None,
+    })
+}
+
+fn transform_iter(
+    term: &Term,
     init: usize,
-    mut f: impl FnMut(usize, &'a Term) -> Term,
+    mut on_leaf: impl FnMut(usize, &Term) -> Option<Term>,
 ) -> Term {
-    let mut frames = Vec::new();
-    let mut cur = term;
-    let mut d = init;
-    while let Term::Let {
-        mult,
-        ty,
-        val,
-        body,
-    } = cur
-    {
-        frames.push((*mult, f(d, ty), f(d, val)));
-        d = d.saturating_add(1);
-        cur = body;
+    if let Some(leaf) = on_leaf(init, term) {
+        return leaf;
     }
-    let mut acc = f(d, cur);
-    while let Some((mult, ty, val)) = frames.pop() {
-        acc = Term::let_in(mult, ty, val, acc);
+    enum Op<'a> {
+        Visit(&'a Term, usize),
+        Build(&'a Term, usize),
     }
-    acc
+    let mut vals: Vec<Term> = Vec::new();
+    let mut ops: Vec<Op<'_>> = vec![Op::Visit(term, init)];
+    let mut tmp: Vec<(usize, &Term)> = Vec::new();
+    while let Some(op) = ops.pop() {
+        match op {
+            Op::Visit(t, d) => {
+                if let Some(leaf) = on_leaf(d, t) {
+                    vals.push(leaf);
+                } else {
+                    tmp.clear();
+                    let _ = t.try_visit_children(&mut |delta, c| {
+                        tmp.push((d.saturating_add(delta), c));
+                        Ok::<(), ()>(())
+                    });
+                    ops.push(Op::Build(t, tmp.len()));
+                    ops.extend(tmp.drain(..).rev().map(|(nd, c)| Op::Visit(c, nd)));
+                }
+            }
+            Op::Build(t, n) => {
+                let start = vals.len() - n;
+                let built = {
+                    let mut it = vals.drain(start..);
+                    t.map_children(&mut |_, _| it.next().unwrap())
+                };
+                vals.push(built);
+            }
+        }
+    }
+    vals.pop().unwrap()
+}
+
+fn push_children<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
+    out.clear();
+    let _ = t.try_visit_children(&mut |_, c| {
+        out.push(c);
+        Ok::<(), ()>(())
+    });
 }
 
 impl PartialEq for Term {
@@ -177,19 +222,9 @@ impl PartialEq for Term {
             if a.is_leaf() {
                 continue;
             }
-            ca.clear();
-            cb.clear();
-            let _ = a.try_visit_children(&mut |_, c| {
-                ca.push(c);
-                Ok::<(), ()>(())
-            });
-            let _ = b.try_visit_children(&mut |_, c| {
-                cb.push(c);
-                Ok::<(), ()>(())
-            });
-            for (x, y) in ca.iter().zip(&cb) {
-                stack.push((*x, *y));
-            }
+            push_children(a, &mut ca);
+            push_children(b, &mut cb);
+            stack.extend(ca.iter().copied().zip(cb.iter().copied()));
         }
         true
     }
@@ -212,24 +247,7 @@ impl Drop for Term {
 
 impl Clone for Term {
     fn clone(&self) -> Self {
-        match self {
-            Term::Type(u) => Term::Type(*u),
-            Term::Prop => Term::Prop,
-            Term::Var(i) => Term::Var(*i),
-            Term::Global(s) => Term::Global(s.clone()),
-            Term::UnitTy => Term::UnitTy,
-            Term::UnitVal => Term::UnitVal,
-            Term::BoolTy => Term::BoolTy,
-            Term::BoolVal(b) => Term::BoolVal(*b),
-            Term::IntTy(k) => Term::IntTy(*k),
-            Term::IntVal(k, n) => Term::IntVal(*k, *n),
-            Term::StrTy => Term::StrTy,
-            Term::StrVal(s) => Term::StrVal(s.clone()),
-            Term::BytesTy => Term::BytesTy,
-            Term::BytesVal(b) => Term::BytesVal(b.clone()),
-            Term::Let { .. } => map_let_spine(self, 0, |_, c| c.clone()),
-            _ => self.map_children(&mut |_, c| c.clone()),
-        }
+        transform_iter(self, 0, |_, t| clone_leaf(t))
     }
 }
 
@@ -757,49 +775,28 @@ impl Term {
         )
     }
 
-    /// Shift free de Bruijn indices `>= cutoff` by `delta`.
-    /// Iteratively handles flat `Term::Let` spines in O(1) stack (`R6-S1-05`).
+    /// Shift free de Bruijn indices `>= cutoff` by `delta` (O(1) Rust stack across all variants).
     pub fn shift(&self, delta: isize, cutoff: usize) -> Term {
-        if matches!(self, Term::Let { .. }) {
-            return map_let_spine(self, cutoff, |cut, c| c.shift(delta, cut));
-        }
-        if let Term::Var(i) = self {
-            return Term::Var(if *i >= cutoff {
-                if delta >= 0 {
-                    i.saturating_add(delta as usize)
-                } else {
-                    i.saturating_sub(delta.unsigned_abs())
-                }
+        transform_iter(self, cutoff, |cut, t| match t {
+            Term::Var(i) if *i >= cut => Some(Term::Var(if delta >= 0 {
+                i.saturating_add(delta as usize)
             } else {
-                *i
-            });
-        }
-        self.map_children(&mut |d, c| c.shift(delta, cutoff.saturating_add(d)))
+                i.saturating_sub(delta.unsigned_abs())
+            })),
+            _ => clone_leaf(t),
+        })
     }
 
-    /// Capture-avoiding substitution of `replacement` for de Bruijn index `target`.
-    /// Tracks binder depth as an integer so `replacement` is shifted only at actual hits
-    /// (`O(|self| + hits * |replacement|)` instead of `O(binders * |replacement|)`), and
-    /// iterates flat `Term::Let` spines in O(1) stack (`R6-S1-05`).
+    /// Capture-avoiding substitution of `replacement` for de Bruijn index `target` (O(1) Rust stack).
     pub fn subst(&self, target: usize, replacement: &Term) -> Term {
-        fn go(term: &Term, target: usize, depth: usize, replacement: &Term) -> Term {
-            if matches!(term, Term::Let { .. }) {
-                return map_let_spine(term, depth, |d, c| go(c, target, d, replacement));
-            }
-            if let Term::Var(i) = term {
-                return if *i == target.saturating_add(depth) {
-                    if depth == 0 {
-                        replacement.clone()
-                    } else {
-                        replacement.shift(isize::try_from(depth).unwrap_or(isize::MAX), 0)
-                    }
-                } else {
-                    Term::Var(*i)
-                };
-            }
-            term.map_children(&mut |d, c| go(c, target, depth.saturating_add(d), replacement))
-        }
-        go(self, target, 0, replacement)
+        transform_iter(self, 0, |depth, t| match t {
+            Term::Var(i) if *i == target.saturating_add(depth) => Some(if depth == 0 {
+                replacement.clone()
+            } else {
+                replacement.shift(isize::try_from(depth).unwrap_or(isize::MAX), 0)
+            }),
+            _ => clone_leaf(t),
+        })
     }
 
     /// Standard beta-substitution: replace `Var(0)` with `arg` and shift free vars down by 1.
@@ -807,152 +804,118 @@ impl Term {
         self.subst(0, &arg.shift(1, 0)).shift(-1, 0)
     }
 
-    /// Encode canonically into `CanonicalHasher` (alpha-invariant).
+    /// Encode canonically into `CanonicalHasher` (alpha-invariant, O(1) Rust stack, `R8-S1-03`).
     pub fn encode(&self, h: &mut CanonicalHasher) {
         use Term::*;
-        fn enc(h: &mut CanonicalHasher, tag: u8, ts: &[&Term]) {
-            h.write_u8(tag);
-            for t in ts {
-                t.encode(h);
-            }
+        enum Enc<'a> {
+            T(&'a Term),
+            S(&'a str),
+            U(usize),
         }
-        fn enc_u(h: &mut CanonicalHasher, tag: u8, m: Usage, ts: &[&Term]) {
-            h.write_u8(tag).write_u8(m.tag());
-            for t in ts {
-                t.encode(h);
+        let mut stack: Vec<Enc<'_>> = vec![Enc::T(self)];
+        let mut tmp: Vec<&Term> = Vec::new();
+        while let Some(item) = stack.pop() {
+            match item {
+                Enc::S(s) => _ = h.write_str(s),
+                Enc::U(n) => _ = h.write_usize(n),
+                Enc::T(cur) => match cur {
+                    Type(u) => _ = h.write_u8(0).write_u32(*u),
+                    Prop => _ = h.write_u8(1),
+                    Var(i) => _ = h.write_u8(2).write_usize(*i),
+                    Global(s) => _ = h.write_u8(3).write_str(s),
+                    UnitTy => _ = h.write_u8(11),
+                    UnitVal => _ = h.write_u8(12),
+                    BoolTy => _ = h.write_u8(13),
+                    BoolVal(b) => _ = h.write_u8(14).write_bool(*b),
+                    IntTy(k) => _ = h.write_u8(16).write_u8(k.tag()),
+                    IntVal(k, n) => _ = h.write_u8(17).write_u8(k.tag()).write_u64(k.normalize(*n)),
+                    StrTy => _ = h.write_u8(20),
+                    StrVal(s) => _ = h.write_u8(21).write_str(s),
+                    BytesTy => _ = h.write_u8(22),
+                    BytesVal(b) => _ = h.write_u8(23).write_bytes(b),
+                    PrimOp { op, args } => {
+                        h.write_u8(24);
+                        op.encode(h);
+                        h.write_usize(args.len());
+                        stack.extend(args.iter().rev().map(Enc::T));
+                    }
+                    RecordTy(fs) | RecordVal(fs) => {
+                        h.write_u8(if matches!(cur, RecordTy(_)) { 25 } else { 26 })
+                            .write_usize(fs.len());
+                        for (k, v) in fs.iter().rev() {
+                            stack.extend([Enc::T(v), Enc::S(k)]);
+                        }
+                    }
+                    Proj { expr, field } => {
+                        h.write_u8(27);
+                        stack.extend([Enc::S(field), Enc::T(expr)]);
+                    }
+                    DataTy { name, args } => {
+                        h.write_u8(34).write_str(name).write_usize(args.len());
+                        stack.extend(args.iter().rev().map(Enc::T));
+                    }
+                    Ctor {
+                        data_name,
+                        ctor_idx,
+                        type_args,
+                        fields,
+                    } => {
+                        h.write_u8(35)
+                            .write_str(data_name)
+                            .write_usize(*ctor_idx)
+                            .write_usize(type_args.len());
+                        stack.extend(fields.iter().rev().map(Enc::T));
+                        stack.push(Enc::U(fields.len()));
+                        stack.extend(type_args.iter().rev().map(Enc::T));
+                    }
+                    Match {
+                        scrutinee,
+                        ret_ty,
+                        arms,
+                    } => {
+                        h.write_u8(36);
+                        for arm in arms.iter().rev() {
+                            stack.extend([
+                                Enc::T(&arm.body),
+                                Enc::U(arm.field_count),
+                                Enc::U(arm.ctor_idx),
+                            ]);
+                        }
+                        stack.extend([Enc::U(arms.len()), Enc::T(ret_ty), Enc::T(scrutinee)]);
+                    }
+                    other => {
+                        let (tag, u) = match other {
+                            Pi { mult: m, .. } => (4, Some(*m)),
+                            Lam { mult: m, .. } => (5, Some(*m)),
+                            App { .. } => (6, None),
+                            Let { mult: m, .. } => (7, Some(*m)),
+                            Sigma { fst_mult: m, .. } => (8, Some(*m)),
+                            Pair { fst_mult: m, .. } => (9, Some(*m)),
+                            LetPair { .. } => (10, None),
+                            If { .. } => (15, None),
+                            Eq { .. } => (18, None),
+                            Refl { .. } => (19, None),
+                            ArrayTy { .. } => (28, None),
+                            LazyTy(_) => (29, None),
+                            LazyVal(_) => (30, None),
+                            Force(_) => (31, None),
+                            IsFlat(_) => (32, None),
+                            FlatProof(_) => (33, None),
+                            Rec { mult: m, .. } => (37, Some(*m)),
+                            BorrowTy(_) => (38, None),
+                            Borrow { .. } => (39, None),
+                            TryAlt { .. } => (40, None),
+                            _ => unreachable!(),
+                        };
+                        h.write_u8(tag);
+                        if let Some(m) = u {
+                            h.write_u8(m.tag());
+                        }
+                        push_children(other, &mut tmp);
+                        stack.extend(tmp.drain(..).rev().map(Enc::T));
+                    }
+                },
             }
-        }
-        fn enc_slice(h: &mut CanonicalHasher, ts: &[Term]) {
-            h.write_usize(ts.len());
-            for t in ts {
-                t.encode(h);
-            }
-        }
-        fn enc_fields(h: &mut CanonicalHasher, tag: u8, fs: &[(String, Term)]) {
-            h.write_u8(tag).write_usize(fs.len());
-            for (k, v) in fs {
-                h.write_str(k);
-                v.encode(h);
-            }
-        }
-        let mut cur = self;
-        while let Let {
-            mult: m,
-            ty,
-            val: v,
-            body: b,
-        } = cur
-        {
-            h.write_u8(7).write_u8(m.tag());
-            ty.encode(h);
-            v.encode(h);
-            cur = b;
-        }
-        match cur {
-            Type(u) => _ = h.write_u8(0).write_u32(*u),
-            Prop => _ = h.write_u8(1),
-            Var(i) => _ = h.write_u8(2).write_usize(*i),
-            Global(s) => _ = h.write_u8(3).write_str(s),
-            Pi {
-                mult: m,
-                param_ty: p,
-                body_ty: b,
-            } => enc_u(h, 4, *m, &[p, b]),
-            Lam {
-                mult: m,
-                param_ty: p,
-                body: b,
-            } => enc_u(h, 5, *m, &[p, b]),
-            App { fun: f, arg: a } => enc(h, 6, &[f, a]),
-            Let { .. } => unreachable!(),
-            Sigma {
-                fst_mult: m,
-                fst_ty: a,
-                snd_ty: b,
-            } => enc_u(h, 8, *m, &[a, b]),
-            Pair {
-                fst_mult: m,
-                fst: a,
-                snd: b,
-                sigma_ty: t,
-            } => enc_u(h, 9, *m, &[a, b, t]),
-            LetPair { pair: p, body: b } => enc(h, 10, &[p, b]),
-            UnitTy => _ = h.write_u8(11),
-            UnitVal => _ = h.write_u8(12),
-            BoolTy => _ = h.write_u8(13),
-            BoolVal(b) => _ = h.write_u8(14).write_bool(*b),
-            If {
-                cond: c,
-                then_br: t,
-                else_br: e,
-            } => enc(h, 15, &[c, t, e]),
-            IntTy(k) => _ = h.write_u8(16).write_u8(k.tag()),
-            IntVal(k, n) => _ = h.write_u8(17).write_u8(k.tag()).write_u64(k.normalize(*n)),
-            Eq { ty, lhs: l, rhs: r } => enc(h, 18, &[ty, l, r]),
-            Refl { ty, val: v } => enc(h, 19, &[ty, v]),
-            StrTy => _ = h.write_u8(20),
-            StrVal(s) => _ = h.write_u8(21).write_str(s),
-            BytesTy => _ = h.write_u8(22),
-            BytesVal(b) => _ = h.write_u8(23).write_bytes(b),
-            PrimOp { op, args } => {
-                h.write_u8(24);
-                op.encode(h);
-                enc_slice(h, args);
-            }
-            RecordTy(fs) => enc_fields(h, 25, fs),
-            RecordVal(fs) => enc_fields(h, 26, fs),
-            Proj { expr: e, field: f } => {
-                enc(h, 27, &[e]);
-                h.write_str(f);
-            }
-            ArrayTy { len: l, elem_ty: e } => enc(h, 28, &[l, e]),
-            LazyTy(t) => enc(h, 29, &[t]),
-            LazyVal(t) => enc(h, 30, &[t]),
-            Force(t) => enc(h, 31, &[t]),
-            IsFlat(t) => enc(h, 32, &[t]),
-            FlatProof(t) => enc(h, 33, &[t]),
-            DataTy { name, args } => {
-                h.write_u8(34).write_str(name);
-                enc_slice(h, args);
-            }
-            Ctor {
-                data_name: n,
-                ctor_idx: c,
-                type_args: ta,
-                fields: fs,
-            } => {
-                h.write_u8(35).write_str(n).write_usize(*c);
-                enc_slice(h, ta);
-                enc_slice(h, fs);
-            }
-            Match {
-                scrutinee: s,
-                ret_ty: r,
-                arms,
-            } => {
-                enc(h, 36, &[s, r]);
-                h.write_usize(arms.len());
-                for arm in arms {
-                    h.write_usize(arm.ctor_idx).write_usize(arm.field_count);
-                    arm.body.encode(h);
-                }
-            }
-            Rec {
-                mult: m,
-                arg_ty: a,
-                ret_ty: r,
-                body: b,
-            } => enc_u(h, 37, *m, &[a, r, b]),
-            BorrowTy(t) => enc(h, 38, &[t]),
-            Borrow {
-                target: t,
-                obs: o,
-                cont: c,
-            } => enc(h, 39, &[t, o, c]),
-            TryAlt {
-                primary: p,
-                fallback: f,
-            } => enc(h, 40, &[p, f]),
         }
     }
 
