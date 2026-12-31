@@ -3206,4 +3206,243 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r6_s5_mutant_cone_parents_and_create_project() {
+        use glam_hash::{CasEnvelope, SpecHash};
+        use glam_obj::{ParentEdge, SpecNode, parse_delta_sexpr};
+
+        let home = temp_home("audit_r6_s5");
+        let db = GlamDb::open(&home).expect("open");
+        let timeout = Duration::from_secs(5);
+
+        // ------------------------------------------------------------------
+        // R6-S5-01a: Mutant cache MUST invalidate when a LateBound parent target
+        //            mutated by a mutant changes its inheriting proof consumer!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("lb_mut", None).expect("create lb_mut");
+            let d1 = parse_delta_sexpr(
+                r#"(:tx
+                    (:extend Proto (:introduce x : :U64 = 1))
+                    (:extend Copy (:add-parent ^Proto))
+                    (:introduce META.proof.check : :Str =
+                      "(vc \"copy_eq\" (goal (= 1 1)))")
+                    (:introduce META.mutant.bad_proto : :Str =
+                      "(:mutant (:expect-qtt) (:override Proto.x : :Bool = :true))")
+                    (:introduce use_copy : :U64 = Copy.x))"#,
+            )
+            .expect("parse lb_mut v1");
+            let c1 = db
+                .commit_delta_on_ref("lb_mut", "head", d1, "ai", "v1")
+                .expect("commit lb_mut v1");
+            let r1 = db
+                .mutate_commit_laws(&c1, "lb_mut", timeout)
+                .expect("mutate v1");
+            assert_eq!(r1.killed, 1, "R6-S5-01a v1: mutant killed by Copy.x : U64");
+
+            let d2 = parse_delta_sexpr(
+                r#"(:tx
+                    (:replace use_copy : :U64 = 99)
+                    (:override META.mutant.bad_proto : :Str =
+                      "(:mutant (:expect-qtt) (:replace Proto.x : :Bool = :true))"))"#,
+            )
+            .expect("parse lb_mut v2");
+            let c2 = db
+                .commit_delta_on_ref("lb_mut", "head", d2, "ai", "v2")
+                .expect("commit lb_mut v2");
+            let r2 = db
+                .mutate_commit_laws(&c2, "lb_mut", timeout)
+                .expect("mutate v2");
+            assert_eq!(
+                r2.survived, 1,
+                "R6-S5-01a v2: mutant replacing Proto.x must survive when nothing constrains Copy.x"
+            );
+            // Now add a slot depending on `Copy.x` (NOT `Proto.x`!): mutant MUST now be KILLED (NOT stale Survived)!
+            let d3 =
+                parse_delta_sexpr(r#"(:tx (:introduce guard : :U64 = (:u64.add.wrap Copy.x 1)))"#)
+                    .expect("parse lb_mut v3");
+            let c3 = db
+                .commit_delta_on_ref("lb_mut", "head", d3, "ai", "v3")
+                .expect("commit lb_mut v3");
+            let r3 = db
+                .mutate_commit_laws(&c3, "lb_mut", timeout)
+                .expect("mutate v3");
+            assert_eq!(
+                r3.killed, 1,
+                "R6-S5-01a v3: adding consumer of late-bound Copy.x MUST invalidate mutant cache for Proto.x and kill it!"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S5-01b: Mutant cache MUST invalidate when a trait-bundle member
+        //            changes a consumer using `(:bundle Trait Inst)`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("trait_mut", None)
+                .expect("create trait_mut");
+            let d1 = parse_delta_sexpr(
+                r#"(:tx
+                    (:extend Tr (:abstract val : :U64))
+                    (:extend Inst (:introduce val : :U64 = 10))
+                    (:introduce use_tr : (:pi ((:using $t : Tr)) :U64) =
+                      (:lam ((:using $t : Tr)) $t.val))
+                    (:introduce caller : :U64 = (use_tr (:bundle Tr Inst)))
+                    (:introduce META.mutant.break_inst : :Str =
+                      "(:mutant (:expect-qtt) (:remove Inst.val))"))"#,
+            )
+            .expect("parse trait_mut v1");
+            let c1 = db
+                .commit_delta_on_ref("trait_mut", "head", d1, "ai", "v1")
+                .expect("commit trait_mut v1");
+            let r1 = db
+                .mutate_commit_laws(&c1, "trait_mut", timeout)
+                .expect("mutate trait v1");
+            assert_eq!(
+                r1.killed, 1,
+                "R6-S5-01b v1: removing Inst.val breaks caller"
+            );
+
+            // Now remove `caller` (no longer bundles `Inst`!) — removing `Inst.val` MUST now SURVIVE!
+            let d2 = parse_delta_sexpr("(:tx (:remove caller))").expect("parse trait_mut v2");
+            let c2 = db
+                .commit_delta_on_ref("trait_mut", "head", d2, "ai", "v2")
+                .expect("commit trait_mut v2");
+            let r2 = db
+                .mutate_commit_laws(&c2, "trait_mut", timeout)
+                .expect("mutate trait v2");
+            assert_eq!(
+                r2.survived, 1,
+                "R6-S5-01b v2: removing bundle consumer MUST invalidate mutant cache for Inst.val!"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S5-02: `mutate_spec_laws` MUST apply `remove_parents` / `replace_parents`
+        //           AND hydrate external static parents referenced in mutant `SpecDelta`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("par_mut", None).expect("create par_mut");
+            let ext_spec = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("ext_clash"),
+                ClauseKind::Introduce {
+                    contract: Term::BoolTy,
+                    body: SlotBody::term(Term::BoolVal(true), vec![]),
+                },
+            ));
+            let ext_cas = db.put_single_spec(&ext_spec).expect("put ext_spec");
+            let ext_sh = SpecHash::from_content_hash(ext_cas);
+
+            let base_parent = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("p_val"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(Term::u64_val(7), vec![]),
+                },
+            ));
+            let bp_cas = db.put_single_spec(&base_parent).expect("put base_parent");
+            let bp_sh = SpecHash::from_content_hash(bp_cas);
+
+            let d1 = parse_delta_sexpr(&format!(
+                r#"(:tx
+                    (:add-parent @{bp_sh})
+                    (:introduce ext_clash : :U64 = 1)
+                    (:introduce use_p : :U64 = (:u64.add.wrap p_val 1))
+                    (:introduce META.mutant.rm_parent : :Str =
+                      "(:mutant (:expect-qtt) (:remove-parent @{bp_sh}))")
+                    (:introduce META.mutant.add_ext : :Str =
+                      "(:mutant (:expect-qtt) (:add-parent @{ext_sh}))"))"#
+            ))
+            .expect("parse par_mut");
+            let c1 = db
+                .commit_delta_on_ref("par_mut", "head", d1, "ai", "v1")
+                .expect("commit par_mut");
+            let r = db
+                .mutate_commit_laws(&c1, "par_mut", timeout)
+                .expect("mutate par_mut");
+            assert_eq!(
+                r.killed, 2,
+                "R6-S5-02: both remove-parent and hydrated external add-parent mutants must execute faithfully (got {:?})",
+                r
+            );
+            let add_ext_v = r
+                .results
+                .iter()
+                .find(|(name, _)| name == "add_ext")
+                .expect("add_ext verdict");
+            assert!(
+                !format!("{:?}", add_ext_v.1).contains("UnknownSpec"),
+                "R6-S5-02: external static parent in mutant delta must be hydrated (not UnknownSpec!): {:?}",
+                add_ext_v.1
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S5-L2: `create_project(..., Some(src))` MUST validate full transitive
+        //           `NodeKind::Spec` closure (reject commit whose parent Spec is missing/wrong kind)!
+        // ------------------------------------------------------------------
+        {
+            let bogus_parent = CasEnvelope {
+                hash_alg: HashAlg::Blake3_256,
+                kind: NodeKind::Witness,
+                refs: vec![],
+                body: b"not-a-spec".to_vec(),
+            };
+            let bogus_h = db.backend().put_envelope(&bogus_parent).expect("put bogus");
+            let bad_spec = SpecNode::new().with_parent(ParentEdge::static_parent(
+                SpecHash::from_content_hash(bogus_h),
+            ));
+            let bad_spec_h = db.put_single_spec(&bad_spec).expect("put bad_spec");
+            let bad_commit = db
+                .put_commit(&CommitNode {
+                    parents: vec![],
+                    root_spec: bad_spec_h,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "test".into(),
+                    message: "bad spec closure".into(),
+                    timestamp_s: 0,
+                })
+                .expect("put bad_commit");
+            assert!(
+                db.create_project("bad_closure_proj", Some(bad_commit))
+                    .is_err(),
+                "R6-S5-L2: create_project must reject commit whose transitive Spec closure contains non-Spec"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S5-L3: `extract --entry` on `fn_log_add`-only object (no `asm.result`)
+        //           MUST return an error instead of ignoring `--entry`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("fnlog_only", None)
+                .expect("create fnlog_only");
+            let d = parse_delta_sexpr(
+                "(:tx (:introduce abi.stack_align : :U64 = 16) (:introduce fn_log_add : :U64 = 1))",
+            )
+            .expect("parse fnlog_only");
+            let ch = db
+                .commit_delta_on_ref("fnlog_only", "head", d, "ai", "v1")
+                .expect("commit fnlog_only");
+            let out_dir = home.join("extract_entry_fnlog");
+            let (root_spec, _) = db.resolve_cas_to_spec(&ch).unwrap();
+            let res = db.extract_spec_artifacts_entry(
+                &root_spec,
+                "fnlog_only",
+                &out_dir,
+                None,
+                Some("bin/fn_log_add"),
+            );
+            assert!(
+                res.is_err(),
+                "R6-S5-L3: extract --entry on fn_log_add-only object (no asm.result Dir) must error"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

@@ -1516,4 +1516,115 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r6_s5_http_pull_closure_and_shell_trust_flag() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let home = temp_dir("audit_r6_s5_cli");
+        let db = GlamDb::open(&home).expect("open");
+
+        // ------------------------------------------------------------------
+        // R6-S5-L1: `shell_target_spec` MUST treat `--trust-proofs` as a boolean
+        //           flag (NOT consuming the positional `<ref>` that follows it)!
+        // ------------------------------------------------------------------
+        {
+            let tokens: Vec<String> = vec!["verify".into(), "--trust-proofs".into(), "v1".into()];
+            let target = commands::shell_target_spec(&db, "main", "draft_a", &tokens);
+            assert_eq!(
+                target, "main",
+                "R6-S5-L1: --trust-proofs is boolean so positional ref `v1` routes to `main`, not `main/draft_a`"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R6-S5-03: HTTP pull MUST verify transitive `NodeKind::Spec` closure AND
+        //           `expected_commit_root_spec` in Phase 1 BEFORE persisting ANY
+        //           envelopes into `durable.sqlite`!
+        // ------------------------------------------------------------------
+        {
+            // Build a poisoned Commit whose `root_spec` is a `NodeKind::Witness` (not `Spec`)!
+            let bogus_spec = glam_hash::CasEnvelope {
+                hash_alg: glam_hash::HashAlg::Blake3_256,
+                kind: glam_hash::NodeKind::Witness,
+                refs: vec![],
+                body: b"not-a-spec".to_vec(),
+            };
+            let bogus_h = bogus_spec.content_hash();
+            let bad_commit_h = db
+                .put_commit(&glam_db::CommitNode {
+                    parents: vec![],
+                    root_spec: bogus_h.clone(),
+                    delta: None,
+                    read_set: glam_db::FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "evil".into(),
+                    message: "poisoned root_spec".into(),
+                    timestamp_s: 0,
+                })
+                .expect("put bad commit");
+            let bad_commit_env = db.get_envelope(&bad_commit_h).unwrap().unwrap();
+            let bad_commit_bytes = bad_commit_env.encode_wire();
+            let bogus_bytes = bogus_spec.encode_wire();
+
+            let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = srv.local_addr().unwrap();
+            let c_hex = bad_commit_h.to_hex();
+            let b_hex = bogus_h.to_hex();
+            let _t = thread::spawn(move || {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = srv.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains(&c_hex) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            bad_commit_bytes.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&bad_commit_bytes);
+                    } else if req.contains(&b_hex) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            bogus_bytes.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&bogus_bytes);
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+            });
+
+            let dst_home = temp_dir("audit_r6_s5_pull_dst");
+            let dst_db = GlamDb::open(&dst_home).expect("open dst");
+            let res = http_client::pull_cas_wavefront(
+                &dst_db,
+                &format!("http://{addr}"),
+                &bad_commit_h,
+                "evil",
+                &glam_db::ProofImportMode::Lazy,
+            );
+            assert!(
+                res.is_err(),
+                "R6-S5-03: HTTP pull of Commit with non-Spec root_spec must fail in Phase 1: {res:?}"
+            );
+            assert!(
+                dst_db.get_envelope(&bad_commit_h).unwrap().is_none()
+                    && dst_db.get_envelope(&bogus_h).unwrap().is_none(),
+                "R6-S5-03: failed HTTP pull must persist ZERO poisoned envelopes into durable.sqlite!"
+            );
+            let _ = std::fs::remove_dir_all(&dst_home);
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

@@ -120,17 +120,22 @@ fn parse_single_layer(
                 .map_err(|e| format!("invalid percent-encoded project in '{raw}': {e}"))?;
             let rref = crate::http_server::percent_decode_path(raw_ref)
                 .map_err(|e| format!("invalid percent-encoded ref in '{raw}': {e}"))?;
-            let RemoteRefStatus::Updated { commit_hash, .. } =
-                fetch_remote_ref(base_url, &rproj, &rref, None)?
+            let RemoteRefStatus::Updated {
+                commit_hash,
+                root_spec_hash,
+                ..
+            } = fetch_remote_ref(base_url, &rproj, &rref, None)?
             else {
                 return Err(format!("unexpected 304 fetching remote ref '{raw}'"));
             };
-            pull_cas_wavefront(
+            crate::http_client::pull_cas_wavefront_checked(
                 db,
                 base_url,
                 &commit_hash,
                 &rproj,
                 &ProofImportMode::VerifyEager,
+                Some(&root_spec_hash),
+                crate::http_client::MAX_PULL_BYTES,
             )?;
             let (root_spec_cas, commit_opt) = db
                 .resolve_cas_to_spec(&commit_hash)
