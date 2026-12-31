@@ -345,7 +345,7 @@ pub fn decode_and_import_bundle_full<B: StorageBackend>(
     } else {
         for (proj, ref_name, commit_hash) in &ref_hints {
             validate_ref_target(proj, ref_name)?;
-            if proj == "user" || protected_users.iter().any(|&u| u == proj) {
+            if protected_users.iter().any(|&u| u == proj) {
                 return Err(DbError::InvalidBundle(format!(
                     "refusing to apply untrusted bundle ref hint targeting protected '{proj}/{ref_name}' (pass --as explicitly to override)"
                 )));

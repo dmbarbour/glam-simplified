@@ -878,7 +878,7 @@ impl GlamDb {
             cached_by_goal.insert(c.goal_hash, c);
         }
 
-        let solver = glam_solver::default_tiered_solver(Duration::from_secs(5));
+        let solver = glam_solver::default_tiered_solver(Duration::from_secs(15));
         let mut report = verify_vc_set(&solver, &mut verify_cache, &all_vcs)
             .map_err(|(goal, reason)| DbError::ProofVerificationFailed { goal, reason })?;
 
@@ -1400,7 +1400,9 @@ impl GlamDb {
         target_slot: Option<&SlotPath>,
         entry_path: Option<&str>,
     ) -> Result<(ArtifactHash, Vec<PathBuf>), DbError> {
-        let obj = self.resolve_spec(root_spec_cas)?;
+        // Always QTT-check the spec (cached in `cache.sqlite`, zero lazy Dir thunk forcing)
+        // BEFORE evaluating or writing any artifacts (`R3-S5-02`).
+        let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
         let mut written = Vec::new();
         let mut primary_hash: Option<ArtifactHash> = None;
 
@@ -1414,17 +1416,14 @@ impl GlamDb {
         }
 
         // 0. Verify all declarative `META.proof.*` / `fn_log_add` obligations BEFORE writing ANY
-        //    files to `out_dir`, so a failing proof never leaves unverified binaries on disk (`R2-S5-12`)!
+        //    files to `out_dir` — including on `--entry <rel>` lazy extraction (`R2-S5-12`, `R3-S5-02`)!
+        //    Sidecar files (`proofs/obligations.{cert,smt2}`) remain emitted only on full extract.
         let has_fn_log_add =
             target_slot.is_none() && obj.slots.contains_key(&SlotPath::single("fn_log_add"));
-        let pre_verified = if entry_path.is_none() {
-            let (vcs, _, count) = collect_object_vcs(&obj)?;
-            if count > 0 || has_fn_log_add {
-                let (rep, _, stack_align) = self.verify_spec_hoare(root_spec_cas, project)?;
-                Some((vcs, count, rep, stack_align))
-            } else {
-                None
-            }
+        let (vcs, _, count) = collect_object_vcs(&obj)?;
+        let pre_verified = if count > 0 || has_fn_log_add {
+            let (rep, _, stack_align) = self.verify_spec_hoare(root_spec_cas, project)?;
+            Some((vcs, count, rep, stack_align))
         } else {
             None
         };
@@ -1793,6 +1792,7 @@ impl GlamDb {
             reads: draft_reads,
             has_parent_mut: draft_has_parent_mut,
             has_destructive_parent_mut: draft_has_destructive_parent_mut,
+            has_missing_delta: draft_has_missing_delta,
         } = self.collect_draft_chain(&base_commit_h, &draft_commit_h)?;
 
         for _attempt in 0..16 {
@@ -1839,6 +1839,14 @@ impl GlamDb {
                     expected: base_commit_h,
                     actual: target_head,
                 });
+            }
+
+            // Refuse to rebase a draft whose history contains a `delta: None` commit with a
+            // modified `root_spec` (replaying an incomplete delta list would silently drop edits, `R3-S5-04`)!
+            if draft_has_missing_delta {
+                return Err(DbError::InvalidInput(format!(
+                    "cannot rebase draft '{full_draft}' onto diverged '{target_ref}': commit in draft chain lacks recorded SpecDelta"
+                )));
             }
 
             // Replaying destructive `remove_parents`/`replace_parents` onto a diverged `target_head`
@@ -2092,18 +2100,38 @@ impl GlamDb {
             let mut all_remove_trees: BTreeSet<SlotPath> = draft_remove_trees.clone();
             all_remove_trees.extend(intervening_remove_trees.iter().cloned());
 
+            let force_hoare = draft_reads.artifact_guard.is_some()
+                || intervening_reads.artifact_guard.is_some()
+                || !reached_base
+                || draft_has_parent_mut
+                || intervening_has_parent_mut;
             let align_path = SlotPath::new(["abi", "stack_align"]);
-            let fn_log_add_affected = check_report
-                .resolved
-                .slots
-                .contains_key(&SlotPath::single("fn_log_add"))
-                && (affected_slots.contains(&align_path)
-                    || path_under_any_prefix(&align_path, &all_remove_trees));
+            let fn_log_add_path = SlotPath::single("fn_log_add");
+            let fn_log_add_affected = check_report.resolved.slots.contains_key(&fn_log_add_path)
+                && (force_hoare
+                    || affected_slots.contains(&fn_log_add_path)
+                    || affected_slots.contains(&align_path)
+                    || path_under_any_prefix(&align_path, &all_remove_trees)
+                    || slot_transitive_deps(&check_report.resolved, &fn_log_add_path)
+                        .iter()
+                        .any(|c| {
+                            affected_slots.contains(c)
+                                || path_under_any_prefix(c, &all_remove_trees)
+                        })
+                    || slot_transitive_deps(&check_report.resolved, &align_path)
+                        .iter()
+                        .any(|c| {
+                            affected_slots.contains(c)
+                                || path_under_any_prefix(c, &all_remove_trees)
+                        }));
             let any_meta_proof_affected = check_report.resolved.slots.keys().any(|p| {
                 if match_meta_slot(p, "proof").is_none() {
                     return false;
                 }
-                if affected_slots.contains(p) || path_under_any_prefix(p, &all_remove_trees) {
+                if force_hoare
+                    || affected_slots.contains(p)
+                    || path_under_any_prefix(p, &all_remove_trees)
+                {
                     return true;
                 }
                 let cone = slot_transitive_deps(&check_report.resolved, p);
@@ -2224,14 +2252,26 @@ impl GlamDb {
     ) -> Result<DraftChain, DbError> {
         let mut chain = Vec::new();
         let mut cur = tip.clone();
-        while &cur != base {
+        let mut reached_base = &cur == base;
+        for _ in 0..4096 {
+            if &cur == base {
+                reached_base = true;
+                break;
+            }
             let c = self.get_commit(&cur)?;
             let next = c.parents.first().cloned();
-            chain.push(c);
+            chain.push((cur.clone(), c));
             match next {
                 Some(p) => cur = p,
                 None => break,
             }
+        }
+        if !reached_base {
+            return Err(DbError::InvalidInput(format!(
+                "draft tip {} does not descend from base commit {} within 4096 commits",
+                tip.short_hex(),
+                base.short_hex()
+            )));
         }
         chain.reverse();
 
@@ -2241,7 +2281,8 @@ impl GlamDb {
         let mut reads = FootprintSummary::default();
         let mut has_parent_mut = false;
         let mut has_destructive_parent_mut = false;
-        for c in chain {
+        let mut has_missing_delta = false;
+        for (_, c) in chain {
             if let Some(d) = c.delta {
                 if delta_has_parent_mut(&d) {
                     has_parent_mut = true;
@@ -2253,6 +2294,14 @@ impl GlamDb {
                     remove_trees.insert(pfx);
                 }
                 deltas.push(d);
+            } else {
+                let parent_spec = match c.parents.first() {
+                    Some(p) => Some(self.get_commit(p)?.root_spec),
+                    None => None,
+                };
+                if parent_spec.as_ref() != Some(&c.root_spec) {
+                    has_missing_delta = true;
+                }
             }
             // Omit reads of slots written earlier in this SAME draft chain (`R2-S5-Low16`):
             // those values came from the draft itself, not from `base`/`target_head`!
@@ -2280,6 +2329,7 @@ impl GlamDb {
             reads,
             has_parent_mut,
             has_destructive_parent_mut,
+            has_missing_delta,
         })
     }
 
@@ -2685,6 +2735,7 @@ struct DraftChain {
     reads: FootprintSummary,
     has_parent_mut: bool,
     has_destructive_parent_mut: bool,
+    has_missing_delta: bool,
 }
 
 fn delta_has_parent_mut(delta: &SpecDelta) -> bool {
@@ -2790,19 +2841,78 @@ fn diff_resolved_slot_paths(old: &ResolvedObject, new: &ResolvedObject) -> Vec<S
     changed
 }
 
-/// Complete transitive dependency cone of `root` in `obj` covering BOTH static QTT `all_deps()`
-/// (including `Usage::Zero` proof/contract references and unfulfilled abstracts) AND `eval_cone`
-/// (`R2-S5-01`, `R2-S5-02`).
+/// Iteratively collect every slot path referenced via `Global`, `DataTy`, or `Ctor` inside `root`
+/// (captures transitive schema edges across `DataDecl`/`StructDecl`/`Abstract`, `R3-S5-01`).
+fn collect_term_slot_refs(root: &Term, out: &mut BTreeSet<SlotPath>) {
+    let mut stack = vec![root];
+    while let Some(t) = stack.pop() {
+        match t {
+            Term::Global(name) if !name.starts_with("@layer.") => {
+                out.insert(SlotPath::from_dotted(name));
+            }
+            Term::DataTy { name, .. }
+            | Term::Ctor {
+                data_name: name, ..
+            } => {
+                out.insert(SlotPath::from_dotted(name));
+            }
+            _ => {}
+        }
+        let _ = t.try_visit_children(&mut |_, child| -> Result<(), ()> {
+            stack.push(child);
+            Ok(())
+        });
+    }
+}
+
+/// Complete transitive dependency cone of `root` in `obj` covering static QTT `all_deps()`,
+/// `eval_cone`, AND direct term-level type/schema edges across `DataDecl`/`StructDecl`/`Abstract`
+/// (`R2-S5-01`, `R2-S5-02`, `R3-S5-01`).
 fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotPath> {
     let mut visited: BTreeSet<SlotPath> = eval_cone(obj, root).into_iter().collect();
     let mut stack: Vec<SlotPath> = vec![root.clone()];
     stack.extend(visited.iter().cloned());
+    let mut term_refs: BTreeSet<SlotPath> = BTreeSet::new();
     while let Some(cur) = stack.pop() {
         if let Some(slot) = obj.slots.get(&cur) {
             for dep in slot.all_deps() {
                 let dp = dep.path().clone();
                 if visited.insert(dp.clone()) {
                     stack.push(dp);
+                }
+            }
+            term_refs.clear();
+            match slot {
+                ResolvedSlot::DataDecl { params, ctors, .. } => {
+                    for (_, pty) in params {
+                        collect_term_slot_refs(pty, &mut term_refs);
+                    }
+                    for ctor in ctors {
+                        for (_, fty) in &ctor.fields {
+                            collect_term_slot_refs(fty, &mut term_refs);
+                        }
+                    }
+                }
+                ResolvedSlot::StructDecl { fields, .. } => {
+                    for (_, fty) in fields {
+                        collect_term_slot_refs(fty, &mut term_refs);
+                    }
+                }
+                ResolvedSlot::Abstract { contract, .. } => {
+                    collect_term_slot_refs(contract, &mut term_refs);
+                }
+                ResolvedSlot::Term {
+                    contract, layers, ..
+                } => {
+                    collect_term_slot_refs(contract, &mut term_refs);
+                    for layer in layers {
+                        collect_term_slot_refs(&layer.term, &mut term_refs);
+                    }
+                }
+            }
+            for dp in &term_refs {
+                if obj.slots.contains_key(dp) && visited.insert(dp.clone()) {
+                    stack.push(dp.clone());
                 }
             }
         }
@@ -2995,10 +3105,33 @@ fn compute_edit_read_set(
                     }
                 }
             }
-            // For declarative proof slots, record the full transitive dependency cone against
-            // `parent_resolved` so concurrent edits to any transitive dependency escalate to Tier 2.
-            if match_meta_slot(wp, "proof").is_some() {
+            // For declarative proof slots, `fn_log_add`, and type schemas (`DataDecl`/`StructDecl`/
+            // `Abstract`), record the full transitive dependency cone against `parent_resolved` so
+            // concurrent edits to any transitive type/proof/alignment dependency escalate to Tier 2
+            // (`R3-S5-01`, `R3-S5-03`).
+            let record_transitive = match_meta_slot(wp, "proof").is_some()
+                || wp == &SlotPath::single("fn_log_add")
+                || matches!(
+                    slot,
+                    ResolvedSlot::DataDecl { .. }
+                        | ResolvedSlot::StructDecl { .. }
+                        | ResolvedSlot::Abstract { .. }
+                );
+            if record_transitive {
                 for dp in slot_transitive_deps(new_resolved, wp) {
+                    if !write_lookup.contains(&dp)
+                        && let Some(target) = parent_resolved.slots.get(&dp)
+                    {
+                        fp.interfaces.insert(dp.clone(), target.interface_hash());
+                        if let Some(ih) = target.impl_hash() {
+                            fp.impls.insert(dp, ih);
+                        }
+                    }
+                }
+            }
+            if wp == &SlotPath::single("fn_log_add") {
+                let align_path = SlotPath::new(["abi", "stack_align"]);
+                for dp in slot_transitive_deps(new_resolved, &align_path) {
                     if !write_lookup.contains(&dp)
                         && let Some(target) = parent_resolved.slots.get(&dp)
                     {
@@ -3011,8 +3144,9 @@ fn compute_edit_read_set(
             }
         }
     }
-    // Also merge raw delta `ReadDep`s (covers `Abstract`, `DataDecl`, `StructDecl`, `CtorField`,
-    // `StructField` referencing type aliases whose `ResolvedSlot::all_deps()` is empty, `R2-S5-04`)!
+    // Also merge raw delta `ReadDep`s (and for schema targets, their full transitive cones!)
+    // so `Abstract`, `DataDecl`, `StructDecl`, `CtorField`, and `StructField` referencing type
+    // aliases or intermediate schemas never miss transitive mutations (`R2-S5-04`, `R3-S5-01`).
     if let Some(d) = delta {
         for dp in collect_delta_reads(d) {
             if !write_lookup.contains(&dp)
@@ -3020,7 +3154,24 @@ fn compute_edit_read_set(
             {
                 fp.interfaces.insert(dp.clone(), target.interface_hash());
                 if let Some(ih) = target.impl_hash() {
-                    fp.impls.insert(dp, ih);
+                    fp.impls.insert(dp.clone(), ih);
+                }
+                if matches!(
+                    target,
+                    ResolvedSlot::DataDecl { .. }
+                        | ResolvedSlot::StructDecl { .. }
+                        | ResolvedSlot::Abstract { .. }
+                ) {
+                    for tdp in slot_transitive_deps(parent_resolved, &dp) {
+                        if !write_lookup.contains(&tdp)
+                            && let Some(t_target) = parent_resolved.slots.get(&tdp)
+                        {
+                            fp.interfaces.insert(tdp.clone(), t_target.interface_hash());
+                            if let Some(ih) = t_target.impl_hash() {
+                                fp.impls.insert(tdp, ih);
+                            }
+                        }
+                    }
                 }
             }
         }
