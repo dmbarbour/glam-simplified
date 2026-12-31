@@ -345,13 +345,15 @@ fn dedup_clause_lits(lits: &[i32]) -> Vec<i32> {
 /// - `dense` and `sparse` are strictly disjoint (`R2-S4-05`).
 /// - Sparse->dense migration probes only the smaller of `new_len - old_len` and `sparse.len()`,
 ///   keeping worst-case migration strictly `O(N)` (`R3-S4-05`).
-/// - `lit_occ` indexes active clause IDs per literal (lazy-pruned on RAT steps) so RAT
-///   completeness checks never scan unrelated active clauses (`R13-S4-01`).
+/// - `lit_occ` indexes `(clause_id, generation)` per literal (lazy-pruned on RAT steps) so RAT
+///   completeness checks never scan unrelated active clauses and never confuse reused deleted IDs
+///   (`R13-S4-01`, `R14-S4-03`).
 struct ClauseDb {
-    dense: Vec<Option<(Vec<i32>, usize)>>,
+    dense: Vec<Option<(Vec<i32>, usize, u64)>>,
     active_dense: Vec<usize>,
-    sparse: HashMap<u64, Vec<i32>>,
-    lit_occ: HashMap<i32, Vec<u64>>,
+    sparse: HashMap<u64, (Vec<i32>, u64)>,
+    lit_occ: HashMap<i32, Vec<(u64, u64)>>,
+    next_gen: u64,
 }
 
 const DENSE_LIMIT: u64 = 2_000_000;
@@ -363,13 +365,14 @@ impl ClauseDb {
             active_dense: Vec::with_capacity(cap.min(DENSE_LIMIT as usize)),
             sparse: HashMap::new(),
             lit_occ: HashMap::new(),
+            next_gen: 0,
         }
     }
 
     #[inline]
     fn contains_raw(
-        dense: &[Option<(Vec<i32>, usize)>],
-        sparse: &HashMap<u64, Vec<i32>>,
+        dense: &[Option<(Vec<i32>, usize, u64)>],
+        sparse: &HashMap<u64, (Vec<i32>, u64)>,
         id: u64,
     ) -> bool {
         if let Ok(idx) = usize::try_from(id)
@@ -382,17 +385,33 @@ impl ClauseDb {
     }
 
     #[inline]
+    fn has_gen_raw(
+        dense: &[Option<(Vec<i32>, usize, u64)>],
+        sparse: &HashMap<u64, (Vec<i32>, u64)>,
+        id: u64,
+        epoch: u64,
+    ) -> bool {
+        if let Ok(idx) = usize::try_from(id)
+            && idx < dense.len()
+        {
+            matches!(dense[idx], Some((_, _, g)) if g == epoch)
+        } else {
+            matches!(sparse.get(&id), Some((_, g)) if *g == epoch)
+        }
+    }
+
+    #[inline]
     fn get_raw<'a>(
-        dense: &'a [Option<(Vec<i32>, usize)>],
-        sparse: &'a HashMap<u64, Vec<i32>>,
+        dense: &'a [Option<(Vec<i32>, usize, u64)>],
+        sparse: &'a HashMap<u64, (Vec<i32>, u64)>,
         id: u64,
     ) -> Option<&'a [i32]> {
         if let Ok(idx) = usize::try_from(id)
             && idx < dense.len()
         {
-            dense[idx].as_ref().map(|(cl, _)| cl.as_slice())
+            dense[idx].as_ref().map(|(cl, _, _)| cl.as_slice())
         } else {
-            sparse.get(&id).map(Vec::as_slice)
+            sparse.get(&id).map(|(cl, _)| cl.as_slice())
         }
     }
 
@@ -414,20 +433,26 @@ impl ClauseDb {
     }
 
     #[inline]
-    fn set_dense(&mut self, idx: usize, cl: Vec<i32>) {
-        if let Some((slot_cl, _)) = self.dense[idx].as_mut() {
+    fn set_dense(&mut self, idx: usize, cl: Vec<i32>, epoch: u64) {
+        if let Some((slot_cl, _, slot_gen)) = self.dense[idx].as_mut() {
             *slot_cl = cl;
+            *slot_gen = epoch;
         } else {
             let pos = self.active_dense.len();
             self.active_dense.push(idx);
-            self.dense[idx] = Some((cl, pos));
+            self.dense[idx] = Some((cl, pos, epoch));
         }
     }
 
     #[inline]
     fn insert(&mut self, id: u64, cl: Vec<i32>) {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let epoch = self.next_gen;
         for &lit in &cl {
-            self.lit_occ.entry(lit).or_default().push(id);
+            let entry = self.lit_occ.entry(lit).or_default();
+            if entry.last() != Some(&(id, epoch)) {
+                entry.push((id, epoch));
+            }
         }
         // Always route in-bounds IDs (`idx < self.dense.len()`) into `dense` (zero allocation,
         // preserving strict dense/sparse disjointness after deletions, `R4-S4-03`), while bounding
@@ -446,8 +471,8 @@ impl ClauseDb {
                     let new_len = self.dense.len();
                     if new_len - old_len <= self.sparse.len() {
                         for ki in old_len..new_len {
-                            if let Some(moved) = self.sparse.remove(&(ki as u64)) {
-                                self.set_dense(ki, moved);
+                            if let Some((moved, g)) = self.sparse.remove(&(ki as u64)) {
+                                self.set_dense(ki, moved, g);
                             }
                         }
                     } else {
@@ -462,26 +487,26 @@ impl ClauseDb {
                             })
                             .collect();
                         for k in to_migrate {
-                            if let Some(moved) = self.sparse.remove(&k) {
-                                self.set_dense(k as usize, moved);
+                            if let Some((moved, g)) = self.sparse.remove(&k) {
+                                self.set_dense(k as usize, moved, g);
                             }
                         }
                     }
                 }
             }
-            self.set_dense(idx, cl);
+            self.set_dense(idx, cl, epoch);
         } else {
-            self.sparse.insert(id, cl);
+            self.sparse.insert(id, (cl, epoch));
         }
     }
 
     #[inline]
     fn remove(&mut self, id: u64) {
         if let Some(idx) = self.dense_idx(id) {
-            if let Some((_, pos)) = self.dense[idx].take() {
+            if let Some((_, pos, _)) = self.dense[idx].take() {
                 self.active_dense.swap_remove(pos);
                 if let Some(&moved_idx) = self.active_dense.get(pos)
-                    && let Some((_, moved_pos)) = self.dense[moved_idx].as_mut()
+                    && let Some((_, moved_pos, _)) = self.dense[moved_idx].as_mut()
                 {
                     *moved_pos = pos;
                 }
@@ -796,11 +821,11 @@ fn verify_rat_groups(
     }
 
     // Completeness check: `assign` is ALREADY back at `¬C + rup_hints`!
-    // Scan ONLY active clauses containing `neg_pivot` via lazy-pruned `db.lit_occ`.
+    // Scan ONLY active clause instances matching `(cid, gen)` via generation-tagged `db.lit_occ` (`R14-S4-03`).
     let (dense, sparse, lit_occ) = (&db.dense, &db.sparse, &mut db.lit_occ);
     if let Some(occ) = lit_occ.get_mut(&neg_pivot) {
-        occ.retain(|&cid| ClauseDb::contains_raw(dense, sparse, cid));
-        for &cid in occ.iter() {
+        occ.retain(|&(cid, epoch)| ClauseDb::has_gen_raw(dense, sparse, cid, epoch));
+        for &(cid, _) in occ.iter() {
             charge_lrat_work(work_budget, 1, step_id)?;
             if covered.contains(&cid) {
                 continue;
