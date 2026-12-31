@@ -569,7 +569,7 @@ impl VerifiedFragBuilder {
         let raw_val = self.state.load_stack(&addr);
         // Bind unresolved `Select(Store(..), ..)` and pointer-chasing `Select(Init(..), ..)`
         // to a fresh symbolic `Param` + exact equality assumption so loads stay `O(N)` (`R10-S4-02`, `R11-S4-03`)!
-        if crate::vc::needs_load_binding(&raw_val) {
+        if rd != reg::ZERO && crate::vc::needs_load_binding(&raw_val) {
             self.observe_reg_write(rd, &raw_val);
             let pexpr = self.bind_fresh_load_param("__ld", raw_val);
             self.observe_reg_write(rd, &pexpr);
@@ -581,6 +581,14 @@ impl VerifiedFragBuilder {
     }
 
     fn bind_fresh_load_param(&mut self, prefix: &str, raw_val: SymExpr) -> SymExpr {
+        // Propagate `InitReg(SP)` and `sp_offset_params` taint before hiding `raw_val` behind
+        // a fresh symbolic `Param` in `self.state.assumptions` (`R12-S4-01`)!
+        collect_free_params_expr(&raw_val, &mut self.non_sp_params);
+        if expr_mentions_init_sp(&raw_val)
+            || !self.sp_offset_params.is_disjoint(&self.non_sp_params)
+        {
+            self.frame_escaped = true;
+        }
         let pname = loop {
             self.call_seq += 1;
             let cand = format!("{prefix}#{}", self.call_seq);

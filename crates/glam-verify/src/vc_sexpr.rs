@@ -129,7 +129,7 @@ impl ProgState {
         if r == 0 {
             return;
         }
-        self.regs.insert(r, v.simplify());
+        self.regs.insert(r, v);
     }
 }
 
@@ -235,6 +235,10 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 } else {
                     SymExpr::bv_sub(base, SymExpr::Const(imm.unsigned_abs()))
                 };
+                charge_nodes(crate::vc::expr_node_count_capped(
+                    &val,
+                    MAX_HOARE_PROG_NODES,
+                ))?;
                 st.set_reg(rd, val);
             }
             "add" => {
@@ -243,6 +247,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rs1 = parse_reg(&parts[2])?;
                 let rs2 = parse_reg(&parts[3])?;
                 let v = SymExpr::bv_add(st.get_reg(rs1), st.get_reg(rs2));
+                charge_nodes(crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES))?;
                 st.set_reg(rd, v);
             }
             "sub" => {
@@ -251,6 +256,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rs1 = parse_reg(&parts[2])?;
                 let rs2 = parse_reg(&parts[3])?;
                 let v = SymExpr::bv_sub(st.get_reg(rs1), st.get_reg(rs2));
+                charge_nodes(crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES))?;
                 st.set_reg(rd, v);
             }
             "mv" => {
@@ -258,18 +264,21 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                 let rd = parse_reg(&parts[1])?;
                 let rs = parse_reg(&parts[2])?;
                 let v = st.get_reg(rs);
+                charge_nodes(crate::vc::expr_node_count_capped(&v, MAX_HOARE_PROG_NODES))?;
                 st.set_reg(rd, v);
             }
             "mov64" => {
                 expect_arity(mnem, parts, 2)?;
                 let rd = parse_reg(&parts[1])?;
                 let imm = parse_u64_sexpr(&parts[2])?;
+                charge_nodes(1)?;
                 st.set_reg(rd, SymExpr::Const(imm));
             }
             "pool" => {
                 expect_arity(mnem, parts, 2)?;
                 let rd = parse_reg(&parts[1])?;
                 let key = parse_u64_sexpr(&parts[2])?;
+                charge_nodes(1)?;
                 st.set_reg(rd, SymExpr::PoolAddr(key));
             }
             "sd" | "store64" => {
