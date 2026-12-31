@@ -5054,4 +5054,235 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r9_s1_borrow_whnf_rec_flat_metering_and_debug() {
+        // ------------------------------------------------------------------
+        // R9-S1-01: `Term::Borrow` WHNF must preserve Subject Reduction &
+        //           `Prop` proof irrelevance (never substitute owned `T` for `&T`).
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.insert_opaque(
+                "read_u64",
+                Term::arrow(Usage::Many, Term::borrow_ty(Term::u64_ty()), Term::u64_ty()),
+            );
+            let t = Term::borrow(
+                Term::u64_val(42),
+                Term::app(Term::Global("read_u64".into()), Term::Var(0)),
+                Term::Var(0),
+            );
+            assert!(check(&env, &t, &Term::u64_ty()).is_ok());
+            let red = whnf(&env, &t, 4096).expect("whnf succeeds");
+            assert!(
+                check(&env, &red, &Term::u64_ty()).is_ok(),
+                "R9-S1-01a: Subject Reduction violated on Term::Borrow WHNF ({red:?})"
+            );
+
+            let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            env.insert_opaque(
+                "p_read",
+                Term::arrow(Usage::Many, Term::borrow_ty(Term::u64_ty()), eq_tt.clone()),
+            );
+            let p1 = Term::borrow(
+                Term::u64_val(0),
+                Term::app(Term::Global("p_read".into()), Term::Var(0)),
+                Term::Var(0),
+            );
+            let p2 = Term::refl(Term::BoolTy, Term::BoolVal(true));
+            assert!(check(&env, &p1, &eq_tt).is_ok());
+            assert!(check(&env, &p2, &eq_tt).is_ok());
+            assert!(
+                def_eq_with_locals(&env, &[], &p1, &p2).expect("def_eq succeeds"),
+                "R9-S1-01b: Prop proof irrelevance failed for Term::Borrow proof"
+            );
+
+            // Structural congruence for Term::Borrow with def-eq subterms must still hold!
+            let t2 = Term::borrow(
+                Term::prim(
+                    PrimOp::IntAddWrap(IntKind::U64),
+                    vec![Term::u64_val(40), Term::u64_val(2)],
+                ),
+                Term::app(Term::Global("read_u64".into()), Term::Var(0)),
+                Term::Var(0),
+            );
+            assert!(
+                def_eq_with_locals(&env, &[], &t, &t2).expect("def_eq borrow congruence"),
+                "R9-S1-01c: structural Borrow congruence must hold"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S1-02: `Term::Rec` returning `Prop` with `BorrowTy` body MUST be rejected
+        //           (and level-0 `Nat -> Prop` must not bypass type-level checks).
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "Nat",
+                vec![],
+                vec![
+                    CtorDecl {
+                        name: "Z".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "S".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "Nat".into(),
+                                args: vec![],
+                            },
+                        )],
+                    },
+                ],
+            )
+            .unwrap();
+            let nat_ty = Term::DataTy {
+                name: "Nat".into(),
+                args: vec![],
+            };
+            let z_ctor = Term::Ctor {
+                data_name: "Nat".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            };
+            let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            let bad_rec = Term::Rec {
+                mult: Usage::Many,
+                arg_ty: nat_ty.clone().into(),
+                ret_ty: Term::Prop.into(),
+                body: Term::borrow_ty(eq_tt.clone()).into(),
+            };
+            assert!(
+                infer_closed(&env, &bad_rec).is_err(),
+                "R9-S1-02a: standalone Rec returning BorrowTy in Prop must be rejected"
+            );
+            let sr_term = Term::let_in(
+                Usage::Many,
+                Term::arrow(Usage::Many, nat_ty, Term::Prop),
+                bad_rec,
+                Term::RecordVal(vec![("p".into(), Term::app(Term::Var(0), z_ctor))]),
+            );
+            assert!(
+                infer_closed(&env, &sr_term).is_err(),
+                "R9-S1-02b: Let-bound Nat -> Prop Rec smuggling BorrowTy must be rejected"
+            );
+            let escape = Term::borrow(Term::UnitVal, sr_term, Term::proj(Term::Var(0), "p"));
+            assert!(
+                infer_closed(&env, &escape).is_err(),
+                "R9-S1-02c: Borrow escape via Nat -> Prop Rec must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S1-03: Exponential `is_flat_in_ctx` CPU hang via non-recursive
+        //           `:linear` inductive DAG MUST terminate rapidly (< 250ms)!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "D10",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::One, Term::UnitTy)],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            for i in (0..10).rev() {
+                let next = Term::DataTy {
+                    name: format!("D{}", i + 1),
+                    args: vec![],
+                };
+                let mut fields = vec![(
+                    "p".into(),
+                    Term::eq(Term::Type(0), Term::Var(0), Term::Var(0)),
+                )];
+                for k in 0..10 {
+                    fields.push((format!("f{k}"), next.clone()));
+                }
+                let sig = Term::sigma(Usage::Zero, Term::Type(0), Term::RecordTy(fields));
+                env.register_inductive_with_mode(
+                    format!("D{i}"),
+                    vec![],
+                    vec![CtorDecl {
+                        name: "Mk".into(),
+                        fields: vec![(Usage::One, sig)],
+                    }],
+                    ResourceMode::LINEAR,
+                )
+                .unwrap();
+            }
+            let d0 = Term::DataTy {
+                name: "D0".into(),
+                args: vec![],
+            };
+            let t0 = std::time::Instant::now();
+            let _ = is_flat_type(&env, &d0);
+            let _ = infer_closed(&env, &Term::flat_proof(d0));
+            assert!(
+                t0.elapsed().as_millis() < 250,
+                "R9-S1-03: is_flat_type on 10^10 DAG must be bounded/memoized, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S1-04: Unmetered heap-churn & PartialEq DoS in non-PrimOp whnf_cow
+        //           (`Force`) & `def_eq_inner` MUST exhaust fuel/INFER_STEPS rapidly!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let payload = vec![0u8; 4_194_304];
+            env.insert_transparent("big", Term::BytesTy, Term::BytesVal(payload.clone()));
+            env.insert_transparent(
+                "big_lazy",
+                Term::lazy_ty(Term::BytesTy),
+                Term::lazy_val(Term::BytesVal(payload)),
+            );
+            let mut chain = Term::UnitVal;
+            for _ in 0..2_000 {
+                let force_call = Term::force(Term::Global("big_lazy".into()));
+                let eq_ty = Term::eq(Term::BytesTy, force_call, Term::Global("big".into()));
+                let pf = Term::refl(Term::BytesTy, Term::Global("big".into()));
+                chain = Term::let_in(Usage::Zero, eq_ty, pf, chain);
+            }
+            let t0 = std::time::Instant::now();
+            let res = infer_closed(&env, &chain);
+            assert!(
+                matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                "R9-S1-04: repeated 4 MiB Force/def_eq must exhaust fuel/steps, got {res:?}"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R9-S1-04: Force/def_eq churn must abort rapidly, took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S1-05: Formatting `KernelError` / `Term::fmt` on a 7,000-deep
+        //           `Term::Let` chain MUST NOT stack-overflow on a 2 MiB thread!
+        // ------------------------------------------------------------------
+        {
+            let h = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut t = Term::StrTy;
+                    for _ in 0..7_000 {
+                        t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, t);
+                    }
+                    let err = infer_closed(&Env::new(), &Term::flat_proof(t)).unwrap_err();
+                    let s = format!("{err}");
+                    assert!(!s.is_empty());
+                })
+                .unwrap();
+            h.join()
+                .expect("R9-S1-05: formatting KernelError on 7,000-deep Let chain must not overflow 2 MiB stack");
+        }
+    }
 }

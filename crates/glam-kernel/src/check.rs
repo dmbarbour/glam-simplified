@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::prim::{ArithOp, IntKind, PrimOp};
-use crate::term::Term;
+use crate::term::{Term, push_children};
 use crate::usage::{ResourceMode, Usage, UsageVec};
 
 /// Reduction fuel cap to guarantee decidable, bounded kernel checking.
@@ -447,7 +447,9 @@ pub fn is_flat_type(env: &Env, ty: &Term) -> bool {
     let Ok(_guard) = DepthGuard::enter() else {
         return false;
     };
-    is_flat_in_ctx(env, &mut Vec::new(), ty, 32)
+    let mut budget = DEFAULT_FUEL;
+    let mut seen = BTreeMap::new();
+    is_flat_in_ctx(env, &mut Vec::new(), ty, 32, &mut budget, &mut seen)
 }
 
 fn is_whnf_redex(t: &Term) -> bool {
@@ -463,7 +465,6 @@ fn is_whnf_redex(t: &Term) -> bool {
             | Proj { .. }
             | Force(_)
             | Match { .. }
-            | Borrow { .. }
             | TryAlt { .. }
     )
 }
@@ -476,10 +477,18 @@ fn whnf_if_redex<'a>(env: &'a Env, t: &'a Term) -> Result<Cow<'a, Term>, KernelE
     }
 }
 
-fn is_flat_in_ctx(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term, depth: usize) -> bool {
-    if depth == 0 {
+fn is_flat_in_ctx(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+    depth: usize,
+    budget: &mut usize,
+    seen: &mut BTreeMap<String, bool>,
+) -> bool {
+    if depth == 0 || *budget == 0 || charge_infer_step().is_err() {
         return false;
     }
+    *budget -= 1;
     let Ok(w) = whnf_if_redex(env, ty) else {
         return false;
     };
@@ -487,27 +496,39 @@ fn is_flat_in_ctx(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term, depth: usize)
         Term::UnitTy | Term::BoolTy | Term::IntTy(_) | Term::Eq { .. } | Term::IsFlat(_) => true,
         Term::RecordTy(fields) => fields
             .iter()
-            .all(|(_, fty)| is_flat_in_ctx(env, ctx, fty, depth - 1)),
+            .all(|(_, fty)| is_flat_in_ctx(env, ctx, fty, depth - 1, budget, seen)),
         Term::Sigma {
             fst_mult,
             fst_ty,
             snd_ty,
         } => {
-            (*fst_mult == Usage::Zero || is_flat_in_ctx(env, ctx, fst_ty, depth - 1))
+            (*fst_mult == Usage::Zero || is_flat_in_ctx(env, ctx, fst_ty, depth - 1, budget, seen))
                 && with_local(ctx, *fst_mult, (**fst_ty).clone(), |ctx| {
-                    is_flat_in_ctx(env, ctx, snd_ty, depth - 1)
+                    is_flat_in_ctx(env, ctx, snd_ty, depth - 1, budget, seen)
                 })
         }
-        Term::ArrayTy { elem_ty, .. } => is_flat_in_ctx(env, ctx, elem_ty, depth - 1),
-        Term::DataTy { name, args } => env.get_inductive(name).is_some_and(|decl| {
-            let mut f = DEFAULT_FUEL;
-            !decl.is_recursive
-                && decl.ctors.iter().flat_map(|c| &c.fields).all(|(m, fty)| {
-                    *m == Usage::Zero
-                        || subst_params_bounded(fty, args, &mut f)
-                            .is_ok_and(|inst| is_flat_in_ctx(env, ctx, &inst, depth - 1))
-                })
-        }),
+        Term::ArrayTy { elem_ty, .. } => is_flat_in_ctx(env, ctx, elem_ty, depth - 1, budget, seen),
+        Term::DataTy { name, args } => {
+            if args.is_empty()
+                && let Some(&cached) = seen.get(name)
+            {
+                return cached;
+            }
+            let res = env.get_inductive(name).is_some_and(|decl| {
+                let mut f = DEFAULT_FUEL;
+                !decl.is_recursive
+                    && decl.ctors.iter().flat_map(|c| &c.fields).all(|(m, fty)| {
+                        *m == Usage::Zero
+                            || subst_params_bounded(fty, args, &mut f).is_ok_and(|inst| {
+                                is_flat_in_ctx(env, ctx, &inst, depth - 1, budget, seen)
+                            })
+                    })
+            });
+            if args.is_empty() {
+                seen.insert(name.clone(), res);
+            }
+            res
+        }
         _ => false,
     }
 }
@@ -1080,11 +1101,30 @@ fn try_infer_zero(env: &Env, ctx: &mut Vec<LocalEntry>, term: &Term) -> Option<T
 }
 
 fn is_type_level(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> Result<bool, KernelError> {
+    is_type_level_rec(env, ctx, ty, 32)
+}
+
+fn is_type_level_rec(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    if depth == 0 {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
     let w = whnf(env, ty, DEFAULT_FUEL)?;
     match &w {
+        Term::Type(_) | Term::Prop => Ok(true),
+        Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+        } => with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
+            is_type_level_rec(env, ctx, body_ty, depth - 1)
+        }),
         t if is_ground_value_ty(t) => Ok(false),
-        Term::BorrowTy(inner) => is_type_level(env, ctx, inner),
-        Term::Type(_) => Ok(true),
+        Term::BorrowTy(inner) => is_type_level_rec(env, ctx, inner, depth - 1),
         Term::DataTy { name, .. } => Ok(env.get_inductive(name).is_none_or(|d| d.level >= 1)),
         _ => Ok(matches!(ensure_sort(env, ctx, &w)?, Term::Type(u) if u >= 1)),
     }
@@ -1195,7 +1235,7 @@ fn check_type_level_term(
         )),
         Term::Pi { body_ty, .. } => {
             check_borrow_escape(contains_borrow_ty(env, &w)?, label, &w)?;
-            if !is_prop_pi_body(env, body_ty, 32)? {
+            if !is_prop_pi_body(env, body_ty, 32)? && !is_prop(env, ctx, &w) {
                 return Err(KernelError::FirstClassFunctionForbidden(
                     label.into(),
                     w.into(),
@@ -1295,6 +1335,9 @@ fn check_type_level_term(
                 }
             }
             Ok(())
+        }
+        Term::Eq { .. } | Term::IsFlat(_) => {
+            check_borrow_escape(contains_borrow_ty(env, &w)?, label, &w)
         }
         other => {
             check_borrow_escape(contains_borrow_ty(env, other)?, label, other)?;
@@ -1638,6 +1681,7 @@ fn subst_top_bounded(body: &Term, val: &Term) -> Result<Term, KernelError> {
 
 fn subst_params_bounded(ty: &Term, args: &[Term], fuel: &mut usize) -> Result<Term, KernelError> {
     if args.is_empty() || is_base_closed(ty) || matches!(ty, Term::Global(_)) {
+        charge_term_work(ty, fuel)?;
         return Ok(ty.clone());
     }
     let k = args.len();
@@ -2211,7 +2255,14 @@ fn infer_complex(
         }
         Term::FlatProof(ty) => {
             let _ = ensure_sort(env, ctx, ty)?;
-            if !is_flat_in_ctx(env, ctx, ty, 32) {
+            if !is_flat_in_ctx(
+                env,
+                ctx,
+                ty,
+                32,
+                &mut DEFAULT_FUEL.clone(),
+                &mut BTreeMap::new(),
+            ) {
                 return Err(KernelError::NotFlatType(ty.clone()));
             }
             Ok((Term::is_flat((**ty).clone()), z()))
@@ -2344,6 +2395,7 @@ fn infer_complex(
                 check_mult(n + 1, arg_use, body_u.pop_last())?;
                 let _ = body_u.pop_last();
                 expect_eq(env, ctx, &body_ty, &shift_bounded(ret_ty, 1, 1)?)?;
+                check_prop_borrow(env, &body_ty, body, "Rec.Prop")?;
                 Ok(body_u)
             })?;
             check_structural_rec(body, 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
@@ -2480,12 +2532,301 @@ fn join_branch_usages(
     Ok(UsageVec(joined))
 }
 
+fn charge_fuel_and_step(fuel: &mut usize, cost: usize) -> Result<(), KernelError> {
+    if cost > 0 {
+        *fuel = fuel
+            .checked_sub(cost)
+            .ok_or(KernelError::ReductionFuelExhausted)?;
+        charge_infer_steps(cost)?;
+    }
+    Ok(())
+}
+
+fn charge_term_work(t: &Term, fuel: &mut usize) -> Result<(), KernelError> {
+    let mut stack = vec![t];
+    let (mut nodes, mut bytes) = (0usize, 0usize);
+    while let Some(cur) = stack.pop() {
+        nodes += 1;
+        match cur {
+            Term::StrVal(s) => bytes = bytes.saturating_add(s.len()),
+            Term::BytesVal(b) => bytes = bytes.saturating_add(b.len()),
+            _ => {
+                let _ = cur.try_visit_children(&mut |_, c| {
+                    stack.push(c);
+                    Ok::<(), ()>(())
+                });
+            }
+        }
+        if nodes >= 16 || bytes >= 64 {
+            let cost = nodes / 16 + bytes / 64;
+            nodes %= 16;
+            bytes %= 64;
+            charge_fuel_and_step(fuel, cost)?;
+        }
+    }
+    Ok(())
+}
+
+fn term_eq_metered(a: &Term, b: &Term, fuel: &mut usize) -> Result<bool, KernelError> {
+    if core::ptr::eq(a, b) {
+        return Ok(true);
+    }
+    let mut stack = vec![(a, b)];
+    let (mut nodes, mut ca, mut cb) = (0usize, Vec::new(), Vec::new());
+    while let Some((x, y)) = stack.pop() {
+        if core::ptr::eq(x, y) {
+            continue;
+        }
+        nodes += 1;
+        if nodes.is_multiple_of(16) {
+            charge_fuel_and_step(fuel, 1)?;
+        }
+        match (x, y) {
+            (Term::StrVal(s1), Term::StrVal(s2)) => {
+                if s1.len() == s2.len() {
+                    charge_fuel_and_step(fuel, s1.len() / 64)?;
+                }
+                if s1 != s2 {
+                    return Ok(false);
+                }
+            }
+            (Term::BytesVal(b1), Term::BytesVal(b2)) => {
+                if b1.len() == b2.len() {
+                    charge_fuel_and_step(fuel, b1.len() / 64)?;
+                }
+                if b1 != b2 {
+                    return Ok(false);
+                }
+            }
+            _ => {
+                if !x.same_shallow(y) {
+                    return Ok(false);
+                }
+                if !x.is_leaf() {
+                    push_children(x, &mut ca);
+                    push_children(y, &mut cb);
+                    while let (Some(c1), Some(c2)) = (ca.pop(), cb.pop()) {
+                        stack.push((c1, c2));
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn cow_into_owned_metered(c: Cow<'_, Term>, fuel: &mut usize) -> Result<Term, KernelError> {
+    match c {
+        Cow::Owned(t) => Ok(t),
+        Cow::Borrowed(t) => {
+            charge_term_work(t, fuel)?;
+            Ok(t.clone())
+        }
+    }
+}
+
+fn clone_metered(t: &Term, fuel: &mut usize) -> Result<Term, KernelError> {
+    charge_term_work(t, fuel)?;
+    Ok(t.clone())
+}
+
 /// Fuel-bounded weak head normal form reduction (never unfolds opaque globals;
 /// shares a single mutable fuel budget across all sub-branches, `R3-S1-05`, and
-/// charges `INFER_STEPS` so repeated `whnf` calls cannot churn memory, `R7-S1-08`).
+/// charges `INFER_STEPS` so repeated `whnf` calls cannot churn memory, `R7-S1-08`, `R9-S1-04`).
 pub fn whnf(env: &Env, term: &Term, mut fuel: usize) -> Result<Term, KernelError> {
     let _guard = DepthGuard::enter()?;
-    Ok(whnf_cow(env, term, &mut fuel, MAX_WHNF_DEPTH)?.into_owned())
+    let res = whnf_cow(env, term, &mut fuel, MAX_WHNF_DEPTH)?;
+    cow_into_owned_metered(res, &mut fuel)
+}
+
+#[inline(never)]
+fn whnf_primop(
+    env: &Env,
+    op: PrimOp,
+    args: &[Term],
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<Term, KernelError> {
+    let mut red = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        if matches!(op, PrimOp::IntExact(_, _)) && i == 2 {
+            red.push(clone_metered(a, fuel)?);
+        } else {
+            let wa = whnf_cow(env, a, fuel, depth - 1)?;
+            red.push(cow_into_owned_metered(wa, fuel)?);
+        }
+    }
+    let out_b = match (op, red.as_slice()) {
+        (PrimOp::StrConcat, [Term::StrVal(x), Term::StrVal(y)]) => x.len().saturating_add(y.len()),
+        (PrimOp::BytesConcat, [Term::BytesVal(x), Term::BytesVal(y)]) => {
+            x.len().saturating_add(y.len())
+        }
+        (PrimOp::BytesPushLe(k), [Term::BytesVal(b), _]) => b.len().saturating_add(k.byte_len()),
+        (
+            PrimOp::BytesSlice,
+            [
+                Term::BytesVal(b),
+                Term::IntVal(IntKind::U64, s),
+                Term::IntVal(IntKind::U64, l),
+            ],
+        ) => {
+            let st = usize::try_from(*s).unwrap_or(b.len()).min(b.len());
+            usize::try_from(*l)
+                .unwrap_or(b.len())
+                .min(b.len().saturating_sub(st))
+        }
+        (PrimOp::BytesEq, [Term::BytesVal(x), Term::BytesVal(y)]) if x.len() == y.len() => x.len(),
+        _ => 0,
+    };
+    if out_b > MAX_WHNF_CONCAT_BYTES {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
+    charge_fuel_and_step(fuel, out_b / 64)?;
+    Ok(op.eval_const(&red).unwrap_or_else(|| Term::prim(op, red)))
+}
+
+enum WhnfStep {
+    Continue(Term),
+    Done(Term),
+}
+
+#[inline(never)]
+fn whnf_app(
+    env: &Env,
+    fun: &Term,
+    arg: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<WhnfStep, KernelError> {
+    let wf = whnf_cow(env, fun, fuel, depth - 1)?;
+    match &*wf {
+        Term::Lam { body, .. } => Ok(WhnfStep::Continue(
+            subst_top_bounded_with_fuel(body, arg, 0, Some(fuel))?.0,
+        )),
+        Term::Rec { body, .. } => {
+            let wa = whnf_cow(env, arg, fuel, depth - 1)?;
+            if matches!(&*wa, Term::Ctor { .. }) {
+                let r_clone = clone_metered(&wf, fuel)?;
+                let a_own = cow_into_owned_metered(wa, fuel)?;
+                Ok(WhnfStep::Continue(subst_params_bounded(
+                    body,
+                    &[r_clone, a_own],
+                    fuel,
+                )?))
+            } else {
+                Ok(WhnfStep::Done(Term::app(
+                    cow_into_owned_metered(wf, fuel)?,
+                    cow_into_owned_metered(wa, fuel)?,
+                )))
+            }
+        }
+        _ => Ok(WhnfStep::Done(Term::app(
+            cow_into_owned_metered(wf, fuel)?,
+            clone_metered(arg, fuel)?,
+        ))),
+    }
+}
+
+#[inline(never)]
+fn whnf_if_letpair(
+    env: &Env,
+    cur: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<WhnfStep, KernelError> {
+    match cur {
+        Term::LetPair { pair, body } => {
+            let wp = whnf_cow(env, pair, fuel, depth - 1)?;
+            if let Term::Pair { fst, snd, .. } = &*wp {
+                let f = clone_metered(fst, fuel)?;
+                let s = clone_metered(snd, fuel)?;
+                Ok(WhnfStep::Continue(subst_params_bounded(
+                    body,
+                    &[f, s],
+                    fuel,
+                )?))
+            } else {
+                Ok(WhnfStep::Done(Term::let_pair(
+                    cow_into_owned_metered(wp, fuel)?,
+                    clone_metered(body, fuel)?,
+                )))
+            }
+        }
+        Term::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let wc = whnf_cow(env, cond, fuel, depth - 1)?;
+            match &*wc {
+                Term::BoolVal(true) => Ok(WhnfStep::Continue(clone_metered(then_br, fuel)?)),
+                Term::BoolVal(false) => Ok(WhnfStep::Continue(clone_metered(else_br, fuel)?)),
+                _ => Ok(WhnfStep::Done(Term::If {
+                    cond: cow_into_owned_metered(wc, fuel)?.into(),
+                    then_br: clone_metered(then_br, fuel)?.into(),
+                    else_br: clone_metered(else_br, fuel)?.into(),
+                })),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn whnf_match_try(
+    env: &Env,
+    cur: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<WhnfStep, KernelError> {
+    match cur {
+        Term::Match {
+            scrutinee,
+            ret_ty,
+            arms,
+        } => {
+            let ws = whnf_cow(env, scrutinee, fuel, depth - 1)?;
+            if let Term::Ctor {
+                ctor_idx, fields, ..
+            } = &*ws
+                && let Some(arm) = arms.iter().find(|a| a.ctor_idx == *ctor_idx)
+            {
+                Ok(WhnfStep::Continue(subst_params_bounded(
+                    &arm.body, fields, fuel,
+                )?))
+            } else {
+                let s_own = cow_into_owned_metered(ws, fuel)?;
+                let r_own = clone_metered(ret_ty, fuel)?;
+                for arm in arms {
+                    charge_term_work(&arm.body, fuel)?;
+                }
+                Ok(WhnfStep::Done(Term::Match {
+                    scrutinee: s_own.into(),
+                    ret_ty: r_own.into(),
+                    arms: arms.clone(),
+                }))
+            }
+        }
+        Term::TryAlt { primary, fallback } => {
+            let wp = whnf_cow(env, primary, fuel, depth - 1)?;
+            if let Term::Pair { fst, .. } = &*wp {
+                match &*whnf_cow(env, fst, fuel, depth - 1)? {
+                    Term::BoolVal(true) => {
+                        return Ok(WhnfStep::Done(cow_into_owned_metered(wp, fuel)?));
+                    }
+                    Term::BoolVal(false) => {
+                        return Ok(WhnfStep::Continue(clone_metered(fallback, fuel)?));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(WhnfStep::Done(Term::try_alt(
+                cow_into_owned_metered(wp, fuel)?,
+                clone_metered(fallback, fuel)?,
+            )))
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn whnf_cow<'a>(
@@ -2497,7 +2838,6 @@ fn whnf_cow<'a>(
     if depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
-    let own = |t: Term| Ok(Cow::Owned(t));
     let mut cur = Cow::Borrowed(term);
     loop {
         if *fuel == 0 {
@@ -2505,7 +2845,7 @@ fn whnf_cow<'a>(
         }
         *fuel -= 1;
         charge_infer_step()?;
-        let next: Term = match &*cur {
+        let step = match &*cur {
             Term::Global(name) => match env.get(name).and_then(|d| d.body.as_ref()) {
                 Some(body) => {
                     cur = Cow::Borrowed(body);
@@ -2513,172 +2853,42 @@ fn whnf_cow<'a>(
                 }
                 None => return Ok(cur),
             },
-            Term::App { fun, arg } => {
-                let wf = whnf_cow(env, fun, fuel, depth - 1)?;
-                match &*wf {
-                    Term::Lam { body, .. } => {
-                        subst_top_bounded_with_fuel(body, arg, 0, Some(fuel))?.0
-                    }
-                    Term::Rec { body, .. } => {
-                        let wa = whnf_cow(env, arg, fuel, depth - 1)?;
-                        if matches!(&*wa, Term::Ctor { .. }) {
-                            subst_params_bounded(
-                                body,
-                                &[wf.as_ref().clone(), wa.into_owned()],
-                                fuel,
-                            )?
-                        } else {
-                            return own(Term::app(wf.into_owned(), wa.into_owned()));
-                        }
-                    }
-                    _ => return own(Term::app(wf.into_owned(), (**arg).clone())),
-                }
+            Term::Let { val, body, .. } => {
+                WhnfStep::Continue(subst_top_bounded_with_fuel(body, val, 0, Some(fuel))?.0)
             }
-            Term::Let { val, body, .. } => subst_top_bounded_with_fuel(body, val, 0, Some(fuel))?.0,
-            Term::LetPair { pair, body } => {
-                let wp = whnf_cow(env, pair, fuel, depth - 1)?;
-                if let Term::Pair { fst, snd, .. } = &*wp {
-                    subst_params_bounded(body, &[(**fst).clone(), (**snd).clone()], fuel)?
-                } else {
-                    return own(Term::let_pair(wp.into_owned(), (**body).clone()));
-                }
-            }
-            Term::If {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                let wc = whnf_cow(env, cond, fuel, depth - 1)?;
-                match &*wc {
-                    Term::BoolVal(true) => (**then_br).clone(),
-                    Term::BoolVal(false) => (**else_br).clone(),
-                    _ => {
-                        return own(Term::If {
-                            cond: wc.into_owned().into(),
-                            then_br: then_br.clone(),
-                            else_br: else_br.clone(),
-                        });
-                    }
-                }
-            }
+            Term::App { fun, arg } => whnf_app(env, fun, arg, fuel, depth)?,
+            Term::LetPair { .. } | Term::If { .. } => whnf_if_letpair(env, &cur, fuel, depth)?,
             Term::PrimOp { op, args } => {
-                let charge_b = |fuel: &mut usize, n: usize| -> Result<(), KernelError> {
-                    if n > MAX_WHNF_CONCAT_BYTES {
-                        return Err(KernelError::ReductionFuelExhausted);
-                    }
-                    if n >= 64 {
-                        *fuel = fuel
-                            .checked_sub(n / 64)
-                            .ok_or(KernelError::ReductionFuelExhausted)?;
-                        charge_infer_steps(n / 64)?;
-                    }
-                    Ok(())
-                };
-                let mut red = Vec::with_capacity(args.len());
-                for (i, a) in args.iter().enumerate() {
-                    if matches!(op, PrimOp::IntExact(_, _)) && i == 2 {
-                        red.push(a.clone());
-                    } else {
-                        let wa = whnf_cow(env, a, fuel, depth - 1)?;
-                        let nb = match &*wa {
-                            Term::StrVal(s) => s.len(),
-                            Term::BytesVal(b) => b.len(),
-                            _ => 0,
-                        };
-                        charge_b(fuel, nb)?;
-                        red.push(wa.into_owned());
-                    }
-                }
-                let out_b = match (op, red.as_slice()) {
-                    (PrimOp::StrConcat, [Term::StrVal(x), Term::StrVal(y)]) => {
-                        x.len().saturating_add(y.len())
-                    }
-                    (PrimOp::BytesConcat, [Term::BytesVal(x), Term::BytesVal(y)]) => {
-                        x.len().saturating_add(y.len())
-                    }
-                    (PrimOp::BytesPushLe(k), [Term::BytesVal(b), _]) => {
-                        b.len().saturating_add(k.byte_len())
-                    }
-                    (
-                        PrimOp::BytesSlice,
-                        [
-                            Term::BytesVal(b),
-                            Term::IntVal(IntKind::U64, s),
-                            Term::IntVal(IntKind::U64, l),
-                        ],
-                    ) => {
-                        let st = usize::try_from(*s).unwrap_or(b.len()).min(b.len());
-                        usize::try_from(*l)
-                            .unwrap_or(b.len())
-                            .min(b.len().saturating_sub(st))
-                    }
-                    (PrimOp::BytesEq, [Term::BytesVal(x), Term::BytesVal(y)])
-                        if x.len() == y.len() =>
-                    {
-                        x.len()
-                    }
-                    _ => 0,
-                };
-                charge_b(fuel, out_b)?;
-                return own(op.eval_const(&red).unwrap_or_else(|| Term::prim(*op, red)));
+                return Ok(Cow::Owned(whnf_primop(env, *op, args, fuel, depth)?));
             }
             Term::Proj { expr, field } => {
                 let wr = whnf_cow(env, expr, fuel, depth - 1)?;
                 if let Term::RecordVal(fs) = &*wr
                     && let Some((_, v)) = fs.iter().find(|(k, _)| k == field)
                 {
-                    v.clone()
+                    WhnfStep::Continue(clone_metered(v, fuel)?)
                 } else {
-                    return own(Term::proj(wr.into_owned(), field.clone()));
+                    return Ok(Cow::Owned(Term::proj(
+                        cow_into_owned_metered(wr, fuel)?,
+                        field.clone(),
+                    )));
                 }
             }
             Term::Force(expr) => {
                 let wf = whnf_cow(env, expr, fuel, depth - 1)?;
                 if let Term::LazyVal(inner) = &*wf {
-                    (**inner).clone()
+                    WhnfStep::Continue(clone_metered(inner, fuel)?)
                 } else {
-                    return own(Term::force(wf.into_owned()));
+                    return Ok(Cow::Owned(Term::force(cow_into_owned_metered(wf, fuel)?)));
                 }
             }
-            Term::Match {
-                scrutinee,
-                ret_ty,
-                arms,
-            } => {
-                let ws = whnf_cow(env, scrutinee, fuel, depth - 1)?;
-                if let Term::Ctor {
-                    ctor_idx, fields, ..
-                } = &*ws
-                    && let Some(arm) = arms.iter().find(|a| a.ctor_idx == *ctor_idx)
-                {
-                    subst_params_bounded(&arm.body, fields, fuel)?
-                } else {
-                    return own(Term::Match {
-                        scrutinee: ws.into_owned().into(),
-                        ret_ty: ret_ty.clone(),
-                        arms: arms.clone(),
-                    });
-                }
-            }
-            Term::Borrow { target, obs, cont } => {
-                let r = subst_top_bounded_with_fuel(obs, target, 0, Some(fuel))?.0;
-                subst_params_bounded(cont, &[(**target).clone(), r], fuel)?
-            }
-            Term::TryAlt { primary, fallback } => {
-                let wp = whnf_cow(env, primary, fuel, depth - 1)?;
-                if let Term::Pair { fst, .. } = &*wp {
-                    match &*whnf_cow(env, fst, fuel, depth - 1)? {
-                        Term::BoolVal(true) => return own(wp.into_owned()),
-                        Term::BoolVal(false) => (**fallback).clone(),
-                        _ => return own(Term::try_alt(wp.into_owned(), (**fallback).clone())),
-                    }
-                } else {
-                    return own(Term::try_alt(wp.into_owned(), (**fallback).clone()));
-                }
-            }
+            Term::Match { .. } | Term::TryAlt { .. } => whnf_match_try(env, &cur, fuel, depth)?,
             _ => return Ok(cur),
         };
-        cur = Cow::Owned(next);
+        match step {
+            WhnfStep::Continue(next) => cur = Cow::Owned(next),
+            WhnfStep::Done(done) => return Ok(Cow::Owned(done)),
+        }
     }
 }
 
@@ -2776,7 +2986,7 @@ fn def_eq_inner(
     fuel: &mut usize,
     depth: usize,
 ) -> Result<bool, KernelError> {
-    if a == b {
+    if term_eq_metered(a, b, fuel)? {
         return Ok(true);
     }
     if *fuel == 0 || depth == 0 {
@@ -2788,7 +2998,7 @@ fn def_eq_inner(
         whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?,
         whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?,
     );
-    if *wa == *wb {
+    if term_eq_metered(&wa, &wb, fuel)? {
         return Ok(true);
     }
     let eq_res = def_eq_structural(env, ctx, &wa, &wb, fuel, depth - 1)?;
@@ -2894,6 +3104,54 @@ fn def_eq_structural(
             with_two_locals(ctx, (fm, *ft), (Usage::Many, *st), |ctx| {
                 def_eq_inner(env, ctx, b1, b2, fuel, depth)
             })
+        }
+        (
+            Term::Borrow {
+                target: t1,
+                obs: o1,
+                cont: c1,
+            },
+            Term::Borrow {
+                target: t2,
+                obs: o2,
+                cont: c2,
+            },
+        ) => {
+            if !def_eq_inner(env, ctx, t1, t2, fuel, depth)? {
+                return Ok(false);
+            }
+            let Some(tty) = try_infer_zero(env, ctx, t1) else {
+                return Ok(false);
+            };
+            let wt = cow_into_owned_metered(whnf_cow(env, &tty, fuel, MAX_WHNF_DEPTH)?, fuel)?;
+            let bty = if matches!(wt, Term::BorrowTy(_)) {
+                wt
+            } else {
+                Term::borrow_ty(wt)
+            };
+            let (ok, oty) = with_local(ctx, Usage::Many, bty, |ctx| {
+                let eq = def_eq_inner(env, ctx, o1, o2, fuel, depth)?;
+                Ok((
+                    eq,
+                    if eq {
+                        try_infer_zero(env, ctx, o1)
+                    } else {
+                        None
+                    },
+                ))
+            })?;
+            if !ok {
+                return Ok(false);
+            }
+            let Some(oty) = oty.and_then(|t| shift_bounded(&t, -1, 0).ok()) else {
+                return Ok(false);
+            };
+            with_two_locals(
+                ctx,
+                (Usage::Many, tty),
+                (Usage::Many, shift_bounded(&oty, 1, 0)?),
+                |ctx| def_eq_inner(env, ctx, c1, c2, fuel, depth),
+            )
         }
         (
             Term::Match {
