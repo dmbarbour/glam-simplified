@@ -12,8 +12,8 @@ use glam_eval::{BlobRope, EvalConfig, ObjectEvaluator, std_eval_env};
 use glam_hash::{CasEnvelope, HashAlg, NodeKind, blake3};
 use glam_kernel::Env;
 use glam_obj::{
-    CheckCache, ClauseKind, ParentEdge, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode,
-    SpecStore, check_object, parse_tx_sexpr,
+    CheckCache, ClauseKind, ObjTerm, ParentEdge, SlotBody, SlotClause, SlotPath, SpecDelta,
+    SpecNode, SpecStore, check_object, parse_tx_sexpr,
 };
 use glam_verify::{CnfFormula, LratProof, verify_lrat};
 
@@ -152,8 +152,8 @@ fn track8_concentric_rings_multicore_and_quadratic_negative_control() {
                 clauses.push(SlotClause::new(
                     SlotPath::single(format!("s_{i:04}")),
                     ClauseKind::Introduce {
-                        contract: glam_kernel::Term::u64_ty(),
-                        body: SlotBody::term(glam_kernel::Term::u64_val(i as u64), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(i as u64), vec![]),
                     },
                 ));
             }
@@ -188,8 +188,8 @@ fn track8_concentric_rings_multicore_and_quadratic_negative_control() {
             clauses.push(SlotClause::new(
                 SlotPath::single(format!("s_{i:04}")),
                 ClauseKind::Introduce {
-                    contract: glam_kernel::Term::u64_ty(),
-                    body: SlotBody::term(glam_kernel::Term::u64_val(i as u64), vec![]),
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(ObjTerm::u64_val(i as u64), vec![]),
                 },
             ));
         }
@@ -207,7 +207,7 @@ fn track8_concentric_rings_multicore_and_quadratic_negative_control() {
                     SlotPath::single("s_0999"),
                     ClauseKind::Override {
                         contract: None,
-                        body: SlotBody::term(glam_kernel::Term::u64_val(999_999), vec![]),
+                        body: SlotBody::term(ObjTerm::u64_val(999_999), vec![]),
                         uses_prior: false,
                     },
                 )),
@@ -347,8 +347,8 @@ fn track8_concentric_rings_multicore_and_quadratic_negative_control() {
                 clauses.push(SlotClause::new(
                     SlotPath::single(format!("k_{i:04}")),
                     ClauseKind::Introduce {
-                        contract: glam_kernel::Term::u64_ty(),
-                        body: SlotBody::term(glam_kernel::Term::u64_val(i as u64), vec![]),
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(ObjTerm::u64_val(i as u64), vec![]),
                     },
                 ));
             }

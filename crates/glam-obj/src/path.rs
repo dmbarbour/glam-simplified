@@ -102,31 +102,6 @@ impl SlotPath {
         }
     }
 
-    /// Canonical symbol for referencing the `final` slot at relative lexical `depth`.
-    ///
-    /// - `depth == 0`, non-empty path: `"a.b"`
-    /// - `depth == 0`, empty path (current prefix-object itself): `"."`
-    /// - `depth >= 1`, non-empty path: `"^a.b"`, `"^^a.b"`, ...
-    /// - `depth >= 1`, empty path: `"^."`, `"^^."`, ...
-    pub fn final_symbol(&self, depth: usize) -> String {
-        let carets = "^".repeat(depth);
-        if self.0.is_empty() {
-            format!("{carets}.")
-        } else {
-            format!("{carets}{}", self.to_dotted())
-        }
-    }
-
-    /// Canonical symbol for referencing the `prior` C3/sequential layer of this slot at `depth`.
-    pub fn prior_symbol(&self, depth: usize) -> String {
-        let carets = "^".repeat(depth);
-        if self.0.is_empty() {
-            format!("{carets}@prior")
-        } else {
-            format!("{carets}@prior.{}", self.to_dotted())
-        }
-    }
-
     /// Resolve a relative reference `(depth, rel_path)` from `current_prefix`.
     ///
     /// - If `depth <= current_prefix.len()`: resolves internally inside this `SpecNode`
@@ -148,61 +123,6 @@ impl SlotPath {
             Err((depth - current_prefix.0.len(), rel_path.clone()))
         }
     }
-}
-
-/// Parsed canonical slot reference stored inside a `Term::Global` prior to final lowering.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GlobalSlotRef {
-    Final { depth: usize, path: SlotPath },
-    Prior { depth: usize, path: SlotPath },
-}
-
-fn parse_validated_dotted_path(s: &str) -> Option<SlotPath> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut segs = Vec::new();
-    for seg in s.split('.') {
-        if segs.len() >= MAX_PATH_SEGMENTS || !is_valid_slot_segment(seg) {
-            return None;
-        }
-        segs.push(seg.to_string());
-    }
-    Some(SlotPath(segs))
-}
-
-/// Parse a canonical `Term::Global` slot symbol (`a.b`, `.`, `^a.b`, `@prior.a.b`, `^@prior.a.b`).
-///
-/// Validates every segment with `is_valid_slot_segment` and enforces `MAX_PATH_SEGMENTS` on both
-/// path segments and `^` escape depth (`R13-S2-03`). Returns `None` for lowering sentinels
-/// (`@ctor:...`, `@match:...`, `@with:...`, `@root...`) and malformed/empty-segment paths.
-pub fn parse_slot_symbol(name: &str) -> Option<GlobalSlotRef> {
-    let depth = name.bytes().take_while(|&b| b == b'^').count();
-    if depth > MAX_PATH_SEGMENTS {
-        return None;
-    }
-    let rest = &name[depth..];
-    if rest == "@prior" {
-        return Some(GlobalSlotRef::Prior {
-            depth,
-            path: SlotPath(Vec::new()),
-        });
-    }
-    if let Some(p) = rest.strip_prefix("@prior.") {
-        let path = parse_validated_dotted_path(p)?;
-        return Some(GlobalSlotRef::Prior { depth, path });
-    }
-    if rest == "." {
-        return Some(GlobalSlotRef::Final {
-            depth,
-            path: SlotPath(Vec::new()),
-        });
-    }
-    if rest.is_empty() || rest.starts_with('@') {
-        return None;
-    }
-    let path = parse_validated_dotted_path(rest)?;
-    Some(GlobalSlotRef::Final { depth, path })
 }
 
 impl fmt::Display for SlotPath {

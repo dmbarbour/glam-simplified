@@ -2,28 +2,31 @@
 
 use std::time::Instant;
 
-use glam_kernel::{Env, Term, Usage};
+use glam_kernel::{Env, Usage};
 use glam_obj::{
-    CheckCache, ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode,
+    CheckCache, ClauseKind, ObjTerm, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode,
     SpecStore, check_object, parse_tx_sexpr,
 };
 
 fn build_workspace(store: &mut SpecStore, n_callers: usize) -> glam_hash::SpecHash {
-    let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
+    let fn_ty = ObjTerm::arrow(Usage::Many, ObjTerm::u64_ty(), ObjTerm::u64_ty());
     let mut base = SpecNode::new().with_clause(SlotClause::new(
         SlotPath::single("fn_report"),
         ClauseKind::Introduce {
             contract: fn_ty,
-            body: SlotBody::term(Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)), vec![]),
+            body: SlotBody::term(
+                ObjTerm::lam(Usage::Many, ObjTerm::u64_ty(), ObjTerm::Var(0)),
+                vec![],
+            ),
         },
     ));
     for i in 0..n_callers {
         base = base.with_clause(SlotClause::new(
             SlotPath::single(format!("caller_{i:05}")),
             ClauseKind::Introduce {
-                contract: Term::u64_ty(),
+                contract: ObjTerm::u64_ty(),
                 body: SlotBody::term(
-                    Term::app(Term::slot("fn_report"), Term::u64_val(i as u64)),
+                    ObjTerm::app(ObjTerm::slot("fn_report"), ObjTerm::u64_val(i as u64)),
                     vec![ReadDep::interface(SlotPath::single("fn_report"))],
                 ),
             },
@@ -50,7 +53,7 @@ fn bench_size(n: usize) -> (f64, f64, usize, usize) {
             ClauseKind::Override {
                 contract: None,
                 body: SlotBody::term(
-                    Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(99)),
+                    ObjTerm::lam(Usage::Many, ObjTerm::u64_ty(), ObjTerm::u64_val(99)),
                     vec![],
                 ),
                 uses_prior: false,

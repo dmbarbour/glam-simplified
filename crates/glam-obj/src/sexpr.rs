@@ -21,6 +21,7 @@ use glam_kernel::{
     ArithOp, BuiltinId, CtorDecl, GlobalKey, IntKind, PrimOp, ResourceMode, Term, Usage,
 };
 
+use crate::ast::{ObjCtorRef, ObjNamedMatchArm, ObjTerm, SchemaRef, SlotRef};
 use crate::path::{EdgeMap, PathMap, SlotPath};
 use crate::resolve::{ResolvedObject, ResolvedSlot};
 use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta};
@@ -665,7 +666,7 @@ impl ElabCtx {
         Ok(())
     }
 
-    fn elab_term(&mut self, s: &Sexpr) -> Result<Term, SexprError> {
+    fn elab_term(&mut self, s: &Sexpr) -> Result<ObjTerm, SexprError> {
         const MAX_ELAB_DEPTH: usize = 64;
         if self.elab_depth == 0 {
             // Iterative O(1)-stack pre-check so hostilely deep S-exprs never enter recursive elaboration.
@@ -696,8 +697,8 @@ impl ElabCtx {
         self.elab_depth += 1;
         self.ast_depth += 1;
         let res = match s {
-            Sexpr::Str(v) => Ok(Term::StrVal(v.clone())),
-            Sexpr::Bytes(b) => Ok(Term::BytesVal(b.clone())),
+            Sexpr::Str(v) => Ok(ObjTerm::StrVal(v.clone())),
+            Sexpr::Bytes(b) => Ok(ObjTerm::BytesVal(b.clone())),
             Sexpr::Atom(a) => self.elab_atom(a),
             Sexpr::List(items) => self.elab_list(items),
         };
@@ -706,7 +707,7 @@ impl ElabCtx {
         res
     }
 
-    fn elab_atom(&mut self, a: &str) -> Result<Term, SexprError> {
+    fn elab_atom(&mut self, a: &str) -> Result<ObjTerm, SexprError> {
         // 1a. Dotted projection / trait-bundle member access on a local (`$m.op`, `$rec.len`)
         if a.starts_with('$')
             && let Some((base, field)) = a.split_once('.')
@@ -719,7 +720,7 @@ impl ElabCtx {
             let Some(idx) = self.lookup_local(base) else {
                 return Err(SexprError::elab(format!("unbound local variable '{base}'")));
             };
-            return Ok(Term::proj(Term::Var(idx), field.to_string()));
+            return Ok(ObjTerm::proj(ObjTerm::Var(idx), field.to_string()));
         }
 
         // 1b. Local variable sigil (`$x`, `!c`, `~p`, `&rb`)
@@ -732,31 +733,31 @@ impl ElabCtx {
             let Some(idx) = self.lookup_local(a) else {
                 return Err(SexprError::elab(format!("unbound local variable '{a}'")));
             };
-            return Ok(Term::Var(idx));
+            return Ok(ObjTerm::Var(idx));
         }
 
         // 2. Builtin keyword / core type / runtime builtin (`:name`)
         if let Some(kw) = a.strip_prefix(':') {
             match kw {
-                "_" => return Ok(Term::slot("@infer")),
-                "Prop" => return Ok(Term::Prop),
-                "Unit" => return Ok(Term::UnitTy),
-                "Bool" => return Ok(Term::BoolTy),
-                "true" => return Ok(Term::BoolVal(true)),
-                "false" => return Ok(Term::BoolVal(false)),
-                "Str" => return Ok(Term::StrTy),
-                "Bytes" => return Ok(Term::BytesTy),
-                "U8" => return Ok(Term::IntTy(IntKind::U8)),
-                "U16" => return Ok(Term::IntTy(IntKind::U16)),
-                "U32" => return Ok(Term::IntTy(IntKind::U32)),
-                "U64" => return Ok(Term::IntTy(IntKind::U64)),
-                "I8" => return Ok(Term::IntTy(IntKind::I8)),
-                "I16" => return Ok(Term::IntTy(IntKind::I16)),
-                "I32" => return Ok(Term::IntTy(IntKind::I32)),
-                "I64" => return Ok(Term::IntTy(IntKind::I64)),
+                "_" => return Ok(ObjTerm::Infer),
+                "Prop" => return Ok(ObjTerm::Prop),
+                "Unit" => return Ok(ObjTerm::UnitTy),
+                "Bool" => return Ok(ObjTerm::BoolTy),
+                "true" => return Ok(ObjTerm::BoolVal(true)),
+                "false" => return Ok(ObjTerm::BoolVal(false)),
+                "Str" => return Ok(ObjTerm::StrTy),
+                "Bytes" => return Ok(ObjTerm::BytesTy),
+                "U8" => return Ok(ObjTerm::IntTy(IntKind::U8)),
+                "U16" => return Ok(ObjTerm::IntTy(IntKind::U16)),
+                "U32" => return Ok(ObjTerm::IntTy(IntKind::U32)),
+                "U64" => return Ok(ObjTerm::IntTy(IntKind::U64)),
+                "I8" => return Ok(ObjTerm::IntTy(IntKind::I8)),
+                "I16" => return Ok(ObjTerm::IntTy(IntKind::I16)),
+                "I32" => return Ok(ObjTerm::IntTy(IntKind::I32)),
+                "I64" => return Ok(ObjTerm::IntTy(IntKind::I64)),
                 _ => {
                     if let Some(builtin) = map_builtin_global(kw) {
-                        return Ok(Term::builtin(builtin));
+                        return Ok(ObjTerm::builtin(builtin));
                     }
                     return Err(SexprError::elab(format!("unknown builtin atom ':{kw}'")));
                 }
@@ -771,17 +772,16 @@ impl ElabCtx {
         // 4. Object slot reference (`foo`, `a.b`, `.`, `_foo`, `^foo`, `^^_a.b`)!
         let (is_prior, depth, path) = parse_surface_slot_ref(a)?;
         self.record_dep(is_prior, depth, path.clone(), false);
-        let sym = if is_prior {
-            path.prior_symbol(depth)
+        Ok(ObjTerm::Slot(if is_prior {
+            SlotRef::Prior { depth, path }
         } else {
-            path.final_symbol(depth)
-        };
-        Ok(Term::slot(sym))
+            SlotRef::Final { depth, path }
+        }))
     }
 
-    fn elab_list(&mut self, items: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_list(&mut self, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         if items.is_empty() {
-            return Ok(Term::UnitVal);
+            return Ok(ObjTerm::UnitVal);
         }
         // Dispatch keyword groups into `#[inline(never)]` helpers so debug stack frames stay
         // `< 2.5 KiB/level` (avoiding 53 KiB monolithic frames on 2 MiB threads, `R8-S2-04`)!
@@ -816,7 +816,7 @@ impl ElabCtx {
         head: &str,
         kw: &str,
         items: &[Sexpr],
-    ) -> Result<Term, SexprError> {
+    ) -> Result<ObjTerm, SexprError> {
         match kw {
             "Type" => {
                 expect_len(":Type", items, 2)?;
@@ -824,7 +824,7 @@ impl ElabCtx {
                 let u = u32::try_from(raw).map_err(|_| {
                     SexprError::elab(format!("universe level {raw} exceeds u32::MAX"))
                 })?;
-                Ok(Term::Type(u))
+                Ok(ObjTerm::Type(u))
             }
             "auto" => {
                 if items.len() < 2 {
@@ -837,11 +837,12 @@ impl ElabCtx {
                 let extra = added.saturating_sub(1);
                 self.ast_depth += extra;
                 let res = (|| {
-                    let mut acc = Term::app(Term::slot("@auto"), self.elab_term(&items[1])?);
+                    let callee = Box::new(self.elab_term(&items[1])?);
+                    let mut args = Vec::with_capacity(items.len() - 2);
                     for a in &items[2..] {
-                        acc = Term::app(acc, self.elab_term(a)?);
+                        args.push(self.elab_term(a)?);
                     }
-                    Ok(acc)
+                    Ok(ObjTerm::Auto { callee, args })
                 })();
                 self.ast_depth -= extra;
                 res
@@ -851,18 +852,17 @@ impl ElabCtx {
                 let target = expect_atom(&items[1], ":unfold target")?;
                 let (is_prior, depth, path) = parse_surface_slot_ref(target)?;
                 self.record_dep(is_prior, depth, path.clone(), true);
-                let sym = if is_prior {
-                    path.prior_symbol(depth)
+                Ok(ObjTerm::Slot(if is_prior {
+                    SlotRef::Prior { depth, path }
                 } else {
-                    path.final_symbol(depth)
-                };
-                Ok(Term::slot(sym))
+                    SlotRef::Final { depth, path }
+                }))
             }
             "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => {
                 expect_len(head, items, 2)?;
                 let k = parse_int_kind_lower(kw).unwrap();
                 let raw = parse_signed_or_unsigned(&items[1], k)?;
-                Ok(Term::IntVal(k, k.normalize(raw)))
+                Ok(ObjTerm::IntVal(k, k.normalize(raw)))
             }
             "bytes" => {
                 let mut out = Vec::with_capacity(items.len() - 1);
@@ -873,14 +873,14 @@ impl ElabCtx {
                     }
                     out.push(v as u8);
                 }
-                Ok(Term::BytesVal(out))
+                Ok(ObjTerm::BytesVal(out))
             }
             _ => unreachable!(),
         }
     }
 
     #[inline(never)]
-    fn elab_kw_binders(&mut self, kw: &str, items: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_kw_binders(&mut self, kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         match kw {
             "pi" => {
                 expect_len(":pi", items, 3)?;
@@ -905,9 +905,15 @@ impl ElabCtx {
                         return Err(e);
                     }
                 };
-                for (mult, param_ty) in binders.into_iter().rev() {
+                for bspec in binders.into_iter().rev() {
                     self.pop_local();
-                    body_ty = Term::pi(mult, param_ty, body_ty);
+                    body_ty = match bspec {
+                        BinderSpec::Typed(mult, param_ty) => ObjTerm::pi(mult, param_ty, body_ty),
+                        BinderSpec::Using(trait_ref) => ObjTerm::UsingPi {
+                            trait_ref,
+                            body_ty: Box::new(body_ty),
+                        },
+                    };
                 }
                 Ok(body_ty)
             }
@@ -932,7 +938,7 @@ impl ElabCtx {
                             }
                             _ => (Usage::Many, self.elab_term(param)?),
                         };
-                        acc = Term::arrow(mult, pty, acc);
+                        acc = ObjTerm::arrow(mult, pty, acc);
                     }
                     Ok(acc)
                 })();
@@ -962,15 +968,21 @@ impl ElabCtx {
                         return Err(e);
                     }
                 };
-                for (mult, param_ty) in binders.into_iter().rev() {
+                for bspec in binders.into_iter().rev() {
                     self.pop_local();
-                    body = Term::lam(mult, param_ty, body);
+                    body = match bspec {
+                        BinderSpec::Typed(mult, param_ty) => ObjTerm::lam(mult, param_ty, body),
+                        BinderSpec::Using(trait_ref) => ObjTerm::UsingLam {
+                            trait_ref,
+                            body: Box::new(body),
+                        },
+                    };
                 }
                 Ok(body)
             }
             "let" => {
                 expect_len(":let", items, 4)?;
-                let (mult, name, ty) = self.parse_typed_binder(&items[1])?;
+                let (mult, name, ty) = self.parse_value_binder(&items[1])?;
                 self.elab_let_binding(mult, name, ty, &items[2], &items[3])
             }
             "let*" => {
@@ -992,7 +1004,7 @@ impl ElabCtx {
                         crate::envelope::MAX_LET_CHAIN
                     )));
                 }
-                let (mult, var_name, var_ty) = self.parse_typed_binder(&items[1])?;
+                let (mult, var_name, var_ty) = self.parse_value_binder(&items[1])?;
                 if mult != Usage::One {
                     return Err(SexprError::elab(
                         "`:seq` cursor variable must carry linear `!` sigil, e.g. `(!c : Ty)`",
@@ -1030,27 +1042,27 @@ impl ElabCtx {
                     self.push_local(Usage::One, var_name.clone())?;
                     step_vals.push(expanded);
                 }
-                let mut body = Term::Var(0);
+                let mut body = ObjTerm::Var(0);
                 for (step_idx, val) in step_vals.into_iter().enumerate().rev() {
                     self.pop_local();
                     let shifted_ty = var_ty.shift(step_idx as isize, 0);
-                    body = Term::let_in(Usage::One, shifted_ty, val, body);
+                    body = ObjTerm::let_in(Usage::One, shifted_ty, val, body);
                 }
                 Ok(body)
             }
             "sigma" => {
                 expect_len(":sigma", items, 3)?;
-                let (mult, name, fst_ty) = self.parse_typed_binder(&items[1])?;
+                let (mult, name, fst_ty) = self.parse_value_binder(&items[1])?;
                 self.push_local(mult, name)?;
                 let snd_ty = self.elab_term(&items[2])?;
                 self.pop_local();
-                Ok(Term::sigma(mult, fst_ty, snd_ty))
+                Ok(ObjTerm::sigma(mult, fst_ty, snd_ty))
             }
             "prod" => {
                 expect_len(":prod", items, 3)?;
                 let fst_ty = self.elab_term(&items[1])?;
                 let snd_ty = self.elab_term(&items[2])?.shift(1, 0);
-                Ok(Term::sigma(Usage::Many, fst_ty, snd_ty))
+                Ok(ObjTerm::sigma(Usage::Many, fst_ty, snd_ty))
             }
             "pair" => {
                 if items.len() != 5 || !matches!(&items[3], Sexpr::Atom(s) if s == ":") {
@@ -1070,7 +1082,7 @@ impl ElabCtx {
                 };
                 let snd = self.elab_term(&items[2])?;
                 let sigma_ty = self.elab_term(&items[4])?;
-                Ok(Term::pair(fst_mult, fst, snd, sigma_ty))
+                Ok(ObjTerm::pair(fst_mult, fst, snd, sigma_ty))
             }
             "let-pair" => {
                 expect_len(":let-pair", items, 4)?;
@@ -1092,7 +1104,7 @@ impl ElabCtx {
                 let body = self.elab_term(&items[3])?;
                 self.pop_local();
                 self.pop_local();
-                Ok(Term::let_pair(pair, body))
+                Ok(ObjTerm::let_pair(pair, body))
             }
             "rec" => {
                 if items.len() != 5 || !matches!(&items[2], Sexpr::Atom(s) if s == "->") {
@@ -1123,7 +1135,7 @@ impl ElabCtx {
                 let body = self.elab_term(&items[4])?;
                 self.pop_local();
                 self.pop_local();
-                Ok(Term::Rec {
+                Ok(ObjTerm::Rec {
                     mult: arg_mult,
                     arg_ty: Box::new(arg_ty),
                     ret_ty: Box::new(ret_ty),
@@ -1135,15 +1147,15 @@ impl ElabCtx {
     }
 
     #[inline(never)]
-    fn elab_kw_exprs(&mut self, kw: &str, items: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_kw_exprs(&mut self, kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         match kw {
             "&" => {
                 expect_len(":&", items, 2)?;
-                Ok(Term::borrow_ty(self.elab_term(&items[1])?))
+                Ok(ObjTerm::borrow_ty(self.elab_term(&items[1])?))
             }
             "try-alt" => {
                 expect_len(":try-alt", items, 3)?;
-                Ok(Term::try_alt(
+                Ok(ObjTerm::try_alt(
                     self.elab_term(&items[1])?,
                     self.elab_term(&items[2])?,
                 ))
@@ -1157,7 +1169,10 @@ impl ElabCtx {
                 if t_prior {
                     return Err(SexprError::elab("`:bundle` trait cannot be a `prior` ref"));
                 }
-                let t_sym = t_path.final_symbol(t_depth);
+                let trait_ref = SchemaRef::Final {
+                    depth: t_depth,
+                    path: t_path,
+                };
                 let raw_inst = expect_atom(&items[2], ":bundle instance")?;
                 if raw_inst.starts_with('$') {
                     let Some(idx) = self.lookup_local(raw_inst) else {
@@ -1165,10 +1180,10 @@ impl ElabCtx {
                             "unbound trait bundle variable '{raw_inst}'"
                         )));
                     };
-                    return Ok(Term::app(
-                        Term::slot(format!("@bundle-var:{t_sym}")),
-                        Term::Var(idx),
-                    ));
+                    return Ok(ObjTerm::BundleVar {
+                        trait_ref,
+                        var_idx: idx,
+                    });
                 }
                 let (i_prior, i_depth, i_path) = parse_surface_slot_ref(raw_inst)?;
                 if i_prior {
@@ -1176,12 +1191,18 @@ impl ElabCtx {
                         "`:bundle` instance cannot be a `prior` ref",
                     ));
                 }
-                let i_sym = i_path.final_symbol(i_depth);
-                Ok(Term::slot(format!("@bundle:{t_sym}|{i_sym}")))
+                Ok(ObjTerm::Bundle {
+                    trait_ref,
+                    inst_ref: SchemaRef::Final {
+                        depth: i_depth,
+                        path: i_path,
+                    },
+                    guard_id: None,
+                })
             }
             "if" => {
                 expect_len(":if", items, 4)?;
-                Ok(Term::If {
+                Ok(ObjTerm::If {
                     cond: Box::new(self.elab_term(&items[1])?),
                     then_br: Box::new(self.elab_term(&items[2])?),
                     else_br: Box::new(self.elab_term(&items[3])?),
@@ -1205,7 +1226,7 @@ impl ElabCtx {
                     let v = self.elab_term(&kv[1])?;
                     fields.push((k, v));
                 }
-                Ok(Term::RecordTy(fields))
+                Ok(ObjTerm::RecordTy(fields))
             }
             "record" => {
                 let mut fields = Vec::with_capacity(items.len() - 1);
@@ -1225,7 +1246,7 @@ impl ElabCtx {
                     let v = self.elab_term(&kv[1])?;
                     fields.push((k, v));
                 }
-                Ok(Term::RecordVal(fields))
+                Ok(ObjTerm::RecordVal(fields))
             }
             "new" => {
                 if items.len() < 2 {
@@ -1252,10 +1273,10 @@ impl ElabCtx {
                     let fval = self.elab_term(&kv[1])?;
                     fields.push((fname, fval));
                 }
-                Ok(Term::app(
-                    Term::slot(format!("@new:{}", spath.final_symbol(depth))),
-                    Term::RecordVal(fields),
-                ))
+                Ok(ObjTerm::NewStruct {
+                    schema: SchemaRef::Final { depth, path: spath },
+                    fields,
+                })
             }
             "with" => {
                 if items.len() < 3 {
@@ -1266,7 +1287,7 @@ impl ElabCtx {
                 let (depth, spath, is_unfold) =
                     parse_type_target(&items[1], ":with struct schema")?;
                 self.record_dep(false, depth, spath.clone(), is_unfold);
-                let scrut = self.elab_term(&items[2])?;
+                let base = Box::new(self.elab_term(&items[2])?);
                 let mut updates = Vec::with_capacity(items.len() - 3);
                 for u in &items[3..] {
                     let Sexpr::List(kv) = u else {
@@ -1284,11 +1305,11 @@ impl ElabCtx {
                     let fval = self.elab_term(&kv[1])?;
                     updates.push((fname, fval));
                 }
-                let schema_sym = spath.final_symbol(depth);
-                Ok(Term::app(
-                    Term::app(Term::slot(format!("@with:{schema_sym}")), scrut),
-                    Term::RecordVal(updates),
-                ))
+                Ok(ObjTerm::WithStruct {
+                    schema: SchemaRef::Final { depth, path: spath },
+                    base,
+                    updates,
+                })
             }
             "proj" => {
                 expect_len(":proj", items, 3)?;
@@ -1299,38 +1320,38 @@ impl ElabCtx {
                         "invalid `:proj` field name `{field}`"
                     )));
                 }
-                Ok(Term::proj(expr, field))
+                Ok(ObjTerm::proj(expr, field))
             }
             "Array" => {
                 expect_len(":Array", items, 3)?;
-                Ok(Term::array_ty(
+                Ok(ObjTerm::array_ty(
                     self.elab_term(&items[1])?,
                     self.elab_term(&items[2])?,
                 ))
             }
             "Lazy" => {
                 expect_len(":Lazy", items, 2)?;
-                Ok(Term::lazy_ty(self.elab_term(&items[1])?))
+                Ok(ObjTerm::lazy_ty(self.elab_term(&items[1])?))
             }
             "lazy" => {
                 expect_len(":lazy", items, 2)?;
-                Ok(Term::lazy_val(self.elab_term(&items[1])?))
+                Ok(ObjTerm::lazy_val(self.elab_term(&items[1])?))
             }
             "force" => {
                 expect_len(":force", items, 2)?;
-                Ok(Term::force(self.elab_term(&items[1])?))
+                Ok(ObjTerm::force(self.elab_term(&items[1])?))
             }
             "IsFlat" => {
                 expect_len(":IsFlat", items, 2)?;
-                Ok(Term::is_flat(self.elab_term(&items[1])?))
+                Ok(ObjTerm::is_flat(self.elab_term(&items[1])?))
             }
             "flat-proof" => {
                 expect_len(":flat-proof", items, 2)?;
-                Ok(Term::flat_proof(self.elab_term(&items[1])?))
+                Ok(ObjTerm::flat_proof(self.elab_term(&items[1])?))
             }
             "Eq" => {
                 expect_len(":Eq", items, 4)?;
-                Ok(Term::eq(
+                Ok(ObjTerm::eq(
                     self.elab_term(&items[1])?,
                     self.elab_term(&items[2])?,
                     self.elab_term(&items[3])?,
@@ -1338,7 +1359,7 @@ impl ElabCtx {
             }
             "refl" => {
                 expect_len(":refl", items, 3)?;
-                Ok(Term::refl(
+                Ok(ObjTerm::refl(
                     self.elab_term(&items[1])?,
                     self.elab_term(&items[2])?,
                 ))
@@ -1348,7 +1369,7 @@ impl ElabCtx {
     }
 
     #[inline(never)]
-    fn elab_kw_data_match(&mut self, kw: &str, items: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_kw_data_match(&mut self, kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         match kw {
             "Data" => {
                 if items.len() < 2 {
@@ -1360,8 +1381,8 @@ impl ElabCtx {
                 for a in &items[2..] {
                     args.push(self.elab_term(a)?);
                 }
-                Ok(Term::DataTy {
-                    name: dpath.final_symbol(depth),
+                Ok(ObjTerm::DataTy {
+                    data: SchemaRef::Final { depth, path: dpath },
                     args,
                 })
             }
@@ -1416,9 +1437,9 @@ impl ElabCtx {
                 for f in &items[arg_start..] {
                     fields.push(self.elab_term(f)?);
                 }
-                Ok(Term::Ctor {
-                    data_name: format!("{}::{cname}", dpath.final_symbol(depth)),
-                    ctor_idx: usize::MAX,
+                Ok(ObjTerm::Ctor {
+                    data: SchemaRef::Final { depth, path: dpath },
+                    ctor: ObjCtorRef::ByName(cname),
                     type_args,
                     fields,
                 })
@@ -1429,15 +1450,12 @@ impl ElabCtx {
                         "`:match` syntax is `(:match scrut DataPath ret-ty (:arm Ctor (vars...) body)...)`",
                     ));
                 }
-                let scrut = self.elab_term(&items[1])?;
+                let scrut = Box::new(self.elab_term(&items[1])?);
                 let (depth, dpath, is_unfold) = parse_type_target(&items[2], ":match data type")?;
                 self.record_dep(false, depth, dpath.clone(), is_unfold);
-                let ret_ty = self.elab_term(&items[3])?;
+                let ret_ty = Box::new(self.elab_term(&items[3])?);
 
-                let mut entries = vec![
-                    ("__scrut__".to_string(), scrut),
-                    ("__motive__".to_string(), ret_ty),
-                ];
+                let mut arms = Vec::with_capacity(items.len() - 4);
                 for a in &items[4..] {
                     let Sexpr::List(ap) = a else {
                         return Err(SexprError::elab(
@@ -1470,7 +1488,7 @@ impl ElabCtx {
                     self.ast_depth += extra;
                     let body_res = self.elab_term(&ap[3]);
                     self.ast_depth -= extra;
-                    let mut body = match body_res {
+                    let body = match body_res {
                         Ok(b) => b,
                         Err(e) => {
                             for _ in 0..added {
@@ -1479,23 +1497,28 @@ impl ElabCtx {
                             return Err(e);
                         }
                     };
-                    for vm in arm_binders.into_iter().rev() {
+                    for _ in 0..added {
                         self.pop_local();
-                        body = Term::lam(vm, Term::UnitTy, body);
                     }
-                    entries.push((format!("arm:{cname}"), body));
+                    arms.push(ObjNamedMatchArm {
+                        ctor_name: cname,
+                        binders: arm_binders,
+                        body,
+                    });
                 }
-                Ok(Term::app(
-                    Term::slot(format!("@match:{}", dpath.final_symbol(depth))),
-                    Term::RecordVal(entries),
-                ))
+                Ok(ObjTerm::MatchData {
+                    data: SchemaRef::Final { depth, path: dpath },
+                    scrutinee: scrut,
+                    ret_ty,
+                    arms,
+                })
             }
             _ => unreachable!(),
         }
     }
 
     #[inline(never)]
-    fn elab_kw_concat(&mut self, kw: &str, items: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_kw_concat(&mut self, kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         let (lbl, op) = if kw == "str.concat" {
             (":str.concat", PrimOp::StrConcat)
         } else {
@@ -1512,7 +1535,7 @@ impl ElabCtx {
             let mut acc = self.elab_term(&items[1])?;
             for next in &items[2..] {
                 let rhs = self.elab_term(next)?;
-                acc = Term::prim(op, vec![acc, rhs]);
+                acc = ObjTerm::prim(op, vec![acc, rhs]);
             }
             Ok(acc)
         })();
@@ -1521,16 +1544,16 @@ impl ElabCtx {
     }
 
     #[inline(never)]
-    fn elab_kw_prim(&mut self, op: PrimOp, items: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_kw_prim(&mut self, op: PrimOp, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         let mut args = Vec::with_capacity(items.len() - 1);
         for a in &items[1..] {
             args.push(self.elab_term(a)?);
         }
-        Ok(Term::prim(op, args))
+        Ok(ObjTerm::prim(op, args))
     }
 
     #[inline(never)]
-    fn elab_curried_app(&mut self, items: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_curried_app(&mut self, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         let added = items.len().saturating_sub(1);
         self.check_flat_chain("app", added)?;
         let extra = added.saturating_sub(1);
@@ -1539,7 +1562,7 @@ impl ElabCtx {
             let mut fun = self.elab_term(&items[0])?;
             for arg in &items[1..] {
                 let a = self.elab_term(arg)?;
-                fun = Term::app(fun, a);
+                fun = ObjTerm::app(fun, a);
             }
             Ok(fun)
         })();
@@ -1551,10 +1574,10 @@ impl ElabCtx {
         &mut self,
         mult: Usage,
         name: String,
-        ty: Term,
+        ty: ObjTerm,
         val_sexpr: &Sexpr,
         body_sexpr: &Sexpr,
-    ) -> Result<Term, SexprError> {
+    ) -> Result<ObjTerm, SexprError> {
         // 1. Ergonomic borrow in `:let` RHS: `(:let ($r : Ty) (:borrow !x as &rx in obs) cont)`
         if let Sexpr::List(vp) = val_sexpr
             && matches!(vp.first(), Some(Sexpr::Atom(a)) if a == ":borrow")
@@ -1569,8 +1592,6 @@ impl ElabCtx {
             self.push_local(bm, bname)?;
             let obs = self.elab_term(&vp[5])?;
             self.pop_local();
-            // In `Borrow.cont`: `Var(1)` = restored target, `Var(0)` = raw obs result.
-            // Wrap with `Let` to typecheck `ty` and bind `name` at `Var(0)`!
             self.push_borrow_restored(tm, tname)?;
             self.push_anon(Usage::Many);
             self.push_local(mult, name)?;
@@ -1578,8 +1599,8 @@ impl ElabCtx {
             self.pop_local();
             self.pop_local();
             self.pop_local();
-            let wrapped_cont = Term::let_in(mult, ty.shift(2, 0), Term::Var(0), cont_body);
-            return Ok(Term::borrow(target_term, obs, wrapped_cont));
+            let wrapped_cont = ObjTerm::let_in(mult, ty.shift(2, 0), ObjTerm::Var(0), cont_body);
+            return Ok(ObjTerm::borrow(target_term, obs, wrapped_cont));
         }
 
         // 2. Single-call inline borrow sugar: `(:let ($r : Ty) (fn a1 &!x a2) cont)`
@@ -1600,7 +1621,7 @@ impl ElabCtx {
         self.push_local(mult, name)?;
         let body = self.elab_term(body_sexpr)?;
         self.pop_local();
-        Ok(Term::let_in(mult, ty, val, body))
+        Ok(ObjTerm::let_in(mult, ty, val, body))
     }
 
     fn elab_inline_borrow_chain(
@@ -1609,9 +1630,9 @@ impl ElabCtx {
         rewritten_obs: &Sexpr,
         res_mult: Usage,
         res_name: String,
-        res_ty: Term,
+        res_ty: ObjTerm,
         body_sexpr: &Sexpr,
-    ) -> Result<Term, SexprError> {
+    ) -> Result<ObjTerm, SexprError> {
         if borrows.len() > 1 {
             return Err(SexprError::elab(
                 "single-call `&!var` sugar supports borrowing one linear variable per call (it may appear multiple times); nest explicit `(:borrow ...)` to borrow multiple distinct variables",
@@ -1629,26 +1650,26 @@ impl ElabCtx {
         self.pop_local();
         self.pop_local();
         self.pop_local();
-        let wrapped = Term::let_in(res_mult, res_ty.shift(2, 0), Term::Var(0), cont_body);
-        Ok(Term::borrow(target_term, obs, wrapped))
+        let wrapped = ObjTerm::let_in(res_mult, res_ty.shift(2, 0), ObjTerm::Var(0), cont_body);
+        Ok(ObjTerm::borrow(target_term, obs, wrapped))
     }
 
     fn elab_let_star(
         &mut self,
         bindings: &[Sexpr],
         body_sexpr: &Sexpr,
-    ) -> Result<Term, SexprError> {
+    ) -> Result<ObjTerm, SexprError> {
         enum LetStarStep {
             Let {
                 mult: Usage,
-                ty: Term,
-                val: Term,
+                ty: ObjTerm,
+                val: ObjTerm,
             },
             Borrow {
-                target: Term,
-                obs: Term,
+                target: ObjTerm,
+                obs: ObjTerm,
                 mult: Usage,
-                ty: Term,
+                ty: ObjTerm,
             },
         }
         if bindings.len() > crate::envelope::MAX_LET_CHAIN {
@@ -1662,13 +1683,13 @@ impl ElabCtx {
         let max_borrow_steps = crate::envelope::MAX_WIRE_DEPTH / 2;
         let saved_ast = self.ast_depth;
         let mut pushed_locals = 0usize;
-        let inner_res: Result<Term, SexprError> = (|| {
+        let inner_res: Result<ObjTerm, SexprError> = (|| {
             for b in bindings {
                 let Sexpr::List(parts) = b else {
                     return Err(SexprError::elab("`:let*` binding must be a list"));
                 };
                 let (mult, name, ty, val_sexpr) = if parts.len() == 2 {
-                    let (m, n, t) = self.parse_typed_binder(&parts[0])?;
+                    let (m, n, t) = self.parse_value_binder(&parts[0])?;
                     (m, n, t, &parts[1])
                 } else if parts.len() == 4 && matches!(&parts[1], Sexpr::Atom(s) if s == ":") {
                     let raw_n = expect_atom(&parts[0], "binder name")?;
@@ -1781,7 +1802,7 @@ impl ElabCtx {
             match step {
                 LetStarStep::Let { mult, ty, val } => {
                     self.pop_local();
-                    body = Term::let_in(mult, ty, val, body);
+                    body = ObjTerm::let_in(mult, ty, val, body);
                 }
                 LetStarStep::Borrow {
                     target,
@@ -1792,10 +1813,10 @@ impl ElabCtx {
                     self.pop_local();
                     self.pop_local();
                     self.pop_local();
-                    body = Term::borrow(
+                    body = ObjTerm::borrow(
                         target,
                         obs,
-                        Term::let_in(mult, ty.shift(2, 0), Term::Var(0), body),
+                        ObjTerm::let_in(mult, ty.shift(2, 0), ObjTerm::Var(0), body),
                     );
                 }
             }
@@ -1803,9 +1824,7 @@ impl ElabCtx {
         Ok(body)
     }
 
-    fn elab_borrow_expr(&mut self, args: &[Sexpr]) -> Result<Term, SexprError> {
-        // Canonical lossless printer form (5 args):
-        //   `(:borrow target &rx (!restored $res) obs cont)`
+    fn elab_borrow_expr(&mut self, args: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         if args.len() == 5
             && let Sexpr::List(pair) = &args[2]
             && pair.len() == 2
@@ -1822,11 +1841,9 @@ impl ElabCtx {
             let cont = self.elab_term(&args[4])?;
             self.pop_local();
             self.pop_local();
-            return Ok(Term::borrow(target, obs, cont));
+            return Ok(ObjTerm::borrow(target, obs, cont));
         }
 
-        // Ergonomic form (6 args):
-        //   `(:borrow !x as &rx ($res : Ty) obs cont)` OR `(:borrow !x as &rx ($res) obs cont)`
         if args.len() == 6 && matches!(&args[1], Sexpr::Atom(a) if a == "as" || a == ":as") {
             let target_atom = expect_atom(&args[0], ":borrow target")?;
             let (tm, tname) = parse_local_sigil(target_atom)?;
@@ -1844,9 +1861,9 @@ impl ElabCtx {
                 let cont = self.elab_term(&args[5])?;
                 self.pop_local();
                 self.pop_local();
-                return Ok(Term::borrow(target, obs, cont));
+                return Ok(ObjTerm::borrow(target, obs, cont));
             }
-            let (rm, rname, rty) = self.parse_typed_binder(&args[3])?;
+            let (rm, rname, rty) = self.parse_value_binder(&args[3])?;
             self.push_borrow_restored(tm, tname)?;
             self.push_anon(Usage::Many);
             self.push_local(rm, rname)?;
@@ -1854,8 +1871,8 @@ impl ElabCtx {
             self.pop_local();
             self.pop_local();
             self.pop_local();
-            let wrapped = Term::let_in(rm, rty.shift(2, 0), Term::Var(0), cont_body);
-            return Ok(Term::borrow(target, obs, wrapped));
+            let wrapped = ObjTerm::let_in(rm, rty.shift(2, 0), ObjTerm::Var(0), cont_body);
+            return Ok(ObjTerm::borrow(target, obs, wrapped));
         }
 
         Err(SexprError::elab(
@@ -1863,12 +1880,7 @@ impl ElabCtx {
         ))
     }
 
-    /// Elaborate `(:speculate !target as &rt with (!d : DeltaTy) init_delta primary fallback ($ok !win) commit_body)`
-    /// directly into `Term::Borrow` + `Term::TryAlt` + `Term::LetPair` (0 kernel LOC!):
-    /// - Borrows `!target` read-only as `&rt` (forbidding intermediate edits & unique capture).
-    /// - Allocates a fresh branch-local `!d : DeltaTy = init_delta` inside each speculative branch.
-    /// - Restores owned `!target` and binds `($ok, !win)` in `commit_body` to commit or roll back!
-    fn elab_speculate_expr(&mut self, args: &[Sexpr]) -> Result<Term, SexprError> {
+    fn elab_speculate_expr(&mut self, args: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         if args.len() != 10
             || !matches!(&args[1], Sexpr::Atom(a) if a == "as" || a == ":as")
             || !matches!(&args[3], Sexpr::Atom(a) if a == "with" || a == ":with")
@@ -1896,22 +1908,19 @@ impl ElabCtx {
             parse_local_sigil(expect_atom(&res_pair[1], ":speculate win var")?)?;
 
         self.push_local(bm, bname)?;
-        // Elaborate each branch with a fresh branch-local `(!d : DeltaTy) = init_delta`.
-        let mut elab_branch = |branch_sexpr: &Sexpr| -> Result<Term, SexprError> {
-            let (dm, dname, dty) = self.parse_typed_binder(&args[4])?;
+        let mut elab_branch = |branch_sexpr: &Sexpr| -> Result<ObjTerm, SexprError> {
+            let (dm, dname, dty) = self.parse_value_binder(&args[4])?;
             let init_t = self.elab_term(&args[5])?;
             self.push_local(dm, dname)?;
             let body_t = self.elab_term(branch_sexpr)?;
             self.pop_local();
-            Ok(Term::let_in(dm, dty, init_t, body_t))
+            Ok(ObjTerm::let_in(dm, dty, init_t, body_t))
         };
         let primary = elab_branch(&args[6])?;
         let fallback = elab_branch(&args[7])?;
         self.pop_local();
-        let obs = Term::try_alt(primary, fallback);
+        let obs = ObjTerm::try_alt(primary, fallback);
 
-        // In `Borrow.cont`: `Var(1)` = restored `!target`, `Var(0)` = `(:prod :Bool Delta)`.
-        // `LetPair(Var(0), commit_body)` binds `($ok, !win)` directly!
         self.push_borrow_restored(tm, tname)?;
         self.push_anon(Usage::Many);
         self.push_local(ok_m, ok_name)?;
@@ -1921,11 +1930,21 @@ impl ElabCtx {
         self.pop_local();
         self.pop_local();
         self.pop_local();
-        let cont = Term::let_pair(Term::Var(0), commit_body);
-        Ok(Term::borrow(target, obs, cont))
+        let cont = ObjTerm::let_pair(ObjTerm::Var(0), commit_body);
+        Ok(ObjTerm::borrow(target, obs, cont))
     }
 
-    fn parse_typed_binder(&mut self, s: &Sexpr) -> Result<(Usage, String, Term), SexprError> {
+    fn parse_value_binder(&mut self, s: &Sexpr) -> Result<(Usage, String, ObjTerm), SexprError> {
+        let (mult, name, spec) = self.parse_typed_binder(s)?;
+        match spec {
+            BinderSpec::Typed(_, ty) => Ok((mult, name, ty)),
+            BinderSpec::Using(_) => Err(SexprError::elab(
+                "`:using` trait bundle binder is only allowed in `:pi` / `:lam`",
+            )),
+        }
+    }
+
+    fn parse_typed_binder(&mut self, s: &Sexpr) -> Result<(Usage, String, BinderSpec), SexprError> {
         let Sexpr::List(parts) = s else {
             return Err(SexprError::elab(
                 "binder must be `($x : Ty)`, `(!c : Ty)`, `(~p : Ty)`, `(&r : Ty)`, or `(:using $m : Trait)`",
@@ -1950,14 +1969,14 @@ impl ElabCtx {
             return Ok((
                 mult,
                 name,
-                Term::slot(format!("@using:{}", tpath.final_symbol(depth))),
+                BinderSpec::Using(SchemaRef::Final { depth, path: tpath }),
             ));
         }
         if parts.len() == 3 && matches!(&parts[1], Sexpr::Atom(a) if a == ":") {
             let raw = expect_atom(&parts[0], "binder name")?;
             let (mult, name) = parse_local_sigil(raw)?;
             let ty = self.elab_term(&parts[2])?;
-            Ok((mult, name, ty))
+            Ok((mult, name, BinderSpec::Typed(mult, ty)))
         } else {
             Err(SexprError::elab(
                 "binder must be `($x : Ty)`, `(!c : Ty)`, `(~p : Ty)`, `(&r : Ty)`, or `(:using $m : Trait)`",
@@ -1965,10 +1984,7 @@ impl ElabCtx {
         }
     }
 
-    /// Parse one binder `($x : Ty)` or a dependent telescope `(($x1 : T1) ($x2 : T2))`,
-    /// pushing each binder onto `self.locals` immediately so subsequent binder types may
-    /// depend on earlier binders (e.g. erased `~b` exponents in `(:Data Qty ~b ...)`).
-    fn push_binder_telescope(&mut self, s: &Sexpr) -> Result<Vec<(Usage, Term)>, SexprError> {
+    fn push_binder_telescope(&mut self, s: &Sexpr) -> Result<Vec<BinderSpec>, SexprError> {
         let Sexpr::List(parts) = s else {
             return Err(SexprError::elab(
                 "binder must be `($x : Ty)` or `(($x1 : T1) (!x2 : T2))`",
@@ -1988,9 +2004,9 @@ impl ElabCtx {
                         }
                         self.ast_depth += 1;
                     }
-                    let (m, n, ty) = self.parse_typed_binder(b)?;
+                    let (m, n, spec) = self.parse_typed_binder(b)?;
                     self.push_local(m, n)?;
-                    out.push((m, ty));
+                    out.push(spec);
                 }
                 Ok(())
             })();
@@ -2003,15 +2019,20 @@ impl ElabCtx {
             }
             Ok(out)
         } else {
-            let (m, n, ty) = self.parse_typed_binder(s)?;
+            let (m, n, spec) = self.parse_typed_binder(s)?;
             self.push_local(m, n)?;
-            Ok(vec![(m, ty)])
+            Ok(vec![spec])
         }
     }
 }
 
-/// Parse a standalone S-expression `Term` and return `(term, inferred_read_deps)`.
-pub fn parse_term_sexpr(src: &str) -> Result<(Term, Vec<ReadDep>), SexprError> {
+enum BinderSpec {
+    Typed(Usage, ObjTerm),
+    Using(SchemaRef),
+}
+
+/// Parse a standalone S-expression `ObjTerm` and return `(term, inferred_read_deps)`.
+pub fn parse_term_sexpr(src: &str) -> Result<(ObjTerm, Vec<ReadDep>), SexprError> {
     let sexprs = parse_sexprs(src)?;
     if sexprs.len() != 1 {
         return Err(SexprError::elab(format!(
@@ -2229,7 +2250,7 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr, depth: usize) -> Result
             delta.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
                 ClauseKind::Introduce {
-                    contract: Term::Type(0),
+                    contract: ObjTerm::Type(0),
                     body: SlotBody::data_schema_with(params, is_opaque, mode, deps),
                 },
             ));
@@ -2245,7 +2266,7 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr, depth: usize) -> Result
             delta.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
                 ClauseKind::Introduce {
-                    contract: Term::Type(0),
+                    contract: ObjTerm::Type(0),
                     body: SlotBody::struct_schema_with(is_opaque, mode),
                 },
             ));
@@ -2379,9 +2400,9 @@ fn parse_prefix_pattern(s: &Sexpr) -> Result<Vec<String>, SexprError> {
     Ok(segs)
 }
 
-type TypedFieldsWithDeps = (Vec<(Usage, Term)>, Vec<ReadDep>);
+type TypedFieldsWithDeps = (Vec<(Usage, ObjTerm)>, Vec<ReadDep>);
 
-type DataParamsWithBinders = (Vec<(Usage, Term)>, Vec<(Usage, String)>, Vec<ReadDep>);
+type DataParamsWithBinders = (Vec<(Usage, ObjTerm)>, Vec<(Usage, String)>, Vec<ReadDep>);
 
 fn parse_data_params_with_binders(s: &Sexpr) -> Result<DataParamsWithBinders, SexprError> {
     let Sexpr::List(param_items) = s else {
@@ -2391,7 +2412,7 @@ fn parse_data_params_with_binders(s: &Sexpr) -> Result<DataParamsWithBinders, Se
     let mut params = Vec::with_capacity(param_items.len());
     let mut binders = Vec::with_capacity(param_items.len());
     for p in param_items {
-        let (m, pname, pty) = ctx.parse_typed_binder(p)?;
+        let (m, pname, pty) = ctx.parse_value_binder(p)?;
         ctx.push_local(m, pname.clone())?;
         params.push((m, pty));
         binders.push((m, pname));
@@ -2456,7 +2477,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                 return Ok(SlotClause::new(
                     path,
                     ClauseKind::Introduce {
-                        contract: Term::Type(0),
+                        contract: ObjTerm::Type(0),
                         body: SlotBody::term(body_ty, ctx.into_read_deps()),
                     },
                 ));
@@ -2478,7 +2499,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                         }
                         ctx.ast_depth += 1;
                     }
-                    let (mult, name, pty) = match ctx.parse_typed_binder(b) {
+                    let (mult, name, pty) = match ctx.parse_value_binder(b) {
                         Ok(v) => v,
                         Err(e) => {
                             ctx.ast_depth = saved_ast;
@@ -2497,11 +2518,11 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                 let body_res = ctx.elab_term(&parts[3]);
                 ctx.ast_depth -= extra;
                 let mut body = body_res?;
-                let mut contract = Term::Type(0);
+                let mut contract = ObjTerm::Type(0);
                 for (mult, pty) in binders.into_iter().rev() {
                     ctx.pop_local();
-                    contract = Term::pi(mult, pty.clone(), contract);
-                    body = Term::lam(mult, pty, body);
+                    contract = ObjTerm::pi(mult, pty.clone(), contract);
+                    body = ObjTerm::lam(mult, pty, body);
                 }
                 return Ok(SlotClause::new(
                     path,
@@ -2540,7 +2561,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
         sub.clauses.push(SlotClause::new(
             SlotPath(Vec::new()),
             ClauseKind::Introduce {
-                contract: Term::Type(0),
+                contract: ObjTerm::Type(0),
                 body: SlotBody::data_schema_with(params, is_opaque, mode, pdeps),
             },
         ));
@@ -2565,7 +2586,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
             sub.clauses.push(SlotClause::new(
                 SlotPath::single(cname),
                 ClauseKind::Introduce {
-                    contract: Term::Type(0),
+                    contract: ObjTerm::Type(0),
                     body: SlotBody::ctor_field(fields, fdeps),
                 },
             ));
@@ -2589,7 +2610,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
         sub.clauses.push(SlotClause::new(
             SlotPath(Vec::new()),
             ClauseKind::Introduce {
-                contract: Term::Type(0),
+                contract: ObjTerm::Type(0),
                 body: SlotBody::struct_schema_with(is_opaque, mode),
             },
         ));
@@ -2611,7 +2632,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
             sub.clauses.push(SlotClause::new(
                 SlotPath::single(fname),
                 ClauseKind::Introduce {
-                    contract: Term::Type(0),
+                    contract: ObjTerm::Type(0),
                     body: SlotBody::struct_field(fty, ctx.into_read_deps()),
                 },
             ));
@@ -2692,7 +2713,7 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
 fn parse_contract_and_body(
     rest: &[Sexpr],
     require_contract: bool,
-) -> Result<(Option<Term>, SlotBody, bool), SexprError> {
+) -> Result<(Option<ObjTerm>, SlotBody, bool), SexprError> {
     // Support schema-field shorthand:
     // - `(:introduce Div : (:ctor ($ .) ($ .)))`
     // - `(:introduce cycles : (:field ^Expr))`
@@ -2704,7 +2725,7 @@ fn parse_contract_and_body(
         if tag == ":ctor" {
             let (fields, deps) = parse_ctor_field_list(&items[1..])?;
             return Ok((
-                Some(Term::Type(0)),
+                Some(ObjTerm::Type(0)),
                 SlotBody::ctor_field(fields, deps),
                 false,
             ));
@@ -2714,7 +2735,7 @@ fn parse_contract_and_body(
             let mut ctx = ElabCtx::default();
             let fty = ctx.elab_term(&items[1])?;
             return Ok((
-                Some(Term::Type(0)),
+                Some(ObjTerm::Type(0)),
                 SlotBody::struct_field(fty, ctx.into_read_deps()),
                 false,
             ));
@@ -2863,7 +2884,7 @@ fn build_print_env_and_data(
                     // on `_slot` infer the exact scrutinee inductive type (`R8-S2-10`)!
                     if layers.len() > 1 {
                         env.insert_transparent(
-                            GlobalKey::slot(p.prior_symbol(0)),
+                            GlobalKey::Prior(p.env_symbol()),
                             contract.clone(),
                             body,
                         );
@@ -2871,7 +2892,7 @@ fn build_print_env_and_data(
                 } else {
                     env.insert_opaque(GlobalKey::slot(p.env_symbol()), contract.clone());
                     if layers.len() > 1 {
-                        env.insert_opaque(GlobalKey::slot(p.prior_symbol(0)), contract.clone());
+                        env.insert_opaque(GlobalKey::Prior(p.env_symbol()), contract.clone());
                     }
                 }
             }
@@ -3062,31 +3083,33 @@ fn fmt_term(
         }
         Term::Global(key) => match key {
             GlobalKey::Builtin(b) => out.push_str(format_builtin_id(*b)),
-            GlobalKey::Layer { idx, slot } => out.push_str(&format!("@layer.{idx}.{slot}")),
-            GlobalKey::Slot(name) => {
-                if name == "@prior" {
+            GlobalKey::Layer { idx, slot } => out.push_str(&format!("<layer#{idx}:{slot}>")),
+            GlobalKey::Meta(id) => out.push_str(&format!("?{id}")),
+            GlobalKey::Prior(rest) => {
+                if rest == "." {
                     let sp = SlotPath(Vec::new());
                     if prior_impl_deps.contains(&sp) {
                         out.push_str("(:unfold _)");
                     } else {
                         out.push('_');
                     }
-                } else if let Some(rest) = name.strip_prefix("@prior.") {
+                } else {
                     let sp = SlotPath::from_dotted(rest);
                     if prior_impl_deps.contains(&sp) {
                         out.push_str(&format!("(:unfold _{rest})"));
                     } else {
                         out.push_str(&format!("_{rest}"));
                     }
+                }
+            }
+            GlobalKey::Slot(name) => {
+                let sp = SlotPath::from_dotted(name);
+                let disp = format_schema_name(name, known_slots, known_data);
+                if impl_deps.contains(&sp) {
+                    out.push_str(&format!("(:unfold {disp})"));
                 } else {
-                    let sp = SlotPath::from_dotted(name);
-                    let disp = format_schema_name(name, known_slots, known_data);
-                    if impl_deps.contains(&sp) {
-                        out.push_str(&format!("(:unfold {disp})"));
-                    } else {
-                        let _ = known_slots;
-                        out.push_str(&disp);
-                    }
+                    let _ = known_slots;
+                    out.push_str(&disp);
                 }
             }
         },
@@ -4799,7 +4822,7 @@ fn parse_signed_or_unsigned(s: &Sexpr, k: IntKind) -> Result<u64, SexprError> {
     }
 }
 
-fn try_parse_int_atom(a: &str) -> Result<Option<Term>, SexprError> {
+fn try_parse_int_atom(a: &str) -> Result<Option<ObjTerm>, SexprError> {
     let looks_numeric = a.starts_with(|c: char| c.is_ascii_digit())
         || (a.starts_with('-') && a.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
     if !looks_numeric {
@@ -4819,11 +4842,11 @@ fn try_parse_int_atom(a: &str) -> Result<Option<Term>, SexprError> {
             && !stem.is_empty()
         {
             let v = parse_signed_or_unsigned(&Sexpr::Atom(stem.to_string()), kind)?;
-            return Ok(Some(Term::IntVal(kind, v)));
+            return Ok(Some(ObjTerm::IntVal(kind, v)));
         }
     }
     let v = parse_u64_str(a)?;
-    Ok(Some(Term::u64_val(v)))
+    Ok(Some(ObjTerm::u64_val(v)))
 }
 
 fn parse_arith_op(s: &str) -> Option<ArithOp> {

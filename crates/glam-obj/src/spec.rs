@@ -5,9 +5,10 @@
 use std::collections::HashMap;
 
 use glam_hash::{CanonicalHasher, CasEnvelope, HashAlg, SpecHash};
-use glam_kernel::{ResourceMode, Term, Usage};
+use glam_kernel::{ResourceMode, Usage};
 
 use crate::ObjError;
+use crate::ast::ObjTerm;
 use crate::path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 
 /// Explicit per-slot read dependency distinguishing opaque contract reads
@@ -23,6 +24,13 @@ pub enum ReadDep {
     PriorInterface { depth: usize, path: SlotPath },
     /// Cooperative override depending transparently on the preceding `prior` layer's body.
     PriorImpl { depth: usize, path: SlotPath },
+    /// Internal-only root-anchored dependency produced transiently during Phase 2 `relativize_deps`
+    /// when synthesizing a sub-object's `local_spec`. Never wire-decodable.
+    RootAnchored {
+        is_prior: bool,
+        is_impl: bool,
+        path: SlotPath,
+    },
 }
 
 impl ReadDep {
@@ -48,6 +56,7 @@ impl ReadDep {
             | ReadDep::Impl { depth, .. }
             | ReadDep::PriorInterface { depth, .. }
             | ReadDep::PriorImpl { depth, .. } => *depth,
+            ReadDep::RootAnchored { .. } => 0,
         }
     }
 
@@ -56,19 +65,25 @@ impl ReadDep {
             ReadDep::Interface { path, .. }
             | ReadDep::Impl { path, .. }
             | ReadDep::PriorInterface { path, .. }
-            | ReadDep::PriorImpl { path, .. } => path,
+            | ReadDep::PriorImpl { path, .. }
+            | ReadDep::RootAnchored { path, .. } => path,
         }
     }
 
     pub fn is_prior(&self) -> bool {
-        matches!(
-            self,
-            ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. }
-        )
+        match self {
+            ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => true,
+            ReadDep::RootAnchored { is_prior, .. } => *is_prior,
+            _ => false,
+        }
     }
 
     pub fn is_impl(&self) -> bool {
-        matches!(self, ReadDep::Impl { .. } | ReadDep::PriorImpl { .. })
+        match self {
+            ReadDep::Impl { .. } | ReadDep::PriorImpl { .. } => true,
+            ReadDep::RootAnchored { is_impl, .. } => *is_impl,
+            _ => false,
+        }
     }
 
     pub fn with_depth_and_path(&self, depth: usize, path: SlotPath) -> Self {
@@ -77,6 +92,14 @@ impl ReadDep {
             ReadDep::Impl { .. } => ReadDep::Impl { depth, path },
             ReadDep::PriorInterface { .. } => ReadDep::PriorInterface { depth, path },
             ReadDep::PriorImpl { .. } => ReadDep::PriorImpl { depth, path },
+            ReadDep::RootAnchored {
+                is_prior, is_impl, ..
+            } => match (*is_prior, *is_impl) {
+                (false, false) => ReadDep::Interface { depth, path },
+                (false, true) => ReadDep::Impl { depth, path },
+                (true, false) => ReadDep::PriorInterface { depth, path },
+                (true, true) => ReadDep::PriorImpl { depth, path },
+            },
         }
     }
 
@@ -122,6 +145,7 @@ impl ReadDep {
                 .apply_leaf(path)
                 .map(|p| ReadDep::PriorImpl { depth: 0, path: p })
                 .map_err(|f| (true, f)),
+            ReadDep::RootAnchored { .. } => Ok(self.clone()),
         }
     }
 
@@ -143,13 +167,21 @@ impl ReadDep {
                 h.write_u8(3).write_usize(*depth);
                 path.encode(h);
             }
+            ReadDep::RootAnchored {
+                is_prior,
+                is_impl,
+                path,
+            } => {
+                h.write_u8(4).write_bool(*is_prior).write_bool(*is_impl);
+                path.encode(h);
+            }
         }
     }
 }
 
-/// Convenience constructor for a `Term::Global` referencing `prior` of `path` at `depth = 0`.
-pub fn prior_ref(path: &SlotPath) -> Term {
-    Term::slot(path.prior_symbol(0))
+/// Convenience constructor for a typed `ObjTerm::Slot` referencing `prior` of `path` at `depth = 0`.
+pub fn prior_ref(path: &SlotPath) -> ObjTerm {
+    ObjTerm::slot_prior(0, path.clone())
 }
 
 /// Inheritance edge on an object spec.
@@ -253,17 +285,17 @@ impl ParentEdge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotBody {
     Term {
-        term: Term,
+        term: ObjTerm,
         deps: Vec<ReadDep>,
     },
     DataSchema {
-        params: Vec<(Usage, Term)>,
+        params: Vec<(Usage, ObjTerm)>,
         is_opaque: bool,
         mode: ResourceMode,
         deps: Vec<ReadDep>,
     },
     CtorField {
-        fields: Vec<(Usage, Term)>,
+        fields: Vec<(Usage, ObjTerm)>,
         deps: Vec<ReadDep>,
     },
     StructSchema {
@@ -271,17 +303,17 @@ pub enum SlotBody {
         mode: ResourceMode,
     },
     StructField {
-        field_ty: Term,
+        field_ty: ObjTerm,
         deps: Vec<ReadDep>,
     },
 }
 
 impl SlotBody {
-    pub fn term(term: Term, deps: Vec<ReadDep>) -> Self {
+    pub fn term(term: ObjTerm, deps: Vec<ReadDep>) -> Self {
         SlotBody::Term { term, deps }
     }
 
-    pub fn data_schema(params: Vec<(Usage, Term)>, deps: Vec<ReadDep>) -> Self {
+    pub fn data_schema(params: Vec<(Usage, ObjTerm)>, deps: Vec<ReadDep>) -> Self {
         SlotBody::DataSchema {
             params,
             is_opaque: false,
@@ -291,7 +323,7 @@ impl SlotBody {
     }
 
     pub fn data_schema_with(
-        params: Vec<(Usage, Term)>,
+        params: Vec<(Usage, ObjTerm)>,
         is_opaque: bool,
         mode: ResourceMode,
         deps: Vec<ReadDep>,
@@ -315,11 +347,11 @@ impl SlotBody {
         SlotBody::StructSchema { is_opaque, mode }
     }
 
-    pub fn ctor_field(fields: Vec<(Usage, Term)>, deps: Vec<ReadDep>) -> Self {
+    pub fn ctor_field(fields: Vec<(Usage, ObjTerm)>, deps: Vec<ReadDep>) -> Self {
         SlotBody::CtorField { fields, deps }
     }
 
-    pub fn struct_field(field_ty: Term, deps: Vec<ReadDep>) -> Self {
+    pub fn struct_field(field_ty: ObjTerm, deps: Vec<ReadDep>) -> Self {
         SlotBody::StructField { field_ty, deps }
     }
 
@@ -420,25 +452,28 @@ impl SpecDelta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClauseKind {
     /// Declares a required slot with contract/type; blocks realization of dependents until filled.
-    Abstract { contract: Term, deps: Vec<ReadDep> },
+    Abstract {
+        contract: ObjTerm,
+        deps: Vec<ReadDep>,
+    },
     /// Weak fallback implementation; silently yields to strong forms.
     Default {
-        contract: Option<Term>,
+        contract: Option<ObjTerm>,
         body: SlotBody,
     },
     /// Strong introduction of a new slot (or clean re-introduction after a descendant `Remove`).
-    Introduce { contract: Term, body: SlotBody },
+    Introduce { contract: ObjTerm, body: SlotBody },
     /// Contract-preserving override; `uses_prior = true` chains cooperatively across C3 and
     /// sequential clauses, while competing non-`prior` overrides in a diamond raise `DiamondConflict`.
     Override {
-        contract: Option<Term>,
+        contract: Option<ObjTerm>,
         body: SlotBody,
         uses_prior: bool,
     },
     /// Scoped extension of any prefix-object (modifying both its parents and child slots).
     Extend(SpecDelta),
     /// Strong override resolving diamond conflicts and/or intentionally changing a slot's contract.
-    Replace { contract: Term, body: SlotBody },
+    Replace { contract: ObjTerm, body: SlotBody },
     /// Explicit non-monotonic retraction of a leaf slot (or variant constructor / struct field).
     /// Descendant `Remove` resolves ancestor conflicts; incomparable sibling `Remove` vs. `Override`
     /// raises a symmetric `DiamondConflict`; sibling `Remove` vs. `Remove` merges idempotently.
@@ -493,7 +528,7 @@ impl ClauseKind {
     }
 }
 
-fn encode_opt_term(t: Option<&Term>, h: &mut CanonicalHasher) {
+fn encode_opt_term(t: Option<&ObjTerm>, h: &mut CanonicalHasher) {
     match t {
         None => {
             h.write_u8(0);

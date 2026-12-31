@@ -581,11 +581,17 @@ fn fmt_term_brief_inner(
             GlobalKey::Slot(s) => {
                 let _ = push_capped(out, s, max_len, truncated);
             }
+            GlobalKey::Prior(s) => {
+                let _ = push_capped(out, &format!("_{s}"), max_len, truncated);
+            }
             GlobalKey::Builtin(b) => {
                 let _ = push_capped(out, &format!(":{b:?}"), max_len, truncated);
             }
             GlobalKey::Layer { idx, slot } => {
-                let _ = push_capped(out, &format!("@layer.{idx}.{slot}"), max_len, truncated);
+                let _ = push_capped(out, &format!("<layer#{idx}:{slot}>"), max_len, truncated);
+            }
+            GlobalKey::Meta(m) => {
+                let _ = push_capped(out, &format!("?{m}"), max_len, truncated);
             }
         },
         Term::Pi {

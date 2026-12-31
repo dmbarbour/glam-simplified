@@ -9,14 +9,13 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash, WireWriter};
+use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash};
 use glam_kernel::{
     CtorDecl, Env, GlobalKey, Term, Usage, check, infer_closed, infer_with_locals,
     is_copyable_type, type_resource_mode, whnf,
 };
 
 use crate::ObjError;
-use crate::envelope::write_term;
 use crate::path::SlotPath;
 use crate::resolve::{ResolvedObject, ResolvedSlot, elaborate_layers, resolve_object};
 use crate::spec::{ReadDep, SpecStore};
@@ -24,60 +23,46 @@ use crate::spec::{ReadDep, SpecStore};
 /// Deterministic cryptographic fingerprint of a kernel `Env` (all decls + inductives)
 /// so `CheckCache` never returns stale hits across distinct `base_env`s (AUD-034).
 fn hash_base_env(env: &Env) -> Digest {
-    let mut w = WireWriter::new();
+    let mut h = CanonicalHasher::new(b"glam:base-env:v3");
     let decls: Vec<_> = env.iter_decls().collect();
-    w.write_u32(decls.len() as u32);
+    h.write_usize(decls.len());
     for (key, decl) in decls {
-        match key {
-            GlobalKey::Slot(s) => {
-                w.write_u8(0).write_str(s);
-            }
-            GlobalKey::Builtin(b) => {
-                w.write_u8(1).write_u32(b.tag() as u32);
-            }
-            GlobalKey::Layer { idx, slot } => {
-                w.write_u8(2).write_u32(*idx).write_str(slot);
-            }
-        }
-        w.write_u32(decl.linear_type_params_mask);
-        write_term(&mut w, &decl.ty);
+        key.encode(&mut h);
+        h.write_u32(decl.linear_type_params_mask);
+        decl.ty.encode(&mut h);
         match &decl.body {
-            None => {
-                w.write_u8(0);
-            }
+            None => _ = h.write_u8(0),
             Some(body) => {
-                w.write_u8(1);
-                write_term(&mut w, body);
+                h.write_u8(1);
+                body.encode(&mut h);
             }
         }
     }
     let inds: Vec<_> = env.iter_inductives().collect();
-    w.write_u32(inds.len() as u32);
+    h.write_usize(inds.len());
     for (name, ind) in inds {
-        w.write_str(name)
+        h.write_str(name)
             .write_u8(ind.mode.tag())
             .write_u32(ind.level)
             .write_bool(ind.is_recursive);
-        w.write_u32(ind.param_strictly_positive.len() as u32);
+        h.write_usize(ind.param_strictly_positive.len());
         for &sp in &ind.param_strictly_positive {
-            w.write_bool(sp);
+            h.write_bool(sp);
         }
-        w.write_u32(ind.params.len() as u32);
+        h.write_usize(ind.params.len());
         for (u, pty) in &ind.params {
-            w.write_u8(u.tag());
-            write_term(&mut w, pty);
+            h.write_u8(u.tag());
+            pty.encode(&mut h);
         }
-        w.write_u32(ind.ctors.len() as u32);
+        h.write_usize(ind.ctors.len());
         for ctor in &ind.ctors {
-            w.write_str(&ctor.name).write_u32(ctor.fields.len() as u32);
+            h.write_str(&ctor.name).write_usize(ctor.fields.len());
             for (u, fty) in &ctor.fields {
-                w.write_u8(u.tag());
-                write_term(&mut w, fty);
+                h.write_u8(u.tag());
+                fty.encode(&mut h);
             }
         }
     }
-    let mut h = CanonicalHasher::new(b"glam:base-env:v2");
-    h.write_bytes(w.as_slice());
     h.finish()
 }
 
@@ -561,19 +546,21 @@ fn check_resolved(
                                             &mut visited_impls,
                                         )?;
                                     }
-                                    ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => {}
+                                    ReadDep::PriorInterface { .. }
+                                    | ReadDep::PriorImpl { .. }
+                                    | ReadDep::RootAnchored { .. } => {}
                                 }
                             }
                         }
                         let prev_term = elaborate_layers(path, &layers[..idx]);
                         local_env.insert_transparent(
-                            GlobalKey::slot(path.prior_symbol(0)),
+                            GlobalKey::Prior(path.env_symbol()),
                             prev.contract.clone(),
                             prev_term,
                         );
                     } else {
                         local_env.insert_opaque(
-                            GlobalKey::slot(path.prior_symbol(0)),
+                            GlobalKey::Prior(path.env_symbol()),
                             prev.contract.clone(),
                         );
                     }
@@ -612,7 +599,9 @@ fn check_resolved(
                                 &mut visited_impls,
                             )?;
                         }
-                        ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => {}
+                        ReadDep::PriorInterface { .. }
+                        | ReadDep::PriorImpl { .. }
+                        | ReadDep::RootAnchored { .. } => {}
                     }
                 }
 
@@ -642,12 +631,12 @@ fn check_resolved(
                     && glam_kernel::type_resource_mode(&local_env, &layers[idx - 1].contract)
                         .is_substructural()
                 {
-                    let prior_sym = path.prior_symbol(0);
+                    let prior_key = GlobalKey::Prior(path.env_symbol());
                     let wrapped = Term::let_in(
                         Usage::One,
                         layers[idx - 1].contract.clone(),
-                        Term::slot(prior_sym.clone()),
-                        crate::resolve::replace_global_with_var(&layer.term, &prior_sym, 0),
+                        Term::Global(prior_key.clone()),
+                        crate::resolve::replace_global_with_var(&layer.term, &prior_key, 0),
                     );
                     check(&local_env, &wrapped, &layer.contract).map_err(|err| {
                         ObjError::KernelCheckFailed {
