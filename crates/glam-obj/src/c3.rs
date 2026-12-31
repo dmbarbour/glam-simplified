@@ -125,7 +125,7 @@ pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, O
                 "C3 linearization exceeded maximum node limit ({MAX_C3_NODES})"
             )));
         }
-        let edge_rules = ms.edge_map.defs().rules.len() + ms.edge_map.refs().rules.len();
+        let edge_rules = ms.edge_map.rule_count();
         *total_rules = total_rules.saturating_add(edge_rules);
         if *total_rules > MAX_C3_TOTAL_RULES {
             return Err(ObjError::ResourceLimitExceeded(format!(

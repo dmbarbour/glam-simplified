@@ -101,8 +101,87 @@ fn reject_root_sentinel(s: &str) -> Result<(), ObjError> {
     Ok(())
 }
 
+fn validate_wire_global(s: &str) -> Result<(), ObjError> {
+    reject_root_sentinel(s)?;
+    if s.is_empty() {
+        return Err(ObjError::EnvelopeDecode(
+            "empty Global symbol forbidden in wire envelope".into(),
+        ));
+    }
+    for pfx in ["@using:", "@bundle-var:", "@match:", "@new:", "@with:"] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            if !matches!(
+                crate::path::parse_slot_symbol(rest),
+                Some(crate::path::GlobalSlotRef::Final { .. })
+            ) {
+                return Err(ObjError::EnvelopeDecode(format!(
+                    "malformed or empty sentinel target in wire envelope: '{s}'"
+                )));
+            }
+            return Ok(());
+        }
+    }
+    if let Some(rest) = s.strip_prefix("@bundle:") {
+        let Some((t_sym, i_full)) = rest.split_once('|') else {
+            return Err(ObjError::EnvelopeDecode(format!(
+                "malformed @bundle sentinel in wire envelope: '{s}'"
+            )));
+        };
+        let i_sym = i_full.split_once('#').map_or(i_full, |(b, _)| b);
+        if !matches!(
+            crate::path::parse_slot_symbol(t_sym),
+            Some(crate::path::GlobalSlotRef::Final { .. })
+        ) || !matches!(
+            crate::path::parse_slot_symbol(i_sym),
+            Some(crate::path::GlobalSlotRef::Final { .. })
+        ) {
+            return Err(ObjError::EnvelopeDecode(format!(
+                "malformed or empty @bundle target in wire envelope: '{s}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_wire_data_name(s: &str) -> Result<(), ObjError> {
+    reject_root_sentinel(s)?;
+    if !matches!(
+        crate::path::parse_slot_symbol(s),
+        Some(crate::path::GlobalSlotRef::Final { .. })
+    ) {
+        return Err(ObjError::EnvelopeDecode(format!(
+            "invalid or empty DataTy name in wire envelope: '{s}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_wire_ctor_name(s: &str) -> Result<(), ObjError> {
+    reject_root_sentinel(s)?;
+    if let Some((dpart, cname)) = s.split_once("::") {
+        if !matches!(
+            crate::path::parse_slot_symbol(dpart),
+            Some(crate::path::GlobalSlotRef::Final { .. })
+        ) || !crate::path::is_valid_slot_segment(cname)
+        {
+            return Err(ObjError::EnvelopeDecode(format!(
+                "invalid or empty Ctor data_name in wire envelope: '{s}'"
+            )));
+        }
+        Ok(())
+    } else {
+        validate_wire_data_name(s)
+    }
+}
+
 pub fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, ObjError> {
     let len = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+    if len > crate::path::MAX_PATH_SEGMENTS {
+        return Err(ObjError::EnvelopeDecode(format!(
+            "wire SlotPath length {len} exceeds maximum ({})",
+            crate::path::MAX_PATH_SEGMENTS
+        )));
+    }
     let mut segs = Vec::with_capacity(len.min(128));
     for _ in 0..len {
         let seg = r.read_str().map_err(ObjError::WireDecode)?;
@@ -774,7 +853,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             2 => Term::Var(r.read_u32().map_err(ObjError::WireDecode)? as usize),
             3 => {
                 let g = r.read_str().map_err(ObjError::WireDecode)?;
-                reject_root_sentinel(&g)?;
+                validate_wire_global(&g)?;
                 Term::Global(g)
             }
             4 | 5 | 8 => {
@@ -881,7 +960,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             }
             34 => {
                 let name = r.read_str().map_err(ObjError::WireDecode)?;
-                reject_root_sentinel(&name)?;
+                validate_wire_data_name(&name)?;
                 let total = r.read_u32().map_err(ObjError::WireDecode)? as usize;
                 if total == 0 {
                     Term::DataTy {
@@ -899,7 +978,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             }
             35 => {
                 let data_name = r.read_str().map_err(ObjError::WireDecode)?;
-                reject_root_sentinel(&data_name)?;
+                validate_wire_ctor_name(&data_name)?;
                 let ctor_idx = decode_ctor_idx(r.read_u32().map_err(ObjError::WireDecode)?);
                 let tlen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
                 if tlen > 0 {

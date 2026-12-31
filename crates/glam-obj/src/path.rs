@@ -688,6 +688,11 @@ impl EdgeMap {
         }
     }
 
+    /// Total rewrite rules across `defs` and `refs` (used for C3 and ancestor closure budgets).
+    pub fn rule_count(&self) -> usize {
+        self.defs().rules.len() + self.refs().rules.len()
+    }
+
     /// Exact pairwise associative composition with bounded limits (`R6-S2-04`).
     pub fn try_compose(&self, inner: &EdgeMap) -> Result<EdgeMap, &'static str> {
         match (self, inner) {

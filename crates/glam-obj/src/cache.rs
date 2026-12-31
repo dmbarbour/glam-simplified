@@ -196,25 +196,31 @@ fn check_resolved(
         )
     });
     let pre_mode_env = if has_nominal_struct {
-        let mut pe = schema_env.clone();
-        let mut pre_group = Vec::new();
+        let mut data_items = Vec::new();
+        let mut nom_structs = Vec::new();
         for (path, slot) in &obj.slots {
             match slot {
-                ResolvedSlot::DataDecl { params, mode, .. } => {
-                    // Register empty-ctor headers so `DataDecl`s referencing a nominal struct's
-                    // `.Mk` constructor never fail `UnknownCtor` and roll back modes (`R10-S2-10`).
-                    pre_group.push((path.env_symbol(), params.clone(), Vec::new(), *mode));
+                ResolvedSlot::DataDecl {
+                    params,
+                    ctors,
+                    mode,
+                    ..
+                } => {
+                    data_items.push((path.env_symbol(), params.clone(), ctors.clone(), *mode));
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
                 } if *is_opaque || mode.is_substructural() => {
-                    pre_group.push((path.env_symbol(), Vec::new(), Vec::new(), *mode));
+                    nom_structs.push((path.env_symbol(), *mode));
                 }
                 _ => {}
             }
         }
-        let _ = pe.register_inductive_group(pre_group);
-        Some(pe)
+        Some(crate::infer::build_pre_mode_env(
+            &schema_env,
+            &data_items,
+            &nom_structs,
+        ))
     } else {
         None
     };
@@ -328,12 +334,15 @@ fn check_resolved(
         }
     }
     let ind_names: Vec<String> = ind_group.iter().map(|(n, _, _, _)| n.clone()).collect();
-    schema_env
-        .register_inductive_group(ind_group)
-        .map_err(|(name, err)| ObjError::KernelCheckFailed {
-            slot: SlotPath::from_dotted(&name),
-            err,
-        })?;
+    for scc in crate::infer::partition_inductives_by_scc(&ind_group, &schema_env) {
+        let group: Vec<_> = scc.into_iter().map(|i| ind_group[i].clone()).collect();
+        schema_env
+            .register_inductive_group(group)
+            .map_err(|(name, err)| ObjError::KernelCheckFailed {
+                slot: SlotPath::from_dotted(&name),
+                err,
+            })?;
+    }
     // Hash computed `InductiveDecl` metadata (`level`, `mode`, `is_recursive`, `psp`) into
     // `data_digest` so changes to referenced `Abstract` sorts invalidate cache (`R3-S2-02`).
     for name in &ind_names {
@@ -749,16 +758,8 @@ fn verify_match_opacity_with_locals(
     impl_deps: &BTreeSet<SlotPath>,
 ) -> Result<(), ObjError> {
     const OPACITY_WHNF_FUEL: usize = 4096;
+    const MAX_OPACITY_SUBST_NODES: usize = 65_536;
 
-    fn subst_params(ty: &Term, args: &[Term]) -> Term {
-        let k = args.len();
-        args.iter()
-            .rev()
-            .enumerate()
-            .fold(ty.clone(), |cur, (i, arg)| {
-                cur.subst_top(&arg.shift((k - 1 - i) as isize, 0))
-            })
-    }
     fn unwrap_data_ty(
         env: &Env,
         mut sty: Term,
@@ -784,6 +785,7 @@ fn verify_match_opacity_with_locals(
         caller: &'a SlotPath,
         env: &'a Env,
         impl_deps: &'a BTreeSet<SlotPath>,
+        subst_budget: std::cell::Cell<usize>,
     }
 
     #[inline(never)]
@@ -848,7 +850,16 @@ fn verify_match_opacity_with_locals(
                     err: glam_kernel::KernelError::UnknownCtor(name.clone(), arm.ctor_idx),
                 })?;
             for (fi, (fm, ft)) in c.fields.iter().enumerate() {
-                let inst = subst_params(ft, &args).shift(fi as isize, 0);
+                let mut budget = ctx.subst_budget.get();
+                let inst_raw =
+                    crate::infer::try_subst_params(ft, &args, &mut budget).map_err(|_| {
+                        ObjError::KernelCheckFailed {
+                            slot: ctx.caller.clone(),
+                            err: glam_kernel::KernelError::ReductionFuelExhausted,
+                        }
+                    })?;
+                ctx.subst_budget.set(budget);
+                let inst = inst_raw.shift(fi as isize, 0);
                 let (u, ty) = if is_b && *fm != Usage::Zero {
                     let bt = if is_copyable_type(ctx.env, &inst) {
                         inst
@@ -1085,6 +1096,7 @@ fn verify_match_opacity_with_locals(
         caller,
         env: local_env,
         impl_deps,
+        subst_budget: std::cell::Cell::new(MAX_OPACITY_SUBST_NODES),
     };
     walk(&ctx, locals, term)
 }
