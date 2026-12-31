@@ -314,11 +314,9 @@ pub enum KernelError {
     UnknownGlobal(GlobalKey),
     UnknownInductive(String),
     UnknownCtor(String, usize),
-    UnknownField(String),
     ExpectedType(Box<Term>),
     ExpectedPi(Box<Term>),
     ExpectedSigma(Box<Term>),
-    ExpectedRecord(Box<Term>),
     ExpectedLazy(Box<Term>),
     ExpectedInductive(Box<Term>),
     ArityMismatch(String, usize, usize),
@@ -488,7 +486,6 @@ fn is_whnf_redex(t: &Term) -> bool {
             | LetPair { .. }
             | If { .. }
             | PrimOp { .. }
-            | Proj { .. }
             | Force(_)
             | Match { .. }
             | TryAlt { .. }
@@ -519,9 +516,6 @@ fn is_flat_in_ctx(
     };
     match &*w {
         Term::UnitTy | Term::BoolTy | Term::IntTy(_) | Term::Eq { .. } | Term::IsFlat(_) => true,
-        Term::RecordTy(fields) => fields
-            .iter()
-            .all(|(_, fty)| is_flat_in_ctx(env, fty, depth - 1, budget, seen)),
         Term::Sigma {
             fst_mult,
             fst_ty,
@@ -554,16 +548,6 @@ fn is_flat_in_ctx(
         }
         _ => false,
     }
-}
-
-fn check_unique_fields(fields: &[(String, Term)]) -> Result<(), KernelError> {
-    let mut seen = BTreeSet::new();
-    for (k, _) in fields {
-        if !seen.insert(k.as_str()) {
-            return Err(KernelError::UnknownField(format!("duplicate field {k}")));
-        }
-    }
-    Ok(())
 }
 
 fn is_base_closed(t: &Term) -> bool {
@@ -636,15 +620,6 @@ fn rigid_substructural_status(
         } else {
             CopyStatus::Unknown
         }),
-        Term::RecordTy(fs) => {
-            for (_, f) in fs {
-                let fs_sort = ensure_sort(env, ctx, f)?;
-                if copy_status(env, ctx, f, fs_sort)? == CopyStatus::NonCopyable {
-                    return Ok(CopyStatus::NonCopyable);
-                }
-            }
-            Ok(CopyStatus::Unknown)
-        }
         Term::Sigma {
             fst_mult,
             fst_ty,
@@ -759,7 +734,16 @@ fn check_expr(
     mode: Usage,
 ) -> Result<UsageVec, KernelError> {
     let (ty, u) = infer(env, ctx, term, mode)?;
-    expect_sub(env, ctx, &ty, expected)?;
+    if let Err(err) = expect_sub(env, ctx, &ty, expected) {
+        if matches!(err, KernelError::TypeMismatch { .. })
+            && is_whnf_redex(term)
+            && let Term::Sort(s_exp) = &*whnf_if_redex(env, expected)?
+            && ensure_sort(env, ctx, term)?.is_subsort_of(*s_exp)
+        {
+            return Ok(u);
+        }
+        return Err(err);
+    }
     Ok(u)
 }
 
@@ -1118,9 +1102,6 @@ impl<'a> PosCheck<'a> {
                 self.strictly_pos(target, fst_ty, bdepth, depth - 1)
                     && self.under_binder(target, bdepth, snd_ty, depth - 1)
             }
-            Term::RecordTy(fs) => fs
-                .iter()
-                .all(|(_, f)| self.strictly_pos(target, f, bdepth, depth - 1)),
             Term::ArrayTy { len, elem_ty } => {
                 !mentions_target(self.env, target, len, depth - 1)
                     && self.strictly_pos(target, elem_ty, bdepth, depth - 1)
@@ -1768,60 +1749,6 @@ fn infer_complex(
             Ok((ret_ty, total_u))
         }
 
-        Term::RecordTy(fields) => {
-            check_unique_fields(fields)?;
-            let (mut max_u, mut eff_mode) = (0u32, ResourceMode::UNRESTRICTED);
-            for (fname, fty) in fields {
-                let s = ensure_sort(env, ctx, fty)?;
-                ensure_first_order(s, &format!("RecordTy.{fname}"), fty)?;
-                max_u = max_u.max(s.level());
-                eff_mode = eff_mode.join(s.mode());
-            }
-            Ok((Term::Sort(Sort::Val(max_u, eff_mode)), z()))
-        }
-
-        Term::RecordVal(fields) => {
-            check_unique_fields(fields)?;
-            let (mut total_u, mut field_tys) = (z(), Vec::with_capacity(fields.len()));
-            let mut rec_nodes = 1usize;
-            for (fname, fval) in fields {
-                let (fty, u) = infer(env, ctx, fval, mode)?;
-                let fs = ensure_sort(env, ctx, &fty)?;
-                ensure_first_order(fs, &format!("RecordVal.{fname}"), &fty)?;
-                forbid_prop_runtime_capture(env, ctx, mode, fs, &u, "RecordVal.Prop")?;
-                let (fnodes, _, _, _) =
-                    term_nodes_and_var(&fty, None, MAX_SUBST_NODES.saturating_sub(rec_nodes))
-                        .ok_or(KernelError::ReductionFuelExhausted)?;
-                rec_nodes = rec_nodes.saturating_add(fnodes);
-                total_u = total_u.add(&u);
-                field_tys.push((fname.clone(), fty));
-            }
-            Ok((Term::RecordTy(field_tys), total_u))
-        }
-
-        Term::Proj { expr, field } => {
-            let (rec_ty, u) = infer(env, ctx, expr, mode)?;
-            let (is_borrowed, inner) = unwrap_borrow(env, &rec_ty)?;
-            let Term::RecordTy(fields) = &inner else {
-                return Err(KernelError::ExpectedRecord(Box::new(inner)));
-            };
-            let mut found = None;
-            for (k, fty) in fields {
-                if k == field && found.is_none() {
-                    found = Some(fty.clone());
-                } else if !is_borrowed && mode != Usage::Zero {
-                    let fs = ensure_sort(env, ctx, fty)?;
-                    if !fs.is_prop() && !copy_status(env, ctx, fty, fs)?.is_copyable() {
-                        return Err(KernelError::SubstructuralRequiresLinearUsage(
-                            fty.clone().into(),
-                        ));
-                    }
-                }
-            }
-            let fty = found.ok_or_else(|| KernelError::UnknownField(field.clone()))?;
-            Ok((borrow_field_ty(env, ctx, is_borrowed, fty)?, u))
-        }
-
         Term::LazyVal(expr) => {
             let (ty, u) = infer(env, ctx, expr, mode)?;
             let s = ensure_sort(env, ctx, &ty)?;
@@ -1887,8 +1814,7 @@ fn infer_data_and_effects(
             ret_ty,
             arms,
         } => {
-            let ret_s = ensure_sort(env, ctx, ret_ty)?;
-            ensure_no_borrow(ret_s, "Match.return", ret_ty)?;
+            let _ = ensure_sort(env, ctx, ret_ty)?;
             let (scrut_ty, scrut_u) = infer(env, ctx, scrutinee, mode)?;
             let (is_borrowed, inner) = unwrap_borrow(env, &scrut_ty)?;
             let Term::DataTy {
@@ -2421,19 +2347,6 @@ fn whnf_cow<'a>(
             Term::PrimOp { op, args } => {
                 return Ok(Cow::Owned(whnf_primop(env, *op, args, fuel, depth)?));
             }
-            Term::Proj { expr, field } => {
-                let wr = whnf_cow(env, expr, fuel, depth - 1)?;
-                if let Term::RecordVal(fs) = &*wr
-                    && let Some((_, v)) = fs.iter().find(|(k, _)| k == field)
-                {
-                    WhnfStep::Continue(clone_metered(v, fuel)?)
-                } else {
-                    return Ok(Cow::Owned(Term::proj(
-                        cow_into_owned_metered(wr, fuel)?,
-                        field.clone(),
-                    )));
-                }
-            }
             Term::Force(expr) => {
                 let wf = whnf_cow(env, expr, fuel, depth - 1)?;
                 if let Term::LazyVal(inner) = &*wf {
@@ -2527,7 +2440,7 @@ fn as_subterms(t: &Term) -> Option<(u8, usize, [&Term; 3])> {
 }
 
 /// Stratified subtyping preorder `a <: b` extending `def_eq` with sort subsorting
-/// (`Val(u, m1) <: Val(u, m2) <: Comp(u)`), contravariant/covariant `Pi`, and covariant `RecordTy`.
+/// (`Val(u, m1) <: Val(u, m2) <: Comp(u)`) and contravariant/covariant `Pi`.
 fn sub_ty_inner(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -2570,17 +2483,6 @@ fn sub_ty_inner(
             && with_local(ctx, *m2, clone_metered(p2, fuel)?, |ctx| {
                 sub_ty_inner(env, ctx, b1, b2, fuel, depth - 1)
             })?),
-        (Term::RecordTy(f1), Term::RecordTy(f2)) => {
-            if f1.len() != f2.len() {
-                return Ok(false);
-            }
-            for ((k1, v1), (k2, v2)) in f1.iter().zip(f2) {
-                if k1 != k2 || !sub_ty_inner(env, ctx, v1, v2, fuel, depth - 1)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
         _ => def_eq_after_whnf(env, ctx, &wa, &wb, fuel, depth - 1),
     }
 }
@@ -2686,19 +2588,19 @@ fn def_eq_after_whnf(
     if def_eq_structural(env, ctx, wa, wb, fuel, depth)? {
         return Ok(true);
     }
-    // Fall back to `Prop` proof-irrelevance OR type-directed Record/`Pi`-into-Record eta
-    // ONLY when WHNF + structural comparison disagrees (`R4-S1-03`, `R14-S1-03`).
+    // Fall back to `Prop` proof-irrelevance OR Lean-style structure eta (for non-recursive
+    // single-constructor inductives and `Pi` returning one) ONLY when WHNF + structural disagrees!
     if let Some(ta) = try_infer_zero(env, ctx, wa)? {
         let a_prop = is_prop(env, ctx, &ta)?;
         let a_eta = !a_prop
             && matches!(
                 &*whnf_cow(env, &ta, fuel, MAX_WHNF_DEPTH)?,
-                Term::RecordTy(_) | Term::Pi { .. }
+                Term::DataTy { .. } | Term::Pi { .. }
             );
         if (a_prop || a_eta)
             && let Some(tb) = try_infer_zero(env, ctx, wb)?
             && def_eq_inner(env, ctx, &ta, &tb, fuel, depth)?
-            && (a_prop || def_eq_by_type_eta(env, ctx, wa, wb, &ta, fuel, depth)?)
+            && (a_prop || def_eq_struct_eta(env, ctx, wa, wb, &ta, fuel, depth)?)
         {
             return Ok(true);
         }
@@ -2706,7 +2608,9 @@ fn def_eq_after_whnf(
     Ok(false)
 }
 
-fn def_eq_by_type_eta(
+/// Lean 4-style eta-equality for non-recursive single-constructor inductives (`!is_recursive && ctors.len() == 1`),
+/// covering 0-field unit structures, `Ctor(f_0, ..., f_{k-1}) ≡ x`, and `Pi` into structures.
+fn def_eq_struct_eta(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
     a: &Term,
@@ -2721,16 +2625,53 @@ fn def_eq_by_type_eta(
     }
     let wt = whnf_cow(env, ty, fuel, MAX_WHNF_DEPTH)?;
     match &*wt {
-        Term::RecordTy(fs) => {
-            for (k, _) in fs {
-                if !def_eq_inner(
-                    env,
-                    ctx,
-                    &Term::proj(clone_metered(a, fuel)?, k),
-                    &Term::proj(clone_metered(b, fuel)?, k),
-                    fuel,
-                    depth - 1,
-                )? {
+        Term::DataTy { name, args } => {
+            let Some(decl) = env.get_inductive(name) else {
+                return Ok(false);
+            };
+            if decl.is_recursive || decl.ctors.len() != 1 {
+                return Ok(false);
+            }
+            let ctor = &decl.ctors[0];
+            let k = ctor.fields.len();
+            if k == 0 {
+                return Ok(true);
+            }
+            let wa = whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?;
+            let wb = whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?;
+            let (fields, other) = match (&*wa, &*wb) {
+                (
+                    Term::Ctor {
+                        data_name,
+                        ctor_idx: 0,
+                        fields,
+                        ..
+                    },
+                    other,
+                )
+                | (
+                    other,
+                    Term::Ctor {
+                        data_name,
+                        ctor_idx: 0,
+                        fields,
+                        ..
+                    },
+                ) if data_name == name && fields.len() == k => (fields, other),
+                _ => return Ok(false),
+            };
+            for (i, (fval, (_, fty))) in fields.iter().zip(&ctor.fields).enumerate() {
+                let ret_ty = subst_params_bounded(fty, args, fuel)?;
+                let proj = Term::Match {
+                    scrutinee: clone_metered(other, fuel)?.into(),
+                    ret_ty: ret_ty.into(),
+                    arms: vec![crate::term::MatchArm {
+                        ctor_idx: 0,
+                        field_count: k,
+                        body: Term::Var(k - 1 - i),
+                    }],
+                };
+                if !def_eq_inner(env, ctx, fval, &proj, fuel, depth - 1)? {
                     return Ok(false);
                 }
             }
@@ -2743,7 +2684,7 @@ fn def_eq_by_type_eta(
         } => with_local(ctx, *mult, clone_metered(param_ty, fuel)?, |ctx| {
             let fa = Term::app(shift_bounded(a, 1, 0)?, Term::Var(0));
             let fb = Term::app(shift_bounded(b, 1, 0)?, Term::Var(0));
-            def_eq_by_type_eta(env, ctx, &fa, &fb, body_ty, fuel, depth - 1)
+            def_eq_struct_eta(env, ctx, &fa, &fb, body_ty, fuel, depth - 1)
         }),
         _ => Ok(false),
     }
@@ -2954,27 +2895,6 @@ fn def_eq_structural(
             && with_rec_locals(ctx, *m1, *m1, a1, r1, |ctx| {
                 def_eq_inner(env, ctx, b1, b2, fuel, depth)
             })?),
-        (Term::RecordTy(f1), Term::RecordTy(f2)) | (Term::RecordVal(f1), Term::RecordVal(f2)) => {
-            if f1.len() != f2.len() {
-                return Ok(false);
-            }
-            for ((k1, v1), (k2, v2)) in f1.iter().zip(f2) {
-                if k1 != k2 || !def_eq_inner(env, ctx, v1, v2, fuel, depth)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        (
-            Term::Proj {
-                expr: e1,
-                field: f1,
-            },
-            Term::Proj {
-                expr: e2,
-                field: f2,
-            },
-        ) => Ok(f1 == f2 && def_eq_inner(env, ctx, e1, e2, fuel, depth)?),
         (Term::DataTy { name: n1, args: a1 }, Term::DataTy { name: n2, args: a2 }) => {
             Ok(n1 == n2 && eq_slice(env, ctx, a1, a2, fuel, depth)?)
         }

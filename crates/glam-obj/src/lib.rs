@@ -2298,10 +2298,7 @@ mod tests {
                 }
                 _ => {
                     let a = gen_u64_term(rng, depth - 1);
-                    Term::proj(
-                        Term::RecordVal(vec![("v".into(), a), ("k".into(), Term::u64_val(7))]),
-                        "v",
-                    )
+                    Term::force(Term::lazy_val(a))
                 }
             }
         }
@@ -7265,27 +7262,27 @@ mod tests {
             // twice inside `Lazy (Eq Prop (record (a Var0) (b Var0)) (record (a Var0) (b Var0)))`,
             // and the final body duplicates `Var(0)` 16 times so `subst_top_bounded` triggers
             // `ResourceLimitExceeded` BEFORE `whnf`'s 4096 fuel limit!
-            let mut boom_ty = Term::RecordTy(
+            let mut boom_ty = ObjTerm::RecordTy(
                 (0..16)
                     .map(|i| {
                         (
                             format!("f{i}"),
-                            Term::eq(Term::prop(), Term::Var(0), Term::Var(0)),
+                            ObjTerm::eq(ObjTerm::prop(), ObjTerm::Var(0), ObjTerm::Var(0)),
                         )
                     })
                     .collect(),
             );
             for k in (0..=9).rev() {
                 let pty = if k == 0 {
-                    Term::u64_ty()
+                    ObjTerm::u64_ty()
                 } else {
-                    let rv = Term::RecordVal(vec![
-                        ("a".into(), Term::Var(0)),
-                        ("b".into(), Term::Var(0)),
+                    let rv = ObjTerm::RecordVal(vec![
+                        ("a".into(), ObjTerm::Var(0)),
+                        ("b".into(), ObjTerm::Var(0)),
                     ]);
-                    Term::lazy_ty(Term::eq(Term::prop(), rv.clone(), rv))
+                    ObjTerm::lazy_ty(ObjTerm::eq(ObjTerm::prop(), rv.clone(), rv))
                 };
-                boom_ty = Term::pi(Usage::Zero, pty, boom_ty);
+                boom_ty = ObjTerm::pi(Usage::Zero, pty, boom_ty);
             }
             let mut boom_app = ObjTerm::app(ObjTerm::slot("boom"), ObjTerm::u64_val(0));
             for _ in 1..=9 {
@@ -7296,7 +7293,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("boom"),
                         ClauseKind::Abstract {
-                            contract: kernel_term_to_obj(&boom_ty),
+                            contract: boom_ty,
                             deps: vec![],
                         },
                     ))
@@ -8634,10 +8631,12 @@ mod tests {
         {
             // (5a) 3-level nested exponential Record expansion in `Match` (`D2 -> D1 -> D0`):
             let mut store = SpecStore::new();
-            let mk_rec_fields = |prefix: &str, count: usize| -> Vec<(String, ObjTerm)> {
-                (0..count)
-                    .map(|i| (format!("{prefix}{i}"), ObjTerm::Var(0)))
-                    .collect()
+            let mk_sig_chain = |count: usize, leaf: ObjTerm| -> ObjTerm {
+                let mut acc = leaf.clone();
+                for _ in 1..count {
+                    acc = ObjTerm::sigma(Usage::Many, leaf.clone(), acc.shift(1, 0));
+                }
+                acc
             };
             let d0 = SpecNode::new()
                 .with_clause(SlotClause::new(
@@ -8679,7 +8678,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: ObjTerm::type_u(0),
                         body: SlotBody::CtorField {
-                            fields: vec![(Usage::Many, ObjTerm::RecordTy(mk_rec_fields("c", 10)))],
+                            fields: vec![(Usage::Many, mk_sig_chain(10, ObjTerm::Var(0)))],
                             deps: vec![],
                         },
                     },
@@ -8705,7 +8704,7 @@ mod tests {
                                 Usage::Many,
                                 ObjTerm::DataTy {
                                     data: SchemaRef::single("D0"),
-                                    args: vec![ObjTerm::RecordTy(mk_rec_fields("b", 10))],
+                                    args: vec![mk_sig_chain(10, ObjTerm::Var(0))],
                                 },
                             )],
                             deps: vec![ReadDep::Interface {
@@ -8736,7 +8735,7 @@ mod tests {
                                 Usage::Many,
                                 ObjTerm::DataTy {
                                     data: SchemaRef::single("D1"),
-                                    args: vec![ObjTerm::RecordTy(mk_rec_fields("a", 10))],
+                                    args: vec![mk_sig_chain(10, ObjTerm::Var(0))],
                                 },
                             )],
                             deps: vec![ReadDep::Interface {
@@ -8753,11 +8752,7 @@ mod tests {
                             Usage::Many,
                             ObjTerm::DataTy {
                                 data: SchemaRef::single("D2"),
-                                args: vec![ObjTerm::RecordTy(
-                                    (0..100)
-                                        .map(|i| (format!("u{i}"), ObjTerm::u64_ty()))
-                                        .collect(),
-                                )],
+                                args: vec![mk_sig_chain(100, ObjTerm::u64_ty())],
                             },
                             ObjTerm::u64_ty(),
                         ),
@@ -8766,11 +8761,7 @@ mod tests {
                                 Usage::Many,
                                 ObjTerm::DataTy {
                                     data: SchemaRef::single("D2"),
-                                    args: vec![ObjTerm::RecordTy(
-                                        (0..100)
-                                            .map(|i| (format!("u{i}"), ObjTerm::u64_ty()))
-                                            .collect(),
-                                    )],
+                                    args: vec![mk_sig_chain(100, ObjTerm::u64_ty())],
                                 },
                                 ObjTerm::Match {
                                     scrutinee: ObjTerm::Var(0).into(),
@@ -10134,5 +10125,116 @@ mod tests {
             parse_term_sexpr("(:Borrow 0)").unwrap().0,
             ObjTerm::borrow_sort(0)
         );
+    }
+
+    #[test]
+    fn record_desugaring_soundness_structure_eta_and_roundtrip() {
+        let mut store = SpecStore::new();
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\nsrc={src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+
+        // 1. Positive end-to-end coverage: empty record, Prop field, Type 0 field,
+        //    structure eta, borrowed non-copyable field projection, `:Record` inside `:data`
+        //    (including recursive `:data` and universe-level-1 `:data`), and lossless roundtrip!
+        let ok_src = r#"(:tx
+          (:data :linear Tok () (MkTok))
+          (:abstract peek_tok : (:pi (($t : (:& (:Data Tok)))) :U64))
+          (:abstract consume_tok : (:pi ((!t : (:Data Tok))) :U64))
+          (:data Box1 () (Mk1 (:Type 0)))
+          (:data WrapBox1 () (MkW (:Record (b (:Data ^Box1)))))
+          (:data Tree () (Leaf) (Node (:Record (l (:Data ^Tree)) (r (:Data ^Tree)))))
+          (:introduce empty_r : (:Record) = (:record))
+          (:introduce eta_law :
+            (:pi ((~r : (:Record (a :U64) (b :Bool))))
+              (:Eq (:Record (a :U64) (b :Bool))
+                (:record (a (:proj ~r a)) (b (:proj ~r b)))
+                ~r)) =
+            (:lam ((~r : (:Record (a :U64) (b :Bool))))
+              (:refl (:Record (a :U64) (b :Bool)) ~r)))
+          (:introduce borrow_lin_proj :
+            (:pi ((!r : (:Record (tok (:Data Tok)) (k :U64)))) :U64) =
+            (:lam ((!r : (:Record (tok (:Data Tok)) (k :U64))))
+              (:borrow !r as &br ($n : :U64)
+                (peek_tok (:proj &br tok))
+                (:let ($m : :U64)
+                  (consume_tok (:proj !r tok))
+                  (:u64.add.wrap $n $m)))))
+          (:introduce single_lin_proj :
+            (:pi ((!r : (:Record (tok (:Data Tok))))) :U64) =
+            (:lam ((!r : (:Record (tok (:Data Tok)))))
+              (consume_tok (:proj !r tok))))
+          (:introduce prop_rec :
+            (:Record (v :U64) (pf (:Eq :U64 3 3))) =
+            (:record (v 3) (pf (:refl :U64 3)))))"#;
+        let h_ok = insert_tx(&mut store, ok_src);
+        let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_ok).expect(
+            "valid desugared records, structure eta, & borrowed non-copyable proj must pass",
+        );
+
+        // Verify lossless S-expr roundtrip preserves `(:Record ...)` / `(:record ...)` / `(:proj ...)`!
+        let printed = print_resolved_object(&rep.resolved);
+        assert!(
+            printed.contains("(:Record"),
+            "printed must preserve :Record:\n{printed}"
+        );
+        assert!(
+            printed.contains("(:record"),
+            "printed must preserve :record:\n{printed}"
+        );
+        assert!(
+            printed.contains("(:proj "),
+            "printed must preserve :proj:\n{printed}"
+        );
+        let reparsed = parse_tx_sexpr(&printed)
+            .unwrap_or_else(|e| panic!("roundtrip parse failed: {e}\n{printed}"));
+        let h_rt = store.insert(SpecNode {
+            parents: reparsed.delta.add_parents,
+            clauses: reparsed.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_rt)
+            .expect("round-tripped record object must re-verify cleanly");
+
+        // 2. Duplicate field names rejected in both `:Record` and `:record`:
+        for (lbl, bad) in [
+            (
+                "dup RecordTy",
+                "(:tx (:abstract bad : (:Record (a :U64) (a :U64))))",
+            ),
+            (
+                "dup RecordVal",
+                "(:tx (:introduce bad : :U64 = (:proj (:record (a 1) (a 2)) a)))",
+            ),
+            (
+                "field order mismatch",
+                "(:tx (:introduce bad : (:Record (a :U64) (b :U8)) = (:record (b (:u8 1)) (a 2))))",
+            ),
+            (
+                "substructural sibling drop",
+                "(:tx (:data :linear Tok () (MkTok)) (:introduce bad : (:pi ((!r : (:Record (tok (:Data Tok)) (k :U64)))) :U64) = (:lam ((!r : (:Record (tok (:Data Tok)) (k :U64)))) (:proj !r k))))",
+            ),
+            (
+                "escaping borrowed non-copyable proj",
+                "(:tx (:data :linear Tok () (MkTok)) (:abstract consume : (:pi ((!t : (:Data Tok))) :U64)) (:introduce bad : (:pi ((!r : (:Record (tok (:Data Tok))))) :U64) = (:lam ((!r : (:Record (tok (:Data Tok))))) (:borrow !r as &br ($e : (:& (:Data Tok))) (:proj &br tok) (consume (:proj !r tok))))))",
+            ),
+            (
+                "first-class function in RecordTy",
+                "(:tx (:abstract bad : (:Record (f (:pi (($x : :U64)) :U64)))))",
+            ),
+            (
+                "borrow in RecordTy",
+                "(:tx (:abstract bad : (:Record (b (:& :U64)))))",
+            ),
+        ] {
+            let h_bad = insert_tx(&mut store, bad);
+            assert!(
+                check_object(&mut store, &mut CheckCache::new(), &Env::new(), h_bad).is_err(),
+                "record desugaring must reject {lbl}"
+            );
+        }
     }
 }

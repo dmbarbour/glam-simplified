@@ -267,7 +267,6 @@ pub enum Value {
     Int(IntKind, u64),
     Str(Arc<String>),
     Bytes(Arc<Vec<u8>>),
-    Record(Arc<Vec<(String, Value)>>),
     Pair(Arc<(Value, Value)>),
     Data {
         data_name: String,
@@ -307,23 +306,6 @@ impl PartialEq for Value {
                 (Value::Bytes(a), Value::Bytes(b)) => {
                     if !Arc::ptr_eq(a, b) && a != b {
                         return false;
-                    }
-                }
-                (Value::Record(a), Value::Record(b)) => {
-                    if Arc::ptr_eq(a, b) {
-                        continue;
-                    }
-                    if !seen.insert((6, Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize)) {
-                        continue;
-                    }
-                    if a.len() != b.len() {
-                        return false;
-                    }
-                    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()).rev() {
-                        if ka != kb {
-                            return false;
-                        }
-                        stack.push((va, vb));
                     }
                 }
                 (Value::Pair(a), Value::Pair(b)) => {
@@ -453,13 +435,6 @@ impl Drop for Value {
         let mut vals: Vec<Value> = Vec::new();
         let mut dir_maps = Vec::new();
         match self {
-            Value::Record(arc) => {
-                if let Some(fs) = Arc::get_mut(arc) {
-                    for (_, v) in fs.drain(..) {
-                        vals.push(v);
-                    }
-                }
-            }
             Value::Pair(arc) => {
                 if let Some((a, b)) = Arc::get_mut(arc) {
                     vals.push(std::mem::replace(a, Value::Erased));
@@ -526,10 +501,6 @@ impl Value {
 
     pub fn pair(a: Value, b: Value) -> Self {
         Value::Pair(Arc::new((a, b)))
-    }
-
-    pub fn record(fields: Vec<(String, Value)>) -> Self {
-        Value::Record(Arc::new(fields))
     }
 
     pub fn data(data_name: impl Into<String>, ctor_idx: usize, fields: Vec<Value>) -> Self {
@@ -602,15 +573,6 @@ impl Value {
         Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
     }
 
-    pub fn into_record(self) -> Option<Vec<(String, Value)>> {
-        let arc = match &self {
-            Value::Record(a) => Arc::clone(a),
-            _ => return None,
-        };
-        drop(self);
-        Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
-    }
-
     pub fn into_data(mut self) -> Option<(String, usize, Vec<Value>)> {
         let (data_name, ctor_idx, arc) = match &mut self {
             Value::Data {
@@ -667,7 +629,6 @@ impl Value {
     pub fn content_hash(&self) -> Digest {
         enum Frame<'a> {
             Val(&'a Value),
-            Str(&'a str),
             FinishSub((u8, usize)),
         }
         let mut memo: HashMap<(u8, usize), Digest> = HashMap::new();
@@ -675,9 +636,6 @@ impl Value {
         let mut stack = vec![Frame::Val(self)];
         while let Some(frame) = stack.pop() {
             match frame {
-                Frame::Str(s) => {
-                    hashers.last_mut().unwrap().write_str(s);
-                }
                 Frame::FinishSub(key) => {
                     let sh = hashers.pop().unwrap();
                     let d = sh.finish();
@@ -723,22 +681,6 @@ impl Value {
                                 let d = sh.finish();
                                 memo.insert(key, d);
                                 h.write_digest(d);
-                            }
-                        }
-                        Value::Record(fields) => {
-                            h.write_u8(6);
-                            let key = (6u8, Arc::as_ptr(fields) as usize);
-                            if let Some(&d) = memo.get(&key) {
-                                h.write_digest(d);
-                            } else {
-                                let mut sh = CanonicalHasher::new(b"glam:record:v1");
-                                sh.write_usize(fields.len());
-                                hashers.push(sh);
-                                stack.push(Frame::FinishSub(key));
-                                for (k, v) in fields.iter().rev() {
-                                    stack.push(Frame::Val(v));
-                                    stack.push(Frame::Str(k));
-                                }
                             }
                         }
                         Value::Pair(ab) => {
@@ -965,24 +907,6 @@ impl fmt::Display for Value {
                 }
                 Value::Str(s) => w.write_str(s),
                 Value::Bytes(b) => write!(w, "Bytes({} B)", b.len()),
-                Value::Record(fields) => {
-                    w.write_str("{ ")?;
-                    for (i, (k, v)) in fields.iter().enumerate() {
-                        if w.truncated {
-                            break;
-                        }
-                        if i > 0 {
-                            w.write_str(", ")?;
-                        }
-                        if *rem == 0 {
-                            w.write_str("...")?;
-                            break;
-                        }
-                        write!(w, "{k}: ")?;
-                        fmt_bounded(v, w, depth + 1, rem)?;
-                    }
-                    w.write_str(" }")
-                }
                 Value::Pair(ab) => {
                     w.write_str("(")?;
                     fmt_bounded(&ab.0, w, depth + 1, rem)?;
@@ -1040,25 +964,6 @@ impl fmt::Debug for Value {
                     }
                 }
                 Value::Bytes(b) => write!(w, "Bytes({} B)", b.len()),
-                Value::Record(fields) => {
-                    w.write_str("Record([")?;
-                    for (i, (k, val)) in fields.iter().enumerate() {
-                        if w.truncated {
-                            break;
-                        }
-                        if i > 0 {
-                            w.write_str(", ")?;
-                        }
-                        if *rem == 0 {
-                            w.write_str("...")?;
-                            break;
-                        }
-                        write!(w, "({k:?}, ")?;
-                        dbg_bounded(val, w, depth + 1, rem)?;
-                        w.write_str(")")?;
-                    }
-                    w.write_str("])")
-                }
                 Value::Pair(ab) => {
                     w.write_str("Pair(")?;
                     dbg_bounded(&ab.0, w, depth + 1, rem)?;

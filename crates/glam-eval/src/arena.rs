@@ -157,17 +157,6 @@ fn symbolic_count_bounded_inner(
                     stack.push(&ab.1);
                 }
             }
-            Value::Record(fs) => {
-                if reject_shared_arc && Arc::strong_count(fs) > 1 {
-                    return None;
-                }
-                if visited.insert((6, Arc::as_ptr(fs) as usize)) {
-                    count = count.saturating_add(1);
-                    for (_, x) in fs.iter() {
-                        stack.push(x);
-                    }
-                }
-            }
             Value::Data { fields, .. } => {
                 if reject_shared_arc && Arc::strong_count(fields) > 1 {
                     return None;
@@ -234,14 +223,6 @@ pub fn symbolic_node_count_with_work(v: &Value) -> (usize, usize) {
                     count = count.saturating_add(1);
                     stack.push(&ab.0);
                     stack.push(&ab.1);
-                }
-            }
-            Value::Record(fs) => {
-                if visited.insert((6, Arc::as_ptr(fs) as usize)) {
-                    count = count.saturating_add(1);
-                    for (_, x) in fs.iter() {
-                        stack.push(x);
-                    }
                 }
             }
             Value::Data { fields, .. } => {

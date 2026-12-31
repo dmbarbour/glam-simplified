@@ -413,27 +413,27 @@ type DataHeaderWithDeps = (Vec<(Usage, ObjTerm)>, bool, ResourceMode, Vec<ReadDe
 
 /// Pre-kernel open `:data` schema metadata used during Phase 4–5 lowering over `ObjTerm`.
 #[derive(Clone, Debug)]
-struct RawDataInfo {
-    params: Vec<(Usage, ObjTerm)>,
-    ctors: Vec<(String, Vec<(Usage, ObjTerm)>)>,
-    is_opaque: bool,
-    mode: ResourceMode,
-    impl_deps: BTreeSet<SlotPath>,
+pub(crate) struct RawDataInfo {
+    pub(crate) params: Vec<(Usage, ObjTerm)>,
+    pub(crate) ctors: Vec<(String, Vec<(Usage, ObjTerm)>)>,
+    pub(crate) is_opaque: bool,
+    pub(crate) mode: ResourceMode,
+    pub(crate) impl_deps: BTreeSet<SlotPath>,
     ctor_index: BTreeMap<String, usize>,
 }
 
 /// Pre-kernel open `:struct` schema metadata used during Phase 4–5 lowering over `ObjTerm`.
 #[derive(Clone, Debug)]
-struct RawStructInfo {
-    fields: Vec<(String, ObjTerm)>,
-    is_opaque: bool,
-    mode: ResourceMode,
-    impl_deps: BTreeSet<SlotPath>,
+pub(crate) struct RawStructInfo {
+    pub(crate) fields: Vec<(String, ObjTerm)>,
+    pub(crate) is_opaque: bool,
+    pub(crate) mode: ResourceMode,
+    pub(crate) impl_deps: BTreeSet<SlotPath>,
     field_set: BTreeSet<String>,
 }
 
 impl RawStructInfo {
-    fn is_nominal(&self) -> bool {
+    pub(crate) fn is_nominal(&self) -> bool {
         self.is_opaque || self.mode.is_substructural()
     }
 }
@@ -1026,53 +1026,6 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         }
     }
 
-    // Finalize lowered `:struct` and `:data` schemas to `glam_kernel::Term` for mode analysis,
-    // Phase 5.5 synthesis, and Phase 6 hashing.
-    let mut lowered_structs: BTreeMap<SlotPath, ResolvedStructInfo> = BTreeMap::new();
-    for (sp, info) in &lowered_obj_structs {
-        let mut k_fields = Vec::with_capacity(info.fields.len());
-        for (fname, fty) in &info.fields {
-            k_fields.push((fname.clone(), obj_term_to_kernel(fty, sp)?));
-        }
-        lowered_structs.insert(
-            sp.clone(),
-            ResolvedStructInfo {
-                fields: k_fields,
-                is_opaque: info.is_opaque,
-                mode: info.mode,
-                impl_deps: info.impl_deps.clone(),
-            },
-        );
-    }
-    let mut lowered_data: BTreeMap<SlotPath, ResolvedDataInfo> = BTreeMap::new();
-    for (dp, info) in &lowered_obj_data {
-        let mut k_params = Vec::with_capacity(info.params.len());
-        for (u, pty) in &info.params {
-            k_params.push((*u, obj_term_to_kernel(pty, dp)?));
-        }
-        let mut k_ctors = Vec::with_capacity(info.ctors.len());
-        for (cname, cfields) in &info.ctors {
-            let mut kf = Vec::with_capacity(cfields.len());
-            for (u, fty) in cfields {
-                kf.push((*u, obj_term_to_kernel(fty, dp)?));
-            }
-            k_ctors.push(CtorDecl {
-                name: cname.clone(),
-                fields: kf,
-            });
-        }
-        lowered_data.insert(
-            dp.clone(),
-            ResolvedDataInfo {
-                params: k_params,
-                ctors: k_ctors,
-                is_opaque: info.is_opaque,
-                mode: info.mode,
-                impl_deps: info.impl_deps.clone(),
-            },
-        );
-    }
-
     // 5.2: Discover all second-class trait prefixes referenced by `UsingPi`/`UsingLam`/`Bundle`/`BundleVar`
     // and build their canonically sorted flattened `TraitInfo` telescopes!
     let mut trait_refs: BTreeSet<SlotPath> = BTreeSet::new();
@@ -1093,8 +1046,6 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         &resolved_terms,
         &lowered_obj_data,
         &lowered_obj_structs,
-        &lowered_data,
-        &lowered_structs,
         &struct_node_counts,
         &all_known_slots,
         &mut total_object_lowered_nodes,
@@ -1248,10 +1199,11 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             for d in &layer.deps {
                 let dp = d.path();
                 if let Some(parent) = dp.parent()
-                    && (lowered_data.contains_key(&parent) || lowered_structs.contains_key(&parent))
+                    && (lowered_obj_data.contains_key(&parent)
+                        || lowered_obj_structs.contains_key(&parent))
                     && !lowered_contracts.contains_key(dp)
-                    && !lowered_data.contains_key(dp)
-                    && !lowered_structs.contains_key(dp)
+                    && !lowered_obj_data.contains_key(dp)
+                    && !lowered_obj_structs.contains_key(dp)
                 {
                     norm_deps.push(d.with_depth_and_path(0, parent));
                 } else if let ReadDep::Interface {
@@ -1416,16 +1368,18 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     let firewall_digest = fh.finish();
 
     // Phase 5.5: Synthesize erased implicit arguments (`ObjTerm::Infer`, `ObjTerm::Auto`, omitted `:ctor` type-args),
-    // lower `(:proj expr field)` on nominal `:opaque`/`:linear`/`:unique` `:struct`s, AND convert
-    // all lowered `ObjTerm`s into finalized `glam_kernel::Term`s before Phase 6 hashing!
-    let (lowered_terms, lowered_abstracts) = crate::infer::synthesize_object_implicits(
-        lowered_obj_terms,
-        lowered_obj_abstracts,
-        &abstract_impl_deps,
-        &lowered_data,
-        &lowered_structs,
-        &type_aliases,
-    )?;
+    // desugar `:Record`/`:record`/`:proj` into canonical single-constructor inductives, lower `(:proj expr field)`
+    // on nominal `:opaque`/`:linear`/`:unique` `:struct`s, AND convert all lowered schemas & `ObjTerm`s into
+    // finalized `glam_kernel::Term`s before Phase 6 hashing!
+    let (lowered_data, lowered_structs, lowered_terms, lowered_abstracts) =
+        crate::infer::synthesize_object_implicits(
+            &lowered_obj_data,
+            &lowered_obj_structs,
+            lowered_obj_terms,
+            lowered_obj_abstracts,
+            &abstract_impl_deps,
+            &type_aliases,
+        )?;
 
     // Phase 6: Compute two-part hashes (`InterfaceHash`, `ImplHash`) & assemble `ResolvedObject`.
     let mut iface_hashes: BTreeMap<SlotPath, InterfaceHash> = BTreeMap::new();
@@ -6001,16 +5955,34 @@ fn build_mode_env<'a>(
 ) -> glam_kernel::Env {
     let mut env = crate::infer::builtin_synth_env();
     for (p, ct) in abstract_contracts {
+        crate::infer::register_used_synthetic_records(&mut env, ct);
         env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
     }
     let mut alias_entries: BTreeMap<SlotPath, (Term, Term)> = BTreeMap::new();
     for (p, ct, alias_body_opt) in term_contracts_and_aliases {
+        crate::infer::register_used_synthetic_records(&mut env, ct);
         if let Some(body) = alias_body_opt
             && crate::infer::is_type_alias_contract(ct)
         {
+            crate::infer::register_used_synthetic_records(&mut env, &body);
             alias_entries.insert(p.clone(), (ct.clone(), body));
         } else {
             env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
+        }
+    }
+    for info in data_schemas.values() {
+        for (_, pty) in &info.params {
+            crate::infer::register_used_synthetic_records(&mut env, pty);
+        }
+        for c in &info.ctors {
+            for (_, fty) in &c.fields {
+                crate::infer::register_used_synthetic_records(&mut env, fty);
+            }
+        }
+    }
+    for info in struct_schemas.values() {
+        for (_, fty) in &info.fields {
+            crate::infer::register_used_synthetic_records(&mut env, fty);
         }
     }
     // Insert only acyclic type aliases transparently (Kahn topological filter).
@@ -6130,8 +6102,6 @@ fn build_trait_infos(
     resolved_terms: &BTreeMap<SlotPath, PendingObjTermSlot>,
     lowered_obj_data: &BTreeMap<SlotPath, RawDataInfo>,
     lowered_obj_structs: &BTreeMap<SlotPath, RawStructInfo>,
-    lowered_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
-    lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     struct_node_counts: &BTreeMap<SlotPath, usize>,
     known_slots: &BTreeSet<SlotPath>,
     object_lowered_nodes: &mut usize,
@@ -6143,8 +6113,90 @@ fn build_trait_infos(
     }
 
     // Build exact kernel `mode_env` (lowering acyclic type aliases, including multi-layer
-    // cooperative `prior` aliases, without trait bundles) so `TraitMember.usage` matches
-    // `glam_kernel::type_resource_mode` identically (`R12-S2-06`, `R13-S2-07`, `R14-S2-08`).
+    // cooperative `prior` aliases, and schemas without trait bundles) so `TraitMember.usage`
+    // matches `glam_kernel::type_resource_mode` identically (`R12-S2-06`, `R13-S2-07`, `R14-S2-08`).
+    let mut pre_env = crate::infer::builtin_synth_env();
+    for (p, (ct, _)) in resolved_abstracts {
+        if let Ok(k) = obj_term_to_kernel(ct, p) {
+            pre_env.insert_opaque(GlobalKey::slot(p.env_symbol()), k);
+        }
+    }
+    for (p, pt) in resolved_terms {
+        if let Ok(k) = obj_term_to_kernel(&pt.contract, p) {
+            pre_env.insert_opaque(GlobalKey::slot(p.env_symbol()), k);
+        }
+    }
+    let empty_d: BTreeMap<SlotPath, ResolvedDataInfo> = BTreeMap::new();
+    let empty_s: BTreeMap<SlotPath, ResolvedStructInfo> = BTreeMap::new();
+    let mut tmp_data: BTreeMap<SlotPath, ResolvedDataInfo> = BTreeMap::new();
+    for (dp, info) in lowered_obj_data {
+        let mut k_params = Vec::with_capacity(info.params.len());
+        for (u, pty) in &info.params {
+            if let Some(k) =
+                crate::infer::synth_term_for_mode(&mut pre_env, &empty_d, &empty_s, dp, pty)
+            {
+                k_params.push((*u, k));
+            }
+        }
+        let mut k_ctors = Vec::with_capacity(info.ctors.len());
+        for (cname, cfields) in &info.ctors {
+            let mut kf = Vec::with_capacity(cfields.len());
+            for (u, fty) in cfields {
+                if let Some(k) =
+                    crate::infer::synth_term_for_mode(&mut pre_env, &empty_d, &empty_s, dp, fty)
+                {
+                    kf.push((*u, k));
+                }
+            }
+            k_ctors.push(CtorDecl {
+                name: cname.clone(),
+                fields: kf,
+            });
+        }
+        tmp_data.insert(
+            dp.clone(),
+            ResolvedDataInfo {
+                params: k_params,
+                ctors: k_ctors,
+                is_opaque: info.is_opaque,
+                mode: info.mode,
+                impl_deps: info.impl_deps.clone(),
+            },
+        );
+    }
+    let mut tmp_structs: BTreeMap<SlotPath, ResolvedStructInfo> = BTreeMap::new();
+    for (sp, info) in lowered_obj_structs {
+        let mut k_fields = Vec::with_capacity(info.fields.len());
+        for (fname, fty) in &info.fields {
+            if let Some(k) =
+                crate::infer::synth_term_for_mode(&mut pre_env, &tmp_data, &empty_s, sp, fty)
+            {
+                k_fields.push((fname.clone(), k));
+            }
+        }
+        tmp_structs.insert(
+            sp.clone(),
+            ResolvedStructInfo {
+                fields: k_fields,
+                is_opaque: info.is_opaque,
+                mode: info.mode,
+                impl_deps: info.impl_deps.clone(),
+            },
+        );
+    }
+    let mut seed_env = build_mode_env(
+        &tmp_data,
+        &tmp_structs,
+        std::iter::empty(),
+        std::iter::empty(),
+    );
+    for (p, (ct, _)) in resolved_abstracts {
+        if let Some(k) =
+            crate::infer::synth_term_for_mode(&mut seed_env, &tmp_data, &tmp_structs, p, ct)
+        {
+            seed_env.insert_opaque(GlobalKey::slot(p.env_symbol()), k);
+        }
+    }
     let mut lowered_alias_bodies: BTreeMap<SlotPath, (Term, Term)> = BTreeMap::new();
     for (p, pt) in resolved_terms {
         if is_obj_type_alias_contract(&pt.contract) && !pt.layers.is_empty() {
@@ -6173,9 +6225,11 @@ fn build_trait_infos(
                     lowered_nodes: &mut nodes,
                     object_lowered_nodes,
                 };
-                lower_obj_term(&pt.contract, &mut ctx).and_then(|o| obj_term_to_kernel(&o, p))
+                lower_obj_term(&pt.contract, &mut ctx).ok().and_then(|o| {
+                    crate::infer::synth_term_for_mode(&mut seed_env, &tmp_data, &tmp_structs, p, &o)
+                })
             };
-            if let Ok(lct) = lct_res {
+            if let Some(lct) = lct_res {
                 let mut lowered_layers = Vec::with_capacity(pt.layers.len());
                 let mut all_ok = true;
                 for l in &pt.layers {
@@ -6201,8 +6255,15 @@ fn build_trait_infos(
                             lowered_nodes: &mut nodes,
                             object_lowered_nodes,
                         };
-                        lower_obj_term(&l.contract, &mut ctx)
-                            .and_then(|o| obj_term_to_kernel(&o, p))
+                        lower_obj_term(&l.contract, &mut ctx).ok().and_then(|o| {
+                            crate::infer::synth_term_for_mode(
+                                &mut seed_env,
+                                &tmp_data,
+                                &tmp_structs,
+                                p,
+                                &o,
+                            )
+                        })
                     };
                     let lt_res = {
                         let mut ctx = LowerCtx {
@@ -6218,9 +6279,17 @@ fn build_trait_infos(
                             lowered_nodes: &mut nodes,
                             object_lowered_nodes,
                         };
-                        lower_obj_term(&l.term, &mut ctx).and_then(|o| obj_term_to_kernel(&o, p))
+                        lower_obj_term(&l.term, &mut ctx).ok().and_then(|o| {
+                            crate::infer::synth_term_for_mode(
+                                &mut seed_env,
+                                &tmp_data,
+                                &tmp_structs,
+                                p,
+                                &o,
+                            )
+                        })
                     };
-                    if let (Ok(lc), Ok(lt)) = (lc_res, lt_res) {
+                    if let (Some(lc), Some(lt)) = (lc_res, lt_res) {
                         lowered_layers.push(PendingLayer {
                             source_spec: l.source_spec.clone(),
                             contract: lc,
@@ -6242,7 +6311,10 @@ fn build_trait_infos(
     }
     let abs_k: Vec<(&SlotPath, Term)> = resolved_abstracts
         .iter()
-        .filter_map(|(p, (ct, _))| obj_term_to_kernel(ct, p).ok().map(|k| (p, k)))
+        .filter_map(|(p, (ct, _))| {
+            crate::infer::synth_term_for_mode(&mut seed_env, &tmp_data, &tmp_structs, p, ct)
+                .map(|k| (p, k))
+        })
         .collect();
     let term_k: Vec<(&SlotPath, Term, Option<Term>)> = resolved_terms
         .iter()
@@ -6250,15 +6322,20 @@ fn build_trait_infos(
             if let Some((lct, lbody)) = lowered_alias_bodies.get(p) {
                 Some((p, lct.clone(), Some(lbody.clone())))
             } else {
-                obj_term_to_kernel(&pt.contract, p)
-                    .ok()
-                    .map(|k| (p, k, None))
+                crate::infer::synth_term_for_mode(
+                    &mut seed_env,
+                    &tmp_data,
+                    &tmp_structs,
+                    p,
+                    &pt.contract,
+                )
+                .map(|k| (p, k, None))
             }
         })
         .collect();
-    let mode_env = build_mode_env(
-        lowered_data,
-        lowered_structs,
+    let mut mode_env = build_mode_env(
+        &tmp_data,
+        &tmp_structs,
         abs_k.iter().map(|(p, k)| (*p, k)),
         term_k.iter().map(|(p, k, b)| (*p, k, b.clone())),
     );
@@ -6397,9 +6474,14 @@ fn build_trait_infos(
             let raw_ct = &raw_members[&mname];
             let usage = if is_erased_trait_member(raw_ct) {
                 Usage::Zero
-            } else if obj_term_to_kernel(raw_ct, tpath)
-                .ok()
-                .is_some_and(|k| glam_kernel::type_resource_mode(&mode_env, &k).is_substructural())
+            } else if crate::infer::synth_term_for_mode(
+                &mut mode_env,
+                &tmp_data,
+                &tmp_structs,
+                tpath,
+                raw_ct,
+            )
+            .is_some_and(|k| glam_kernel::type_resource_mode(&mode_env, &k).is_substructural())
             {
                 Usage::One
             } else {

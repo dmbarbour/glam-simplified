@@ -27,6 +27,72 @@ pub use usage::{ResourceMode, Sort, Usage};
 mod tests {
     use super::*;
 
+    /// Test helper: register a single-constructor non-recursive polymorphic structure `name`
+    /// with field sorts `sorts` (mirroring `glam-obj`'s canonical record desugaring).
+    fn reg_rec(env: &mut Env, name: &str, sorts: &[Sort]) {
+        if env.get_inductive(name).is_some() {
+            return;
+        }
+        let k = sorts.len();
+        let params: Vec<(Usage, Term)> = sorts
+            .iter()
+            .map(|&s| (Usage::Zero, Term::Sort(s)))
+            .collect();
+        let fields: Vec<(Usage, Term)> = sorts
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let u = if s.mode().is_substructural() {
+                    Usage::One
+                } else {
+                    Usage::Many
+                };
+                (u, Term::Var(k - 1 - i))
+            })
+            .collect();
+        let mode = sorts
+            .iter()
+            .fold(ResourceMode::UNRESTRICTED, |acc, &s| acc.join(s.mode()));
+        env.register_inductive_with_mode(
+            name,
+            params,
+            vec![CtorDecl {
+                name: "Mk".into(),
+                fields,
+            }],
+            mode,
+        )
+        .unwrap();
+    }
+
+    fn rec_ty(name: &str, args: Vec<Term>) -> Term {
+        Term::DataTy {
+            name: name.into(),
+            args,
+        }
+    }
+
+    fn rec_val(name: &str, type_args: Vec<Term>, fields: Vec<Term>) -> Term {
+        Term::Ctor {
+            data_name: name.into(),
+            ctor_idx: 0,
+            type_args,
+            fields,
+        }
+    }
+
+    fn rec_proj(scrutinee: Term, field_count: usize, idx: usize, ret_ty: Term) -> Term {
+        Term::Match {
+            scrutinee: Box::new(scrutinee),
+            ret_ty: Box::new(ret_ty),
+            arms: vec![MatchArm {
+                ctor_idx: 0,
+                field_count,
+                body: Term::Var(field_count - 1 - idx),
+            }],
+        }
+    }
+
     fn assembly_env() -> Env {
         let mut env = Env::new();
         env.insert_opaque(
@@ -338,12 +404,17 @@ mod tests {
         );
         assert!(check(&env, &r35, &reg5_ty).is_err());
 
-        // Flat RV64I I-type record `{ rd: Reg5, rs1: Reg5, imm: I32 }` is also `IsFlat`!
-        let itype_rec = Term::RecordTy(vec![
-            ("rd".into(), reg5_ty.clone()),
-            ("rs1".into(), reg5_ty),
-            ("imm".into(), Term::IntTy(IntKind::I32)),
-        ]);
+        // Flat RV64I I-type single-ctor struct `{ rd: Reg5, rs1: Reg5, imm: I32 }` is also `IsFlat`!
+        let mut env = env;
+        reg_rec(
+            &mut env,
+            "ITypeRec",
+            &[Sort::TYPE0, Sort::TYPE0, Sort::TYPE0],
+        );
+        let itype_rec = rec_ty(
+            "ITypeRec",
+            vec![reg5_ty.clone(), reg5_ty, Term::IntTy(IntKind::I32)],
+        );
         check(
             &env,
             &Term::flat_proof(itype_rec.clone()),
@@ -388,15 +459,9 @@ mod tests {
             ),
             Err(KernelError::FirstClassFunctionForbidden(_, _))
         ));
-        // `Record { f : U64 -> U64 }` MUST be rejected!
-        assert!(matches!(
-            check(
-                &env,
-                &Term::RecordTy(vec![("f".into(), fn_ty.clone())]),
-                &Term::type_u(0)
-            ),
-            Err(KernelError::FirstClassFunctionForbidden(_, _))
-        ));
+        // Polymorphic structure instantiated with `U64 -> U64` (`Comp(0) </: Val(0, UNR)`) MUST be rejected!
+        reg_rec(&mut env, "Box1", &[Sort::TYPE0]);
+        assert!(check(&env, &rec_ty("Box1", vec![fn_ty.clone()]), &Term::type_u(0)).is_err());
         // Inductive storing a runtime closure MUST be rejected!
         assert!(matches!(
             env.register_inductive(
@@ -1433,16 +1498,24 @@ mod tests {
             Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
         );
 
-        // AUD-004: Proj on owned record must NOT silently drop unprojected linear field
+        // AUD-004: Proj (Match) on owned record must NOT silently drop unprojected linear field
+        reg_rec(
+            &mut env,
+            "RecUL",
+            &[Sort::TYPE0, Sort::Val(0, ResourceMode::LINEAR)],
+        );
         let bad_proj_drop = Term::lam(
             Usage::One,
             lin_ty.clone(),
-            Term::proj(
-                Term::RecordVal(vec![
-                    ("keep".into(), Term::UnitVal),
-                    ("drop".into(), Term::Var(0)),
-                ]),
-                "keep",
+            rec_proj(
+                rec_val(
+                    "RecUL",
+                    vec![Term::UnitTy, lin_ty.clone()],
+                    vec![Term::UnitVal, Term::Var(0)],
+                ),
+                2,
+                0,
+                Term::UnitTy,
             ),
         );
         assert!(
@@ -1574,13 +1647,18 @@ mod tests {
 
         // AUD-008a: Under stratified sorts, `A : Val(0, UNR)` is guaranteed copyable (safe to project),
         // while `A : Val(0, LINEAR_UNIQUE)` MUST reject projecting `&{x: A}` as escaping borrow!
+        reg_rec(
+            &mut env,
+            "RecSub",
+            &[Sort::Val(0, ResourceMode::LINEAR_UNIQUE)],
+        );
         let steal_poly_sub = Term::lam(
             Usage::Zero,
             Term::val_sort(0, ResourceMode::LINEAR_UNIQUE),
             Term::lam(
                 Usage::Many,
-                Term::borrow_ty(Term::RecordTy(vec![("x".into(), Term::Var(0))])),
-                Term::proj(Term::Var(0), "x"),
+                Term::borrow_ty(rec_ty("RecSub", vec![Term::Var(0)])),
+                rec_proj(Term::Var(0), 1, 0, Term::Var(1)),
             ),
         );
         assert!(
@@ -1589,14 +1667,18 @@ mod tests {
         );
 
         // AUD-008b: Monomorphic Proj on &{c: Cursor} must yield &Cursor, not owned Cursor
+        reg_rec(&mut env, "RecLin", &[Sort::Val(0, ResourceMode::LINEAR)]);
         let steal_cursor = Term::lam(
             Usage::One,
             cursor_ty.clone(),
             Term::borrow(
-                Term::RecordVal(vec![("c".into(), Term::Var(0))]),
-                Term::proj(Term::Var(0), "c"),
+                rec_val("RecLin", vec![cursor_ty.clone()], vec![Term::Var(0)]),
+                rec_proj(Term::Var(0), 1, 0, Term::borrow_ty(cursor_ty.clone())),
                 Term::app(
-                    Term::app(Term::slot("concat"), Term::proj(Term::Var(1), "c")),
+                    Term::app(
+                        Term::slot("concat"),
+                        rec_proj(Term::Var(1), 1, 0, cursor_ty.clone()),
+                    ),
                     Term::Var(0),
                 ),
             ),
@@ -1697,15 +1779,16 @@ mod tests {
             "AUD-009c: LinBox UniqBuf must propagate UNIQUE into TryAlt"
         );
 
-        // AUD-009d: 17-deep nested RecordTy wrapping UniqBuf must fail-closed (not UNRESTRICTED)
+        // AUD-009d: 17-deep nested structure wrapping UniqBuf must fail-closed (not UNRESTRICTED)
+        reg_rec(&mut env, "RecUniq", &[Sort::Val(0, ResourceMode::UNIQUE)]);
         let mut deep_ty = uniq_ty.clone();
         for _ in 0..17 {
-            deep_ty = Term::RecordTy(vec![("w".into(), deep_ty)]);
+            deep_ty = rec_ty("RecUniq", vec![deep_ty]);
         }
         let bad_deep_many = Term::lam(Usage::Many, deep_ty, Term::UnitVal);
         assert!(
             infer_closed(&env, &bad_deep_many).is_err(),
-            "AUD-009d: 17-deep RecordTy wrapping UniqBuf must not be bindable at Usage::Many"
+            "AUD-009d: 17-deep structure wrapping UniqBuf must not be bindable at Usage::Many"
         );
 
         // AUD-012: Non-uniform unrestricted `Weird (0 A:Val(0, UNR)) = Base (1:A) | Wrap (1:Weird Cursor)`
@@ -1819,14 +1902,14 @@ mod tests {
             args: vec![],
         };
 
-        // AUD-010a: Polymorphic closure smuggling via App(_, U64 -> U64) into RecordVal
+        // AUD-010a: Polymorphic closure smuggling via App(_, U64 -> U64) into single-ctor struct
         let mk_rec = Term::lam(
             Usage::Zero,
             Term::type_u(0),
             Term::lam(
                 Usage::Many,
                 Term::Var(0),
-                Term::RecordVal(vec![("f".into(), Term::Var(0))]),
+                rec_val("OneBox", vec![Term::Var(1)], vec![Term::Var(0)]),
             ),
         );
         let smuggle_fn = Term::app(Term::app(mk_rec, fn_ty.clone()), id_u64.clone());
@@ -1857,12 +1940,12 @@ mod tests {
             "AUD-010b: Ctor.type_args must reject higher-order U64 -> U64"
         );
 
-        // AUD-010c: `U64 -> Prop` has sort Type(0), NOT Prop; must be rejected in RecordTy
+        // AUD-010c: `U64 -> Prop` has sort Comp(0), NOT Prop; must be rejected in OneBox
         let pred_fn_ty = Term::arrow(Usage::Many, u64_ty.clone(), Term::prop());
-        let bad_pred_rec = Term::RecordTy(vec![("p".into(), pred_fn_ty)]);
+        let bad_pred_rec = rec_ty("OneBox", vec![pred_fn_ty]);
         assert!(
             infer_closed(&env, &bad_pred_rec).is_err(),
-            "AUD-010c: U64 -> Prop is a Type(0) function, not a Prop, and forbidden in RecordTy"
+            "AUD-010c: U64 -> Prop is a Comp(0) function, not a Prop, and forbidden in OneBox"
         );
 
         // AUD-010d: Existential `Σ(0 A : Val(0, UNR)). A` rejects packing `U64 -> U64` (`Comp(0)`),
@@ -1885,22 +1968,18 @@ mod tests {
         );
         let _ = uniq_ty;
 
-        // AUD-011: Duplicate record field names must be rejected (breaks record-eta!)
-        let dup_rec_ty = Term::RecordTy(vec![
-            ("a".into(), u64_ty.clone()),
-            ("a".into(), u64_ty.clone()),
-        ]);
+        // AUD-011: Duplicate inductive registration must be rejected!
         assert!(
-            infer_closed(&env, &dup_rec_ty).is_err(),
-            "AUD-011: duplicate field names in RecordTy must be rejected"
-        );
-        let dup_rec_val = Term::RecordVal(vec![
-            ("a".into(), Term::u64_val(0)),
-            ("a".into(), Term::u64_val(1)),
-        ]);
-        assert!(
-            infer_closed(&env, &dup_rec_val).is_err(),
-            "AUD-011: duplicate field names in RecordVal must be rejected"
+            env.register_inductive(
+                "OneBox",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![],
+                }],
+            )
+            .is_err(),
+            "AUD-011: duplicate inductive name must be rejected"
         );
 
         // AUD-015a: Unnormalized IntVal(U8, 256) == IntVal(U8, 0) in def_eq
@@ -1996,13 +2075,18 @@ mod tests {
             "Track 4.1: erased Bool cannot drive runtime If"
         );
 
-        let rec_ty = Term::RecordTy(vec![("a".into(), u64_ty.clone())]);
-        let leak_proj = Term::lam(Usage::Zero, rec_ty.clone(), Term::proj(Term::Var(0), "a"));
+        reg_rec(&mut env, "Rec1", &[Sort::TYPE0]);
+        let rec_ty_a = rec_ty("Rec1", vec![u64_ty.clone()]);
+        let leak_proj = Term::lam(
+            Usage::Zero,
+            rec_ty_a.clone(),
+            rec_proj(Term::Var(0), 1, 0, u64_ty.clone()),
+        );
         assert!(
             check(
                 &env,
                 &leak_proj,
-                &Term::arrow(Usage::Zero, rec_ty.clone(), u64_ty.clone())
+                &Term::arrow(Usage::Zero, rec_ty_a.clone(), u64_ty.clone())
             )
             .is_err(),
             "Track 4.1: erased record cannot be projected into runtime U64"
@@ -2048,23 +2132,24 @@ mod tests {
             "Track 4.7: U8(5) must not be definitionally equal to U64(5)"
         );
 
-        // 3. Record-eta on empty records and mismatched field order!
-        let empty_rec_ty = Term::RecordTy(vec![]);
+        // 3. Structure-eta on empty structures and mismatched field order!
+        reg_rec(&mut env, "Rec0", &[]);
+        let empty_rec_ty = rec_ty("Rec0", vec![]);
         assert!(
-            check(&env, &Term::RecordVal(vec![]), &empty_rec_ty).is_ok(),
-            "empty record checks cleanly"
+            check(&env, &rec_val("Rec0", vec![], vec![]), &empty_rec_ty).is_ok(),
+            "empty structure checks cleanly"
         );
-        let r_ab = Term::RecordTy(vec![
-            ("a".into(), u64_ty.clone()),
-            ("b".into(), u8_ty.clone()),
-        ]);
-        let r_ba_val = Term::RecordVal(vec![
-            ("b".into(), Term::IntVal(IntKind::U8, 1)),
-            ("a".into(), Term::u64_val(2)),
-        ]);
+        reg_rec(&mut env, "RecAB", &[Sort::TYPE0, Sort::TYPE0]);
+        reg_rec(&mut env, "RecBA", &[Sort::TYPE0, Sort::TYPE0]);
+        let r_ab = rec_ty("RecAB", vec![u64_ty.clone(), u8_ty.clone()]);
+        let r_ba_val = rec_val(
+            "RecBA",
+            vec![u8_ty.clone(), u64_ty.clone()],
+            vec![Term::IntVal(IntKind::U8, 1), Term::u64_val(2)],
+        );
         assert!(
             check(&env, &r_ba_val, &r_ab).is_err(),
-            "Track 4.7: record field order mismatch must be rejected"
+            "Track 4.7: structure field order mismatch must be rejected"
         );
 
         // 4. 3-parameter polymorphic inductive `Triple(A, B, C)` Match De Bruijn binder shifting!
@@ -2474,6 +2559,7 @@ mod tests {
             );
 
             // R2-S1-04 (1): Polymorphic Let duplicating UniqTok
+            reg_rec(&mut env, "Pair2", &[Sort::TYPE0, Sort::TYPE0]);
             let dup_poly = Term::lam(
                 Usage::Zero,
                 Term::type_u(0),
@@ -2484,10 +2570,11 @@ mod tests {
                         Usage::Many,
                         Term::Var(1),
                         Term::app(Term::Var(0), Term::UnitVal),
-                        Term::RecordVal(vec![
-                            ("a".into(), Term::Var(0)),
-                            ("b".into(), Term::Var(0)),
-                        ]),
+                        rec_val(
+                            "Pair2",
+                            vec![Term::Var(2), Term::Var(2)],
+                            vec![Term::Var(0), Term::Var(0)],
+                        ),
                     ),
                 ),
             );
@@ -2508,7 +2595,11 @@ mod tests {
                     mk_uniq.clone(),
                     Term::sigma(Usage::Many, Term::type_u(0), Term::Var(0)),
                 ),
-                Term::RecordVal(vec![("a".into(), Term::Var(0)), ("b".into(), Term::Var(0))]),
+                rec_val(
+                    "Pair2",
+                    vec![Term::Var(1), Term::Var(1)],
+                    vec![Term::Var(0), Term::Var(0)],
+                ),
             );
             assert!(
                 infer_closed(&env, &sig_many_dup).is_err(),
@@ -2532,22 +2623,31 @@ mod tests {
                 infer_closed(&env, &lp_cursor_dup).is_err(),
                 "R2-S1-04(3a): LetPair must not alias opaque Cursor from closed producer"
             );
-            let proj_cursor_drop = Term::proj(
-                Term::RecordVal(vec![
-                    ("a".into(), Term::UnitVal),
-                    (
-                        "b".into(),
+            reg_rec(
+                &mut env,
+                "RecUL",
+                &[Sort::TYPE0, Sort::Val(0, ResourceMode::LINEAR)],
+            );
+            let proj_cursor_drop = rec_proj(
+                rec_val(
+                    "RecUL",
+                    vec![Term::UnitTy, cursor_ty.clone()],
+                    vec![
+                        Term::UnitVal,
                         Term::app(Term::slot("mk_cursor"), Term::UnitVal),
-                    ),
-                ]),
-                "a",
+                    ],
+                ),
+                2,
+                0,
+                Term::UnitTy,
             );
             assert!(
                 infer_closed(&env, &proj_cursor_drop).is_err(),
                 "R2-S1-04(3b): Proj must not drop opaque Cursor from closed producer"
             );
 
-            // R2-S1-05 (1): Term::Let smuggling BorrowTy out of Borrow & closure into RecordVal
+            // R2-S1-05 (1): Term::Let smuggling BorrowTy out of Borrow & closure into Box1
+            reg_rec(&mut env, "Box1", &[Sort::TYPE0]);
             let let_closure = Term::app(
                 Term::let_in(
                     Usage::Zero,
@@ -2556,7 +2656,7 @@ mod tests {
                     Term::lam(
                         Usage::Many,
                         Term::Var(0),
-                        Term::RecordVal(vec![("f".into(), Term::Var(0))]),
+                        rec_val("Box1", vec![Term::Var(1)], vec![Term::Var(0)]),
                     ),
                 ),
                 Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)),
@@ -2709,17 +2809,17 @@ mod tests {
                 infer_closed(&env, &fuel_uniq_lam).is_err(),
                 "R2-S1-04(5): whnf fuel exhaustion in ensure_binding_mult must fail closed"
             );
-            let fuel_rec_fn = Term::RecordTy(vec![(
-                "f".into(),
-                Term::If {
+            let fuel_rec_fn = rec_ty(
+                "Box1",
+                vec![Term::If {
                     cond: fuel_cond.into(),
                     then_br: Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()).into(),
                     else_br: Term::UnitTy.into(),
-                },
-            )]);
+                }],
+            );
             assert!(
                 infer_closed(&env, &fuel_rec_fn).is_err(),
-                "R2-S1-05(4): whnf fuel exhaustion in RecordTy first-order check must fail closed"
+                "R2-S1-05(4): whnf fuel exhaustion in Box1 first-order check must fail closed"
             );
 
             // R2-S1-Low2: Cyclic transparent Env definition must return Err(ReductionFuelExhausted), not stack overflow!
@@ -2730,11 +2830,7 @@ mod tests {
                 Term::lazy_ty(Term::slot("LoopLazy")),
             );
             assert!(
-                infer_closed(
-                    &cyc_env,
-                    &Term::RecordTy(vec![("x".into(), Term::slot("LoopLazy"))])
-                )
-                .is_err(),
+                infer_closed(&cyc_env, &Term::lazy_ty(Term::slot("LoopLazy"))).is_err(),
                 "R2-S1-Low2: cyclic LoopLazy with WHNF sort refinement must fail closed cleanly without stack overflow"
             );
         }
@@ -3670,7 +3766,8 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
-            let rec16 = Term::RecordTy((0..16).map(|i| (format!("f{i}"), Term::Var(0))).collect());
+            reg_rec(&mut env, "Tuple16", &[Sort::TYPE0; 16]);
+            let rec16 = rec_ty("Tuple16", vec![Term::Var(0); 16]);
             env.register_inductive(
                 "Grow16",
                 vec![(Usage::Zero, Term::type_u(0))],
@@ -3718,41 +3815,42 @@ mod tests {
         //           exhaust `MAX_SUBST_NODES` instead of allocating gigabytes!
         // ------------------------------------------------------------------
         {
+            let mut env_amp = Env::new();
+            reg_rec(&mut env_amp, "Amp16", &[Sort::TYPE0; 16]);
+            reg_rec(&mut env_amp, "Amp14", &[Sort::TYPE0; 14]);
             let big = Term::StrVal("a".repeat(100_000));
-            let rec_of = |k: usize| {
-                Term::RecordVal((0..k).map(|i| (format!("f{i}"), Term::Var(0))).collect())
+            let rec_of = |name: &str, k: usize, elem_ty: Term| {
+                rec_val(name, vec![elem_ty; k], vec![Term::Var(0); k])
             };
-            let ty_of = |k: usize, t: Term| {
-                Term::RecordTy((0..k).map(|i| (format!("f{i}"), t.clone())).collect())
-            };
-            let t1 = ty_of(16, Term::StrTy);
-            let t2 = ty_of(16, t1.clone());
-            let t3 = ty_of(16, t2.clone());
-            let t4 = ty_of(14, t3.clone());
+            let ty_of = |name: &str, k: usize, t: Term| rec_ty(name, vec![t; k]);
+            let t1 = ty_of("Amp16", 16, Term::StrTy);
+            let t2 = ty_of("Amp16", 16, t1.clone());
+            let t3 = ty_of("Amp16", 16, t2.clone());
+            let t4 = ty_of("Amp14", 14, t3.clone());
             let amp = Term::let_in(
                 Usage::Many,
                 Term::StrTy,
                 big,
                 Term::let_in(
                     Usage::Many,
-                    t1,
-                    rec_of(16),
+                    t1.clone(),
+                    rec_of("Amp16", 16, Term::StrTy),
                     Term::let_in(
                         Usage::Many,
-                        t2,
-                        rec_of(16),
+                        t2.clone(),
+                        rec_of("Amp16", 16, t1),
                         Term::let_in(
                             Usage::Many,
-                            t3,
-                            rec_of(16),
-                            Term::let_in(Usage::Many, t4, rec_of(14), Term::Var(0)),
+                            t3.clone(),
+                            rec_of("Amp16", 16, t2),
+                            Term::let_in(Usage::Many, t4, rec_of("Amp14", 14, t3), Term::Var(0)),
                         ),
                     ),
                 ),
             );
             assert!(
                 matches!(
-                    whnf(&Env::new(), &amp, 4096),
+                    whnf(&env_amp, &amp, 4096),
                     Err(KernelError::ReductionFuelExhausted)
                 ),
                 "R4-S1-05: 100KB StrVal amplification must exhaust MAX_SUBST_NODES without GB OOM"
@@ -4057,15 +4155,18 @@ mod tests {
                 "R6-S1-01a: LazyVal capturing Prop-returning closure must be rejected"
             );
 
-            // R6-S1-01b: Borrow UAF via RecordVal storing Unit -> Eq Bool true true
+            // R6-S1-01b: Borrow UAF via single-ctor structure storing Unit -> Eq Bool true true
+            reg_rec(&mut env, "PropBox1", &[Sort::Prop]);
+            reg_rec(&mut env, "UnitProp", &[Sort::TYPE0, Sort::Prop]);
             let uaf_rec = Term::lam(
                 Usage::One,
                 uniq_ty.clone(),
                 Term::borrow(
                     Term::Var(0),
-                    Term::RecordVal(vec![(
-                        "p".into(),
-                        Term::lam(
+                    rec_val(
+                        "PropBox1",
+                        vec![prop_fn_ty.clone()],
+                        vec![Term::lam(
                             Usage::Many,
                             Term::UnitTy,
                             Term::let_in(
@@ -4074,8 +4175,8 @@ mod tests {
                                 Term::app(Term::slot("read_buf"), Term::Var(1)),
                                 Term::refl(Term::BoolTy, Term::BoolVal(true)),
                             ),
-                        ),
-                    )]),
+                        )],
+                    ),
                     Term::let_in(
                         Usage::Many,
                         Term::UnitTy,
@@ -4083,7 +4184,10 @@ mod tests {
                         Term::let_in(
                             Usage::Many,
                             eq_tt.clone(),
-                            Term::app(Term::proj(Term::Var(1), "p"), Term::UnitVal),
+                            Term::app(
+                                rec_proj(Term::Var(1), 1, 0, prop_fn_ty.clone()),
+                                Term::UnitVal,
+                            ),
                             Term::UnitVal,
                         ),
                     ),
@@ -4096,14 +4200,14 @@ mod tests {
                     &Term::arrow(Usage::One, uniq_ty, Term::UnitTy)
                 )
                 .is_err(),
-                "R6-S1-01b: RecordVal storing Prop-returning closure must be rejected"
+                "R6-S1-01b: PropBox1 storing Prop-returning closure must be rejected"
             );
 
-            // R6-S1-01c: FlatProof on RecordTy containing Unit -> Eq MUST fail!
-            let bad_flat = Term::flat_proof(Term::RecordTy(vec![("p".into(), prop_fn_ty)]));
+            // R6-S1-01c: FlatProof on PropBox1 containing Unit -> Eq MUST fail!
+            let bad_flat = Term::flat_proof(rec_ty("PropBox1", vec![prop_fn_ty.clone()]));
             assert!(
                 infer_closed(&env, &bad_flat).is_err(),
-                "R6-S1-01c: RecordTy containing Prop-returning Pi must NOT be IsFlat"
+                "R6-S1-01c: PropBox1 containing Prop-returning Pi must NOT be IsFlat"
             );
 
             // R6-S1-02a: Silent linear drop via Borrow.obs (both Lam AND non-Lam Prop!)
@@ -4159,15 +4263,16 @@ mod tests {
                 "R6-S1-02a2: Borrow.obs erased Prop Eq must NOT discharge Usage::One LinOb"
             );
 
-            // R6-S1-02b: Silent linear drop via RecordVal + Proj (both Lam AND non-Lam Prop!)
+            // R6-S1-02b: Silent linear drop via Ctor + Match (both Lam AND non-Lam Prop!)
             let drop_via_proj_lam = Term::lam(
                 Usage::One,
                 lin_ty.clone(),
-                Term::proj(
-                    Term::RecordVal(vec![
-                        ("keep".into(), Term::UnitVal),
-                        (
-                            "leak".into(),
+                rec_proj(
+                    rec_val(
+                        "UnitProp",
+                        vec![Term::UnitTy, prop_fn_ty],
+                        vec![
+                            Term::UnitVal,
                             Term::lam(
                                 Usage::Many,
                                 Term::UnitTy,
@@ -4178,9 +4283,11 @@ mod tests {
                                     Term::refl(Term::BoolTy, Term::BoolVal(true)),
                                 ),
                             ),
-                        ),
-                    ]),
-                    "keep",
+                        ],
+                    ),
+                    2,
+                    0,
+                    Term::UnitTy,
                 ),
             );
             assert!(
@@ -4190,26 +4297,29 @@ mod tests {
                     &Term::arrow(Usage::One, lin_ty.clone(), Term::UnitTy)
                 )
                 .is_err(),
-                "R6-S1-02b: RecordVal+Proj suspended Prop lambda must NOT drop Usage::One LinOb"
+                "R6-S1-02b: Ctor+Match suspended Prop lambda must NOT drop Usage::One LinOb"
             );
 
             let drop_via_proj_eq = Term::lam(
                 Usage::One,
                 lin_ty.clone(),
-                Term::proj(
-                    Term::RecordVal(vec![
-                        ("keep".into(), Term::UnitVal),
-                        (
-                            "leak".into(),
+                rec_proj(
+                    rec_val(
+                        "UnitProp",
+                        vec![Term::UnitTy, eq_tt.clone()],
+                        vec![
+                            Term::UnitVal,
                             Term::let_in(
                                 Usage::Many,
                                 Term::u64_ty(),
                                 Term::app(Term::slot("discharge_ob"), Term::Var(0)),
                                 Term::refl(Term::BoolTy, Term::BoolVal(true)),
                             ),
-                        ),
-                    ]),
-                    "keep",
+                        ],
+                    ),
+                    2,
+                    0,
+                    Term::UnitTy,
                 ),
             );
             assert!(
@@ -4219,15 +4329,14 @@ mod tests {
                     &Term::arrow(Usage::One, lin_ty, Term::UnitTy)
                 )
                 .is_err(),
-                "R6-S1-02b2: RecordVal+Proj erased Prop Eq must NOT drop Usage::One LinOb"
+                "R6-S1-02b2: Ctor+Match erased Prop Eq must NOT drop Usage::One LinOb"
             );
 
-            // R6-S1-L1: Prop-sorted BorrowTy(Eq ...) must be rejected in RecordTy & App(Lam(Zero, Prop, ...))!
-            let bad_prop_bor_rec =
-                Term::RecordTy(vec![("b".into(), Term::borrow_ty(eq_tt.clone()))]);
+            // R6-S1-L1: Prop-sorted BorrowTy(Eq ...) must be rejected in PropBox1 & App(Lam(Zero, Prop, ...))!
+            let bad_prop_bor_rec = rec_ty("PropBox1", vec![Term::borrow_ty(eq_tt.clone())]);
             assert!(
                 infer_closed(&env, &bad_prop_bor_rec).is_err(),
-                "R6-S1-L1a: RecordTy with BorrowTy(Eq) must be rejected"
+                "R6-S1-L1a: PropBox1 with BorrowTy(Eq) must be rejected"
             );
             let bad_prop_bor_app = Term::app(
                 Term::lam(
@@ -4244,31 +4353,48 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R6-S1-03: Type-cloning OOM amplification via Term::Var.shift + Borrow + RecordVal
+        // R6-S1-03: Type-cloning OOM amplification via Term::Var.shift + Borrow + Ctor
         //           MUST hit ReductionFuelExhausted cleanly without GB allocation!
         // ------------------------------------------------------------------
         {
+            let mut env_r6 = Env::new();
+            reg_rec(&mut env_r6, "PairP", &[Sort::Prop, Sort::Prop]);
+            reg_rec(&mut env_r6, "PairT", &[Sort::TYPE0, Sort::TYPE0]);
+            reg_rec(&mut env_r6, "Rec40", &[Sort::TYPE0; 40]);
             let big = Term::StrVal("a".repeat(100_000));
             let eq_ty = Term::eq(Term::StrTy, big, Term::StrVal(String::new()));
-            let mut body =
-                Term::RecordVal((0..40).map(|i| (format!("f{i}"), Term::Var(1))).collect());
+            let mut cur_ty = rec_ty("PairP", vec![eq_ty.clone(), eq_ty.clone()]);
+            let mut tys = vec![cur_ty.clone()];
             for _ in 0..8 {
+                cur_ty = rec_ty("PairT", vec![cur_ty.clone(), cur_ty]);
+                tys.push(cur_ty.clone());
+            }
+            let mut body = rec_val("Rec40", vec![tys[8].clone(); 40], vec![Term::Var(1); 40]);
+            for k in (0..8).rev() {
                 body = Term::borrow(
-                    Term::RecordVal(vec![("a".into(), Term::Var(1)), ("b".into(), Term::Var(1))]),
+                    rec_val(
+                        "PairT",
+                        vec![tys[k].clone(), tys[k].clone()],
+                        vec![Term::Var(1), Term::Var(1)],
+                    ),
                     Term::UnitVal,
                     body,
                 );
             }
             body = Term::borrow(
-                Term::RecordVal(vec![("a".into(), Term::Var(0)), ("b".into(), Term::Var(0))]),
+                rec_val(
+                    "PairP",
+                    vec![eq_ty.clone(), eq_ty.clone()],
+                    vec![Term::Var(0), Term::Var(0)],
+                ),
                 Term::UnitVal,
                 body,
             );
             let term = Term::lam(Usage::Many, eq_ty, body);
-            let res = infer_closed(&Env::new(), &term);
+            let res = infer_closed(&env_r6, &term);
             assert!(
                 matches!(res, Err(KernelError::ReductionFuelExhausted)),
-                "R6-S1-03: exponential type-cloning via Borrow+RecordVal must fail closed under MAX_SUBST_NODES, got {res:?}"
+                "R6-S1-03: exponential type-cloning via Borrow+Ctor must fail closed under MAX_SUBST_NODES, got {res:?}"
             );
         }
 
@@ -4279,17 +4405,16 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
+            let mut wide_sorts = vec![Sort::TYPE0; 119];
+            wide_sorts.push(Sort::Prop);
+            reg_rec(&mut env, "WideRec", &wide_sorts);
             let p_cnt = 120usize;
             let f_cnt = 60usize;
             let params: Vec<(Usage, Term)> =
                 (0..p_cnt).map(|_| (Usage::Zero, Term::UnitTy)).collect();
-            let mut rec_fields: Vec<(String, Term)> =
-                (0..119).map(|i| (format!("u{i}"), Term::UnitTy)).collect();
-            rec_fields.push((
-                "dep".into(),
-                Term::eq(Term::UnitTy, Term::Var(p_cnt - 1), Term::UnitVal),
-            ));
-            let field_ty = Term::RecordTy(rec_fields);
+            let mut rec_args: Vec<Term> = vec![Term::UnitTy; 119];
+            rec_args.push(Term::eq(Term::UnitTy, Term::Var(p_cnt - 1), Term::UnitVal));
+            let field_ty = rec_ty("WideRec", rec_args);
             let fields: Vec<(Usage, Term)> = (0..f_cnt)
                 .map(|_| (Usage::Zero, field_ty.clone()))
                 .collect();
@@ -4302,10 +4427,11 @@ mod tests {
                 }],
             )
             .unwrap();
-            let mut val_fields: Vec<(String, Term)> =
-                (0..119).map(|i| (format!("u{i}"), Term::UnitVal)).collect();
-            val_fields.push(("dep".into(), Term::refl(Term::UnitTy, Term::UnitVal)));
-            let field_val = Term::RecordVal(val_fields);
+            let mut val_args: Vec<Term> = vec![Term::UnitTy; 119];
+            val_args.push(Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal));
+            let mut val_fields: Vec<Term> = vec![Term::UnitVal; 119];
+            val_fields.push(Term::refl(Term::UnitTy, Term::UnitVal));
+            let field_val = rec_val("WideRec", val_args, val_fields);
             let ctor_term = Term::Ctor {
                 data_name: "Wide".into(),
                 ctor_idx: 0,
@@ -4706,27 +4832,32 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R7-S1-05: `Term::Borrow` (`target` & `obs`) MUST run `check_val_type_level`
-        //           so `BorrowTy`/`Pi`/substructural types cannot be smuggled into records!
+        // R7-S1-05: `Term::Borrow` (`target` & `obs`) MUST enforce stratified sorts
+        //           so `BorrowTy`/`Pi`/substructural types cannot be smuggled into structures!
         // ------------------------------------------------------------------
         {
+            reg_rec(
+                &mut env,
+                "BoxType1",
+                &[Sort::Val(1, ResourceMode::UNRESTRICTED)],
+            );
             let smuggle_target = Term::borrow(
                 Term::borrow_ty(uniq_ty.clone()),
                 Term::UnitVal,
-                Term::RecordVal(vec![("t".into(), Term::Var(1))]),
+                rec_val("BoxType1", vec![Term::type_u(0)], vec![Term::Var(1)]),
             );
             assert!(
                 infer_closed(&env, &smuggle_target).is_err(),
-                "R7-S1-05a: Borrow target smuggling BorrowTy into RecordVal must be rejected"
+                "R7-S1-05a: Borrow target smuggling BorrowTy into BoxType1 must be rejected"
             );
             let smuggle_obs = Term::borrow(
                 Term::UnitVal,
                 Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty()),
-                Term::RecordVal(vec![("t".into(), Term::Var(0))]),
+                rec_val("BoxType1", vec![Term::type_u(0)], vec![Term::Var(0)]),
             );
             assert!(
                 infer_closed(&env, &smuggle_obs).is_err(),
-                "R7-S1-05b: Borrow obs smuggling Pi type into RecordVal must be rejected"
+                "R7-S1-05b: Borrow obs smuggling Pi type into BoxType1 must be rejected"
             );
         }
 
@@ -4735,15 +4866,16 @@ mod tests {
         //           `ArrayTy`/existential `Var` containing `Pi`!
         // ------------------------------------------------------------------
         {
-            let s1 = Term::RecordTy(vec![(
-                "p".into(),
-                Term::sigma(Usage::Many, eq_tt.clone(), prop_fn_ty.clone()),
-            )]);
-            let s2 = Term::RecordTy(vec![("p".into(), Term::lazy_ty(prop_fn_ty.clone()))]);
-            let s3 = Term::RecordTy(vec![(
-                "p".into(),
-                Term::array_ty(Term::u64_val(1), prop_fn_ty),
-            )]);
+            reg_rec(&mut env, "PropBox1", &[Sort::Prop]);
+            let s1 = rec_ty(
+                "PropBox1",
+                vec![Term::sigma(Usage::Many, eq_tt.clone(), prop_fn_ty.clone())],
+            );
+            let s2 = rec_ty("PropBox1", vec![Term::lazy_ty(prop_fn_ty.clone())]);
+            let s3 = rec_ty(
+                "PropBox1",
+                vec![Term::array_ty(Term::u64_val(1), prop_fn_ty)],
+            );
             let s4 = Term::sigma(Usage::Zero, Term::prop(), Term::Var(0));
             for (lbl, bad) in [("Sigma", s1), ("LazyTy", s2), ("ArrayTy", s3), ("Var", s4)] {
                 assert!(
@@ -4845,31 +4977,41 @@ mod tests {
         //           Prop-containing containers + Term::Borrow / Sigma(Zero, ...)
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
-            // (a) Eq(BorrowTy(BoolTy), Var(0), Var(0)) hidden in RecordVal inside Borrow.obs
+            let mut env = Env::new();
+            reg_rec(&mut env, "Box0", &[Sort::TYPE0]);
+            // (a) Eq(BorrowTy(BoolTy), Var(0), Var(0)) hidden in Box0 inside Borrow.obs
             let t_a = Term::borrow(
                 Term::BoolVal(true),
-                Term::RecordVal(vec![(
-                    "p".into(),
-                    Term::eq(Term::borrow_ty(Term::BoolTy), Term::Var(0), Term::Var(0)),
-                )]),
-                Term::proj(Term::Var(0), "p"),
+                rec_val(
+                    "Box0",
+                    vec![Term::prop()],
+                    vec![Term::eq(
+                        Term::borrow_ty(Term::BoolTy),
+                        Term::Var(0),
+                        Term::Var(0),
+                    )],
+                ),
+                rec_proj(Term::Var(0), 1, 0, Term::prop()),
             );
             assert!(
                 infer_closed(&env, &t_a).is_err(),
-                "R8-S1-01a: Eq(BorrowTy(BoolTy), Var(0), Var(0)) in RecordVal inside Borrow must be rejected"
+                "R8-S1-01a: Eq(BorrowTy(BoolTy), Var(0), Var(0)) in Box0 inside Borrow must be rejected"
             );
 
-            // (b) Direct BorrowTy(Eq(BoolTy, true, true)) smuggled via RecordVal out of Borrow
+            // (b) Direct BorrowTy(Eq(BoolTy, true, true)) smuggled via Box0 out of Borrow
             let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
             let t_b = Term::borrow(
                 Term::UnitVal,
-                Term::RecordVal(vec![("p".into(), Term::borrow_ty(eq_tt.clone()))]),
-                Term::proj(Term::Var(0), "p"),
+                rec_val(
+                    "Box0",
+                    vec![Term::prop()],
+                    vec![Term::borrow_ty(eq_tt.clone())],
+                ),
+                rec_proj(Term::Var(0), 1, 0, Term::prop()),
             );
             assert!(
                 infer_closed(&env, &t_b).is_err(),
-                "R8-S1-01b: BorrowTy(eq_tt) smuggled via RecordVal out of Borrow must be rejected"
+                "R8-S1-01b: BorrowTy(eq_tt) smuggled via Box0 out of Borrow must be rejected"
             );
 
             // (c) BorrowTy inside Sigma(Zero, ...) passing check_type_level_term
@@ -5002,6 +5144,11 @@ mod tests {
                 name: "Uniq".into(),
                 args: vec![],
             };
+            reg_rec(
+                &mut env,
+                "BoxType1",
+                &[Sort::Val(1, ResourceMode::UNRESTRICTED)],
+            );
             let term = Term::Match {
                 scrutinee: Box::new(Term::Ctor {
                     data_name: "LinBox".into(),
@@ -5009,11 +5156,11 @@ mod tests {
                     type_args: vec![],
                     fields: vec![uniq_ty],
                 }),
-                ret_ty: Box::new(Term::RecordTy(vec![("t".into(), Term::type_u(0))])),
+                ret_ty: Box::new(rec_ty("BoxType1", vec![Term::type_u(0)])),
                 arms: vec![MatchArm {
                     ctor_idx: 0,
                     field_count: 1,
-                    body: Term::RecordVal(vec![("t".into(), Term::Var(0))]),
+                    body: rec_val("BoxType1", vec![Term::type_u(0)], vec![Term::Var(0)]),
                 }],
             };
             assert!(
@@ -5166,17 +5313,26 @@ mod tests {
                 infer_closed(&env, &bad_rec).is_err(),
                 "R9-S1-02a: standalone Rec returning BorrowTy in Prop must be rejected"
             );
+            reg_rec(&mut env, "Box0", &[Sort::TYPE0]);
             let sr_term = Term::let_in(
                 Usage::Many,
                 Term::arrow(Usage::Many, nat_ty, Term::prop()),
                 bad_rec,
-                Term::RecordVal(vec![("p".into(), Term::app(Term::Var(0), z_ctor))]),
+                rec_val(
+                    "Box0",
+                    vec![Term::prop()],
+                    vec![Term::app(Term::Var(0), z_ctor)],
+                ),
             );
             assert!(
                 infer_closed(&env, &sr_term).is_err(),
                 "R9-S1-02b: Let-bound Nat -> Prop Rec smuggling BorrowTy must be rejected"
             );
-            let escape = Term::borrow(Term::UnitVal, sr_term, Term::proj(Term::Var(0), "p"));
+            let escape = Term::borrow(
+                Term::UnitVal,
+                sr_term,
+                rec_proj(Term::Var(0), 1, 0, Term::prop()),
+            );
             assert!(
                 infer_closed(&env, &escape).is_err(),
                 "R9-S1-02c: Borrow escape via Nat -> Prop Rec must be rejected"
@@ -5199,19 +5355,19 @@ mod tests {
                 ResourceMode::LINEAR,
             )
             .unwrap();
+            let mut dag_sorts = vec![Sort::Prop];
+            dag_sorts.extend(std::iter::repeat_n(Sort::Val(0, ResourceMode::LINEAR), 10));
+            reg_rec(&mut env, "DagRec11", &dag_sorts);
             for i in (0..10).rev() {
                 let next = Term::DataTy {
                     name: format!("D{}", i + 1),
                     args: vec![],
                 };
-                let mut fields = vec![(
-                    "p".into(),
-                    Term::eq(Term::type_u(0), Term::Var(0), Term::Var(0)),
-                )];
-                for k in 0..10 {
-                    fields.push((format!("f{k}"), next.clone()));
+                let mut args = vec![Term::eq(Term::UnitTy, Term::Var(0), Term::Var(0))];
+                for _ in 0..10 {
+                    args.push(next.clone());
                 }
-                let sig = Term::sigma(Usage::Zero, Term::type_u(0), Term::RecordTy(fields));
+                let sig = Term::sigma(Usage::Zero, Term::UnitTy, rec_ty("DagRec11", args));
                 env.register_inductive_with_mode(
                     format!("D{i}"),
                     vec![],
@@ -5304,7 +5460,8 @@ mod tests {
         // `Eq`/`IsFlat` (with `bor = true`), and `Sigma(Zero, ...)`.
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
+            let mut env = Env::new();
+            reg_rec(&mut env, "PropBox1", &[Sort::Prop]);
             let prop_pi = Term::pi(Usage::Many, Term::prop(), Term::Var(0));
             let fn_ty = Term::arrow(Usage::Many, Term::UnitTy, Term::UnitTy);
             let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
@@ -5325,7 +5482,7 @@ mod tests {
                     Usage::Zero,
                     Term::prop(),
                     ty_expr,
-                    Term::RecordTy(vec![("p".into(), Term::Var(0))]),
+                    rec_ty("PropBox1", vec![Term::Var(0)]),
                 );
                 let ty1 = infer_closed(&env, &t)
                     .unwrap_or_else(|e| panic!("R10-S1-01 ({name}): pre-whnf infer failed: {e}"));
@@ -5342,7 +5499,8 @@ mod tests {
         // skip `obs`/`cont`) and `TypeWalk::type_props` (benign `Borrow` preserves SR).
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
+            let mut env = Env::new();
+            reg_rec(&mut env, "Box0", &[Sort::TYPE0]);
             // (a) Borrow hiding `Unit -> Unit` in `cont` must be rejected BEFORE `whnf`:
             let t_fn = Term::borrow(
                 Term::UnitVal,
@@ -5353,7 +5511,7 @@ mod tests {
                 Usage::Zero,
                 Term::type_u(0),
                 t_fn,
-                Term::RecordTy(vec![("f".into(), Term::Var(0))]),
+                rec_ty("Box0", vec![Term::Var(0)]),
             );
             assert!(
                 infer_closed(&env, &bad).is_err(),
@@ -5437,19 +5595,22 @@ mod tests {
                     args: vec![Term::BytesVal(payload.clone())],
                 },
             );
-            let fields_unr: Vec<(String, Term)> = (0..2_000)
-                .map(|i| (format!("f{i}"), Term::slot("big_ty")))
-                .collect();
+            reg_rec(&mut env, "WideUnr", &[Sort::TYPE0; 200]);
+            reg_rec(
+                &mut env,
+                "WideLin",
+                &[Sort::Val(0, ResourceMode::LINEAR); 200],
+            );
             let t0 = std::time::Instant::now();
             assert_eq!(
-                infer_closed(&env, &Term::RecordTy(fields_unr)).unwrap(),
+                infer_closed(&env, &rec_ty("WideUnr", vec![Term::slot("big_ty"); 200])).unwrap(),
                 Term::type_u(0),
-                "R10-S1-04a: Val(0, UNR) RecordTy checks in O(1) without cloning 4 MiB payload"
+                "R10-S1-04a: Val(0, UNR) DataTy checks in O(1) without cloning 4 MiB payload"
             );
-            let fields_lin: Vec<(String, Term)> = (0..2_000)
-                .map(|i| (format!("f{i}"), Term::slot("big_ty_lin")))
-                .collect();
-            let res_a = infer_closed(&env, &Term::RecordTy(fields_lin));
+            let res_a = infer_closed(
+                &env,
+                &rec_ty("WideUnr", vec![Term::slot("big_ty_lin"); 200]),
+            );
             assert!(
                 matches!(res_a, Err(KernelError::ReductionFuelExhausted)),
                 "R10-S1-04a: metered WHNF on large DataTy args must abort cleanly, got {res_a:?}"
@@ -5592,7 +5753,8 @@ mod tests {
         // function escapes into `RecordVal`!
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
+            let mut env = Env::new();
+            reg_rec(&mut env, "PropBox1", &[Sort::Prop]);
             let sig_ty = Term::sigma(Usage::Zero, Term::type_u(0), Term::UnitTy);
             let t_ty = Term::let_pair(
                 Term::Var(1),
@@ -5606,8 +5768,8 @@ mod tests {
                     Term::prop(),
                     Term::lam(
                         Usage::One,
-                        t_ty,
-                        Term::RecordVal(vec![("f".into(), Term::Var(0))]),
+                        t_ty.clone(),
+                        rec_val("PropBox1", vec![t_ty.shift(1, 0)], vec![Term::Var(0)]),
                     ),
                 ),
             );
@@ -5722,7 +5884,8 @@ mod tests {
         // annotations inside `Eq`/`Let`/`If`/`Match`/`DataTy` after WHNF!
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
+            let mut env = Env::new();
+            reg_rec(&mut env, "PropBox1", &[Sort::Prop]);
             let val = Term::borrow(
                 Term::lam(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitVal),
                 Term::UnitVal,
@@ -5737,10 +5900,10 @@ mod tests {
                 Usage::Many,
                 Term::UnitTy,
                 val,
-                Term::RecordTy(vec![(
-                    "p".into(),
-                    Term::eq(Term::UnitTy, Term::Var(0), Term::UnitVal),
-                )]),
+                rec_ty(
+                    "PropBox1",
+                    vec![Term::eq(Term::UnitTy, Term::Var(0), Term::UnitVal)],
+                ),
             );
             let ty_pre = infer_closed(&env, &e).expect("R11-S1-03 pre-WHNF must pass");
             let red = whnf(&env, &e, 4096).unwrap();
@@ -5779,6 +5942,11 @@ mod tests {
 
             // Vector C (non-bottom sort triggering WHNF refinement on 4 MiB Borrow.target -> metered fuel!)
             let mut env2 = Env::new();
+            reg_rec(
+                &mut env2,
+                "Rec10Lin",
+                &[Sort::Val(0, ResourceMode::LINEAR); 10],
+            );
             let big_bor = Term::borrow(
                 Term::BytesVal(vec![0u8; 4 * 1024 * 1024]),
                 Term::UnitTy,
@@ -5789,15 +5957,9 @@ mod tests {
                 Term::val_sort(0, ResourceMode::LINEAR),
                 big_bor,
             );
-            let rec = Term::RecordTy(
-                (0..10)
-                    .map(|i| {
-                        (
-                            format!("f{i}"),
-                            Term::sigma(Usage::Many, Term::slot("big_bor_ty"), Term::UnitTy),
-                        )
-                    })
-                    .collect(),
+            let rec = rec_ty(
+                "Rec10Lin",
+                vec![Term::sigma(Usage::Many, Term::slot("big_bor_ty"), Term::UnitTy); 10],
             );
             assert!(
                 matches!(
@@ -5818,6 +5980,7 @@ mod tests {
                 .stack_size(2 * 1024 * 1024)
                 .spawn(|| {
                     let mut env = Env::new();
+                    reg_rec(&mut env, "Box0", &[Sort::TYPE0]);
                     let mut pi_tys = vec![Term::type_u(0)];
                     for k in 1..=28 {
                         pi_tys.push(Term::pi(Usage::Many, Term::UnitTy, pi_tys[k - 1].clone()));
@@ -5849,7 +6012,7 @@ mod tests {
                         env.insert_transparent(
                             GlobalKey::slot(format!("C_{j}_0")),
                             Term::type_u(0),
-                            Term::RecordTy(vec![("a".into(), Term::slot(format!("L_{j}_28")))]),
+                            rec_ty("Box0", vec![Term::slot(format!("L_{j}_28"))]),
                         );
                         for (k, pty) in pi_tys.iter().enumerate().skip(1) {
                             env.insert_transparent(
@@ -5976,29 +6139,7 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
-            // (a) `Term::Proj` on `&{x: T}` with polymorphic `T`:
-            let f_proj = Term::lam(
-                Usage::Zero,
-                Term::type_u(0),
-                Term::lam(
-                    Usage::Many,
-                    Term::borrow_ty(Term::RecordTy(vec![("x".into(), Term::Var(0))])),
-                    Term::app(
-                        Term::lam(Usage::Many, Term::borrow_ty(Term::Var(1)), Term::UnitVal),
-                        Term::proj(Term::Var(0), "x"),
-                    ),
-                ),
-            );
-            let e_proj = Term::app(f_proj, Term::u64_ty());
-            if let Ok(ty_pre) = infer_closed(&env, &e_proj) {
-                let red = whnf(&env, &e_proj, 4096).unwrap();
-                let ty_post = infer_closed(&env, &red).expect(
-                    "R12-S1-01a: if Proj on &{x: T} checks pre-WHNF, post-WHNF MUST also check (Subject Reduction)",
-                );
-                assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
-            }
-
-            // (b) `Term::Match` on `&Box(T)` with polymorphic `T`:
+            // (a) `Term::Match` on `&Box(T)` with polymorphic `T`:
             env.register_inductive(
                 "Box",
                 vec![(Usage::Zero, Term::type_u(0))],
@@ -6008,6 +6149,28 @@ mod tests {
                 }],
             )
             .unwrap();
+            let f_proj = Term::lam(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::borrow_ty(rec_ty("Box", vec![Term::Var(0)])),
+                    Term::app(
+                        Term::lam(Usage::Many, Term::borrow_ty(Term::Var(1)), Term::UnitVal),
+                        rec_proj(Term::Var(0), 1, 0, Term::borrow_ty(Term::Var(1))),
+                    ),
+                ),
+            );
+            let e_proj = Term::app(f_proj, Term::u64_ty());
+            if let Ok(ty_pre) = infer_closed(&env, &e_proj) {
+                let red = whnf(&env, &e_proj, 4096).unwrap();
+                let ty_post = infer_closed(&env, &red).expect(
+                    "R12-S1-01a: if Match-proj on &Box(T) checks pre-WHNF, post-WHNF MUST also check (Subject Reduction)",
+                );
+                assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+            }
+
+            // (b) `Term::Match` on `&Box(T)` with polymorphic `T`:
             let f_match = Term::lam(
                 Usage::Zero,
                 Term::type_u(0),
@@ -6049,20 +6212,21 @@ mod tests {
                 GlobalKey::slot("Cursor"),
                 Term::val_sort(0, ResourceMode::LINEAR),
             );
+            reg_rec(&mut env, "BoxLin", &[Sort::Val(0, ResourceMode::LINEAR)]);
             let ok_cur = Term::lam(
                 Usage::Many,
-                Term::borrow_ty(Term::RecordTy(vec![("c".into(), Term::slot("Cursor"))])),
+                Term::borrow_ty(rec_ty("BoxLin", vec![Term::slot("Cursor")])),
                 Term::app(
                     Term::lam(
                         Usage::Many,
                         Term::borrow_ty(Term::slot("Cursor")),
                         Term::UnitVal,
                     ),
-                    Term::proj(Term::Var(0), "c"),
+                    rec_proj(Term::Var(0), 1, 0, Term::borrow_ty(Term::slot("Cursor"))),
                 ),
             );
             infer_closed(&env, &ok_cur).expect(
-                "R12-S1-01c: projecting concrete opaque Cursor from &Record yields &Cursor",
+                "R12-S1-01c: projecting concrete opaque Cursor from &BoxLin yields &Cursor",
             );
         }
 
@@ -6207,7 +6371,13 @@ mod tests {
         // subterms in `Proj`/`RecordVal`/`App.fun`!
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
+            let mut env = Env::new();
+            reg_rec(&mut env, "Box0", &[Sort::TYPE0]);
+            reg_rec(
+                &mut env,
+                "PairUT",
+                &[Sort::TYPE0, Sort::Val(1, ResourceMode::UNRESTRICTED)],
+            );
             let bor_fn_ty = Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitTy);
             let g = Term::borrow(
                 Term::UnitVal,
@@ -6225,25 +6395,29 @@ mod tests {
                 Term::lam(
                     Usage::Many,
                     Term::BoolTy,
-                    Term::RecordTy(vec![(
-                        "a".into(),
-                        Term::proj(
+                    rec_ty(
+                        "Box0",
+                        vec![rec_proj(
                             Term::If {
                                 cond: Term::Var(0).into(),
-                                then_br: Term::RecordVal(vec![
-                                    ("v".into(), Term::Var(1)),
-                                    ("t".into(), Term::UnitTy),
-                                ])
+                                then_br: rec_val(
+                                    "PairUT",
+                                    vec![Term::UnitTy, Term::type_u(0)],
+                                    vec![Term::Var(1), Term::UnitTy],
+                                )
                                 .into(),
-                                else_br: Term::RecordVal(vec![
-                                    ("v".into(), Term::UnitVal),
-                                    ("t".into(), Term::UnitTy),
-                                ])
+                                else_br: rec_val(
+                                    "PairUT",
+                                    vec![Term::UnitTy, Term::type_u(0)],
+                                    vec![Term::UnitVal, Term::UnitTy],
+                                )
                                 .into(),
                             },
-                            "t",
-                        ),
-                    )]),
+                            2,
+                            1,
+                            Term::type_u(0),
+                        )],
+                    ),
                 ),
             );
             let ty_pre = infer_closed(&env, &e).expect("R12-S1-03 pre-WHNF must pass");
@@ -6262,7 +6436,12 @@ mod tests {
         // `def_eq` for `Term::Sigma` and `Term::Borrow` (closed-term SR)!
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
+            let mut env = Env::new();
+            reg_rec(
+                &mut env,
+                "Box1",
+                &[Sort::Val(1, ResourceMode::UNRESTRICTED)],
+            );
             // (1a) `Sigma(0, Type 0, (λ~_:Type 0. Unit) Var(0))` vs `Sigma(0, Type 0, Unit)`
             let t1 = Term::sigma(
                 Usage::Zero,
@@ -6279,11 +6458,17 @@ mod tests {
                 is_copyable_type(&env, &t2),
                 "R13-S1-01a: def_eq Sigma types must agree on is_copyable_type"
             );
-            let r1 = Term::RecordTy(vec![("x".into(), t1.clone())]);
-            let r2_val = Term::RecordVal(vec![(
-                "x".into(),
-                Term::pair(Usage::Zero, Term::UnitTy, Term::UnitVal, t2.clone()),
-            )]);
+            let r1 = rec_ty("Box1", vec![t1.clone()]);
+            let r2_val = rec_val(
+                "Box1",
+                vec![t2.clone()],
+                vec![Term::pair(
+                    Usage::Zero,
+                    Term::UnitTy,
+                    Term::UnitVal,
+                    t2.clone(),
+                )],
+            );
             let e = Term::app(
                 Term::lam(
                     Usage::One,
@@ -6292,7 +6477,7 @@ mod tests {
                         Term::Var(0),
                         Term::app(
                             Term::lam(Usage::Many, Term::borrow_ty(t1.clone()), Term::UnitVal),
-                            Term::proj(Term::Var(0), "x"),
+                            rec_proj(Term::Var(0), 1, 0, Term::borrow_ty(t1.clone())),
                         ),
                         Term::Var(1),
                     ),
@@ -6371,12 +6556,14 @@ mod tests {
         // `RecordTy([("p", Prop)])` AND opaque `Global("X") : Type(0)`!
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
-            let p_ty = Term::RecordTy(vec![("p".into(), Term::prop())]);
-            let p_val = Term::RecordVal(vec![(
-                "p".into(),
-                Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal),
-            )]);
+            let mut env = Env::new();
+            reg_rec(&mut env, "Box0", &[Sort::TYPE0]);
+            let p_ty = rec_ty("Box0", vec![Term::prop()]);
+            let p_val = rec_val(
+                "Box0",
+                vec![Term::prop()],
+                vec![Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal)],
+            );
             let bor_fn_ty = Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitTy);
             let g = Term::borrow(
                 Term::UnitVal,
@@ -6408,6 +6595,12 @@ mod tests {
 
             // (2b) Opaque `X : Type(0)` with `x0 : X` in RecordTy/Proj/If/RecordVal:
             let mut env_x = Env::new();
+            reg_rec(&mut env_x, "Box0", &[Sort::TYPE0]);
+            reg_rec(
+                &mut env_x,
+                "PairXT",
+                &[Sort::TYPE0, Sort::Val(1, ResourceMode::UNRESTRICTED)],
+            );
             env_x.insert_opaque(GlobalKey::slot("X"), Term::type_u(0));
             env_x.insert_opaque(GlobalKey::slot("x0"), Term::slot("X"));
             let x_ty = Term::slot("X");
@@ -6424,30 +6617,34 @@ mod tests {
             );
             let e_b = Term::let_in(
                 Usage::Zero,
-                x_ty,
+                x_ty.clone(),
                 val_x,
                 Term::lam(
                     Usage::Many,
                     Term::BoolTy,
-                    Term::RecordTy(vec![(
-                        "a".into(),
-                        Term::proj(
+                    rec_ty(
+                        "Box0",
+                        vec![rec_proj(
                             Term::If {
                                 cond: Term::Var(0).into(),
-                                then_br: Term::RecordVal(vec![
-                                    ("v".into(), Term::Var(1)),
-                                    ("t".into(), Term::UnitTy),
-                                ])
+                                then_br: rec_val(
+                                    "PairXT",
+                                    vec![x_ty.clone(), Term::type_u(0)],
+                                    vec![Term::Var(1), Term::UnitTy],
+                                )
                                 .into(),
-                                else_br: Term::RecordVal(vec![
-                                    ("v".into(), x0),
-                                    ("t".into(), Term::UnitTy),
-                                ])
+                                else_br: rec_val(
+                                    "PairXT",
+                                    vec![x_ty, Term::type_u(0)],
+                                    vec![x0, Term::UnitTy],
+                                )
                                 .into(),
                             },
-                            "t",
-                        ),
-                    )]),
+                            2,
+                            1,
+                            Term::type_u(0),
+                        )],
+                    ),
                 ),
             );
             if let Ok(ty_pre) = infer_closed(&env_x, &e_b) {
@@ -6487,6 +6684,7 @@ mod tests {
                 ResourceMode::UNRESTRICTED,
             )
             .unwrap();
+            reg_rec(&mut env, "Box0", &[Sort::TYPE0]);
             env.register_inductive_with_mode(
                 "LinWrap",
                 vec![(Usage::Zero, Term::type_u(0))],
@@ -6499,13 +6697,13 @@ mod tests {
                         name: "MkHas".into(),
                         fields: vec![(
                             Usage::Many,
-                            Term::RecordTy(vec![(
-                                "u".into(),
-                                Term::DataTy {
+                            rec_ty(
+                                "Box0",
+                                vec![Term::DataTy {
                                     name: "UnrPhantom".into(),
                                     args: vec![Term::Var(0)],
-                                },
-                            )]),
+                                }],
+                            ),
                         )],
                     },
                 ],
@@ -6641,13 +6839,14 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R14-S1-03 (HIGH): Type-directed Record-eta (and `Pi`-into-eta-record)
+        // R14-S1-03 (HIGH): Lean-style structure eta (and `Pi`-into-eta-structure)
         // MUST preserve `def_eq` transitivity, Subject Reduction, & Type Regularity!
         // ------------------------------------------------------------------
         {
-            let env = Env::new();
-            let r0 = Term::RecordTy(vec![]);
-            let r0_val = Term::RecordVal(vec![]);
+            let mut env = Env::new();
+            reg_rec(&mut env, "Rec0", &[]);
+            let r0 = rec_ty("Rec0", vec![]);
+            let r0_val = rec_val("Rec0", vec![], vec![]);
             let fn_ty = Term::arrow(Usage::Many, r0.clone(), Term::type_u(0));
 
             let e_reg = Term::lam(
@@ -6774,14 +6973,19 @@ mod tests {
                 ResourceMode::LINEAR,
             )
             .unwrap();
-            let rec_ty = Term::RecordTy(vec![("t".into(), Term::type_u(0))]);
-            let rec_a = Term::RecordVal(vec![("t".into(), Term::Var(0))]);
+            reg_rec(
+                &mut env,
+                "BoxType1",
+                &[Sort::Val(1, ResourceMode::UNRESTRICTED)],
+            );
+            let rec_ty_t = rec_ty("BoxType1", vec![Term::type_u(0)]);
+            let rec_a = rec_val("BoxType1", vec![Term::type_u(0)], vec![Term::Var(0)]);
             env.register_inductive_with_mode(
                 "LinRecSneak",
                 vec![(Usage::Zero, Term::type_u(0))],
                 vec![CtorDecl {
                     name: "MkS".into(),
-                    fields: vec![(Usage::Zero, Term::eq(rec_ty, rec_a.clone(), rec_a))],
+                    fields: vec![(Usage::Zero, Term::eq(rec_ty_t, rec_a.clone(), rec_a))],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6895,21 +7099,18 @@ mod tests {
             .is_err(),
             "Eq at Borrow(0) must be rejected"
         );
-        assert!(
-            infer_closed(
-                &env,
-                &Term::RecordTy(vec![("c".into(), Term::comp_sort(0))])
-            )
-            .is_err(),
-            "RecordTy storing Comp(0) must be rejected"
+        reg_rec(
+            &mut env,
+            "Box1",
+            &[Sort::Val(1, ResourceMode::UNRESTRICTED)],
         );
         assert!(
-            infer_closed(
-                &env,
-                &Term::RecordTy(vec![("b".into(), Term::borrow_sort(0))])
-            )
-            .is_err(),
-            "RecordTy storing Borrow(0) must be rejected"
+            infer_closed(&env, &rec_ty("Box1", vec![Term::comp_sort(0)])).is_err(),
+            "Box1 storing Comp(0) must be rejected"
+        );
+        assert!(
+            infer_closed(&env, &rec_ty("Box1", vec![Term::borrow_sort(0)])).is_err(),
+            "Box1 storing Borrow(0) must be rejected"
         );
 
         // 3. Sort lattice join on `If`: `LinTok` join `UniqBuf` == `Val(0, LINEAR_UNIQUE)`,

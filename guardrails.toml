@@ -58,8 +58,10 @@ max_doubling_ratio = 2.6
 #  Abelian normalization from `def_eq` (`-193` LOC in `check.rs`; `5,425` actual), then tightened
 #  to 4550 after Stratified Sorts (`Sort::{Prop, Val(u, ResourceMode), Comp(u), Borrow(u)}`) eliminated
 #  `TypeWalk`, `validate_nested_data_tys`, `check_type_level_term`, `type_has`, `type_props_scoped`,
-#  and `linear_type_params_mask` (`-1,009` LOC in `check.rs`; `4,524` actual).)
-kernel_max_loc = 4550
+#  and `linear_type_params_mask` (`-1,009` LOC in `check.rs`; `4,524` actual), then tightened to 4420
+#  after Record Desugaring deleted `Term::RecordTy`/`RecordVal`/`Proj` (and `Value::Record`) in favor
+#  of canonical single-constructor `DataTy`/`Ctor`/`Match` with Lean-style structure eta (`4,391` actual).)
+kernel_max_loc = 4420
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

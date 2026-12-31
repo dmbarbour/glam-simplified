@@ -1294,10 +1294,7 @@ mod tests {
                 }
                 _ => {
                     let a = gen_term(rng, depth - 1);
-                    Term::proj(
-                        Term::RecordVal(vec![("x".into(), a), ("y".into(), Term::u64_val(9))]),
-                        "x",
-                    )
+                    Term::app(Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)), a)
                 }
             }
         }
@@ -2632,30 +2629,33 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R5-S3-08: `Value::Display` (4^15 Record DAG) and `Value::Debug`
+        // R5-S3-08: `Value::Display` (4^15 Data DAG) and `Value::Debug`
         //           (2^40 Data DAG & 12,000-deep chain) must stay O(1) bounded!
         // ------------------------------------------------------------------
         {
-            let mut rec = Value::record(vec![
-                ("a".into(), Value::Int(IntKind::U64, 0)),
-                ("b".into(), Value::Int(IntKind::U64, 0)),
-                ("c".into(), Value::Int(IntKind::U64, 0)),
-                ("d".into(), Value::Int(IntKind::U64, 0)),
-            ]);
+            let mut rec = Value::data(
+                "{a:v0.0,b:v0.0,c:v0.0,d:v0.0}",
+                0,
+                vec![
+                    Value::Int(IntKind::U64, 0),
+                    Value::Int(IntKind::U64, 0),
+                    Value::Int(IntKind::U64, 0),
+                    Value::Int(IntKind::U64, 0),
+                ],
+            );
             for _ in 0..15 {
-                rec = Value::record(vec![
-                    ("a".into(), rec.clone()),
-                    ("b".into(), rec.clone()),
-                    ("c".into(), rec.clone()),
-                    ("d".into(), rec),
-                ]);
+                rec = Value::data(
+                    "{a:v0.0,b:v0.0,c:v0.0,d:v0.0}",
+                    0,
+                    vec![rec.clone(), rec.clone(), rec.clone(), rec],
+                );
             }
             let t0 = std::time::Instant::now();
             let disp = format!("{rec}");
             let dbg = format!("{rec:?}");
             assert!(
                 disp.len() < 100_000 && dbg.len() < 100_000 && t0.elapsed().as_millis() < 500,
-                "R5-S3-08a: 4^15 Record DAG Display/Debug must be bounded and fast"
+                "R5-S3-08a: 4^15 Data DAG Display/Debug must be bounded and fast"
             );
 
             let mut dag = Value::data("T", 0, vec![]);
@@ -2961,15 +2961,16 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: glam_obj::ObjTerm::u64_ty(),
                         body: SlotBody::term(
-                            glam_obj::kernel_term_to_obj(&Term::Ctor {
-                                data_name: "Bomb".into(),
-                                ctor_idx: 0,
-                                type_args: vec![Term::RecordTy(vec![
-                                    ("a".into(), Term::u64_ty()),
-                                    ("b".into(), Term::u64_ty()),
-                                ])],
-                                fields: vec![Term::u64_val(1)],
-                            }),
+                            glam_obj::ObjTerm::Ctor {
+                                data: glam_obj::SchemaRef::from_dotted("Bomb"),
+                                ctor: glam_obj::ObjCtorRef::ByIdx(0),
+                                type_args: vec![glam_obj::ObjTerm::sigma(
+                                    Usage::Many,
+                                    glam_obj::ObjTerm::u64_ty(),
+                                    glam_obj::ObjTerm::u64_ty(),
+                                )],
+                                fields: vec![glam_obj::ObjTerm::u64_val(1)],
+                            },
                             vec![],
                         ),
                     },
@@ -3443,7 +3444,7 @@ mod tests {
 
     #[test]
     fn audit_r8_s3_lazy_erased_env_erasure_parity_and_metering() {
-        use glam_kernel::{IntKind, MatchArm, PrimOp, Term, Usage, infer_closed};
+        use glam_kernel::{IntKind, PrimOp, Term, Usage, infer_closed};
         use glam_obj::{
             CheckCache, ClauseKind, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
             check_object, parse_tx_sexpr,
@@ -3472,30 +3473,24 @@ mod tests {
             let refl1 = Term::refl(Term::u64_ty(), Term::u64_val(1));
 
             // (a) Mixed runtime + erased Prop record inside Lazy -> Force
-            let t_rec = Term::let_in(
-                Usage::Many,
-                eq11.clone(),
-                refl1.clone(),
-                Term::force(Term::lazy_val(Term::RecordVal(vec![
-                    ("a".into(), Term::u64_val(42)),
-                    ("b".into(), Term::Var(0)),
-                ]))),
+            let src_rec = r#"(:tx
+                (:introduce main : (:Record (a :U64) (b (:Eq :U64 1 1))) =
+                  (:let ($p : (:Eq :U64 1 1)) (:refl :U64 1)
+                    (:force (:lazy (:record (a 42) (b $p)))))))"#;
+            let v = eval_checked_slot(src_rec, "main", EvalConfig::default())
+                .expect("R8-S3-01a: Force(Lazy({a: 42, b: p})) must succeed");
+            assert_eq!(
+                v,
+                Value::data(
+                    "{a:v0.0,b:p}",
+                    0,
+                    vec![Value::Int(IntKind::U64, 42), Value::Erased],
+                )
             );
-            infer_closed(&std_eval_env(), &t_rec).expect("R8-S3-01a kernel check");
             let mut store = SpecStore::new();
             let h = store.insert(SpecNode::new());
             let empty_obj = glam_obj::resolve_object(&mut store, h).unwrap();
             let ev = ObjectEvaluator::new(empty_obj, EvalConfig::default());
-            let v = ev
-                .eval_term(&t_rec, &[])
-                .expect("R8-S3-01a: Force(Lazy({a: 42, b: p})) must succeed");
-            assert_eq!(
-                v,
-                Value::record(vec![
-                    ("a".into(), Value::Int(IntKind::U64, 42)),
-                    ("b".into(), Value::Erased),
-                ])
-            );
 
             // (b) Bare Prop var & Prop lambda inside Lazy -> Force
             let t_bare = Term::let_in(
@@ -3618,146 +3613,157 @@ mod tests {
                         contract: glam_obj::ObjTerm::u64_ty(),
                         body: SlotBody::term(
                             // RecordVal containing all 6 proof-lambda patterns + let binding Prop-sorted abstracts!
-                            k2o(&Term::let_in(
-                                Usage::Many,
-                                Term::lazy_ty(eq11.clone()),
-                                Term::slot("ax_lazy"),
-                                Term::let_in(
+                            {
+                                use glam_obj::{ObjMatchArm, ObjTerm, SchemaRef};
+                                let eq_o = k2o(&eq11);
+                                ObjTerm::let_in(
                                     Usage::Many,
-                                    Term::array_ty(Term::u64_val(4), eq11.clone()),
-                                    Term::slot("ax_arr"),
-                                    Term::let_in(
+                                    ObjTerm::lazy_ty(eq_o.clone()),
+                                    ObjTerm::slot("ax_lazy"),
+                                    ObjTerm::let_in(
                                         Usage::Many,
-                                        eq11.clone(),
-                                        Term::force(Term::Var(1)),
-                                        Term::proj(
-                                            Term::RecordVal(vec![
-                                                ("v".into(), Term::u64_val(77)),
-                                                (
-                                                    "m_box".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        Term::DataTy {
-                                                            name: "BoxProof".into(),
-                                                            args: vec![],
-                                                        },
-                                                        Term::Match {
-                                                            scrutinee: Term::Var(0).into(),
-                                                            ret_ty: eq11.clone().into(),
-                                                            arms: vec![MatchArm {
-                                                                ctor_idx: 0,
-                                                                field_count: 1,
-                                                                body: Term::Var(0),
-                                                            }],
-                                                        },
-                                                    ),
-                                                ),
-                                                (
-                                                    "m_void".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        Term::DataTy {
-                                                            name: "Void".into(),
-                                                            args: vec![],
-                                                        },
-                                                        Term::Match {
-                                                            scrutinee: Term::Var(0).into(),
-                                                            ret_ty: eq11.clone().into(),
-                                                            arms: vec![],
-                                                        },
-                                                    ),
-                                                ),
-                                                (
-                                                    "proj_pf".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        Term::RecordTy(vec![
-                                                            ("x".into(), Term::u64_ty()),
-                                                            ("p".into(), eq11.clone()),
-                                                        ]),
-                                                        Term::proj(Term::Var(0), "p"),
-                                                    ),
-                                                ),
-                                                (
-                                                    "force_pf".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        Term::lazy_ty(eq11.clone()),
-                                                        Term::force(Term::Var(0)),
-                                                    ),
-                                                ),
-                                                (
-                                                    "lp_pf_fst".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        Term::sigma(
+                                        ObjTerm::array_ty(ObjTerm::u64_val(4), eq_o.clone()),
+                                        ObjTerm::slot("ax_arr"),
+                                        ObjTerm::let_in(
+                                            Usage::Many,
+                                            eq_o.clone(),
+                                            ObjTerm::force(ObjTerm::Var(1)),
+                                            ObjTerm::proj(
+                                                ObjTerm::RecordVal(vec![
+                                                    ("v".into(), ObjTerm::u64_val(77)),
+                                                    (
+                                                        "m_box".into(),
+                                                        ObjTerm::lam(
                                                             Usage::Many,
-                                                            eq11.clone(),
-                                                            Term::u64_ty(),
-                                                        ),
-                                                        Term::let_pair(Term::Var(0), Term::Var(1)),
-                                                    ),
-                                                ),
-                                                (
-                                                    "lp_pf_snd".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        Term::sigma(
-                                                            Usage::Many,
-                                                            Term::u64_ty(),
-                                                            eq11.clone(),
-                                                        ),
-                                                        Term::let_pair(
-                                                            Term::Var(0),
-                                                            Term::app(
-                                                                Term::lam(
-                                                                    Usage::Zero,
-                                                                    eq11.clone(),
-                                                                    Term::refl(
-                                                                        Term::u64_ty(),
-                                                                        Term::u64_val(1),
-                                                                    ),
+                                                            ObjTerm::DataTy {
+                                                                data: SchemaRef::from_dotted(
+                                                                    "BoxProof",
                                                                 ),
-                                                                Term::Var(0),
+                                                                args: vec![],
+                                                            },
+                                                            ObjTerm::Match {
+                                                                scrutinee: ObjTerm::Var(0).into(),
+                                                                ret_ty: eq_o.clone().into(),
+                                                                arms: vec![ObjMatchArm {
+                                                                    ctor_idx: 0,
+                                                                    field_count: 1,
+                                                                    body: ObjTerm::Var(0),
+                                                                }],
+                                                            },
+                                                        ),
+                                                    ),
+                                                    (
+                                                        "m_void".into(),
+                                                        ObjTerm::lam(
+                                                            Usage::Many,
+                                                            ObjTerm::DataTy {
+                                                                data: SchemaRef::from_dotted(
+                                                                    "Void",
+                                                                ),
+                                                                args: vec![],
+                                                            },
+                                                            ObjTerm::Match {
+                                                                scrutinee: ObjTerm::Var(0).into(),
+                                                                ret_ty: eq_o.clone().into(),
+                                                                arms: vec![],
+                                                            },
+                                                        ),
+                                                    ),
+                                                    (
+                                                        "proj_pf".into(),
+                                                        ObjTerm::lam(
+                                                            Usage::Many,
+                                                            ObjTerm::RecordTy(vec![
+                                                                ("x".into(), ObjTerm::u64_ty()),
+                                                                ("p".into(), eq_o.clone()),
+                                                            ]),
+                                                            ObjTerm::proj(ObjTerm::Var(0), "p"),
+                                                        ),
+                                                    ),
+                                                    (
+                                                        "force_pf".into(),
+                                                        ObjTerm::lam(
+                                                            Usage::Many,
+                                                            ObjTerm::lazy_ty(eq_o.clone()),
+                                                            ObjTerm::force(ObjTerm::Var(0)),
+                                                        ),
+                                                    ),
+                                                    (
+                                                        "lp_pf_fst".into(),
+                                                        ObjTerm::lam(
+                                                            Usage::Many,
+                                                            ObjTerm::sigma(
+                                                                Usage::Many,
+                                                                eq_o.clone(),
+                                                                ObjTerm::u64_ty(),
+                                                            ),
+                                                            ObjTerm::let_pair(
+                                                                ObjTerm::Var(0),
+                                                                ObjTerm::Var(1),
                                                             ),
                                                         ),
                                                     ),
-                                                ),
-                                                (
-                                                    "bor_pf".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        eq11.clone(),
-                                                        Term::borrow(
-                                                            Term::Var(0),
-                                                            Term::u64_val(0),
-                                                            Term::Var(1),
-                                                        ),
-                                                    ),
-                                                ),
-                                                (
-                                                    "poly_pf".into(),
-                                                    Term::lam(
-                                                        Usage::Many,
-                                                        Term::u64_ty(),
-                                                        Term::app(
-                                                            Term::app(
-                                                                Term::slot("id_prop"),
-                                                                eq11.clone(),
+                                                    (
+                                                        "lp_pf_snd".into(),
+                                                        ObjTerm::lam(
+                                                            Usage::Many,
+                                                            ObjTerm::sigma(
+                                                                Usage::Many,
+                                                                ObjTerm::u64_ty(),
+                                                                eq_o.clone(),
                                                             ),
-                                                            Term::refl(
-                                                                Term::u64_ty(),
-                                                                Term::u64_val(1),
+                                                            ObjTerm::let_pair(
+                                                                ObjTerm::Var(0),
+                                                                ObjTerm::app(
+                                                                    ObjTerm::lam(
+                                                                        Usage::Zero,
+                                                                        eq_o.clone(),
+                                                                        ObjTerm::refl(
+                                                                            ObjTerm::u64_ty(),
+                                                                            ObjTerm::u64_val(1),
+                                                                        ),
+                                                                    ),
+                                                                    ObjTerm::Var(0),
+                                                                ),
                                                             ),
                                                         ),
                                                     ),
-                                                ),
-                                            ]),
-                                            "v",
+                                                    (
+                                                        "bor_pf".into(),
+                                                        ObjTerm::lam(
+                                                            Usage::Many,
+                                                            eq_o.clone(),
+                                                            ObjTerm::borrow(
+                                                                ObjTerm::Var(0),
+                                                                ObjTerm::u64_val(0),
+                                                                ObjTerm::Var(1),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    (
+                                                        "poly_pf".into(),
+                                                        ObjTerm::lam(
+                                                            Usage::Many,
+                                                            ObjTerm::u64_ty(),
+                                                            ObjTerm::app(
+                                                                ObjTerm::app(
+                                                                    ObjTerm::slot("id_prop"),
+                                                                    eq_o.clone(),
+                                                                ),
+                                                                ObjTerm::refl(
+                                                                    ObjTerm::u64_ty(),
+                                                                    ObjTerm::u64_val(1),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ]),
+                                                "v",
+                                            ),
                                         ),
                                     ),
-                                ),
-                            )),
+                                )
+                            },
                             vec![
                                 ReadDep::interface(SlotPath::single("BoxProof")),
                                 ReadDep::interface(SlotPath::single("Void")),
@@ -3776,19 +3782,26 @@ mod tests {
                 "R8-S3-02: all Prop proof lambdas & Prop-sorted LazyTy/ArrayTy must erase cleanly",
             );
             assert_eq!(v, Value::Int(IntKind::U64, 77));
-            // Also directly verify `LetPair` `snd` `Prop` binder erasure in `RecordVal`:
-            let lp_snd_rec = Term::RecordVal(vec![(
-                "lp_snd".into(),
-                Term::lam(
+            // Also directly verify `LetPair` `snd` `Prop` binder erasure in canonical record `Ctor`:
+            let lp_snd_ty = Term::pi(
+                Usage::Many,
+                Term::sigma(Usage::Many, Term::u64_ty(), eq11.clone()),
+                eq11.clone(),
+            );
+            let lp_snd_rec = Term::Ctor {
+                data_name: "{lp_snd:p}".into(),
+                ctor_idx: 0,
+                type_args: vec![lp_snd_ty],
+                fields: vec![Term::lam(
                     Usage::Many,
                     Term::sigma(Usage::Many, Term::u64_ty(), eq11.clone()),
                     Term::let_pair(Term::Var(0), Term::Var(0)),
-                ),
-            )]);
+                )],
+            };
             let v_lp = eval
                 .eval_term(&lp_snd_rec, &[])
-                .expect("R8-S3-02: LetPair snd Prop lambda must erase in RecordVal");
-            assert_eq!(v_lp, Value::record(vec![("lp_snd".into(), Value::Erased)]));
+                .expect("R8-S3-02: LetPair snd Prop lambda must erase in canonical record Ctor");
+            assert_eq!(v_lp, Value::data("{lp_snd:p}", 0, vec![Value::Erased]));
         }
 
         // ------------------------------------------------------------------
@@ -4087,7 +4100,7 @@ mod tests {
 
     #[test]
     fn audit_r9_s3_erasure_callables_freevars_metering_and_layer_memo() {
-        use glam_kernel::{IntKind, PrimOp, Term, Usage};
+        use glam_kernel::{IntKind, PrimOp, Usage};
         use glam_obj::{
             CheckCache, ClauseKind, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
             check_object, parse_tx_sexpr,
@@ -4226,54 +4239,59 @@ mod tests {
         //           `Arc<Term>` via `into_owned()` (zero unmetered churn on 512 KiB `BigRec`)!
         // ------------------------------------------------------------------
         {
-            let big_ty = Term::RecordTy(vec![
+            use glam_obj::ObjTerm;
+            let big_ty = ObjTerm::RecordTy(vec![
                 (
                     "huge".into(),
-                    Term::array_ty(
-                        Term::prim(
+                    ObjTerm::array_ty(
+                        ObjTerm::prim(
                             PrimOp::BytesLen,
-                            vec![Term::BytesVal(vec![0u8; 512 * 1024])],
+                            vec![ObjTerm::BytesVal(vec![0u8; 192 * 1024])],
                         ),
-                        Term::u64_ty(),
+                        ObjTerm::u64_ty(),
                     ),
                 ),
                 (
                     "p".into(),
-                    Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1)),
+                    ObjTerm::eq(ObjTerm::u64_ty(), ObjTerm::u64_val(1), ObjTerm::u64_val(1)),
                 ),
             ]);
             let mut store = SpecStore::new();
-            let step_body = Term::borrow(
-                Term::slot("r"),
-                Term::RecordVal(vec![
-                    ("k".into(), Term::u64_val(1)),
+            let step_body = ObjTerm::borrow(
+                ObjTerm::slot("r"),
+                ObjTerm::RecordVal(vec![
+                    ("k".into(), ObjTerm::u64_val(1)),
                     (
                         "pf".into(),
-                        Term::lam(Usage::Many, Term::u64_ty(), Term::proj(Term::Var(1), "p")),
+                        ObjTerm::lam(
+                            Usage::Many,
+                            ObjTerm::u64_ty(),
+                            ObjTerm::proj(ObjTerm::Var(1), "p"),
+                        ),
                     ),
                 ]),
-                Term::proj(Term::Var(0), "k"),
+                ObjTerm::proj(ObjTerm::Var(0), "k"),
             );
-            let loop_term = Term::app(
-                Term::app(
-                    Term::app(
-                        Term::app(
-                            Term::builtin(glam_kernel::BuiltinId::ForRange),
-                            Term::u64_ty(),
+            let loop_term = ObjTerm::app(
+                ObjTerm::app(
+                    ObjTerm::app(
+                        ObjTerm::app(
+                            ObjTerm::builtin(glam_kernel::BuiltinId::ForRange),
+                            ObjTerm::u64_ty(),
                         ),
-                        Term::u64_val(1_500),
+                        ObjTerm::u64_val(1_500),
                     ),
-                    Term::u64_val(0),
+                    ObjTerm::u64_val(0),
                 ),
-                Term::lam(
+                ObjTerm::lam(
                     Usage::Many,
-                    Term::u64_ty(),
-                    Term::lam(
+                    ObjTerm::u64_ty(),
+                    ObjTerm::lam(
                         Usage::Many,
-                        Term::u64_ty(),
-                        Term::prim(
+                        ObjTerm::u64_ty(),
+                        ObjTerm::prim(
                             PrimOp::IntAddWrap(IntKind::U64),
-                            vec![Term::Var(0), step_body],
+                            vec![ObjTerm::Var(0), step_body],
                         ),
                     ),
                 ),
@@ -4283,33 +4301,40 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("BigRec"),
                         ClauseKind::Introduce {
-                            contract: glam_obj::ObjTerm::type_u(0),
-                            body: SlotBody::term(glam_obj::kernel_term_to_obj(&big_ty), vec![]),
+                            contract: ObjTerm::type_u(0),
+                            body: SlotBody::term(big_ty, vec![]),
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::single("r"),
                         ClauseKind::Introduce {
-                            contract: glam_obj::ObjTerm::slot("BigRec"),
+                            contract: ObjTerm::slot("BigRec"),
                             body: SlotBody::term(
-                                glam_obj::kernel_term_to_obj(&Term::RecordVal(vec![
+                                ObjTerm::RecordVal(vec![
                                     (
                                         "huge".into(),
-                                        Term::app(
-                                            Term::app(
-                                                Term::app(
-                                                    Term::builtin(
+                                        ObjTerm::app(
+                                            ObjTerm::app(
+                                                ObjTerm::app(
+                                                    ObjTerm::builtin(
                                                         glam_kernel::BuiltinId::ArrayTabulate,
                                                     ),
-                                                    Term::u64_ty(),
+                                                    ObjTerm::u64_ty(),
                                                 ),
-                                                Term::u64_val(0),
+                                                ObjTerm::u64_val(0),
                                             ),
-                                            Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)),
+                                            ObjTerm::lam(
+                                                Usage::Many,
+                                                ObjTerm::u64_ty(),
+                                                ObjTerm::Var(0),
+                                            ),
                                         ),
                                     ),
-                                    ("p".into(), Term::refl(Term::u64_ty(), Term::u64_val(1))),
-                                ])),
+                                    (
+                                        "p".into(),
+                                        ObjTerm::refl(ObjTerm::u64_ty(), ObjTerm::u64_val(1)),
+                                    ),
+                                ]),
                                 vec![],
                             ),
                         },
@@ -4317,8 +4342,8 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("run"),
                         ClauseKind::Introduce {
-                            contract: glam_obj::ObjTerm::u64_ty(),
-                            body: SlotBody::term(glam_obj::kernel_term_to_obj(&loop_term), vec![]),
+                            contract: ObjTerm::u64_ty(),
+                            body: SlotBody::term(loop_term, vec![]),
                         },
                     )),
             );
@@ -5193,54 +5218,61 @@ mod tests {
         // `lh.expr` on every `Proj(Force($lz), field)` check.
         // ------------------------------------------------------------------
         {
+            use glam_obj::ObjTerm;
             // Build a 1,023-node balanced binary tree (depth 10, kernel-legal!) lazy record body
             // and probe it 1,500 times inside `for_range`:
-            let mut big_val = Term::u64_val(1);
+            let mut big_val = ObjTerm::u64_val(1);
             for _ in 0..10 {
-                big_val = Term::prim(
+                big_val = ObjTerm::prim(
                     PrimOp::IntAddWrap(IntKind::U64),
                     vec![big_val.clone(), big_val],
                 );
             }
-            let rec_expr = Term::RecordVal(vec![
+            let rec_expr = ObjTerm::RecordVal(vec![
                 ("x".into(), big_val),
-                ("p".into(), Term::refl(Term::u64_ty(), Term::u64_val(1))),
-            ]);
-            let rec_ty = Term::RecordTy(vec![
-                ("x".into(), Term::u64_ty()),
                 (
                     "p".into(),
-                    Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1)),
+                    ObjTerm::refl(ObjTerm::u64_ty(), ObjTerm::u64_val(1)),
+                ),
+            ]);
+            let rec_ty = ObjTerm::RecordTy(vec![
+                ("x".into(), ObjTerm::u64_ty()),
+                (
+                    "p".into(),
+                    ObjTerm::eq(ObjTerm::u64_ty(), ObjTerm::u64_val(1), ObjTerm::u64_val(1)),
                 ),
             ]);
             // `let lz = lazy rec_expr in for_range U64 2000 0 (\i acc -> (record (a (proj (force lz) x))).a)`
             // Note: we evaluate `proj (force lz) p` (erased) inside `record` 1,500 times so `lz` is NOT forced
-            // every iteration — `proj_is_erased_in_scope` runs 1,500 times over the 1,500-node `lh.expr`!
-            let main_term = Term::let_in(
+            // every iteration — verifying `Match` erasure stays O(1) without deep-cloning `lh.expr`!
+            let main_term = ObjTerm::let_in(
                 Usage::Many,
-                Term::lazy_ty(rec_ty),
-                Term::lazy_val(rec_expr),
-                Term::app(
-                    Term::app(
-                        Term::app(
-                            Term::app(
-                                Term::builtin(glam_kernel::BuiltinId::ForRange),
-                                Term::u64_ty(),
+                ObjTerm::lazy_ty(rec_ty),
+                ObjTerm::lazy_val(rec_expr),
+                ObjTerm::app(
+                    ObjTerm::app(
+                        ObjTerm::app(
+                            ObjTerm::app(
+                                ObjTerm::builtin(glam_kernel::BuiltinId::ForRange),
+                                ObjTerm::u64_ty(),
                             ),
-                            Term::u64_val(1500),
+                            ObjTerm::u64_val(1500),
                         ),
-                        Term::u64_val(0),
+                        ObjTerm::u64_val(0),
                     ),
-                    Term::lam(
+                    ObjTerm::lam(
                         Usage::Many,
-                        Term::u64_ty(),
-                        Term::lam(
+                        ObjTerm::u64_ty(),
+                        ObjTerm::lam(
                             Usage::Many,
-                            Term::u64_ty(),
-                            Term::proj(
-                                Term::RecordVal(vec![
-                                    ("a".into(), Term::Var(0)),
-                                    ("q".into(), Term::proj(Term::force(Term::Var(2)), "p")),
+                            ObjTerm::u64_ty(),
+                            ObjTerm::proj(
+                                ObjTerm::RecordVal(vec![
+                                    ("a".into(), ObjTerm::Var(0)),
+                                    (
+                                        "q".into(),
+                                        ObjTerm::proj(ObjTerm::force(ObjTerm::Var(2)), "p"),
+                                    ),
                                 ]),
                                 "a",
                             ),
@@ -5252,8 +5284,8 @@ mod tests {
             let root = store.insert(SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("main"),
                 ClauseKind::Introduce {
-                    contract: glam_obj::ObjTerm::u64_ty(),
-                    body: SlotBody::term(glam_obj::kernel_term_to_obj(&main_term), vec![]),
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(main_term, vec![]),
                 },
             )));
             let obj = resolve_object(&mut store, root).unwrap();

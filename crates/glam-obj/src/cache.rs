@@ -151,18 +151,25 @@ fn check_resolved(
     let mut data_digest_h = FactHash::hasher();
     let mut has_data = false;
 
-    // Populate `schema_env` with all transparent type aliases and opaque slot contracts
-    // BEFORE registering inductives so aliases unfold during positivity/first-order/mode checks
-    // (AUD-033), while keeping `env_with_data` strictly free of non-dep slot decls.
+    // Populate `schema_env` with all transparent type aliases, opaque slot contracts,
+    // and canonical synthetic record inductives BEFORE registering user inductives so aliases
+    // and records unfold during positivity/first-order/mode checks (AUD-033), while keeping
+    // `env_with_data` strictly free of non-dep slot decls.
     for (path, slot) in &obj.slots {
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
+                crate::infer::register_used_synthetic_records(&mut schema_env, contract);
                 // Always override shadowed `base_env` decls with this object's slot (`R3-S2-01`).
                 schema_env.insert_opaque(GlobalKey::slot(path.env_symbol()), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
             } => {
+                crate::infer::register_used_synthetic_records(&mut schema_env, contract);
+                for l in layers {
+                    crate::infer::register_used_synthetic_records(&mut schema_env, &l.contract);
+                    crate::infer::register_used_synthetic_records(&mut schema_env, &l.term);
+                }
                 let name = path.env_symbol();
                 if crate::infer::is_type_alias_contract(contract) {
                     schema_env.insert_transparent(
@@ -174,7 +181,21 @@ fn check_resolved(
                     schema_env.insert_opaque(GlobalKey::slot(name), contract.clone());
                 }
             }
-            _ => {}
+            ResolvedSlot::DataDecl { params, ctors, .. } => {
+                for (_, pty) in params {
+                    crate::infer::register_used_synthetic_records(&mut schema_env, pty);
+                }
+                for c in ctors {
+                    for (_, fty) in &c.fields {
+                        crate::infer::register_used_synthetic_records(&mut schema_env, fty);
+                    }
+                }
+            }
+            ResolvedSlot::StructDecl { fields, .. } => {
+                for (_, fty) in fields {
+                    crate::infer::register_used_synthetic_records(&mut schema_env, fty);
+                }
+            }
         }
     }
 
@@ -1045,8 +1066,7 @@ fn verify_match_opacity_with_locals(
         | Term::LazyTy(c)
         | Term::BorrowTy(c)
         | Term::IsFlat(c)
-        | Term::FlatProof(c)
-        | Term::Proj { expr: c, .. } = term
+        | Term::FlatProof(c) = term
         {
             term = c;
         }
