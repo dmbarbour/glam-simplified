@@ -6,12 +6,64 @@
 //! pairs merge cleanly.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use glam_hash::SpecHash;
 
 use crate::ObjError;
 use crate::path::EdgeMap;
 use crate::spec::{ParentEdge, SpecStore};
+
+/// Persistent linked MRO node enabling strict `O(1)` time & space single-parent inheritance
+/// chains without quadratic `Vec` cloning (`R9-S2-04`).
+struct MroCons {
+    head: MappedSpec,
+    tail: Option<Rc<MroCons>>,
+    len: usize,
+}
+
+impl MroCons {
+    fn to_vec(&self) -> Vec<MappedSpec> {
+        let mut out = Vec::with_capacity(self.len);
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            out.push(node.head.clone());
+            cur = node.tail.as_deref();
+        }
+        out
+    }
+
+    fn from_head_and_slice(head: MappedSpec, rest: Vec<MappedSpec>) -> Rc<Self> {
+        let mut tail: Option<Rc<Self>> = None;
+        let mut len = 0usize;
+        for item in rest.into_iter().rev() {
+            len += 1;
+            tail = Some(Rc::new(Self {
+                head: item,
+                tail,
+                len,
+            }));
+        }
+        Rc::new(Self {
+            head,
+            tail,
+            len: len + 1,
+        })
+    }
+}
+
+impl Drop for MroCons {
+    fn drop(&mut self) {
+        let mut cur = self.tail.take();
+        while let Some(rc) = cur {
+            if let Ok(mut inner) = Rc::try_unwrap(rc) {
+                cur = inner.tail.take();
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 /// One node in a linearized inheritance chain: an immutable spec together with
 /// the composed `EdgeMap` mapping its local slot definitions and references into
@@ -51,7 +103,7 @@ pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, O
     }
 
     let root_ms = MappedSpec::root(root);
-    let mut memo: HashMap<MappedSpec, Vec<MappedSpec>> = HashMap::new();
+    let mut memo: HashMap<MappedSpec, Rc<MroCons>> = HashMap::new();
     let mut visiting: HashSet<SpecHash> = HashSet::new();
     let mut visited_budget: usize = 0;
     let mut stack: Vec<Frame> = vec![Frame::Enter(root_ms.clone())];
@@ -109,7 +161,14 @@ pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, O
 
                 if direct_parents.is_empty() {
                     visiting.remove(&node.spec);
-                    memo.insert(node.clone(), vec![node]);
+                    memo.insert(
+                        node.clone(),
+                        Rc::new(MroCons {
+                            head: node,
+                            tail: None,
+                            len: 1,
+                        }),
+                    );
                 } else {
                     let parents_to_push = direct_parents.clone();
                     stack.push(Frame::Exit {
@@ -128,13 +187,34 @@ pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, O
                 direct_parents,
             } => {
                 visiting.remove(&node.spec);
+                if direct_parents.len() == 1 {
+                    let pmro = Rc::clone(
+                        memo.get(&direct_parents[0])
+                            .expect("child parent MRO populated before Exit"),
+                    );
+                    let new_len = 1 + pmro.len;
+                    if new_len > MAX_C3_MRO_LEN {
+                        return Err(ObjError::ResourceLimitExceeded(format!(
+                            "C3 MRO exceeded maximum length ({MAX_C3_MRO_LEN})"
+                        )));
+                    }
+                    memo.insert(
+                        node.clone(),
+                        Rc::new(MroCons {
+                            head: node,
+                            tail: Some(pmro),
+                            len: new_len,
+                        }),
+                    );
+                    continue;
+                }
                 let mut seqs: Vec<VecDeque<MappedSpec>> =
                     Vec::with_capacity(direct_parents.len() + 1);
                 for parent in &direct_parents {
                     let pmro = memo
                         .get(parent)
                         .expect("child parent MRO populated before Exit")
-                        .clone();
+                        .to_vec();
                     seqs.push(VecDeque::from(pmro));
                 }
                 seqs.push(VecDeque::from(direct_parents));
@@ -145,15 +225,15 @@ pub fn linearize(store: &SpecStore, root: SpecHash) -> Result<Vec<MappedSpec>, O
                         "C3 MRO exceeded maximum length ({MAX_C3_MRO_LEN})"
                     )));
                 }
-                let mut full = Vec::with_capacity(1 + merged.len());
-                full.push(node.clone());
-                full.extend(merged);
+                let full = MroCons::from_head_and_slice(node.clone(), merged);
                 memo.insert(node, full);
             }
         }
     }
 
-    Ok(memo.remove(&root_ms).unwrap_or_else(|| vec![root_ms]))
+    Ok(memo
+        .remove(&root_ms)
+        .map_or_else(|| vec![root_ms], |m| m.to_vec()))
 }
 
 /// Standard C3 merge using `O(1)` tail-occurrence reference counts so total
