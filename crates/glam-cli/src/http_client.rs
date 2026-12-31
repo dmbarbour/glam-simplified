@@ -20,6 +20,7 @@ const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_CLIENT_TOTAL_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PULL_ENVELOPES: usize = 100_000;
+pub(crate) const MAX_PULL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Result of resolving a remote ref with optional `If-None-Match`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,7 +368,6 @@ pub fn pull_cas_wavefront(
     project_hint: &str,
     proof_mode: &ProofImportMode,
 ) -> Result<PullSummary, String> {
-    const MAX_PULL_BYTES: usize = 256 * 1024 * 1024;
     pull_cas_wavefront_with_limit(
         db,
         base_url,
@@ -384,6 +384,26 @@ pub(crate) fn pull_cas_wavefront_with_limit(
     root_hash: &ContentHash,
     project_hint: &str,
     proof_mode: &ProofImportMode,
+    max_pull_bytes: usize,
+) -> Result<PullSummary, String> {
+    pull_cas_wavefront_checked(
+        db,
+        base_url,
+        root_hash,
+        project_hint,
+        proof_mode,
+        None,
+        max_pull_bytes,
+    )
+}
+
+pub(crate) fn pull_cas_wavefront_checked(
+    db: &GlamDb,
+    base_url: &str,
+    root_hash: &ContentHash,
+    project_hint: &str,
+    proof_mode: &ProofImportMode,
+    expected_commit_root_spec: Option<&ContentHash>,
     max_pull_bytes: usize,
 ) -> Result<PullSummary, String> {
     let mut frontier: Vec<ContentHash> = vec![root_hash.clone()];
@@ -490,20 +510,27 @@ pub(crate) fn pull_cas_wavefront_with_limit(
         }
     }
 
-    // Phase 1: Verify every fetched envelope hash, Commit body, & Witness proof BEFORE persisting ANY bytes!
-    // Prevents corrupt Commit nodes or forged witnesses from lingering in `durable.sqlite` (AUD-073, R3-S5-06).
+    // Phase 1: Verify every fetched envelope hash, Commit body, transitive `NodeKind::Spec`
+    // closure, optional expected `root_spec`, & Witness proof BEFORE persisting ANY bytes!
+    // Prevents corrupt Commit nodes, non-Spec parent graphs, or forged witnesses from lingering
+    // in `durable.sqlite` (AUD-073, R3-S5-06, R6-S5-03).
     let ordered: Vec<(ContentHash, CasEnvelope)> = fetched_order.into_iter().rev().collect();
+    let mut staged_by_hash: std::collections::HashMap<ContentHash, usize> =
+        std::collections::HashMap::with_capacity(ordered.len());
+    let mut staged_commits: Vec<(ContentHash, glam_db::CommitNode)> = Vec::new();
     let mut staged_certs = Vec::new();
     let mut proofs_verified = 0usize;
-    for (expected_h, env) in &ordered {
+    for (idx, (expected_h, env)) in ordered.iter().enumerate() {
         let actual_h = env.content_hash();
         if &actual_h != expected_h {
             return Err(format!(
                 "pulled envelope hash mismatch: expected {expected_h}, got {actual_h}"
             ));
         }
+        staged_by_hash.insert(actual_h.clone(), idx);
         if env.kind == NodeKind::Commit {
-            glam_db::unpack_commit_envelope(env).map_err(|e| e.to_string())?;
+            let commit = glam_db::unpack_commit_envelope(env).map_err(|e| e.to_string())?;
+            staged_commits.push((actual_h, commit));
         }
         if env.kind == NodeKind::Witness {
             let wit = unpack_witness_envelope(env).map_err(|e| e.to_string())?;
@@ -557,6 +584,79 @@ pub(crate) fn pull_cas_wavefront_with_limit(
         }
     }
 
+    // Zero-parse transitive `NodeKind::Spec` closure verification BEFORE any DB writes (`R6-S5-03`).
+    let check_spec_closure = |root_spec: &ContentHash, label: &str| -> Result<(), String> {
+        let mut visited: HashSet<ContentHash> = HashSet::new();
+        let mut work: Vec<ContentHash> = vec![root_spec.clone()];
+        while let Some(sh) = work.pop() {
+            if !visited.insert(sh.clone()) {
+                continue;
+            }
+            if let Some(&idx) = staged_by_hash.get(&sh) {
+                let env = &ordered[idx].1;
+                if env.kind != NodeKind::Spec {
+                    return Err(format!(
+                        "pulled commit/spec '{label}' references {} envelope {sh} where Spec was required",
+                        env.kind.name()
+                    ));
+                }
+                for parent in &env.refs {
+                    work.push(parent.clone());
+                }
+            } else if let Some(existing) =
+                db.backend().get_envelope(&sh).map_err(|e| e.to_string())?
+            {
+                if existing.kind != NodeKind::Spec {
+                    return Err(format!(
+                        "pulled commit/spec '{label}' references {} envelope {sh} where Spec was required",
+                        existing.kind.name()
+                    ));
+                }
+                for parent in existing.refs {
+                    work.push(parent);
+                }
+            } else {
+                return Err(format!(
+                    "pulled commit/spec '{label}' references missing Spec envelope {sh}"
+                ));
+            }
+        }
+        Ok(())
+    };
+    for (ch, commit) in &staged_commits {
+        check_spec_closure(&commit.root_spec, &ch.to_string())?;
+    }
+    let root_env_ref: Option<CasEnvelope> = if let Some(&idx) = staged_by_hash.get(root_hash) {
+        Some(ordered[idx].1.clone())
+    } else {
+        db.backend()
+            .get_envelope(root_hash)
+            .map_err(|e| e.to_string())?
+    };
+    if let Some(ref renv) = root_env_ref {
+        if renv.kind == NodeKind::Spec {
+            check_spec_closure(root_hash, &root_hash.to_string())?;
+        } else if renv.kind == NodeKind::Commit {
+            let c = glam_db::unpack_commit_envelope(renv).map_err(|e| e.to_string())?;
+            check_spec_closure(&c.root_spec, &root_hash.to_string())?;
+            if let Some(exp_sh) = expected_commit_root_spec
+                && &c.root_spec != exp_sh
+            {
+                return Err(format!(
+                    "remote ref advertised root_spec {exp_sh} != commit.root_spec {}",
+                    c.root_spec
+                ));
+            }
+        } else if expected_commit_root_spec.is_some() {
+            return Err(format!(
+                "remote ref returned {} envelope {root_hash}, expected commit",
+                renv.kind.name()
+            ));
+        }
+    } else {
+        return Err(format!("pulled root hash {root_hash} missing after pull"));
+    }
+
     // Also verify any already-local `Witness` envelopes not yet `VerifiedLocally` under `VerifyEager` (`R2-S5-05`).
     for env in &local_witnesses {
         let wit = unpack_witness_envelope(env).map_err(|e| e.to_string())?;
@@ -586,11 +686,11 @@ pub(crate) fn pull_cas_wavefront_with_limit(
         }
     }
 
-    // Phase 2: All envelopes & proofs validated — persist leaf-first!
-    for (expected_h, env) in &ordered {
-        db.put_envelope_verified(Some(expected_h), env)
-            .map_err(|e| e.to_string())?;
-    }
+    // Phase 2: All envelopes, Spec closures, expected root_spec, & proofs validated — persist atomically!
+    let staged_envelopes: Vec<CasEnvelope> = ordered.into_iter().map(|(_, env)| env).collect();
+    db.backend()
+        .put_envelopes_and_refs_atomic(&staged_envelopes, &[])
+        .map_err(|e| e.to_string())?;
     for cert in &staged_certs {
         db.backend()
             .put_proof_cert(cert)

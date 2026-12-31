@@ -20,7 +20,7 @@ use glam_obj::{
     blast_radius, parse_tx_sexpr, print_resolved_object, print_resolved_slot,
 };
 
-use crate::http_client::{RemoteRefStatus, fetch_remote_ref, pull_cas_wavefront};
+use crate::http_client::{RemoteRefStatus, fetch_remote_ref};
 use crate::http_server;
 use crate::json;
 use crate::layers::{
@@ -1866,7 +1866,16 @@ fn cmd_pull(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .or_else(|| tracking_info.as_ref().map(|t| t.0.as_str()))
         .unwrap_or("pulled");
 
-    let sum = pull_cas_wavefront(&db, &base_url, &root_hash, proj_hint, &mode)?;
+    let expected_root_spec = tracking_info.as_ref().map(|t| &t.3);
+    let sum = crate::http_client::pull_cas_wavefront_checked(
+        &db,
+        &base_url,
+        &root_hash,
+        proj_hint,
+        &mode,
+        expected_root_spec,
+        crate::http_client::MAX_PULL_BYTES,
+    )?;
 
     if let Some((rproj, rref, ch, sh, etag)) = tracking_info {
         let (local_proj, local_ref) = as_target.unwrap_or((rproj.clone(), rref.clone()));
@@ -2349,7 +2358,6 @@ pub(crate) fn shell_target_spec(
                 | "-e"
                 | "--entry"
                 | "--as"
-                | "--trust-proofs"
         ) {
             i += 2;
             continue;

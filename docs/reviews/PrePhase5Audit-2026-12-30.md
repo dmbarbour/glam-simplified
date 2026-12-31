@@ -359,12 +359,12 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **Round 3** | `8556978` | 5 | 16 | 16 | **37** (+Lows) | **100% FIXED** | `71851c4`, `c7d6aca`, `252ead8`, `11803f1`, `851d8a1` |
 | **Round 4** | `13185a5` | 6 | 15 | 15 | **36** (+Lows) | **100% FIXED** | `9badb7d`, `bb4e3b4`, `c203caa`, `148f097`, `09aec06` |
 | **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
-| **Round 6** *(in progress)* | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **25/28 FIXED** (`S1`–`S4` done; `S5` open: 0C/0H/3M) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`); `S5` next |
+| **Round 6** | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **100% FIXED** (`S1`–`S5` all done) | `5295208` (`S1`), `cd7c75b` (`S2`), `0045e2f` (`S3`), `b98a690` (`S4`), `2ae0cf1` (`S5`) |
 
-*Workspace telemetry after Round 5 (`58e51f3`) and Wave R6-1 (`5295208`):*
-- **Coverage (`cargo llvm-cov --workspace --summary-only` at `58e51f3`)**: **85.71%** line coverage (`47,761` lines, `6,823` missed; `82.13%` regions; `78.77%` functions) — up from `82.06%` baseline.
-- **Test gates (`5295208`)**: `121/121` fast tests + `11/11` stress tests + `9/9` guardrails GREEN; fast gate `15.36–22.36 s` (`<= 30.0 s` cap).
-- **Kernel TCB size (`guardrails.toml`)**: `glam-kernel` non-test LOC currently `4,028` (`kernel_max_loc = 4050` — adjusted from `2,500` after adding substructural/borrow/first-order/bounded-substitution/iterative-`Let` hardening; candidate for simplification review before Phase 5).
+*Workspace telemetry after Round 6 (`2ae0cf1`):*
+- **Coverage (`cargo llvm-cov --workspace --summary-only` at `58e51f3`)**: **85.71%** line coverage (`47,761` lines, `6,823` missed; `82.13%` regions; `78.77%` functions) — up from `82.06%` baseline; final R7 rerun pending after kernel simplification.
+- **Test gates (`2ae0cf1`)**: `126/126` fast tests + `10/10` due stress tests + `9/9` guardrails GREEN; fast gate `19.65 s` (`<= 30.0 s` cap).
+- **Kernel TCB size (`guardrails.toml`)**: `glam-kernel` non-test LOC currently `4,028` (`kernel_max_loc = 4050` — adjusted from `2,500` after adding substructural/borrow/first-order/bounded-substitution/iterative-`Let` hardening; dedicated simplification/trimming review queued next before Round 7 convergence audit).
 - **Already converged sub-areas at Round 6**: `glam-hash` (`0C/0H/0M`), 11/12 files in `glam-verify` + `glam-solver` (`0C/0H/0M`), and `glam-db` OCC / symlink-safe extraction / bundle atomicity / HTTP server / proof trust boundary (`0C/0H`).
 
 ---
@@ -425,9 +425,9 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R6-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:539-541,574,812,1222` | `emit_opaque_call_arity` fails to set sticky `frame_escaped = true` when `!args_non_aliasing` | **FIXED** | `b98a690` |
 | **R6-S4-02** | S4 | **Medium** | `glam-verify/src/hoare.rs:526,539-541` | `emit_opaque_call_arity` silently clamps `arg_count > 8` to `8`, retaining stack-passed arg slots | **FIXED** | `b98a690` |
 | **R6-S4-03** | S4 | **Medium** | `glam-verify/src/hoare.rs:57-60,284-308,1090,1245` | `SymState::reg(0)`, `VerifiedFragBuilder::new`, `concat_verified` fail to hardwire RV64I `x0 == 0` | **FIXED** | `b98a690` |
-| **R6-S5-01** | S5 | **Medium** | `glam-db/src/vcs.rs:1149-1215,3525-3656` | Mutant QTT cone / local law hash misses late-bound inheritance, trait-bundle members, transitive schema `delta_reads`, & `abi.stack_align` sibling cone | **OPEN** | *(queued: R6-5)* |
-| **R6-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1053,1218-1225` | `mutate_spec_laws` ignores `delta.remove_parents`/`replace_parents` and omits static-parent hydration | **OPEN** | *(queued: R6-5)* |
-| **R6-S5-03** | S5 | **Medium** | `glam-cli/src/http_client.rs:495-591`, `commands.rs:1864`, `layers.rs:124` | HTTP pull omits Phase-1 transitive `NodeKind::Spec` closure & `root_spec` verification before persisting envelopes/certs | **OPEN** | *(queued: R6-5)* |
+| **R6-S5-01** | S5 | **Medium** | `glam-db/src/vcs.rs:1149-1215,3525-3656` | Mutant QTT cone / local law hash misses late-bound inheritance, trait-bundle members, transitive schema `delta_reads`, & `abi.stack_align` sibling cone | **FIXED** | `2ae0cf1` |
+| **R6-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1053,1218-1225` | `mutate_spec_laws` ignores `delta.remove_parents`/`replace_parents` and omits static-parent hydration | **FIXED** | `2ae0cf1` |
+| **R6-S5-03** | S5 | **Medium** | `glam-cli/src/http_client.rs:495-591`, `commands.rs:1864`, `layers.rs:124` | HTTP pull omits Phase-1 transitive `NodeKind::Spec` closure & `root_spec` verification before persisting envelopes/certs | **FIXED** | `2ae0cf1` |
 
 ---
 
@@ -437,12 +437,12 @@ Before retiring this review and opening Phase 5 implementation branches, every r
 
 | Gate | Pass Criterion | Measured Result | Status |
 |---|---|---|---|
-| **G1. Reachability & CLI/HTTP Honesty** | Zero unexamined dead passes; 100% CLI flags & HTTP routes verified with error paths | All 8 crates audited; CLI/HTTP hardened (`9d6a2ba`, `c1a13e5`); `R6-S5-03` pull closure remaining | `[~]` |
-| **G2. Multi-Pass Line-by-Line Review** | All 5 slices reviewed; 0 open `Critical`/`High`/`Medium` confirmed bugs | Rounds 1–5 closed (232 actionable); Round 6: 0C / 0H left, 3M open in `S5` | `[~]` |
-| **G3. Lexer/Parser/Roundtrip & Cache Torture** | 100% AST roundtrip parity; 0 cache-poisoning or false-invalidation bugs | Track 3 + `R6-S2` (`cd7c75b`) green; `R6-S5-01` mutant cache cone remaining | `[~]` |
-| **G4. Adversarial `glam-kernel` Soundness** | All 7 adversarial attack classes rejected; kernel simplicity budget reviewed | Rounds 1–6 `S1` 100% fixed (`5295208`); `glam-kernel` at `4,028` LOC (`<= 4050` guardrail; pending R7 convergence + simplification check) | `[~]` |
+| **G1. Reachability & CLI/HTTP Honesty** | Zero unexamined dead passes; 100% CLI flags & HTTP routes verified with error paths | All 8 crates audited; CLI/HTTP hardened (`9d6a2ba`, `c1a13e5`, `2ae0cf1`); pending R7 check | `[x]` |
+| **G2. Multi-Pass Line-by-Line Review** | All 5 slices reviewed; 0 open `Critical`/`High`/`Medium` confirmed bugs | Rounds 1–6 closed (`260` actionable: `0C / 0H / 0M` open); pending kernel trim + R7 convergence | `[~]` |
+| **G3. Lexer/Parser/Roundtrip & Cache Torture** | 100% AST roundtrip parity; 0 cache-poisoning or false-invalidation bugs | Track 3 + `R6-S2` (`cd7c75b`) + `R6-S5` mutant cone cache (`2ae0cf1`) 100% green | `[x]` |
+| **G4. Adversarial `glam-kernel` Soundness** | All 7 adversarial attack classes rejected; kernel simplicity budget reviewed | Rounds 1–6 `S1` 100% fixed (`5295208`); `glam-kernel` at `4,028` LOC (`<= 4050`; simplification review next, then R7) | `[~]` |
 | **G5. 3-Way Numerics & LRAT/SMT Integrity** | `whnf == eval == bitblast` across all 8 int widths; 0 forged LRAT accepted; `z3`/`cvc5` 100% agreement | Track 5 + `R6-S4` (`b98a690`) + `z3`/`cvc5` differential 100% green (pending R7 check) | `[x]` |
 | **G6. Fuzzing & Structured Differential** | 0 crashes/hangs across 5 wire/parser fuzzers; 0 differential mismatches | Track 6 suite green (`55abe95`; caught & fixed `AUD-083`); final rerun scheduled in R7 | `[~]` |
 | **G7. Bottom-Up Binary & Disasm Audit** | `readelf` + independent disasm + real execution clean on `x86-64` & `RV64I` (`1T == 4T`) | Track 7 suite green (`55abe95`, `qemu-riscv64` + `objdump` + `readelf` verified) | `[x]` |
 | **G8. Concentric Scaling & Profiling** | Rings 0–4 `1x->8x <= 9.5x` (+ working `O(n^2)` negative control); `1T == 4T` determinism | Track 8 + `R6-S2`/`R6-S3` DoS/metering caps (`cd7c75b`, `0045e2f`) green | `[x]` |
-| **G9. Stdlib, Hygiene & Full Gate** | All 15 `stdlib/*.glam` audited; `#![forbid(unsafe_code)]`; `./scripts/check.sh --all-stress` green | `121/121` fast, `11/11` stress, `9/9` guardrails GREEN; `85.71%` line cov (`58e51f3`); pending R7 final gate | `[~]` |
+| **G9. Stdlib, Hygiene & Full Gate** | All 15 `stdlib/*.glam` audited; `#![forbid(unsafe_code)]`; `./scripts/check.sh --all-stress` green | `126/126` fast, `10/10` due stress, `9/9` guardrails GREEN (`2ae0cf1`); pending kernel trim + R7 `--all-stress` & `llvm-cov` | `[~]` |

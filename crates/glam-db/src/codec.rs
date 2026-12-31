@@ -715,7 +715,7 @@ fn fmt_term_brief_inner(
             let _ = push_capped(out, "Str", max_len, truncated);
         }
         Term::StrVal(s) => {
-            let rendered = if s.chars().count() > 64 {
+            let rendered = if s.chars().nth(64).is_some() {
                 let prefix: String = s.chars().take(64).collect();
                 format!("{prefix:?}...")
             } else {
