@@ -721,6 +721,66 @@ impl ObjectEvaluator {
                         _ => break,
                     }
                 }
+                Term::PrimOp { op, args } => {
+                    let unfolded_args: Vec<Term> = args
+                        .iter()
+                        .map(|a| self.unfold_type_head(a, depth).into_owned())
+                        .collect();
+                    if let Some(folded) = op.eval_const(&unfolded_args) {
+                        cur = Cow::Owned(folded);
+                        continue;
+                    }
+                    break;
+                }
+                Term::Proj { expr, field } => {
+                    let e = self.unfold_type_head(expr, depth);
+                    if let Term::RecordVal(fs) = e.as_ref()
+                        && let Some((_, v)) = fs.iter().find(|(k, _)| k == field)
+                    {
+                        cur = Cow::Owned(v.clone());
+                        continue;
+                    }
+                    break;
+                }
+                Term::Force(expr) => {
+                    let e = self.unfold_type_head(expr, depth);
+                    if let Term::LazyVal(inner) = e.as_ref() {
+                        cur = Cow::Owned((**inner).clone());
+                        continue;
+                    }
+                    break;
+                }
+                Term::LetPair { pair, body } => {
+                    let p = self.unfold_type_head(pair, depth);
+                    if let Term::Pair { fst, snd, .. } = p.as_ref() {
+                        cur = Cow::Owned(body.subst_top(snd).subst_top(fst));
+                        continue;
+                    }
+                    break;
+                }
+                Term::Match {
+                    scrutinee, arms, ..
+                } => {
+                    let s = self.unfold_type_head(scrutinee, depth);
+                    if let Term::Ctor {
+                        ctor_idx, fields, ..
+                    } = s.as_ref()
+                        && let Some(arm) = arms.iter().find(|a| a.ctor_idx == *ctor_idx)
+                    {
+                        let mut b = arm.body.clone();
+                        for f in fields.iter().rev() {
+                            b = b.subst_top(f);
+                        }
+                        cur = Cow::Owned(b);
+                        continue;
+                    }
+                    break;
+                }
+                Term::Borrow { target, obs, cont } => {
+                    let obs_val = obs.subst_top(target);
+                    cur = Cow::Owned(cont.subst_top(&obs_val).subst_top(target));
+                    continue;
+                }
                 _ => break,
             }
         }
@@ -866,6 +926,10 @@ impl ObjectEvaluator {
             else {
                 return false;
             };
+            // `Prop`-returning proof functions are erased proofs, NOT runtime closures (`R4-S3-04`).
+            if self.is_erased_type(contract, 16) {
+                return false;
+            }
             if matches!(
                 self.unfold_type_head(contract, 16).as_ref(),
                 Term::Pi { .. }
@@ -879,6 +943,9 @@ impl ObjectEvaluator {
             let Some(l) = target_layer else {
                 return false;
             };
+            if self.is_erased_type(&l.contract, 16) {
+                return false;
+            }
             if matches!(
                 self.unfold_type_head(&l.contract, 16).as_ref(),
                 Term::Pi { .. }
@@ -950,10 +1017,13 @@ impl ObjectEvaluator {
             }
             Term::Global(name) => {
                 if name == "dir_empty" {
-                    return Ok(Value::Dir(Dir::new()));
+                    return Ok(Value::dir(Dir::new()));
                 }
                 if builtin_spec(name).is_some() {
                     return Err(EvalError::FirstClassFunctionEscaped);
+                }
+                if self.is_erased_proof_term(term, 8) {
+                    return Ok(Value::Erased);
                 }
                 if name.starts_with("@layer.") {
                     let term = self.resolve_global_eval_term(name)?;
@@ -991,16 +1061,18 @@ impl ObjectEvaluator {
                 snd,
                 sigma_ty,
             } => {
-                let v1 = if *fst_mult == Usage::Zero {
+                // Unfold parameterized type aliases & check BOTH `fst_ty` and dependent `snd_ty` (`R2-S3-09`, `R4-S3-04`)!
+                let unfolded_sig = self.unfold_type_head(sigma_ty, 16);
+                let fst_erased = *fst_mult == Usage::Zero
+                    || matches!(unfolded_sig.as_ref(), Term::Sigma { fst_ty, .. } if self.is_erased_type(fst_ty, 16))
+                    || self.is_erased_proof_term(fst, 8);
+                let v1 = if fst_erased {
                     Value::Erased
                 } else {
                     self.eval_inner(fst, env, depth + 1, task_live)?
                 };
-                // Unfold parameterized type aliases & substitute `fst` into dependent `snd_ty` (`R2-S3-09`, `R3-S3-06`)!
-                let snd_erased = match self.unfold_type_head(sigma_ty, 16).as_ref() {
-                    Term::Sigma { snd_ty, .. } => self.is_erased_type(&snd_ty.subst_top(fst), 16),
-                    _ => false,
-                };
+                let snd_erased = matches!(unfolded_sig.as_ref(), Term::Sigma { snd_ty, .. } if self.is_erased_type(&snd_ty.subst_top(fst), 16))
+                    || self.is_erased_proof_term(snd, 8);
                 let v2 = if snd_erased {
                     Value::Erased
                 } else {
@@ -1080,6 +1152,12 @@ impl ObjectEvaluator {
                             .min(b.len().saturating_sub(start));
                         self.charge_steps(take / 64)?;
                     }
+                    (PrimOp::BytesEq, [Value::Bytes(a), Value::Bytes(b)]) => {
+                        // Charge O(N) byte scan when distinct equal-length Arcs are compared (`R4-S3-05`).
+                        if a.len() == b.len() && !Arc::ptr_eq(a, b) {
+                            self.charge_steps(a.len() / 64)?;
+                        }
+                    }
                     _ => {}
                 }
                 let out = eval_prim_value(*op, &vals)?;
@@ -1102,28 +1180,34 @@ impl ObjectEvaluator {
                 Ok(Value::record(out))
             }
             Term::Proj { expr, field } => {
-                let Some(fields) = self
-                    .eval_inner(expr, env, depth + 1, task_live)?
-                    .into_record()
-                else {
+                let rec = self.eval_inner(expr, env, depth + 1, task_live)?;
+                let Value::Record(fields) = &rec else {
                     return Err(EvalError::TypeError("Proj expected Record".into()));
                 };
                 fields
-                    .into_iter()
+                    .iter()
                     .find(|(k, _)| k == field)
-                    .map(|(_, v)| v)
+                    .map(|(_, v)| v.clone())
                     .ok_or_else(|| EvalError::TypeError(format!("unknown record field '{field}'")))
             }
             Term::LazyVal(inner) => {
-                // Fail closed if `inner` references any captured second-class callable in a runtime
-                // (non-`0`-erased) position (`AUD-063`, `R2-S3-09`).
+                // Prune unreferenced `EnvSlot::Val`s to `Value::Erased` (avoiding spurious O(N^2)
+                // Dir/value retention, `R4-S3-02`) and fail closed if `inner` references any captured
+                // second-class callable in a runtime (non-`0`-erased) position (`AUD-063`, `R4-S3-04`).
                 let mut env_data = Vec::with_capacity(env.len());
                 for (pos, s) in env.iter().enumerate() {
+                    let db_idx = env.len() - 1 - pos;
+                    let used = self.term_mentions_runtime_free_var(inner, db_idx, 0);
                     match s {
-                        EnvSlot::Val { val, .. } => env_data.push(val.clone()),
+                        EnvSlot::Val { val, .. } => {
+                            if used {
+                                env_data.push(val.clone());
+                            } else {
+                                env_data.push(Value::Erased);
+                            }
+                        }
                         EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
-                            let db_idx = env.len() - 1 - pos;
-                            if term_mentions_runtime_free_var(inner, db_idx, 0) {
+                            if used {
                                 return Err(EvalError::FirstClassFunctionEscaped);
                             }
                             env_data.push(Value::Erased);
@@ -1146,14 +1230,14 @@ impl ObjectEvaluator {
                     return Err(EvalError::TypeError("Force expected Lazy".into()));
                 };
                 let mut slots: Vec<EnvSlot> =
-                    handle.env_data.into_iter().map(EnvSlot::val).collect();
+                    handle.env_data.iter().cloned().map(EnvSlot::val).collect();
                 self.eval_inner(&handle.expr, &mut slots, depth + 1, task_live)
             }
             Term::Ctor {
                 data_name,
                 ctor_idx,
+                type_args,
                 fields,
-                ..
             } => {
                 let slot_opt = self.object.slots.get(&SlotPath::from_dotted(data_name));
                 let mut vals = Vec::with_capacity(fields.len());
@@ -1163,7 +1247,21 @@ impl ObjectEvaluator {
                             .get(*ctor_idx)
                             .and_then(|c| c.fields.get(i))
                             .is_some_and(|(u, fty)| {
-                                *u == Usage::Zero || self.is_erased_type(fty, 16)
+                                if *u == Usage::Zero {
+                                    return true;
+                                }
+                                let k = type_args.len();
+                                let inst = if k > 0 {
+                                    type_args.iter().rev().enumerate().fold(
+                                        fty.clone(),
+                                        |cur, (ti, arg)| {
+                                            cur.subst_top(&arg.shift((k - 1 - ti) as isize, 0))
+                                        },
+                                    )
+                                } else {
+                                    fty.clone()
+                                };
+                                self.is_erased_type(&inst, 16)
                             }),
                         Some(ResolvedSlot::StructDecl { fields: sfs, .. }) => sfs
                             .get(i)
@@ -1201,10 +1299,14 @@ impl ObjectEvaluator {
             }
             Term::Borrow { target, obs, cont } => {
                 let target_val = self.eval_inner(target, env, depth + 1, task_live)?;
-                let mut obs_env = Vec::with_capacity(env.len() + 1);
-                obs_env.extend_from_slice(env);
-                obs_env.push(EnvSlot::val(target_val.clone()));
-                let obs_val = self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
+                let obs_val = if self.is_erased_proof_term(obs, 8) {
+                    Value::Erased
+                } else {
+                    let mut obs_env = Vec::with_capacity(env.len() + 1);
+                    obs_env.extend_from_slice(env);
+                    obs_env.push(EnvSlot::val(target_val.clone()));
+                    self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?
+                };
                 // Push restored `target_val` as non-linear (`linear: false`) so copyable borrowed
                 // Arrays legally reused multiple times in `cont` are never wiped (`R2-S3-02`)!
                 let mut cont_env = Vec::with_capacity(env.len() + 2);
@@ -1267,13 +1369,16 @@ impl ObjectEvaluator {
             }
             Term::Global(name) => {
                 if name == "dir_empty" {
-                    return Ok(EnvSlot::with_mult(mult, Value::Dir(Dir::new())));
+                    return Ok(EnvSlot::with_mult(mult, Value::dir(Dir::new())));
                 }
                 if builtin_spec(name).is_some() {
                     return Ok(EnvSlot::PartialBuiltin {
                         name: name.clone(),
                         args: Vec::new(),
                     });
+                }
+                if self.is_erased_proof_term(term, 8) {
+                    return Ok(EnvSlot::val(Value::Erased));
                 }
                 if self.is_function_global(name) {
                     return Ok(EnvSlot::SecondClass {
@@ -1325,10 +1430,14 @@ impl ObjectEvaluator {
             Term::Borrow { target, obs, cont } => {
                 self.charge_steps(1)?;
                 let target_val = self.eval_inner(target, env, depth + 1, task_live)?;
-                let mut obs_env = Vec::with_capacity(env.len() + 1);
-                obs_env.extend_from_slice(env);
-                obs_env.push(EnvSlot::val(target_val.clone()));
-                let obs_val = self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
+                let obs_val = if self.is_erased_proof_term(obs, 8) {
+                    Value::Erased
+                } else {
+                    let mut obs_env = Vec::with_capacity(env.len() + 1);
+                    obs_env.extend_from_slice(env);
+                    obs_env.push(EnvSlot::val(target_val.clone()));
+                    self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?
+                };
                 let mut cont_env = Vec::with_capacity(env.len() + 2);
                 cont_env.extend_from_slice(env);
                 cont_env.push(EnvSlot::val(target_val));
@@ -1443,6 +1552,10 @@ impl ObjectEvaluator {
         depth: usize,
         task_live: &mut usize,
     ) -> Result<EnvSlot, EvalError> {
+        // Erase applied `Prop`/type families immediately before resolving abstract heads (`R4-S3-04`).
+        if self.is_erased_proof_term(term, 8) {
+            return Ok(EnvSlot::val(Value::Erased));
+        }
         let mut spine: Vec<&Term> = Vec::new();
         let mut head = term;
         while let Term::App { fun, arg } = head {
@@ -1546,16 +1659,21 @@ impl ObjectEvaluator {
             let total_args = spine.len();
             let mut mults = Vec::with_capacity(total_args);
             for i in 0..total_args {
-                if let Term::Lam { mult, body, .. } = cur {
+                if let Term::Lam {
+                    mult,
+                    param_ty,
+                    body,
+                } = cur
+                {
                     let rem_lams = total_args - 1 - i;
-                    let eff =
-                        if *mult == Usage::One && runtime_var_uses_at_most_one(body, 0, rem_lams) {
-                            Usage::One
-                        } else if *mult == Usage::Zero {
-                            Usage::Zero
-                        } else {
-                            Usage::Many
-                        };
+                    let eff = if *mult == Usage::Zero || self.is_erased_type(param_ty, 16) {
+                        Usage::Zero
+                    } else if *mult == Usage::One && runtime_var_uses_at_most_one(body, 0, rem_lams)
+                    {
+                        Usage::One
+                    } else {
+                        Usage::Many
+                    };
                     mults.push(Some(eff));
                     cur = body;
                 } else {
@@ -1617,10 +1735,14 @@ impl ObjectEvaluator {
             }
             self.charge_steps(1)?;
             match cur_term {
-                Term::Lam { mult, body, .. } => {
+                Term::Lam {
+                    mult,
+                    param_ty,
+                    body,
+                } => {
                     let arg = args.pop_front().unwrap();
                     let rem_lams = args.len();
-                    let eff_mult = if mult == Usage::Zero {
+                    let eff_mult = if mult == Usage::Zero || self.is_erased_type(&param_ty, 16) {
                         Usage::Zero
                     } else if mult == Usage::One && runtime_var_uses_at_most_one(&body, 0, rem_lams)
                     {
@@ -1632,10 +1754,15 @@ impl ObjectEvaluator {
                     cur_env.push(slot);
                     cur_term = *body;
                 }
-                Term::Rec { mult, ref body, .. } => {
+                Term::Rec {
+                    mult,
+                    ref arg_ty,
+                    ref body,
+                    ..
+                } => {
                     let arg = args.pop_front().unwrap();
                     let rem_lams = args.len();
-                    let eff_mult = if mult == Usage::Zero {
+                    let eff_mult = if mult == Usage::Zero || self.is_erased_type(arg_ty, 16) {
                         Usage::Zero
                     } else if mult == Usage::One && runtime_var_uses_at_most_one(body, 0, rem_lams)
                     {
@@ -1688,10 +1815,14 @@ impl ObjectEvaluator {
                 Term::Borrow { target, obs, cont } => {
                     let target_val =
                         self.eval_inner(&target, &mut cur_env, depth + 1, task_live)?;
-                    let mut obs_env = Vec::with_capacity(cur_env.len() + 1);
-                    obs_env.extend_from_slice(&cur_env);
-                    obs_env.push(EnvSlot::val(target_val.clone()));
-                    let obs_val = self.eval_inner(&obs, &mut obs_env, depth + 1, task_live)?;
+                    let obs_val = if self.is_erased_proof_term(&obs, 8) {
+                        Value::Erased
+                    } else {
+                        let mut obs_env = Vec::with_capacity(cur_env.len() + 1);
+                        obs_env.extend_from_slice(&cur_env);
+                        obs_env.push(EnvSlot::val(target_val.clone()));
+                        self.eval_inner(&obs, &mut obs_env, depth + 1, task_live)?
+                    };
                     cur_env.push(EnvSlot::val(target_val));
                     cur_env.push(EnvSlot::val(obs_val));
                     cur_term = *cont;
@@ -2033,8 +2164,11 @@ impl ObjectEvaluator {
                     )?,
                 };
                 let st_mult = if is_lin { Usage::One } else { Usage::Many };
+                let mut last_live_nodes = 0usize;
+                let mut allocs_since_swap = 0usize;
                 for i in 0..n {
                     self.charge_steps(1)?;
+                    let live_before = *task_live;
                     state = self.invoke_sc_slots(
                         &sc,
                         vec![
@@ -2044,8 +2178,15 @@ impl ObjectEvaluator {
                         depth + 1,
                         task_live,
                     )?;
-                    self.arena
-                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
+                    let delta = task_live.saturating_sub(live_before);
+                    allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
+                    // Cheney 2-space amortized ping-pong swap: O(1) amortized even on growing lists (`R4-S3-03`)!
+                    if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
+                        let live_now = symbolic_node_count(&state);
+                        self.arena.ping_pong_swap(task_live, base_mark, live_now);
+                        last_live_nodes = live_now;
+                        allocs_since_swap = 0;
+                    }
                 }
                 state
             }
@@ -2065,8 +2206,11 @@ impl ObjectEvaluator {
                         task_live,
                     )?,
                 };
+                let mut last_live_nodes = 0usize;
+                let mut allocs_since_swap = 0usize;
                 for _ in 0..max_iters {
                     self.charge_steps(1)?;
+                    let live_before = *task_live;
                     let Some((done, next)) = self
                         .invoke_sc(&sc, vec![state], depth + 1, task_live)?
                         .into_pair()
@@ -2076,8 +2220,14 @@ impl ObjectEvaluator {
                         ));
                     };
                     state = next;
-                    self.arena
-                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
+                    let delta = task_live.saturating_sub(live_before);
+                    allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
+                    if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
+                        let live_now = symbolic_node_count(&state);
+                        self.arena.ping_pong_swap(task_live, base_mark, live_now);
+                        last_live_nodes = live_now;
+                        allocs_since_swap = 0;
+                    }
                     if matches!(done, Value::Bool(true)) {
                         break;
                     }
@@ -2116,100 +2266,81 @@ impl ObjectEvaluator {
                 Value::pair(va, vb)
             }
             "dir_insert_blob" => {
-                let Some(mut dir) = self
+                let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_dir()
+                    .into_dir_arc()
                 else {
                     return Err(EvalError::TypeError("dir_insert_blob expected Dir".into()));
                 };
-                let Some(entry_name) = self
+                let entry_name = self.take_str_metered(
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?,
+                    "dir_insert_blob expected Str",
+                )?;
+                let Some(bytes_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_str()
-                else {
-                    return Err(EvalError::TypeError("dir_insert_blob expected Str".into()));
-                };
-                let Some(bytes) = self
-                    .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_bytes()
+                    .into_bytes_arc()
                 else {
                     return Err(EvalError::TypeError(
                         "dir_insert_blob expected Bytes".into(),
                     ));
                 };
-                dir.try_insert(
-                    entry_name,
-                    LazyArtifact::eager(Artifact::Blob(BlobRope::from_bytes(bytes))),
-                )
-                .map_err(EvalError::PrimOpError)?;
-                Value::Dir(dir)
+                self.charge_dir_cow(&dir_arc)?;
+                Arc::make_mut(&mut dir_arc)
+                    .try_insert(
+                        entry_name,
+                        LazyArtifact::eager(Artifact::Blob(BlobRope::from_arc_bytes(bytes_arc))),
+                    )
+                    .map_err(EvalError::PrimOpError)?;
+                Value::Dir(dir_arc)
             }
             "dir_insert_dir" => {
-                let Some(mut dir) = self
+                let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_dir()
+                    .into_dir_arc()
                 else {
                     return Err(EvalError::TypeError("dir_insert_dir expected Dir".into()));
                 };
-                let Some(entry_name) = self
-                    .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_str()
-                else {
-                    return Err(EvalError::TypeError("dir_insert_dir expected Str".into()));
-                };
-                let Some(sub) = self
-                    .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_dir()
-                else {
-                    return Err(EvalError::TypeError(
-                        "dir_insert_dir expected sub Dir".into(),
-                    ));
-                };
-                dir.try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
+                let entry_name = self.take_str_metered(
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?,
+                    "dir_insert_dir expected Str",
+                )?;
+                let sub = self.take_dir_metered(
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?,
+                    "dir_insert_dir expected sub Dir",
+                )?;
+                self.charge_dir_cow(&dir_arc)?;
+                Arc::make_mut(&mut dir_arc)
+                    .try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
                     .map_err(EvalError::PrimOpError)?;
-                Value::Dir(dir)
+                Value::Dir(dir_arc)
             }
             "dir_insert_lazy_blob" => {
-                let Some(mut dir) = self
+                let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_dir()
+                    .into_dir_arc()
                 else {
                     return Err(EvalError::TypeError(
                         "dir_insert_lazy_blob expected Dir".into(),
                     ));
                 };
-                let Some(entry_name) = self
-                    .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_str()
-                else {
-                    return Err(EvalError::TypeError(
-                        "dir_insert_lazy_blob expected Str".into(),
-                    ));
-                };
-                let Some(handle) = self
-                    .force_pending_val(it.next().unwrap(), depth, task_live)?
-                    .into_lazy()
-                else {
+                let entry_name = self.take_str_metered(
+                    self.force_pending_val(it.next().unwrap(), depth, task_live)?,
+                    "dir_insert_lazy_blob expected Str",
+                )?;
+                let lazy_v = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
+                if !matches!(lazy_v, Value::Lazy(_)) {
                     return Err(EvalError::TypeError(
                         "dir_insert_lazy_blob expected Lazy Bytes".into(),
                     ));
-                };
-                let me = Arc::clone(self);
-                dir.try_insert(
-                    entry_name,
-                    LazyArtifact::lazy_fallible(move || {
-                        match me.eval_term(&handle.expr, &handle.env_data) {
-                            Ok(v) if matches!(v, Value::Bytes(_)) => Ok(Artifact::Blob(
-                                BlobRope::from_bytes(v.into_bytes().unwrap()),
-                            )),
-                            Ok(other) => Err(format!(
-                                "lazy Dir entry expected Bytes, evaluated to {other}"
-                            )),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    }),
-                )
-                .map_err(EvalError::PrimOpError)?;
-                Value::Dir(dir)
+                }
+                self.charge_dir_cow(&dir_arc)?;
+                Arc::make_mut(&mut dir_arc)
+                    .try_insert(
+                        entry_name,
+                        LazyArtifact::lazy_eval_blob(Arc::clone(self), lazy_v),
+                    )
+                    .map_err(EvalError::PrimOpError)?;
+                Value::Dir(dir_arc)
             }
             "dir_tabulate_lazy" => {
                 let n_u64 = self
@@ -2236,34 +2367,20 @@ impl ObjectEvaluator {
                             "dir_tabulate_lazy f must return (Str, Lazy Bytes)".into(),
                         ));
                     };
-                    let Some(entry_name) = name_v.into_str() else {
-                        return Err(EvalError::TypeError(
-                            "dir_tabulate_lazy entry name must be Str".into(),
-                        ));
-                    };
-                    let Some(handle) = lazy_v.into_lazy() else {
+                    let entry_name =
+                        self.take_str_metered(name_v, "dir_tabulate_lazy entry name must be Str")?;
+                    if !matches!(lazy_v, Value::Lazy(_)) {
                         return Err(EvalError::TypeError(
                             "dir_tabulate_lazy entry value must be Lazy Bytes".into(),
                         ));
-                    };
-                    let me = Arc::clone(self);
+                    }
                     dir.try_insert(
                         entry_name,
-                        LazyArtifact::lazy_fallible(move || {
-                            match me.eval_term(&handle.expr, &handle.env_data) {
-                                Ok(v) if matches!(v, Value::Bytes(_)) => Ok(Artifact::Blob(
-                                    BlobRope::from_bytes(v.into_bytes().unwrap()),
-                                )),
-                                Ok(other) => Err(format!(
-                                    "lazy Dir entry expected Bytes, evaluated to {other}"
-                                )),
-                                Err(e) => Err(e.to_string()),
-                            }
-                        }),
+                        LazyArtifact::lazy_eval_blob(Arc::clone(self), lazy_v),
                     )
                     .map_err(EvalError::PrimOpError)?;
                 }
-                Value::Dir(dir)
+                Value::dir(dir)
             }
             _ => return Err(EvalError::UnknownSlot(name.to_string())),
         };
@@ -2514,8 +2631,11 @@ impl ObjectEvaluator {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
                 let st_mult = if is_lin { Usage::One } else { Usage::Many };
+                let mut last_live_nodes = 0usize;
+                let mut allocs_since_swap = 0usize;
                 for i in 0..n {
                     self.charge_steps(1)?;
+                    let live_before = *task_live;
                     state = self.invoke_sc_slots(
                         &sc,
                         vec![
@@ -2525,8 +2645,14 @@ impl ObjectEvaluator {
                         depth + 1,
                         task_live,
                     )?;
-                    self.arena
-                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
+                    let delta = task_live.saturating_sub(live_before);
+                    allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
+                    if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
+                        let live_now = symbolic_node_count(&state);
+                        self.arena.ping_pong_swap(task_live, base_mark, live_now);
+                        last_live_nodes = live_now;
+                        allocs_since_swap = 0;
+                    }
                 }
                 Ok(Some(state))
             }
@@ -2540,8 +2666,11 @@ impl ObjectEvaluator {
                 let sc = SecondClassFn {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
+                let mut last_live_nodes = 0usize;
+                let mut allocs_since_swap = 0usize;
                 for _ in 0..max_iters {
                     self.charge_steps(1)?;
+                    let live_before = *task_live;
                     let Some((done, next)) = self
                         .invoke_sc(&sc, vec![state], depth + 1, task_live)?
                         .into_pair()
@@ -2551,8 +2680,14 @@ impl ObjectEvaluator {
                         ));
                     };
                     state = next;
-                    self.arena
-                        .ping_pong_swap(task_live, base_mark, symbolic_node_count(&state));
+                    let delta = task_live.saturating_sub(live_before);
+                    allocs_since_swap = allocs_since_swap.saturating_add(delta.max(1));
+                    if last_live_nodes <= 32 || allocs_since_swap >= last_live_nodes {
+                        let live_now = symbolic_node_count(&state);
+                        self.arena.ping_pong_swap(task_live, base_mark, live_now);
+                        last_live_nodes = live_now;
+                        allocs_since_swap = 0;
+                    }
                     if matches!(done, Value::Bool(true)) {
                         break;
                     }
@@ -2592,100 +2727,81 @@ impl ObjectEvaluator {
                 Ok(Some(Value::pair(va, vb)))
             }
             "dir_insert_blob" if spine.len() == 3 => {
-                let Some(mut dir) = self
+                let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
-                    .into_dir()
+                    .into_dir_arc()
                 else {
                     return Err(EvalError::TypeError("dir_insert_blob expected Dir".into()));
                 };
-                let Some(entry_name) = self
-                    .eval_inner(spine[1], env, depth + 1, task_live)?
-                    .into_str()
-                else {
-                    return Err(EvalError::TypeError("dir_insert_blob expected Str".into()));
-                };
-                let Some(bytes) = self
+                let entry_name = self.take_str_metered(
+                    self.eval_inner(spine[1], env, depth + 1, task_live)?,
+                    "dir_insert_blob expected Str",
+                )?;
+                let Some(bytes_arc) = self
                     .eval_inner(spine[2], env, depth + 1, task_live)?
-                    .into_bytes()
+                    .into_bytes_arc()
                 else {
                     return Err(EvalError::TypeError(
                         "dir_insert_blob expected Bytes".into(),
                     ));
                 };
-                dir.try_insert(
-                    entry_name,
-                    LazyArtifact::eager(Artifact::Blob(BlobRope::from_bytes(bytes))),
-                )
-                .map_err(EvalError::PrimOpError)?;
-                Ok(Some(Value::Dir(dir)))
+                self.charge_dir_cow(&dir_arc)?;
+                Arc::make_mut(&mut dir_arc)
+                    .try_insert(
+                        entry_name,
+                        LazyArtifact::eager(Artifact::Blob(BlobRope::from_arc_bytes(bytes_arc))),
+                    )
+                    .map_err(EvalError::PrimOpError)?;
+                Ok(Some(Value::Dir(dir_arc)))
             }
             "dir_insert_dir" if spine.len() == 3 => {
-                let Some(mut dir) = self
+                let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
-                    .into_dir()
+                    .into_dir_arc()
                 else {
                     return Err(EvalError::TypeError("dir_insert_dir expected Dir".into()));
                 };
-                let Some(entry_name) = self
-                    .eval_inner(spine[1], env, depth + 1, task_live)?
-                    .into_str()
-                else {
-                    return Err(EvalError::TypeError("dir_insert_dir expected Str".into()));
-                };
-                let Some(sub) = self
-                    .eval_inner(spine[2], env, depth + 1, task_live)?
-                    .into_dir()
-                else {
-                    return Err(EvalError::TypeError(
-                        "dir_insert_dir expected sub Dir".into(),
-                    ));
-                };
-                dir.try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
+                let entry_name = self.take_str_metered(
+                    self.eval_inner(spine[1], env, depth + 1, task_live)?,
+                    "dir_insert_dir expected Str",
+                )?;
+                let sub = self.take_dir_metered(
+                    self.eval_inner(spine[2], env, depth + 1, task_live)?,
+                    "dir_insert_dir expected sub Dir",
+                )?;
+                self.charge_dir_cow(&dir_arc)?;
+                Arc::make_mut(&mut dir_arc)
+                    .try_insert(entry_name, LazyArtifact::eager(Artifact::Dir(sub)))
                     .map_err(EvalError::PrimOpError)?;
-                Ok(Some(Value::Dir(dir)))
+                Ok(Some(Value::Dir(dir_arc)))
             }
             "dir_insert_lazy_blob" if spine.len() == 3 => {
-                let Some(mut dir) = self
+                let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
-                    .into_dir()
+                    .into_dir_arc()
                 else {
                     return Err(EvalError::TypeError(
                         "dir_insert_lazy_blob expected Dir".into(),
                     ));
                 };
-                let Some(entry_name) = self
-                    .eval_inner(spine[1], env, depth + 1, task_live)?
-                    .into_str()
-                else {
-                    return Err(EvalError::TypeError(
-                        "dir_insert_lazy_blob expected Str".into(),
-                    ));
-                };
-                let Some(handle) = self
-                    .eval_inner(spine[2], env, depth + 1, task_live)?
-                    .into_lazy()
-                else {
+                let entry_name = self.take_str_metered(
+                    self.eval_inner(spine[1], env, depth + 1, task_live)?,
+                    "dir_insert_lazy_blob expected Str",
+                )?;
+                let lazy_v = self.eval_inner(spine[2], env, depth + 1, task_live)?;
+                if !matches!(lazy_v, Value::Lazy(_)) {
                     return Err(EvalError::TypeError(
                         "dir_insert_lazy_blob expected Lazy Bytes".into(),
                     ));
-                };
-                let me = Arc::clone(self);
-                dir.try_insert(
-                    entry_name,
-                    LazyArtifact::lazy_fallible(move || {
-                        match me.eval_term(&handle.expr, &handle.env_data) {
-                            Ok(v) if matches!(v, Value::Bytes(_)) => Ok(Artifact::Blob(
-                                BlobRope::from_bytes(v.into_bytes().unwrap()),
-                            )),
-                            Ok(other) => Err(format!(
-                                "lazy Dir entry expected Bytes, evaluated to {other}"
-                            )),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    }),
-                )
-                .map_err(EvalError::PrimOpError)?;
-                Ok(Some(Value::Dir(dir)))
+                }
+                self.charge_dir_cow(&dir_arc)?;
+                Arc::make_mut(&mut dir_arc)
+                    .try_insert(
+                        entry_name,
+                        LazyArtifact::lazy_eval_blob(Arc::clone(self), lazy_v),
+                    )
+                    .map_err(EvalError::PrimOpError)?;
+                Ok(Some(Value::Dir(dir_arc)))
             }
             "dir_tabulate_lazy" if spine.len() == 2 => {
                 let n_u64 = self
@@ -2707,36 +2823,238 @@ impl ObjectEvaluator {
                             "dir_tabulate_lazy f must return (Str, Lazy Bytes)".into(),
                         ));
                     };
-                    let Some(entry_name) = name_v.into_str() else {
-                        return Err(EvalError::TypeError(
-                            "dir_tabulate_lazy entry name must be Str".into(),
-                        ));
-                    };
-                    let Some(handle) = lazy_v.into_lazy() else {
+                    let entry_name =
+                        self.take_str_metered(name_v, "dir_tabulate_lazy entry name must be Str")?;
+                    if !matches!(lazy_v, Value::Lazy(_)) {
                         return Err(EvalError::TypeError(
                             "dir_tabulate_lazy entry value must be Lazy Bytes".into(),
                         ));
-                    };
-                    let me = Arc::clone(self);
+                    }
                     dir.try_insert(
                         entry_name,
-                        LazyArtifact::lazy_fallible(move || {
-                            match me.eval_term(&handle.expr, &handle.env_data) {
-                                Ok(v) if matches!(v, Value::Bytes(_)) => Ok(Artifact::Blob(
-                                    BlobRope::from_bytes(v.into_bytes().unwrap()),
-                                )),
-                                Ok(other) => Err(format!(
-                                    "lazy Dir entry expected Bytes, evaluated to {other}"
-                                )),
-                                Err(e) => Err(e.to_string()),
-                            }
-                        }),
+                        LazyArtifact::lazy_eval_blob(Arc::clone(self), lazy_v),
                     )
                     .map_err(EvalError::PrimOpError)?;
                 }
-                Ok(Some(Value::Dir(dir)))
+                Ok(Some(Value::dir(dir)))
             }
             _ => Ok(None),
+        }
+    }
+
+    fn charge_dir_cow(&self, dir_arc: &Arc<Dir>) -> Result<(), EvalError> {
+        if Arc::strong_count(dir_arc) > 1 {
+            self.charge_steps(dir_arc.len() / 8)?;
+        }
+        Ok(())
+    }
+
+    fn take_str_metered(&self, v: Value, err_msg: &str) -> Result<String, EvalError> {
+        let Some(arc) = v.into_str_arc() else {
+            return Err(EvalError::TypeError(err_msg.into()));
+        };
+        if Arc::strong_count(&arc) > 1 {
+            self.charge_steps(arc.len() / 64)?;
+        }
+        Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
+    }
+
+    fn take_dir_metered(&self, v: Value, err_msg: &str) -> Result<Dir, EvalError> {
+        let Some(arc) = v.into_dir_arc() else {
+            return Err(EvalError::TypeError(err_msg.into()));
+        };
+        if Arc::strong_count(&arc) > 1 {
+            self.charge_steps(arc.len() / 8)?;
+        }
+        Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
+    }
+
+    /// True iff `term` mentions free de Bruijn variable `target_idx` under `cutoff` binders in a
+    /// **runtime-evaluated** (non-`0`-erased) position (`AUD-063`, `R2-S3-09`, `R4-S3-04`).
+    fn term_mentions_runtime_free_var(
+        &self,
+        term: &Term,
+        target_idx: usize,
+        cutoff: usize,
+    ) -> bool {
+        if self.is_erased_proof_term(term, 8) {
+            return false;
+        }
+        match term {
+            Term::Type(_)
+            | Term::Prop
+            | Term::UnitTy
+            | Term::BoolTy
+            | Term::IntTy(_)
+            | Term::StrTy
+            | Term::BytesTy
+            | Term::RecordTy(_)
+            | Term::ArrayTy { .. }
+            | Term::LazyTy(_)
+            | Term::BorrowTy(_)
+            | Term::IsFlat(_)
+            | Term::FlatProof(_)
+            | Term::DataTy { .. }
+            | Term::Pi { .. }
+            | Term::Sigma { .. }
+            | Term::Eq { .. }
+            | Term::Refl { .. }
+            | Term::UnitVal
+            | Term::BoolVal(_)
+            | Term::IntVal(_, _)
+            | Term::StrVal(_)
+            | Term::BytesVal(_)
+            | Term::Global(_) => false,
+            Term::Var(i) => target_idx.checked_add(cutoff).is_some_and(|t| *i == t),
+            Term::Lam { body, .. } => {
+                self.term_mentions_runtime_free_var(body, target_idx, cutoff + 1)
+            }
+            Term::App { .. } => {
+                // Unpack curried application spine and skip `0`-erased parameter positions (`R4-S3-04`).
+                let mut spine: Vec<&Term> = Vec::new();
+                let mut head = term;
+                while let Term::App { fun, arg } = head {
+                    spine.push(arg);
+                    head = fun;
+                }
+                spine.reverse();
+                if self.term_mentions_runtime_free_var(head, target_idx, cutoff) {
+                    return true;
+                }
+                // Determine erased parameter positions for builtins, direct lambdas, or global contracts.
+                let mut erased_args: Vec<bool> = vec![false; spine.len()];
+                match head {
+                    Term::Global(name) => {
+                        if let Some((_, mask)) = builtin_spec(name) {
+                            for (i, slot) in erased_args.iter_mut().enumerate() {
+                                if i < 32 && (mask & (1u32 << i)) != 0 {
+                                    *slot = true;
+                                }
+                            }
+                        } else if let Some(
+                            ResolvedSlot::Term { contract, .. }
+                            | ResolvedSlot::Abstract { contract, .. },
+                        ) = self.object.slots.get(&SlotPath::from_dotted(name))
+                        {
+                            let mut cur = self.unfold_type_head(contract, 16).into_owned();
+                            for slot in &mut erased_args {
+                                if let Term::Pi {
+                                    mult,
+                                    param_ty,
+                                    body_ty,
+                                } = cur
+                                {
+                                    *slot =
+                                        mult == Usage::Zero || self.is_erased_type(&param_ty, 16);
+                                    cur = self.unfold_type_head(&body_ty, 16).into_owned();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Term::Lam { .. } => {
+                        let mut cur = head;
+                        for slot in &mut erased_args {
+                            if let Term::Lam {
+                                mult,
+                                param_ty,
+                                body,
+                            } = cur
+                            {
+                                *slot = *mult == Usage::Zero || self.is_erased_type(param_ty, 16);
+                                cur = body;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for (a, is_erased) in spine.into_iter().zip(erased_args) {
+                    if !is_erased && self.term_mentions_runtime_free_var(a, target_idx, cutoff) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Term::Let {
+                mult,
+                ty,
+                val,
+                body,
+            } => {
+                let val_erased = *mult == Usage::Zero || self.is_erased_type(ty, 16);
+                (!val_erased && self.term_mentions_runtime_free_var(val, target_idx, cutoff))
+                    || self.term_mentions_runtime_free_var(body, target_idx, cutoff + 1)
+            }
+            Term::Pair {
+                fst_mult,
+                fst,
+                snd,
+                sigma_ty,
+            } => {
+                let u = self.unfold_type_head(sigma_ty, 16);
+                let fst_erased = *fst_mult == Usage::Zero
+                    || matches!(u.as_ref(), Term::Sigma { fst_ty, .. } if self.is_erased_type(fst_ty, 16));
+                let snd_erased = matches!(u.as_ref(), Term::Sigma { snd_ty, .. } if self.is_erased_type(&snd_ty.subst_top(fst), 16));
+                (!fst_erased && self.term_mentions_runtime_free_var(fst, target_idx, cutoff))
+                    || (!snd_erased && self.term_mentions_runtime_free_var(snd, target_idx, cutoff))
+            }
+            Term::LetPair { pair, body } => {
+                self.term_mentions_runtime_free_var(pair, target_idx, cutoff)
+                    || self.term_mentions_runtime_free_var(body, target_idx, cutoff + 2)
+            }
+            Term::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                self.term_mentions_runtime_free_var(cond, target_idx, cutoff)
+                    || self.term_mentions_runtime_free_var(then_br, target_idx, cutoff)
+                    || self.term_mentions_runtime_free_var(else_br, target_idx, cutoff)
+            }
+            Term::PrimOp {
+                op: PrimOp::IntExact(_, _),
+                args,
+            } => args
+                .iter()
+                .take(2)
+                .any(|a| self.term_mentions_runtime_free_var(a, target_idx, cutoff)),
+            Term::PrimOp { args, .. } => args
+                .iter()
+                .any(|a| self.term_mentions_runtime_free_var(a, target_idx, cutoff)),
+            Term::RecordVal(fs) => fs
+                .iter()
+                .any(|(_, v)| self.term_mentions_runtime_free_var(v, target_idx, cutoff)),
+            Term::Proj { expr, .. } | Term::LazyVal(expr) | Term::Force(expr) => {
+                self.term_mentions_runtime_free_var(expr, target_idx, cutoff)
+            }
+            Term::Ctor { fields, .. } => fields
+                .iter()
+                .any(|f| self.term_mentions_runtime_free_var(f, target_idx, cutoff)),
+            Term::Match {
+                scrutinee, arms, ..
+            } => {
+                self.term_mentions_runtime_free_var(scrutinee, target_idx, cutoff)
+                    || arms.iter().any(|a| {
+                        cutoff.checked_add(a.field_count).is_none_or(|nc| {
+                            self.term_mentions_runtime_free_var(&a.body, target_idx, nc)
+                        })
+                    })
+            }
+            Term::Rec { body, .. } => {
+                self.term_mentions_runtime_free_var(body, target_idx, cutoff + 2)
+            }
+            Term::Borrow { target, obs, cont } => {
+                self.term_mentions_runtime_free_var(target, target_idx, cutoff)
+                    || self.term_mentions_runtime_free_var(obs, target_idx, cutoff + 1)
+                    || self.term_mentions_runtime_free_var(cont, target_idx, cutoff + 2)
+            }
+            Term::TryAlt { primary, fallback } => {
+                self.term_mentions_runtime_free_var(primary, target_idx, cutoff)
+                    || self.term_mentions_runtime_free_var(fallback, target_idx, cutoff)
+            }
         }
     }
 
@@ -3354,108 +3672,6 @@ fn runtime_var_uses_at_most_one(term: &Term, target: usize, saturated_lams: usiz
     count_uses(term, target, saturated_lams) <= 1
 }
 
-/// True iff `term` mentions free de Bruijn variable `target_idx` under `cutoff` binders in a
-/// **runtime-evaluated** (non-`0`-erased) position (`AUD-063`, `R2-S3-09`, `R2-S3-Low1`).
-fn term_mentions_runtime_free_var(term: &Term, target_idx: usize, cutoff: usize) -> bool {
-    match term {
-        // Strictly `0`-erased type/proof positions never capture runtime values!
-        Term::Type(_)
-        | Term::Prop
-        | Term::UnitTy
-        | Term::BoolTy
-        | Term::IntTy(_)
-        | Term::StrTy
-        | Term::BytesTy
-        | Term::RecordTy(_)
-        | Term::ArrayTy { .. }
-        | Term::LazyTy(_)
-        | Term::BorrowTy(_)
-        | Term::IsFlat(_)
-        | Term::FlatProof(_)
-        | Term::DataTy { .. }
-        | Term::Pi { .. }
-        | Term::Sigma { .. }
-        | Term::Eq { .. }
-        | Term::Refl { .. }
-        | Term::UnitVal
-        | Term::BoolVal(_)
-        | Term::IntVal(_, _)
-        | Term::StrVal(_)
-        | Term::BytesVal(_)
-        | Term::Global(_) => false,
-        Term::Var(i) => target_idx.checked_add(cutoff).is_some_and(|t| *i == t),
-        Term::Lam { body, .. } => term_mentions_runtime_free_var(body, target_idx, cutoff + 1),
-        Term::App { fun, arg } => {
-            term_mentions_runtime_free_var(fun, target_idx, cutoff)
-                || term_mentions_runtime_free_var(arg, target_idx, cutoff)
-        }
-        Term::Let {
-            mult, val, body, ..
-        } => {
-            (*mult != Usage::Zero && term_mentions_runtime_free_var(val, target_idx, cutoff))
-                || term_mentions_runtime_free_var(body, target_idx, cutoff + 1)
-        }
-        Term::Pair {
-            fst_mult, fst, snd, ..
-        } => {
-            (*fst_mult != Usage::Zero && term_mentions_runtime_free_var(fst, target_idx, cutoff))
-                || term_mentions_runtime_free_var(snd, target_idx, cutoff)
-        }
-        Term::LetPair { pair, body } => {
-            term_mentions_runtime_free_var(pair, target_idx, cutoff)
-                || term_mentions_runtime_free_var(body, target_idx, cutoff + 2)
-        }
-        Term::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            term_mentions_runtime_free_var(cond, target_idx, cutoff)
-                || term_mentions_runtime_free_var(then_br, target_idx, cutoff)
-                || term_mentions_runtime_free_var(else_br, target_idx, cutoff)
-        }
-        Term::PrimOp {
-            op: PrimOp::IntExact(_, _),
-            args,
-        } => args
-            .iter()
-            .take(2)
-            .any(|a| term_mentions_runtime_free_var(a, target_idx, cutoff)),
-        Term::PrimOp { args, .. } => args
-            .iter()
-            .any(|a| term_mentions_runtime_free_var(a, target_idx, cutoff)),
-        Term::RecordVal(fs) => fs
-            .iter()
-            .any(|(_, v)| term_mentions_runtime_free_var(v, target_idx, cutoff)),
-        Term::Proj { expr, .. } | Term::LazyVal(expr) | Term::Force(expr) => {
-            term_mentions_runtime_free_var(expr, target_idx, cutoff)
-        }
-        Term::Ctor { fields, .. } => fields
-            .iter()
-            .any(|f| term_mentions_runtime_free_var(f, target_idx, cutoff)),
-        Term::Match {
-            scrutinee, arms, ..
-        } => {
-            term_mentions_runtime_free_var(scrutinee, target_idx, cutoff)
-                || arms.iter().any(|a| {
-                    cutoff
-                        .checked_add(a.field_count)
-                        .is_none_or(|nc| term_mentions_runtime_free_var(&a.body, target_idx, nc))
-                })
-        }
-        Term::Rec { body, .. } => term_mentions_runtime_free_var(body, target_idx, cutoff + 2),
-        Term::Borrow { target, obs, cont } => {
-            term_mentions_runtime_free_var(target, target_idx, cutoff)
-                || term_mentions_runtime_free_var(obs, target_idx, cutoff + 1)
-                || term_mentions_runtime_free_var(cont, target_idx, cutoff + 2)
-        }
-        Term::TryAlt { primary, fallback } => {
-            term_mentions_runtime_free_var(primary, target_idx, cutoff)
-                || term_mentions_runtime_free_var(fallback, target_idx, cutoff)
-        }
-    }
-}
-
 /// Iteratively check if `val` transitively holds a `Value::Dir`, memoizing all `Arc`-shared
 /// DAG nodes so shared DAGs run in `O(unique nodes)` without stack overflow (`R2-S3-07`, `R3-S3-05`).
 fn value_contains_dir(val: &Value) -> bool {
@@ -3647,7 +3863,9 @@ pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
                 .map_or((false, 0), |&v| (true, v as u64));
             Ok(Value::pair(Value::Bool(ok), Value::Int(IntKind::U8, val)))
         }
-        (PrimOp::BytesEq, [Value::Bytes(a), Value::Bytes(b)]) => Ok(Value::Bool(a == b)),
+        (PrimOp::BytesEq, [Value::Bytes(a), Value::Bytes(b)]) => {
+            Ok(Value::Bool(Arc::ptr_eq(a, b) || a == b))
+        }
         _ => Err(EvalError::TypeError(format!(
             "PrimOp {op:?} unexpected args"
         ))),

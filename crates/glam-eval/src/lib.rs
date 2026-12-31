@@ -2061,4 +2061,287 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r4_s3_dir_arc_lazy_drop_arena_erasure_and_bytes_eq() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object};
+
+        let eval_src = |src: &str, cfg: EvalConfig| -> Arc<ObjectEvaluator> {
+            let mut store = SpecStore::new();
+            let tx = glam_obj::parse_tx_sexpr(src)
+                .unwrap_or_else(|e| panic!("parse failed: {e}\nsrc={src}"));
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+                .unwrap_or_else(|e| panic!("check failed: {e}\nsrc={src}"));
+            ObjectEvaluator::new(rep.resolved, cfg)
+        };
+
+        // ------------------------------------------------------------------
+        // R4-S3-04: All 6 Prop/type erasure & `unfold_type_head` gaps!
+        // ------------------------------------------------------------------
+        {
+            let ev = eval_src(
+                "(:tx
+                  (:introduce p : (:sigma ($pf : (:pi (($i : :U64)) (:Eq :U64 $i $i))) :U64) =
+                    (:pair ($ (:lam ($i : :U64) (:refl :U64 $i))) 42
+                      : (:sigma ($pf : (:pi (($i : :U64)) (:Eq :U64 $i $i))) :U64)))
+                  (:introduce out1 : :U64 = (:let-pair ($pf $x) p $x))
+
+                  (:introduce mk_rec : (:-> ($ (:pi (($i : :U64)) (:Eq :U64 $i $i))) (:Record (x :U64) (p (:pi (($i : :U64)) (:Eq :U64 $i $i))))) =
+                    (:lam ($pf : (:pi (($i : :U64)) (:Eq :U64 $i $i)))
+                      (:record (x 42) (p $pf))))
+                  (:introduce out2 : :U64 =
+                    (:proj (mk_rec (:lam ($i : :U64) (:refl :U64 $i))) x))
+
+                  (:abstract pf : (:pi (($n : :U64)) (:Eq :U64 $n $n)))
+                  (:introduce use_pf : (:-> ($ (:Eq :U64 1 1)) :U64) = (:lam ($q : (:Eq :U64 1 1)) 42))
+                  (:introduce out3 : :U64 = (use_pf (pf 1)))
+
+                  (:introduce out4 : :U64 =
+                    (:borrow 42 &rx ($a ~pf) (:lam ($i : :U64) (:refl :U64 $i)) $a))
+
+                  (:introduce FnIf : (:-> ($ :U64) (:Type 0)) =
+                    (:lam ($n : :U64) (:if (:u64.eq $n 0) (:-> ($ :U64) :U64) :U64)))
+                  (:introduce inc : (FnIf 0) = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
+                  (:introduce inc2 : (FnIf 0) = (:if :true inc inc))
+                  (:introduce out5 : :U64 = (:let ($f : (FnIf 0)) inc2 ($f 41)))
+
+                  (:introduce skip : (:-> (~ :U64) ($ :U64) :U64) =
+                    (:lam ((~n : :U64) ($x : :U64)) $x))
+                  (:introduce out6 : :U64 =
+                    (:let ($f : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                      (:force (:lazy (skip ($f 4) 42))))))",
+                EvalConfig::default(),
+            );
+            for slot in ["out1", "out2", "out3", "out4", "out5", "out6"] {
+                assert_eq!(
+                    ev.eval_slot(&SlotPath::single(slot))
+                        .unwrap_or_else(|e| panic!("R4-S3-04 {slot} failed: {e}")),
+                    Value::Int(IntKind::U64, 42),
+                    "R4-S3-04: {slot} must evaluate to 42"
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S3-07: `FragmentBuf::duplicate_symbols` determinism (1T == NT)!
+        // ------------------------------------------------------------------
+        {
+            let items = [0u32, 1, 2, 3];
+            let emit =
+                |&id: &u32, buf: &mut FragmentBuf, _: &mut WriteOncePool<u64, Vec<u8>>| match id {
+                    0 => {
+                        buf.publish("a", LabelId::new(0, 0));
+                        buf.publish("b", LabelId::new(0, 1));
+                    }
+                    1 => {}
+                    2 => {
+                        buf.publish("b", LabelId::new(2, 1));
+                    }
+                    _ => {
+                        buf.publish("a", LabelId::new(3, 0));
+                    }
+                };
+            let (t1, p1) = par_emit(&items, 1, emit);
+            let (t2, p2) = par_emit(&items, 2, emit);
+            assert_eq!(
+                layout_and_relax(&t1, &p1).err(),
+                layout_and_relax(&t2, &p2).err(),
+                "R4-S3-07: duplicate symbol error must be identical across 1T and 2T"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S3-05: `PrimOp::BytesEq` meters O(N) unequal-Arc scans & short-circuits Arc::ptr_eq!
+        // ------------------------------------------------------------------
+        {
+            let ev = eval_src(
+                "(:tx
+                  (:introduce big : :Bytes =
+                    (:for-range :Bytes 16 #x\"41\"
+                      (:lam (($i : :U64) ($b : :Bytes)) (:bytes.concat $b $b))))
+                  (:introduce same_ptr : :Bool =
+                    (:let ($b : :Bytes) big
+                      (:for-range :Bool 500 :true
+                        (:lam (($i : :U64) ($acc : :Bool)) (:bytes.eq $b $b)))))
+                  (:introduce diff_ptr : :Bool =
+                    (:let ($b1 : :Bytes) (:bytes.concat big #x\"00\")
+                      (:let ($b2 : :Bytes) (:bytes.concat big #x\"00\")
+                        (:for-range :Bool 500 :true
+                          (:lam (($i : :U64) ($acc : :Bool)) (:bytes.eq $b1 $b2)))))))",
+                EvalConfig {
+                    max_steps: 40_000,
+                    threads: 1,
+                    par_threshold: 4096,
+                },
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("same_ptr"))
+                    .expect("R4-S3-05a: Arc::ptr_eq same-ptr bytes.eq must be O(1)"),
+                Value::Bool(true)
+            );
+            assert!(
+                matches!(
+                    ev.eval_slot(&SlotPath::single("diff_ptr")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R4-S3-05b: repeated 64 KiB distinct-Arc bytes.eq must exhaust step budget"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S3-06: `Dir::try_collect_blobs` caps DAG zip-bomb (`2^40` paths)!
+        // ------------------------------------------------------------------
+        {
+            let ev = eval_src(
+                "(:tx
+                  (:introduce dir_bomb : :Dir =
+                    (:for-range :Dir 40 (:dir-insert-blob :dir-empty \"f\" #x\"00\")
+                      (:lam (($i : :U64) ($d : :Dir))
+                        (:dir-insert-dir (:dir-insert-dir :dir-empty \"a\" $d) \"b\" $d)))))",
+                EvalConfig::default(),
+            );
+            let dir = ev
+                .eval_slot(&SlotPath::single("dir_bomb"))
+                .expect("R4-S3-06: eval dir_bomb")
+                .into_dir()
+                .expect("Dir");
+            let _ = dir
+                .try_content_hash()
+                .expect("R4-S3-06: DAG-memoized try_content_hash succeeds");
+            assert!(
+                dir.try_collect_blobs().is_err(),
+                "R4-S3-06: 2^40 DAG Dir must fail cleanly with entry cap instead of hanging/OOMing"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S3-01: `Value::Dir` is `Arc`-wrapped (`O(1)` clone) + COW dir_insert
+        // step metering + zero-copy shared `BlobRope`!
+        // ------------------------------------------------------------------
+        {
+            let t0 = std::time::Instant::now();
+            let ev_share = eval_src(
+                "(:tx
+                  (:introduce big_d : :Dir =
+                    (:dir-tabulate-lazy 1000
+                      (:lam ($i : :U64)
+                        (:pair ($ (:str.concat \"k_\" (:str.from-u64 $i))) (:lazy #x\"00\")
+                          : (:prod :Str (:Lazy :Bytes))))))
+                  (:introduce arr_d : (:Array 1000 :Dir) =
+                    (:let ($d : :Dir) big_d
+                      (:array-tabulate :Dir 1000 (:lam ($i : :U64) $d)))))",
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: 4096,
+                },
+            );
+            let _ = ev_share
+                .eval_slot(&SlotPath::single("arr_d"))
+                .expect("R4-S3-01a: Arc<Dir> sharing across 1000 array slots must be O(1) & fast");
+            assert!(
+                t0.elapsed().as_millis() < 2000,
+                "R4-S3-01a: Arc<Dir> cloning took too long: {:?}",
+                t0.elapsed()
+            );
+
+            // COW dir_insert_blob in a loop on a shared large Dir must meter COW copies!
+            let ev_cow = eval_src(
+                "(:tx
+                  (:introduce big_blob : :Bytes =
+                    (:for-range :Bytes 16 #x\"41\"
+                      (:lam (($i : :U64) ($b : :Bytes)) (:bytes.concat $b $b))))
+                  (:introduce cow_dirs : :Dir =
+                    (:let ($b : :Bytes) big_blob
+                      (:for-range :Dir 1500 :dir-empty
+                        (:lam (($i : :U64) ($d : :Dir))
+                          (:dir-insert-blob $d (:str.from-u64 $i) $b))))))",
+                EvalConfig {
+                    max_steps: 50_000,
+                    threads: 1,
+                    par_threshold: 4096,
+                },
+            );
+            assert!(
+                matches!(
+                    ev_cow.eval_slot(&SlotPath::single("cow_dirs")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R4-S3-01b: quadratic COW Dir inserts must exhaust step budget instead of unmetered O(N^2)"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S3-02: 10,000-deep unforced `LazyArtifact` thunk chains capturing
+        // `Value::Dir` MUST drop and force in O(1) Rust stack (no SIGSEGV)!
+        // ------------------------------------------------------------------
+        {
+            let ev_drop = eval_src(
+                "(:tx
+                  (:introduce drop_bomb_used : :Dir =
+                    (:for-range :Dir 10000 :dir-empty
+                      (:lam (($i : :U64) ($d : :Dir))
+                        (:dir-insert-lazy-blob :dir-empty \"x\"
+                          (:lazy (:let ($u : :Dir) $d #x\"00\")))))))",
+                EvalConfig {
+                    max_steps: 300_000,
+                    threads: 1,
+                    par_threshold: 4096,
+                },
+            );
+            let v = ev_drop
+                .eval_slot(&SlotPath::single("drop_bomb_used"))
+                .expect("R4-S3-02: eval drop_bomb_used");
+            let d = v.into_dir().expect("Dir");
+            let opened = d
+                .try_open_path(&["x"])
+                .expect("R4-S3-02: forcing top lazy entry must not overflow stack");
+            assert!(opened.is_some());
+            drop(opened);
+            drop(d);
+        }
+
+        // ------------------------------------------------------------------
+        // R4-S3-03: O(N) amortized `for_range` linked-list & `ArrayBuf::generic`
+        // over shared DAG (eliminating O(N^2) / O(M*K) symbolic_node_count hangs)!
+        // ------------------------------------------------------------------
+        {
+            let t0 = std::time::Instant::now();
+            let ev_list = eval_src(
+                "(:tx
+                  (:data List () (Nil) (Cons ($ :U64) ($ .)))
+                  (:introduce fast_list : List =
+                    (:for-range List 12000 (:ctor List.Nil)
+                      (:lam (($i : :U64) ($xs : List)) (:ctor List.Cons $i $xs))))
+                  (:data P () (Leaf) (Node ($ .) ($ .)))
+                  (:introduce dag5k : P =
+                    (:for-range P 5000 (:ctor P.Leaf)
+                      (:lam (($i : :U64) ($p : P)) (:ctor P.Node $p $p))))
+                  (:introduce fast_arr : (:Array 10000 P) =
+                    (:let ($p : P) dag5k
+                      (:array-tabulate P 10000 (:lam ($i : :U64) $p)))))",
+                EvalConfig {
+                    max_steps: 300_000,
+                    threads: 1,
+                    par_threshold: 4096,
+                },
+            );
+            let _ = ev_list
+                .eval_slot(&SlotPath::single("fast_list"))
+                .expect("R4-S3-03a: 12k linked list");
+            let _ = ev_list
+                .eval_slot(&SlotPath::single("fast_arr"))
+                .expect("R4-S3-03b: 10k array of 5k DAG");
+            assert!(
+                t0.elapsed().as_millis() < 2500,
+                "R4-S3-03: linked list + DAG array should be O(N) fast (<2.5s), took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }
