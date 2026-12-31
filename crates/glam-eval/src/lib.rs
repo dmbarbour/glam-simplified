@@ -4285,4 +4285,213 @@ mod tests {
             assert_eq!(v, Value::Int(IntKind::U64, 1 << 23));
         }
     }
+
+    #[test]
+    fn audit_r10_s3_erasure_rec_prop_borrow_and_match() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let eval_checked = |src: &str, slot: &str| -> Value {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), h)
+                .unwrap_or_else(|e| panic!("check failed: {e:?}\n{src}"));
+            ObjectEvaluator::new(
+                rep.resolved,
+                EvalConfig {
+                    max_steps: 100_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .eval_slot(&SlotPath::single(slot))
+            .unwrap_or_else(|e| panic!("eval failed on slot {slot}: {e:?}\n{src}"))
+        };
+
+        // ------------------------------------------------------------------
+        // R10-S3-01 (HIGH): `eval_lazy_val` strips outer `Record` referenced only
+        // in erased `Proj` to `Value::Erased`; `Force` MUST keep `Proj` erased!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($r : (:Record (x :U64) (p (:Eq :U64 1 1))))
+                    (:record (x 1) (p (:refl :U64 1)))
+                    (:let ($l : (:Lazy (:Record (k :U64) (q (:-> ($ :U64) (:Eq :U64 1 1))))))
+                      (:lazy (:record (k 7) (q (:lam ($z : :U64) (:proj $r p)))))
+                      (:proj (:force $l) k)))))"#;
+            assert_eq!(eval_checked(src, "main"), Value::Int(IntKind::U64, 7));
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S3-02 (HIGH): `Term::Rec` type hint must be `Pi(mult, arg_ty, ret_ty)`
+        // and `collect_runtime_free_vars` must bind `rec_self`'s `Pi` type!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:data Nat () (Z) (S ($ .)))
+                (:introduce main : :U64 =
+                  (:let ($f : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                    (:let ($l : (:Lazy :U64))
+                      (:lazy
+                        ((:rec ($go $n : Nat) -> (:-> (~ (:Eq :U64 ($f 0) ($f 0))) :U64)
+                           (:match $n Nat (:-> (~ (:Eq :U64 ($f 0) ($f 0))) :U64)
+                             (:arm Z () (:lam (~p : (:Eq :U64 ($f 0) ($f 0))) 42))
+                             (:arm S ($m)
+                               (:lam (~p : (:Eq :U64 ($f 0) ($f 0)))
+                                 (($go $m) (:refl :U64 ($f 0)))))))
+                         (:ctor Nat.S (:ctor Nat.Z))
+                         (:refl :U64 ($f 0))))
+                      (:force $l)))))"#;
+            assert_eq!(eval_checked(src, "main"), Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S3-03 (HIGH): Local `Prop` binder (`prop_vars`), dependent `App`
+        // returning `Prop`, and `Match` with `Prop` `ret_ty` on abstract scrutinee.
+        // ------------------------------------------------------------------
+        {
+            // (a) Local `(~P : :Prop)` binder erasing `($pf : ~P)` arg & proof lambda!
+            let src_a = r#"(:tx
+                (:abstract abs_pf : (:Eq :U64 0 0))
+                (:introduce main : :U64 =
+                  ((:lam ((~P : :Prop) ($pf : ~P))
+                     (:proj (:record (k 9) (q (:lam ($z : :U64) $pf))) k))
+                   (:Eq :U64 0 0)
+                   abs_pf)))"#;
+            assert_eq!(eval_checked(src_a, "main"), Value::Int(IntKind::U64, 9));
+
+            // (b) Dependent `App` returning `Prop` (type-level erased) when specialized to `:false`!
+            let src_b = r#"(:tx
+                (:abstract dep_fn : (:pi (($b : :Bool)) (:if $b :U64 :Prop)))
+                (:introduce main : :U64 =
+                  (:proj (:record (k 11) (p (dep_fn :false))) k)))"#;
+            assert_eq!(eval_checked(src_b, "main"), Value::Int(IntKind::U64, 11));
+
+            // (c) `Match` with `Prop`-sorted `ret_ty` on abstract scrutinee via `eval_term` & `~P`!
+            let src_c = r#"(:tx
+                (:data Bit () (B0) (B1))
+                (:abstract abs_bit : Bit)
+                (:introduce main : :U64 =
+                  ((:lam ((~P : :Prop) ($q : ~P)) 13)
+                   (:Eq :U64 0 0)
+                   (:match abs_bit Bit (:Eq :U64 0 0)
+                     (:arm B0 () (:refl :U64 0))
+                     (:arm B1 () (:refl :U64 0))))))"#;
+            assert_eq!(eval_checked(src_c, "main"), Value::Int(IntKind::U64, 13));
+
+            // Direct `eval_term` on `Match` returning `Prop` with abstract scrutinee:
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let tx = parse_tx_sexpr(
+                r#"(:tx
+                    (:data Bit () (B0) (B1))
+                    (:abstract abs_bit : Bit)
+                    (:introduce prf : (:Eq :U64 0 0) =
+                      (:match abs_bit Bit (:Eq :U64 0 0)
+                        (:arm B0 () (:refl :U64 0))
+                        (:arm B1 () (:refl :U64 0)))))"#,
+            )
+            .unwrap();
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), h).unwrap();
+            let body = match rep.resolved.slots.get(&SlotPath::single("prf")).unwrap() {
+                glam_obj::ResolvedSlot::Term { layers, .. } => layers.last().unwrap().term.clone(),
+                _ => panic!("expected term"),
+            };
+            let ev = ObjectEvaluator::new(
+                rep.resolved,
+                EvalConfig {
+                    max_steps: 100_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            );
+            assert_eq!(
+                ev.eval_term(&body, &[]).expect("R10-S3-03c eval_term"),
+                Value::Erased
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S3-04 (HIGH): `collect_runtime_free_vars` + `infer_erasure_type_hint`
+        // for `If`/`Let`/`LetPair`/`Borrow`/`Lam` application heads in `LazyVal`!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce main : :U64 =
+                  (:let ($f : (:-> ($ :U64) :U64)) (:lam ($x : :U64) $x)
+                    (:let ($l : (:Lazy :U64))
+                      (:lazy
+                        (:u64.add.wrap
+                          ((:if :true
+                             (:lam (~p : (:Eq :U64 ($f 0) ($f 0))) 17)
+                             (:lam (~p : (:Eq :U64 ($f 0) ($f 0))) 18))
+                           (:refl :U64 ($f 0)))
+                          ((:lam ($y : :U64)
+                             (:let ($g : (:-> (~ (:Eq :U64 ($f 0) ($f 0))) :U64))
+                               (:lam (~p : (:Eq :U64 ($f 0) ($f 0))) $y)
+                               $g))
+                           25
+                           (:refl :U64 ($f 0)))))
+                      (:force $l)))))"#;
+            assert_eq!(eval_checked(src, "main"), Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S3-05 (MEDIUM): `Term::Borrow` targeting a second-class function!
+        // ------------------------------------------------------------------
+        {
+            let src = r#"(:tx
+                (:introduce main : :U64 =
+                  (:borrow (:lam ($x : :U64) (:u64.add.wrap $x 1)) &bf ($f $r)
+                    0
+                    ($f 41))))"#;
+            assert_eq!(eval_checked(src, "main"), Value::Int(IntKind::U64, 42));
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S3-06 (MEDIUM): Stuck `Term::Match` in type position returning `Prop`
+        // & `Term::Pair` of `Prop`-sorted `Sigma(Prop, Prop)` in `is_erased_proof_term`!
+        // ------------------------------------------------------------------
+        {
+            let src_a = r#"(:tx
+                (:data Bit () (B0) (B1))
+                (:abstract abs_pf : (:Eq :U64 0 0))
+                (:abstract id_match_prop :
+                  (:pi (($b : Bit)
+                        (!pf : (:match $b Bit :Prop
+                                 (:arm B0 () (:Eq :U64 0 0))
+                                 (:arm B1 () (:Eq :U64 1 1)))))
+                    (:Lazy (:match $b Bit :Prop
+                             (:arm B0 () (:Eq :U64 0 0))
+                             (:arm B1 () (:Eq :U64 1 1))))))
+                (:introduce main : :U64 =
+                  (:proj
+                    (:record
+                      (k 23)
+                      (q (:lam ($z : :U64) (id_match_prop (:ctor Bit.B0) abs_pf))))
+                    k)))"#;
+            assert_eq!(eval_checked(src_a, "main"), Value::Int(IntKind::U64, 23));
+
+            let src_b = r#"(:tx
+                (:introduce main : :U64 =
+                  (:proj
+                    (:record
+                      (k 29)
+                      (q (:lam ($z : :U64)
+                           (:pair ($ (:refl :U64 0)) (:refl :U64 1)
+                             : (:sigma ($p : (:Eq :U64 0 0)) (:Eq :U64 1 1))))))
+                    k)))"#;
+            assert_eq!(eval_checked(src_b, "main"), Value::Int(IntKind::U64, 29));
+        }
+    }
 }
