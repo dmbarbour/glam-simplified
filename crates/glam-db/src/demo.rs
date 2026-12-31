@@ -148,12 +148,12 @@ pub fn seed_demo_projects_with_force(
     );
     let probe_bytes = Term::app(
         Term::app(
-            Term::Global("array_u32_to_bytes_le".into()),
+            Term::Global(":array_u32_to_bytes_le".into()),
             Term::Global("abi.stack_align".into()),
         ),
         Term::app(
             Term::app(
-                Term::app(Term::Global("array_tabulate".into()), u32_ty.clone()),
+                Term::app(Term::Global(":array_tabulate".into()), u32_ty.clone()),
                 Term::Global("abi.stack_align".into()),
             ),
             Term::Global("encode_probe_addi".into()),
@@ -162,16 +162,16 @@ pub fn seed_demo_projects_with_force(
     let meta_out_dir = Term::app(
         Term::app(
             Term::app(
-                Term::Global("dir_insert_dir".into()),
-                Term::Global("dir_empty".into()),
+                Term::Global(":dir_insert_dir".into()),
+                Term::Global(":dir_empty".into()),
             ),
             Term::StrVal("bin".into()),
         ),
         Term::app(
             Term::app(
                 Term::app(
-                    Term::Global("dir_insert_lazy_blob".into()),
-                    Term::Global("dir_empty".into()),
+                    Term::Global(":dir_insert_lazy_blob".into()),
+                    Term::Global(":dir_empty".into()),
                 ),
                 Term::StrVal("rv64_probe.bin".into()),
             ),
@@ -310,7 +310,7 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["asm", "result"]),
                 ClauseKind::Introduce {
-                    contract: Term::Global("Dir".into()),
+                    contract: Term::Global(":Dir".into()),
                     body: SlotBody::term(
                         meta_out_dir,
                         vec![ReadDep::interface(SlotPath::single("probe_code_bytes"))],
@@ -338,6 +338,20 @@ pub fn seed_demo_projects_with_force(
                             ReadDep::impl_dep(SlotPath::new(["abi", "stack_align"])),
                         ],
                     ),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::single("wrap_cycles"),
+                ClauseKind::Introduce {
+                    contract: u64_fn.clone(),
+                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
+                },
+            ))
+            .with_clause(SlotClause::new(
+                SlotPath::single("wrap_taint"),
+                ClauseKind::Introduce {
+                    contract: u64_fn.clone(),
+                    body: SlotBody::term(Term::lam(Usage::Many, u64_ty.clone(), Term::Var(0)), vec![]),
                 },
             ))
             .with_clause(SlotClause::new(
@@ -374,7 +388,10 @@ pub fn seed_demo_projects_with_force(
                                 Term::app(prior_ref(&exec_add_path), Term::Var(0)),
                             ),
                         ),
-                        vec![ReadDep::prior_interface(exec_add_path.clone())],
+                        vec![
+                            ReadDep::interface(SlotPath::single("wrap_cycles")),
+                            ReadDep::prior_interface(exec_add_path.clone()),
+                        ],
                     ),
                     uses_prior: true,
                 },
@@ -448,7 +465,10 @@ pub fn seed_demo_projects_with_force(
                                 Term::app(prior_ref(&exec_add_path), Term::Var(0)),
                             ),
                         ),
-                        vec![ReadDep::prior_interface(exec_add_path)],
+                        vec![
+                            ReadDep::interface(SlotPath::single("wrap_taint")),
+                            ReadDep::prior_interface(exec_add_path),
+                        ],
                     ),
                     uses_prior: true,
                 },

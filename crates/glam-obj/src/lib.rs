@@ -1981,7 +1981,7 @@ mod tests {
         });
         let mut rt_env = Env::new();
         rt_env.insert_opaque(
-            "bytes_concat",
+            ":bytes_concat",
             Term::arrow(
                 Usage::Many,
                 Term::BytesTy,
@@ -3105,7 +3105,7 @@ mod tests {
         {
             let mut store = SpecStore::new();
             let mut cache = CheckCache::new();
-            let amb_env = crate::infer::ambient_synth_env();
+            let amb_env = crate::infer::builtin_synth_env();
             let h_alias = insert_tx(
                 &mut store,
                 "(:tx
@@ -3743,7 +3743,7 @@ mod tests {
 
         // ------------------------------------------------------------------
         // R4-S2-07 & R4-S2-08: `pre_mode_env` real DataDecl ctors + `build_print_env`
-        // nominal struct multiplicities & `ambient_synth_env()` roundtrip!
+        // nominal struct multiplicities & `builtin_synth_env()` roundtrip!
         // ------------------------------------------------------------------
         {
             let mut store = SpecStore::new();
@@ -5535,8 +5535,15 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R8-S2-02 (CRITICAL): Default-deny whitelist `EdgeMap.refs()` (`[] -> None`)
-        // MUST NOT be bypassed for root slots shadowing ambient builtin names (`:Dir`, etc.)!
+        // R8-S2-02 (CRITICAL) + Disjoint Builtin Namespace:
+        // Runtime builtins (`:Dir`, `:dir_empty`, etc.) live in the structurally
+        // disjoint `:`-prefixed namespace — NEVER colliding with user slots (`Dir`)!
+        // 1. Default-deny whitelist `EdgeMap.refs()` (`[] -> None`) MUST reject user
+        //    slot `Dir` (no colon) even though `:Dir` exists.
+        // 2. Untrusted `:Dir` / `:dir-empty` MUST work cleanly even when host ALSO
+        //    defines a user slot `Dir : :U64 = 999` — zero collision, zero leak!
+        // 3. Unknown `:`-prefixed wire globals, `:`-prefixed `DataTy` names, and
+        //    former leaked test fixtures `:wrap-cycles`/`:wrap-taint` MUST be rejected.
         // ------------------------------------------------------------------
         {
             let mut store = SpecStore::new();
@@ -5544,49 +5551,120 @@ mod tests {
                 &mut store,
                 "(:tx (:introduce Public.ok : :U64 = 1) (:introduce Dir : :U64 = 999))",
             );
-            let untrusted = insert_tx(&mut store, "(:tx (:introduce leak : :U64 = :Dir))");
+            let untrusted_user_dir = insert_tx(&mut store, "(:tx (:introduce leak : :U64 = Dir))");
             let deny_all_except_pub = EdgeMap::split(
                 PathMap::identity(),
                 PathMap::identity()
                     .forbid_prefix(Vec::<String>::new())
                     .with_prefix_rule(["Public"], Some(["Public"])),
             );
-            let root = store.insert(
+            let root_leak = store.insert(
                 SpecNode::new()
-                    .with_parent(ParentEdge::static_parent(host))
+                    .with_parent(ParentEdge::static_parent(host.clone()))
                     .with_parent(ParentEdge::Static {
-                        spec: untrusted,
+                        spec: untrusted_user_dir,
                         edge_map: deny_all_except_pub.clone(),
                     }),
             );
             assert!(
                 matches!(
-                    resolve_object(&mut store, root),
+                    resolve_object(&mut store, root_leak),
                     Err(ObjError::ForbiddenPath { .. })
                 ),
-                "R8-S2-02a: default-deny whitelist MUST reject untrusted `:Dir` when host shadows Dir"
+                "R8-S2-02a: default-deny whitelist MUST reject untrusted user slot `Dir`"
             );
 
-            // When host does NOT shadow `:Dir`, ambient `:Dir` / `:dir-empty` still works cleanly!
-            let host_clean = insert_tx(&mut store, "(:tx (:introduce Public.ok : :U64 = 1))");
-            let untrusted_clean =
+            // Runtime builtin `:Dir` / `:dir-empty` works cleanly EVEN WHEN host defines `Dir : :U64 = 999`!
+            let untrusted_builtin_dir =
                 insert_tx(&mut store, "(:tx (:introduce ok_dir : :Dir = :dir-empty))");
             let root_clean = store.insert(
                 SpecNode::new()
-                    .with_parent(ParentEdge::static_parent(host_clean))
+                    .with_parent(ParentEdge::static_parent(host.clone()))
                     .with_parent(ParentEdge::Static {
-                        spec: untrusted_clean,
-                        edge_map: deny_all_except_pub,
+                        spec: untrusted_builtin_dir,
+                        edge_map: deny_all_except_pub.clone(),
                     }),
             );
-            check_object(
+            let rep = check_object(
                 &mut store,
                 &mut CheckCache::new(),
-                &crate::infer::ambient_synth_env(),
+                &crate::infer::builtin_synth_env(),
                 root_clean,
             )
             .expect(
-                "R8-S2-02b: unshadowed ambient `:Dir` / `:dir-empty` must remain usable under default-deny",
+                "R8-S2-02b: `:Dir` / `:dir-empty` must remain usable under default-deny even when host defines user `Dir`",
+            );
+            assert!(
+                matches!(
+                    &rep.resolved.slots[&SlotPath::single("ok_dir")],
+                    ResolvedSlot::Term { contract, .. } if contract == &Term::Global(":Dir".into())
+                ),
+                "ok_dir contract must stay disjoint `:Dir`, not user `Dir`"
+            );
+
+            // Untrusted `(:introduce wrong_ty : :U64 = :Dir)` MUST NOT resolve `:Dir` to host `Dir = 999`!
+            let untrusted_wrong_ty =
+                insert_tx(&mut store, "(:tx (:introduce wrong : :U64 = :Dir))");
+            let root_wrong = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host))
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted_wrong_ty,
+                        edge_map: deny_all_except_pub,
+                    }),
+            );
+            assert!(
+                check_object(
+                    &mut store,
+                    &mut CheckCache::new(),
+                    &crate::infer::builtin_synth_env(),
+                    root_wrong,
+                )
+                .is_err(),
+                "R8-S2-02c: `:Dir` has type `Type 0` and must never alias host `Dir : :U64 = 999`"
+            );
+
+            // Unknown `:`-prefixed wire globals and `:`-prefixed DataTy MUST fail wire validation!
+            let bad_global_node = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("x"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(Term::Global(":bogus".into()), vec![]),
+                },
+            ));
+            let bad_global_env = crate::envelope::pack_spec_envelope(
+                &bad_global_node,
+                glam_hash::HashAlg::Blake3_256,
+            );
+            assert!(
+                crate::envelope::unpack_spec_envelope(&bad_global_env).is_err(),
+                "unknown `:`-prefixed wire global `:bogus` must be rejected"
+            );
+            let bad_dataty_node = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("x"),
+                ClauseKind::Introduce {
+                    contract: Term::DataTy {
+                        name: ":Dir".into(),
+                        args: vec![],
+                    },
+                    body: SlotBody::term(Term::u64_val(0), vec![]),
+                },
+            ));
+            let bad_dataty_env = crate::envelope::pack_spec_envelope(
+                &bad_dataty_node,
+                glam_hash::HashAlg::Blake3_256,
+            );
+            assert!(
+                crate::envelope::unpack_spec_envelope(&bad_dataty_env).is_err(),
+                "`:`-prefixed wire DataTy `:Dir` must be rejected"
+            );
+            assert!(
+                parse_tx_sexpr("(:tx (:introduce x : :U64 = (:wrap-cycles 1)))").is_err(),
+                "leaked test fixture `:wrap-cycles` must no longer be a builtin"
+            );
+            assert!(
+                parse_tx_sexpr("(:tx (:introduce x : :U64 = (:wrap-taint 1)))").is_err(),
+                "leaked test fixture `:wrap-taint` must no longer be a builtin"
             );
         }
 
@@ -6943,23 +7021,25 @@ mod tests {
                 "R10-S2-01b: 2-hop E->D->A0 must route bundle member to Real.m (not A1's Fake.m), got {e_globals:?}"
             );
 
-            // (b) AmbientGuard across 2-hop LateBound when `A0` (allow Dir) and `A1` (remap Dir)
-            //     share identical `local_spec` clauses (check firewall_digest distinguishes C->B->A1 vs C->B->A0)!
-            let p_amb = insert_tx(&mut store, "(:tx (:abstract f : (:-> ($ :Dir) :U64)))");
+            // (b) 2-hop LateBound firewall preservation when `A0` (allow user `Dir`) and `A1`
+            //     (forbid user `Dir`) share identical clauses (`firewall_digest` distinguishes
+            //     `C->B->A1` vs `C->B->A0`), while disjoint builtin `:Dir` is NEVER affected!
+            let p_user_dir = insert_tx(&mut store, "(:tx (:abstract f : (:-> ($ Dir) :U64)))");
+            let p_builtin_dir = insert_tx(&mut store, "(:tx (:abstract g : (:-> ($ :Dir) :U64)))");
             let em_allow_all = EdgeMap::mount(["A0"]);
             let em_forbid_dir = EdgeMap::split(
                 PathMap::mount(["A1"]),
-                PathMap::mount(["A1"]).with_prefix_rule(["Dir"], Some(["OtherDir"])),
+                PathMap::mount(["A1"]).with_prefix_rule(["Dir"], None::<[&str; 0]>),
             );
-            let mk_amb_chain = |store: &mut SpecStore, target_a: &str| {
+            let mk_dir_chain = |store: &mut SpecStore, p_spec: SpecHash, target_a: &str| {
                 store.insert(
                     SpecNode::new()
                         .with_parent(ParentEdge::Static {
-                            spec: p_amb.clone(),
+                            spec: p_spec.clone(),
                             edge_map: em_allow_all.clone(),
                         })
                         .with_parent(ParentEdge::Static {
-                            spec: p_amb.clone(),
+                            spec: p_spec,
                             edge_map: em_forbid_dir.clone(),
                         })
                         .with_clause(SlotClause::new(
@@ -6993,13 +7073,25 @@ mod tests {
                         )),
                 )
             };
-            let h_amb = mk_amb_chain(&mut store, "A1");
+            let h_forbid = mk_dir_chain(&mut store, p_user_dir.clone(), "A1");
             assert!(
                 matches!(
-                    resolve_object(&mut store, h_amb),
+                    resolve_object(&mut store, h_forbid),
                     Err(ObjError::ForbiddenPath { .. })
                 ),
-                "R10-S2-01c: 2-hop LateBound C->B->A1 with Dir shadowed must fail ForbiddenPath"
+                "R10-S2-01c: 2-hop LateBound C->B->A1 forbidding user `Dir` must fail ForbiddenPath"
+            );
+            let h_builtin = mk_dir_chain(&mut store, p_builtin_dir, "A1");
+            let obj_builtin = resolve_object(&mut store, h_builtin).expect(
+                "R10-S2-01d: 2-hop LateBound C->B->A1 with disjoint builtin `:Dir` succeeds even when user `Dir` is defined and forbidden",
+            );
+            assert!(
+                matches!(
+                    &obj_builtin.slots[&SlotPath::from_dotted("C.g")],
+                    ResolvedSlot::Abstract { contract, .. }
+                        if contract == &Term::arrow(Usage::Many, Term::Global(":Dir".into()), Term::u64_ty())
+                ),
+                "C.g contract must stay disjoint `:Dir`, not user `Dir`"
             );
         }
 

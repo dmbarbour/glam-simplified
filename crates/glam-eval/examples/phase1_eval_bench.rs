@@ -77,7 +77,7 @@ fn main() {
                     body: SlotBody::term(
                         Term::app(
                             Term::app(
-                                Term::app(Term::Global("array_tabulate".into()), u32_ty),
+                                Term::app(Term::Global(":array_tabulate".into()), u32_ty),
                                 Term::u64_val(n_insns),
                             ),
                             Term::Global("encode_addi".into()),
@@ -93,7 +93,7 @@ fn main() {
                     body: SlotBody::term(
                         Term::app(
                             Term::app(
-                                Term::Global("array_u32_to_bytes_le".into()),
+                                Term::Global(":array_u32_to_bytes_le".into()),
                                 Term::u64_val(n_insns),
                             ),
                             Term::Global("insns".into()),
@@ -117,7 +117,7 @@ fn main() {
                             Term::app(
                                 Term::app(
                                     Term::app(
-                                        Term::Global("array_tabulate".into()),
+                                        Term::Global(":array_tabulate".into()),
                                         u64_ty.clone(),
                                     ),
                                     Term::u64_val(n_insns),
@@ -128,7 +128,7 @@ fn main() {
                                 Term::app(
                                     Term::app(
                                         Term::app(
-                                            Term::app(Term::Global("array_scan".into()), u64_ty),
+                                            Term::app(Term::Global(":array_scan".into()), u64_ty),
                                             Term::u64_val(n_insns),
                                         ),
                                         Term::u64_val(0),
