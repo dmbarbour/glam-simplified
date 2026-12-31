@@ -50,8 +50,10 @@ max_doubling_ratio = 2.6
 #  and to 5200 in Wave R12-1 for 3-valued substitution-invariant `CopyStatus`, complete fail-closed
 #  `validate_nested_data_tys`, `may_contain_type_or_prop` value-subterm pruning, & `def_eq` fuel propagation [`R12-S1-01..03`],
 #  and to 5300 in Wave R13-1 for `def_eq`-invariant `type_props_scoped` + acyclic 0-arg DAG memoization,
-#  unified `check_prop_borrow`/`may_contain_type_or_prop`, `DataTy` arg validation, & `ok_or_fuel` [`R13-S1-01..03`, `L1`].)
-kernel_max_loc = 5300
+#  unified `check_prop_borrow`/`may_contain_type_or_prop`, `DataTy` arg validation, & `ok_or_fuel` [`R13-S1-01..03`, `L1`],
+#  and to 5500 in Wave R14-1 for `try_fold_abelian_const` congruence, `Prop`-`Sigma` `LetPair` restriction,
+#  type-directed `Record`/`Pi` eta transitivity, & full `validate_nested_data_tys` parity [`R14-S1-01..04`].)
+kernel_max_loc = 5500
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
