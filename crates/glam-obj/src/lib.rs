@@ -4837,7 +4837,7 @@ mod tests {
                     uri(&r)
                 ),
             );
-            let obj = resolve_object(&mut store, host)
+            let obj = resolve_object(&mut store, host.clone())
                 .expect("R6-S2-08: Copy inheriting diamond-removed Proto must resolve cleanly");
             assert!(!obj.slots.contains_key(&SlotPath::from_dotted("Copy.x")));
             assert_eq!(
@@ -5488,6 +5488,680 @@ mod tests {
                 resolve_object(&mut store, h_unify).is_err(),
                 "R7-S2-01b: cyclic :alias Loop = Lazy(Loop) under unify must error cleanly (no stack overflow)"
             );
+        }
+    }
+
+    #[test]
+    fn audit_r8_s2_firewalls_stack_unify_lattice_phase2_and_roundtrip() {
+        use glam_hash::HashAlg;
+        let uri = |h: &SpecHash| format!("@{h}");
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let doc = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            })
+        };
+
+        // ------------------------------------------------------------------
+        // R8-S2-01 (CRITICAL): `EdgeMap` `forbid_leaf` firewall MUST NOT be
+        // bypassed via `LateBound` sub-parent mount (`apply_leaf` on empty rel)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let host_vault = insert_tx(&mut store, "(:tx (:introduce Vault.secret : :U64 = 999))");
+            let untrusted = insert_tx(
+                &mut store,
+                "(:tx (:extend Leak (:add-parent ^Vault.secret)) (:introduce stolen : :U64 = Leak))",
+            );
+            let fw = EdgeMap::unified(
+                PathMap::identity().forbid_leaf(&SlotPath::from_dotted("Vault.secret")),
+            );
+            let root = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host_vault))
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted,
+                        edge_map: fw,
+                    }),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, root),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R8-S2-01: LateBound mount of Vault.secret MUST respect forbid_leaf firewall"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-02 (CRITICAL): Default-deny whitelist `EdgeMap.refs()` (`[] -> None`)
+        // MUST NOT be bypassed for root slots shadowing ambient builtin names (`:Dir`, etc.)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let host = insert_tx(
+                &mut store,
+                "(:tx (:introduce Public.ok : :U64 = 1) (:introduce Dir : :U64 = 999))",
+            );
+            let untrusted = insert_tx(&mut store, "(:tx (:introduce leak : :U64 = :Dir))");
+            let deny_all_except_pub = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity()
+                    .forbid_prefix(Vec::<String>::new())
+                    .with_prefix_rule(["Public"], Some(["Public"])),
+            );
+            let root = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host))
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted,
+                        edge_map: deny_all_except_pub.clone(),
+                    }),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, root),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R8-S2-02a: default-deny whitelist MUST reject untrusted `:Dir` when host shadows Dir"
+            );
+
+            // When host does NOT shadow `:Dir`, ambient `:Dir` / `:dir-empty` still works cleanly!
+            let host_clean = insert_tx(&mut store, "(:tx (:introduce Public.ok : :U64 = 1))");
+            let untrusted_clean =
+                insert_tx(&mut store, "(:tx (:introduce ok_dir : :Dir = :dir-empty))");
+            let root_clean = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host_clean))
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted_clean,
+                        edge_map: deny_all_except_pub,
+                    }),
+            );
+            check_object(
+                &mut store,
+                &mut CheckCache::new(),
+                &crate::infer::ambient_synth_env(),
+                root_clean,
+            )
+            .expect(
+                "R8-S2-02b: unshadowed ambient `:Dir` / `:dir-empty` must remain usable under default-deny",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-03 (HIGH): `PathMap` subtree remap/virtualization rules MUST NOT
+        // be bypassed by `(:bundle ...)` or `LateBound` mounts, AND `forbid_overlay_under`
+        // MUST return a canonically pruned `PathMap`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let host = insert_tx(
+                &mut store,
+                "(:tx (:introduce Vault.secret : :U64 = 999) (:introduce Public.dummy : :U64 = 0))",
+            );
+            let em = EdgeMap::unified(PathMap::remap([(
+                SlotPath::from_dotted("Vault.secret"),
+                SlotPath::from_dotted("Public.dummy"),
+            )]));
+
+            // (a) `(:bundle T Vault)` must resolve `secret` via virtualization to `Public.dummy` (`0`)!
+            let untrusted_bundle = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:extend T (:abstract secret : :U64))
+                  (:introduce leak : :U64 = ((:lam ((:using $m : T)) $m.secret) (:bundle T Vault))))"#,
+            );
+            let root_b = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host.clone()))
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted_bundle,
+                        edge_map: em.clone(),
+                    }),
+            );
+            let obj_b = resolve_object(&mut store, root_b)
+                .expect("R8-S2-03a: bundle under subtree remap must resolve to virtualized dummy");
+            let leak_term = obj_b.slots[&SlotPath::single("leak")]
+                .top_term()
+                .expect("leak term");
+            let mut g_refs = std::collections::BTreeSet::new();
+            crate::infer::collect_term_globals(leak_term, &mut g_refs);
+            assert!(
+                g_refs.contains("Public.dummy") && !g_refs.contains("Vault.secret"),
+                "R8-S2-03a: (:bundle T Vault) must reference Public.dummy, NOT real Vault.secret: {g_refs:?}"
+            );
+
+            // (b) `LateBound` mount `(:extend Leak (:add-parent ^Vault))` must NOT inherit real `Vault.secret`!
+            let untrusted_lb = insert_tx(
+                &mut store,
+                "(:tx (:extend Leak (:add-parent ^Vault)) (:introduce leak : :U64 = Leak.secret))",
+            );
+            let root_lb = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host))
+                    .with_parent(ParentEdge::Static {
+                        spec: untrusted_lb,
+                        edge_map: em,
+                    }),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, root_lb),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R8-S2-03b: LateBound mount under Vault.secret -> Public.dummy remap MUST NOT leak real Vault.secret"
+            );
+
+            // (c) `forbid_overlay_under` MUST return a canonically pruned `PathMap`!
+            let pm = PathMap::identity()
+                .forbid_prefix(["a", "b"])
+                .with_prefix_rule(["a", "b", "c"], Some(["a", "b", "c"]))
+                .with_prefix_rule(["a", "b", "c", "d"], Some(["a", "b", "c", "d"]));
+            let ov = pm.forbid_overlay_under(&SlotPath::single("a"));
+            let repruned = PathMap::from_rules(ov.rules.clone()).expect("canonical rules");
+            assert_eq!(
+                ov, repruned,
+                "R8-S2-03c: forbid_overlay_under must emit canonically pruned PathMap"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-04 (HIGH): Debug stack-overflow DoS across recursive AST &
+        // unbounded DAG passes — verify ALL 4 reproducers on a 2 MiB stack!
+        // ------------------------------------------------------------------
+        {
+            let handle = std::thread::Builder::new()
+                .name("r8-s2-04-stack".into())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    // (a) 55-deep nested `(:u64.add.wrap 1 (... 0))` in `parse_term_sexpr`:
+                    let mut expr = "0".to_string();
+                    for _ in 0..55 {
+                        expr = format!("(:u64.add.wrap 1 {expr})");
+                    }
+                    let _ = parse_term_sexpr(&expr)
+                        .expect("R8-S2-04a: depth-55 nested prim must parse on 2 MiB stack");
+
+                    // (b) 240-deep wire `Term::LazyVal` through unpack + resolve + print:
+                    let mut lz = Term::u64_val(7);
+                    let mut lz_ty = Term::u64_ty();
+                    for _ in 0..240 {
+                        lz = Term::lazy_val(lz);
+                        lz_ty = Term::lazy_ty(lz_ty);
+                    }
+                    let wire_node = SpecNode::new().with_clause(SlotClause::new(
+                        SlotPath::single("deep_lz"),
+                        ClauseKind::Introduce {
+                            contract: lz_ty,
+                            body: SlotBody::term(lz, vec![]),
+                        },
+                    ));
+                    let env_bytes = pack_spec_envelope(&wire_node, HashAlg::Blake3_256);
+                    let decoded = unpack_spec_envelope(&env_bytes)
+                        .expect("R8-S2-04b: unpack 240-deep LazyVal");
+                    let mut st = SpecStore::new();
+                    let sh = st.insert(decoded);
+                    let obj = resolve_object(&mut st, sh)
+                        .expect("R8-S2-04b: resolve 240-deep LazyVal on 2 MiB stack");
+                    let _printed = print_resolved_object(&obj);
+
+                    // (b2) 240-deep wire branching `Term::If` (with `@infer` hole at leaf!) through
+                    //      unpack + resolve + `lower_term` + `SynthCtx::synth_term` + `print_resolved_object`!
+                    let mut deep_if = Term::Global("@infer".into());
+                    for _ in 0..240 {
+                        deep_if = Term::If {
+                            cond: Box::new(Term::BoolVal(true)),
+                            then_br: Box::new(deep_if),
+                            else_br: Box::new(Term::refl(Term::u64_ty(), Term::u64_val(1))),
+                        };
+                    }
+                    let wire_if = SpecNode::new().with_clause(SlotClause::new(
+                        SlotPath::single("deep_if"),
+                        ClauseKind::Introduce {
+                            contract: Term::eq(Term::u64_ty(), Term::u64_val(1), Term::u64_val(1)),
+                            body: SlotBody::term(deep_if, vec![]),
+                        },
+                    ));
+                    let env_if = pack_spec_envelope(&wire_if, HashAlg::Blake3_256);
+                    let dec_if = unpack_spec_envelope(&env_if).expect("R8-S2-04b2 unpack");
+                    let sh_if = st.insert(dec_if);
+                    let obj_if = resolve_object(&mut st, sh_if)
+                        .expect("R8-S2-04b2: 240-deep wire If with :_ must resolve & synth on 2 MiB stack");
+                    let _printed_if = print_resolved_object(&obj_if);
+
+                    // (c) 55-binder flat `:->` / `:lam` with `(:auto ...)` (exercises `SynthCtx::synth_term`!):
+                    let mut lam_src = String::from(
+                        "(:tx (:abstract f : (:pi ((~T : (:Type 0))) (:-> ~T ~T))) (:introduce g : (:->",
+                    );
+                    for _ in 0..56 {
+                        lam_src.push_str(" :U64");
+                    }
+                    lam_src.push_str(") = (:lam (");
+                    for i in 0..55 {
+                        lam_src.push_str(&format!("($x{i} : :U64) "));
+                    }
+                    lam_src.push_str(") (:auto f $x0))))");
+                    let doc = parse_tx_sexpr(&lam_src).expect("R8-S2-04c parse 55-binder lam");
+                    let sh_lam = st.insert(SpecNode {
+                        parents: doc.delta.add_parents,
+                        clauses: doc.delta.clauses,
+                    });
+                    resolve_object(&mut st, sh_lam)
+                        .expect("R8-S2-04c: 55-binder lam with :auto must resolve & synthesize on 2 MiB stack");
+
+                    // (d) 1,100-slot linear dependency chain (`compute_layer_and_impl_hashes`)
+                    //     AND 1,500-parent linear C3 chain (`linearize`):
+                    let mut chain_clauses = Vec::with_capacity(1_100);
+                    chain_clauses.push(SlotClause::new(
+                        SlotPath::single("s0"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                        },
+                    ));
+                    for i in 1..1_100 {
+                        let prev = format!("s{}", i - 1);
+                        chain_clauses.push(SlotClause::new(
+                            SlotPath::single(format!("s{i}")),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(
+                                    Term::Global(prev.clone()),
+                                    vec![ReadDep::interface(SlotPath::single(prev))],
+                                ),
+                            },
+                        ));
+                    }
+                    let chain_sh = st.insert(SpecNode {
+                        parents: vec![],
+                        clauses: chain_clauses,
+                    });
+                    resolve_object(&mut st, chain_sh).expect(
+                        "R8-S2-04d: 1,100-slot dependency chain must resolve on 2 MiB stack",
+                    );
+
+                    let mut c3_store = SpecStore::new();
+                    let mut cur = c3_store.insert(SpecNode::new().with_clause(SlotClause::new(
+                        SlotPath::single("base"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(0), vec![]),
+                        },
+                    )));
+                    for _ in 0..1_500 {
+                        cur = c3_store
+                            .insert(SpecNode::new().with_parent(ParentEdge::static_parent(cur)));
+                    }
+                    let mro = linearize(&c3_store, cur).expect(
+                        "R8-S2-04d: 1,500-parent linear C3 chain must linearize on 2 MiB stack",
+                    );
+                    assert_eq!(mro.len(), 1_501);
+                })
+                .expect("spawn r8-s2-04 thread");
+            handle
+                .join()
+                .expect("R8-S2-04: 2 MiB stack thread must not overflow");
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-05 (HIGH): Exponential `2^N` CPU hang in `SynthCtx::unify_rec`
+        // AND `insert_pending_impl_deps` bypassing `acyclic_aliases` filter!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            // (a) Non-meta 45-step doubling alias DAG (`A_i = (:prod A_{i-1} A_{i-1})`):
+            let mut src = String::from("(:tx (:alias A0 = :U64)");
+            for i in 1..=45 {
+                src.push_str(&format!(" (:alias A{i} = (:prod A{} A{}))", i - 1, i - 1));
+            }
+            src.push_str(
+                " (:abstract f : (:pi ((~T : (:Type 0))) (:-> A45 :U64))) \
+                   (:abstract x : A45) \
+                   (:introduce g : :U64 = (:auto f x)))",
+            );
+            let h1 = insert_tx(&mut store, &src);
+            let t0 = std::time::Instant::now();
+            let _ = resolve_object(&mut store, h1);
+            assert!(
+                t0.elapsed().as_secs() < 2,
+                "R8-S2-05a: 45-step non-meta alias DAG must not hang in unify_rec (took {:?})",
+                t0.elapsed()
+            );
+
+            // (b) Parameterized 45-step doubling alias DAG containing `?0`:
+            let mut src2 = String::from("(:tx (:alias (P0 (~T : (:Type 0))) = ~T)");
+            for i in 1..=45 {
+                src2.push_str(&format!(
+                    " (:alias (P{i} (~T : (:Type 0))) = (:prod (P{} ~T) (P{} ~T)))",
+                    i - 1,
+                    i - 1
+                ));
+            }
+            src2.push_str(
+                " (:abstract f : (:pi ((~T : (:Type 0))) (:-> (P45 ~T) :U64))) \
+                   (:abstract x : (P45 :U64)) \
+                   (:introduce g : :U64 = (:auto f x)))",
+            );
+            let h2 = insert_tx(&mut store, &src2);
+            let t1 = std::time::Instant::now();
+            let _ = resolve_object(&mut store, h2);
+            assert!(
+                t1.elapsed().as_secs() < 2,
+                "R8-S2-05b: 45-step parameterized alias DAG must terminate under unify step budget (took {:?})",
+                t1.elapsed()
+            );
+
+            // (c) `insert_pending_impl_deps` must NOT transparently unfold cyclic `:alias` via `ReadDep::Impl`!
+            let h3 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:alias Cyc = (:pi ((~x : :U64)) Cyc))
+                  (:abstract f : (:unfold Cyc))
+                  (:introduce g : :U64 = (:auto f)))"#,
+            );
+            assert!(
+                resolve_object(&mut store, h3).is_err(),
+                "R8-S2-05c: cyclic alias with explicit :unfold must error cleanly (no OOM/hang)"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-06 (HIGH): All 4 conflict-lattice C3 order-independence violations
+        // MUST return identical Ok/Err polarity under Join(P1, P2) vs Join(P2, P1)!
+        // ------------------------------------------------------------------
+        {
+            // (a) Remove + Abstract/Default vs sibling Override -> Err(DiamondConflict) in BOTH orders!
+            for revival in ["(:abstract x : :U64)", "(:default x : :U64 = 9)"] {
+                let mut store = SpecStore::new();
+                let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+                let left = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+                );
+                let left2 = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) {revival})", uri(&left)),
+                );
+                let right = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) (:override x = 2))", uri(&base)),
+                );
+                let j1 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&left2),
+                        uri(&right)
+                    ),
+                );
+                let j2 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&right),
+                        uri(&left2)
+                    ),
+                );
+                let r1 = resolve_object(&mut store, j1);
+                let r2 = resolve_object(&mut store, j2);
+                assert!(
+                    matches!(r1, Err(ObjError::DiamondConflict { .. }))
+                        && matches!(r2, Err(ObjError::DiamondConflict { .. })),
+                    "R8-S2-06a ({revival}): BOTH C3 orders must fail with DiamondConflict: r1={r1:?} r2={r2:?}"
+                );
+            }
+
+            // (b) Illegal duplicate Introduce over Base masked by sibling Remove + Join: Replace!
+            {
+                let mut store = SpecStore::new();
+                let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+                let left = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+                );
+                let right = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:introduce x : :U64 = 2))",
+                        uri(&base)
+                    ),
+                );
+                let j1 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 99))",
+                        uri(&left),
+                        uri(&right)
+                    ),
+                );
+                let j2 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 99))",
+                        uri(&right),
+                        uri(&left)
+                    ),
+                );
+                let r1 = resolve_object(&mut store, j1);
+                let r2 = resolve_object(&mut store, j2);
+                assert!(
+                    matches!(r1, Err(ObjError::AmbiguousIntroduction { .. }))
+                        && matches!(r2, Err(ObjError::AmbiguousIntroduction { .. })),
+                    "R8-S2-06b: BOTH C3 orders must fail with AmbiguousIntroduction: r1={r1:?} r2={r2:?}"
+                );
+            }
+
+            // (c) PriorUndefined on Abstract ancestor bypassed by sibling Remove + Join: Replace!
+            {
+                let mut store = SpecStore::new();
+                let base = insert_tx(&mut store, "(:tx (:abstract x : :U64))");
+                let left = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) (:remove x))", uri(&base)),
+                );
+                let right = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) (:override x = _x))", uri(&base)),
+                );
+                let j1 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 42))",
+                        uri(&left),
+                        uri(&right)
+                    ),
+                );
+                let j2 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}) (:replace x : :U64 = 42))",
+                        uri(&right),
+                        uri(&left)
+                    ),
+                );
+                let r1 = resolve_object(&mut store, j1);
+                let r2 = resolve_object(&mut store, j2);
+                assert!(
+                    matches!(r1, Err(ObjError::PriorUndefined(_)))
+                        && matches!(r2, Err(ObjError::PriorUndefined(_))),
+                    "R8-S2-06c: BOTH C3 orders must fail with PriorUndefined: r1={r1:?} r2={r2:?}"
+                );
+            }
+
+            // (d) Contract-less Default(None) erasing Default(Some(U64)) mismatch vs sibling Replace Bool!
+            {
+                let mut store = SpecStore::new();
+                let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+                let left = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) (:default x : :U64 = 2))", uri(&base)),
+                );
+                let left2 = insert_tx(
+                    &mut store,
+                    &format!("(:tx (:add-parent {}) (:default x = 3))", uri(&left)),
+                );
+                let right = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:replace x : :Bool = true))",
+                        uri(&base)
+                    ),
+                );
+                let j1 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&left2),
+                        uri(&right)
+                    ),
+                );
+                let j2 = insert_tx(
+                    &mut store,
+                    &format!(
+                        "(:tx (:add-parent {}) (:add-parent {}))",
+                        uri(&right),
+                        uri(&left2)
+                    ),
+                );
+                let r1 = resolve_object(&mut store, j1);
+                let r2 = resolve_object(&mut store, j2);
+                assert!(
+                    matches!(r1, Err(ObjError::OverrideContractMismatch { .. }))
+                        && matches!(r2, Err(ObjError::OverrideContractMismatch { .. })),
+                    "R8-S2-06d: BOTH C3 orders must fail with OverrideContractMismatch: r1={r1:?} r2={r2:?}"
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-07 (HIGH): Phase 2 `outer_has_static` ordering MUST NOT freeze
+        // `local_spec(A)` before host-declared nested sub-parent `A.Inner`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let base = insert_tx(&mut store, "(:tx (:introduce a : :U64 = 1))");
+            let host = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:extend Proto (:introduce x : :U64 = 10))
+                      (:extend A
+                        (:add-parent {})
+                        (:extend Inner (:add-parent ^^Proto))
+                        (:introduce y : :U64 = Inner.x))
+                      (:extend B (:add-parent ^A)))"#,
+                    uri(&base)
+                ),
+            );
+            let obj = resolve_object(&mut store, host.clone())
+                .expect("R8-S2-07: B -> ^A must inherit A's nested sub-parent Inner -> ^^Proto");
+            assert_eq!(
+                obj.slots[&SlotPath::from_dotted("B.Inner.x")].top_term(),
+                Some(&Term::u64_val(10))
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), host)
+                .expect("R8-S2-07 check_object");
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-08 (HIGH): Deferred `local_remove_trees` MUST use host causal
+        // `origin_op` order so re-introducing `Child.x` in `root` succeeds!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let gp = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let sub_base = insert_tx(
+                &mut store,
+                &format!("(:tx (:extend Child (:add-parent {})))", uri(&gp)),
+            );
+            let sub_der = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:add-parent {}) (:remove-tree Child))",
+                    uri(&sub_base)
+                ),
+            );
+            let root = insert_tx(
+                &mut store,
+                &format!(
+                    "(:tx (:extend A (:add-parent {}) (:introduce Child.x : :U64 = 42)))",
+                    uri(&sub_der)
+                ),
+            );
+            let obj = resolve_object(&mut store, root)
+                .expect("R8-S2-08: host re-introduce after sub-parent RemoveTree must resolve");
+            assert_eq!(
+                obj.slots[&SlotPath::from_dotted("A.Child.x")].top_term(),
+                Some(&Term::u64_val(42))
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-09 (MEDIUM): Phase 5.5 Pass 1a MUST pass `Abstract` `impl_deps`
+        // so `(:abstract ... (:unfold OpaqueStruct) ... (:proj ...))` succeeds!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let h = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :opaque Secret (x : :U64))
+                  (:abstract f : (:pi (($s : (:unfold Secret))) (:Eq :U64 (:proj $s x) 0))))"#,
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), h).expect(
+                "R8-S2-09: Abstract contract with (:unfold Secret) + (:proj $s x) must succeed",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S2-10 (MEDIUM): `print_resolved_object` MUST preserve `@prior.<slot>`
+        // scrutinee types in `Term::Match` AND print top-level `.` (`SlotPath([])`) cleanly!
+        // ------------------------------------------------------------------
+        {
+            // (a) `@prior.f` scrutinee inside cooperative override layer:
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let h = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data A () (MkA ($ :U64)))
+                  (:data B () (MkB ($ :U64)))
+                  (:introduce f : B = (:ctor B.MkB 42))
+                  (:override f = (:match _f B B (:arm MkB ($k) (:ctor B.MkB (:u64.add.wrap $k 1))))))"#,
+            );
+            let rep =
+                check_object(&mut store, &mut cache, &Env::new(), h).expect("R8-S2-10a check");
+            let printed = print_resolved_object(&rep.resolved);
+            assert!(
+                printed.contains("(:arm MkB"),
+                "R8-S2-10a: printed @prior.f match must keep B/MkB (not fallback A/MkA):\n{printed}"
+            );
+            let reparsed = parse_tx_sexpr(&printed).expect("R8-S2-10a reparse");
+            let h2 = store.insert(SpecNode {
+                parents: reparsed.delta.add_parents,
+                clauses: reparsed.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &Env::new(), h2)
+                .expect("R8-S2-10a: re-parsed @prior.f match must typecheck");
+
+            // (b) Top-level `.` (`SlotPath([])`) slot prints `.` and round-trips cleanly!
+            let h_dot = insert_tx(&mut store, "(:tx (:introduce . : :U64 = 1))");
+            let rep_dot =
+                check_object(&mut store, &mut cache, &Env::new(), h_dot).expect("R8-S2-10b check");
+            let printed_dot = print_resolved_object(&rep_dot.resolved);
+            assert!(
+                printed_dot.contains("(:introduce . : :U64 = 1)"),
+                "R8-S2-10b: top-level SlotPath([]) must print `.`:\n{printed_dot}"
+            );
+            let reparsed_dot = parse_tx_sexpr(&printed_dot).expect("R8-S2-10b reparse");
+            let h_dot2 = store.insert(SpecNode {
+                parents: reparsed_dot.delta.add_parents,
+                clauses: reparsed_dot.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &Env::new(), h_dot2)
+                .expect("R8-S2-10b: re-parsed `.` slot must typecheck");
         }
     }
 }

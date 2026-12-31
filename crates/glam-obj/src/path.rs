@@ -391,24 +391,46 @@ impl PathMap {
         self.rules.values().any(Option::is_none)
     }
 
-    /// Project any descendant `None` (forbid) rules strictly under `prefix` into a relative
-    /// identity-plus-forbid overlay `PathMap` (`R7-S2-02`: closes `LateBound` subtree bypasses).
-    pub fn forbid_overlay_under(&self, prefix: &SlotPath) -> PathMap {
+    /// Project any descendant `None` (forbid) or virtualization/remap rules strictly under `prefix`
+    /// into a canonically pruned relative overlay `PathMap` (`R7-S2-02`, `R8-S2-03`).
+    ///
+    /// Any descendant rule `prefix + rel -> Some(target)` whose `target != mapped_prefix + rel`
+    /// redirects references away from the real slot under `mapped_prefix`, so it projects to
+    /// `rel -> None` to block `LateBound` subtree mounts from leaking the real shadowed host slot.
+    pub fn restrict_overlay_under(&self, prefix: &SlotPath, mapped_prefix: &SlotPath) -> PathMap {
         let mut rules: BTreeMap<Vec<String>, Option<Vec<String>>> = BTreeMap::new();
         let plen = prefix.0.len();
+        let is_restricted_rule = |k: &[String], v: &Option<Vec<String>>| -> bool {
+            match v {
+                None => true,
+                Some(target) => {
+                    let rel = &k[plen..];
+                    target.len() != mapped_prefix.0.len() + rel.len()
+                        || target[..mapped_prefix.0.len()] != mapped_prefix.0[..]
+                        || target[mapped_prefix.0.len()..] != rel[..]
+                }
+            }
+        };
         for (k, v) in &self.rules {
             if k.len() > plen && k[..plen] == prefix.0[..] {
                 let rel = k[plen..].to_vec();
-                if v.is_none() {
+                if is_restricted_rule(k, v) {
                     rules.insert(rel, None);
-                } else if (plen + 1..k.len())
-                    .any(|i| self.rules.get(&k[..i]).is_some_and(Option::is_none))
-                {
+                } else if (plen + 1..k.len()).any(|i| {
+                    self.rules
+                        .get(&k[..i])
+                        .is_some_and(|anc_v| is_restricted_rule(&k[..i], anc_v))
+                }) {
                     rules.insert(rel.clone(), Some(rel));
                 }
             }
         }
-        PathMap { rules }
+        prune_rules(rules)
+    }
+
+    /// Shorthand for `restrict_overlay_under(prefix, prefix)` returning a canonically pruned overlay.
+    pub fn forbid_overlay_under(&self, prefix: &SlotPath) -> PathMap {
+        self.restrict_overlay_under(prefix, prefix)
     }
 
     fn apply_key_raw(&self, key: &[String]) -> Result<Vec<String>, Vec<String>> {
