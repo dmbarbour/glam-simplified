@@ -620,8 +620,8 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R12-S3-06** | S3 | **Medium** | `glam-eval/src/eval.rs:2938-2956` | Unmetered `O(AST_size)` `lh.expr.clone()` DoS amplification in `proj_is_erased_in_scope` | **OPEN** | *(queued: R12-3)* |
 | **R12-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:583-599,704-734` | `emit_opaque_call_arity` + `bind_fresh_load_param` strips `InitReg(SP)` / `sp_offset_params` taint, allowing unsound spill retention across opaque calls | **FIXED** | `506226c` |
 | **R12-S4-02** | S4 | **High** | `glam-verify/src/vc_sexpr.rs:226-274`, `vc.rs:496-508,795-845` | Unmetered `addi`/`add`/`sub`/`mv`/`mov64`/`pool` ops in `eval_hoare_prog` bypass `MAX_HOARE_PROG_NODES` & cause `O(N^2)` / stack-overflow DoS | **FIXED** | `506226c` |
-| **R12-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:4224-4298,4585-4638`, `glam-obj/src/resolve.rs:710-775,6010-6056` | Pre-existing orphan `:ctor`/`:field` clauses omitted from `compute_mutant_qtt_cone` & `slot_provenance` payloads -> stale `Killed`/`Survived` cache hits | **OPEN** | *(queued: R12-5)* |
-| **R12-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:1359-1532`, `glam-verify/src/bitblast.rs:953-1017` | `mutate_spec_laws` treats inconclusive / timed-out Tier-2 SAT outcomes as `MutantOutcome::Killed` and permanently poisons `cache.sqlite` | **OPEN** | *(queued: R12-5)* |
+| **R12-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:4224-4298,4585-4638`, `glam-obj/src/resolve.rs:710-775,6010-6056` | Pre-existing orphan `:ctor`/`:field` clauses omitted from `compute_mutant_qtt_cone` & `slot_provenance` payloads -> stale `Killed`/`Survived` cache hits | **FIXED** | `6d95592` |
+| **R12-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:1359-1532`, `glam-verify/src/bitblast.rs:953-1017` | `mutate_spec_laws` treats inconclusive / timed-out Tier-2 SAT outcomes as `MutantOutcome::Killed` and permanently poisons `cache.sqlite` | **FIXED** | `6d95592` |
 
 ---
 
