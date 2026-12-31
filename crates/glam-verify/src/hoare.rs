@@ -236,6 +236,10 @@ pub struct VerifiedFrag {
     builder_params: BTreeSet<String>,
     /// Fresh `SymMem::Init` names minted by `emit_opaque_call` / `define_label` (`R4-S4-05`).
     builder_mems: BTreeSet<String>,
+    /// Sticky flag: `true` if `InitReg(SP)` escaped or was aliased/correlated anywhere (`R5-S4-02`).
+    frame_escaped: bool,
+    /// Sticky flag: `true` if any `emit_opaque_call*` retained caller-frame spill slots (`R5-S4-02`).
+    retained_call_spill: bool,
 }
 
 /// RV64I ABI caller-saved registers clobbered by any opaque call (`R2-S4-03`).
@@ -270,6 +274,10 @@ pub struct VerifiedFragBuilder {
     used_mems: BTreeSet<String>,
     builder_params: BTreeSet<String>,
     builder_mems: BTreeSet<String>,
+    /// Sticky flag: `true` once `InitReg(SP)` escapes into another register, memory, or non-alignment assumption (`R5-S4-02`).
+    frame_escaped: bool,
+    /// Sticky flag: `true` once any opaque call retains caller-frame spill slots (`R5-S4-02`).
+    retained_call_spill: bool,
 }
 
 impl VerifiedFragBuilder {
@@ -279,16 +287,30 @@ impl VerifiedFragBuilder {
         let pre_entry_mem = entry_state.stack_mem.clone();
         let mut used_params = BTreeSet::new();
         let mut used_mems = BTreeSet::new();
+        let mut frame_escaped = false;
         for p in &pre_assumptions {
             collect_free_params_pred(p, &mut used_params);
             collect_free_mems_pred(p, &mut used_mems);
+            if pred_leaks_init_sp(p) {
+                frame_escaped = true;
+            }
         }
-        for r in pre_entry_regs.iter().skip(1) {
+        for (idx, r) in pre_entry_regs.iter().enumerate().skip(1) {
             collect_free_params_expr(r, &mut used_params);
             collect_free_mems_expr(r, &mut used_mems);
+            if idx == reg::SP as usize {
+                if !(expr_mentions_init_sp(r) && expr_is_pure_sp_offset(r)) {
+                    frame_escaped = true;
+                }
+            } else if expr_mentions_init_sp(r) {
+                frame_escaped = true;
+            }
         }
         collect_free_params_mem(&pre_entry_mem, &mut used_params);
         collect_free_mems_mem(&pre_entry_mem, &mut used_mems);
+        if mem_values_mention_init_sp(&pre_entry_mem) {
+            frame_escaped = true;
+        }
         Self {
             buf: FragmentBuf::new(),
             pre_assumptions,
@@ -308,6 +330,21 @@ impl VerifiedFragBuilder {
             used_mems,
             builder_params: BTreeSet::new(),
             builder_mems: BTreeSet::new(),
+            frame_escaped,
+            retained_call_spill: false,
+        }
+    }
+
+    fn observe_reg_write(&mut self, rd: u8, val: &SymExpr) {
+        if rd == reg::ZERO {
+            return;
+        }
+        if rd == reg::SP {
+            if !(expr_mentions_init_sp(val) && expr_is_pure_sp_offset(val)) {
+                self.frame_escaped = true;
+            }
+        } else if expr_mentions_init_sp(val) {
+            self.frame_escaped = true;
         }
     }
 
@@ -321,6 +358,9 @@ impl VerifiedFragBuilder {
         let sp = sp_expr.simplify();
         collect_free_params_expr(&sp, &mut self.used_params);
         collect_free_mems_expr(&sp, &mut self.used_mems);
+        if !(expr_mentions_init_sp(&sp) && expr_is_pure_sp_offset(&sp)) {
+            self.frame_escaped = true;
+        }
         self.state.set_reg(reg::SP, sp.clone());
         self.pre_entry_regs[reg::SP as usize] = sp.clone();
         self.pre_required_sp = Some(sp);
@@ -337,6 +377,9 @@ impl VerifiedFragBuilder {
         collect_free_mems_expr(&sa, &mut self.used_mems);
         collect_free_params_expr(&sv, &mut self.used_params);
         collect_free_mems_expr(&sv, &mut self.used_mems);
+        if expr_mentions_init_sp(&sv) {
+            self.frame_escaped = true;
+        }
         self.state.store_stack(sa.clone(), sv.clone());
         self.pre_entry_mem = SymMem::store(self.pre_entry_mem.clone(), sa.clone(), sv.clone());
         self.pre_required_stack.insert(sa, sv);
@@ -364,7 +407,8 @@ impl VerifiedFragBuilder {
         if !self.reachable {
             return;
         }
-        let val = SymExpr::bv_add(self.state.reg(rs1), self.state.reg(rs2));
+        let val = SymExpr::bv_add(self.state.reg(rs1), self.state.reg(rs2)).simplify();
+        self.observe_reg_write(rd, &val);
         self.state.set_reg(rd, val);
     }
 
@@ -378,7 +422,9 @@ impl VerifiedFragBuilder {
         if !self.reachable {
             return;
         }
-        let val = SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64));
+        let val =
+            SymExpr::bv_add(self.state.reg(rs1), SymExpr::Const(imm12 as i64 as u64)).simplify();
+        self.observe_reg_write(rd, &val);
         self.state.set_reg(rd, val);
     }
 
@@ -388,7 +434,8 @@ impl VerifiedFragBuilder {
         if !self.reachable {
             return;
         }
-        let val = self.state.reg(rs1);
+        let val = self.state.reg(rs1).simplify();
+        self.observe_reg_write(rd, &val);
         self.state.set_reg(rd, val);
     }
 
@@ -402,7 +449,9 @@ impl VerifiedFragBuilder {
         if !self.reachable {
             return;
         }
-        self.state.set_reg(rd, SymExpr::Const(imm12 as i64 as u64));
+        let val = SymExpr::Const(imm12 as i64 as u64);
+        self.observe_reg_write(rd, &val);
+        self.state.set_reg(rd, val);
     }
 
     pub fn emit_sd(&mut self, rs2: u8, rs1: u8, imm12: i32) {
@@ -422,6 +471,9 @@ impl VerifiedFragBuilder {
             Pred::aligned(addr.clone(), 8),
         );
         let val = self.state.reg(rs2);
+        if expr_mentions_init_sp(&val) {
+            self.frame_escaped = true;
+        }
         self.state.store_stack(addr, val);
     }
 
@@ -442,6 +494,7 @@ impl VerifiedFragBuilder {
             Pred::aligned(addr.clone(), 8),
         );
         let val = self.state.load_stack(&addr);
+        self.observe_reg_write(rd, &val);
         self.state.set_reg(rd, val);
     }
 
@@ -451,19 +504,26 @@ impl VerifiedFragBuilder {
         if !self.reachable {
             return;
         }
-        self.state.set_reg(rd, SymExpr::PoolAddr(pool_key));
+        let val = SymExpr::PoolAddr(pool_key);
+        self.observe_reg_write(rd, &val);
+        self.state.set_reg(rd, val);
     }
 
-    /// Model an ABI-compliant opaque call (`fn_report`):
+    /// Model an ABI-compliant opaque call assuming up to all 8 RV64I argument registers (`a0..=a7`).
+    pub fn emit_opaque_call(&mut self, callee_name: &str, stack_align: u64) {
+        self.emit_opaque_call_arity(callee_name, stack_align, 8);
+    }
+
+    /// Model an ABI-compliant opaque call taking `arg_count` (`0..=8`) RV64I argument registers (`a0..`):
     /// - Spawns stack-alignment VC at call site (`sp % stack_align == 0`).
     /// - Clobbers ALL RV64I caller-saved registers (`x1`, `x5..=x7`, `x10..=x17`, `x28..=x31`)
     ///   with unique per-call `Param` names via monotonic `call_seq`, while preserving callee-saved
     ///   registers (`sp`, `s0..=s11`) (`R2-S4-03`).
     /// - Havocs `stack_mem` to a fresh symbolic memory base `{callee_name}#{seq}_mem`, retaining
-    ///   ONLY non-escaping caller-frame spill slots proven to lie inside `[cur_sp, InitReg(SP))`
-    ///   (so RV64I's lack of a red zone `[sp - k]` and non-`sp` heap/global pointers are all
-    ///   soundly clobbered, `R3-S4-03`).
-    pub fn emit_opaque_call(&mut self, callee_name: &str, stack_align: u64) {
+    ///   caller-private spill slots in `[cur_sp, InitReg(SP))` ONLY when `!self.frame_escaped`
+    ///   (sticky across all instructions, calls, labels, and splices) AND every active argument
+    ///   register `a0..a{arg_count}` is provably non-aliasing (`SymExpr::PoolAddr(_)`, `R5-S4-02`).
+    pub fn emit_opaque_call_arity(&mut self, callee_name: &str, stack_align: u64, arg_count: u8) {
         self.emitted = true;
         // Emit a 4-byte placeholder `jal ra, 0` (symbolic external call in this slice).
         self.buf.emit_insn32(0x0000_00ef);
@@ -475,19 +535,10 @@ impl VerifiedFragBuilder {
             format!("call_{callee_name}_sp_aligned"),
             Pred::aligned(cur_sp.clone(), stack_align),
         );
-        // Check whether a caller stack pointer escapes to the callee via `a0..=a7` or any
-        // prior memory store value BEFORE clobbering registers (`R4-S4-07`)!
-        let mut sp_escaped = (10u8..=17u8).any(|r| expr_mentions_init_sp(&self.state.reg(r)));
-        if !sp_escaped {
-            let mut cm = &self.state.stack_mem;
-            while let SymMem::Store(inner, _, val) = cm {
-                if expr_mentions_init_sp(val) {
-                    sp_escaped = true;
-                    break;
-                }
-                cm = inner;
-            }
-        }
+        // Check active argument registers for provable non-aliasing (`PoolAddr(_)`) BEFORE clobbering (`R5-S4-02`).
+        let active_args = arg_count.min(8);
+        let args_non_aliasing =
+            (0..active_args).all(|i| matches!(self.state.reg(reg::A0 + i), SymExpr::PoolAddr(_)));
         // Mint strictly fresh per-call `Param` and `SymMem` names disjoint from all in-scope names (`R4-S4-05`).
         let seq = loop {
             self.call_seq += 1;
@@ -520,7 +571,7 @@ impl VerifiedFragBuilder {
         // Havoc memory, preserving ONLY non-escaping caller-private spill slots in `[cur_sp, InitReg(SP))`!
         let frame_sz = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), cur_sp.clone()).simplify();
         let mut retained: Vec<(SymExpr, SymExpr)> = Vec::new();
-        if !sp_escaped {
+        if !self.frame_escaped && args_non_aliasing {
             let mut store_addrs: Vec<SymExpr> = Vec::new();
             let mut cur_m = &self.state.stack_mem;
             while let SymMem::Store(inner, addr, _) = cur_m {
@@ -569,6 +620,9 @@ impl VerifiedFragBuilder {
                     _ => {}
                 }
             }
+        }
+        if !retained.is_empty() {
+            self.retained_call_spill = true;
         }
         let mem_name = format!("{callee_name}#{seq}_mem");
         self.used_mems.insert(mem_name.clone());
@@ -699,9 +753,12 @@ impl VerifiedFragBuilder {
         };
 
         // Reset registers strictly from `def.contract.expected_regs`; havoc all others (`x0` stays 0).
+        // `self.frame_escaped` is sticky across `define_label` AND observes any SP leak in `def.contract` (`R5-S4-02`).
         for r in 1..32u8 {
             if let Some(expr) = def.contract.expected_regs.get(&r) {
-                self.state.regs[r as usize] = expr.clone().simplify();
+                let norm = expr.clone().simplify();
+                self.observe_reg_write(r, &norm);
+                self.state.regs[r as usize] = norm;
             } else {
                 let pname = format!("label#{lseq}_havoc_x{r}");
                 self.used_params.insert(pname.clone());
@@ -717,11 +774,19 @@ impl VerifiedFragBuilder {
         self.builder_mems.insert(mem_name.clone());
         self.state.stack_mem = SymMem::Init(mem_name);
         for (addr, val) in &def.contract.expected_stack {
+            if expr_mentions_init_sp(val) {
+                self.frame_escaped = true;
+            }
             self.state.store_stack(addr.clone(), val.clone());
         }
 
         // `LabelContract` is strictly self-contained: do NOT inject `self.pre_assumptions`, which
         // may not hold along cross-fragment jump edges in `concat_verified` (`R3-S4-02`).
+        for p in &def.contract.extra_pre {
+            if pred_leaks_init_sp(p) {
+                self.frame_escaped = true;
+            }
+        }
         self.state.assumptions = def.contract.extra_pre;
     }
 
@@ -740,7 +805,17 @@ impl VerifiedFragBuilder {
         self.buf.publish(sym, id);
     }
 
-    pub fn finish(self) -> VerifiedFrag {
+    pub fn finish(mut self) -> VerifiedFrag {
+        // Whole-fragment soundness guard (`R5-S4-02`): if `InitReg(SP)` escaped anywhere in this
+        // fragment (even after an opaque call along a loop back-edge) AND any call retained spills,
+        // reject unconditionally.
+        if self.frame_escaped && self.retained_call_spill {
+            self.vcs.push(VerificationCondition::new(
+                "hoare_escaped_frame_spill_retention",
+                Vec::new(),
+                Pred::False,
+            ));
+        }
         VerifiedFrag {
             buf: self.buf,
             pre_assumptions: self.pre_assumptions,
@@ -754,6 +829,8 @@ impl VerifiedFragBuilder {
             label_contracts: self.label_contracts,
             builder_params: self.builder_params,
             builder_mems: self.builder_mems,
+            frame_escaped: self.frame_escaped,
+            retained_call_spill: self.retained_call_spill,
         }
     }
 }
@@ -781,6 +858,61 @@ fn mem_mentions_init_sp(m: &SymMem) -> bool {
         SymMem::Store(inner, a, v) => {
             mem_mentions_init_sp(inner) || expr_mentions_init_sp(a) || expr_mentions_init_sp(v)
         }
+    }
+}
+
+fn mem_values_mention_init_sp(m: &SymMem) -> bool {
+    match m {
+        SymMem::Init(_) => false,
+        SymMem::Store(inner, _, v) => expr_mentions_init_sp(v) || mem_values_mention_init_sp(inner),
+    }
+}
+
+/// Returns `true` iff `e` is composed solely of `InitReg(SP)`, `Const`, `Param`, `Add`, and `Sub`.
+fn expr_is_pure_sp_offset(e: &SymExpr) -> bool {
+    match e {
+        SymExpr::InitReg(r) => *r == reg::SP,
+        SymExpr::Const(_) | SymExpr::Param(_) => true,
+        SymExpr::Add(a, b) | SymExpr::Sub(a, b) => {
+            expr_is_pure_sp_offset(a) && expr_is_pure_sp_offset(b)
+        }
+        _ => false,
+    }
+}
+
+fn pred_mentions_init_sp(p: &Pred) -> bool {
+    match p {
+        Pred::True | Pred::False => false,
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => expr_mentions_init_sp(a) || expr_mentions_init_sp(b),
+        Pred::Aligned(a, _) => expr_mentions_init_sp(a),
+        Pred::Not(sub) => pred_mentions_init_sp(sub),
+        Pred::Implies(a, b) => pred_mentions_init_sp(a) || pred_mentions_init_sp(b),
+        Pred::And(ps) | Pred::Or(ps) => ps.iter().any(pred_mentions_init_sp),
+    }
+}
+
+/// Returns `true` iff `p` mentions `InitReg(SP)` in any way other than a positive
+/// `Pred::Aligned(pure_sp_offset, _)` fact (preventing semantic aliasing assumptions such as
+/// `InitReg(A0) == InitReg(SP) - 16` from slipping past spill retention, `R5-S4-02`).
+fn pred_leaks_init_sp(p: &Pred) -> bool {
+    match p {
+        Pred::True | Pred::False => false,
+        Pred::Aligned(a, _) => expr_mentions_init_sp(a) && !expr_is_pure_sp_offset(a),
+        Pred::And(ps) => ps.iter().any(pred_leaks_init_sp),
+        Pred::Eq(a, b)
+        | Pred::Ne(a, b)
+        | Pred::ULt(a, b)
+        | Pred::ULe(a, b)
+        | Pred::SLt(a, b)
+        | Pred::SLe(a, b) => expr_mentions_init_sp(a) || expr_mentions_init_sp(b),
+        Pred::Not(sub) => pred_mentions_init_sp(sub),
+        Pred::Implies(a, b) => pred_mentions_init_sp(a) || pred_mentions_init_sp(b),
+        Pred::Or(ps) => ps.iter().any(pred_mentions_init_sp),
     }
 }
 
@@ -945,10 +1077,22 @@ pub fn concat_verified(
         collect_free_params_pred(p, &mut pro_params);
         collect_free_mems_pred(p, &mut pro_mems);
     }
+    if let Some(sp) = &pro.pre_required_sp {
+        collect_free_params_expr(sp, &mut pro_params);
+        collect_free_mems_expr(sp, &mut pro_mems);
+    }
+    for (a, v) in &pro.pre_required_stack {
+        collect_free_params_expr(a, &mut pro_params);
+        collect_free_mems_expr(a, &mut pro_mems);
+        collect_free_params_expr(v, &mut pro_params);
+        collect_free_mems_expr(v, &mut pro_mems);
+    }
     for reg_expr in pro.pre_entry_regs.iter().skip(1) {
         collect_free_params_expr(reg_expr, &mut pro_params);
         collect_free_mems_expr(reg_expr, &mut pro_mems);
     }
+    collect_free_params_mem(&pro.pre_entry_mem, &mut pro_params);
+    collect_free_mems_mem(&pro.pre_entry_mem, &mut pro_mems);
     for reg_expr in pro.post_state.regs.iter().skip(1) {
         collect_free_params_expr(reg_expr, &mut pro_params);
         collect_free_mems_expr(reg_expr, &mut pro_mems);
@@ -971,8 +1115,11 @@ pub fn concat_verified(
         collect_free_mems_pred(&vc.goal, &mut pro_mems);
     }
 
-    // 0a. Forbid `bindings` from capturing any `Param` occurring free in `pro` (`R4-S4-01`).
-    for k in bindings.keys() {
+    // 0a. Forbid `bindings` from capturing `pro` params OR instantiating/capturing `body`'s
+    //     builder-minted fresh call/label params or memory bases (`R4-S4-01`, `R5-S4-01`).
+    let mut bind_val_params = BTreeSet::new();
+    let mut bind_val_mems = BTreeSet::new();
+    for (k, v) in bindings {
         if pro_params.contains(k) {
             unconditional_vcs.push(VerificationCondition::new(
                 format!("hoare_splice_param_capture_{k}"),
@@ -980,30 +1127,36 @@ pub fn concat_verified(
                 Pred::False,
             ));
         }
+        if body.builder_params.contains(k) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_builder_param_bind_{k}"),
+                Vec::new(),
+                Pred::False,
+            ));
+        }
+        collect_free_params_expr(v, &mut bind_val_params);
+        collect_free_mems_expr(v, &mut bind_val_mems);
+    }
+    for p in &bind_val_params {
+        if body.builder_params.contains(p) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_binding_val_captures_body_param_{p}"),
+                Vec::new(),
+                Pred::False,
+            ));
+        }
+    }
+    for m in &bind_val_mems {
+        if body.builder_mems.contains(m) {
+            unconditional_vcs.push(VerificationCondition::new(
+                format!("hoare_splice_binding_val_captures_body_mem_{m}"),
+                Vec::new(),
+                Pred::False,
+            ));
+        }
     }
 
     // 0b. Check builder-minted fresh `Param` and `SymMem` disjointness across `pro` and `body` (`R4-S4-05`).
-    let mut body_params = body.builder_params.clone();
-    let mut body_mems = body.builder_mems.clone();
-    for p in &body.pre_assumptions {
-        collect_free_params_pred(p, &mut body_params);
-        collect_free_mems_pred(p, &mut body_mems);
-    }
-    for r in body.pre_entry_regs.iter().skip(1) {
-        collect_free_params_expr(r, &mut body_params);
-        collect_free_mems_expr(r, &mut body_mems);
-    }
-    for c in body.label_contracts.values() {
-        collect_contract_symbols(c, &mut body_params, &mut body_mems);
-    }
-    for (_, vc) in body.vcs.iter() {
-        for p in &vc.assumptions {
-            collect_free_params_pred(p, &mut body_params);
-            collect_free_mems_pred(p, &mut body_mems);
-        }
-        collect_free_params_pred(&vc.goal, &mut body_params);
-        collect_free_mems_pred(&vc.goal, &mut body_mems);
-    }
     for bp in &body.builder_params {
         if pro_params.contains(bp) {
             unconditional_vcs.push(VerificationCondition::new(
@@ -1023,7 +1176,15 @@ pub fn concat_verified(
         }
     }
 
-    // 0c. Verify label contract agreement and forbid cross-fragment jumps to raw published entries (`R4-S4-02`, `R4-S4-06`).
+    // 0c. Verify label contract agreement, forbid published entries in trailing `body` (`R5-S4-03`),
+    //     and forbid cross-fragment jumps to raw published entries (`R4-S4-02`, `R4-S4-06`).
+    for &lid in &body.published_entry_ids {
+        unconditional_vcs.push(VerificationCondition::new(
+            format!("hoare_splice_body_published_entry_{lid:?}"),
+            Vec::new(),
+            Pred::False,
+        ));
+    }
     let mut merged_published = pro.published_entry_ids.clone();
     merged_published.extend(body.published_entry_ids.iter().copied());
     let mut merged_contracts = pro.label_contracts.clone();
@@ -1056,6 +1217,22 @@ pub fn concat_verified(
                 Pred::False,
             ));
         }
+    }
+
+    // 0d. Cross-fragment SP-escape vs caller-spill-retention coherence (`R5-S4-02`).
+    let bindings_escape = bindings.values().any(expr_mentions_init_sp)
+        || body
+            .pre_assumptions
+            .iter()
+            .any(|p| pred_leaks_init_sp(&p.instantiate(bindings)));
+    let combined_escaped = pro.frame_escaped || body.frame_escaped || bindings_escape;
+    let combined_retained = pro.retained_call_spill || body.retained_call_spill;
+    if combined_escaped && combined_retained {
+        unconditional_vcs.push(VerificationCondition::new(
+            "hoare_splice_escaped_frame_spill_retention",
+            Vec::new(),
+            Pred::False,
+        ));
     }
 
     let mut vcs = pro.vcs.combine(instantiate_vcset(&body.vcs, bindings));
@@ -1152,7 +1329,10 @@ pub fn concat_verified(
     }
 
     let combined_buf = pro.buf.combine(body.buf);
-    let inst_post = body.post_state.instantiate(bindings);
+    let mut inst_post = body.post_state.instantiate(bindings);
+    inst_post
+        .used_callee_saved
+        .extend(pro.post_state.used_callee_saved);
     let mut merged_bparams = pro.builder_params;
     merged_bparams.extend(body.builder_params);
     let mut merged_bmems = pro.builder_mems;
@@ -1171,6 +1351,8 @@ pub fn concat_verified(
         label_contracts: merged_contracts,
         builder_params: merged_bparams,
         builder_mems: merged_bmems,
+        frame_escaped: combined_escaped,
+        retained_call_spill: combined_retained,
     }
 }
 
@@ -1206,6 +1388,10 @@ pub fn build_fn_log_add(
     stack_align: u64,
     bug: FnLogAddBug,
 ) -> (VerifiedFrag, WriteOncePool<u64, Vec<u8>>) {
+    assert!(
+        stack_align >= 16 && stack_align.is_power_of_two(),
+        "build_fn_log_add requires power-of-two stack_align >= 16, got {stack_align}"
+    );
     let mut pool = WriteOncePool::new();
     let frame_param = SymExpr::Param("frame_sz".into());
     let sp_after_pro = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), frame_param.clone());
@@ -1270,7 +1456,7 @@ pub fn build_fn_log_add(
     body.emit_li(reg::S0, 1);
     pool.ensure(100, b"zero!\0".to_vec());
     body.emit_load_pool(reg::A0, 100);
-    body.emit_opaque_call("fn_report", stack_align);
+    body.emit_opaque_call_arity("fn_report", stack_align, 1);
     body.emit_li(reg::A0, 0);
 
     // Done join point: restores callee-saved regs and stack frame, emits `ret`.
