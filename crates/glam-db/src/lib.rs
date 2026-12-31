@@ -4939,4 +4939,242 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r11_s5_latebound_schema_reads_removetree_and_custom_proof() {
+        use glam_obj::sexpr::parse_tx_sexpr;
+
+        let home = temp_home("audit_r11_s5");
+        let db = GlamDb::open(&home).unwrap();
+        let timeout = Duration::from_millis(500);
+
+        // ------------------------------------------------------------------
+        // R11-S5-01 (HIGH): `compute_mutant_qtt_cone` MUST climb from
+        // `LateBound`-propagated child slots (`Child.Sub.B`) to their owning
+        // nested `:data`/`:struct` schema (`Child.Sub`) and dependents (`use_child`).
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r11_nested_schema", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r11_nested_schema",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend Mixin (:introduce ok : :U64 = 1))
+                          (:extend Child (:add-parent ^Mixin) (:data Sub () (A)))
+                          (:introduce use_child : (:pi ($s : Child.Sub) :U64)
+                            = (:lam ($s : Child.Sub) (:match $s Child.Sub :U64 (:arm A () 1))))
+                          (:introduce META.mutant.add_ctor : :Str
+                            = "(:mutant (:expect-qtt) (:extend Mixin (:extend Sub (:introduce B : (:ctor)))))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 non-exhaustive match on Child.Sub",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "r11_nested_schema", timeout)
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R11-S5-01 setup: adding Mixin.Sub.B must break use_child -> Killed ({r1:?})"
+            );
+
+            // Commit 2 removes the exhaustive match on `Child.Sub` -> mutant now Survives!
+            let c2 = db
+                .commit_delta_on_ref(
+                    "r11_nested_schema",
+                    "head",
+                    parse_tx_sexpr("(:tx (:override use_child = (:lam ($s : Child.Sub) 1)))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "v2 ignore Child.Sub",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "r11_nested_schema", timeout)
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R11-S5-01: changing use_child MUST invalidate stale Killed cache ({r2:?})"
+            );
+            assert_eq!(r2.cached, 0, "R11-S5-01: must not hit stale cache");
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S5-02 (HIGH): `compute_mutant_qtt_cone` MUST propagate `delta_reads`
+        // forward through `late_bound_rev` so open-recursion inheritor overrides
+        // (`Sub.helper`) invalidate the mutant cache.
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r11_late_reads", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r11_late_reads",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend Proto
+                            (:introduce x : :U64 = 1)
+                            (:introduce helper : :U64 = 10))
+                          (:extend Sub
+                            (:add-parent ^Proto)
+                            (:replace helper : :Bool = :true))
+                          (:introduce META.mutant.use_helper : :Str
+                            = "(:mutant (:expect-qtt) (:extend Proto (:override x = helper)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 Sub.helper is Bool",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "r11_late_reads", timeout)
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R11-S5-02 setup: Sub.x = Sub.helper (:Bool != :U64) must be Killed ({r1:?})"
+            );
+
+            let c2 = db
+                .commit_delta_on_ref(
+                    "r11_late_reads",
+                    "head",
+                    parse_tx_sexpr("(:tx (:extend Sub (:replace helper : :U64 = 20)))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "v2 Sub.helper is U64",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "r11_late_reads", timeout)
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R11-S5-02: fixing Sub.helper type MUST invalidate stale Killed cache ({r2:?})"
+            );
+            assert_eq!(r2.cached, 0, "R11-S5-02: must not hit stale cache");
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S5-03 (HIGH): `compute_mutant_qtt_cone` MUST seed `RemoveTree`
+        // prefixes from `obj.slot_provenance.keys()` as well as `obj.slots.keys()`
+        // so already-`Removed` slots under `P` invalidate `(:remove-tree P)` cache!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r11_rm_prov", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r11_rm_prov",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:introduce P.y : :U64 = 1)
+                          (:introduce META.mutant.rm_p : :Str
+                            = "(:mutant (:expect-qtt) (:remove-tree P))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 only P.y",
+                )
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&c1, "r11_rm_prov", timeout).unwrap();
+            assert_eq!(
+                r1.survived, 1,
+                "R11-S5-03 setup: (:remove-tree P) cleanly removes P.y -> Survived ({r1:?})"
+            );
+
+            // Add `P.x` then remove `P.x` so `P.x` is `SlotOutcome::Removed` (in `slot_provenance` only).
+            db.commit_delta_on_ref(
+                "r11_rm_prov",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce P.x : :U64 = 2))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "v2 add P.x",
+            )
+            .unwrap();
+            let c3 = db
+                .commit_delta_on_ref(
+                    "r11_rm_prov",
+                    "head",
+                    parse_tx_sexpr("(:tx (:remove P.x))").unwrap().delta,
+                    "t",
+                    "v3 remove P.x",
+                )
+                .unwrap();
+            let r3 = db.mutate_commit_laws(&c3, "r11_rm_prov", timeout).unwrap();
+            assert_eq!(
+                r3.killed, 1,
+                "R11-S5-03: already-Removed P.x under (:remove-tree P) triggers RemoveUndefined -> Killed ({r3:?})"
+            );
+            assert_eq!(r3.cached, 0, "R11-S5-03: must not hit stale Survived cache");
+        }
+
+        // ------------------------------------------------------------------
+        // R11-S5-04 (HIGH): `compute_local_mutant_law_hash` MUST hash
+        // `full_eval_cone_hash` for non-`*.META.proof.*` targets of
+        // `(:expect-proof ...)` and `(:expect-vc ...)`.
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r11_custom_proof", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r11_custom_proof",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:introduce x : :U64 = 5)
+                          (:introduce limit : :U64 = 10)
+                          (:introduce my_law : :Str
+                            = (:str.concat "(vc \"bound\" (goal (= "
+                                (:str.concat (:str.from-u64 x)
+                                  (:str.concat " " (:str.concat (:str.from-u64 limit) ")))")))))
+                          (:introduce META.mutant.bump_x : :Str
+                            = "(:mutant (:expect-proof my_law) (:override x = 50))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 limit=10",
+                )
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "r11_custom_proof", timeout)
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R11-S5-04 setup: (= 50 10) is refuted -> Killed ({r1:?})"
+            );
+
+            let c2 = db
+                .commit_delta_on_ref(
+                    "r11_custom_proof",
+                    "head",
+                    parse_tx_sexpr("(:tx (:override limit = 50))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "v2 limit=50",
+                )
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "r11_custom_proof", timeout)
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R11-S5-04: setting limit to 50 MUST invalidate stale Killed cache on custom proof slot ({r2:?})"
+            );
+            assert_eq!(r2.cached, 0, "R11-S5-04: must not hit stale Killed cache");
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
