@@ -620,6 +620,8 @@ struct TypeWalk<'a, 'c> {
     env: &'a Env,
     ctx: &'c mut Vec<LocalEntry>,
     visited: Vec<(String, Vec<Term>)>,
+    props_memo: BTreeMap<(String, usize), (ResourceMode, CopyStatus, bool)>,
+    may_contain_memo: BTreeMap<(String, usize), bool>,
     fuel: usize,
 }
 
@@ -629,6 +631,8 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
             env,
             ctx,
             visited: Vec::new(),
+            props_memo: BTreeMap::new(),
+            may_contain_memo: BTreeMap::new(),
             fuel: DEFAULT_FUEL,
         }
     }
@@ -698,7 +702,7 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
         scrutinee: &Term,
     ) -> Result<Option<MatchScrutInfo<'a>>, KernelError> {
         if let Some(st) = try_infer_zero(self.env, self.ctx, scrutinee)?
-            && let Ok((is_b, inner)) = unwrap_borrow(self.env, &st)
+            && let Some((is_b, inner)) = ok_or_fuel(unwrap_borrow(self.env, &st))?
             && let Term::DataTy { name, args } = &inner
             && let Some(decl) = self.env.get_inductive(name)
         {
@@ -748,7 +752,7 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
         f: impl FnOnce(&mut Self) -> Result<R, KernelError>,
     ) -> Result<Option<R>, KernelError> {
         if let Some(pt) = try_infer_zero(self.env, self.ctx, pair)?
-            && let Ok((fm, ft, st)) = expect_sigma(self.env, &pt)
+            && let Some((fm, ft, st)) = ok_or_fuel(expect_sigma(self.env, &pt))?
         {
             return self
                 .with_ctx_push([(fm, *ft), (Usage::Many, *st)], f)
@@ -804,7 +808,9 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
             let Ok(oty_opt) = oty else {
                 return Ok(Err(()));
             };
-            if let Some(ot) = oty_opt.and_then(|t| pop_type(&t, 1).ok()) {
+            if let Some(t) = oty_opt
+                && let Some(ot) = ok_or_fuel(pop_type(&t, 1))?
+            {
                 let oty_s = shift_bounded(&ot, 1, 0)?;
                 return self
                     .with_ctx_push([(Usage::Many, tty), (Usage::Many, oty_s)], f)
@@ -856,7 +862,12 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
                 if d.level >= 1 {
                     return Ok(true);
                 }
-                self.with_visit(name, args, false, |w| {
+                let can_memo = !d.is_recursive && args.is_empty();
+                if can_memo && let Some(&cached) = self.may_contain_memo.get(&(name.clone(), depth))
+                {
+                    return Ok(cached);
+                }
+                let res = self.with_visit(name, args, false, |w| {
                     for (_, fty) in d.ctors.iter().flat_map(|c| &c.fields) {
                         let inst = w.subst_params(fty, args)?;
                         if w.may_contain_type_or_prop(&inst, depth - 1)? {
@@ -864,7 +875,11 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
                         }
                     }
                     Ok(false)
-                })
+                })?;
+                if can_memo {
+                    self.may_contain_memo.insert((name.clone(), depth), res);
+                }
+                Ok(res)
             }
             _ => Ok(true),
         }
@@ -1080,11 +1095,23 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
 
     /// Unified `(ResourceMode, CopyStatus, maybe_unique)` structural analysis of `ty`.
     /// Fails closed (`CopyStatus::Unknown`) at `depth == 0`, on `whnf` fuel exhaustion, or on
-    /// polymorphic/stuck types so `borrow_field_ty` stays substitution-invariant (`R12-S1-01`).
+    /// polymorphic/stuck types, and tracks bound universe-bearing `Sigma` variables via bitmasks
+    /// (avoiding raw syntactic `mentions_var` checks) so `type_props` is invariant under `def_eq`
+    /// and substitution (`R12-S1-01`, `R13-S1-01`).
     fn type_props(
         &mut self,
         ty: &Term,
         depth: usize,
+    ) -> Result<(ResourceMode, CopyStatus, bool), KernelError> {
+        self.type_props_scoped(ty, depth, 0, 0)
+    }
+
+    fn type_props_scoped(
+        &mut self,
+        ty: &Term,
+        depth: usize,
+        sigma_univ_vars: u64,
+        sigma_ty_vars: u64,
     ) -> Result<(ResourceMode, CopyStatus, bool), KernelError> {
         let _guard = DepthGuard::enter()?;
         let fail_closed = (ResourceMode::LINEAR_UNIQUE, CopyStatus::Unknown, true);
@@ -1108,11 +1135,23 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
                 },
                 true,
             )),
-            Term::Var(_) => Ok((ResourceMode::UNRESTRICTED, CopyStatus::Unknown, true)),
+            Term::Var(idx) => {
+                if *idx < 64 && ((sigma_univ_vars >> *idx) & 1) != 0 {
+                    let cs = if ((sigma_ty_vars >> *idx) & 1) != 0 {
+                        CopyStatus::NonCopyable
+                    } else {
+                        CopyStatus::Unknown
+                    };
+                    Ok((ResourceMode::LINEAR_UNIQUE, cs, true))
+                } else {
+                    Ok((ResourceMode::UNRESTRICTED, CopyStatus::Unknown, true))
+                }
+            }
             Term::RecordTy(fs) => fs.iter().try_fold(
                 (ResourceMode::UNRESTRICTED, CopyStatus::Copyable, false),
                 |(m, c, u), (_, f)| {
-                    let (fm, fc, fu) = self.type_props(f, depth - 1)?;
+                    let (fm, fc, fu) =
+                        self.type_props_scoped(f, depth - 1, sigma_univ_vars, sigma_ty_vars)?;
                     Ok((m.join(fm), c.join(fc), u || fu))
                 },
             ),
@@ -1121,30 +1160,34 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
                 fst_ty,
                 snd_ty,
             } => {
-                if mentions_var(0, snd_ty) && term_mentions_universe(self.env, fst_ty, depth - 1)? {
-                    let cs = if matches!(&*self.whnf_cow(fst_ty)?, Term::Type(_)) {
-                        CopyStatus::NonCopyable
-                    } else {
-                        CopyStatus::Unknown
-                    };
-                    return Ok((ResourceMode::LINEAR_UNIQUE, cs, true));
-                }
+                let is_direct_type = matches!(&*self.whnf_cow(fst_ty)?, Term::Type(_));
+                let has_univ =
+                    is_direct_type || term_mentions_universe(self.env, fst_ty, depth - 1)?;
                 let (fm, fc, fu) = if *fst_mult == Usage::Zero {
                     (ResourceMode::UNRESTRICTED, CopyStatus::Copyable, false)
                 } else {
-                    self.type_props(fst_ty, depth - 1)?
+                    self.type_props_scoped(fst_ty, depth - 1, sigma_univ_vars, sigma_ty_vars)?
                 };
-                let (sm, sc, su) = self.type_props(snd_ty, depth - 1)?;
+                let (sm, sc, su) = self.type_props_scoped(
+                    snd_ty,
+                    depth - 1,
+                    (sigma_univ_vars << 1) | u64::from(has_univ),
+                    (sigma_ty_vars << 1) | u64::from(is_direct_type),
+                )?;
                 Ok((fm.join(sm), fc.join(sc), fu || su))
             }
             Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
-                self.type_props(elem_ty, depth - 1)
+                self.type_props_scoped(elem_ty, depth - 1, sigma_univ_vars, sigma_ty_vars)
             }
             Term::DataTy { name, args } => {
                 let Some(d) = self.env.get_inductive(name) else {
                     return Ok(fail_closed);
                 };
-                self.with_visit(
+                let can_memo = !d.is_recursive && args.is_empty();
+                if can_memo && let Some(&cached) = self.props_memo.get(&(name.clone(), depth)) {
+                    return Ok(cached);
+                }
+                let res = self.with_visit(
                     name,
                     args,
                     (ResourceMode::UNRESTRICTED, CopyStatus::Copyable, false),
@@ -1163,40 +1206,39 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
                                 continue;
                             }
                             let inst = w.subst_params(f, args)?;
-                            let (fm, fc, fu) = w.type_props(&inst, depth - 1)?;
+                            let (fm, fc, fu) = w.type_props_scoped(
+                                &inst,
+                                depth - 1,
+                                sigma_univ_vars,
+                                sigma_ty_vars,
+                            )?;
                             eff_m = eff_m.join(fm);
                             cs = cs.join(fc);
                             maybe_u = maybe_u || fu;
                         }
-                        if eff_m.is_substructural() {
-                            cs = CopyStatus::NonCopyable;
-                        }
                         Ok((eff_m, cs, eff_m.is_unique() || maybe_u))
                     },
-                )
+                )?;
+                if can_memo {
+                    self.props_memo.insert((name.clone(), depth), res);
+                }
+                Ok(res)
             }
             Term::If {
                 then_br, else_br, ..
             } => {
-                let (m1, c1, u1) = self.type_props(then_br, depth - 1)?;
-                let (m2, c2, u2) = self.type_props(else_br, depth - 1)?;
+                let (m1, c1, u1) =
+                    self.type_props_scoped(then_br, depth - 1, sigma_univ_vars, sigma_ty_vars)?;
+                let (m2, c2, u2) =
+                    self.type_props_scoped(else_br, depth - 1, sigma_univ_vars, sigma_ty_vars)?;
                 Ok((m1.join(m2), c1.branch(c2), u1 || u2))
             }
             Term::Borrow { target, obs, cont } => {
-                if !mentions_var(0, cont) && !mentions_var(1, cont) {
-                    self.type_props(cont, depth - 1)
-                } else if !mentions_var(0, cont) {
-                    let tc = clone_metered(target, &mut self.fuel)?;
-                    let inst = self.subst_params(cont, &[tc, Term::UnitVal])?;
-                    self.type_props(&inst, depth - 1)
-                } else if !mentions_var(0, obs) {
-                    let tc = clone_metered(target, &mut self.fuel)?;
-                    let obs_outer = shift_bounded(obs, -1, 0)?;
-                    let inst = self.subst_params(cont, &[tc, obs_outer])?;
-                    self.type_props(&inst, depth - 1)
-                } else {
-                    Ok(fail_closed)
-                }
+                let target_s1 = shift_bounded(target, 1, 0)?;
+                let obs_c = clone_metered(obs, &mut self.fuel)?;
+                let cont_s1 = shift_bounded(cont, 1, 2)?;
+                let inst = self.subst_params(&cont_s1, &[target_s1, obs_c])?;
+                self.type_props_scoped(&inst, depth - 1, sigma_univ_vars << 1, sigma_ty_vars << 1)
             }
             _ => Ok(fail_closed),
         }
@@ -1242,8 +1284,21 @@ impl<'a, 'c> TypeWalk<'a, 'c> {
         let w = self.whnf_cow(ty)?;
         match &*w {
             Term::DataTy { name, args } => {
-                for a in args {
-                    self.validate_nested_data_tys(a, depth - 1)?;
+                let decl = ind(self.env, name)?;
+                let lbl = format!("DataTy::{name}");
+                check_arity(&lbl, decl.params.len(), args.len())?;
+                for (i, (arg, (_, pty))) in args.iter().zip(decl.params.iter()).enumerate() {
+                    let exp_pty = self.subst_params(pty, &args[..i])?;
+                    check_data_ty_arg(
+                        self.env,
+                        self.ctx,
+                        &exp_pty,
+                        arg,
+                        decl.mode.is_substructural(),
+                        &lbl,
+                        depth - 1,
+                    )?;
+                    self.validate_nested_data_tys(arg, depth - 1)?;
                 }
                 self.validate_data_ty(name, args, depth - 1)
             }
@@ -1675,6 +1730,30 @@ fn check_val_ty(
     check_val_type_level(env, ctx, ty, val, || Ok(false), lbl)
 }
 
+fn ok_or_fuel<T>(r: Result<T, KernelError>) -> Result<Option<T>, KernelError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(KernelError::ReductionFuelExhausted) => Err(KernelError::ReductionFuelExhausted),
+        Err(_) => Ok(None),
+    }
+}
+
+fn check_data_ty_arg(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    exp_pty: &Term,
+    arg: &Term,
+    allow_sub: bool,
+    lbl: &str,
+    depth: usize,
+) -> Result<(), KernelError> {
+    if is_type_level(env, ctx, exp_pty)? {
+        check_type_level_term(env, ctx, arg, allow_sub, lbl, depth)
+    } else {
+        check_prop_borrow(env, ctx, exp_pty, arg, lbl)
+    }
+}
+
 fn check_prop_borrow(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -1682,7 +1761,7 @@ fn check_prop_borrow(
     val: &Term,
     lbl: &str,
 ) -> Result<(), KernelError> {
-    if matches!(whnf(env, ty, DEFAULT_FUEL)?, Term::Prop) {
+    if TypeWalk::with_ctx(env, ctx).may_contain_type_or_prop(ty, 32)? {
         check_borrow_escape(contains_borrow_ty(env, ctx, val)?, lbl, val)?;
     }
     Ok(())
@@ -1861,7 +1940,7 @@ fn check_type_level_term(
                     check_type_level_sub(env, ctx, a, allow_sub, label, depth - 1)?;
                 }
                 if !args.is_empty() {
-                    TypeWalk::with_ctx(env, ctx).validate_data_ty(name, args, 32)?;
+                    TypeWalk::with_ctx(env, ctx).validate_data_ty(name, args, depth - 1)?;
                 }
             }
             Ok(())
@@ -2566,6 +2645,8 @@ fn infer(
             check_borrow_escape(contains_borrow_ty(env, ctx, ty)?, "Eq.ty", ty)?;
             check_expr(env, ctx, lhs, ty, Usage::Zero)?;
             check_expr(env, ctx, rhs, ty, Usage::Zero)?;
+            check_prop_borrow(env, ctx, ty, lhs, "Eq.lhs")?;
+            check_prop_borrow(env, ctx, ty, rhs, "Eq.rhs")?;
             Ok((Term::Prop, z()))
         }
 
@@ -2573,6 +2654,7 @@ fn infer(
             ensure_sort(env, ctx, ty)?;
             check_borrow_escape(contains_borrow_ty(env, ctx, ty)?, "Refl.ty", ty)?;
             check_expr(env, ctx, val, ty, Usage::Zero)?;
+            check_prop_borrow(env, ctx, ty, val, "Refl.val")?;
             Ok((
                 Term::eq((**ty).clone(), (**val).clone(), (**val).clone()),
                 z(),
@@ -2839,11 +2921,15 @@ fn infer_complex(
             for (i, (arg, (_, pty))) in args.iter().zip(decl.params.iter()).enumerate() {
                 let exp_pty = subst_params_bounded(pty, &args[..i], &mut fuel)?;
                 let _ = check_expr(env, ctx, arg, &exp_pty, Usage::Zero)?;
-                if is_type_level(env, ctx, &exp_pty)? {
-                    check_type_level_term(env, ctx, arg, decl.mode.is_substructural(), &lbl, 32)?;
-                } else {
-                    check_prop_borrow(env, ctx, &exp_pty, arg, &lbl)?;
-                }
+                check_data_ty_arg(
+                    env,
+                    ctx,
+                    &exp_pty,
+                    arg,
+                    decl.mode.is_substructural(),
+                    &lbl,
+                    32,
+                )?;
             }
             if !args.is_empty() {
                 TypeWalk::with_ctx(env, ctx).validate_data_ty(name, args, 32)?;
@@ -3646,14 +3732,10 @@ fn def_eq_structural(
             if !def_eq_inner(env, ctx, p1, p2, fuel, depth)? {
                 return Ok(false);
             }
-            let (fm, ft, st) = if let Some(pt) = try_infer_zero(env, ctx, p1)? {
-                match expect_sigma(env, &pt) {
-                    Ok(sig) => sig,
-                    Err(KernelError::ReductionFuelExhausted) => {
-                        return Err(KernelError::ReductionFuelExhausted);
-                    }
-                    Err(_) => (Usage::Many, Term::UnitTy.into(), Term::UnitTy.into()),
-                }
+            let (fm, ft, st) = if let Some(pt) = try_infer_zero(env, ctx, p1)?
+                && let Some(sig) = ok_or_fuel(expect_sigma(env, &pt))?
+            {
+                sig
             } else {
                 (Usage::Many, Term::UnitTy.into(), Term::UnitTy.into())
             };
@@ -3697,7 +3779,10 @@ fn def_eq_structural(
             if !ok {
                 return Ok(false);
             }
-            let Some(oty) = oty.and_then(|t| pop_type(&t, 1).ok()) else {
+            let Some(oty_raw) = oty else {
+                return Ok(false);
+            };
+            let Some(oty) = ok_or_fuel(pop_type(&oty_raw, 1))? else {
                 return Ok(false);
             };
             with_two_locals(
@@ -3728,12 +3813,8 @@ fn def_eq_structural(
             let Some(s_ty) = try_infer_zero(env, ctx, s1)? else {
                 return Ok(false);
             };
-            let (is_b, inner) = match unwrap_borrow(env, &s_ty) {
-                Ok(v) => v,
-                Err(KernelError::ReductionFuelExhausted) => {
-                    return Err(KernelError::ReductionFuelExhausted);
-                }
-                Err(_) => return Ok(false),
+            let Some((is_b, inner)) = ok_or_fuel(unwrap_borrow(env, &s_ty))? else {
+                return Ok(false);
             };
             let Term::DataTy { name, args } = &inner else {
                 return Ok(false);

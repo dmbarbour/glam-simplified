@@ -6243,4 +6243,279 @@ mod tests {
             assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
         }
     }
+
+    #[test]
+    fn audit_r13_s1_type_props_type_level_and_nested_data_tys() {
+        // ------------------------------------------------------------------
+        // R13-S1-01 (HIGH): `TypeWalk::type_props` MUST be invariant under
+        // `def_eq` for `Term::Sigma` and `Term::Borrow` (closed-term SR)!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            // (1a) `Sigma(0, Type 0, (λ~_:Type 0. Unit) Var(0))` vs `Sigma(0, Type 0, Unit)`
+            let t1 = Term::sigma(
+                Usage::Zero,
+                Term::Type(0),
+                Term::app(
+                    Term::lam(Usage::Zero, Term::Type(0), Term::UnitTy),
+                    Term::Var(0),
+                ),
+            );
+            let t2 = Term::sigma(Usage::Zero, Term::Type(0), Term::UnitTy);
+            assert!(def_eq_with_locals(&env, &[], &t1, &t2).unwrap());
+            assert_eq!(
+                is_copyable_type(&env, &t1),
+                is_copyable_type(&env, &t2),
+                "R13-S1-01a: def_eq Sigma types must agree on is_copyable_type"
+            );
+            let r1 = Term::RecordTy(vec![("x".into(), t1.clone())]);
+            let r2_val = Term::RecordVal(vec![(
+                "x".into(),
+                Term::pair(Usage::Zero, Term::UnitTy, Term::UnitVal, t2.clone()),
+            )]);
+            let e = Term::app(
+                Term::lam(
+                    Usage::One,
+                    r1,
+                    Term::borrow(
+                        Term::Var(0),
+                        Term::app(
+                            Term::lam(Usage::Many, Term::borrow_ty(t1.clone()), Term::UnitVal),
+                            Term::proj(Term::Var(0), "x"),
+                        ),
+                        Term::Var(1),
+                    ),
+                ),
+                r2_val,
+            );
+            // Now both `t1` and `t2` are `Copyable`, so `Proj(&r1, "x")` has type `t1` (not `&t1`),
+            // rejecting `e` pre-WHNF OR if pre-WHNF accepts any term, post-WHNF MUST also accept it!
+            if let Ok(ty_pre) = infer_closed(&env, &e) {
+                let red = whnf(&env, &e, 4096).unwrap();
+                let ty_post = infer_closed(&env, &red).expect(
+                    "R13-S1-01a: Subject Reduction MUST hold across def_eq Sigma in Borrow/Proj",
+                );
+                assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+            }
+
+            // (1b) `Borrow((), (λ_:&Unit. Unit) Var(0), Var(0))` vs `Borrow((), Unit, Var(0))`
+            let b1 = Term::borrow(
+                Term::UnitVal,
+                Term::app(
+                    Term::lam(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitTy),
+                    Term::Var(0),
+                ),
+                Term::Var(0),
+            );
+            let b2 = Term::borrow(Term::UnitVal, Term::UnitTy, Term::Var(0));
+            assert!(def_eq_with_locals(&env, &[], &b1, &b2).unwrap());
+            assert_eq!(
+                is_copyable_type(&env, &b1),
+                is_copyable_type(&env, &b2),
+                "R13-S1-01b: def_eq Borrow types must agree on is_copyable_type"
+            );
+            let sig1 = Term::sigma(
+                Usage::Many,
+                Term::BoolTy,
+                Term::If {
+                    cond: Term::Var(0).into(),
+                    then_br: Term::UnitTy.into(),
+                    else_br: b1.into(),
+                },
+            );
+            let sig2 = Term::sigma(
+                Usage::Many,
+                Term::BoolTy,
+                Term::If {
+                    cond: Term::Var(0).into(),
+                    then_br: Term::UnitTy.into(),
+                    else_br: b2.into(),
+                },
+            );
+            let p1 = Term::pair(Usage::Many, Term::BoolVal(true), Term::UnitVal, sig1);
+            let p2 = Term::pair(
+                Usage::Many,
+                Term::BoolVal(true),
+                Term::UnitVal,
+                sig2.clone(),
+            );
+            let e_alt = Term::app(
+                Term::lam(
+                    Usage::Many,
+                    sig2,
+                    Term::lam(Usage::Many, Term::UnitTy, Term::try_alt(Term::Var(1), p2)),
+                ),
+                p1,
+            );
+            let ty_pre = infer_closed(&env, &e_alt).expect("R13-S1-01b pre-WHNF must succeed");
+            let red = whnf(&env, &e_alt, 4096).unwrap();
+            let ty_post = infer_closed(&env, &red)
+                .expect("R13-S1-01b: Subject Reduction MUST hold across def_eq Borrow in TryAlt");
+            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S1-02 (HIGH): `check_prop_borrow` and `may_contain_type_or_prop`
+        // MUST stay unified so Type Regularity & Subject Reduction hold for
+        // `RecordTy([("p", Prop)])` AND opaque `Global("X") : Type(0)`!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let p_ty = Term::RecordTy(vec![("p".into(), Term::Prop)]);
+            let p_val = Term::RecordVal(vec![(
+                "p".into(),
+                Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal),
+            )]);
+            let bor_fn_ty = Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitTy);
+            let g = Term::borrow(
+                Term::UnitVal,
+                Term::UnitVal,
+                Term::lam(Usage::Many, bor_fn_ty, p_val.clone()),
+            );
+            let val = Term::app(
+                g,
+                Term::lam(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitVal),
+            );
+            // (2a) `Let(0, {p: Prop}, val, λ_:Unit. Refl({p: Prop}, Var(1)))`
+            let e_a = Term::let_in(
+                Usage::Zero,
+                p_ty.clone(),
+                val.clone(),
+                Term::lam(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::refl(p_ty.clone(), Term::Var(1)),
+                ),
+            );
+            if let Ok(ty_pre) = infer_closed(&env, &e_a) {
+                infer_closed(&env, &ty_pre).expect("R13-S1-02a: Type Regularity MUST hold");
+                let red = whnf(&env, &e_a, 4096).unwrap();
+                let ty_post = infer_closed(&env, &red)
+                    .expect("R13-S1-02a: Subject Reduction MUST hold on Prop-record val");
+                assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+            }
+
+            // (2b) Opaque `X : Type(0)` with `x0 : X` in RecordTy/Proj/If/RecordVal:
+            let mut env_x = Env::new();
+            env_x.insert_opaque("X", Term::Type(0));
+            env_x.insert_opaque("x0", Term::Global("X".into()));
+            let x_ty = Term::Global("X".into());
+            let x0 = Term::Global("x0".into());
+            let bor_fn_ty_x = Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitTy);
+            let g_x = Term::borrow(
+                Term::UnitVal,
+                Term::UnitVal,
+                Term::lam(Usage::Many, bor_fn_ty_x, x0.clone()),
+            );
+            let val_x = Term::app(
+                g_x,
+                Term::lam(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitVal),
+            );
+            let e_b = Term::let_in(
+                Usage::Zero,
+                x_ty,
+                val_x,
+                Term::lam(
+                    Usage::Many,
+                    Term::BoolTy,
+                    Term::RecordTy(vec![(
+                        "a".into(),
+                        Term::proj(
+                            Term::If {
+                                cond: Term::Var(0).into(),
+                                then_br: Term::RecordVal(vec![
+                                    ("v".into(), Term::Var(1)),
+                                    ("t".into(), Term::UnitTy),
+                                ])
+                                .into(),
+                                else_br: Term::RecordVal(vec![
+                                    ("v".into(), x0),
+                                    ("t".into(), Term::UnitTy),
+                                ])
+                                .into(),
+                            },
+                            "t",
+                        ),
+                    )]),
+                ),
+            );
+            if let Ok(ty_pre) = infer_closed(&env_x, &e_b) {
+                infer_closed(&env_x, &ty_pre).expect("R13-S1-02b: Type Regularity MUST hold");
+                let red = whnf(&env_x, &e_b, 4096).unwrap();
+                let ty_post = infer_closed(&env_x, &red)
+                    .expect("R13-S1-02b: Subject Reduction MUST hold on opaque X : Type(0)");
+                assert!(def_eq_with_locals(&env_x, &[], &ty_pre, &ty_post).unwrap());
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R13-S1-03 (MEDIUM): `validate_nested_data_tys` MUST check `DataTy`
+        // parameter arguments (`check_type_level_term(..., decl.mode)`) so
+        // `LinWrap(LinTok)` cannot sneak an ill-typed `UnrPhantom(LinTok)`
+        // into `Match` context!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "LinTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkTok".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "UnrPhantom",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkP".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::UNRESTRICTED,
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "LinWrap",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![
+                    CtorDecl {
+                        name: "MkEmpty".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "MkHas".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::RecordTy(vec![(
+                                "u".into(),
+                                Term::DataTy {
+                                    name: "UnrPhantom".into(),
+                                    args: vec![Term::Var(0)],
+                                },
+                            )]),
+                        )],
+                    },
+                ],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let lin_tok = Term::DataTy {
+                name: "LinTok".into(),
+                args: vec![],
+            };
+            assert!(
+                infer_closed(
+                    &env,
+                    &Term::DataTy {
+                        name: "LinWrap".into(),
+                        args: vec![lin_tok],
+                    }
+                )
+                .is_err(),
+                "R13-S1-03: LinWrap(LinTok) containing ill-formed UnrPhantom(LinTok) MUST be rejected"
+            );
+        }
+    }
 }
