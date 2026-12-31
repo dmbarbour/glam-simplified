@@ -877,6 +877,12 @@ impl ElabCtx {
                             "`:seq` requires `(!var : Ty)` and at least one step",
                         ));
                     }
+                    if items.len() - 2 > crate::envelope::MAX_LET_CHAIN {
+                        return Err(SexprError::elab(format!(
+                            "`:seq` exceeds maximum chain length ({})",
+                            crate::envelope::MAX_LET_CHAIN
+                        )));
+                    }
                     let (mult, var_name, var_ty) = self.parse_typed_binder(&items[1])?;
                     if mult != Usage::One {
                         return Err(SexprError::elab(
@@ -1440,6 +1446,12 @@ impl ElabCtx {
                 mult: Usage,
                 ty: Term,
             },
+        }
+        if bindings.len() > crate::envelope::MAX_LET_CHAIN {
+            return Err(SexprError::elab(format!(
+                "`:let*` exceeds maximum chain length ({})",
+                crate::envelope::MAX_LET_CHAIN
+            )));
         }
         let mut steps = Vec::with_capacity(bindings.len());
         for b in bindings {
@@ -2468,17 +2480,26 @@ fn usage_from_local_name(name: &str) -> Usage {
     }
 }
 
+fn infer_term_type_in_locals(
+    term: &Term,
+    locals: &[(String, Option<Term>)],
+    lookup: &PrintLookup<'_>,
+) -> Option<Term> {
+    let env = lookup.env?;
+    let k_locals: Vec<(Usage, Term)> = locals
+        .iter()
+        .map(|(n, ty)| (usage_from_local_name(n), ty.clone().unwrap_or(Term::UnitTy)))
+        .collect();
+    glam_kernel::infer_with_locals(env, &k_locals, term).ok()
+}
+
 fn infer_match_scrut_data(
     scrutinee: &Term,
     locals: &[(String, Option<Term>)],
     lookup: &PrintLookup<'_>,
 ) -> Option<(String, Vec<Term>, bool)> {
     let env = lookup.env?;
-    let k_locals: Vec<(Usage, Term)> = locals
-        .iter()
-        .map(|(n, ty)| (usage_from_local_name(n), ty.clone().unwrap_or(Term::UnitTy)))
-        .collect();
-    let mut sty = glam_kernel::infer_with_locals(env, &k_locals, scrutinee).ok()?;
+    let mut sty = infer_term_type_in_locals(scrutinee, locals, lookup)?;
     let mut is_borrowed = false;
     for _ in 0..16 {
         sty = glam_kernel::whnf(env, &sty, 4096).unwrap_or(sty);
@@ -2828,40 +2849,97 @@ fn fmt_term(
             val,
             body,
         } => {
-            let name = format!("{}x{}", sigil_for_usage(*mult), locals.len());
-            out.push_str(&format!("(:let ({name} : "));
-            fmt_term(
-                ty,
-                locals,
-                impl_deps,
-                prior_impl_deps,
-                known_slots,
-                known_data,
-                out,
-            );
-            out.push_str(") ");
-            fmt_term(
-                val,
-                locals,
-                impl_deps,
-                prior_impl_deps,
-                known_slots,
-                known_data,
-                out,
-            );
-            out.push(' ');
-            locals.push((name, Some((**ty).clone())));
-            fmt_term(
-                body,
-                locals,
-                impl_deps,
-                prior_impl_deps,
-                known_slots,
-                known_data,
-                out,
-            );
-            locals.pop();
-            out.push(')');
+            if matches!(&**body, Term::Let { .. }) {
+                // Collapse flat `Term::Let` spines iteratively into `(:let* ((...) ...) body)` so
+                // chains with >=64 bindings stay O(1) depth and round-trip within `MAX_ELAB_DEPTH` (`R5-S2-07`)!
+                out.push_str("(:let* (");
+                let base_n = locals.len();
+                let mut cur = term;
+                let mut first = true;
+                while let Term::Let {
+                    mult,
+                    ty,
+                    val,
+                    body,
+                } = cur
+                {
+                    if !first {
+                        out.push(' ');
+                    }
+                    first = false;
+                    let name = format!("{}x{}", sigil_for_usage(*mult), locals.len());
+                    out.push_str(&format!("({name} : "));
+                    fmt_term(
+                        ty,
+                        locals,
+                        impl_deps,
+                        prior_impl_deps,
+                        known_slots,
+                        known_data,
+                        out,
+                    );
+                    out.push(' ');
+                    fmt_term(
+                        val,
+                        locals,
+                        impl_deps,
+                        prior_impl_deps,
+                        known_slots,
+                        known_data,
+                        out,
+                    );
+                    out.push(')');
+                    locals.push((name, Some((**ty).clone())));
+                    cur = body;
+                }
+                out.push_str(") ");
+                fmt_term(
+                    cur,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
+                locals.truncate(base_n);
+                out.push(')');
+            } else {
+                let name = format!("{}x{}", sigil_for_usage(*mult), locals.len());
+                out.push_str(&format!("(:let ({name} : "));
+                fmt_term(
+                    ty,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
+                out.push_str(") ");
+                fmt_term(
+                    val,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
+                out.push(' ');
+                locals.push((name, Some((**ty).clone())));
+                fmt_term(
+                    body,
+                    locals,
+                    impl_deps,
+                    prior_impl_deps,
+                    known_slots,
+                    known_data,
+                    out,
+                );
+                locals.pop();
+                out.push(')');
+            }
         }
         Term::Sigma {
             fst_mult,
@@ -3421,8 +3499,9 @@ fn fmt_term(
             ret_ty,
             body,
         } => {
-            let self_n = format!("$r{}", locals.len());
-            let arg_n = format!("{}x{}", sigil_for_usage(*mult), locals.len() + 1);
+            let base_k = locals.len();
+            let self_n = format!("$r{base_k}");
+            let arg_n = format!("{}x{base_k}", sigil_for_usage(*mult));
             out.push_str(&format!("(:rec ({self_n} {arg_n} : "));
             fmt_term(
                 arg_ty,
@@ -3446,8 +3525,9 @@ fn fmt_term(
             );
             locals.pop();
             out.push(' ');
-            locals.push((self_n, None));
-            locals.push((arg_n, Some((**arg_ty).clone())));
+            let fn_ty = Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone());
+            locals.push((self_n, Some(fn_ty)));
+            locals.push((arg_n, Some(arg_ty.shift(1, 0))));
             fmt_term(
                 body,
                 locals,
@@ -3551,10 +3631,18 @@ fn fmt_term(
                     .len()
                     .checked_sub(1 + *idx)
                     .and_then(|pos| locals[pos].1.clone()),
-                _ => None,
+                _ => infer_term_type_in_locals(target, locals, known_data),
             };
-            let borrow_ty_hint = target_ty_hint.clone().map(Term::borrow_ty);
+            let borrow_ty_hint = target_ty_hint.clone().map(|ty| {
+                if matches!(ty, Term::BorrowTy(_)) {
+                    ty
+                } else {
+                    Term::borrow_ty(ty)
+                }
+            });
             locals.push((b_name, borrow_ty_hint));
+            let obs_ty_hint = infer_term_type_in_locals(obs, locals, known_data)
+                .map(|ty| ty.shift(-1, 0).shift(1, 0));
             fmt_term(
                 obs,
                 locals,
@@ -3567,7 +3655,7 @@ fn fmt_term(
             locals.pop();
             out.push(' ');
             locals.push((t_name, target_ty_hint));
-            locals.push((r_name, None));
+            locals.push((r_name, obs_ty_hint));
             fmt_term(
                 cont,
                 locals,

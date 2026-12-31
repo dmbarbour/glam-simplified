@@ -106,14 +106,9 @@ pub fn read_slot_path(r: &mut WireReader<'_>) -> Result<SlotPath, ObjError> {
     let mut segs = Vec::with_capacity(len.min(128));
     for _ in 0..len {
         let seg = r.read_str().map_err(ObjError::WireDecode)?;
-        if seg.is_empty() {
-            return Err(ObjError::EnvelopeDecode(
-                "SlotPath segment must be non-empty".into(),
-            ));
-        }
-        if seg.starts_with('@') {
+        if !crate::path::is_valid_slot_segment(&seg) {
             return Err(ObjError::EnvelopeDecode(format!(
-                "reserved '@'-prefixed segment forbidden in wire SlotPath: '{seg}'"
+                "invalid or reserved segment in wire SlotPath: '{seg}'"
             )));
         }
         segs.push(seg);

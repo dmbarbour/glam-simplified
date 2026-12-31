@@ -394,8 +394,9 @@ fn check_resolved(
                         locals.push((*pm, pty.clone()));
                     }
                     for c in ctors {
-                        let base_len = locals.len();
-                        for (fm, fty) in &c.fields {
+                        // All constructor fields are checked strictly in the `params`-only context
+                        // (matching `glam-kernel`, never pushing earlier fields onto `locals`, `R5-S2-01`).
+                        for (_, fty) in &c.fields {
                             if term_has_match(fty) {
                                 verify_match_opacity_with_locals(
                                     obj,
@@ -406,9 +407,7 @@ fn check_resolved(
                                     &BTreeSet::new(),
                                 )?;
                             }
-                            locals.push((*fm, fty.clone()));
                         }
-                        locals.truncate(base_len);
                     }
                 }
             }
@@ -616,10 +615,17 @@ fn insert_impl_dep_transitive(
 }
 
 fn term_has_match(term: &Term) -> bool {
-    matches!(term, Term::Match { .. })
-        || term
-            .try_visit_children(&mut |_, c| (!term_has_match(c)).then_some(()).ok_or(()))
-            .is_err()
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        if matches!(cur, Term::Match { .. }) {
+            return true;
+        }
+        let _ = cur.try_visit_children(&mut |_, c| {
+            stack.push(c);
+            Ok::<(), ()>(())
+        });
+    }
+    false
 }
 
 /// Enforce `:opaque` schema access control on every `Term::Match` (including raw `Term::Match`
@@ -786,17 +792,26 @@ fn verify_match_opacity_with_locals(
                 locals.pop();
                 res
             }
-            Term::Let {
-                mult,
-                ty,
-                val,
-                body,
-            } => {
-                walk(obj, caller, env, locals, ty, impl_deps)?;
-                walk(obj, caller, env, locals, val, impl_deps)?;
-                locals.push((*mult, (**ty).clone()));
-                let res = walk(obj, caller, env, locals, body, impl_deps);
-                locals.pop();
+            Term::Let { .. } => {
+                // Iterate flat `Term::Let` spines without consuming stack frames (`R5-S2-07`).
+                let base_n = locals.len();
+                let mut cur = term;
+                let res = (|| -> Result<(), ObjError> {
+                    while let Term::Let {
+                        mult,
+                        ty,
+                        val,
+                        body,
+                    } = cur
+                    {
+                        walk(obj, caller, env, locals, ty, impl_deps)?;
+                        walk(obj, caller, env, locals, val, impl_deps)?;
+                        locals.push((*mult, (**ty).clone()));
+                        cur = body;
+                    }
+                    walk(obj, caller, env, locals, cur, impl_deps)
+                })();
+                locals.truncate(base_n);
                 res
             }
             Term::LetPair { pair, body } => {

@@ -3865,4 +3865,495 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r5_s2_opacity_path_subparent_lattice_and_printer() {
+        use glam_hash::{CasEnvelope, HashAlg, NodeKind, WireWriter};
+        use glam_kernel::{MatchArm, ResourceMode, Term, Usage};
+        use std::collections::BTreeMap;
+
+        // ------------------------------------------------------------------
+        // R5-S2-01: `DataDecl` opacity check MUST NOT push ctor fields onto
+        //           `locals` (De Bruijn shift bypasses `:opaque` on field >= 1)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let secret_ty = Term::DataTy {
+                name: "Secret".into(),
+                args: vec![],
+            };
+            let public_ty = Term::DataTy {
+                name: "Public".into(),
+                args: vec![],
+            };
+            let spec = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Secret"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::data_schema_with(
+                                vec![],
+                                true,
+                                ResourceMode::UNRESTRICTED,
+                                vec![],
+                            ),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::new(["Secret", "Mk"]),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::ctor_field(vec![(Usage::Many, Term::u64_ty())], vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Public"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::data_schema(vec![], vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::new(["Public", "Ok"]),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::ctor_field(vec![(Usage::Many, Term::u64_ty())], vec![]),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("ZEvil"),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::data_schema(
+                                vec![(Usage::Many, secret_ty)],
+                                vec![ReadDep::interface(SlotPath::single("Secret"))],
+                            ),
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::new(["ZEvil", "Leak"]),
+                        ClauseKind::Introduce {
+                            contract: Term::Type(0),
+                            body: SlotBody::ctor_field(
+                                vec![
+                                    (Usage::Many, public_ty),
+                                    (
+                                        Usage::Many,
+                                        Term::ArrayTy {
+                                            len: Box::new(Term::Match {
+                                                scrutinee: Box::new(Term::Var(0)),
+                                                ret_ty: Box::new(Term::u64_ty()),
+                                                arms: vec![MatchArm {
+                                                    ctor_idx: 0,
+                                                    field_count: 1,
+                                                    body: Term::Var(0),
+                                                }],
+                                            }),
+                                            elem_ty: Box::new(Term::u64_ty()),
+                                        },
+                                    ),
+                                ],
+                                vec![ReadDep::interface(SlotPath::single("Public"))],
+                            ),
+                        },
+                    )),
+            );
+            let res_s2_01 = check_object(&mut store, &mut cache, &Env::new(), spec);
+            assert!(
+                matches!(res_s2_01, Err(ObjError::OpaqueTypeViolation { .. })),
+                "R5-S2-01: raw Match on :opaque param in DataDecl ctor field 1 MUST fail with OpaqueTypeViolation, got {res_s2_01:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S2-02: Wire `read_slot_path` and `PathMap::from_rules` MUST reject
+        //           `.` / `^` / `:` / `|` / whitespace / leading `_` in segments!
+        // ------------------------------------------------------------------
+        {
+            let mut bad_rules = BTreeMap::new();
+            bad_rules.insert(vec!["Secret.Box".into()], Some(vec!["Pub".into()]));
+            assert!(
+                PathMap::from_rules(bad_rules).is_err(),
+                "R5-S2-02a: PathMap::from_rules must reject '.' inside segment"
+            );
+            let mut bad_rules2 = BTreeMap::new();
+            bad_rules2.insert(vec!["^a".into()], Some(vec!["b".into()]));
+            assert!(
+                PathMap::from_rules(bad_rules2).is_err(),
+                "R5-S2-02b: PathMap::from_rules must reject '^' inside segment"
+            );
+
+            // Wire envelope with single-segment `SlotPath(["Secret.Box"])` must reject on decode!
+            let mut w = WireWriter::new();
+            w.write_u32(0); // 0 parents
+            w.write_u32(1); // 1 clause
+            w.write_u32(1).write_str("Secret.Box");
+            w.write_u8(2); // Introduce
+            w.write_u8(11); // UnitTy
+            w.write_u8(0); // Term
+            w.write_u8(12); // UnitVal
+            w.write_u32(0); // 0 deps
+            let bad_env =
+                CasEnvelope::new(NodeKind::Spec, HashAlg::Blake3_256, vec![], w.into_bytes());
+            assert!(
+                unpack_spec_envelope(&bad_env).is_err(),
+                "R5-S2-02c: wire SlotPath segment containing '.' must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S2-03: Static parent discovering nested `Mid -> @InnerSpec` MUST NOT
+        //           cause `A` to freeze a stale `local_spec` (zombie resurrection
+        //           on Remove / RemoveTree, or spurious AmbiguousIntroduction on Replace)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let inner = store.insert(
+                SpecNode::new().with_clause(
+                    parse_tx_sexpr("(:tx (:introduce val : :U64 = 1))")
+                        .unwrap()
+                        .delta
+                        .clauses
+                        .remove(0),
+                ),
+            );
+            let outer_tx =
+                parse_tx_sexpr(&format!("(:tx (:extend Mid (:add-parent @{inner})))")).unwrap();
+            let outer = store.insert(SpecNode {
+                parents: outer_tx.delta.add_parents,
+                clauses: outer_tx.delta.clauses,
+            });
+
+            // Case A: Remove inside A.Mid must NOT resurrect in LateBound Copy!
+            let case_a_tx = parse_tx_sexpr(&format!(
+                "(:tx
+                   (:extend A (:add-parent @{outer}) (:extend Mid (:remove val)))
+                   (:extend Copy (:add-parent ^A)))"
+            ))
+            .unwrap();
+            let case_a = store.insert(SpecNode {
+                parents: case_a_tx.delta.add_parents,
+                clauses: case_a_tx.delta.clauses,
+            });
+            let obj_a = resolve_object(&mut store, case_a).expect("R5-S2-03a resolve");
+            assert!(
+                !obj_a
+                    .slots
+                    .contains_key(&SlotPath::new(["A", "Mid", "val"])),
+                "R5-S2-03a: A.Mid.val removed"
+            );
+            assert!(
+                !obj_a
+                    .slots
+                    .contains_key(&SlotPath::new(["Copy", "Mid", "val"])),
+                "R5-S2-03a: Copy.Mid.val MUST NOT resurrect after A removed Mid.val!"
+            );
+
+            // Case B: Replace inside A.Mid must NOT trigger AmbiguousIntroduction in Copy!
+            let case_b_tx = parse_tx_sexpr(&format!(
+                "(:tx
+                   (:extend A (:add-parent @{outer}) (:extend Mid (:replace val : :Bool = :true)))
+                   (:extend Copy (:add-parent ^A)))"
+            ))
+            .unwrap();
+            let case_b = store.insert(SpecNode {
+                parents: case_b_tx.delta.add_parents,
+                clauses: case_b_tx.delta.clauses,
+            });
+            let obj_b = resolve_object(&mut store, case_b)
+                .expect("R5-S2-03b: Copy inheriting replaced nested slot must succeed");
+            assert_eq!(
+                obj_b.slots[&SlotPath::new(["Copy", "Mid", "val"])].top_term(),
+                Some(&Term::BoolVal(true)),
+                "R5-S2-03b: Copy.Mid.val must inherit Bool true cleanly"
+            );
+
+            // Case C: RemoveTree Mid inside A must NOT resurrect in Copy!
+            let case_c_tx = parse_tx_sexpr(&format!(
+                "(:tx
+                   (:extend A (:add-parent @{outer}) (:remove-tree Mid))
+                   (:extend Copy (:add-parent ^A)))"
+            ))
+            .unwrap();
+            let case_c = store.insert(SpecNode {
+                parents: case_c_tx.delta.add_parents,
+                clauses: case_c_tx.delta.clauses,
+            });
+            let obj_c = resolve_object(&mut store, case_c).expect("R5-S2-03c resolve");
+            assert!(
+                !obj_c
+                    .slots
+                    .contains_key(&SlotPath::new(["Copy", "Mid", "val"])),
+                "R5-S2-03c: Copy.Mid.val MUST NOT resurrect after A removed tree Mid!"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S2-04: Diamond `RemoveTree` vs sibling `Remove`/`Override` on sub-parent
+        //           MUST preserve symmetric conflict lattice!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let lib = store.insert(SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:introduce x : :U64 = 42))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let base = store.insert(SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr(&format!("(:tx (:extend Sub (:add-parent @{lib})))"))
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let right = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base.clone()))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("Sub"),
+                        ClauseKind::RemoveTree,
+                    )),
+            );
+            // Case 1: Idempotent `Remove` vs `RemoveTree` -> Ok(Removed)!
+            let left_rm = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(base.clone())],
+                clauses: parse_tx_sexpr("(:tx (:extend Sub (:remove x)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let join_rm = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(left_rm))
+                    .with_parent(ParentEdge::static_parent(right.clone())),
+            );
+            let obj_rm = resolve_object(&mut store, join_rm)
+                .expect("R5-S2-04a: idempotent Remove vs RemoveTree on sub-parent must succeed");
+            assert!(!obj_rm.slots.contains_key(&SlotPath::new(["Sub", "x"])));
+
+            // Case 2: `Override` vs `RemoveTree` -> DiamondConflict without Join, resolvable WITH Join!
+            let left_ov = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(base)],
+                clauses: parse_tx_sexpr("(:tx (:extend Sub (:override x = 99)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let join_unres = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(left_ov.clone()))
+                    .with_parent(ParentEdge::static_parent(right.clone())),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join_unres),
+                    Err(ObjError::DiamondConflict { .. })
+                ),
+                "R5-S2-04b: Override vs RemoveTree without Join must raise DiamondConflict"
+            );
+            let join_res = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(left_ov),
+                    ParentEdge::static_parent(right),
+                ],
+                clauses: parse_tx_sexpr("(:tx (:extend Sub (:replace x : :U64 = 7)))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            assert!(
+                resolve_object(&mut store, join_res).is_ok(),
+                "R5-S2-04c: Join Replace must resolve Override vs RemoveTree diamond"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S2-05: Symmetric `Replace` and `Default` contract-mismatch checks!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let s1 = store.insert(SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:abstract x : :U64))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let s2 = store.insert(SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:abstract x : :Str))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let s4 = store.insert(SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:abstract x : :Bool))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let s3 = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(s1)],
+                clauses: parse_tx_sexpr(r#"(:tx (:replace x : :Str = "hi"))"#)
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let j1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(s3.clone()))
+                    .with_parent(ParentEdge::static_parent(s4.clone()))
+                    .with_parent(ParentEdge::static_parent(s2.clone())),
+            );
+            let j2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(s3))
+                    .with_parent(ParentEdge::static_parent(s2))
+                    .with_parent(ParentEdge::static_parent(s4)),
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, j1),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R5-S2-05a: Join1([S3, S4, S2]) MUST reject incomparable S4: Abstract(Bool)"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, j2),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R5-S2-05b: Join2([S3, S2, S4]) MUST symmetrically reject"
+            );
+
+            // `Default` C3 symmetry with Join `Replace`:
+            let dbase = store.insert(SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:abstract x : :U64))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let dleft = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(dbase.clone())],
+                clauses: parse_tx_sexpr("(:tx (:replace x : :Bool = :true))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let dright = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(dbase)],
+                clauses: parse_tx_sexpr("(:tx (:default x : :U64 = 1))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let djoin1 = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(dleft.clone()),
+                    ParentEdge::static_parent(dright.clone()),
+                ],
+                clauses: parse_tx_sexpr(r#"(:tx (:replace x : :Str = "ok"))"#)
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            let djoin2 = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(dright),
+                    ParentEdge::static_parent(dleft),
+                ],
+                clauses: parse_tx_sexpr(r#"(:tx (:replace x : :Str = "ok"))"#)
+                    .unwrap()
+                    .delta
+                    .clauses,
+            });
+            assert!(
+                resolve_object(&mut store, djoin1).is_ok()
+                    && resolve_object(&mut store, djoin2).is_ok(),
+                "R5-S2-05c: Default vs Replace resolved by Join must succeed in BOTH C3 orders"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S2-06: `sexpr.rs` printer MUST NOT collide `Rec` arg binder `$x1`
+        //           with inner `ret_ty` binder, AND must preserve `Rec`/`Borrow` types!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let src = r#"(:tx
+                (:data Alpha () (A ($ :U64)))
+                (:data Beta () (B ($ :U64)))
+                (:data Nat () (Zero) (Succ ($ .)))
+                (:introduce add : (:-> ($ Nat) (:-> ($ :U64) :U64))
+                  = (:rec ($self $n : Nat) -> (:-> ($ :U64) :U64)
+                      (:lam ($acc : :U64)
+                        (:match $n Nat :U64
+                          (:arm Zero () $acc)
+                          (:arm Succ ($p) (($self $p) (:u64.add.wrap $acc 1)))))))
+                (:introduce rec_beta : (:-> ($ Nat) Beta)
+                  = (:rec ($self $n : Nat) -> Beta
+                      (:match $n Nat Beta
+                        (:arm Zero () (:ctor Beta.B 0))
+                        (:arm Succ ($p)
+                          (:match ($self $p) Beta Beta
+                            (:arm B ($v) (:ctor Beta.B $v))))))))"#;
+            let tx = parse_tx_sexpr(src).expect("R5-S2-06 parse");
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut cache, &Env::new(), sh).expect("check");
+            let printed = print_resolved_object(&rep.resolved);
+            let reparsed = parse_tx_sexpr(&printed).unwrap_or_else(|e| {
+                panic!("R5-S2-06: printed curried Rec + Beta match MUST re-parse cleanly: {e}\n{printed}")
+            });
+            let sh2 = store.insert(SpecNode {
+                parents: reparsed.delta.add_parents,
+                clauses: reparsed.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &Env::new(), sh2)
+                .expect("R5-S2-06: re-parsed object must typecheck");
+        }
+
+        // ------------------------------------------------------------------
+        // R5-S2-07: `fmt_term` MUST collapse flat `Term::Let` spines into `(:let* ...)`
+        //           so >=64-binding `:let*` round-trips cleanly within MAX_ELAB_DEPTH!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let mut src = String::from("(:tx (:introduce big_let : :U64 = (:let* (");
+            for i in 0..80 {
+                if i == 0 {
+                    src.push_str("($x0 : :U64 1)");
+                } else {
+                    src.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
+                }
+            }
+            src.push_str(") $x79)))");
+            let tx = parse_tx_sexpr(&src).expect("R5-S2-07 parse");
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut cache, &Env::new(), sh).expect("check");
+            let printed = print_resolved_object(&rep.resolved);
+            let reparsed = parse_tx_sexpr(&printed).unwrap_or_else(|e| {
+                panic!("R5-S2-07: printed 80-step :let* MUST round-trip cleanly: {e}")
+            });
+            let sh2 = store.insert(SpecNode {
+                parents: reparsed.delta.add_parents,
+                clauses: reparsed.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &Env::new(), sh2)
+                .expect("R5-S2-07: re-parsed 80-step :let* must typecheck");
+        }
+    }
 }

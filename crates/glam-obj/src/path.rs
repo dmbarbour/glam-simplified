@@ -254,7 +254,7 @@ impl PathMap {
     }
 
     /// Build from raw rules, validating the terminal-`""` well-formedness invariant,
-    /// forbidding reserved `@`-prefixed segments (`R4-S2-02`), and pruning.
+    /// forbidding invalid/reserved segments (`R4-S2-02`, `R5-S2-02`), and pruning.
     pub fn from_rules(
         rules: BTreeMap<Vec<String>, Option<Vec<String>>>,
     ) -> Result<Self, &'static str> {
@@ -263,7 +263,7 @@ impl PathMap {
                 return Err("PathMap LHS may contain empty segment only as terminal leaf marker");
             }
             if has_reserved_segment(lhs) {
-                return Err("PathMap LHS may not contain reserved '@'-prefixed segments");
+                return Err("PathMap LHS contains invalid or reserved segment");
             }
             if let Some(target) = rhs {
                 if !is_valid_key(target) {
@@ -272,7 +272,7 @@ impl PathMap {
                     );
                 }
                 if has_reserved_segment(target) {
-                    return Err("PathMap RHS may not contain reserved '@'-prefixed segments");
+                    return Err("PathMap RHS contains invalid or reserved segment");
                 }
                 if is_leaf_key(lhs) != is_leaf_key(target) {
                     return Err(
@@ -478,8 +478,25 @@ fn is_valid_key(key: &[String]) -> bool {
     key[..key.len() - 1].iter().all(|s| !s.is_empty())
 }
 
+/// Validates a single non-empty `SlotPath` segment so `to_dotted()` <-> `from_dotted()`
+/// stays a strict bijection and internal/surface syntax markers cannot be smuggled on the wire (`R5-S2-02`).
+pub fn is_valid_slot_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('@')
+        && !seg.starts_with('_')
+        && !seg.bytes().any(|b| {
+            matches!(b, b'.' | b'^' | b':' | b'|')
+                || b.is_ascii_whitespace()
+                || b < 0x20
+                || b == 0x7f
+        })
+        && !seg.chars().any(char::is_whitespace)
+}
+
 pub(crate) fn has_reserved_segment(key: &[String]) -> bool {
-    key.iter().any(|s| s.starts_with('@'))
+    key.iter()
+        .enumerate()
+        .any(|(i, s)| !(s.is_empty() && i + 1 == key.len()) && !is_valid_slot_segment(s))
 }
 
 /// Prune redundant rules (shortest-to-longest) so equivalent `PathMap`s hash identically!
