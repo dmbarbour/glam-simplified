@@ -5475,4 +5475,233 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r14_s5_mutant_cache_schema_refs_and_impl_deps() {
+        use glam_obj::sexpr::parse_tx_sexpr;
+        let home = temp_home("r14_s5_schema_refs_impl_deps");
+        let db = GlamDb::open(&home).unwrap();
+        let timeout = Duration::from_secs(10);
+
+        // ------------------------------------------------------------------
+        // R14-S5-01a (HIGH): Pure S-expr `(:struct S (x : :U64))` + `(:abstract A : S)`
+        // + mutant `(:remove S)`. Removing `A` in V2 MUST invalidate Killed cache!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r14_s5_01a", None).unwrap();
+            let d1 = parse_tx_sexpr(
+                r#"(:tx
+                  (:struct S (x : :U64))
+                  (:abstract A : S)
+                  (:introduce META.mutant.rm_s : :Str
+                    = "(:mutant (:expect-qtt) (:remove S))"))"#,
+            )
+            .unwrap()
+            .delta;
+            let c1 = db
+                .commit_delta_on_ref("r14_s5_01a", "head", d1, "t", "v1 S + Abstract A:S")
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&c1, "r14_s5_01a", timeout).unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R14-S5-01a V1 setup: removing S while A:S exists MUST kill mutant ({r1:?})"
+            );
+
+            let d2 = parse_tx_sexpr("(:tx (:remove A))").unwrap().delta;
+            let c2 = db
+                .commit_delta_on_ref("r14_s5_01a", "head", d2, "t", "v2 remove A")
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&c2, "r14_s5_01a", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R14-S5-01a V2: removing A MUST invalidate Killed cache and report Survived ({r2:?})"
+            );
+            assert_eq!(
+                r2.cached, 0,
+                "R14-S5-01a V2: must NOT hit stale cache ({r2:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S5-01b (HIGH): Rewriting `(:abstract A : S)` -> `(:abstract A : (:Record (x :U64)))`
+        // yields identical lowered `RecordTy` & `slot_provenance`, yet MUST invalidate Killed cache!
+        // ------------------------------------------------------------------
+        {
+            let home_b = temp_home("r14_s5_01b_inline");
+            let db_b = GlamDb::open(&home_b).unwrap();
+            db_b.create_project("p_ref", None).unwrap();
+            let d1 = parse_tx_sexpr(
+                r#"(:tx
+                  (:struct S (x : :U64))
+                  (:abstract A : S)
+                  (:introduce META.mutant.rm_s : :Str
+                    = "(:mutant (:expect-qtt) (:remove S))"))"#,
+            )
+            .unwrap()
+            .delta;
+            let c1 = db_b
+                .commit_delta_on_ref("p_ref", "head", d1, "t", "A:S")
+                .unwrap();
+            let r1 = db_b.mutate_commit_laws(&c1, "p_ref", timeout).unwrap();
+            assert_eq!(r1.killed, 1);
+
+            db_b.create_project("p_inline", None).unwrap();
+            let d2 = parse_tx_sexpr(
+                r#"(:tx
+                  (:struct S (x : :U64))
+                  (:abstract A : (:Record (x :U64)))
+                  (:introduce META.mutant.rm_s : :Str
+                    = "(:mutant (:expect-qtt) (:remove S))"))"#,
+            )
+            .unwrap()
+            .delta;
+            let c2 = db_b
+                .commit_delta_on_ref("p_inline", "head", d2, "t", "inline RecordTy")
+                .unwrap();
+            let r2 = db_b.mutate_commit_laws(&c2, "p_inline", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R14-S5-01b: inline RecordTy must NOT reuse Killed cache from A:S ({r2:?})"
+            );
+            assert_eq!(
+                r2.cached, 0,
+                "R14-S5-01b: must NOT hit stale cache ({r2:?})"
+            );
+            let _ = std::fs::remove_dir_all(&home_b);
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S5-01c (HIGH): `DataDecl` `D` referencing non-nominal `S` + 2-hop
+        // non-nominal struct chain `A : T` -> `T.s : ^S` with mutant `(:remove S)`.
+        // Removing `D` (or `A`) MUST invalidate Killed cache!
+        // ------------------------------------------------------------------
+        {
+            let home_c = temp_home("r14_s5_01c_data");
+            let db_c = GlamDb::open(&home_c).unwrap();
+            db_c.create_project("r14_s5_01c_data", None).unwrap();
+            let d1 = parse_tx_sexpr(
+                r#"(:tx
+                  (:struct S (x : :U64))
+                  (:data D () (Mk ($ ^S)))
+                  (:introduce META.mutant.rm_s : :Str
+                    = "(:mutant (:expect-qtt) (:remove S))"))"#,
+            )
+            .unwrap()
+            .delta;
+            let c1 = db_c
+                .commit_delta_on_ref("r14_s5_01c_data", "head", d1, "t", "v1 D referencing S")
+                .unwrap();
+            db_c.check_commit(&c1, "r14_s5_01c_data", Some("head"))
+                .unwrap();
+            let r1 = db_c
+                .mutate_commit_laws(&c1, "r14_s5_01c_data", timeout)
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R14-S5-01c V1 setup: removing S while D.Mk:^S exists MUST kill mutant ({r1:?})"
+            );
+
+            let d2 = parse_tx_sexpr("(:tx (:remove-tree D))").unwrap().delta;
+            let c2 = db_c
+                .commit_delta_on_ref("r14_s5_01c_data", "head", d2, "t", "v2 remove D")
+                .unwrap();
+            let r2 = db_c
+                .mutate_commit_laws(&c2, "r14_s5_01c_data", timeout)
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R14-S5-01c V2: removing D MUST invalidate Killed cache ({r2:?})"
+            );
+            assert_eq!(
+                r2.cached, 0,
+                "R14-S5-01c V2: must NOT hit stale cache ({r2:?})"
+            );
+            let _ = std::fs::remove_dir_all(&home_c);
+
+            // 2-hop non-nominal struct chain: `S <- T <- A`
+            let home_2hop = temp_home("r14_s5_01c_2hop");
+            let db_2 = GlamDb::open(&home_2hop).unwrap();
+            db_2.create_project("p2hop", None).unwrap();
+            let h1 = parse_tx_sexpr(
+                r#"(:tx
+                  (:struct S (x : :U64))
+                  (:struct T (s : ^S))
+                  (:abstract A : T)
+                  (:introduce META.mutant.rm_s : :Str
+                    = "(:mutant (:expect-qtt) (:remove S))"))"#,
+            )
+            .unwrap()
+            .delta;
+            let hc1 = db_2
+                .commit_delta_on_ref("p2hop", "head", h1, "t", "v1 2-hop S<-T<-A")
+                .unwrap();
+            db_2.check_commit(&hc1, "p2hop", Some("head")).unwrap();
+            let hr1 = db_2.mutate_commit_laws(&hc1, "p2hop", timeout).unwrap();
+            assert_eq!(hr1.killed, 1, "R14-S5-01c 2-hop V1 must kill ({hr1:?})");
+            let h2 = parse_tx_sexpr("(:tx (:remove A))").unwrap().delta;
+            let hc2 = db_2
+                .commit_delta_on_ref("p2hop", "head", h2, "t", "v2 remove A")
+                .unwrap();
+            let hr2 = db_2.mutate_commit_laws(&hc2, "p2hop", timeout).unwrap();
+            assert_eq!(
+                hr2.survived, 1,
+                "R14-S5-01c 2-hop V2: removing A must invalidate Killed cache ({hr2:?})"
+            );
+            assert_eq!(
+                hr2.cached, 0,
+                "R14-S5-01c 2-hop V2: must not hit stale cache"
+            );
+            let _ = std::fs::remove_dir_all(&home_2hop);
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S5-02 (HIGH): Wire `Abstract` with `impl_deps: {k}` + mutant `(:remove k)`.
+        // Removing `A` in V2 MUST invalidate Killed cache!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r14_s5_02", None).unwrap();
+            let mut d1 = parse_tx_sexpr(
+                r#"(:tx
+                  (:introduce k : :U64 = 1)
+                  (:introduce META.mutant.rm_k : :Str
+                    = "(:mutant (:expect-qtt) (:remove k))"))"#,
+            )
+            .unwrap()
+            .delta;
+            d1.clauses.push(glam_obj::SlotClause::new(
+                SlotPath::single("A"),
+                glam_obj::ClauseKind::Abstract {
+                    contract: glam_kernel::Term::Type(0),
+                    deps: vec![glam_obj::ReadDep::Impl {
+                        depth: 0,
+                        path: SlotPath::single("k"),
+                    }],
+                },
+            ));
+            let c1 = db
+                .commit_delta_on_ref("r14_s5_02", "head", d1, "t", "v1 Abstract impl_deps k")
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&c1, "r14_s5_02", timeout).unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R14-S5-02 V1 setup: removing k while A has impl_deps k MUST kill mutant ({r1:?})"
+            );
+
+            let d2 = parse_tx_sexpr("(:tx (:remove A))").unwrap().delta;
+            let c2 = db
+                .commit_delta_on_ref("r14_s5_02", "head", d2, "t", "v2 remove A")
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&c2, "r14_s5_02", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R14-S5-02 V2: removing A MUST invalidate Killed cache ({r2:?})"
+            );
+            assert_eq!(
+                r2.cached, 0,
+                "R14-S5-02 V2: must NOT hit stale cache ({r2:?})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

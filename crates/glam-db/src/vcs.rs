@@ -1147,6 +1147,9 @@ impl GlamDb {
                 slot_refs_tmp.insert(dep.path().clone());
             }
             collect_slot_raw_refs(slot, &mut slot_refs_tmp);
+            if let Some(srefs) = obj.schema_ref_deps.get(sp) {
+                slot_refs_tmp.extend(srefs.iter().cloned());
+            }
             for dep_path in &slot_refs_tmp {
                 rev_deps
                     .entry(dep_path.clone())
@@ -2247,6 +2250,9 @@ impl GlamDb {
                 }
                 raw_refs.clear();
                 collect_slot_raw_refs(slot, &mut raw_refs);
+                if let Some(srefs) = target_resolved.schema_ref_deps.get(obs) {
+                    raw_refs.extend(srefs.iter().cloned());
+                }
                 for r in &raw_refs {
                     if !target_resolved.slots.contains_key(r)
                         && draft_touched(r)
@@ -2270,6 +2276,9 @@ impl GlamDb {
                 }
                 raw_refs.clear();
                 collect_slot_raw_refs(slot, &mut raw_refs);
+                if let Some(srefs) = draft_resolved.schema_ref_deps.get(obs) {
+                    raw_refs.extend(srefs.iter().cloned());
+                }
                 for r in &raw_refs {
                     if !draft_resolved.slots.contains_key(r)
                         && target_touched(r)
@@ -3221,7 +3230,13 @@ fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
         out.insert(dep.path().clone());
     }
     match slot {
-        ResolvedSlot::DataDecl { params, ctors, .. } => {
+        ResolvedSlot::DataDecl {
+            params,
+            ctors,
+            impl_deps,
+            ..
+        } => {
+            out.extend(impl_deps.iter().cloned());
             for (_, pty) in params {
                 collect_term_slot_refs(pty, out);
             }
@@ -3231,12 +3246,20 @@ fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
                 }
             }
         }
-        ResolvedSlot::StructDecl { fields, .. } => {
+        ResolvedSlot::StructDecl {
+            fields, impl_deps, ..
+        } => {
+            out.extend(impl_deps.iter().cloned());
             for (_, fty) in fields {
                 collect_term_slot_refs(fty, out);
             }
         }
-        ResolvedSlot::Abstract { contract, .. } => {
+        ResolvedSlot::Abstract {
+            contract,
+            impl_deps,
+            ..
+        } => {
+            out.extend(impl_deps.iter().cloned());
             collect_term_slot_refs(contract, out);
         }
         ResolvedSlot::Term {
@@ -3342,6 +3365,7 @@ fn diff_resolved_slot_paths(old: &ResolvedObject, new: &ResolvedObject) -> Vec<S
             Some(old_slot) => {
                 if slot_structurally_changed(old_slot, new_slot)
                     || old.slot_provenance.get(p) != new.slot_provenance.get(p)
+                    || old.schema_ref_deps.get(p) != new.schema_ref_deps.get(p)
                 {
                     changed.insert(p.clone());
                 }
@@ -3452,6 +3476,13 @@ fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotP
             for dp in &term_refs {
                 if obj.slots.contains_key(dp) && visited.insert(dp.clone()) {
                     stack.push(dp.clone());
+                }
+            }
+            if let Some(srefs) = obj.schema_ref_deps.get(&cur) {
+                for dp in srefs {
+                    if obj.slots.contains_key(dp) && visited.insert(dp.clone()) {
+                        stack.push(dp.clone());
+                    }
                 }
             }
         }
@@ -4642,7 +4673,7 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v10");
+    h.write_str("scoped_mutant_law_v11");
 
     // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`, `R10-S5-02`).
     h.write_digest(obj.firewall_digest);
@@ -4683,6 +4714,14 @@ fn compute_local_mutant_law_hash(
     for sp in qtt_cone {
         h.write_path(&sp.0);
         write_prov(&mut h, obj.slot_provenance.get(sp));
+        if let Some(srefs) = obj.schema_ref_deps.get(sp) {
+            h.write_usize(srefs.len());
+            for dep in srefs {
+                h.write_path(&dep.0);
+            }
+        } else {
+            h.write_usize(0);
+        }
         if let Some(slot) = obj.slots.get(sp) {
             h.write_u8(1).write_digest(slot.interface_hash().digest());
             if let Some(ih) = slot.impl_hash() {
