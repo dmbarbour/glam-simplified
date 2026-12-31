@@ -149,7 +149,7 @@ impl ReadDep {
 
 /// Convenience constructor for a `Term::Global` referencing `prior` of `path` at `depth = 0`.
 pub fn prior_ref(path: &SlotPath) -> Term {
-    Term::Global(path.prior_symbol(0))
+    Term::slot(path.prior_symbol(0))
 }
 
 /// Inheritance edge on an object spec.

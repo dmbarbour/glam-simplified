@@ -45,7 +45,12 @@ fn term_node_weight(cur: &Term) -> usize {
             .saturating_add(args.len()),
         Term::Proj { field, .. } => 1usize.saturating_add(field.len() / 64),
         Term::PrimOp { args, .. } => 1usize.saturating_add(args.len()),
-        Term::Global(name) => 1usize.saturating_add(name.len() / 64),
+        Term::Global(key) => match key {
+            GlobalKey::Slot(name) | GlobalKey::Layer { slot: name, .. } => {
+                1usize.saturating_add(name.len() / 64)
+            }
+            GlobalKey::Builtin(_) => 1,
+        },
         _ => 1,
     }
 }
@@ -301,8 +306,8 @@ fn clone_small_closed_ty(ty: &Term) -> Option<Arc<Term>> {
 }
 
 use glam_kernel::{
-    Env, IntKind, PrimOp, Term, Usage, eval_add_carry, eval_arith_checked, eval_mul_wide,
-    eval_sub_borrow,
+    BuiltinId, Env, GlobalKey, IntKind, PrimOp, Term, Usage, eval_add_carry, eval_arith_checked,
+    eval_mul_wide, eval_sub_borrow,
 };
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
@@ -364,19 +369,19 @@ pub fn std_eval_env() -> Env {
     let bytes_ty = Term::BytesTy;
     let str_ty = Term::StrTy;
 
-    // Opaque Merkle artifact & assembly types (`:`-prefixed, disjoint from user slots).
-    env.insert_opaque(":Dir", Term::Type(0));
-    env.insert_opaque(":Blob", Term::Type(0));
-    env.insert_opaque(":Cursor", Term::Type(0));
+    // Opaque Merkle artifact & assembly types (`GlobalKey::Builtin`, disjoint from user slots).
+    env.insert_opaque(BuiltinId::Dir, Term::Type(0));
+    env.insert_opaque(BuiltinId::Blob, Term::Type(0));
+    env.insert_opaque(BuiltinId::Cursor, Term::Type(0));
     env.insert_opaque(
-        ":Obligation",
+        BuiltinId::Obligation,
         Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
     );
 
     // `:array_tabulate : (0 T : Type 0) -> (n : U64) -> (f : U64 -> T) -> Array n T`
     // De Bruijn under `T` (2), `n` (1), `f` (0): `Array (Var 1) (Var 2)`
     env.insert_opaque(
-        ":array_tabulate",
+        BuiltinId::ArrayTabulate,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -394,7 +399,7 @@ pub fn std_eval_env() -> Env {
 
     // `:array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
     env.insert_opaque(
-        ":array_map",
+        BuiltinId::ArrayMap,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -420,7 +425,7 @@ pub fn std_eval_env() -> Env {
 
     // `:array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
     env.insert_opaque(
-        ":array_get",
+        BuiltinId::ArrayGet,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -438,7 +443,7 @@ pub fn std_eval_env() -> Env {
 
     // `:array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
     env.insert_opaque(
-        ":array_set",
+        BuiltinId::ArraySet,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -464,7 +469,7 @@ pub fn std_eval_env() -> Env {
 
     // `:array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
     env.insert_opaque(
-        ":array_reduce",
+        BuiltinId::ArrayReduce,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -494,7 +499,7 @@ pub fn std_eval_env() -> Env {
 
     // `:array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
     env.insert_opaque(
-        ":array_scan",
+        BuiltinId::ArrayScan,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -528,7 +533,7 @@ pub fn std_eval_env() -> Env {
 
     // `:array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
     env.insert_opaque(
-        ":array_u32_to_bytes_le",
+        BuiltinId::ArrayU32ToBytesLe,
         Term::pi(
             Usage::Zero,
             u64_ty.clone(),
@@ -542,7 +547,7 @@ pub fn std_eval_env() -> Env {
 
     // `:for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
     env.insert_opaque(
-        ":for_range",
+        BuiltinId::ForRange,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -568,7 +573,7 @@ pub fn std_eval_env() -> Env {
 
     // `:for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
     env.insert_opaque_linear_poly(
-        ":for_range_lin",
+        BuiltinId::ForRangeLin,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -595,7 +600,7 @@ pub fn std_eval_env() -> Env {
 
     // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
-        ":iterate_until",
+        BuiltinId::IterateUntil,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -621,7 +626,7 @@ pub fn std_eval_env() -> Env {
 
     // `:par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
     env.insert_opaque(
-        ":par_pair",
+        BuiltinId::ParPair,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -642,54 +647,47 @@ pub fn std_eval_env() -> Env {
     );
 
     // Lazy Merkle `Dir` constructors callable directly from `glam` terms!
-    env.insert_opaque(":dir_empty", Term::Global(":Dir".into()));
+    let dir_ty = Term::builtin(BuiltinId::Dir);
+    env.insert_opaque(BuiltinId::DirEmpty, dir_ty.clone());
     env.insert_opaque(
-        ":dir_insert_blob",
+        BuiltinId::DirInsertBlob,
         Term::arrow(
             Usage::Many,
-            Term::Global(":Dir".into()),
+            dir_ty.clone(),
             Term::arrow(
                 Usage::Many,
                 str_ty.clone(),
-                Term::arrow(Usage::Many, bytes_ty.clone(), Term::Global(":Dir".into())),
+                Term::arrow(Usage::Many, bytes_ty.clone(), dir_ty.clone()),
             ),
         ),
     );
     env.insert_opaque(
-        ":dir_insert_dir",
+        BuiltinId::DirInsertDir,
         Term::arrow(
             Usage::Many,
-            Term::Global(":Dir".into()),
+            dir_ty.clone(),
             Term::arrow(
                 Usage::Many,
                 str_ty.clone(),
-                Term::arrow(
-                    Usage::Many,
-                    Term::Global(":Dir".into()),
-                    Term::Global(":Dir".into()),
-                ),
+                Term::arrow(Usage::Many, dir_ty.clone(), dir_ty.clone()),
             ),
         ),
     );
     env.insert_opaque(
-        ":dir_insert_lazy_blob",
+        BuiltinId::DirInsertLazyBlob,
         Term::arrow(
             Usage::Many,
-            Term::Global(":Dir".into()),
+            dir_ty.clone(),
             Term::arrow(
                 Usage::Many,
                 str_ty.clone(),
-                Term::arrow(
-                    Usage::Many,
-                    Term::lazy_ty(bytes_ty.clone()),
-                    Term::Global(":Dir".into()),
-                ),
+                Term::arrow(Usage::Many, Term::lazy_ty(bytes_ty.clone()), dir_ty.clone()),
             ),
         ),
     );
     // `:dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> :Dir`
     env.insert_opaque(
-        ":dir_tabulate_lazy",
+        BuiltinId::DirTabulateLazy,
         Term::arrow(
             Usage::Many,
             u64_ty,
@@ -700,7 +698,7 @@ pub fn std_eval_env() -> Env {
                     Term::u64_ty(),
                     Term::sigma(Usage::Many, str_ty, Term::lazy_ty(bytes_ty)),
                 ),
-                Term::Global(":Dir".into()),
+                dir_ty,
             ),
         ),
     );
@@ -709,21 +707,27 @@ pub fn std_eval_env() -> Env {
 }
 
 /// Builtin runtime arity and `Usage::Zero` erased-parameter bitmask (`bit i == 1` => arg `i` is erased).
-fn builtin_spec(name: &str) -> Option<(usize, u32)> {
-    match name {
-        ":array_tabulate" => Some((3, 0b0001)),
-        ":array_map" => Some((5, 0b00111)),
-        ":array_get" => Some((4, 0b0011)),
-        ":array_set" => Some((5, 0b0011)),
-        ":array_reduce" => Some((5, 0b0011)),
-        ":array_scan" => Some((5, 0b0011)),
-        ":array_u32_to_bytes_le" => Some((2, 0b0001)),
-        ":for_range" | ":for_range_lin" => Some((4, 0b0001)),
-        ":iterate_until" => Some((4, 0b0001)),
-        ":par_pair" => Some((4, 0b0011)),
-        ":dir_insert_blob" | ":dir_insert_dir" | ":dir_insert_lazy_blob" => Some((3, 0)),
-        ":dir_tabulate_lazy" => Some((2, 0)),
-        _ => None,
+fn builtin_spec(b: BuiltinId) -> Option<(usize, u32)> {
+    match b {
+        BuiltinId::ArrayTabulate => Some((3, 0b0001)),
+        BuiltinId::ArrayMap => Some((5, 0b00111)),
+        BuiltinId::ArrayGet => Some((4, 0b0011)),
+        BuiltinId::ArraySet => Some((5, 0b0011)),
+        BuiltinId::ArrayReduce => Some((5, 0b0011)),
+        BuiltinId::ArrayScan => Some((5, 0b0011)),
+        BuiltinId::ArrayU32ToBytesLe => Some((2, 0b0001)),
+        BuiltinId::ForRange | BuiltinId::ForRangeLin => Some((4, 0b0001)),
+        BuiltinId::IterateUntil => Some((4, 0b0001)),
+        BuiltinId::ParPair => Some((4, 0b0011)),
+        BuiltinId::DirInsertBlob | BuiltinId::DirInsertDir | BuiltinId::DirInsertLazyBlob => {
+            Some((3, 0))
+        }
+        BuiltinId::DirTabulateLazy => Some((2, 0)),
+        BuiltinId::Dir
+        | BuiltinId::Blob
+        | BuiltinId::Cursor
+        | BuiltinId::Obligation
+        | BuiltinId::DirEmpty => None,
     }
 }
 
@@ -753,7 +757,7 @@ enum EnvSlot {
         ty_hint: Option<Arc<Term>>,
     },
     PartialBuiltin {
-        name: String,
+        builtin: BuiltinId,
         args: Vec<PendingArg>,
     },
 }
@@ -1056,8 +1060,8 @@ pub struct ObjectEvaluator {
     object: Arc<ResolvedObject>,
     config: EvalConfig,
     memo: RwLock<HashMap<SlotPath, Value>>,
-    layer_memo: RwLock<HashMap<String, Value>>,
-    resolved_terms: RwLock<HashMap<String, Arc<Term>>>,
+    layer_memo: RwLock<HashMap<(u32, String), Value>>,
+    resolved_terms: RwLock<HashMap<GlobalKey, Arc<Term>>>,
     steps: AtomicUsize,
     active_par_threads: AtomicUsize,
     arena: ArenaTracker,
@@ -1098,40 +1102,34 @@ impl ObjectEvaluator {
         self.arena.snapshot()
     }
 
-    /// Resolve a global slot name (or synthetic `@layer.<k>.<slot>` prior layer ref)
+    /// Resolve a typed `GlobalKey` (`Slot` or `Layer { idx, slot }`)
     /// into its memoized executable `Arc<Term>` without re-cloning per call (`R7-S3-01`).
-    fn resolve_global_eval_term(&self, name: &str) -> Result<Arc<Term>, EvalError> {
+    fn resolve_global_eval_term(&self, key: &GlobalKey) -> Result<Arc<Term>, EvalError> {
         if let Some(cached) = self
             .resolved_terms
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(name)
+            .get(key)
         {
             return Ok(Arc::clone(cached));
         }
-        let (sp, explicit_layer) = if let Some(rest) = name.strip_prefix("@layer.") {
-            let Some((idx_s, dotted)) = rest.split_once('.') else {
-                return Err(EvalError::UnknownSlot(name.to_string()));
-            };
-            let idx = idx_s
-                .parse::<usize>()
-                .map_err(|_| EvalError::UnknownSlot(name.to_string()))?;
-            (SlotPath::from_dotted(dotted), Some(idx))
-        } else {
-            (SlotPath::from_dotted(name), None)
+        let (sp, explicit_layer) = match key {
+            GlobalKey::Slot(name) => (SlotPath::from_dotted(name), None),
+            GlobalKey::Layer { idx, slot } => (SlotPath::from_dotted(slot), Some(*idx as usize)),
+            GlobalKey::Builtin(b) => return Err(EvalError::UnknownSlot(format!("{b:?}"))),
         };
         let Some(slot) = self.object.slots.get(&sp) else {
-            return Err(EvalError::UnknownSlot(name.to_string()));
+            return Err(EvalError::UnknownSlot(format!("{key:?}")));
         };
         let ResolvedSlot::Term { layers, .. } = slot else {
-            return Err(EvalError::AbstractSlot(name.to_string()));
+            return Err(EvalError::AbstractSlot(format!("{key:?}")));
         };
         if layers.is_empty() {
-            return Err(EvalError::AbstractSlot(name.to_string()));
+            return Err(EvalError::AbstractSlot(format!("{key:?}")));
         }
         let layer_idx = match explicit_layer {
             Some(i) if i < layers.len() => i,
-            Some(_) => return Err(EvalError::UnknownSlot(name.to_string())),
+            Some(_) => return Err(EvalError::UnknownSlot(format!("{key:?}"))),
             None => layers.len() - 1,
         };
         let raw = &layers[layer_idx].term;
@@ -1139,36 +1137,41 @@ impl ObjectEvaluator {
         let resolved = if layer_idx == 0 {
             Arc::new(raw.clone())
         } else {
-            let prior_sym = sp.prior_symbol(0);
-            let prev_layer_sym = format!("@layer.{}.{}", layer_idx - 1, sp.to_dotted());
-            Arc::new(rewrite_global_name(raw, &prior_sym, &prev_layer_sym))
+            let prior_key = GlobalKey::Slot(sp.prior_symbol(0));
+            let prev_layer_key = GlobalKey::Layer {
+                idx: (layer_idx - 1) as u32,
+                slot: sp.to_dotted(),
+            };
+            Arc::new(rewrite_global_key(raw, &prior_key, &prev_layer_key))
         };
         self.resolved_terms
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), Arc::clone(&resolved));
+            .insert(key.clone(), Arc::clone(&resolved));
         Ok(resolved)
     }
 
-    /// Look up the contract `Term` for a global slot name, including synthetic
-    /// `@layer.<k>.<slot>` prior-layer references (`R7-S3-05`).
-    fn lookup_slot_contract(&self, name: &str) -> Option<&Term> {
-        if let Some(rest) = name.strip_prefix("@layer.")
-            && let Some((idx_s, dotted)) = rest.split_once('.')
-            && let Ok(idx) = idx_s.parse::<usize>()
-        {
-            let sp = SlotPath::from_dotted(dotted);
-            if let Some(ResolvedSlot::Term { layers, .. }) = self.object.slots.get(&sp) {
-                return layers.get(idx).map(|l| &l.contract);
+    /// Look up the contract `Term` for a typed `GlobalKey` (`Slot` or `Layer`, `R7-S3-05`).
+    fn lookup_slot_contract(&self, key: &GlobalKey) -> Option<&Term> {
+        match key {
+            GlobalKey::Layer { idx, slot } => {
+                let sp = SlotPath::from_dotted(slot);
+                if let Some(ResolvedSlot::Term { layers, .. }) = self.object.slots.get(&sp) {
+                    return layers.get(*idx as usize).map(|l| &l.contract);
+                }
+                None
             }
-            return None;
-        }
-        let sp = SlotPath::from_dotted(name);
-        match self.object.slots.get(&sp) {
-            Some(ResolvedSlot::Term { contract, .. } | ResolvedSlot::Abstract { contract, .. }) => {
-                Some(contract)
+            GlobalKey::Slot(name) => {
+                let sp = SlotPath::from_dotted(name);
+                match self.object.slots.get(&sp) {
+                    Some(
+                        ResolvedSlot::Term { contract, .. }
+                        | ResolvedSlot::Abstract { contract, .. },
+                    ) => Some(contract),
+                    _ => None,
+                }
             }
-            _ => None,
+            GlobalKey::Builtin(_) => None,
         }
     }
 
@@ -1377,7 +1380,7 @@ impl ObjectEvaluator {
             }
             self.check_step_budget()?;
         }
-        let elab = self.resolve_global_eval_term(&path.to_dotted())?;
+        let elab = self.resolve_global_eval_term(&GlobalKey::Slot(path.to_dotted()))?;
         let val = self.eval_inner(&elab, &mut [], depth + 1, task_live)?;
         let (has_dir, scanned) = value_contains_dir_with_work(&val);
         if scanned >= 16 {
@@ -3345,18 +3348,21 @@ impl ObjectEvaluator {
                     head = fun;
                 }
                 spine.reverse();
-                if let Term::Global(name) = head {
-                    match (name.as_str(), spine.as_slice()) {
+                if let Term::Global(GlobalKey::Builtin(b)) = head {
+                    match (*b, spine.as_slice()) {
                         (
-                            ":array_get" | ":for_range" | ":for_range_lin" | ":iterate_until",
+                            BuiltinId::ArrayGet
+                            | BuiltinId::ForRange
+                            | BuiltinId::ForRangeLin
+                            | BuiltinId::IterateUntil,
                             [elem_ty, _, _, _],
                         )
-                        | (":array_reduce", [elem_ty, _, _, _, _]) => {
+                        | (BuiltinId::ArrayReduce, [elem_ty, _, _, _, _]) => {
                             self.charge_term_weight_div(elem_ty, 16).ok()?;
                             return Some(UnfoldTerm::Owned((*elem_ty).clone()));
                         }
-                        (":array_tabulate", [elem_ty, len, _])
-                        | (":array_set", [elem_ty, len, _, _, _]) => {
+                        (BuiltinId::ArrayTabulate, [elem_ty, len, _])
+                        | (BuiltinId::ArraySet, [elem_ty, len, _, _, _]) => {
                             self.charge_term_weight_div(elem_ty, 16).ok()?;
                             self.charge_term_weight_div(len, 16).ok()?;
                             return Some(UnfoldTerm::Owned(Term::array_ty(
@@ -3364,7 +3370,7 @@ impl ObjectEvaluator {
                                 (*elem_ty).clone(),
                             )));
                         }
-                        (":array_map", [_, elem_b, len, _, _]) => {
+                        (BuiltinId::ArrayMap, [_, elem_b, len, _, _]) => {
                             self.charge_term_weight_div(elem_b, 16).ok()?;
                             self.charge_term_weight_div(len, 16).ok()?;
                             return Some(UnfoldTerm::Owned(Term::array_ty(
@@ -3372,7 +3378,7 @@ impl ObjectEvaluator {
                                 (*elem_b).clone(),
                             )));
                         }
-                        (":array_scan", [elem_ty, len, _, _, _]) => {
+                        (BuiltinId::ArrayScan, [elem_ty, len, _, _, _]) => {
                             self.charge_term_weight_div(elem_ty, 16).ok()?;
                             self.charge_term_weight_div(len, 16).ok()?;
                             let se = self.shift_bounded_eval(elem_ty, 1)?;
@@ -3382,7 +3388,7 @@ impl ObjectEvaluator {
                                 se,
                             )));
                         }
-                        (":par_pair", [ty_a, ty_b, _, _]) => {
+                        (BuiltinId::ParPair, [ty_a, ty_b, _, _]) => {
                             self.charge_term_weight_div(ty_a, 16).ok()?;
                             self.charge_term_weight_div(ty_b, 16).ok()?;
                             let sb = self.shift_bounded_eval(ty_b, 1)?;
@@ -3392,7 +3398,7 @@ impl ObjectEvaluator {
                                 sb,
                             )));
                         }
-                        (":array_u32_to_bytes_le", [_, _]) => {
+                        (BuiltinId::ArrayU32ToBytesLe, [_, _]) => {
                             return Some(UnfoldTerm::Owned(Term::BytesTy));
                         }
                         _ => {}
@@ -3886,10 +3892,10 @@ impl ObjectEvaluator {
                         res
                     })
             }
-            Term::Global(name) => {
-                if let Some(contract) = self.lookup_slot_contract(name) {
+            Term::Global(key) => {
+                if let Some(contract) = self.lookup_slot_contract(key) {
                     self.is_erased_type_in_scope(contract, 8, scope, env)
-                } else if !name.starts_with("@layer.") {
+                } else if let GlobalKey::Slot(name) = key {
                     matches!(
                         self.object.slots.get(&SlotPath::from_dotted(name)),
                         Some(ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. })
@@ -3913,8 +3919,8 @@ impl ObjectEvaluator {
                 if self.is_erased_proof_term_in_scope(h, env, depth - 1, scope) {
                     return true;
                 }
-                if let Term::Global(name) = h
-                    && builtin_spec(name).is_some()
+                if let Term::Global(GlobalKey::Builtin(b)) = h
+                    && builtin_spec(*b).is_some()
                 {
                     return self
                         .infer_erasure_type_hint(term, env, scope, 6)
@@ -3932,21 +3938,18 @@ impl ObjectEvaluator {
         }
     }
 
-    /// True iff `name` refers to a builtin function or resolved term slot whose contract unfolds to
-    /// `Term::Pi` (or whose target layer/explicit `@layer.<k>` body transitively resolves to
-    /// `Lam`/`Rec`, `R2-S3-05`, `R2-S3-08`, `R3-S3-06`).
-    fn is_function_global(&self, name: &str) -> bool {
-        let mut cur_name = name.to_string();
+    /// True iff `key` refers to a builtin function or resolved term slot whose contract unfolds to
+    /// `Term::Pi` (or whose target layer body transitively resolves to `Lam`/`Rec`,
+    /// `R2-S3-05`, `R2-S3-08`, `R3-S3-06`).
+    fn is_function_global(&self, key: &GlobalKey) -> bool {
+        let mut cur_key = key.clone();
         for _ in 0..16 {
-            if builtin_spec(&cur_name).is_some() {
-                return true;
-            }
-            let (sp, explicit_layer) = if let Some(rest) = cur_name.strip_prefix("@layer.")
-                && let Some((idx_s, dotted)) = rest.split_once('.')
-            {
-                (SlotPath::from_dotted(dotted), idx_s.parse::<usize>().ok())
-            } else {
-                (SlotPath::from_dotted(&cur_name), None)
+            let (sp, explicit_layer) = match &cur_key {
+                GlobalKey::Builtin(b) => return builtin_spec(*b).is_some(),
+                GlobalKey::Layer { idx, slot } => {
+                    (SlotPath::from_dotted(slot), Some(*idx as usize))
+                }
+                GlobalKey::Slot(name) => (SlotPath::from_dotted(name), None),
             };
             let Some(ResolvedSlot::Term {
                 contract, layers, ..
@@ -3982,8 +3985,8 @@ impl ObjectEvaluator {
             }
             match &l.term {
                 Term::Lam { .. } | Term::Rec { .. } => return true,
-                Term::Global(next) if next != &cur_name => {
-                    cur_name = next.clone();
+                Term::Global(next) if next != &cur_key => {
+                    cur_key = next.clone();
                 }
                 _ => return false,
             }
@@ -4066,29 +4069,29 @@ impl ObjectEvaluator {
                     }
                 }
             }
-            Term::Global(name) => {
-                if name == ":dir_empty" {
-                    return Ok(Value::dir(Dir::new()));
+            Term::Global(key) => match key {
+                GlobalKey::Builtin(BuiltinId::DirEmpty) => Ok(Value::dir(Dir::new())),
+                GlobalKey::Builtin(b) if builtin_spec(*b).is_some() => {
+                    Err(EvalError::FirstClassFunctionEscaped)
                 }
-                if builtin_spec(name).is_some() {
-                    return Err(EvalError::FirstClassFunctionEscaped);
-                }
-                let erased = self.is_erased_proof_term(term, env, 8);
-                self.check_step_budget()?;
-                if erased {
-                    return Ok(Value::Erased);
-                }
-                if name.starts_with("@layer.") {
+                GlobalKey::Builtin(_) => Ok(Value::Erased),
+                GlobalKey::Layer { idx, slot } => {
+                    let erased = self.is_erased_proof_term(term, env, 8);
+                    self.check_step_budget()?;
+                    if erased {
+                        return Ok(Value::Erased);
+                    }
+                    let lk = (*idx, slot.clone());
                     if let Some(cached) = self
                         .layer_memo
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(name)
+                        .get(&lk)
                     {
                         return Ok(cached.clone());
                     }
-                    let term = self.resolve_global_eval_term(name)?;
-                    let val = self.eval_inner(&term, &mut [], depth + 1, task_live)?;
+                    let resolved = self.resolve_global_eval_term(key)?;
+                    let val = self.eval_inner(&resolved, &mut [], depth + 1, task_live)?;
                     let (has_dir, scanned) = value_contains_dir_with_work(&val);
                     if scanned >= 16 {
                         self.charge_steps(scanned / 16)?;
@@ -4097,13 +4100,20 @@ impl ObjectEvaluator {
                         self.layer_memo
                             .write()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(name.clone(), val.clone());
+                            .insert(lk, val.clone());
                     }
-                    return Ok(val);
+                    Ok(val)
                 }
-                let sp = SlotPath::from_dotted(name);
-                self.eval_slot_depth(&sp, depth + 1, task_live)
-            }
+                GlobalKey::Slot(name) => {
+                    let erased = self.is_erased_proof_term(term, env, 8);
+                    self.check_step_budget()?;
+                    if erased {
+                        return Ok(Value::Erased);
+                    }
+                    let sp = SlotPath::from_dotted(name);
+                    self.eval_slot_depth(&sp, depth + 1, task_live)
+                }
+            },
             Term::Lam { .. } => {
                 let erased = self.is_erased_proof_term(term, env, 8);
                 self.check_step_budget()?;
@@ -4721,15 +4731,18 @@ impl ObjectEvaluator {
                     sc => Ok(sc.clone()),
                 }
             }
-            Term::Global(name) => {
-                if name == ":dir_empty" {
-                    return Ok(EnvSlot::with_mult(mult, Value::dir(Dir::new())));
-                }
-                if builtin_spec(name).is_some() {
-                    return Ok(EnvSlot::PartialBuiltin {
-                        name: name.clone(),
-                        args: Vec::new(),
-                    });
+            Term::Global(key) => {
+                if let GlobalKey::Builtin(b) = key {
+                    if *b == BuiltinId::DirEmpty {
+                        return Ok(EnvSlot::with_mult(mult, Value::dir(Dir::new())));
+                    }
+                    if builtin_spec(*b).is_some() {
+                        return Ok(EnvSlot::PartialBuiltin {
+                            builtin: *b,
+                            args: Vec::new(),
+                        });
+                    }
+                    return Ok(EnvSlot::erased_full(false, true));
                 }
                 let erased = self.is_erased_proof_term(term, env, 8);
                 self.check_step_budget()?;
@@ -4739,19 +4752,19 @@ impl ObjectEvaluator {
                     self.check_step_budget()?;
                     return Ok(EnvSlot::erased_full(pf, etv));
                 }
-                let is_fn = self.is_function_global(name);
+                let is_fn = self.is_function_global(key);
                 self.check_step_budget()?;
                 if is_fn {
                     return Ok(EnvSlot::SecondClass {
                         term: Arc::new(term.clone()),
                         env: Arc::from([]),
                         ty_hint: self
-                            .lookup_slot_contract(name)
+                            .lookup_slot_contract(key)
                             .and_then(clone_small_closed_ty),
                     });
                 }
                 let th = self
-                    .lookup_slot_contract(name)
+                    .lookup_slot_contract(key)
                     .and_then(clone_small_closed_ty);
                 Ok(
                     EnvSlot::with_mult(mult, self.eval_inner(term, env, depth + 1, task_live)?)
@@ -4977,17 +4990,17 @@ impl ObjectEvaluator {
         }
         spine.reverse();
 
-        if let Term::Global(name) = head
-            && let Some((arity, erased_mask)) = builtin_spec(name)
+        if let Term::Global(GlobalKey::Builtin(b)) = head
+            && let Some((arity, erased_mask)) = builtin_spec(*b)
         {
             if spine.len() == arity
-                && let Some(res) = self.try_eval_builtin(name, &spine, env, depth, task_live)?
+                && let Some(res) = self.try_eval_builtin(*b, &spine, env, depth, task_live)?
             {
                 return Ok(EnvSlot::with_mult(res_mult, res));
             }
             if spine.len() < arity {
                 let mut saved = Vec::with_capacity(spine.len());
-                let env_snap = if name == ":par_pair" {
+                let env_snap = if *b == BuiltinId::ParPair {
                     Some(self.snapshot_env(env)?)
                 } else {
                     None
@@ -5011,7 +5024,7 @@ impl ObjectEvaluator {
                     }
                 }
                 return Ok(EnvSlot::PartialBuiltin {
-                    name: name.clone(),
+                    builtin: *b,
                     args: saved,
                 });
             }
@@ -5024,7 +5037,7 @@ impl ObjectEvaluator {
                     env: Arc::clone(&snap),
                 });
             }
-            return self.eval_builtin_pending_to_slot(name, pargs, res_mult, depth + 1, task_live);
+            return self.eval_builtin_pending_to_slot(*b, pargs, res_mult, depth + 1, task_live);
         }
 
         // Fast linear-move path for direct closed `Global` / `Lam` / `Rec` calls so `env` is not
@@ -5032,7 +5045,7 @@ impl ObjectEvaluator {
         let mut root_opt: Option<Arc<Term>> = None;
         let mut start_env: Vec<EnvSlot> = Vec::new();
         match head {
-            Term::Global(name) => match self.resolve_global_eval_term(name) {
+            Term::Global(key) => match self.resolve_global_eval_term(key) {
                 Ok(arc) => {
                     root_opt = Some(arc);
                 }
@@ -5050,7 +5063,7 @@ impl ObjectEvaluator {
                         start_env = self.clone_env_metered(&sc_e)?;
                         root_opt = Some(sc_t);
                     }
-                    EnvSlot::PartialBuiltin { name, mut args } => {
+                    EnvSlot::PartialBuiltin { builtin, mut args } => {
                         let snap = self.snapshot_env(env)?;
                         for a in spine {
                             args.push(PendingArg::Uneval {
@@ -5059,7 +5072,7 @@ impl ObjectEvaluator {
                             });
                         }
                         return self.eval_builtin_pending_to_slot(
-                            &name,
+                            builtin,
                             args.into(),
                             res_mult,
                             depth + 1,
@@ -5508,11 +5521,14 @@ impl ObjectEvaluator {
                                     cur_env = self.clone_env_metered(&env)?;
                                     break term;
                                 }
-                                EnvSlot::PartialBuiltin { name, args: prev } => {
+                                EnvSlot::PartialBuiltin {
+                                    builtin,
+                                    args: prev,
+                                } => {
                                     let mut combined: VecDeque<PendingArg> = prev.into();
                                     combined.extend(args);
                                     return self.eval_builtin_pending_to_slot(
-                                        &name,
+                                        builtin,
                                         combined,
                                         res_mult,
                                         depth + 1,
@@ -5533,10 +5549,12 @@ impl ObjectEvaluator {
                                 }
                             }
                         }
-                        Term::Global(name) => {
-                            if builtin_spec(name).is_some() {
+                        Term::Global(key) => {
+                            if let GlobalKey::Builtin(b) = key
+                                && builtin_spec(*b).is_some()
+                            {
                                 return self.eval_builtin_pending_to_slot(
-                                    name,
+                                    *b,
                                     args,
                                     res_mult,
                                     depth + 1,
@@ -5550,7 +5568,7 @@ impl ObjectEvaluator {
                                 self.check_step_budget()?;
                                 return Ok(slot);
                             }
-                            let resolved = self.resolve_global_eval_term(name)?;
+                            let resolved = self.resolve_global_eval_term(key)?;
                             cur_env.clear();
                             break resolved;
                         }
@@ -5600,12 +5618,12 @@ impl ObjectEvaluator {
 
     fn eval_builtin_pending_to_val(
         self: &Arc<Self>,
-        name: &str,
+        builtin: BuiltinId,
         args: VecDeque<PendingArg>,
         depth: usize,
         task_live: &mut usize,
     ) -> Result<Value, EvalError> {
-        match self.eval_builtin_pending_to_slot(name, args, Usage::Many, depth, task_live)? {
+        match self.eval_builtin_pending_to_slot(builtin, args, Usage::Many, depth, task_live)? {
             EnvSlot::Val { val, .. } => Ok(val),
             EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
                 Err(EvalError::FirstClassFunctionEscaped)
@@ -5616,7 +5634,7 @@ impl ObjectEvaluator {
     /// Dispatch a builtin invoked via partial application, alias, or higher-order combinator (`R2-S3-05`).
     fn eval_builtin_pending_to_slot(
         self: &Arc<Self>,
-        name: &str,
+        builtin: BuiltinId,
         mut args: VecDeque<PendingArg>,
         res_mult: Usage,
         depth: usize,
@@ -5624,15 +5642,15 @@ impl ObjectEvaluator {
     ) -> Result<EnvSlot, EvalError> {
         // Charge every builtin dispatch (even saturated `PartialBuiltin` calls, `R3-S3-02`).
         self.charge_steps(1)?;
-        let Some((arity, erased_mask)) = builtin_spec(name) else {
-            return Err(EvalError::UnknownSlot(name.to_string()));
+        let Some((arity, erased_mask)) = builtin_spec(builtin) else {
+            return Err(EvalError::UnknownSlot(format!("{builtin:?}")));
         };
         if args.len() < arity {
             let mut saved = Vec::with_capacity(args.len());
             for (i, a) in args.into_iter().enumerate() {
                 if i < 32 && (erased_mask & (1u32 << i)) != 0 {
                     saved.push(PendingArg::Slot(EnvSlot::val(Value::Erased)));
-                } else if name == ":par_pair" {
+                } else if builtin == BuiltinId::ParPair {
                     saved.push(a);
                 } else {
                     saved.push(PendingArg::Slot(self.force_pending_arg(
@@ -5644,7 +5662,7 @@ impl ObjectEvaluator {
                 }
             }
             return Ok(EnvSlot::PartialBuiltin {
-                name: name.to_string(),
+                builtin,
                 args: saved,
             });
         }
@@ -5653,8 +5671,8 @@ impl ObjectEvaluator {
             batch.push(args.pop_front().unwrap());
         }
         let mut it = batch.into_iter();
-        let val = match name {
-            ":array_tabulate" => {
+        let val = match builtin {
+            BuiltinId::ArrayTabulate => {
                 let _t = it.next().unwrap();
                 let n_u64 = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5673,7 +5691,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
                 Value::Array(Arc::new(ArrayBuf::from_values(vals)))
             }
-            ":array_map" => {
+            BuiltinId::ArrayMap => {
                 let (_a, _b, _n) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
                 let sc = SecondClassFn {
                     slot: self.force_pending_arg(
@@ -5692,7 +5710,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_map(&buf, &sc, depth + 1, task_live)?;
                 Value::Array(Arc::new(ArrayBuf::from_values(vals)))
             }
-            ":array_get" => {
+            BuiltinId::ArrayGet => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let Some(buf) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5709,7 +5727,7 @@ impl ObjectEvaluator {
                 buf.get(idx)
                     .ok_or_else(|| EvalError::PrimOpError(format!("index {idx} out of bounds")))?
             }
-            ":array_set" => {
+            BuiltinId::ArraySet => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let EnvSlot::Val { val: arr_v, .. } =
                     self.force_pending_arg(it.next().unwrap(), Usage::One, depth, task_live)?
@@ -5737,7 +5755,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Array(arc_buf)
             }
-            ":array_reduce" => {
+            BuiltinId::ArrayReduce => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let empty = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
                 let sc = SecondClassFn {
@@ -5756,7 +5774,7 @@ impl ObjectEvaluator {
                 };
                 self.parallel_reduce(&buf, empty, &sc, depth + 1, task_live)?
             }
-            ":array_scan" => {
+            BuiltinId::ArrayScan => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let empty = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
                 let sc = SecondClassFn {
@@ -5781,7 +5799,7 @@ impl ObjectEvaluator {
                     total,
                 )
             }
-            ":array_u32_to_bytes_le" => {
+            BuiltinId::ArrayU32ToBytesLe => {
                 let _n = it.next().unwrap();
                 let Some(buf) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5811,8 +5829,8 @@ impl ObjectEvaluator {
                 }
                 Value::bytes(bytes)
             }
-            ":for_range" | ":for_range_lin" => {
-                let is_lin = name == ":for_range_lin";
+            BuiltinId::ForRange | BuiltinId::ForRangeLin => {
+                let is_lin = builtin == BuiltinId::ForRangeLin;
                 let _s = it.next().unwrap();
                 let n = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5867,7 +5885,7 @@ impl ObjectEvaluator {
                 }
                 state
             }
-            ":iterate_until" => {
+            BuiltinId::IterateUntil => {
                 let _s = it.next().unwrap();
                 let max_iters = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5912,7 +5930,7 @@ impl ObjectEvaluator {
                 }
                 state
             }
-            ":par_pair" => {
+            BuiltinId::ParPair => {
                 let (_a, _b) = (it.next().unwrap(), it.next().unwrap());
                 let pa = it.next().unwrap();
                 let pb = it.next().unwrap();
@@ -5943,7 +5961,7 @@ impl ObjectEvaluator {
                 self.arena.alloc_symbolic(task_live, 1);
                 Value::pair(va, vb)
             }
-            ":dir_insert_blob" => {
+            BuiltinId::DirInsertBlob => {
                 let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .into_dir_arc()
@@ -5971,7 +5989,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Dir(dir_arc)
             }
-            ":dir_insert_dir" => {
+            BuiltinId::DirInsertDir => {
                 let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .into_dir_arc()
@@ -5996,7 +6014,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Dir(dir_arc)
             }
-            ":dir_insert_lazy_blob" => {
+            BuiltinId::DirInsertLazyBlob => {
                 let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .into_dir_arc()
@@ -6024,7 +6042,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Dir(dir_arc)
             }
-            ":dir_tabulate_lazy" => {
+            BuiltinId::DirTabulateLazy => {
                 let n_u64 = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .as_u64()
@@ -6064,11 +6082,11 @@ impl ObjectEvaluator {
                 }
                 Value::dir(dir)
             }
-            _ => return Err(EvalError::UnknownSlot(name.to_string())),
+            _ => return Err(EvalError::UnknownSlot(format!("{builtin:?}"))),
         };
         if !args.is_empty() {
             return Err(EvalError::TypeError(format!(
-                "builtin `{name}` returned non-callable value with extra args"
+                "builtin `{builtin:?}` returned non-callable value with extra args"
             )));
         }
         Ok(EnvSlot::with_mult(res_mult, val))
@@ -6105,10 +6123,13 @@ impl ObjectEvaluator {
                 EnvSlot::Val { val, .. } => Ok(val),
                 _ => Err(EvalError::FirstClassFunctionEscaped),
             },
-            EnvSlot::PartialBuiltin { name, args: prev } => {
+            EnvSlot::PartialBuiltin {
+                builtin,
+                args: prev,
+            } => {
                 let mut combined: VecDeque<PendingArg> = prev.iter().cloned().collect();
                 combined.extend(pending);
-                self.eval_builtin_pending_to_val(name, combined, depth, task_live)
+                self.eval_builtin_pending_to_val(*builtin, combined, depth, task_live)
             }
             EnvSlot::Val {
                 val: Value::Erased,
@@ -6175,14 +6196,14 @@ impl ObjectEvaluator {
 
     fn try_eval_builtin(
         self: &Arc<Self>,
-        name: &str,
+        builtin: BuiltinId,
         spine: &[&Term],
         env: &mut [EnvSlot],
         depth: usize,
         task_live: &mut usize,
     ) -> Result<Option<Value>, EvalError> {
-        match name {
-            ":array_tabulate" if spine.len() == 3 => {
+        match builtin {
+            BuiltinId::ArrayTabulate if spine.len() == 3 => {
                 let n_u64 = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
@@ -6195,7 +6216,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
                 Ok(Some(Value::Array(Arc::new(ArrayBuf::from_values(vals)))))
             }
-            ":array_map" if spine.len() == 5 => {
+            BuiltinId::ArrayMap if spine.len() == 5 => {
                 let sc = SecondClassFn {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
@@ -6208,7 +6229,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_map(&buf, &sc, depth + 1, task_live)?;
                 Ok(Some(Value::Array(Arc::new(ArrayBuf::from_values(vals)))))
             }
-            ":array_get" if spine.len() == 4 => {
+            BuiltinId::ArrayGet if spine.len() == 4 => {
                 let Some(buf) = self
                     .eval_inner(spine[2], env, depth + 1, task_live)?
                     .into_array()
@@ -6226,7 +6247,7 @@ impl ObjectEvaluator {
                     .ok_or_else(|| EvalError::PrimOpError(format!("index {idx} out of bounds")))?;
                 Ok(Some(v))
             }
-            ":array_set" if spine.len() == 5 => {
+            BuiltinId::ArraySet if spine.len() == 5 => {
                 let mut arc_buf = self.take_array_arg(spine[2], env, depth, task_live)?;
                 let idx = self
                     .eval_inner(spine[3], env, depth + 1, task_live)?
@@ -6246,7 +6267,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Array(arc_buf)))
             }
-            ":array_reduce" if spine.len() == 5 => {
+            BuiltinId::ArrayReduce if spine.len() == 5 => {
                 let empty = self.eval_inner(spine[2], env, depth + 1, task_live)?;
                 let sc = SecondClassFn {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
@@ -6260,7 +6281,7 @@ impl ObjectEvaluator {
                 let out = self.parallel_reduce(&buf, empty, &sc, depth + 1, task_live)?;
                 Ok(Some(out))
             }
-            ":array_scan" if spine.len() == 5 => {
+            BuiltinId::ArrayScan if spine.len() == 5 => {
                 let empty = self.eval_inner(spine[2], env, depth + 1, task_live)?;
                 let sc = SecondClassFn {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
@@ -6279,7 +6300,7 @@ impl ObjectEvaluator {
                     total,
                 )))
             }
-            ":array_u32_to_bytes_le" if spine.len() == 2 => {
+            BuiltinId::ArrayU32ToBytesLe if spine.len() == 2 => {
                 let Some(buf) = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .into_array()
@@ -6308,8 +6329,8 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(Value::bytes(bytes)))
             }
-            ":for_range" | ":for_range_lin" if spine.len() == 4 => {
-                let is_lin = name == ":for_range_lin";
+            BuiltinId::ForRange | BuiltinId::ForRangeLin if spine.len() == 4 => {
+                let is_lin = builtin == BuiltinId::ForRangeLin;
                 let n = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
@@ -6352,7 +6373,7 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(state))
             }
-            ":iterate_until" if spine.len() == 4 => {
+            BuiltinId::IterateUntil if spine.len() == 4 => {
                 let max_iters = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
@@ -6391,7 +6412,7 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(state))
             }
-            ":par_pair" if spine.len() == 4 => {
+            BuiltinId::ParPair if spine.len() == 4 => {
                 let guard = self.acquire_worker_slots(1);
                 let (va, vb) = if guard.reserved > 0 {
                     let me_a = Arc::clone(self);
@@ -6423,7 +6444,7 @@ impl ObjectEvaluator {
                 self.arena.alloc_symbolic(task_live, 1);
                 Ok(Some(Value::pair(va, vb)))
             }
-            ":dir_insert_blob" if spine.len() == 3 => {
+            BuiltinId::DirInsertBlob if spine.len() == 3 => {
                 let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .into_dir_arc()
@@ -6451,7 +6472,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir_arc)))
             }
-            ":dir_insert_dir" if spine.len() == 3 => {
+            BuiltinId::DirInsertDir if spine.len() == 3 => {
                 let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .into_dir_arc()
@@ -6476,7 +6497,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir_arc)))
             }
-            ":dir_insert_lazy_blob" if spine.len() == 3 => {
+            BuiltinId::DirInsertLazyBlob if spine.len() == 3 => {
                 let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .into_dir_arc()
@@ -6504,7 +6525,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir_arc)))
             }
-            ":dir_tabulate_lazy" if spine.len() == 2 => {
+            BuiltinId::DirTabulateLazy if spine.len() == 2 => {
                 let n_u64 = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .as_u64()
@@ -6870,14 +6891,16 @@ impl ObjectEvaluator {
                             spine.reverse();
                             let mut erased_args: Vec<bool> = vec![false; spine.len()];
                             match head {
-                                Term::Global(name) => {
-                                    if let Some((_, mask)) = builtin_spec(name) {
+                                Term::Global(key) => {
+                                    if let GlobalKey::Builtin(b) = key
+                                        && let Some((_, mask)) = builtin_spec(*b)
+                                    {
                                         for (i, slot) in erased_args.iter_mut().enumerate() {
                                             if i < 32 && (mask & (1u32 << i)) != 0 {
                                                 *slot = true;
                                             }
                                         }
-                                    } else if let Some(contract) = self.lookup_slot_contract(name) {
+                                    } else if let Some(contract) = self.lookup_slot_contract(key) {
                                         self.peel_pi_erased_args(
                                             UnfoldTerm::Borrowed(contract),
                                             &spine,
@@ -7916,8 +7939,8 @@ fn runtime_var_uses_at_most_one_bounded(
                     }
                 }
                 spine.reverse();
-                let erased_mask = if let Term::Global(name) = head {
-                    builtin_spec(name).map(|(_, m)| m).unwrap_or(0)
+                let erased_mask = if let Term::Global(GlobalKey::Builtin(b)) = head {
+                    builtin_spec(*b).map(|(_, m)| m).unwrap_or(0)
                 } else {
                     0
                 };
@@ -8323,7 +8346,7 @@ pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
     }
 }
 
-fn rewrite_global_name(term: &Term, old: &str, new: &str) -> Term {
+fn rewrite_global_key(term: &Term, old: &GlobalKey, new: &GlobalKey) -> Term {
     if matches!(term, Term::Let { .. }) {
         let mut frames = Vec::new();
         let mut cur = term;
@@ -8336,19 +8359,19 @@ fn rewrite_global_name(term: &Term, old: &str, new: &str) -> Term {
         {
             frames.push((
                 *mult,
-                rewrite_global_name(ty, old, new),
-                rewrite_global_name(val, old, new),
+                rewrite_global_key(ty, old, new),
+                rewrite_global_key(val, old, new),
             ));
             cur = body;
         }
-        let mut acc = rewrite_global_name(cur, old, new);
+        let mut acc = rewrite_global_key(cur, old, new);
         for (mult, ty, val) in frames.into_iter().rev() {
             acc = Term::let_in(mult, ty, val, acc);
         }
         return acc;
     }
     match term {
-        Term::Global(name) if name == old => Term::Global(new.to_string()),
-        _ => term.map_children(&mut |_, child| rewrite_global_name(child, old, new)),
+        Term::Global(key) if key == old => Term::Global(new.clone()),
+        _ => term.map_children(&mut |_, child| rewrite_global_key(child, old, new)),
     }
 }

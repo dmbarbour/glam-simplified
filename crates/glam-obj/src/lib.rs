@@ -138,7 +138,7 @@ mod tests {
                 ClauseKind::Introduce {
                     contract: Term::u64_ty(),
                     body: SlotBody::term(
-                        Term::app(Term::Global("fn_report".into()), Term::u64_val(i)),
+                        Term::app(Term::slot("fn_report"), Term::u64_val(i)),
                         vec![ReadDep::interface(SlotPath::single("fn_report"))],
                     ),
                 },
@@ -176,8 +176,8 @@ mod tests {
         let mut cache = CheckCache::new();
         let mut env = Env::new();
         let u64_fn = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
-        env.insert_opaque("wrap_cycles", u64_fn.clone());
-        env.insert_opaque("wrap_taint", u64_fn.clone());
+        env.insert_opaque(glam_kernel::GlobalKey::slot("wrap_cycles"), u64_fn.clone());
+        env.insert_opaque(glam_kernel::GlobalKey::slot("wrap_taint"), u64_fn.clone());
 
         let step = SlotPath::single("exec_add");
 
@@ -203,7 +203,7 @@ mod tests {
                                 Usage::Many,
                                 Term::u64_ty(),
                                 Term::app(
-                                    Term::Global("wrap_cycles".into()),
+                                    Term::slot("wrap_cycles"),
                                     Term::app(prior_ref(&step), Term::Var(0)),
                                 ),
                             ),
@@ -227,7 +227,7 @@ mod tests {
                                 Usage::Many,
                                 Term::u64_ty(),
                                 Term::app(
-                                    Term::Global("wrap_taint".into()),
+                                    Term::slot("wrap_taint"),
                                     Term::app(prior_ref(&step), Term::Var(0)),
                                 ),
                             ),
@@ -263,7 +263,7 @@ mod tests {
         else {
             panic!("expected wrap_taint application, got {reduced:?}");
         };
-        assert_eq!(**outer_f, Term::Global("wrap_taint".into()));
+        assert_eq!(**outer_f, Term::slot("wrap_taint"));
         let inner_reduced = whnf(&env, outer_arg, 256).expect("inner whnf");
         let Term::App {
             fun: inner_f,
@@ -272,7 +272,7 @@ mod tests {
         else {
             panic!("expected wrap_cycles application, got {inner_reduced:?}");
         };
-        assert_eq!(**inner_f, Term::Global("wrap_cycles".into()));
+        assert_eq!(**inner_f, Term::slot("wrap_cycles"));
         assert_eq!(
             whnf(&env, inner_arg, 256).expect("leaf whnf"),
             Term::u64_val(7)
@@ -291,9 +291,9 @@ mod tests {
                                 Usage::Many,
                                 Term::u64_ty(),
                                 Term::app(
-                                    Term::Global("wrap_taint".into()),
+                                    Term::slot("wrap_taint"),
                                     Term::app(
-                                        Term::Global("wrap_taint".into()),
+                                        Term::slot("wrap_taint"),
                                         Term::app(prior_ref(&step), Term::Var(0)),
                                     ),
                                 ),
@@ -921,7 +921,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("std.memcpy".into()),
+                            Term::slot("std.memcpy"),
                             vec![ReadDep::interface(SlotPath::new(["std", "memcpy"]))],
                         ),
                     },
@@ -1028,7 +1028,7 @@ mod tests {
         let mut env = Env::new();
         let u64_fn = Term::arrow(Usage::Many, Term::u64_ty(), Term::u64_ty());
         let pair_u64 = Term::arrow(Usage::Many, Term::u64_ty(), u64_fn.clone());
-        env.insert_opaque("combine_u64", pair_u64);
+        env.insert_opaque(glam_kernel::GlobalKey::slot("combine_u64"), pair_u64);
 
         let a = store.insert(
             SpecNode::new()
@@ -1044,7 +1044,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("foo".into()),
+                            Term::slot("foo"),
                             vec![ReadDep::impl_dep(SlotPath::single("foo"))],
                         ),
                     },
@@ -1065,7 +1065,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("foo".into()),
+                            Term::slot("foo"),
                             vec![ReadDep::impl_dep(SlotPath::single("foo"))],
                         ),
                     },
@@ -1090,11 +1090,8 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::app(
-                                Term::app(
-                                    Term::Global("combine_u64".into()),
-                                    Term::Global("a.foo".into()),
-                                ),
-                                Term::Global("b.foo".into()),
+                                Term::app(Term::slot("combine_u64"), Term::slot("a.foo")),
+                                Term::slot("b.foo"),
                             ),
                             vec![
                                 ReadDep::impl_dep(SlotPath::new(["a", "foo"])),
@@ -1109,11 +1106,11 @@ mod tests {
             .expect("split EdgeMap non-cyclic wrapping checks cleanly");
         assert_eq!(
             rep.resolved.slots[&SlotPath::new(["a", "bar"])].top_term(),
-            Some(&Term::Global("foo".into()))
+            Some(&Term::slot("foo"))
         );
         assert_eq!(
             rep.resolved.slots[&SlotPath::new(["b", "baz"])].top_term(),
-            Some(&Term::Global("foo".into()))
+            Some(&Term::slot("foo"))
         );
 
         let host_abi = store.insert(SpecNode::new().with_clause(SlotClause::new(
@@ -1128,7 +1125,7 @@ mod tests {
             ClauseKind::Introduce {
                 contract: Term::u64_ty(),
                 body: SlotBody::term(
-                    Term::Global("abi.align".into()),
+                    Term::slot("abi.align"),
                     vec![ReadDep::interface(SlotPath::new(["abi", "align"]))],
                 ),
             },
@@ -1146,7 +1143,7 @@ mod tests {
             ClauseKind::Introduce {
                 contract: Term::u64_ty(),
                 body: SlotBody::term(
-                    Term::Global("secret.key".into()),
+                    Term::slot("secret.key"),
                     vec![ReadDep::interface(SlotPath::new(["secret", "key"]))],
                 ),
             },
@@ -1299,7 +1296,7 @@ mod tests {
                 ClauseKind::Introduce {
                     contract: Term::u64_ty(),
                     body: SlotBody::term(
-                        Term::Global("x".into()),
+                        Term::slot("x"),
                         vec![ReadDep::interface(SlotPath::single("x"))],
                     ),
                 },
@@ -1385,15 +1382,15 @@ mod tests {
             SlotPath::single("use_ext"),
             ClauseKind::Introduce {
                 contract: Term::u64_ty(),
-                body: SlotBody::term(Term::Global("ext_val".into()), vec![]),
+                body: SlotBody::term(Term::slot("ext_val"), vec![]),
             },
         )));
         let mut env_ok = Env::new();
-        env_ok.insert_opaque("ext_val", Term::u64_ty());
+        env_ok.insert_opaque(glam_kernel::GlobalKey::slot("ext_val"), Term::u64_ty());
         check_object(&mut store, &mut cache, &env_ok, spec_ext.clone())
             .expect("checks with ext_val : U64");
         let mut env_bad = Env::new();
-        env_bad.insert_opaque("ext_val", Term::BoolTy);
+        env_bad.insert_opaque(glam_kernel::GlobalKey::slot("ext_val"), Term::BoolTy);
         assert!(
             check_object(&mut store, &mut cache, &env_bad, spec_ext).is_err(),
             "AUD-034: CheckCache must NOT return stale hit when base_env changes ext_val to Bool"
@@ -1666,7 +1663,7 @@ mod tests {
                     ClauseKind::Override {
                         contract: None,
                         body: SlotBody::term(
-                            Term::Global("@prior.x".into()),
+                            Term::slot("@prior.x"),
                             vec![ReadDep::prior_interface(SlotPath::single("x"))],
                         ),
                         uses_prior: true,
@@ -1737,7 +1734,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("@prior.x".into()),
+                            Term::slot("@prior.x"),
                             vec![ReadDep::prior_interface(SlotPath::single("x"))],
                         ),
                     },
@@ -1966,33 +1963,28 @@ mod tests {
         check_object(&mut store, &mut CheckCache::new(), &Env::new(), bm_h)
             .expect("AUD-046: multi-param + multi-field borrowed synth_match must succeed");
 
-        // AUD-050: Printer/parser lossless roundtrip on `:bytes_concat` and shifted `:data` fields!
+        // AUD-050: Printer/parser lossless roundtrip on `:bytes.concat`, `:dir-insert-blob`, and shifted `:data` fields!
         let tx_rt = parse_tx_sexpr(
             "(:tx
                (:alias Tag = :U64)
                (:data Wrap () (Mk ($ (:prod ^Tag :U64))))
                (:introduce join_b : (:-> ($ :Bytes) ($ :Bytes) :Bytes)
-                 = (:lam (($a : :Bytes) ($b : :Bytes)) (:bytes_concat $a $b))))",
+                 = (:lam (($a : :Bytes) ($b : :Bytes)) (:bytes.concat $a $b)))
+               (:introduce mk_dir : (:-> ($ :Bytes) :Dir)
+                 = (:lam ($b : :Bytes) (:dir-insert-blob :dir-empty \"a.bin\" $b))))",
         )
         .unwrap();
         let rt_h = store.insert(SpecNode {
             parents: tx_rt.delta.add_parents,
             clauses: tx_rt.delta.clauses,
         });
-        let mut rt_env = Env::new();
-        rt_env.insert_opaque(
-            ":bytes_concat",
-            Term::arrow(
-                Usage::Many,
-                Term::BytesTy,
-                Term::arrow(Usage::Many, Term::BytesTy, Term::BytesTy),
-            ),
-        );
+        let rt_env = crate::infer::builtin_synth_env();
         let r_rt = check_object(&mut store, &mut CheckCache::new(), &rt_env, rt_h)
             .expect("AUD-050: original object checks");
         let printed = sexpr::print_resolved_object(&r_rt.resolved);
-        let reparsed = parse_tx_sexpr(&format!("(:tx {printed})"))
-            .expect("AUD-050: printed object with :bytes_concat and nested ^Tag must re-parse!");
+        let reparsed = parse_tx_sexpr(&format!("(:tx {printed})")).expect(
+            "AUD-050: printed object with :bytes.concat, :dir_insert_blob, and ^Tag must re-parse!",
+        );
         let rt2_h = store.insert(SpecNode {
             parents: reparsed.delta.add_parents,
             clauses: reparsed.delta.clauses,
@@ -2762,7 +2754,11 @@ mod tests {
             let mut store = SpecStore::new();
             let mut cache = CheckCache::new();
             let mut base_env = Env::new();
-            base_env.insert_transparent("foo", Term::u64_ty(), Term::u64_val(1));
+            base_env.insert_transparent(
+                glam_kernel::GlobalKey::slot("foo"),
+                Term::u64_ty(),
+                Term::u64_val(1),
+            );
             let h = insert_tx(
                 &mut store,
                 "(:tx
@@ -2789,9 +2785,13 @@ mod tests {
                 Term::pi(Usage::One, Term::Var(0), Term::Var(1)),
             );
             let mut env_lin = Env::new();
-            env_lin.insert_opaque_linear_poly("comb", comb_ty.clone(), 1);
+            env_lin.insert_opaque_linear_poly(
+                glam_kernel::GlobalKey::slot("comb"),
+                comb_ty.clone(),
+                1,
+            );
             let mut env_unr = Env::new();
-            env_unr.insert_opaque("comb", comb_ty);
+            env_unr.insert_opaque(glam_kernel::GlobalKey::slot("comb"), comb_ty);
 
             let tok_parent = insert_tx(&mut store, "(:tx (:struct :linear Tok (v : :U64)))");
             let h = store.insert(SpecNode {
@@ -2819,7 +2819,7 @@ mod tests {
                                 },
                                 Term::app(
                                     Term::app(
-                                        Term::Global("comb".into()),
+                                        Term::slot("comb"),
                                         Term::DataTy {
                                             name: "Tok".into(),
                                             args: vec![],
@@ -2843,7 +2843,7 @@ mod tests {
             // R3-S2-02b: computed `InductiveDecl.level` changing via `Abstract T : Type 0` -> `Type 1`!
             let mut base_env = Env::new();
             base_env.insert_transparent(
-                "ext_box",
+                glam_kernel::GlobalKey::slot("ext_box"),
                 Term::Type(0),
                 Term::DataTy {
                     name: "Box".into(),
@@ -2900,7 +2900,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("@root.secret".into()),
+                            Term::slot("@root.secret"),
                             vec![ReadDep::impl_dep(SlotPath::new(["@root", "secret"]))],
                         ),
                     },
@@ -2949,7 +2949,7 @@ mod tests {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
                             Term::Match {
-                                scrutinee: Box::new(Term::Global("Secret.val".into())),
+                                scrutinee: Box::new(Term::slot("Secret.val")),
                                 ret_ty: Box::new(Term::u64_ty()),
                                 arms: vec![glam_kernel::MatchArm {
                                     ctor_idx: 0,
@@ -3269,7 +3269,7 @@ mod tests {
                         SlotPath::single("bar"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::Global("@prior.bar".into()), vec![]),
+                            body: SlotBody::term(Term::slot("@prior.bar"), vec![]),
                             uses_prior: true,
                         },
                     ),
@@ -3289,7 +3289,7 @@ mod tests {
                         SlotPath::single("foo"),
                         ClauseKind::Override {
                             contract: None,
-                            body: SlotBody::term(Term::Global("@prior.bar".into()), vec![]),
+                            body: SlotBody::term(Term::slot("@prior.bar"), vec![]),
                             uses_prior: true,
                         },
                     ),
@@ -3507,7 +3507,7 @@ mod tests {
                                             field_count: 1,
                                             body: Term::Match {
                                                 scrutinee: Box::new(Term::app(
-                                                    Term::Global("id_s".into()),
+                                                    Term::slot("id_s"),
                                                     Term::Var(0),
                                                 )),
                                                 ret_ty: Box::new(Term::u64_ty()),
@@ -4391,7 +4391,7 @@ mod tests {
                         ClauseKind::Introduce {
                             contract: Term::pi(Usage::Zero, Term::Type(0), Term::Var(0)),
                             body: SlotBody::term(
-                                Term::lam(Usage::Zero, Term::Type(0), Term::Global("bad".into())),
+                                Term::lam(Usage::Zero, Term::Type(0), Term::slot("bad")),
                                 vec![ReadDep::interface(SlotPath::single("bad"))],
                             ),
                         },
@@ -5292,7 +5292,7 @@ mod tests {
                 SlotPath::single("stolen"),
                 ClauseKind::Introduce {
                     contract: Term::u64_ty(),
-                    body: SlotBody::term(Term::Global("Dir".into()), vec![]),
+                    body: SlotBody::term(Term::slot("Dir"), vec![]),
                 },
             )));
             let fw_dir = store.insert(
@@ -5597,9 +5597,9 @@ mod tests {
             assert!(
                 matches!(
                     &rep.resolved.slots[&SlotPath::single("ok_dir")],
-                    ResolvedSlot::Term { contract, .. } if contract == &Term::Global(":Dir".into())
+                    ResolvedSlot::Term { contract, .. } if contract == &Term::builtin(glam_kernel::BuiltinId::Dir)
                 ),
-                "ok_dir contract must stay disjoint `:Dir`, not user `Dir`"
+                "ok_dir contract must stay typed BuiltinId::Dir, not user `Dir`"
             );
 
             // Untrusted `(:introduce wrong_ty : :U64 = :Dir)` MUST NOT resolve `:Dir` to host `Dir = 999`!
@@ -5624,22 +5624,28 @@ mod tests {
                 "R8-S2-02c: `:Dir` has type `Type 0` and must never alias host `Dir : :U64 = 999`"
             );
 
-            // Unknown `:`-prefixed wire globals and `:`-prefixed DataTy MUST fail wire validation!
-            let bad_global_node = SpecNode::new().with_clause(SlotClause::new(
-                SlotPath::single("x"),
-                ClauseKind::Introduce {
-                    contract: Term::u64_ty(),
-                    body: SlotBody::term(Term::Global(":bogus".into()), vec![]),
-                },
-            ));
-            let bad_global_env = crate::envelope::pack_spec_envelope(
-                &bad_global_node,
-                glam_hash::HashAlg::Blake3_256,
-            );
-            assert!(
-                crate::envelope::unpack_spec_envelope(&bad_global_env).is_err(),
-                "unknown `:`-prefixed wire global `:bogus` must be rejected"
-            );
+            // `:`-prefixed slot strings (even `:Dir`!), `GlobalKey::Layer`, and `:`-prefixed DataTy MUST fail wire validation!
+            for bad_term in [
+                Term::slot(":bogus"),
+                Term::slot(":Dir"),
+                Term::layer(0, "foo"),
+            ] {
+                let bad_global_node = SpecNode::new().with_clause(SlotClause::new(
+                    SlotPath::single("x"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(bad_term, vec![]),
+                    },
+                ));
+                let bad_global_env = crate::envelope::pack_spec_envelope(
+                    &bad_global_node,
+                    glam_hash::HashAlg::Blake3_256,
+                );
+                assert!(
+                    crate::envelope::unpack_spec_envelope(&bad_global_env).is_err(),
+                    "`:`-prefixed GlobalKey::Slot and GlobalKey::Layer must be rejected on wire"
+                );
+            }
             let bad_dataty_node = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("x"),
                 ClauseKind::Introduce {
@@ -5787,7 +5793,7 @@ mod tests {
 
                     // (b2) 240-deep wire branching `Term::If` (with `@infer` hole at leaf!) through
                     //      unpack + resolve + `lower_term` + `SynthCtx::synth_term` + `print_resolved_object`!
-                    let mut deep_if = Term::Global("@infer".into());
+                    let mut deep_if = Term::slot("@infer");
                     for _ in 0..240 {
                         deep_if = Term::If {
                             cond: Box::new(Term::BoolVal(true)),
@@ -5846,7 +5852,7 @@ mod tests {
                             ClauseKind::Introduce {
                                 contract: Term::u64_ty(),
                                 body: SlotBody::term(
-                                    Term::Global(prev.clone()),
+                                    Term::slot(prev.clone()),
                                     vec![ReadDep::interface(SlotPath::single(prev))],
                                 ),
                             },
@@ -6536,7 +6542,7 @@ mod tests {
                                     Term::let_in(
                                         glam_kernel::Usage::Zero,
                                         Term::u64_ty(),
-                                        Term::Global(prev.clone()),
+                                        Term::slot(prev.clone()),
                                         Term::u64_val(7),
                                     ),
                                     vec![ReadDep::Impl {
@@ -6557,8 +6563,8 @@ mod tests {
                                 Term::let_in(
                                     glam_kernel::Usage::Zero,
                                     Term::u64_ty(),
-                                    Term::Global("u699".into()),
-                                    Term::Global("@infer".into()),
+                                    Term::slot("u699"),
+                                    Term::slot("@infer"),
                                 ),
                                 vec![ReadDep::Impl {
                                     depth: 0,
@@ -6595,7 +6601,7 @@ mod tests {
                                         field_ty: if i == 0 {
                                             Term::u64_ty()
                                         } else {
-                                            Term::Global(format!("S{}", i - 1))
+                                            Term::slot(format!("S{}", i - 1))
                                         },
                                         deps: if i == 0 {
                                             vec![]
@@ -7089,9 +7095,9 @@ mod tests {
                 matches!(
                     &obj_builtin.slots[&SlotPath::from_dotted("C.g")],
                     ResolvedSlot::Abstract { contract, .. }
-                        if contract == &Term::arrow(Usage::Many, Term::Global(":Dir".into()), Term::u64_ty())
+                        if contract == &Term::arrow(Usage::Many, Term::builtin(glam_kernel::BuiltinId::Dir), Term::u64_ty())
                 ),
-                "C.g contract must stay disjoint `:Dir`, not user `Dir`"
+                "C.g contract must stay typed BuiltinId::Dir, not user `Dir`"
             );
         }
 
@@ -7142,7 +7148,7 @@ mod tests {
             );
             assert_eq!(
                 obj.slots[&SlotPath::from_dotted("Other.call_h")].top_term(),
-                Some(&Term::Global("Sandbox.h".into())),
+                Some(&Term::slot("Sandbox.h")),
                 "R10-S2-02b: Other inheriting Host.Child must preserve refs virtualization -> Sandbox.h"
             );
             // `CopyHost` inheriting `Host` MUST also preserve `Child`'s outer_map!
@@ -7156,7 +7162,7 @@ mod tests {
             );
             assert_eq!(
                 obj.slots[&SlotPath::from_dotted("CopyHost.Child.call_h")].top_term(),
-                Some(&Term::Global("Sandbox.h".into())),
+                Some(&Term::slot("Sandbox.h")),
                 "R10-S2-02d: CopyHost inheriting Host must preserve nested Child refs -> Sandbox.h"
             );
         }
@@ -7238,9 +7244,9 @@ mod tests {
                 };
                 boom_ty = Term::pi(Usage::Zero, pty, boom_ty);
             }
-            let mut boom_app = Term::app(Term::Global("boom".into()), Term::u64_val(0));
+            let mut boom_app = Term::app(Term::slot("boom"), Term::u64_val(0));
             for _ in 1..=9 {
-                boom_app = Term::app(boom_app, Term::lazy_val(Term::Global("@infer".into())));
+                boom_app = Term::app(boom_app, Term::lazy_val(Term::slot("@infer")));
             }
             let h_boom = store.insert(
                 SpecNode::new()
@@ -8177,10 +8183,10 @@ mod tests {
                         Term::app(
                             Term::lam(
                                 Usage::Many,
-                                Term::Global("@using:".into()),
+                                Term::slot("@using:"),
                                 Term::proj(Term::Var(0), "secret"),
                             ),
-                            Term::Global("@bundle:|".into()),
+                            Term::slot("@bundle:|"),
                         ),
                         vec![],
                     ),
@@ -8193,9 +8199,9 @@ mod tests {
                 "R12-S2-01a: unpack_spec_envelope MUST reject @using: and @bundle:|"
             );
             for bad_term in [
-                Term::Global("@match:".into()),
-                Term::Global("@new:".into()),
-                Term::Global("@with:".into()),
+                Term::slot("@match:"),
+                Term::slot("@new:"),
+                Term::slot("@with:"),
                 Term::DataTy {
                     name: "".into(),
                     args: vec![],
@@ -8366,11 +8372,11 @@ mod tests {
             );
             let add10 = Term::prim(
                 glam_kernel::PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
-                vec![Term::Global("@prior.x".into()), Term::u64_val(10)],
+                vec![Term::slot("@prior.x"), Term::u64_val(10)],
             );
             let add20 = Term::prim(
                 glam_kernel::PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
-                vec![Term::Global("@prior.x".into()), Term::u64_val(20)],
+                vec![Term::slot("@prior.x"), Term::u64_val(20)],
             );
             let c1_ov = store.insert(
                 SpecNode::new()
@@ -8830,7 +8836,7 @@ mod tests {
             )
             .unwrap();
             kenv.insert_transparent(
-                "BoxTok",
+                glam_kernel::GlobalKey::slot("BoxTok"),
                 Term::pi(Usage::Many, Term::u64_ty(), Term::Type(0)),
                 Term::lam(
                     Usage::Many,
@@ -8844,7 +8850,7 @@ mod tests {
             glam_kernel::check(
                 &kenv,
                 &elab_x,
-                &Term::app(Term::Global("BoxTok".into()), Term::u64_val(1)),
+                &Term::app(Term::slot("BoxTok"), Term::u64_val(1)),
             )
             .expect("R12-S2-06a: elaborate_term on parameterized linear alias (BoxTok 1) MUST pass glam_kernel::check");
 
@@ -8976,7 +8982,7 @@ mod tests {
                 ));
             }
             // Body with 1,000 calls forwarding `(:bundle T $t)` -> 1,000 * 500 * 2 = 1,000,000 > MAX_LOWERED_NODES!
-            let fwd = Term::app(Term::Global("@bundle-var:T".into()), Term::Var(0));
+            let fwd = Term::app(Term::slot("@bundle-var:T"), Term::Var(0));
             let single_call = Term::app(Term::u64_val(0), fwd);
             let fields: Vec<(String, Term)> = (0..1_000usize)
                 .map(|i| (format!("f{i}"), single_call.clone()))
@@ -8985,13 +8991,9 @@ mod tests {
             node = node.with_clause(SlotClause::new(
                 SlotPath::single("bomb"),
                 ClauseKind::Introduce {
-                    contract: Term::pi(
-                        Usage::Many,
-                        Term::Global("@using:T".into()),
-                        Term::u64_ty(),
-                    ),
+                    contract: Term::pi(Usage::Many, Term::slot("@using:T"), Term::u64_ty()),
                     body: SlotBody::term(
-                        Term::lam(Usage::Many, Term::Global("@using:T".into()), body),
+                        Term::lam(Usage::Many, Term::slot("@using:T"), body),
                         vec![],
                     ),
                 },
@@ -9081,7 +9083,7 @@ mod tests {
                     SlotPath::single("x"),
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
-                        body: SlotBody::term(Term::Global(bad_global.into()), vec![]),
+                        body: SlotBody::term(Term::slot(bad_global), vec![]),
                     },
                 ));
                 let env = pack_spec_envelope(&node, HashAlg::Blake3_256);
@@ -9501,28 +9503,19 @@ mod tests {
                 ));
             }
             let with_step = Term::app(
-                Term::app(Term::Global("@with:Big".into()), Term::Var(0)),
+                Term::app(Term::slot("@with:Big"), Term::Var(0)),
                 Term::RecordVal(vec![("f0".into(), Term::u64_val(1))]),
             );
             let mut chain = Term::Var(0);
             for _ in 0..1_000 {
-                chain = Term::let_in(
-                    Usage::Many,
-                    Term::Global("Big".into()),
-                    with_step.clone(),
-                    chain,
-                );
+                chain = Term::let_in(Usage::Many, Term::slot("Big"), with_step.clone(), chain);
             }
             node = node.with_clause(SlotClause::new(
                 SlotPath::single("bomb"),
                 ClauseKind::Introduce {
-                    contract: Term::arrow(
-                        Usage::Many,
-                        Term::Global("Big".into()),
-                        Term::Global("Big".into()),
-                    ),
+                    contract: Term::arrow(Usage::Many, Term::slot("Big"), Term::slot("Big")),
                     body: SlotBody::term(
-                        Term::lam(Usage::Many, Term::Global("Big".into()), chain),
+                        Term::lam(Usage::Many, Term::slot("Big"), chain),
                         vec![ReadDep::impl_dep(SlotPath::single("Big"))],
                     ),
                 },
@@ -9540,8 +9533,8 @@ mod tests {
             let mut nested = big_s;
             let mut ct = Term::StrTy;
             for _ in 0..40 {
-                nested = Term::lam(Usage::Many, Term::Global("@using:T".into()), nested);
-                ct = Term::pi(Usage::Many, Term::Global("@using:T".into()), ct);
+                nested = Term::lam(Usage::Many, Term::slot("@using:T"), nested);
+                ct = Term::pi(Usage::Many, Term::slot("@using:T"), ct);
             }
             let sh2 = store2.insert(
                 SpecNode::new()
@@ -9688,7 +9681,7 @@ mod tests {
                 SlotPath::single("x"),
                 ClauseKind::Introduce {
                     contract: Term::u64_ty(),
-                    body: SlotBody::term(Term::Global("@meta:0".into()), vec![]),
+                    body: SlotBody::term(Term::slot("@meta:0"), vec![]),
                 },
             )));
             let host = store.insert(SpecNode::new().with_clause(SlotClause::new(

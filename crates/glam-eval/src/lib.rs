@@ -276,7 +276,7 @@ mod tests {
                                     Term::StrVal("RV64I align=".into()),
                                     Term::prim(
                                         PrimOp::StrFromU64,
-                                        vec![Term::Global("abi.stack_align".into())],
+                                        vec![Term::slot("abi.stack_align")],
                                     ),
                                 ],
                             ),
@@ -299,12 +299,12 @@ mod tests {
                             Term::app(
                                 Term::app(
                                     Term::app(
-                                        Term::Global(":array_tabulate".into()),
+                                        Term::builtin(glam_kernel::BuiltinId::ArrayTabulate),
                                         u32_ty.clone(),
                                     ),
                                     Term::u64_val(n_insns),
                                 ),
-                                Term::Global("encode_addi".into()),
+                                Term::slot("encode_addi"),
                             ),
                             vec![ReadDep::interface(SlotPath::single("encode_addi"))],
                         ),
@@ -325,7 +325,7 @@ mod tests {
                                 Term::app(
                                     Term::app(
                                         Term::app(
-                                            Term::Global(":array_tabulate".into()),
+                                            Term::builtin(glam_kernel::BuiltinId::ArrayTabulate),
                                             u64_ty.clone(),
                                         ),
                                         Term::u64_val(n_insns),
@@ -337,7 +337,9 @@ mod tests {
                                         Term::app(
                                             Term::app(
                                                 Term::app(
-                                                    Term::Global(":array_scan".into()),
+                                                    Term::builtin(
+                                                        glam_kernel::BuiltinId::ArrayScan,
+                                                    ),
                                                     u64_ty.clone(),
                                                 ),
                                                 Term::u64_val(n_insns),
@@ -360,10 +362,10 @@ mod tests {
                         body: SlotBody::term(
                             Term::app(
                                 Term::app(
-                                    Term::Global(":array_u32_to_bytes_le".into()),
+                                    Term::builtin(glam_kernel::BuiltinId::ArrayU32ToBytesLe),
                                     Term::u64_val(n_insns),
                                 ),
-                                Term::Global("insns".into()),
+                                Term::slot("insns"),
                             ),
                             vec![ReadDep::interface(SlotPath::single("insns"))],
                         ),
@@ -372,17 +374,17 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["asm", "result"]),
                     ClauseKind::Introduce {
-                        contract: Term::Global(":Dir".into()),
+                        contract: Term::builtin(glam_kernel::BuiltinId::Dir),
                         body: SlotBody::term(
                             Term::app(
                                 Term::app(
                                     Term::app(
-                                        Term::Global(":dir_insert_lazy_blob".into()),
-                                        Term::Global(":dir_empty".into()),
+                                        Term::builtin(glam_kernel::BuiltinId::DirInsertLazyBlob),
+                                        Term::builtin(glam_kernel::BuiltinId::DirEmpty),
                                     ),
                                     Term::StrVal("text.bin".into()),
                                 ),
-                                Term::lazy_val(Term::Global("code_bytes".into())),
+                                Term::lazy_val(Term::slot("code_bytes")),
                             ),
                             vec![ReadDep::interface(SlotPath::single("code_bytes"))],
                         ),
@@ -501,7 +503,10 @@ mod tests {
             ],
         )
         .expect("register U64List");
-        env.insert_opaque("erased_only_axiom", u64_ty.clone());
+        env.insert_opaque(
+            glam_kernel::GlobalKey::slot("erased_only_axiom"),
+            u64_ty.clone(),
+        );
 
         let list_ty = Term::DataTy {
             name: "U64List".into(),
@@ -553,7 +558,7 @@ mod tests {
         let erased_let = Term::let_in(
             Usage::Zero,
             u64_ty.clone(),
-            Term::Global("erased_only_axiom".into()),
+            Term::slot("erased_only_axiom"),
             Term::u64_val(42),
         );
 
@@ -561,7 +566,10 @@ mod tests {
         let loop_sum = Term::app(
             Term::app(
                 Term::app(
-                    Term::app(Term::Global(":for_range".into()), u64_ty.clone()),
+                    Term::app(
+                        Term::builtin(glam_kernel::BuiltinId::ForRange),
+                        u64_ty.clone(),
+                    ),
                     Term::u64_val(10),
                 ),
                 Term::u64_val(0),
@@ -585,7 +593,10 @@ mod tests {
         let converge = Term::app(
             Term::app(
                 Term::app(
-                    Term::app(Term::Global(":iterate_until".into()), u64_ty.clone()),
+                    Term::app(
+                        Term::builtin(glam_kernel::BuiltinId::IterateUntil),
+                        u64_ty.clone(),
+                    ),
                     Term::u64_val(100),
                 ),
                 Term::u64_val(1),
@@ -624,7 +635,10 @@ mod tests {
             Term::array_ty(Term::u64_val(4), u64_ty.clone()),
             Term::app(
                 Term::app(
-                    Term::app(Term::Global(":array_tabulate".into()), u64_ty.clone()),
+                    Term::app(
+                        Term::builtin(glam_kernel::BuiltinId::ArrayTabulate),
+                        u64_ty.clone(),
+                    ),
                     Term::u64_val(4),
                 ),
                 Term::lam(Usage::Many, u64_ty.clone(), Term::u64_val(1)),
@@ -636,7 +650,10 @@ mod tests {
                     Term::app(
                         Term::app(
                             Term::app(
-                                Term::app(Term::Global(":array_set".into()), u64_ty.clone()),
+                                Term::app(
+                                    Term::builtin(glam_kernel::BuiltinId::ArraySet),
+                                    u64_ty.clone(),
+                                ),
                                 Term::u64_val(4),
                             ),
                             Term::Var(0),
@@ -649,7 +666,10 @@ mod tests {
                     Term::app(
                         Term::app(
                             Term::app(
-                                Term::app(Term::Global(":array_reduce".into()), u64_ty.clone()),
+                                Term::app(
+                                    Term::builtin(glam_kernel::BuiltinId::ArrayReduce),
+                                    u64_ty.clone(),
+                                ),
                                 Term::u64_val(4),
                             ),
                             Term::u64_val(0),
@@ -1631,7 +1651,7 @@ mod tests {
                 let loop_p = SlotPath::single("loop_a");
                 let loop_term = Term::prim(
                     glam_kernel::PrimOp::IntAddWrap(IntKind::U64),
-                    vec![Term::u64_val(1), Term::Global("loop_a".into())],
+                    vec![Term::u64_val(1), Term::slot("loop_a")],
                 );
                 let zero_sh = SpecNode::new().spec_hash();
                 let zero_d = Digest::from_bytes([0u8; 32]);
@@ -3202,7 +3222,10 @@ mod tests {
             let mut arr_term = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global(":array_get".into()), Term::u64_ty()),
+                        Term::app(
+                            Term::builtin(glam_kernel::BuiltinId::ArrayGet),
+                            Term::u64_ty(),
+                        ),
                         Term::u64_val(1),
                     ),
                     Term::Var(0),
@@ -3214,7 +3237,10 @@ mod tests {
             }
             let init_arr = Term::app(
                 Term::app(
-                    Term::app(Term::Global(":array_tabulate".into()), Term::u64_ty()),
+                    Term::app(
+                        Term::builtin(glam_kernel::BuiltinId::ArrayTabulate),
+                        Term::u64_ty(),
+                    ),
                     Term::u64_val(1),
                 ),
                 Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(42)),
@@ -3571,11 +3597,11 @@ mod tests {
                             Term::let_in(
                                 Usage::Many,
                                 Term::lazy_ty(eq11.clone()),
-                                Term::Global("ax_lazy".into()),
+                                Term::slot("ax_lazy"),
                                 Term::let_in(
                                     Usage::Many,
                                     Term::array_ty(Term::u64_val(4), eq11.clone()),
-                                    Term::Global("ax_arr".into()),
+                                    Term::slot("ax_arr"),
                                     Term::let_in(
                                         Usage::Many,
                                         eq11.clone(),
@@ -3692,7 +3718,7 @@ mod tests {
                                                         Term::u64_ty(),
                                                         Term::app(
                                                             Term::app(
-                                                                Term::Global("id_prop".into()),
+                                                                Term::slot("id_prop"),
                                                                 eq11.clone(),
                                                             ),
                                                             Term::refl(
@@ -3760,7 +3786,10 @@ mod tests {
             );
             let empty_arr = Term::app(
                 Term::app(
-                    Term::app(Term::Global(":array_tabulate".into()), Term::u64_ty()),
+                    Term::app(
+                        Term::builtin(glam_kernel::BuiltinId::ArrayTabulate),
+                        Term::u64_ty(),
+                    ),
                     Term::u64_val(0),
                 ),
                 Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)),
@@ -3778,7 +3807,10 @@ mod tests {
             let loop_term = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global(":for_range".into()), big_data.clone()),
+                        Term::app(
+                            Term::builtin(glam_kernel::BuiltinId::ForRange),
+                            big_data.clone(),
+                        ),
                         Term::u64_val(2_000),
                     ),
                     mk_big.clone(),
@@ -3844,7 +3876,10 @@ mod tests {
             let let_loop = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
+                        Term::app(
+                            Term::builtin(glam_kernel::BuiltinId::ForRange),
+                            Term::u64_ty(),
+                        ),
                         Term::u64_val(500),
                     ),
                     Term::u64_val(0),
@@ -3889,14 +3924,17 @@ mod tests {
                 f_contract = Term::pi(Usage::Many, Term::u64_ty(), f_contract);
                 f_body = Term::lam(Usage::Many, Term::u64_ty(), f_body);
             }
-            let mut call_f = Term::Global("f32".into());
+            let mut call_f = Term::slot("f32");
             for _ in 0..32 {
                 call_f = Term::app(call_f, Term::u64_val(0));
             }
             let lz_loop = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
+                        Term::app(
+                            Term::builtin(glam_kernel::BuiltinId::ForRange),
+                            Term::u64_ty(),
+                        ),
                         Term::u64_val(200),
                     ),
                     Term::u64_val(0),
@@ -3972,7 +4010,7 @@ mod tests {
                 body,
                 Term::app(
                     Term::app(
-                        Term::Global(":dir_tabulate_lazy".into()),
+                        Term::builtin(glam_kernel::BuiltinId::DirTabulateLazy),
                         Term::u64_val(400),
                     ),
                     Term::lam(
@@ -3990,7 +4028,7 @@ mod tests {
             let h = store.insert(SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("dir_churn"),
                 ClauseKind::Introduce {
-                    contract: Term::Global(":Dir".into()),
+                    contract: Term::builtin(glam_kernel::BuiltinId::Dir),
                     body: SlotBody::term(dir_term, vec![]),
                 },
             )));
@@ -4179,7 +4217,7 @@ mod tests {
             ]);
             let mut store = SpecStore::new();
             let step_body = Term::borrow(
-                Term::Global("r".into()),
+                Term::slot("r"),
                 Term::RecordVal(vec![
                     ("k".into(), Term::u64_val(1)),
                     (
@@ -4192,7 +4230,10 @@ mod tests {
             let loop_term = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
+                        Term::app(
+                            Term::builtin(glam_kernel::BuiltinId::ForRange),
+                            Term::u64_ty(),
+                        ),
                         Term::u64_val(1_500),
                     ),
                     Term::u64_val(0),
@@ -4222,7 +4263,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("r"),
                         ClauseKind::Introduce {
-                            contract: Term::Global("BigRec".into()),
+                            contract: Term::slot("BigRec"),
                             body: SlotBody::term(
                                 Term::RecordVal(vec![
                                     (
@@ -4230,7 +4271,9 @@ mod tests {
                                         Term::app(
                                             Term::app(
                                                 Term::app(
-                                                    Term::Global(":array_tabulate".into()),
+                                                    Term::builtin(
+                                                        glam_kernel::BuiltinId::ArrayTabulate,
+                                                    ),
                                                     Term::u64_ty(),
                                                 ),
                                                 Term::u64_val(0),
@@ -4924,7 +4967,7 @@ mod tests {
             );
             let ex_sig = Term::sigma(Usage::Zero, Term::Type(0), Term::Var(0));
             let call_lp = Term::app(
-                Term::Global("id_ex".into()),
+                Term::slot("id_ex"),
                 Term::pair(Usage::Zero, Term::u64_ty(), Term::u64_val(42), ex_sig),
             );
             assert_eq!(
@@ -5153,7 +5196,10 @@ mod tests {
                 Term::app(
                     Term::app(
                         Term::app(
-                            Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
+                            Term::app(
+                                Term::builtin(glam_kernel::BuiltinId::ForRange),
+                                Term::u64_ty(),
+                            ),
                             Term::u64_val(1500),
                         ),
                         Term::u64_val(0),

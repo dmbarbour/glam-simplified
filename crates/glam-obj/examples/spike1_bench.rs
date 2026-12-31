@@ -23,7 +23,7 @@ fn build_workspace(store: &mut SpecStore, n_callers: usize) -> glam_hash::SpecHa
             ClauseKind::Introduce {
                 contract: Term::u64_ty(),
                 body: SlotBody::term(
-                    Term::app(Term::Global("fn_report".into()), Term::u64_val(i as u64)),
+                    Term::app(Term::slot("fn_report"), Term::u64_val(i as u64)),
                     vec![ReadDep::interface(SlotPath::single("fn_report"))],
                 ),
             },

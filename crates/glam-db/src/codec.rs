@@ -11,7 +11,7 @@ use glam_hash::{
     ArtifactHash, CasEnvelope, Digest, GoalHash, HashAlg, ImplHash, InterfaceHash, NodeKind,
     WireReader, WireWriter,
 };
-use glam_kernel::{IntKind, Term};
+use glam_kernel::{GlobalKey, IntKind, Term};
 use glam_obj::envelope::{
     RefTable, read_ref_idx, read_slot_path, read_spec_delta, write_slot_path, write_spec_delta,
 };
@@ -577,9 +577,17 @@ fn fmt_term_brief_inner(
         Term::Var(i) => {
             let _ = push_capped(out, &format!("#{i}"), max_len, truncated);
         }
-        Term::Global(s) => {
-            let _ = push_capped(out, s, max_len, truncated);
-        }
+        Term::Global(key) => match key {
+            GlobalKey::Slot(s) => {
+                let _ = push_capped(out, s, max_len, truncated);
+            }
+            GlobalKey::Builtin(b) => {
+                let _ = push_capped(out, &format!(":{b:?}"), max_len, truncated);
+            }
+            GlobalKey::Layer { idx, slot } => {
+                let _ = push_capped(out, &format!("@layer.{idx}.{slot}"), max_len, truncated);
+            }
+        },
         Term::Pi {
             mult,
             param_ty,

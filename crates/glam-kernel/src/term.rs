@@ -16,6 +16,74 @@ pub struct MatchArm {
     pub body: Term,
 }
 
+/// Closed set of staged runtime intrinsics recognized by `glam-eval` and typed in `Env`.
+///
+/// Structurally disjoint from user-defined `GlobalKey::Slot` names at the Rust type level.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuiltinId {
+    Dir = 0,
+    Blob = 1,
+    Cursor = 2,
+    Obligation = 3,
+    DirEmpty = 4,
+    DirInsertBlob = 5,
+    DirInsertDir = 6,
+    DirInsertLazyBlob = 7,
+    DirTabulateLazy = 8,
+    ArrayTabulate = 9,
+    ArrayMap = 10,
+    ArrayGet = 11,
+    ArraySet = 12,
+    ArrayReduce = 13,
+    ArrayScan = 14,
+    ArrayU32ToBytesLe = 15,
+    ForRange = 16,
+    ForRangeLin = 17,
+    IterateUntil = 18,
+    ParPair = 19,
+}
+
+impl BuiltinId {
+    pub const fn tag(self) -> u16 {
+        self as u16
+    }
+}
+
+/// Typed external global key inside core `Term`s and `Env`.
+///
+/// Replaces stringly-typed `Term::Global(String)` prefix conventions (`:`, `@layer.`)
+/// with compiler-checked variants.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GlobalKey {
+    /// Resolved user-defined slot (or local opaque axiom in standalone kernel tests).
+    Slot(String),
+    /// Staged runtime builtin intrinsic (structurally disjoint from `Slot`).
+    Builtin(BuiltinId),
+    /// Lowered per-layer reference for cooperative `prior` chains in `glam-eval`.
+    Layer { idx: u32, slot: String },
+}
+
+impl From<BuiltinId> for GlobalKey {
+    fn from(b: BuiltinId) -> Self {
+        Self::Builtin(b)
+    }
+}
+
+impl GlobalKey {
+    pub fn slot(s: impl Into<String>) -> Self {
+        Self::Slot(s.into())
+    }
+
+    pub fn encode(&self, h: &mut CanonicalHasher) {
+        match self {
+            Self::Slot(s) => _ = h.write_u8(0).write_str(s),
+            Self::Builtin(b) => _ = h.write_u8(1).write_u32(b.tag() as u32),
+            Self::Layer { idx, slot } => _ = h.write_u8(2).write_u32(*idx).write_str(slot),
+        }
+    }
+}
+
 /// Core QTT term in de Bruijn representation.
 ///
 /// Local variable names are absent from the kernel AST so alpha-equivalent
@@ -25,7 +93,7 @@ pub enum Term {
     Type(u32),
     Prop,
     Var(usize),
-    Global(String),
+    Global(GlobalKey),
     Pi {
         mult: Usage,
         param_ty: Box<Term>,
@@ -336,6 +404,18 @@ impl Clone for Term {
 }
 
 impl Term {
+    pub fn slot(s: impl Into<String>) -> Term {
+        Term::Global(GlobalKey::Slot(s.into()))
+    }
+    pub const fn builtin(b: BuiltinId) -> Term {
+        Term::Global(GlobalKey::Builtin(b))
+    }
+    pub fn layer(idx: u32, s: impl Into<String>) -> Term {
+        Term::Global(GlobalKey::Layer {
+            idx,
+            slot: s.into(),
+        })
+    }
     pub const fn u64_ty() -> Term {
         Term::IntTy(IntKind::U64)
     }
@@ -698,7 +778,8 @@ impl Term {
         match (self, other) {
             (Type(a), Type(b)) => a == b,
             (Var(a), Var(b)) => a == b,
-            (Global(a), Global(b)) | (StrVal(a), StrVal(b)) => a == b,
+            (Global(a), Global(b)) => a == b,
+            (StrVal(a), StrVal(b)) => a == b,
             (Pi { mult: a, .. }, Pi { mult: b, .. })
             | (Lam { mult: a, .. }, Lam { mult: b, .. })
             | (Let { mult: a, .. }, Let { mult: b, .. })
@@ -906,7 +987,10 @@ impl Term {
                     Type(u) => _ = h.write_u8(0).write_u32(*u),
                     Prop => _ = h.write_u8(1),
                     Var(i) => _ = h.write_u8(2).write_usize(*i),
-                    Global(s) => _ = h.write_u8(3).write_str(s),
+                    Global(k) => {
+                        h.write_u8(3);
+                        k.encode(h);
+                    }
                     UnitTy => _ = h.write_u8(11),
                     UnitVal => _ = h.write_u8(12),
                     BoolTy => _ = h.write_u8(13),

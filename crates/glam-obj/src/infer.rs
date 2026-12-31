@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam_kernel::{
-    CtorDecl, Env, MatchArm, PrimOp, Term, Usage, def_eq_with_locals, infer_with_locals,
-    is_copyable_type, is_flat_type, type_resource_mode, whnf,
+    BuiltinId, CtorDecl, Env, GlobalKey, MatchArm, PrimOp, Term, Usage, def_eq_with_locals,
+    infer_with_locals, is_copyable_type, is_flat_type, type_resource_mode, whnf,
 };
 
 use crate::ObjError;
@@ -161,7 +161,10 @@ pub(crate) fn synthesize_object_implicits(
                         if let Some(pt) = lowered_terms.get(&dp) {
                             // NEVER insert cyclic `:alias`es transparently into `whnf` (`R8-S2-05`)!
                             if type_aliases.contains(&dp) && !acyclic_aliases.contains(&dp) {
-                                env.insert_opaque(dp.env_symbol(), pt.contract.clone());
+                                env.insert_opaque(
+                                    GlobalKey::slot(dp.env_symbol()),
+                                    pt.contract.clone(),
+                                );
                                 continue;
                             }
                             stack.push(Step::Emit(dp));
@@ -175,13 +178,17 @@ pub(crate) fn synthesize_object_implicits(
                                 }
                             }
                         } else if let Some(ct) = lowered_abstracts.get(&dp) {
-                            env.insert_opaque(dp.env_symbol(), ct.clone());
+                            env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
                         }
                     }
                     Step::Emit(dp) => {
                         if let Some(pt) = lowered_terms.get(&dp) {
                             let body = elaborate_pending_layers(&dp, &pt.layers);
-                            env.insert_transparent(dp.env_symbol(), pt.contract.clone(), body);
+                            env.insert_transparent(
+                                GlobalKey::slot(dp.env_symbol()),
+                                pt.contract.clone(),
+                                body,
+                            );
                         }
                     }
                 }
@@ -213,7 +220,7 @@ pub(crate) fn synthesize_object_implicits(
             subst_budget: MAX_SYNTH_SUBST_NODES,
         };
         let resolved_ct = synth.synth_term(&mut locals, &raw_ct, None)?;
-        base_env.insert_opaque(ap.env_symbol(), resolved_ct.clone());
+        base_env.insert_opaque(GlobalKey::slot(ap.env_symbol()), resolved_ct.clone());
         lowered_abstracts.insert(ap, resolved_ct);
     }
 
@@ -286,9 +293,9 @@ pub(crate) fn synthesize_object_implicits(
         if let Some(ct) = updated_final_ct {
             if acyclic_aliases.contains(path) {
                 let body = elaborate_pending_layers(path, &lowered_terms[path].layers);
-                base_env.insert_transparent(path.env_symbol(), ct, body);
+                base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
             } else {
-                base_env.insert_opaque(path.env_symbol(), ct);
+                base_env.insert_opaque(GlobalKey::slot(path.env_symbol()), ct);
             }
         }
     }
@@ -338,9 +345,9 @@ pub(crate) fn synthesize_object_implicits(
             insert_pending_impl_paths(&mut env, &impl_deps, lowered_terms, lowered_abstracts);
             if uses_prior && let Some(pc) = prev_contract {
                 if let Some(pb) = prev_body {
-                    env.insert_transparent(path.prior_symbol(0), pc, pb);
+                    env.insert_transparent(GlobalKey::slot(path.prior_symbol(0)), pc, pb);
                 } else {
-                    env.insert_opaque(path.prior_symbol(0), pc);
+                    env.insert_opaque(GlobalKey::slot(path.prior_symbol(0)), pc);
                 }
             }
 
@@ -389,7 +396,11 @@ pub(crate) fn synthesize_object_implicits(
         if updated_alias && acyclic_aliases.contains(&path) {
             let pt = &lowered_terms[&path];
             let body = elaborate_pending_layers(&path, &pt.layers);
-            base_env.insert_transparent(path.env_symbol(), pt.contract.clone(), body);
+            base_env.insert_transparent(
+                GlobalKey::slot(path.env_symbol()),
+                pt.contract.clone(),
+                body,
+            );
         }
     }
     Ok(())
@@ -403,7 +414,9 @@ fn needs_synthesis(
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {
         match cur {
-            Term::Global(name) if name == "@infer" || name == "@auto" => return true,
+            Term::Global(GlobalKey::Slot(name)) if name == "@infer" || name == "@auto" => {
+                return true;
+            }
             Term::Proj { .. } if has_nominal_structs => return true,
             Term::Ctor {
                 data_name,
@@ -459,7 +472,7 @@ pub(crate) fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer])
         }
         match term {
             Term::Var(i) => Term::Var(if *i >= depth { *i + 1 } else { *i }),
-            Term::Global(n) if n == target => Term::Var(depth),
+            Term::Global(GlobalKey::Slot(n)) if n == target => Term::Var(depth),
             _ => term.map_children(&mut |b, c| repl(c, target, depth + b)),
         }
     }
@@ -527,7 +540,7 @@ pub(crate) fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> 
                 if j != i {
                     deps.insert(j);
                 }
-            } else if let Some(def) = env.get(&name) {
+            } else if let Some(def) = env.get(&GlobalKey::Slot(name.clone())) {
                 // Walk BOTH `def.ty` and `def.body` so an inductive depending on an opaque/non-alias
                 // slot whose type mentions another inductive is ordered AFTER that inductive (`R14-S2-04`).
                 let mut more = BTreeSet::new();
@@ -664,17 +677,17 @@ fn build_synth_env(
 ) -> Env {
     let mut env = builtin_synth_env();
     for (p, ct) in lowered_abstracts {
-        env.insert_opaque(p.env_symbol(), ct.clone());
+        env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
     }
     for (p, pt) in lowered_terms {
         if type_aliases.contains(p) && !pt.layers.is_empty() {
             env.insert_transparent(
-                p.env_symbol(),
+                GlobalKey::slot(p.env_symbol()),
                 pt.contract.clone(),
                 elaborate_pending_layers(p, &pt.layers),
             );
         } else {
-            env.insert_opaque(p.env_symbol(), pt.contract.clone());
+            env.insert_opaque(GlobalKey::slot(p.env_symbol()), pt.contract.clone());
         }
     }
     let has_nominal_struct = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
@@ -756,23 +769,23 @@ fn build_synth_env(
     env
 }
 
-/// Minimal runtime builtin signatures (`:`-prefixed, structurally disjoint from user slots)
+/// Minimal runtime builtin signatures (`GlobalKey::Builtin`, structurally disjoint from user slots)
 /// matching `glam_eval::std_eval_env()` so `(:auto :array_get $arr $i)` / `(:auto :array_tabulate $n $f)` work seamlessly!
 pub(crate) fn builtin_synth_env() -> Env {
     let mut env = Env::new();
     let u64_ty = Term::u64_ty();
     let u32_ty = Term::u32_ty();
-    let dir_ty = Term::Global(":Dir".into());
-    env.insert_opaque(":Dir", Term::Type(0));
-    env.insert_opaque(":Blob", Term::Type(0));
-    env.insert_opaque(":Cursor", Term::Type(0));
+    let dir_ty = Term::builtin(BuiltinId::Dir);
+    env.insert_opaque(BuiltinId::Dir, Term::Type(0));
+    env.insert_opaque(BuiltinId::Blob, Term::Type(0));
+    env.insert_opaque(BuiltinId::Cursor, Term::Type(0));
     env.insert_opaque(
-        ":Obligation",
+        BuiltinId::Obligation,
         Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
     );
-    env.insert_opaque(":dir_empty", dir_ty.clone());
+    env.insert_opaque(BuiltinId::DirEmpty, dir_ty.clone());
     env.insert_opaque(
-        ":dir_insert_blob",
+        BuiltinId::DirInsertBlob,
         Term::arrow(
             Usage::Many,
             dir_ty.clone(),
@@ -784,7 +797,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         ),
     );
     env.insert_opaque(
-        ":dir_insert_lazy_blob",
+        BuiltinId::DirInsertLazyBlob,
         Term::arrow(
             Usage::Many,
             dir_ty.clone(),
@@ -796,7 +809,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         ),
     );
     env.insert_opaque(
-        ":dir_insert_dir",
+        BuiltinId::DirInsertDir,
         Term::arrow(
             Usage::Many,
             dir_ty.clone(),
@@ -809,7 +822,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> :Dir`
     env.insert_opaque(
-        ":dir_tabulate_lazy",
+        BuiltinId::DirTabulateLazy,
         Term::arrow(
             Usage::Many,
             u64_ty.clone(),
@@ -826,7 +839,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:array_tabulate : (0 T : Type 0) -> (n : U64) -> (U64 -> T) -> Array n T`
     env.insert_opaque(
-        ":array_tabulate",
+        BuiltinId::ArrayTabulate,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -843,7 +856,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
     env.insert_opaque(
-        ":array_get",
+        BuiltinId::ArrayGet,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -860,7 +873,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
     env.insert_opaque(
-        ":array_set",
+        BuiltinId::ArraySet,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -885,7 +898,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
     env.insert_opaque(
-        ":array_map",
+        BuiltinId::ArrayMap,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -910,7 +923,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
     env.insert_opaque(
-        ":array_reduce",
+        BuiltinId::ArrayReduce,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -939,7 +952,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
     env.insert_opaque(
-        ":array_scan",
+        BuiltinId::ArrayScan,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -972,7 +985,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
     env.insert_opaque(
-        ":array_u32_to_bytes_le",
+        BuiltinId::ArrayU32ToBytesLe,
         Term::pi(
             Usage::Zero,
             u64_ty.clone(),
@@ -985,7 +998,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
     env.insert_opaque(
-        ":for_range",
+        BuiltinId::ForRange,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -1010,7 +1023,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
     env.insert_opaque_linear_poly(
-        ":for_range_lin",
+        BuiltinId::ForRangeLin,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -1036,7 +1049,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
-        ":iterate_until",
+        BuiltinId::IterateUntil,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -1061,7 +1074,7 @@ pub(crate) fn builtin_synth_env() -> Env {
     );
     // `:par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
     env.insert_opaque(
-        ":par_pair",
+        BuiltinId::ParPair,
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -1112,7 +1125,7 @@ impl<'a> SynthCtx<'a> {
     fn fresh_meta(&mut self) -> (usize, Term) {
         let id = self.next_meta;
         self.next_meta += 1;
-        (id, Term::Global(format!("{META_PREFIX}{id}")))
+        (id, Term::slot(format!("{META_PREFIX}{id}")))
     }
 
     fn err(&self, reason: impl Into<String>) -> ObjError {
@@ -1129,7 +1142,7 @@ impl<'a> SynthCtx<'a> {
         expected: Option<&Term>,
     ) -> Result<Term, ObjError> {
         // Standalone `:_` hole guided by expected type (e.g. `(:refl ...)` or `(:flat-proof ...)`!)
-        if matches!(term, Term::Global(g) if g == "@infer") {
+        if matches!(term, Term::Global(GlobalKey::Slot(g)) if g == "@infer") {
             let Some(exp) = expected else {
                 return Err(self.err("standalone `:_` has no expected type"));
             };
@@ -1916,7 +1929,7 @@ impl<'a> SynthCtx<'a> {
         let mut meta_ids: Vec<(usize, Term)> = Vec::new();
         let mut pat_ta: Vec<Term> = Vec::with_capacity(eff_ta.len());
         for (i, ta) in eff_ta.iter().enumerate() {
-            if matches!(ta, Term::Global(g) if g == "@infer") {
+            if matches!(ta, Term::Global(GlobalKey::Slot(g)) if g == "@infer") {
                 let (id, m) = self.fresh_meta();
                 let pty = match info.params.get(i) {
                     Some((_, t)) => self.subst_params_bounded(t, &pat_ta[..i])?,
@@ -1983,13 +1996,13 @@ impl<'a> SynthCtx<'a> {
             return self.synth_ctor_no_data(locals, data_name, ctor_idx, type_args, fields);
         };
         let eff_ta: Vec<Term> = if type_args.is_empty() && !info.params.is_empty() {
-            vec![Term::Global("@infer".into()); info.params.len()]
+            vec![Term::slot("@infer"); info.params.len()]
         } else {
             type_args.to_vec()
         };
         let has_infer = eff_ta
             .iter()
-            .any(|t| matches!(t, Term::Global(g) if g == "@infer"));
+            .any(|t| matches!(t, Term::Global(GlobalKey::Slot(g)) if g == "@infer"));
         if !has_infer {
             self.synth_ctor_explicit(locals, data_name, ctor_idx, info, &eff_ta, fields)
         } else {
@@ -2059,7 +2072,7 @@ impl<'a> SynthCtx<'a> {
                     )));
                 }
                 let (_, dummy_meta) = self.fresh_meta();
-                eff_args.push(Term::Global("@infer".into()));
+                eff_args.push(Term::slot("@infer"));
                 probe_ty = self.subst_top_bounded(body_ty, &dummy_meta)?;
             } else {
                 eff_args.push(raw_args[exp_idx].clone());
@@ -2097,7 +2110,7 @@ impl<'a> SynthCtx<'a> {
                     )));
                 }
                 let (_, dummy_meta) = self.fresh_meta();
-                eff_args.push(Term::Global("@infer".into()));
+                eff_args.push(Term::slot("@infer"));
                 probe_ty = self.subst_top_bounded(body_ty, &dummy_meta)?;
             }
         }
@@ -2211,7 +2224,7 @@ impl<'a> SynthCtx<'a> {
 
         for arg in &eff_args {
             let (mult, param_ty, body_ty) = self.synth_app_next_pi(&cur_ty, &sols)?;
-            if matches!(arg, Term::Global(g) if g == "@infer") {
+            if matches!(arg, Term::Global(GlobalKey::Slot(g)) if g == "@infer") {
                 if mult != Usage::Zero {
                     return Err(
                         self.err("`:_` / `:auto` can only synthesize `0`-erased (`~`) parameters")
@@ -2267,7 +2280,7 @@ impl<'a> SynthCtx<'a> {
         }
         spine.reverse();
 
-        let is_auto = matches!(head, Term::Global(g) if g == "@auto");
+        let is_auto = matches!(head, Term::Global(GlobalKey::Slot(g)) if g == "@auto");
         let (real_head, raw_args): (&Term, &[&Term]) = if is_auto {
             if spine.is_empty() {
                 return Err(self.err("`:auto` requires a callee"));
@@ -2281,7 +2294,7 @@ impl<'a> SynthCtx<'a> {
         let has_infer = is_auto
             || raw_args
                 .iter()
-                .any(|a| matches!(a, Term::Global(g) if g == "@infer"));
+                .any(|a| matches!(a, Term::Global(GlobalKey::Slot(g)) if g == "@infer"));
         if !has_infer {
             self.synth_app_plain(locals, s_head, raw_args)
         } else {
@@ -2500,7 +2513,7 @@ impl<'a> SynthCtx<'a> {
 
 fn parse_meta(t: &Term) -> Option<usize> {
     match t {
-        Term::Global(s) => s.strip_prefix(META_PREFIX)?.parse().ok(),
+        Term::Global(GlobalKey::Slot(s)) => s.strip_prefix(META_PREFIX)?.parse().ok(),
         _ => None,
     }
 }
@@ -2765,9 +2778,10 @@ pub(crate) fn collect_term_globals(term: &Term, out: &mut BTreeSet<String>) {
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {
         match cur {
-            Term::Global(n) => {
+            Term::Global(GlobalKey::Slot(n)) => {
                 out.insert(n.clone());
             }
+            Term::Global(GlobalKey::Builtin(_) | GlobalKey::Layer { .. }) => {}
             Term::DataTy { name, args } => {
                 out.insert(name.clone());
                 for a in args {

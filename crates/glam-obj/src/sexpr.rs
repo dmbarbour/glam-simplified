@@ -17,10 +17,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use glam_hash::SpecHash;
-use glam_kernel::{ArithOp, CtorDecl, IntKind, PrimOp, ResourceMode, Term, Usage};
+use glam_kernel::{
+    ArithOp, BuiltinId, CtorDecl, GlobalKey, IntKind, PrimOp, ResourceMode, Term, Usage,
+};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
-use crate::resolve::{ResolvedObject, ResolvedSlot, is_builtin_global};
+use crate::resolve::{ResolvedObject, ResolvedSlot};
 use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta};
 
 /// Structured parse/elaboration error with line/column coordinates.
@@ -486,31 +488,54 @@ fn validate_decl_slot_path(raw: &str, allow_dot: bool) -> Result<SlotPath, Sexpr
     Ok(sp)
 }
 
-fn map_builtin_global(kw: &str) -> Option<&'static str> {
+fn map_builtin_global(kw: &str) -> Option<BuiltinId> {
     match kw {
-        "Dir" => Some(":Dir"),
-        "Blob" => Some(":Blob"),
-        "Cursor" => Some(":Cursor"),
-        "Obligation" => Some(":Obligation"),
-        "dir-empty" | "dir_empty" => Some(":dir_empty"),
-        "dir-insert-blob" | "dir_insert_blob" => Some(":dir_insert_blob"),
-        "dir-insert-dir" | "dir_insert_dir" => Some(":dir_insert_dir"),
-        "dir-insert-lazy-blob" | "dir_insert_lazy_blob" => Some(":dir_insert_lazy_blob"),
-        "dir-tabulate-lazy" | "dir_tabulate_lazy" => Some(":dir_tabulate_lazy"),
-        "array-tabulate" | "array_tabulate" => Some(":array_tabulate"),
-        "array-map" | "array_map" => Some(":array_map"),
-        "array-reduce" | "array_reduce" => Some(":array_reduce"),
-        "array-scan" | "array_scan" => Some(":array_scan"),
-        "array-u32-to-bytes-le" | "array_u32_to_bytes_le" => Some(":array_u32_to_bytes_le"),
-        "array-get" | "array_get" => Some(":array_get"),
-        "array-set" | "array_set" => Some(":array_set"),
-        "array-len" | "array_len" => Some(":array_len"),
-        "for-range" | "for_range" => Some(":for_range"),
-        "for-range-lin" | "for_range_lin" => Some(":for_range_lin"),
-        "iterate-until" | "iterate_until" => Some(":iterate_until"),
-        "par-pair" | "par_pair" => Some(":par_pair"),
-        "bytes-concat" | "bytes_concat" => Some(":bytes_concat"),
+        "Dir" => Some(BuiltinId::Dir),
+        "Blob" => Some(BuiltinId::Blob),
+        "Cursor" => Some(BuiltinId::Cursor),
+        "Obligation" => Some(BuiltinId::Obligation),
+        "dir-empty" | "dir_empty" => Some(BuiltinId::DirEmpty),
+        "dir-insert-blob" | "dir_insert_blob" => Some(BuiltinId::DirInsertBlob),
+        "dir-insert-dir" | "dir_insert_dir" => Some(BuiltinId::DirInsertDir),
+        "dir-insert-lazy-blob" | "dir_insert_lazy_blob" => Some(BuiltinId::DirInsertLazyBlob),
+        "dir-tabulate-lazy" | "dir_tabulate_lazy" => Some(BuiltinId::DirTabulateLazy),
+        "array-tabulate" | "array_tabulate" => Some(BuiltinId::ArrayTabulate),
+        "array-map" | "array_map" => Some(BuiltinId::ArrayMap),
+        "array-reduce" | "array_reduce" => Some(BuiltinId::ArrayReduce),
+        "array-scan" | "array_scan" => Some(BuiltinId::ArrayScan),
+        "array-u32-to-bytes-le" | "array_u32_to_bytes_le" => Some(BuiltinId::ArrayU32ToBytesLe),
+        "array-get" | "array_get" => Some(BuiltinId::ArrayGet),
+        "array-set" | "array_set" => Some(BuiltinId::ArraySet),
+        "for-range" | "for_range" => Some(BuiltinId::ForRange),
+        "for-range-lin" | "for_range_lin" => Some(BuiltinId::ForRangeLin),
+        "iterate-until" | "iterate_until" => Some(BuiltinId::IterateUntil),
+        "par-pair" | "par_pair" => Some(BuiltinId::ParPair),
         _ => None,
+    }
+}
+
+fn format_builtin_id(b: BuiltinId) -> &'static str {
+    match b {
+        BuiltinId::Dir => ":Dir",
+        BuiltinId::Blob => ":Blob",
+        BuiltinId::Cursor => ":Cursor",
+        BuiltinId::Obligation => ":Obligation",
+        BuiltinId::DirEmpty => ":dir_empty",
+        BuiltinId::DirInsertBlob => ":dir_insert_blob",
+        BuiltinId::DirInsertDir => ":dir_insert_dir",
+        BuiltinId::DirInsertLazyBlob => ":dir_insert_lazy_blob",
+        BuiltinId::DirTabulateLazy => ":dir_tabulate_lazy",
+        BuiltinId::ArrayTabulate => ":array_tabulate",
+        BuiltinId::ArrayMap => ":array_map",
+        BuiltinId::ArrayGet => ":array_get",
+        BuiltinId::ArraySet => ":array_set",
+        BuiltinId::ArrayReduce => ":array_reduce",
+        BuiltinId::ArrayScan => ":array_scan",
+        BuiltinId::ArrayU32ToBytesLe => ":array_u32_to_bytes_le",
+        BuiltinId::ForRange => ":for_range",
+        BuiltinId::ForRangeLin => ":for_range_lin",
+        BuiltinId::IterateUntil => ":iterate_until",
+        BuiltinId::ParPair => ":par_pair",
     }
 }
 
@@ -713,7 +738,7 @@ impl ElabCtx {
         // 2. Builtin keyword / core type / runtime builtin (`:name`)
         if let Some(kw) = a.strip_prefix(':') {
             match kw {
-                "_" => return Ok(Term::Global("@infer".into())),
+                "_" => return Ok(Term::slot("@infer")),
                 "Prop" => return Ok(Term::Prop),
                 "Unit" => return Ok(Term::UnitTy),
                 "Bool" => return Ok(Term::BoolTy),
@@ -731,7 +756,7 @@ impl ElabCtx {
                 "I64" => return Ok(Term::IntTy(IntKind::I64)),
                 _ => {
                     if let Some(builtin) = map_builtin_global(kw) {
-                        return Ok(Term::Global(builtin.to_string()));
+                        return Ok(Term::builtin(builtin));
                     }
                     return Err(SexprError::elab(format!("unknown builtin atom ':{kw}'")));
                 }
@@ -751,7 +776,7 @@ impl ElabCtx {
         } else {
             path.final_symbol(depth)
         };
-        Ok(Term::Global(sym))
+        Ok(Term::slot(sym))
     }
 
     fn elab_list(&mut self, items: &[Sexpr]) -> Result<Term, SexprError> {
@@ -812,8 +837,7 @@ impl ElabCtx {
                 let extra = added.saturating_sub(1);
                 self.ast_depth += extra;
                 let res = (|| {
-                    let mut acc =
-                        Term::app(Term::Global("@auto".into()), self.elab_term(&items[1])?);
+                    let mut acc = Term::app(Term::slot("@auto"), self.elab_term(&items[1])?);
                     for a in &items[2..] {
                         acc = Term::app(acc, self.elab_term(a)?);
                     }
@@ -832,7 +856,7 @@ impl ElabCtx {
                 } else {
                     path.final_symbol(depth)
                 };
-                Ok(Term::Global(sym))
+                Ok(Term::slot(sym))
             }
             "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => {
                 expect_len(head, items, 2)?;
@@ -1142,7 +1166,7 @@ impl ElabCtx {
                         )));
                     };
                     return Ok(Term::app(
-                        Term::Global(format!("@bundle-var:{t_sym}")),
+                        Term::slot(format!("@bundle-var:{t_sym}")),
                         Term::Var(idx),
                     ));
                 }
@@ -1153,7 +1177,7 @@ impl ElabCtx {
                     ));
                 }
                 let i_sym = i_path.final_symbol(i_depth);
-                Ok(Term::Global(format!("@bundle:{t_sym}|{i_sym}")))
+                Ok(Term::slot(format!("@bundle:{t_sym}|{i_sym}")))
             }
             "if" => {
                 expect_len(":if", items, 4)?;
@@ -1229,7 +1253,7 @@ impl ElabCtx {
                     fields.push((fname, fval));
                 }
                 Ok(Term::app(
-                    Term::Global(format!("@new:{}", spath.final_symbol(depth))),
+                    Term::slot(format!("@new:{}", spath.final_symbol(depth))),
                     Term::RecordVal(fields),
                 ))
             }
@@ -1262,7 +1286,7 @@ impl ElabCtx {
                 }
                 let schema_sym = spath.final_symbol(depth);
                 Ok(Term::app(
-                    Term::app(Term::Global(format!("@with:{schema_sym}")), scrut),
+                    Term::app(Term::slot(format!("@with:{schema_sym}")), scrut),
                     Term::RecordVal(updates),
                 ))
             }
@@ -1462,7 +1486,7 @@ impl ElabCtx {
                     entries.push((format!("arm:{cname}"), body));
                 }
                 Ok(Term::app(
-                    Term::Global(format!("@match:{}", dpath.final_symbol(depth))),
+                    Term::slot(format!("@match:{}", dpath.final_symbol(depth))),
                     Term::RecordVal(entries),
                 ))
             }
@@ -1926,7 +1950,7 @@ impl ElabCtx {
             return Ok((
                 mult,
                 name,
-                Term::Global(format!("@using:{}", tpath.final_symbol(depth))),
+                Term::slot(format!("@using:{}", tpath.final_symbol(depth))),
             ));
         }
         if parts.len() == 3 && matches!(&parts[1], Sexpr::Atom(a) if a == ":") {
@@ -2823,23 +2847,31 @@ fn build_print_env_and_data(
     for (p, slot) in &obj.slots {
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
-                env.insert_opaque(p.env_symbol(), contract.clone());
+                env.insert_opaque(GlobalKey::slot(p.env_symbol()), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
             } => {
                 if crate::infer::is_type_alias_contract(contract) {
                     let body = crate::resolve::elaborate_layers(p, layers);
-                    env.insert_transparent(p.env_symbol(), contract.clone(), body.clone());
+                    env.insert_transparent(
+                        GlobalKey::slot(p.env_symbol()),
+                        contract.clone(),
+                        body.clone(),
+                    );
                     // Register `@prior.<slot>` so cooperative override layers (`i > 0`) matching
                     // on `_slot` infer the exact scrutinee inductive type (`R8-S2-10`)!
                     if layers.len() > 1 {
-                        env.insert_transparent(p.prior_symbol(0), contract.clone(), body);
+                        env.insert_transparent(
+                            GlobalKey::slot(p.prior_symbol(0)),
+                            contract.clone(),
+                            body,
+                        );
                     }
                 } else {
-                    env.insert_opaque(p.env_symbol(), contract.clone());
+                    env.insert_opaque(GlobalKey::slot(p.env_symbol()), contract.clone());
                     if layers.len() > 1 {
-                        env.insert_opaque(p.prior_symbol(0), contract.clone());
+                        env.insert_opaque(GlobalKey::slot(p.prior_symbol(0)), contract.clone());
                     }
                 }
             }
@@ -3028,34 +3060,36 @@ fn fmt_term(
                 out.push_str(&format!("#{idx}"));
             }
         }
-        Term::Global(name) => {
-            if name == "@prior" {
-                let sp = SlotPath(Vec::new());
-                if prior_impl_deps.contains(&sp) {
-                    out.push_str("(:unfold _)");
+        Term::Global(key) => match key {
+            GlobalKey::Builtin(b) => out.push_str(format_builtin_id(*b)),
+            GlobalKey::Layer { idx, slot } => out.push_str(&format!("@layer.{idx}.{slot}")),
+            GlobalKey::Slot(name) => {
+                if name == "@prior" {
+                    let sp = SlotPath(Vec::new());
+                    if prior_impl_deps.contains(&sp) {
+                        out.push_str("(:unfold _)");
+                    } else {
+                        out.push('_');
+                    }
+                } else if let Some(rest) = name.strip_prefix("@prior.") {
+                    let sp = SlotPath::from_dotted(rest);
+                    if prior_impl_deps.contains(&sp) {
+                        out.push_str(&format!("(:unfold _{rest})"));
+                    } else {
+                        out.push_str(&format!("_{rest}"));
+                    }
                 } else {
-                    out.push('_');
-                }
-            } else if let Some(rest) = name.strip_prefix("@prior.") {
-                let sp = SlotPath::from_dotted(rest);
-                if prior_impl_deps.contains(&sp) {
-                    out.push_str(&format!("(:unfold _{rest})"));
-                } else {
-                    out.push_str(&format!("_{rest}"));
-                }
-            } else if is_builtin_global(name) {
-                out.push_str(name);
-            } else {
-                let sp = SlotPath::from_dotted(name);
-                let disp = format_schema_name(name, known_slots, known_data);
-                if impl_deps.contains(&sp) {
-                    out.push_str(&format!("(:unfold {disp})"));
-                } else {
-                    let _ = known_slots;
-                    out.push_str(&disp);
+                    let sp = SlotPath::from_dotted(name);
+                    let disp = format_schema_name(name, known_slots, known_data);
+                    if impl_deps.contains(&sp) {
+                        out.push_str(&format!("(:unfold {disp})"));
+                    } else {
+                        let _ = known_slots;
+                        out.push_str(&disp);
+                    }
                 }
             }
-        }
+        },
         Term::Pi {
             mult,
             param_ty,
@@ -3993,7 +4027,7 @@ fn fmt_match(
                     ty
                 })
                 .and_then(|ty| match ty {
-                    Term::DataTy { name, .. } | Term::Global(name) => {
+                    Term::DataTy { name, .. } | Term::Global(GlobalKey::Slot(name)) => {
                         let key = if name == "." {
                             known_data.own_schema.unwrap_or(".")
                         } else {
@@ -4520,7 +4554,11 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
                         }
                     }
                     let body = crate::resolve::elaborate_layers(&dp, layers);
-                    env.insert_transparent(dp.env_symbol(), contract.clone(), body);
+                    env.insert_transparent(
+                        GlobalKey::slot(dp.env_symbol()),
+                        contract.clone(),
+                        body,
+                    );
                 }
             }
             Some(env)

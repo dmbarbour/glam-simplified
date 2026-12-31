@@ -229,7 +229,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("abi.stack_align".into()),
+                            Term::slot("abi.stack_align"),
                             vec![ReadDep::interface(SlotPath::new(["abi", "stack_align"]))],
                         ),
                     },
@@ -273,7 +273,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("abi.stack_align".into()),
+                            Term::slot("abi.stack_align"),
                             vec![ReadDep::impl_dep(SlotPath::new(["abi", "stack_align"]))],
                         ),
                     },
@@ -310,7 +310,7 @@ mod tests {
                     ClauseKind::Introduce {
                         contract: Term::u64_ty(),
                         body: SlotBody::term(
-                            Term::Global("slot_a".into()),
+                            Term::slot("slot_a"),
                             vec![ReadDep::interface(SlotPath::single("slot_a"))],
                         ),
                     },
@@ -818,7 +818,7 @@ mod tests {
                 ClauseKind::Introduce {
                     contract: Term::u64_ty(),
                     body: SlotBody::term(
-                        Term::Global("base_val".into()),
+                        Term::slot("base_val"),
                         vec![ReadDep::interface(SlotPath::single("base_val"))],
                     ),
                 },
@@ -1227,7 +1227,7 @@ mod tests {
                 Term::prim(
                     PrimOp::StrConcat,
                     vec![
-                        Term::prim(PrimOp::StrFromU64, vec![Term::Global("x".into())]),
+                        Term::prim(PrimOp::StrFromU64, vec![Term::slot("x")]),
                         Term::StrVal(" 1))".into()),
                     ],
                 ),
@@ -1429,7 +1429,7 @@ mod tests {
                             ClauseKind::Introduce {
                                 contract: Term::u64_ty(),
                                 body: SlotBody::term(
-                                    Term::Global("a".into()),
+                                    Term::slot("a"),
                                     vec![ReadDep::interface(SlotPath::single("a"))],
                                 ),
                             },
@@ -1439,7 +1439,7 @@ mod tests {
                             ClauseKind::Introduce {
                                 contract: Term::u64_ty(),
                                 body: SlotBody::term(
-                                    Term::Global("b".into()),
+                                    Term::slot("b"),
                                     vec![ReadDep::interface(SlotPath::single("b"))],
                                 ),
                             },
@@ -1482,7 +1482,7 @@ mod tests {
                             body: SlotBody::term(
                                 Term::prim(
                                     PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
-                                    vec![Term::Global("b".into()), Term::u64_val(1)],
+                                    vec![Term::slot("b"), Term::u64_val(1)],
                                 ),
                                 vec![ReadDep::interface(SlotPath::single("b"))],
                             ),
@@ -5454,7 +5454,7 @@ mod tests {
             glam_kernel::Term::u64_ty(),
             glam_kernel::Term::proj(
                 glam_kernel::Term::app(
-                    glam_kernel::Term::Global("@new:Inner".into()),
+                    glam_kernel::Term::slot("@new:Inner"),
                     glam_kernel::Term::RecordVal(vec![("x".into(), glam_kernel::Term::u64_val(1))]),
                 ),
                 "x",
