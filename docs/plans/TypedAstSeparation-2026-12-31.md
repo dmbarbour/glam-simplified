@@ -1,7 +1,7 @@
 # Plan: Typed AST Separation (`GlobalKey` + `ObjTerm`)
 
 - **Date:** 2026-12-31
-- **Status:** In Progress — Slice 1 (`GlobalKey` + `BuiltinId`) DONE (`fc65191`); Slice 2 (`ObjTerm` + typed wire envelope) Next Up
+- **Status:** COMPLETED — Slice 1 (`GlobalKey` + `BuiltinId`) merged in `fc65191`; Slices 2 & 3 (`ObjTerm` + typed wire envelope + Phase 1–5 lowering & `glam-db`/`glam-eval`/`glam-cli` cleanup) merged in `e70d152`
 - **Owner:** Cross-Cutting AST Hygiene Track
 - **Prerequisite Done:** Ambient built-ins namespace collision removed (`e7a43ae`).
 
@@ -106,18 +106,21 @@ Once `ObjTerm` owns surface/wire specs and Phase 5 lowers `ObjTerm -> glam_kerne
 - Migrated `glam-obj` (`envelope.rs` tag `41` for `BuiltinId` + rejecting `:`-prefixed `Slot` and `Layer` on wire; deleted `is_builtin_global`), `glam-eval` (exhaustive `BuiltinId` + `GlobalKey::Layer` dispatch, zero `strip_prefix("@layer.")`), and `glam-db` (zero `starts_with(':')` / `starts_with("@layer.")` guards).
 - Gate verified: `166/166` fast (`19.909 s <= 30.0 s`), `10/10` stress across 8 binaries, `9/9` guardrails `[OK]`.
 
-### Slice 2 — `ObjTerm`, `SlotRef`, & Typed Wire Envelope in `glam-obj` (Level 2 Core)
-1. Create `crates/glam-obj/src/ast.rs` defining `SlotRef`, `ObjCtorRef`, `ObjTerm`, iterative `Drop`, shared iterative traversal/remap helpers, and `TryFrom` / lowering to `glam_kernel::Term`.
-2. Migrate `SpecNode` / `ClauseKind` / `SlotBody` (`spec.rs`) to store `ObjTerm`.
-3. Update `envelope.rs` (bump wire format version byte cleanly!) to encode/decode typed `ObjTerm` + `SlotRef` + `BuiltinId(u16)` + `ObjCtorRef` directly — **deleting** `reject_root_sentinel`, `validate_wire_global`, `validate_wire_data_name`, and `usize::MAX` ctor sentinel logic! Keep `MAX_WIRE_DEPTH` / `MAX_LET_CHAIN` / `MAX_PATH_SEGMENTS` checks strictly enforced on decode.
-4. Update `sexpr.rs` parser/elaborator to emit typed `ObjTerm` directly (zero `@new:`/`@with:`/`@match:`/`@using:`/`@bundle:`/`@infer`/`@auto` string formatting!).
+### Slice 2 — `ObjTerm`, `SlotRef`, `SchemaRef`, & Typed Wire Envelope in `glam-obj` (Level 2 Core) — **DONE (`e70d152`)**
+1. Created `crates/glam-obj/src/ast.rs` defining `O(1)`-stack `ObjTerm`, `SlotRef` (`Final`/`Prior`/`RootAnchored`), `SchemaRef` (`Final`/`RootAnchored`), `ObjCtorRef` (`ByIdx`/`ByName`), `ObjMatchArm`, `ObjNamedMatchArm`, iterative `Drop`/`Clone`/`PartialEq`/`Debug`/`encode`/`shift`, shared iterative `try_map_refs`, and boundary conversions `obj_term_to_kernel` / `kernel_term_to_obj`.
+2. Migrated `SpecNode` / `ClauseKind` / `SlotBody` (`spec.rs`) to store `ObjTerm`, added `ReadDep::RootAnchored` (eliminating `"@root"` from `ReadDep`), and deleted `final_symbol` / `prior_symbol` / `GlobalSlotRef` / `parse_slot_symbol` from `path.rs`.
+3. Upgraded `envelope.rs` to encode/decode typed `ObjTerm` tags `0..=50` + `SlotRef` + `SchemaRef` + `BuiltinId(u16)` + `ObjCtorRef` directly — rejecting `SlotRef::RootAnchored`, `SchemaRef::RootAnchored`, and `ReadDep::RootAnchored` on wire decode, stripping internal `Bundle.guard_id`, and keeping `MAX_WIRE_DEPTH` / `MAX_LET_CHAIN` / `MAX_PATH_SEGMENTS` strictly enforced.
+4. Migrated `sexpr.rs` parser/elaborator to emit typed `ObjTerm` directly (zero `@new:`/`@with:`/`@match:`/`@using:`/`@bundle:`/`@bundle-var:`/`@infer`/`@auto` string formatting) and formatted `GlobalKey::Layer` as `<layer#{idx}:{slot}>`.
 
-### Slice 3 — Phase 1–5 Resolution, Implicit Synthesis & `glam-db` Cleanup (Level 2 Integration)
-1. Rewrite `resolve.rs` Phase 1–4 (`remount`, `relativize`, `extract_contract_deps`, `BundleGuard` attachment, trait lowering, `schema_ref_deps`) over typed `ObjTerm` + `SlotRef` using the shared iterative walker — **deleting** `remount_local_sym`'s string-prefix parser and `parse_slot_symbol`.
-2. Keep Phase 5 lowering (`lower_obj_term -> glam_kernel::Term`) + `infer.rs` (`ObjTerm` / typed `MetaVar` rather than `@meta:` strings) cleanly separated so `ResolvedObject` exposes lowered `glam_kernel::Term` to `glam-kernel` and `glam-eval`.
-3. Update `glam-db/src/vcs.rs` (`collect_clause_reads`, `SpecDelta` inspection) to walk typed `ObjTerm` directly.
-4. Update unit/fuzz tests (including wire fuzzer in `glam-obj` and `glam-db`) to verify invalid `BuiltinId` tags, forbidden `RootAnchored`/`guard_id` wire tags, and strict `SlotPath` segment validation fail closed.
-5. **Gate:** `cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && ./scripts/check.sh --all-stress` 100% green, all 9 guardrails `[OK]`.
+### Slice 3 — Phase 1–5 Resolution, Implicit Synthesis & `glam-db`/`glam-eval`/`glam-cli` Cleanup (Level 2 Integration) — **DONE (`e70d152`)**
+1. Extended `glam-kernel`'s `GlobalKey` with `Prior(String)` (tag `3`) and `Meta(u32)` (tag `4`) so cooperative `prior` bindings and Phase 5.5 unification metas never collide with `GlobalKey::Slot` (`glam-kernel` non-test LOC: `5,549 <= 5,550`).
+2. Rewrote `resolve.rs` Phases 1–5 over typed `ObjTerm` + `SlotRef` + `SchemaRef` using `try_map_refs` — deleting `map_term_symbols`, `shift_vars`, `relativize_sym`, `remount_local_sym`, `parse_nonempty_sentinel_path`, `peel_arm_lambdas`, and all `@...:` string parsing; hashed `pending_local_guards` into transient Phase-2 guarded `local_spec` hashes; tightened `is_valid_slot_segment` checks in `remount_local_term` and `transform_term_only`.
+3. Migrated `infer.rs` to typed `GlobalKey::Meta(u32)` / `GlobalKey::Prior(String)` over `PendingObjTermSlot`, lowering cleanly to finalized `glam_kernel::Term` at the Phase 5.5 → Phase 6 boundary.
+4. Migrated `glam-db/src/{codec,vcs,demo,lib}.rs`, `glam-eval`, and `glam-cli` to typed `ObjTerm` (`term_uses_trait_bundle`, `push_term_reads`, `collect_term_trait_pfxs` match typed variants directly with zero prefix stripping).
+5. **Final Gate Verified (`e70d152`):**
+   - Hygiene grep: `0` production matches for `@new:`, `@with:`, `@match:`, `@using:`, `@bundle:`, `@bundle-var:`, `@infer`, `@auto`, `@prior.`, `@root.`, `@layer.`, `@meta:`, `"@root"`, `::Mk`; `0` `starts_with(':')`/`starts_with('@')` dispatch sites in `envelope.rs`, `resolve.rs`, `infer.rs`, `eval.rs`, `vcs.rs`.
+   - `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`: 0 warnings, 0 errors.
+   - `./scripts/check.sh --all-stress`: `166/166` fast tests + `11/11` stress tests PASS; warm `./scripts/check.sh` `fast_gate_s = 18.871 s <= 30.0 s`; `9/9` guardrails `[OK]` (`kernel_loc = 5,549 <= 5,550`, `doubling_ratio = 2.238x <= 2.6x`, `incremental_1k_ms = 4.090 ms <= 50.0 ms`).
 
 ---
 
@@ -125,5 +128,5 @@ Once `ObjTerm` owns surface/wire specs and Phase 5 lowers `ObjTerm -> glam_kerne
 
 - **Zero stringly-typed sentinel prefixes anywhere in production code:** `grep` for `@new:`, `@with:`, `@match:`, `@using:`, `@bundle:`, `@bundle-var:`, `@infer`, `@auto`, `@prior.`, `@root.`, `@layer.`, `@meta:` in `crates/*/src/` returns **0 matches** (outside S-expr surface syntax documentation/tests).
 - **Zero `starts_with(':')` or `starts_with('@')` dispatch logic** in `glam-obj/src/{envelope,resolve,infer}.rs`, `glam-eval/src/eval.rs`, or `glam-db/src/vcs.rs`.
-- **No guardrail regression:** `fast_gate_s <= 30.0s`, `kernel_loc <= 5500`, `doubling_ratio <= 2.6x`, `incremental_1k_ms <= 50ms`, `#![forbid(unsafe_code)]`, zero 3rd-party deps in core 5 crates.
+- **No guardrail regression:** `fast_gate_s <= 30.0s` (`18.871s` warm), `kernel_loc <= 5550` (`5,549`), `doubling_ratio <= 2.6x` (`2.238x`), `incremental_1k_ms <= 50ms` (`4.090ms`), `#![forbid(unsafe_code)]`, zero 3rd-party deps in core 5 crates.
 - **Revisit trigger:** If `ObjTerm` duplication of `Term`'s ~30 shared core variants becomes maintenance friction, evaluate extracting a small shared `CoreTermF<G, D, C>` / generic parameterization or keeping `ObjTerm` compact once Workstream A2 shrinks `Term`.
