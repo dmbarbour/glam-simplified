@@ -2542,4 +2542,144 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r7_s4_hoare_emit_ret_reachability_and_x0() {
+        use crate::hoare::reg;
+        use glam_eval::LabelId;
+        use std::collections::BTreeMap;
+
+        let solver = BuiltInSymbolicSolver;
+
+        // ------------------------------------------------------------------
+        // R7-S4-01a: Dead epilogue after `emit_ret()` MUST NOT mutate `SymState`
+        // or silently discharge postcondition VCs!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![Pred::aligned(
+                SymExpr::InitReg(reg::SP),
+                16,
+            )]));
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_li(reg::S0, 999);
+            b.emit_li(reg::A0, 0);
+            b.emit_ret();
+            // Dead unreachable code after `ret`!
+            b.emit_ld(reg::S0, reg::SP, 0);
+            b.emit_addi(reg::SP, reg::SP, 16);
+            b.emit_li(reg::A0, 42);
+            b.add_vc(
+                "post_sp",
+                Pred::eq(b.state().reg(reg::SP), SymExpr::InitReg(reg::SP)),
+            );
+            b.add_vc(
+                "post_s0",
+                Pred::eq(b.state().reg(reg::S0), SymExpr::InitReg(reg::S0)),
+            );
+            b.add_vc(
+                "post_a0",
+                Pred::eq(b.state().reg(reg::A0), SymExpr::Const(42)),
+            );
+            let frag = b.finish();
+            assert_eq!(
+                frag.post_state.reg(reg::A0),
+                SymExpr::Const(0),
+                "R7-S4-01a: dead instructions after emit_ret must not update post_state"
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R7-S4-01a: dead epilogue + add_vc after emit_ret MUST fail verification"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S4-01b: `concat_verified(pro_ending_in_ret, body)` MUST fail!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut pro = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            pro.emit_li(reg::A0, 0);
+            pro.emit_ret();
+            let pro_frag = pro.finish();
+
+            let mut body_entry = SymState::entry(vec![]);
+            body_entry.regs[reg::A0 as usize] = SymExpr::Const(0);
+            let mut body = VerifiedFragBuilder::new(body_entry);
+            body.emit_li(reg::A0, 42);
+            body.add_vc(
+                "post_a0",
+                Pred::eq(body.state().reg(reg::A0), SymExpr::Const(42)),
+            );
+            body.emit_ret();
+            let spliced = concat_verified(pro_frag, body.finish(), &BTreeMap::new());
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R7-S4-01b: concat_verified must reject non-fallthrough pro ending in emit_ret"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S4-01c: Valid multi-exit function with early `emit_ret()` followed by
+        // `define_label(def_zero)` MUST succeed without spurious fallthrough VCs!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let mut zero_regs = BTreeMap::new();
+            zero_regs.insert(reg::A0, SymExpr::Const(0));
+            let (ref_zero, def_zero) = split_typed_label_with_contract(
+                LabelId::new(701, 1),
+                LabelContract {
+                    expected_regs: zero_regs,
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![],
+                },
+            );
+            let mut b = VerifiedFragBuilder::new(SymState::entry(vec![]));
+            b.emit_relax_beqz(reg::A0, &ref_zero);
+            b.emit_addi(reg::A0, reg::A0, 1);
+            b.add_vc(
+                "post_nonzero",
+                Pred::eq(
+                    b.state().reg(reg::A0),
+                    SymExpr::bv_add(SymExpr::InitReg(reg::A0), SymExpr::Const(1)),
+                ),
+            );
+            b.emit_ret();
+            b.define_label(def_zero);
+            b.emit_li(reg::A0, 0);
+            b.add_vc(
+                "post_zero",
+                Pred::eq(b.state().reg(reg::A0), SymExpr::Const(0)),
+            );
+            b.emit_ret();
+            let frag = b.finish();
+            verify_vc_set(&solver, &mut cache, &frag.vcs)
+                .expect("R7-S4-01c: valid early-ret followed by define_label must verify cleanly");
+        }
+
+        // ------------------------------------------------------------------
+        // R7-S4-02: `concat_verified` with mutated `body.post_state.regs[0] != 0`
+        // MUST emit `hoare_splice_x0_must_be_zero` and fail!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let pro = VerifiedFragBuilder::new(SymState::entry(vec![])).finish();
+            let mut body = VerifiedFragBuilder::new(SymState::entry(vec![])).finish();
+            body.post_state.regs[0] = SymExpr::Const(1);
+            let spliced = concat_verified(pro, body, &BTreeMap::new());
+            assert!(
+                spliced
+                    .vcs
+                    .iter()
+                    .any(|(_, vc)| vc.name == "hoare_splice_x0_must_be_zero"),
+                "R7-S4-02: concat_verified must check body.post_state.regs[0] == 0"
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R7-S4-02: mutated body.post_state.regs[0] must fail verification"
+            );
+        }
+    }
 }
