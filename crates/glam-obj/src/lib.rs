@@ -8058,4 +8058,794 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r12_s2_wire_sentinels_lattice_local_spec_oom_and_modes() {
+        use std::collections::BTreeMap;
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse tx failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+        // ------------------------------------------------------------------
+        // R12-S2-01 (CRITICAL): Empty-string wire sentinels (`@using:`,
+        // `@bundle:|`, `@match:`, `@new:`, `@with:`, `DataTy("")`, `Ctor("::Mk")`)
+        // MUST be rejected at wire decode AND fail closed in Phase 1/2/5 so
+        // they can NEVER bypass `EdgeMap.refs()` `:forbid` firewalls or mounts!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let untrusted = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("steal"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(
+                        Term::app(
+                            Term::lam(
+                                Usage::Many,
+                                Term::Global("@using:".into()),
+                                Term::proj(Term::Var(0), "secret"),
+                            ),
+                            Term::Global("@bundle:|".into()),
+                        ),
+                        vec![],
+                    ),
+                },
+            ));
+            // (a) Canonical wire envelope decoder MUST reject empty-target sentinels!
+            let bad_env = untrusted.to_envelope(glam_hash::HashAlg::Blake3_256);
+            assert!(
+                SpecNode::from_envelope(&bad_env).is_err(),
+                "R12-S2-01a: unpack_spec_envelope MUST reject @using: and @bundle:|"
+            );
+            for bad_term in [
+                Term::Global("@match:".into()),
+                Term::Global("@new:".into()),
+                Term::Global("@with:".into()),
+                Term::DataTy {
+                    name: "".into(),
+                    args: vec![],
+                },
+                Term::Ctor {
+                    data_name: "::Mk".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![],
+                },
+            ] {
+                let n = SpecNode::new().with_clause(SlotClause::new(
+                    SlotPath::single("x"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(bad_term.clone(), vec![]),
+                    },
+                ));
+                assert!(
+                    SpecNode::from_envelope(&n.to_envelope(glam_hash::HashAlg::Blake3_256))
+                        .is_err(),
+                    "R12-S2-01a: wire decoder MUST reject empty sentinel {bad_term:?}"
+                );
+            }
+            // (b) Defense-in-depth: even in-memory programmatic `SpecNode` behind a
+            // default-deny `[] -> None` firewall MUST fail closed in `resolve_object`!
+            let untrusted_sh = store.insert(untrusted);
+            let host = SpecNode::new()
+                .with_parent(ParentEdge::split_mapped(
+                    untrusted_sh,
+                    PathMap::mount(["Sandbox"]),
+                    PathMap::identity().forbid_prefix(Vec::<String>::new()),
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("secret"),
+                    ClauseKind::Introduce {
+                        contract: Term::u64_ty(),
+                        body: SlotBody::term(Term::u64_val(1337), vec![]),
+                    },
+                ));
+            let host_sh = store.insert(host);
+            assert!(
+                resolve_object(&mut store, host_sh).is_err(),
+                "R12-S2-01b: programmatic empty sentinel MUST fail closed behind [] -> None firewall"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S2-02 (HIGH): Conflict-lattice C3 order-independence across
+        // (2a-i) stale `pending_contract_mismatch`,
+        // (2a-ii) `Default(Some)` after `Remove` vs sibling `Abstract`,
+        // (2b) `Remove -> Default(Some) -> Override(prior)` vs sibling `Override(prior)`.
+        // ------------------------------------------------------------------
+        {
+            // (2a-i) Stale `pending_contract_mismatch` after `Remove -> Introduce(Bool)` vs `Abstract(Bool)`
+            let mut store = SpecStore::new();
+            let a = insert_tx(&mut store, "(:tx (:abstract x : :U64))");
+            let a_rem = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(a))
+                    .with_clause(SlotClause::new(SlotPath::single("x"), ClauseKind::Remove)),
+            );
+            let a_re = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(a_rem))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Introduce {
+                            contract: Term::BoolTy,
+                            body: SlotBody::term(Term::BoolVal(true), vec![]),
+                        },
+                    )),
+            );
+            let b = insert_tx(&mut store, "(:tx (:abstract x : :Bool))");
+            let r1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(a_re.clone()))
+                    .with_parent(ParentEdge::static_parent(b.clone())),
+            );
+            let r2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(b))
+                    .with_parent(ParentEdge::static_parent(a_re)),
+            );
+            let res1 = resolve_object(&mut store, r1);
+            let res2 = resolve_object(&mut store, r2);
+            assert!(
+                res1.is_ok() && res2.is_ok(),
+                "R12-S2-02a-i: both C3 orders must succeed cleanly (r1={res1:?}, r2={res2:?})"
+            );
+
+            // (2a-ii) `Remove -> Default(Some(Bool)) -> Override(None, false)` vs `Abstract(U64)`
+            let base = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let b1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base.clone()))
+                    .with_clause(SlotClause::new(SlotPath::single("x"), ClauseKind::Remove)),
+            );
+            let b1_def = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(b1))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Default {
+                            contract: Some(Term::BoolTy),
+                            body: SlotBody::term(Term::BoolVal(true), vec![]),
+                        },
+                    )),
+            );
+            let b1_ov = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(b1_def))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(Term::BoolVal(false), vec![]),
+                            uses_prior: false,
+                        },
+                    )),
+            );
+            let b2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Abstract {
+                            contract: Term::u64_ty(),
+                            deps: vec![],
+                        },
+                    )),
+            );
+            let d1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(b1_ov.clone()))
+                    .with_parent(ParentEdge::static_parent(b2.clone())),
+            );
+            let d2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(b2))
+                    .with_parent(ParentEdge::static_parent(b1_ov)),
+            );
+            let dr1 = resolve_object(&mut store, d1);
+            let dr2 = resolve_object(&mut store, d2);
+            assert!(
+                matches!(dr1, Err(ObjError::OverrideContractMismatch { .. }))
+                    && matches!(dr2, Err(ObjError::OverrideContractMismatch { .. })),
+                "R12-S2-02a-ii: both C3 orders must fail OverrideContractMismatch (dr1={dr1:?}, dr2={dr2:?})"
+            );
+
+            // (2b) `Remove -> Default(Some(U64), 2) -> Override(prior, _x+10)` vs sibling `Override(prior, _x+20)`
+            let base2 = insert_tx(&mut store, "(:tx (:introduce x : :U64 = 1))");
+            let c1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base2.clone()))
+                    .with_clause(SlotClause::new(SlotPath::single("x"), ClauseKind::Remove)),
+            );
+            let c1_def = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(c1))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Default {
+                            contract: Some(Term::u64_ty()),
+                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                        },
+                    )),
+            );
+            let add10 = Term::prim(
+                glam_kernel::PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
+                vec![Term::Global("@prior.x".into()), Term::u64_val(10)],
+            );
+            let add20 = Term::prim(
+                glam_kernel::PrimOp::IntAddWrap(glam_kernel::IntKind::U64),
+                vec![Term::Global("@prior.x".into()), Term::u64_val(20)],
+            );
+            let c1_ov = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(c1_def))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(
+                                add10,
+                                vec![ReadDep::PriorInterface {
+                                    depth: 0,
+                                    path: SlotPath::single("x"),
+                                }],
+                            ),
+                            uses_prior: true,
+                        },
+                    )),
+            );
+            let c2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base2))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Override {
+                            contract: None,
+                            body: SlotBody::term(
+                                add20,
+                                vec![ReadDep::PriorInterface {
+                                    depth: 0,
+                                    path: SlotPath::single("x"),
+                                }],
+                            ),
+                            uses_prior: true,
+                        },
+                    )),
+            );
+            let e1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(c1_ov.clone()))
+                    .with_parent(ParentEdge::static_parent(c2.clone())),
+            );
+            let e2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(c2))
+                    .with_parent(ParentEdge::static_parent(c1_ov)),
+            );
+            let er1 = resolve_object(&mut store, e1);
+            let er2 = resolve_object(&mut store, e2);
+            assert!(
+                matches!(er1, Err(ObjError::DiamondConflict { .. }))
+                    && matches!(er2, Err(ObjError::DiamondConflict { .. })),
+                "R12-S2-02b: both C3 orders must reject dropped cooperative override with DiamondConflict (er1={er1:?}, er2={er2:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S2-03 (HIGH): Phase-2 `local_spec` must preserve nested
+        // `remove_parents`/`replace_parents` AND not dump superseded pre-`Replace`
+        // diamond clauses when an incomparable `Abstract` sibling exists!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            // (3a) Nested `remove_parents` on `A.Child` must propagate to `B` inheriting `A`:
+            let p1 = insert_tx(&mut store, "(:tx (:introduce v : :U64 = 1))");
+            let p2 = insert_tx(&mut store, "(:tx (:introduce v : :U64 = 2))");
+            let outer = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("Child"),
+                ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::static_parent(p1.clone())],
+                    ..SpecDelta::default()
+                }),
+            )));
+            let host = store.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("A"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::static_parent(outer)],
+                            clauses: vec![SlotClause::new(
+                                SlotPath::single("Child"),
+                                ClauseKind::Extend(SpecDelta {
+                                    remove_parents: vec![p1],
+                                    add_parents: vec![ParentEdge::static_parent(p2)],
+                                    ..SpecDelta::default()
+                                }),
+                            )],
+                            ..SpecDelta::default()
+                        }),
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("B"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::late_bound_at(1, SlotPath::single("A"))],
+                            ..SpecDelta::default()
+                        }),
+                    )),
+            );
+            let obj = resolve_object(&mut store, host)
+                .expect("R12-S2-03a: B inheriting A must NOT resurrect removed nested parent @P1");
+            assert!(
+                obj.slots.contains_key(&SlotPath::new(["B", "Child", "v"])),
+                "R12-S2-03a: B.Child.v must resolve cleanly to @P2's v"
+            );
+
+            // (3b) Resolved diamond (`Left` + `Right` -> `Mid: Replace`) alongside incomparable `Side: Abstract`:
+            let left = insert_tx(&mut store, "(:tx (:extend A (:introduce x : :U64 = 1)))");
+            let right = insert_tx(&mut store, "(:tx (:extend A (:introduce x : :U64 = 2)))");
+            let mid = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(left))
+                    .with_parent(ParentEdge::static_parent(right))
+                    .with_clause(SlotClause::new(
+                        SlotPath::new(["A", "x"]),
+                        ClauseKind::Replace {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(3), vec![]),
+                        },
+                    )),
+            );
+            let side = insert_tx(&mut store, "(:tx (:extend A (:abstract x : :U64)))");
+            let host_b = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(mid))
+                    .with_parent(ParentEdge::static_parent(side))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("B"),
+                        ClauseKind::Extend(SpecDelta {
+                            add_parents: vec![ParentEdge::late_bound_at(1, SlotPath::single("A"))],
+                            ..SpecDelta::default()
+                        }),
+                    )),
+            );
+            let obj_b = resolve_object(&mut store, host_b)
+                .expect("R12-S2-03b: B inheriting A must NOT fail AmbiguousIntroduction from superseded diamond clauses");
+            assert!(obj_b.slots.contains_key(&SlotPath::new(["B", "x"])));
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S2-04 (HIGH): Phase-2 `collect_mapped_ancestors` MUST enforce
+        // `MAX_C3_TOTAL_RULES` before OOMing on a long chain + large `PathMap`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cur = insert_tx(&mut store, "(:tx (:introduce k : :U64 = 1))");
+            for i in 0..400usize {
+                cur = store.insert(
+                    SpecNode::new()
+                        .with_parent(ParentEdge::static_parent(cur))
+                        .with_clause(SlotClause::new(
+                            SlotPath::single(format!("s{i}")),
+                            ClauseKind::Introduce {
+                                contract: Term::u64_ty(),
+                                body: SlotBody::term(Term::u64_val(i as u64), vec![]),
+                            },
+                        )),
+                );
+            }
+            // One valid 1,024-rule PathMap on top of the 400-spec chain -> 400 * 1024 = 409,600 > 262,144!
+            let mut rules = BTreeMap::new();
+            for i in 0..1024usize {
+                rules.insert(vec![format!("a{i}")], Some(vec![format!("b{i}")]));
+            }
+            let big_pm = PathMap::from_rules(rules).unwrap();
+            let top = store.insert(
+                SpecNode::new().with_parent(ParentEdge::mapped(cur, EdgeMap::unified(big_pm))),
+            );
+            let host = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("A"),
+                ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::static_parent(top)],
+                    ..SpecDelta::default()
+                }),
+            )));
+            let res = resolve_object(&mut store, host);
+            assert!(
+                matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
+                "R12-S2-04: Phase-2 collect_mapped_ancestors must enforce MAX_C3_TOTAL_RULES (got {res:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S2-05 (HIGH): Bounded `subst_params` in `verify_match_opacity`
+        // & `fmt_match`, weighted `StrVal`/`BytesVal`, & metered trait cloning!
+        // ------------------------------------------------------------------
+        {
+            // (5a) 3-level nested exponential Record expansion in `Match` (`D2 -> D1 -> D0`):
+            let mut store = SpecStore::new();
+            let mk_rec_fields = |prefix: &str, count: usize| -> Vec<(String, Term)> {
+                (0..count)
+                    .map(|i| (format!("{prefix}{i}"), Term::Var(0)))
+                    .collect()
+            };
+            let d0 = SpecNode::new()
+                .with_clause(SlotClause::new(
+                    SlotPath::single("Secret"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::DataSchema {
+                            params: vec![],
+                            is_opaque: true,
+                            mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                            deps: vec![],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["Secret", "S"]),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::CtorField {
+                            fields: vec![(Usage::Many, Term::u64_ty())],
+                            deps: vec![],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("D0"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::DataSchema {
+                            params: vec![(Usage::Zero, Term::Type(0))],
+                            is_opaque: false,
+                            mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                            deps: vec![],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["D0", "Mk"]),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::CtorField {
+                            fields: vec![(Usage::Many, Term::RecordTy(mk_rec_fields("c", 10)))],
+                            deps: vec![],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("D1"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::DataSchema {
+                            params: vec![(Usage::Zero, Term::Type(0))],
+                            is_opaque: false,
+                            mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                            deps: vec![],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["D1", "Mk"]),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::CtorField {
+                            fields: vec![(
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: "D0".into(),
+                                    args: vec![Term::RecordTy(mk_rec_fields("b", 10))],
+                                },
+                            )],
+                            deps: vec![ReadDep::Interface {
+                                depth: 0,
+                                path: SlotPath::single("D0"),
+                            }],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("D2"),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::DataSchema {
+                            params: vec![(Usage::Zero, Term::Type(0))],
+                            is_opaque: false,
+                            mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                            deps: vec![],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::new(["D2", "Mk"]),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::CtorField {
+                            fields: vec![(
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: "D1".into(),
+                                    args: vec![Term::RecordTy(mk_rec_fields("a", 10))],
+                                },
+                            )],
+                            deps: vec![ReadDep::Interface {
+                                depth: 0,
+                                path: SlotPath::single("D1"),
+                            }],
+                        },
+                    },
+                ))
+                .with_clause(SlotClause::new(
+                    SlotPath::single("bomb"),
+                    ClauseKind::Introduce {
+                        contract: Term::arrow(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "D2".into(),
+                                args: vec![Term::RecordTy(
+                                    (0..100)
+                                        .map(|i| (format!("u{i}"), Term::u64_ty()))
+                                        .collect(),
+                                )],
+                            },
+                            Term::u64_ty(),
+                        ),
+                        body: SlotBody::term(
+                            Term::lam(
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: "D2".into(),
+                                    args: vec![Term::RecordTy(
+                                        (0..100)
+                                            .map(|i| (format!("u{i}"), Term::u64_ty()))
+                                            .collect(),
+                                    )],
+                                },
+                                Term::Match {
+                                    scrutinee: Term::Var(0).into(),
+                                    ret_ty: Term::u64_ty().into(),
+                                    arms: vec![glam_kernel::MatchArm {
+                                        ctor_idx: 0,
+                                        field_count: 1,
+                                        body: Term::Match {
+                                            scrutinee: Term::Var(0).into(),
+                                            ret_ty: Term::u64_ty().into(),
+                                            arms: vec![glam_kernel::MatchArm {
+                                                ctor_idx: 0,
+                                                field_count: 1,
+                                                body: Term::Match {
+                                                    scrutinee: Term::Var(0).into(),
+                                                    ret_ty: Term::u64_ty().into(),
+                                                    arms: vec![glam_kernel::MatchArm {
+                                                        ctor_idx: 0,
+                                                        field_count: 1,
+                                                        body: Term::u64_val(0),
+                                                    }],
+                                                },
+                                            }],
+                                        },
+                                    }],
+                                },
+                            ),
+                            vec![
+                                ReadDep::Interface {
+                                    depth: 0,
+                                    path: SlotPath::single("D2"),
+                                },
+                                ReadDep::Interface {
+                                    depth: 0,
+                                    path: SlotPath::single("D1"),
+                                },
+                                ReadDep::Interface {
+                                    depth: 0,
+                                    path: SlotPath::single("D0"),
+                                },
+                            ],
+                        ),
+                    },
+                ));
+            let bomb_sh = store.insert(d0);
+            let t0 = std::time::Instant::now();
+            let bomb_res = check_object(
+                &mut store,
+                &mut CheckCache::new(),
+                &Env::new(),
+                bomb_sh.clone(),
+            );
+            assert!(
+                matches!(
+                    bomb_res,
+                    Err(ObjError::KernelCheckFailed {
+                        ref slot,
+                        err: glam_kernel::KernelError::ReductionFuelExhausted
+                    }) if *slot == SlotPath::single("bomb")
+                ) && t0.elapsed().as_millis() < 2_000,
+                "R12-S2-05a: exponential subst_params in verify_match_opacity must hit budget on 'bomb' rapidly (took {:?}, res={bomb_res:?})",
+                t0.elapsed()
+            );
+            // `print_resolved_object` on the resolved bomb must also finish rapidly without OOM!
+            let resolved_bomb = resolve_object(&mut store, bomb_sh).unwrap();
+            let t1 = std::time::Instant::now();
+            let _ = crate::sexpr::print_resolved_object(&resolved_bomb);
+            assert!(
+                t1.elapsed().as_millis() < 2_000,
+                "R12-S2-05a: fmt_match must bound subst_params without OOM (took {:?})",
+                t1.elapsed()
+            );
+
+            // (5b) Repeated trait-using contract amplification with large `StrVal` payload
+            // must be bounded by byte-weighted `term_node_weight` + cumulative trait budget!
+            let big_str = "A".repeat(16_384);
+            let mut tr_clauses = String::from("(:tx (:extend BigTr ");
+            for i in 0..8 {
+                tr_clauses.push_str(&format!(
+                    "(:abstract m{i} : (:Eq :Str \"{big_str}\" \"{big_str}\")) "
+                ));
+            }
+            tr_clauses.push(')');
+            // Reference `BigTr` via `:using` 128 times so unweighted cloning would allocate ~32 MiB!
+            for j in 0..128 {
+                tr_clauses.push_str(&format!(
+                    "(:introduce f{j} : (:pi ((:using $t : BigTr)) :U64) = (:lam ((:using $t : BigTr)) 0)) "
+                ));
+            }
+            tr_clauses.push(')');
+            let tr_sh = insert_tx(&mut store, &tr_clauses);
+            let t2 = std::time::Instant::now();
+            let tr_res = resolve_object(&mut store, tr_sh);
+            assert!(
+                matches!(tr_res, Err(ObjError::ResourceLimitExceeded(_)))
+                    && t2.elapsed().as_millis() < 2_000,
+                "R12-S2-05b: byte-weighted trait-bundle expansion must hit ResourceLimitExceeded rapidly (took {:?}, res={:?})",
+                t2.elapsed(),
+                tr_res.as_ref().err()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S2-06 (MEDIUM): `SlotLayer.prior_mult` & `TraitMember.usage`
+        // must match `glam_kernel::type_resource_mode` on parameterized aliases
+        // AND erased-witness substructural containers (`(:sigma (~t : Tok) :U64)`)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            // (6a) Parameterized linear alias `(BoxTok 1)`: `elaborate_term` must pass `glam_kernel::check`!
+            let sh_a = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :linear Tok (v : :U64))
+                  (:alias (BoxTok ($n : :U64)) = Tok)
+                  (:introduce x : (BoxTok 1) = (:new Tok (v 1)))
+                  (:override x = _x))"#,
+            );
+            let rep_a = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh_a)
+                .expect("R12-S2-06a: check_object must succeed");
+            let slot_x = rep_a.resolved.slots.get(&SlotPath::single("x")).unwrap();
+            let elab_x = slot_x.elaborate_term(&SlotPath::single("x")).unwrap();
+            let mut kenv = Env::new();
+            kenv.register_inductive_with_mode(
+                "Tok",
+                vec![],
+                vec![glam_kernel::CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::Many, Term::u64_ty())],
+                }],
+                glam_kernel::ResourceMode::LINEAR,
+            )
+            .unwrap();
+            kenv.insert_transparent(
+                "BoxTok",
+                Term::pi(Usage::Many, Term::u64_ty(), Term::Type(0)),
+                Term::lam(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::DataTy {
+                        name: "Tok".into(),
+                        args: vec![],
+                    },
+                ),
+            );
+            glam_kernel::check(
+                &kenv,
+                &elab_x,
+                &Term::app(Term::Global("BoxTok".into()), Term::u64_val(1)),
+            )
+            .expect("R12-S2-06a: elaborate_term on parameterized linear alias (BoxTok 1) MUST pass glam_kernel::check");
+
+            // (6b) Erased linear witness `(:sigma (~t : Tok) :U64)`: unrestricted -> `prior_mult == Usage::Many`!
+            let sh_b = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :linear Tok (v : :U64))
+                  (:introduce p : (:sigma (~t : Tok) :U64) =
+                    (:pair (~ (:new Tok (v 1))) 42 : (:sigma (~t : Tok) :U64)))
+                  (:override p =
+                    (:let ($a : (:sigma (~t : Tok) :U64)) _p
+                      (:let ($b : (:sigma (~t : Tok) :U64)) _p $a))))"#,
+            );
+            let rep_b = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh_b)
+                .expect("R12-S2-06b: check_object must succeed");
+            let slot_p = rep_b.resolved.slots.get(&SlotPath::single("p")).unwrap();
+            if let ResolvedSlot::Term { layers, .. } = slot_p {
+                assert_eq!(
+                    layers[1].prior_mult,
+                    Usage::Many,
+                    "R12-S2-06b: (:sigma (~t : Tok) :U64) is UNRESTRICTED so prior_mult MUST be Usage::Many"
+                );
+            }
+
+            // (6c) Trait member of type `(BoxTok 1)` gets `Usage::One`, and `(:sigma (~t : Tok) :U64)` gets `Usage::Many`!
+            let sh_c = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :linear Tok (v : :U64))
+                  (:alias (BoxTok ($n : :U64)) = Tok)
+                  (:extend Tr
+                    (:abstract tok : (^BoxTok 1))
+                    (:abstract wit : (:sigma (~t : ^Tok) :U64)))
+                  (:introduce use_tr : (:pi ((:using $t : Tr)) (BoxTok 1)) =
+                    (:lam ((:using $t : Tr))
+                      (:let ($a : (:sigma (~w : Tok) :U64)) $t.wit
+                        (:let ($b : (:sigma (~w : Tok) :U64)) $t.wit
+                          $t.tok)))))"#,
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh_c)
+                .expect("R12-S2-06c: TraitMember usages must align with type_resource_mode");
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S2-07 (MEDIUM): `Default(None)` preceding `Abstract(C)` /
+        // `Override(Some(C))` must backfill `active_layers[0].contract`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let a = insert_tx(&mut store, "(:tx (:default x = 1))");
+            let c = insert_tx(&mut store, "(:tx (:abstract x : :U64))");
+            let r1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(a.clone()))
+                    .with_parent(ParentEdge::static_parent(c.clone())),
+            );
+            let r2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(c))
+                    .with_parent(ParentEdge::static_parent(a)),
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), r1)
+                .expect("R12-S2-07: Root1 [A, C] must check cleanly");
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), r2)
+                .expect("R12-S2-07: Root2 [C, A] must backfill Default(None) layer contract and check cleanly");
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S2-08 (MEDIUM): `pre_mode_env` must NOT roll back `Tag` when
+        // `Indexed` references `Tag.A`, turning `Wrap.Mk`'s `Tag` field linear!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Tag () (A) (B))
+                  (:data Indexed ((~t : ^Tag) (~pf : (:Eq ^Tag ~t (:ctor ^Tag.A)))) (Mk ($ :U64)))
+                  (:struct :opaque Wrap (t : ^Tag))
+                  (:introduce dup : (:-> ($ (:unfold Wrap)) (:prod Tag Tag)) =
+                    (:lam (($w : Wrap))
+                      (:match $w (:unfold Wrap) (:prod Tag Tag)
+                        (:arm Mk ($t) (:pair ($ $t) $t : (:prod Tag Tag)))))))"#,
+            );
+            let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh).expect(
+                "R12-S2-08: unrestricted Tag field in nominal Wrap struct must remain Usage::Many",
+            );
+            let printed = crate::sexpr::print_resolved_object(&rep.resolved);
+            assert!(
+                printed.contains("(:arm Mk ($"),
+                "R12-S2-08: printed nominal Wrap match must bind Tag with `$` (not `!`), got:\n{printed}"
+            );
+        }
+    }
 }

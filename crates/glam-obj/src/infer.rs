@@ -480,6 +480,178 @@ fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer]) -> Term {
     )
 }
 
+/// Build a kernel `Env` for computing `type_resource_mode` of nominal struct fields without
+/// atomic group-registration rollback when an indexed `DataDecl` references another `DataDecl`'s
+/// constructor OR when a `DataDecl` references a nominal struct's `.Mk` (`R10-S2-10`, `R12-S2-08`).
+/// One inductive schema item `(name, params, ctors, mode)` registered into a kernel `Env`.
+pub(crate) type IndGroupItem = (
+    String,
+    Vec<(Usage, Term)>,
+    Vec<CtorDecl>,
+    glam_kernel::ResourceMode,
+);
+
+/// Partition inductive declarations into strongly connected components (SCCs) in reverse
+/// topological order (dependencies FIRST!) via iterative Tarjan's algorithm (`O(V + E)`,
+/// `O(1)` Rust call stack). Follows transparent type aliases already in `env` so an indexed
+/// inductive referencing `Tag.A` (directly or via an alias) always registers AFTER `Tag` (`R12-S2-08`).
+pub(crate) fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> Vec<Vec<usize>> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let name_to_idx: BTreeMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _, _, _))| (name.as_str(), i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, (_, params, ctors, _)) in items.iter().enumerate() {
+        let mut raw_refs = BTreeSet::new();
+        for (_, pty) in params {
+            collect_term_globals(pty, &mut raw_refs);
+        }
+        for ctor in ctors {
+            for (_, fty) in &ctor.fields {
+                collect_term_globals(fty, &mut raw_refs);
+            }
+        }
+        let mut seen_names: BTreeSet<String> = BTreeSet::new();
+        let mut queue: Vec<String> = raw_refs.into_iter().collect();
+        let mut deps = BTreeSet::new();
+        while let Some(name) = queue.pop() {
+            if !seen_names.insert(name.clone()) {
+                continue;
+            }
+            if let Some(&j) = name_to_idx.get(name.as_str()) {
+                if j != i {
+                    deps.insert(j);
+                }
+            } else if let Some(def) = env.get(&name)
+                && let Some(body) = &def.body
+            {
+                let mut more = BTreeSet::new();
+                collect_term_globals(body, &mut more);
+                for m in more {
+                    if !seen_names.contains(&m) {
+                        queue.push(m);
+                    }
+                }
+            }
+        }
+        adj[i] = deps.into_iter().collect();
+    }
+
+    let mut next_index: usize = 0;
+    let mut index: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if index[start].is_some() {
+            continue;
+        }
+        index[start] = Some(next_index);
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, ei)) = call_stack.last_mut() {
+            let v = *v;
+            if *ei < adj[v].len() {
+                let w = adj[v][*ei];
+                *ei += 1;
+                if index[w].is_none() {
+                    index[w] = Some(next_index);
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w].unwrap());
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == index[v].unwrap() {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    comp.sort_unstable();
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+    sccs
+}
+
+/// Build a kernel `Env` for `type_resource_mode` on nominal `:struct` fields BEFORE registering
+/// nominal structs' real constructors, registering `DataDecl`s in reverse-topological SCC order
+/// so indexed inductives referencing `Tag.A` see `Tag`'s real constructors and an isolated failing
+/// SCC can NEVER roll back unrelated inductives (`R12-S2-08`).
+pub(crate) fn build_pre_mode_env(
+    base_env: &Env,
+    data_items: &[IndGroupItem],
+    nominal_structs: &[(String, glam_kernel::ResourceMode)],
+) -> Env {
+    let mut pe = base_env.clone();
+    // 1. Register nominal struct headers (0 params, 0 ctors, exact declared mode) first: cannot fail.
+    if !nominal_structs.is_empty() {
+        let struct_hdrs: Vec<_> = nominal_structs
+            .iter()
+            .map(|(n, m)| (n.clone(), Vec::new(), Vec::new(), *m))
+            .collect();
+        let _ = pe.register_inductive_group(struct_hdrs);
+    }
+    if data_items.is_empty() {
+        return pe;
+    }
+    // 2. Register each `DataDecl` SCC in dependency-first topological order (`O(V + E)`).
+    for scc in partition_inductives_by_scc(data_items, &pe) {
+        let group: Vec<_> = scc.iter().map(|&i| data_items[i].clone()).collect();
+        if pe.register_inductive_group(group).is_ok() {
+            continue;
+        }
+        // Fallback when an SCC mentions a nominal struct's `.Mk` (not yet populated) or is malformed:
+        // preserve every member's exact `ResourceMode` via empty-ctor registration without rolling back
+        // earlier SCCs!
+        let empty_group: Vec<_> = scc
+            .iter()
+            .map(|&i| {
+                let (n, ps, _, m) = &data_items[i];
+                (n.clone(), ps.clone(), Vec::new(), *m)
+            })
+            .collect();
+        if pe.register_inductive_group(empty_group).is_err() {
+            for &i in &scc {
+                let (n, ps, _, m) = &data_items[i];
+                if pe
+                    .register_inductive_group(vec![(n.clone(), ps.clone(), Vec::new(), *m)])
+                    .is_err()
+                {
+                    let _ =
+                        pe.register_inductive_group(vec![(n.clone(), Vec::new(), Vec::new(), *m)]);
+                }
+            }
+        }
+    }
+    pe
+}
+
 fn build_synth_env(
     lowered_terms: &BTreeMap<SlotPath, PendingTermSlot>,
     lowered_abstracts: &BTreeMap<SlotPath, Term>,
@@ -504,18 +676,23 @@ fn build_synth_env(
     }
     let has_nominal_struct = lowered_structs.values().any(ResolvedStructInfo::is_nominal);
     let pre_env = if has_nominal_struct {
-        let mut pe = env.clone();
-        let mut pre_group = Vec::new();
-        for (p, info) in lowered_data {
-            pre_group.push((p.env_symbol(), info.params.clone(), Vec::new(), info.mode));
-        }
-        for (p, info) in lowered_structs {
-            if info.is_nominal() {
-                pre_group.push((p.env_symbol(), Vec::new(), Vec::new(), info.mode));
-            }
-        }
-        let _ = pe.register_inductive_group(pre_group);
-        Some(pe)
+        let data_items: Vec<_> = lowered_data
+            .iter()
+            .map(|(p, info)| {
+                (
+                    p.env_symbol(),
+                    info.params.clone(),
+                    info.ctors.clone(),
+                    info.mode,
+                )
+            })
+            .collect();
+        let nom_structs: Vec<_> = lowered_structs
+            .iter()
+            .filter(|(_, info)| info.is_nominal())
+            .map(|(p, info)| (p.env_symbol(), info.mode))
+            .collect();
+        Some(build_pre_mode_env(&env, &data_items, &nom_structs))
     } else {
         None
     };
@@ -2330,15 +2507,26 @@ fn contains_meta(t: &Term) -> bool {
     false
 }
 
+/// Weighted node cost matching `glam-kernel` (`StrVal`/`BytesVal` cost `1 + len / 64`, `R12-S2-05`).
+#[inline]
+pub(crate) fn term_node_weight(cur: &Term) -> usize {
+    match cur {
+        Term::StrVal(s) => 1usize.saturating_add(s.len() / 64),
+        Term::BytesVal(b) => 1usize.saturating_add(b.len() / 64),
+        _ => 1,
+    }
+}
+
 fn charge_term_nodes_bounded(t: &Term, budget: &mut usize) -> Result<(), String> {
     let mut stack = vec![t];
     while let Some(cur) = stack.pop() {
-        if *budget == 0 {
+        let w = term_node_weight(cur);
+        if w > *budget {
             return Err(format!(
                 "implicit meta substitution exceeded node limit ({MAX_SYNTH_SUBST_NODES})"
             ));
         }
-        *budget -= 1;
+        *budget -= w;
         let _ = cur.try_visit_children(&mut |_, c| {
             stack.push(c);
             Ok::<(), ()>(())
@@ -2383,12 +2571,13 @@ fn try_subst_metas_at(
                     vals.push(sol.shift(d as isize, 0));
                     continue;
                 }
-                if *budget == 0 {
+                let w = term_node_weight(cur);
+                if w > *budget {
                     return Err(format!(
                         "implicit meta substitution exceeded node limit ({MAX_SYNTH_SUBST_NODES})"
                     ));
                 }
-                *budget -= 1;
+                *budget -= w;
                 if cur.is_leaf() {
                     vals.push(cur.clone());
                 } else {
@@ -2434,8 +2623,8 @@ fn unshift_free(term: &Term, depth: usize) -> Option<Term> {
     Some(term.shift(-(depth as isize), 0))
 }
 
-/// Count total nodes in `term` (bounded by `limit`) and occurrences of `Var(0..target_k)` (`R10-S2-04`).
-fn count_term_nodes_and_vars(
+/// Count weighted nodes in `term` (bounded by `limit`) and occurrences of `Var(0..target_k)` (`R10-S2-04`, `R12-S2-05`).
+pub(crate) fn count_term_nodes_and_vars(
     term: &Term,
     target_k: usize,
     limit: usize,
@@ -2444,7 +2633,7 @@ fn count_term_nodes_and_vars(
     let mut hits = vec![0usize; target_k];
     let mut stack = vec![(term, 0usize)];
     while let Some((cur, d)) = stack.pop() {
-        nodes += 1;
+        nodes = nodes.saturating_add(term_node_weight(cur));
         if nodes > limit {
             return Err(format!(
                 "Phase 5.5 substitution exceeded node budget ({MAX_SYNTH_SUBST_NODES})"
@@ -2482,8 +2671,13 @@ fn try_subst_top(body: &Term, arg: &Term, budget: &mut usize) -> Result<Term, St
     Ok(body.subst_top(arg))
 }
 
-fn try_subst_params(ty: &Term, args: &[Term], budget: &mut usize) -> Result<Term, String> {
+pub(crate) fn try_subst_params(
+    ty: &Term,
+    args: &[Term],
+    budget: &mut usize,
+) -> Result<Term, String> {
     if args.is_empty() {
+        charge_term_nodes_bounded(ty, budget)?;
         return Ok(ty.clone());
     }
     let (tn, hits) = count_term_nodes_and_vars(ty, args.len(), *budget)?;

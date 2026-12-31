@@ -2761,23 +2761,31 @@ fn build_print_env_and_data(
         )
     });
     let pre_mode_env = if has_nominal_struct {
-        let mut pe = env.clone();
-        let mut pre_group = Vec::new();
+        let mut data_items = Vec::new();
+        let mut nom_structs = Vec::new();
         for (p, slot) in &obj.slots {
             match slot {
-                ResolvedSlot::DataDecl { params, mode, .. } => {
-                    pre_group.push((p.env_symbol(), params.clone(), Vec::new(), *mode));
+                ResolvedSlot::DataDecl {
+                    params,
+                    ctors,
+                    mode,
+                    ..
+                } => {
+                    data_items.push((p.env_symbol(), params.clone(), ctors.clone(), *mode));
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
                 } if *is_opaque || mode.is_substructural() => {
-                    pre_group.push((p.env_symbol(), Vec::new(), Vec::new(), *mode));
+                    nom_structs.push((p.env_symbol(), *mode));
                 }
                 _ => {}
             }
         }
-        let _ = pe.register_inductive_group(pre_group);
-        Some(pe)
+        Some(crate::infer::build_pre_mode_env(
+            &env,
+            &data_items,
+            &nom_structs,
+        ))
     } else {
         None
     };
@@ -2823,7 +2831,10 @@ fn build_print_env_and_data(
             _ => {}
         }
     }
-    let _ = env.register_inductive_group(ind_group);
+    for scc in crate::infer::partition_inductives_by_scc(&ind_group, &env) {
+        let group: Vec<_> = scc.into_iter().map(|i| ind_group[i].clone()).collect();
+        let _ = env.register_inductive_group(group);
+    }
     (env, known_data)
 }
 
@@ -3411,7 +3422,7 @@ fn fmt_binder(
     // so wide >=65-binder spines stay `O(1)` S-expr depth and round-trip cleanly within `MAX_ELAB_DEPTH = 64` (`R9-S2-08`).
     let mut binders: Vec<(Usage, &Term)> = vec![(mult, param_ty)];
     let mut tail = body;
-    while binders.len() < 128 {
+    while binders.len() < 64 {
         match (kw, tail) {
             (
                 "lam",
@@ -3968,6 +3979,7 @@ fn fmt_match(
         out.push_str(&format!(" (:arm {cname} ("));
         let base_n = locals.len();
         let capped_fields = arm.field_count.min(256);
+        let mut subst_budget = 65_536usize;
         for i in 0..capped_fields {
             if i > 0 {
                 out.push(' ');
@@ -3976,21 +3988,10 @@ fn fmt_match(
                 .and_then(|cs| cs.get(arm.ctor_idx))
                 .and_then(|c| c.fields.get(i));
             let u = field_info.map(|(u, _)| *u).unwrap_or(Usage::Many);
-            let fty = field_info.map(|(_, ty)| {
-                let k = targs.len();
-                let inst = if k > 0 {
-                    targs
-                        .iter()
-                        .rev()
-                        .enumerate()
-                        .fold(ty.clone(), |cur, (ti, arg)| {
-                            cur.subst_top(&arg.shift((k - 1 - ti) as isize, 0))
-                        })
-                        .shift(i as isize, 0)
-                } else {
-                    ty.shift(i as isize, 0)
-                };
-                if is_b && u != Usage::Zero {
+            let fty = field_info.and_then(|(_, ty)| {
+                let inst_raw = crate::infer::try_subst_params(ty, targs, &mut subst_budget).ok()?;
+                let inst = inst_raw.shift(i as isize, 0);
+                Some(if is_b && u != Usage::Zero {
                     if let Some(env) = known_data.env
                         && !glam_kernel::is_copyable_type(env, &inst)
                     {
@@ -4000,7 +4001,7 @@ fn fmt_match(
                     }
                 } else {
                     inst
-                }
+                })
             });
             let eff_u = if is_b && u != Usage::Zero {
                 Usage::Many
