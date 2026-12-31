@@ -792,7 +792,32 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     }
 
     // Record orphan `:ctor` / `:field` child paths (no owning header yet) + their referenced
-    // type dependencies for scoped mutant cache soundness (`R12-S5-01`).
+    // type dependencies for scoped mutant cache soundness (`R12-S5-01`, `R13-S5-01`).
+    let push_orphan_global_dep = |g: &str, dep_set: &mut BTreeSet<SlotPath>| {
+        if let Some(rest) = g.strip_prefix("@bundle:") {
+            let core = rest.split_once('#').map_or(rest, |(c, _)| c);
+            if let Some((t_sym, i_sym)) = core.split_once('|') {
+                if !t_sym.is_empty() {
+                    dep_set.insert(SlotPath::from_dotted(t_sym));
+                }
+                if !i_sym.is_empty() {
+                    dep_set.insert(SlotPath::from_dotted(i_sym));
+                }
+                return;
+            }
+        }
+        let raw_name = g
+            .strip_prefix("@new:")
+            .or_else(|| g.strip_prefix("@with:"))
+            .or_else(|| g.strip_prefix("@match:"))
+            .or_else(|| g.strip_prefix("@ctor:"))
+            .or_else(|| g.strip_prefix("@using:"))
+            .or_else(|| g.strip_prefix("@bundle-var:"))
+            .unwrap_or(g);
+        if !raw_name.is_empty() {
+            dep_set.insert(SlotPath::from_dotted(raw_name));
+        }
+    };
     let mut orphan_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
     for (cpath, (fields, fdeps)) in &ctor_fields {
         if !cpath
@@ -805,7 +830,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 crate::infer::collect_term_globals(fty, &mut globals);
             }
             for g in globals {
-                dep_set.insert(SlotPath::from_dotted(&g));
+                push_orphan_global_dep(&g, &mut dep_set);
             }
             orphan_schema_deps.insert(cpath.clone(), dep_set.into_iter().collect());
         }
@@ -819,7 +844,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             let mut globals = BTreeSet::new();
             crate::infer::collect_term_globals(fty, &mut globals);
             for g in globals {
-                dep_set.insert(SlotPath::from_dotted(&g));
+                push_orphan_global_dep(&g, &mut dep_set);
             }
             orphan_schema_deps.insert(fpath.clone(), dep_set.into_iter().collect());
         }

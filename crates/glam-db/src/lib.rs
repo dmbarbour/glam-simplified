@@ -5403,4 +5403,76 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r13_s5_orphan_schema_sentinel_strip() {
+        use glam_obj::sexpr::parse_tx_sexpr;
+        let home = temp_home("r13_s5_orphan_sentinel");
+        let db = GlamDb::open(&home).unwrap();
+        let timeout = Duration::from_secs(10);
+
+        // V1: `Inner` struct has `(x : :U64) (y : :U64)`.
+        // Orphan `CtorField` `D.A` references `@new:Inner` with `deps: []` (valid wire `SpecNode`!).
+        let mut d1 = parse_tx_sexpr(
+            r#"(:tx
+              (:struct Inner (x : :U64) (y : :U64))
+              (:introduce META.mutant.mk_data : :Str
+                = "(:mutant (:expect-qtt) (:data D () (B)))"))"#,
+        )
+        .unwrap()
+        .delta;
+        let orphan_fty = glam_kernel::Term::eq(
+            glam_kernel::Term::u64_ty(),
+            glam_kernel::Term::proj(
+                glam_kernel::Term::app(
+                    glam_kernel::Term::Global("@new:Inner".into()),
+                    glam_kernel::Term::RecordVal(vec![("x".into(), glam_kernel::Term::u64_val(1))]),
+                ),
+                "x",
+            ),
+            glam_kernel::Term::u64_val(1),
+        );
+        d1.clauses.push(glam_obj::SlotClause::new(
+            SlotPath::from_dotted("D.A"),
+            glam_obj::ClauseKind::Introduce {
+                contract: glam_kernel::Term::Type(0),
+                body: glam_obj::SlotBody::CtorField {
+                    fields: vec![(glam_kernel::Usage::Zero, orphan_fty)],
+                    deps: vec![],
+                },
+            },
+        ));
+        db.create_project("r13_orphan_sentinel", None).unwrap();
+        let c1 = db
+            .commit_delta_on_ref("r13_orphan_sentinel", "head", d1, "t", "v1 two-field Inner")
+            .unwrap();
+        let r1 = db
+            .mutate_commit_laws(&c1, "r13_orphan_sentinel", timeout)
+            .unwrap();
+        assert_eq!(
+            r1.killed, 1,
+            "R13-S5-01 V1 setup: missing field 'y' in @new:Inner MUST kill mutant ({r1:?})"
+        );
+
+        // V2: remove `Inner.y` so `@new:Inner { x: 1 }` now lowers and QTT-checks cleanly!
+        let d2 = parse_tx_sexpr("(:tx (:extend Inner (:remove y)))")
+            .unwrap()
+            .delta;
+        let c2 = db
+            .commit_delta_on_ref("r13_orphan_sentinel", "head", d2, "t", "v2 remove Inner.y")
+            .unwrap();
+        let r2 = db
+            .mutate_commit_laws(&c2, "r13_orphan_sentinel", timeout)
+            .unwrap();
+        assert_eq!(
+            r2.survived, 1,
+            "R13-S5-01 V2: removing Inner.y MUST invalidate cache and report Survived ({r2:?})"
+        );
+        assert_eq!(
+            r2.cached, 0,
+            "R13-S5-01 V2: must NOT hit stale Killed cache ({r2:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

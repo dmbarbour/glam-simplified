@@ -4642,7 +4642,7 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v9");
+    h.write_str("scoped_mutant_law_v10");
 
     // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`, `R10-S5-02`).
     h.write_digest(obj.firewall_digest);
