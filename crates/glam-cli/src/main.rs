@@ -1065,4 +1065,105 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r3_s5_json_error_and_pull_commit_validation() {
+        use glam_db::StorageBackend;
+        use glam_hash::{CasEnvelope, HashAlg, NodeKind};
+
+        let home = temp_dir("audit_r3_s5_cli");
+        let db = GlamDb::open(&home).unwrap();
+        let _ = seed_demo_projects(&db).unwrap();
+
+        // ------------------------------------------------------------------
+        // R3-S5-05: `cmd_check --json` and `cmd_eval --json` failure paths MUST
+        //           call `mark_json_emitted()` so main.rs does NOT emit duplicate JSON!
+        // ------------------------------------------------------------------
+        {
+            let bad_ctx = CliContext {
+                home: home.clone(),
+                projects: vec!["glam:(:introduce bad : :U64 = :true)".into()],
+                users: vec!["user".into()],
+                pure: true,
+                macro_stack: Vec::new(),
+            };
+            let _ = commands::take_json_emitted();
+            assert!(dispatch(&bad_ctx, &["check".into(), "--json".into()]).is_err());
+            assert!(
+                commands::take_json_emitted(),
+                "R3-S5-05a: cmd_check --json failure must mark_json_emitted() to prevent duplicate JSON"
+            );
+
+            let ok_ctx = CliContext {
+                home: home.clone(),
+                projects: vec!["main".into()],
+                users: vec!["user".into()],
+                pure: true,
+                macro_stack: Vec::new(),
+            };
+            let _ = commands::take_json_emitted();
+            assert!(
+                dispatch(
+                    &ok_ctx,
+                    &["eval".into(), "nonexistent_slot".into(), "--json".into()]
+                )
+                .is_err()
+            );
+            assert!(
+                commands::take_json_emitted(),
+                "R3-S5-05b: cmd_eval --json failure must mark_json_emitted() to prevent duplicate JSON"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S5-06: `pull_cas_wavefront` MUST reject corrupt `NodeKind::Commit`
+        //           envelopes in Phase 1 BEFORE writing anything to `durable.sqlite`!
+        // ------------------------------------------------------------------
+        {
+            let corrupt_commit = CasEnvelope::new(
+                NodeKind::Commit,
+                HashAlg::Blake3_256,
+                vec![],
+                b"corrupt".to_vec(),
+            );
+            let corrupt_h = db.backend().put_envelope(&corrupt_commit).unwrap();
+
+            let srv_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let srv_addr = srv_l.local_addr().unwrap();
+            let srv_home = home.clone();
+            let _srv = thread::spawn(move || {
+                for stream in srv_l.incoming().flatten() {
+                    let h = srv_home.clone();
+                    let _ = handle_connection(stream, &h, &[String::from("user")], false);
+                }
+            });
+
+            let dst_home = temp_dir("audit_r3_s5_pull");
+            let dst_db = GlamDb::open(&dst_home).unwrap();
+            let res = pull_cas_wavefront(
+                &dst_db,
+                &format!("http://{srv_addr}"),
+                &corrupt_h,
+                "evil",
+                &ProofImportMode::VerifyEager,
+            );
+            assert!(
+                res.is_err(),
+                "R3-S5-06: pull_cas_wavefront must reject corrupt Commit envelope in Phase 1"
+            );
+            assert!(
+                !dst_db.backend().has_envelope(&corrupt_h).unwrap(),
+                "R3-S5-06: corrupt Commit envelope must NOT be persisted in durable.sqlite"
+            );
+            let _ = std::fs::remove_dir_all(&dst_home);
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S5-Low5: `extract_user_project_prefix` must reject `file://` and `../`!
+        // ------------------------------------------------------------------
+        assert_eq!(layers::extract_user_project_prefix("file:///tmp/x"), None);
+        assert_eq!(layers::extract_user_project_prefix("../user/head"), None);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

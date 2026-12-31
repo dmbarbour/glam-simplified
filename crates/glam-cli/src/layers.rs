@@ -371,11 +371,13 @@ pub fn extract_user_project_prefix(spec: &str) -> Option<&str> {
         || s.starts_with("glam:")
         || s.starts_with("http://")
         || s.starts_with("https://")
+        || s.starts_with("file://")
         || s.starts_with('@')
         || s.starts_with("blake3-256:")
         || s.starts_with("sha256:")
         || s.ends_with(".glam")
         || s.starts_with("./")
+        || s.starts_with("../")
         || s.starts_with('/')
     {
         return None;

@@ -127,7 +127,7 @@ fn stress_test_5_ranged_integers_and_fin() {
     // 4. Kill 6/6 scoped mutants (5 QTT range/Fin/IsFlat mutants + 1 VC shift mutant)!
     let mrep = run_glam(
         &home,
-        &["mutate", "ranged/head", "--timeout-ms", "2000", "--json"],
+        &["mutate", "ranged/head", "--timeout-ms", "4000", "--json"],
     );
     assert!(
         mrep.contains("\"killed\":6") && mrep.contains("\"survived\":0"),

@@ -2015,4 +2015,256 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r3_s5_occ_schema_extract_fn_log_add_and_missing_delta() {
+        use glam_obj::{SpecNode, parse_tx_sexpr};
+
+        let home = temp_home("audit_r3_s5");
+        let db = GlamDb::open(&home).unwrap();
+
+        // ------------------------------------------------------------------
+        // R3-S5-01a: Transitive mutual `:data` non-positive cycle MUST NOT Tier-1 commute!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("occ_cycle", None).unwrap();
+            let base = parse_tx_sexpr(
+                "(:tx
+                   (:data A () (MkA))
+                   (:data B () (MkB ($ ^A)))
+                   (:data C () (MkC))
+                   (:data D () (MkD ($ ^C))))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref("occ_cycle", "head", base.delta, "b", "base")
+                .unwrap();
+            db.open_draft("occ_cycle", "t", "head").unwrap();
+            db.open_draft("occ_cycle", "d", "head").unwrap();
+            let dt =
+                parse_tx_sexpr("(:tx (:extend A (:introduce HoldD : (:ctor ($ ^D)))))").unwrap();
+            let dd = parse_tx_sexpr(
+                "(:tx (:extend C (:introduce NegB : (:ctor (~ (:-> ($ ^B) :U64))))))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref("occ_cycle", "wip/t", dt.delta, "t", "A->D")
+                .unwrap();
+            db.commit_delta_on_ref("occ_cycle", "wip/d", dd.delta, "d", "C->-B")
+                .unwrap();
+            assert!(matches!(
+                db.land_draft("occ_cycle", "wip/t", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res = db
+                .land_draft("occ_cycle", "wip/d", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R3-S5-01a: non-positive mutual `:data` cycle must fail Tier 2, not Tier-1 commute: {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S5-01b: Transitive `:alias` + `:struct` embedding `:linear` type into
+        //            unrestricted `:data` MUST NOT Tier-1 commute!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("occ_lin", None).unwrap();
+            let base = parse_tx_sexpr(
+                "(:tx
+                   (:alias Word = :U64)
+                   (:struct Wrap (val : ^Word))
+                   (:data :linear Tok () (MkTok))
+                   (:data Box () (MkBox)))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref("occ_lin", "head", base.delta, "b", "base")
+                .unwrap();
+            db.open_draft("occ_lin", "t", "head").unwrap();
+            db.open_draft("occ_lin", "d", "head").unwrap();
+            let dt = parse_tx_sexpr("(:tx (:override Word = Tok))").unwrap();
+            let dd =
+                parse_tx_sexpr("(:tx (:extend Box (:introduce HoldWrap : (:ctor ($ ^Wrap)))))")
+                    .unwrap();
+            db.commit_delta_on_ref("occ_lin", "wip/t", dt.delta, "t", "Word=Tok")
+                .unwrap();
+            db.commit_delta_on_ref("occ_lin", "wip/d", dd.delta, "d", "Box->Wrap")
+                .unwrap();
+            assert!(matches!(
+                db.land_draft("occ_lin", "wip/t", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res = db
+                .land_draft("occ_lin", "wip/d", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R3-S5-01b: linear type via struct+alias into unrestricted data must fail Tier 2: {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S5-02: `extract_spec_artifacts_entry` with `--entry` MUST STILL run
+        //           QTT check AND verify `META.proof.*` BEFORE writing files!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("extract_gate", None).unwrap();
+            let bad_proof_doc = parse_tx_sexpr(
+                r#"(:tx
+                     (:introduce asm.result : :Dir =
+                       (:dir-insert-blob :dir-empty "payload.bin" (:bytes 0xde 0xad)))
+                     (:introduce p.META.proof.bad : :Str = "(vc \"bad\" (goal (= 1 2)))"))"#,
+            )
+            .unwrap();
+            let c_bad = db
+                .commit_delta_on_ref("extract_gate", "head", bad_proof_doc.delta, "t", "bad")
+                .unwrap();
+            let spec_bad = db.get_commit(&c_bad).unwrap().root_spec;
+            let out_entry = home.join("out_bad_entry");
+            assert!(
+                db.extract_spec_artifacts_entry(
+                    &spec_bad,
+                    "extract_gate",
+                    &out_entry,
+                    None,
+                    Some("payload.bin"),
+                )
+                .is_err(),
+                "R3-S5-02a: extract --entry MUST fail closed on failing META.proof.*"
+            );
+            assert!(
+                !out_entry.join("payload.bin").exists(),
+                "R3-S5-02a: failed extract --entry must NOT write unverified file to disk"
+            );
+
+            // Also ill-typed SpecNode with 0 proofs must fail QTT check on extract!
+            let ill_doc = parse_tx_sexpr("(:tx (:introduce bad_ty : :U64 = :true))").unwrap();
+            let ill_spec = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![],
+                    clauses: ill_doc.delta.clauses,
+                })
+                .unwrap();
+            let out_ill = home.join("out_ill");
+            assert!(
+                db.extract_spec_artifacts_entry(&ill_spec, "extract_gate", &out_ill, None, None)
+                    .is_err(),
+                "R3-S5-02b: extract MUST QTT-check specs even when no proofs are present"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S5-03: OCC must track transitive `abi.stack_align` cone for `fn_log_add`!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("occ_align", None).unwrap();
+            let base = parse_tx_sexpr(
+                "(:tx
+                   (:introduce a : :U64 = 16)
+                   (:introduce abi.stack_align : :U64 = a)
+                   (:introduce fn_report : (:-> ($ :U64) :U64) = (:lam ($x : :U64) $x)))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref("occ_align", "head", base.delta, "b", "base")
+                .unwrap();
+            db.open_draft("occ_align", "t", "head").unwrap();
+            db.open_draft("occ_align", "d", "head").unwrap();
+            let dt = parse_tx_sexpr("(:tx (:override a = 12))").unwrap();
+            let dd = parse_tx_sexpr(
+                "(:tx (:introduce fn_log_add : :U64 = (fn_report abi.stack_align)))",
+            )
+            .unwrap();
+            db.commit_delta_on_ref("occ_align", "wip/t", dt.delta, "t", "a=12")
+                .unwrap();
+            db.commit_delta_on_ref("occ_align", "wip/d", dd.delta, "d", "fn_log_add")
+                .unwrap();
+            assert!(matches!(
+                db.land_draft("occ_align", "wip/t", "head", LandPolicy::AutoRebase)
+                    .unwrap(),
+                LandOutcome::FastForward { .. }
+            ));
+            let res = db
+                .land_draft("occ_align", "wip/d", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
+                "R3-S5-03: transitive `a -> abi.stack_align -> fn_log_add` override to 12 must fail Tier 2 Hoare check: {res:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S5-04: `collect_draft_chain` MUST NOT silently drop `delta: None` commits on rebase!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("nodelta", None).unwrap();
+            let c_base = db
+                .commit_delta_on_ref(
+                    "nodelta",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce x : :U64 = 1))")
+                        .unwrap()
+                        .delta,
+                    "b",
+                    "base",
+                )
+                .unwrap();
+            let base_spec = db.get_commit(&c_base).unwrap().root_spec;
+            let mod_doc = parse_tx_sexpr("(:tx (:introduce y : :U64 = 2))").unwrap();
+            let mod_spec = db
+                .put_single_spec(&SpecNode {
+                    parents: vec![glam_obj::ParentEdge::static_parent(
+                        glam_hash::SpecHash::from_content_hash(base_spec),
+                    )],
+                    clauses: mod_doc.delta.clauses,
+                })
+                .unwrap();
+            let c_nodelta = db
+                .put_commit(&CommitNode {
+                    parents: vec![c_base.clone()],
+                    root_spec: mod_spec,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("y")],
+                    witnesses: vec![],
+                    change_id: Some("chg-nodelta".into()),
+                    author: "ext".into(),
+                    message: "imported commit without delta".into(),
+                    timestamp_s: 1,
+                })
+                .unwrap();
+            db.backend()
+                .cas_swap_ref(
+                    None,
+                    &RefEntry {
+                        project: "nodelta".into(),
+                        ref_name: "wip/ext".into(),
+                        kind: RefKind::Draft,
+                        commit_hash: c_nodelta,
+                        base_commit: Some(c_base.clone()),
+                        change_id: Some("chg-nodelta".into()),
+                        updated_at: 1,
+                    },
+                )
+                .unwrap();
+            // Advance `head` so rebase is required.
+            db.commit_delta_on_ref(
+                "nodelta",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce z : :U64 = 3))")
+                    .unwrap()
+                    .delta,
+                "other",
+                "advance head",
+            )
+            .unwrap();
+            assert!(
+                db.land_draft("nodelta", "wip/ext", "head", LandPolicy::AutoRebase)
+                    .is_err(),
+                "R3-S5-04: rebasing a commit with delta: None and modified root_spec must error instead of silently dropping changes"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

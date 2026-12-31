@@ -66,20 +66,22 @@ impl CliContext {
     }
 }
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 
-static JSON_ERROR_EMITTED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static JSON_ERROR_EMITTED: Cell<bool> = const { Cell::new(false) };
+}
 
 pub fn mark_json_emitted() {
-    JSON_ERROR_EMITTED.store(true, Ordering::SeqCst);
+    JSON_ERROR_EMITTED.with(|c| c.set(true));
 }
 
 pub fn take_json_emitted() -> bool {
-    JSON_ERROR_EMITTED.swap(false, Ordering::SeqCst)
+    JSON_ERROR_EMITTED.with(|c| c.replace(false))
 }
 
 pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
-    JSON_ERROR_EMITTED.store(false, Ordering::SeqCst);
+    JSON_ERROR_EMITTED.with(|c| c.set(false));
     if args.is_empty() || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
         print_help();
         return Ok(());
@@ -831,6 +833,7 @@ fn cmd_check(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     json::escape(&disp_h.to_uri_string()),
                     json::escape(&e.to_string())
                 );
+                mark_json_emitted();
             }
             return Err(e.to_string());
         }
@@ -920,6 +923,7 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     json::escape(&sp.to_dotted()),
                     json::escape(&e.to_string())
                 );
+                mark_json_emitted();
             }
             return Err(e.to_string());
         }
@@ -1012,7 +1016,7 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 fn cmd_mutate(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let mut json_mode = false;
-    let mut timeout_ms: u64 = 50;
+    let mut timeout_ms: u64 = 250;
     let mut target: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
@@ -2254,7 +2258,17 @@ fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .cloned()
         .unwrap_or_else(|| "main".into());
     let mut cur_ref = String::from("head");
-    if let Some((p, r)) = cur_proj.clone().split_once('/') {
+    if !cur_proj.starts_with("http://")
+        && !cur_proj.starts_with("https://")
+        && !cur_proj.starts_with("file://")
+        && !cur_proj.starts_with("glam:")
+        && !cur_proj.starts_with('(')
+        && !cur_proj.starts_with('@')
+        && !cur_proj.starts_with("./")
+        && !cur_proj.starts_with('/')
+        && !cur_proj.ends_with(".glam")
+        && let Some((p, r)) = cur_proj.clone().split_once('/')
+    {
         cur_proj = p.to_string();
         cur_ref = r.to_string();
     }
@@ -2343,9 +2357,11 @@ fn cmd_shell(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             }
             sub_cmd => {
                 let is_project_scoped =
-                    matches!(sub_cmd, "init" | "draft" | "edit" | "tx" | "land");
+                    matches!(sub_cmd, "init" | "draft" | "edit" | "tx" | "land" | "diff");
                 let target_spec = if is_project_scoped || cur_ref == "head" {
                     cur_proj.clone()
+                } else if cur_ref.starts_with('@') {
+                    cur_ref.clone()
                 } else {
                     format!("{cur_proj}/{cur_ref}")
                 };

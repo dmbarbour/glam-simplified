@@ -255,6 +255,21 @@ fn http_get(
     })
 }
 
+fn percent_encode_path_segment(s: &str, allow_slash: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (allow_slash && b == b'/');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Resolve `/v1/refs/<project>/<ref>` with optional `If-None-Match` for cheap staleness checks.
 pub fn fetch_remote_ref(
     base_url: &str,
@@ -266,7 +281,9 @@ pub fn fetch_remote_ref(
     if let Some(etag) = if_none_match {
         hdrs.push(("If-None-Match", etag));
     }
-    let resp = http_get(base_url, &format!("/v1/refs/{project}/{ref_name}"), &hdrs)?;
+    let enc_proj = percent_encode_path_segment(project, false);
+    let enc_ref = percent_encode_path_segment(ref_name, true);
+    let resp = http_get(base_url, &format!("/v1/refs/{enc_proj}/{enc_ref}"), &hdrs)?;
     if resp.status == 304 {
         return Ok(RemoteRefStatus::NotModified);
     }
@@ -300,9 +317,12 @@ pub fn pull_cas_wavefront(
     project_hint: &str,
     proof_mode: &ProofImportMode,
 ) -> Result<PullSummary, String> {
+    const MAX_PULL_BYTES: usize = 256 * 1024 * 1024;
     let mut frontier: Vec<ContentHash> = vec![root_hash.clone()];
+    let mut queued: HashSet<ContentHash> = HashSet::from([root_hash.clone()]);
     let mut seen: HashSet<ContentHash> = HashSet::new();
     let mut fetched_envelopes = 0usize;
+    let mut total_fetched_bytes = 0usize;
     let mut already_local = 0usize;
     let mut waves = 0usize;
     let mut fetched_order: Vec<(ContentHash, CasEnvelope)> = Vec::new();
@@ -342,7 +362,7 @@ pub fn pull_cas_wavefront(
                 already_local += 1;
                 // ALWAYS traverse `local_env.refs` so missing children/witnesses are fetched (`R2-S5-05`)!
                 for child in &local_env.refs {
-                    if !seen.contains(child) {
+                    if !seen.contains(child) && queued.insert(child.clone()) {
                         frontier.push(child.clone());
                     }
                 }
@@ -383,8 +403,16 @@ pub fn pull_cas_wavefront(
 
         for res in wave_results {
             let (expected_h, env) = res?;
+            total_fetched_bytes = total_fetched_bytes
+                .saturating_add(env.body.len())
+                .saturating_add(env.refs.len().saturating_mul(34));
+            if total_fetched_bytes > MAX_PULL_BYTES {
+                return Err(format!(
+                    "remote CAS closure exceeds {MAX_PULL_BYTES} byte cumulative safety cap"
+                ));
+            }
             for child in &env.refs {
-                if !seen.contains(child) {
+                if !seen.contains(child) && queued.insert(child.clone()) {
                     frontier.push(child.clone());
                 }
             }
@@ -393,8 +421,8 @@ pub fn pull_cas_wavefront(
         }
     }
 
-    // Phase 1: Verify every fetched envelope hash & every Witness proof BEFORE persisting ANY bytes!
-    // Prevents a rejected forged witness from remaining in `durable.sqlite` and passing on retry (AUD-073).
+    // Phase 1: Verify every fetched envelope hash, Commit body, & Witness proof BEFORE persisting ANY bytes!
+    // Prevents corrupt Commit nodes or forged witnesses from lingering in `durable.sqlite` (AUD-073, R3-S5-06).
     let ordered: Vec<(ContentHash, CasEnvelope)> = fetched_order.into_iter().rev().collect();
     let mut staged_certs = Vec::new();
     let mut proofs_verified = 0usize;
@@ -404,6 +432,9 @@ pub fn pull_cas_wavefront(
             return Err(format!(
                 "pulled envelope hash mismatch: expected {expected_h}, got {actual_h}"
             ));
+        }
+        if env.kind == NodeKind::Commit {
+            glam_db::unpack_commit_envelope(env).map_err(|e| e.to_string())?;
         }
         if env.kind == NodeKind::Witness {
             let wit = unpack_witness_envelope(env).map_err(|e| e.to_string())?;

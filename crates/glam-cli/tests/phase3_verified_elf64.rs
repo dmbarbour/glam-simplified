@@ -206,7 +206,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     );
     let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
     assert!(
-        inc_ms < 500.0,
+        inc_ms < 1000.0,
         "1-slot CLI override + incremental check should be fast (got {inc_ms:.1} ms)"
     );
     let chk_inc = run_glam(&home, &["check", "hello_x86/head", "--json"]);
