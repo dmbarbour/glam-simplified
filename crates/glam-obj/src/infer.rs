@@ -121,7 +121,7 @@ pub(crate) fn synthesize_object_implicits(
         }
     }
 
-    // Build shared synthesis environment (ambient builtins + inductives + nominal structs + abstracts + terms,
+    // Build shared synthesis environment (runtime builtins + inductives + nominal structs + abstracts + terms,
     // inserting ONLY acyclic type aliases transparently so cyclic aliases cannot diverge in Phase 5.5!).
     let mut base_env = build_synth_env(
         lowered_terms,
@@ -662,7 +662,7 @@ fn build_synth_env(
     lowered_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
     type_aliases: &BTreeSet<SlotPath>,
 ) -> Env {
-    let mut env = ambient_synth_env();
+    let mut env = builtin_synth_env();
     for (p, ct) in lowered_abstracts {
         env.insert_opaque(p.env_symbol(), ct.clone());
     }
@@ -756,31 +756,23 @@ fn build_synth_env(
     env
 }
 
-/// Minimal ambient runtime builtin signatures matching `glam_eval::std_eval_env()`
-/// so `(:auto :array_get $arr $i)` / `(:auto :array_tabulate $n $f)` work seamlessly!
-pub(crate) fn ambient_synth_env() -> Env {
+/// Minimal runtime builtin signatures (`:`-prefixed, structurally disjoint from user slots)
+/// matching `glam_eval::std_eval_env()` so `(:auto :array_get $arr $i)` / `(:auto :array_tabulate $n $f)` work seamlessly!
+pub(crate) fn builtin_synth_env() -> Env {
     let mut env = Env::new();
     let u64_ty = Term::u64_ty();
     let u32_ty = Term::u32_ty();
-    let dir_ty = Term::Global("Dir".into());
-    env.insert_opaque("Dir", Term::Type(0));
-    env.insert_opaque("Blob", Term::Type(0));
-    env.insert_opaque("Cursor", Term::Type(0));
+    let dir_ty = Term::Global(":Dir".into());
+    env.insert_opaque(":Dir", Term::Type(0));
+    env.insert_opaque(":Blob", Term::Type(0));
+    env.insert_opaque(":Cursor", Term::Type(0));
     env.insert_opaque(
-        "Obligation",
+        ":Obligation",
         Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
     );
+    env.insert_opaque(":dir_empty", dir_ty.clone());
     env.insert_opaque(
-        "wrap_cycles",
-        Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
-    );
-    env.insert_opaque(
-        "wrap_taint",
-        Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone()),
-    );
-    env.insert_opaque("dir_empty", dir_ty.clone());
-    env.insert_opaque(
-        "dir_insert_blob",
+        ":dir_insert_blob",
         Term::arrow(
             Usage::Many,
             dir_ty.clone(),
@@ -792,7 +784,7 @@ pub(crate) fn ambient_synth_env() -> Env {
         ),
     );
     env.insert_opaque(
-        "dir_insert_lazy_blob",
+        ":dir_insert_lazy_blob",
         Term::arrow(
             Usage::Many,
             dir_ty.clone(),
@@ -804,7 +796,7 @@ pub(crate) fn ambient_synth_env() -> Env {
         ),
     );
     env.insert_opaque(
-        "dir_insert_dir",
+        ":dir_insert_dir",
         Term::arrow(
             Usage::Many,
             dir_ty.clone(),
@@ -815,9 +807,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> Dir`
+    // `:dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> :Dir`
     env.insert_opaque(
-        "dir_tabulate_lazy",
+        ":dir_tabulate_lazy",
         Term::arrow(
             Usage::Many,
             u64_ty.clone(),
@@ -832,9 +824,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `array_tabulate : (0 T : Type 0) -> (n : U64) -> (U64 -> T) -> Array n T`
+    // `:array_tabulate : (0 T : Type 0) -> (n : U64) -> (U64 -> T) -> Array n T`
     env.insert_opaque(
-        "array_tabulate",
+        ":array_tabulate",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -849,9 +841,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
+    // `:array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
     env.insert_opaque(
-        "array_get",
+        ":array_get",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -866,9 +858,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
+    // `:array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
     env.insert_opaque(
-        "array_set",
+        ":array_set",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -891,9 +883,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
+    // `:array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
     env.insert_opaque(
-        "array_map",
+        ":array_map",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -916,9 +908,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
+    // `:array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
     env.insert_opaque(
-        "array_reduce",
+        ":array_reduce",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -945,9 +937,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
+    // `:array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
     env.insert_opaque(
-        "array_scan",
+        ":array_scan",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -978,9 +970,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
+    // `:array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
     env.insert_opaque(
-        "array_u32_to_bytes_le",
+        ":array_u32_to_bytes_le",
         Term::pi(
             Usage::Zero,
             u64_ty.clone(),
@@ -991,9 +983,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
+    // `:for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
     env.insert_opaque(
-        "for_range",
+        ":for_range",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -1016,9 +1008,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
+    // `:for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
     env.insert_opaque_linear_poly(
-        "for_range_lin",
+        ":for_range_lin",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -1042,9 +1034,9 @@ pub(crate) fn ambient_synth_env() -> Env {
         ),
         1,
     );
-    // `iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
+    // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
-        "iterate_until",
+        ":iterate_until",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -1067,9 +1059,9 @@ pub(crate) fn ambient_synth_env() -> Env {
             ),
         ),
     );
-    // `par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
+    // `:par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
     env.insert_opaque(
-        "par_pair",
+        ":par_pair",
         Term::pi(
             Usage::Zero,
             Term::Type(0),

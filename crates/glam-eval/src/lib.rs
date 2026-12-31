@@ -299,7 +299,7 @@ mod tests {
                             Term::app(
                                 Term::app(
                                     Term::app(
-                                        Term::Global("array_tabulate".into()),
+                                        Term::Global(":array_tabulate".into()),
                                         u32_ty.clone(),
                                     ),
                                     Term::u64_val(n_insns),
@@ -325,7 +325,7 @@ mod tests {
                                 Term::app(
                                     Term::app(
                                         Term::app(
-                                            Term::Global("array_tabulate".into()),
+                                            Term::Global(":array_tabulate".into()),
                                             u64_ty.clone(),
                                         ),
                                         Term::u64_val(n_insns),
@@ -337,7 +337,7 @@ mod tests {
                                         Term::app(
                                             Term::app(
                                                 Term::app(
-                                                    Term::Global("array_scan".into()),
+                                                    Term::Global(":array_scan".into()),
                                                     u64_ty.clone(),
                                                 ),
                                                 Term::u64_val(n_insns),
@@ -360,7 +360,7 @@ mod tests {
                         body: SlotBody::term(
                             Term::app(
                                 Term::app(
-                                    Term::Global("array_u32_to_bytes_le".into()),
+                                    Term::Global(":array_u32_to_bytes_le".into()),
                                     Term::u64_val(n_insns),
                                 ),
                                 Term::Global("insns".into()),
@@ -372,13 +372,13 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["asm", "result"]),
                     ClauseKind::Introduce {
-                        contract: Term::Global("Dir".into()),
+                        contract: Term::Global(":Dir".into()),
                         body: SlotBody::term(
                             Term::app(
                                 Term::app(
                                     Term::app(
-                                        Term::Global("dir_insert_lazy_blob".into()),
-                                        Term::Global("dir_empty".into()),
+                                        Term::Global(":dir_insert_lazy_blob".into()),
+                                        Term::Global(":dir_empty".into()),
                                     ),
                                     Term::StrVal("text.bin".into()),
                                 ),
@@ -561,7 +561,7 @@ mod tests {
         let loop_sum = Term::app(
             Term::app(
                 Term::app(
-                    Term::app(Term::Global("for_range".into()), u64_ty.clone()),
+                    Term::app(Term::Global(":for_range".into()), u64_ty.clone()),
                     Term::u64_val(10),
                 ),
                 Term::u64_val(0),
@@ -585,7 +585,7 @@ mod tests {
         let converge = Term::app(
             Term::app(
                 Term::app(
-                    Term::app(Term::Global("iterate_until".into()), u64_ty.clone()),
+                    Term::app(Term::Global(":iterate_until".into()), u64_ty.clone()),
                     Term::u64_val(100),
                 ),
                 Term::u64_val(1),
@@ -624,7 +624,7 @@ mod tests {
             Term::array_ty(Term::u64_val(4), u64_ty.clone()),
             Term::app(
                 Term::app(
-                    Term::app(Term::Global("array_tabulate".into()), u64_ty.clone()),
+                    Term::app(Term::Global(":array_tabulate".into()), u64_ty.clone()),
                     Term::u64_val(4),
                 ),
                 Term::lam(Usage::Many, u64_ty.clone(), Term::u64_val(1)),
@@ -636,7 +636,7 @@ mod tests {
                     Term::app(
                         Term::app(
                             Term::app(
-                                Term::app(Term::Global("array_set".into()), u64_ty.clone()),
+                                Term::app(Term::Global(":array_set".into()), u64_ty.clone()),
                                 Term::u64_val(4),
                             ),
                             Term::Var(0),
@@ -649,7 +649,7 @@ mod tests {
                     Term::app(
                         Term::app(
                             Term::app(
-                                Term::app(Term::Global("array_reduce".into()), u64_ty.clone()),
+                                Term::app(Term::Global(":array_reduce".into()), u64_ty.clone()),
                                 Term::u64_val(4),
                             ),
                             Term::u64_val(0),
@@ -3202,7 +3202,7 @@ mod tests {
             let mut arr_term = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global("array_get".into()), Term::u64_ty()),
+                        Term::app(Term::Global(":array_get".into()), Term::u64_ty()),
                         Term::u64_val(1),
                     ),
                     Term::Var(0),
@@ -3214,7 +3214,7 @@ mod tests {
             }
             let init_arr = Term::app(
                 Term::app(
-                    Term::app(Term::Global("array_tabulate".into()), Term::u64_ty()),
+                    Term::app(Term::Global(":array_tabulate".into()), Term::u64_ty()),
                     Term::u64_val(1),
                 ),
                 Term::lam(Usage::Many, Term::u64_ty(), Term::u64_val(42)),
@@ -3760,7 +3760,7 @@ mod tests {
             );
             let empty_arr = Term::app(
                 Term::app(
-                    Term::app(Term::Global("array_tabulate".into()), Term::u64_ty()),
+                    Term::app(Term::Global(":array_tabulate".into()), Term::u64_ty()),
                     Term::u64_val(0),
                 ),
                 Term::lam(Usage::Many, Term::u64_ty(), Term::Var(0)),
@@ -3778,7 +3778,7 @@ mod tests {
             let loop_term = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global("for_range".into()), big_data.clone()),
+                        Term::app(Term::Global(":for_range".into()), big_data.clone()),
                         Term::u64_val(2_000),
                     ),
                     mk_big.clone(),
@@ -3844,7 +3844,7 @@ mod tests {
             let let_loop = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                        Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
                         Term::u64_val(500),
                     ),
                     Term::u64_val(0),
@@ -3896,7 +3896,7 @@ mod tests {
             let lz_loop = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                        Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
                         Term::u64_val(200),
                     ),
                     Term::u64_val(0),
@@ -3971,7 +3971,10 @@ mod tests {
                 Term::lazy_ty(Term::BytesTy),
                 body,
                 Term::app(
-                    Term::app(Term::Global("dir_tabulate_lazy".into()), Term::u64_val(400)),
+                    Term::app(
+                        Term::Global(":dir_tabulate_lazy".into()),
+                        Term::u64_val(400),
+                    ),
                     Term::lam(
                         Usage::Many,
                         Term::u64_ty(),
@@ -3987,7 +3990,7 @@ mod tests {
             let h = store.insert(SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("dir_churn"),
                 ClauseKind::Introduce {
-                    contract: Term::Global("Dir".into()),
+                    contract: Term::Global(":Dir".into()),
                     body: SlotBody::term(dir_term, vec![]),
                 },
             )));
@@ -4189,7 +4192,7 @@ mod tests {
             let loop_term = Term::app(
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                        Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
                         Term::u64_val(1_500),
                     ),
                     Term::u64_val(0),
@@ -4227,7 +4230,7 @@ mod tests {
                                         Term::app(
                                             Term::app(
                                                 Term::app(
-                                                    Term::Global("array_tabulate".into()),
+                                                    Term::Global(":array_tabulate".into()),
                                                     Term::u64_ty(),
                                                 ),
                                                 Term::u64_val(0),
@@ -5150,7 +5153,7 @@ mod tests {
                 Term::app(
                     Term::app(
                         Term::app(
-                            Term::app(Term::Global("for_range".into()), Term::u64_ty()),
+                            Term::app(Term::Global(":for_range".into()), Term::u64_ty()),
                             Term::u64_val(1500),
                         ),
                         Term::u64_val(0),

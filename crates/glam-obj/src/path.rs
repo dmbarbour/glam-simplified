@@ -390,22 +390,6 @@ impl PathMap {
         }
     }
 
-    /// Check if `path` matches an explicit non-root `None` rule (used to catch undeclared
-    /// forbidden global references without blocking ambient kernel builtins under `[] -> None`).
-    pub fn explicit_forbid_match(&self, path: &SlotPath) -> Option<Vec<String>> {
-        let key = path.to_leaf_key();
-        for len in (1..=key.len()).rev() {
-            if let Some(rhs) = self.rules.get(&key[..len]) {
-                return if rhs.is_none() {
-                    Some(key[..len].to_vec())
-                } else {
-                    None
-                };
-            }
-        }
-        None
-    }
-
     /// Returns `true` iff this `PathMap` contains at least one `None` (forbid) rule.
     pub fn has_forbids(&self) -> bool {
         self.rules.values().any(Option::is_none)

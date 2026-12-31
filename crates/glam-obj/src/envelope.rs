@@ -143,7 +143,7 @@ fn validate_wire_global(s: &str) -> Result<(), ObjError> {
         }
         return Ok(());
     }
-    if s == "@infer" || s == "@auto" {
+    if s == "@infer" || s == "@auto" || crate::resolve::is_builtin_global(s) {
         return Ok(());
     }
     if crate::path::parse_slot_symbol(s).is_none() {

@@ -2332,8 +2332,9 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R4-S5-02: OCC Tier-1 bypass via ambient builtin shadowing (`dir_empty`)
-        //           in BOTH landing orders!
+        // R4-S5-02: Disjoint `:`-prefixed builtin namespace guarantees user slot
+        // `dir_empty : :Bool` NEVER collides with builtin `:dir-empty` (both
+        // drafts commute cleanly in BOTH landing orders and pass QTT!).
         // ------------------------------------------------------------------
         for shadow_first in [false, true] {
             let proj = if shadow_first {
@@ -2365,10 +2366,14 @@ mod tests {
             let res = db
                 .land_draft(proj, second, "head", LandPolicy::AutoRebase)
                 .unwrap();
-            assert!(
-                matches!(res, LandOutcome::Tier2VerificationFailed { .. }),
-                "R4-S5-02 (shadow_first={shadow_first}): ambient builtin shadowing `dir_empty` MUST fail Tier 2, got {res:?}"
-            );
+            let landed = match res {
+                LandOutcome::Tier1Commuted { new_commit, .. } => new_commit,
+                other => panic!(
+                    "R4-S5-02 (shadow_first={shadow_first}): disjoint :dir-empty and user dir_empty MUST cleanly Tier1Commute, got {other:?}"
+                ),
+            };
+            db.check_commit(&landed, proj, Some("head"))
+                .expect("R4-S5-02: landed commit with both :dir-empty and user dir_empty must QTT-check cleanly");
         }
 
         // ------------------------------------------------------------------
@@ -2868,7 +2873,8 @@ mod tests {
                 "R5-S5-02c: removing use_c must invalidate cached Killed for (:introduce Color.Blue), got {r2:?}"
             );
 
-            // (d) Ambient-builtin shadowing mutant cache invalidation:
+            // (d) Disjoint `:`-prefixed builtins NEVER collide with user slots of the same name,
+            //     while replacing a real user slot `my_dir` kills `use_de` and invalidates on removal:
             db.create_project("mut_amb", None).unwrap();
             let c1 = db
                 .commit_delta_on_ref(
@@ -2876,8 +2882,11 @@ mod tests {
                     "head",
                     parse_tx_sexpr(
                         r#"(:tx
-                             (:introduce use_de : :Dir = :dir-empty)
-                             (:introduce META.mutant.shadow : :Str =
+                             (:introduce my_dir : :Dir = :dir-empty)
+                             (:introduce use_de : :Dir = my_dir)
+                             (:introduce META.mutant.break_type : :Str =
+                               "(:mutant (:expect-qtt) (:replace my_dir : :Bool = :true))")
+                             (:introduce META.mutant.user_dir_empty : :Str =
                                "(:mutant (:expect-qtt) (:introduce dir_empty : :Bool = :true))"))"#,
                     )
                     .unwrap()
@@ -2890,8 +2899,9 @@ mod tests {
                 .mutate_commit_laws(&c1, "mut_amb", Duration::from_millis(500))
                 .unwrap();
             assert_eq!(
-                r1.killed, 1,
-                "R5-S5-02d setup: shadowing dir_empty with Bool kills use_de"
+                (r1.killed, r1.survived),
+                (1, 1),
+                "R5-S5-02d setup: replacing user my_dir kills use_de while introducing user dir_empty never collides with :dir-empty ({r1:?})"
             );
             let c2 = db
                 .commit_delta_on_ref(
@@ -2906,8 +2916,8 @@ mod tests {
                 .mutate_commit_laws(&c2, "mut_amb", Duration::from_millis(500))
                 .unwrap();
             assert_eq!(
-                r2.survived, 1,
-                "R5-S5-02d: removing use_de must invalidate cached Killed for ambient dir_empty shadow, got {r2:?}"
+                r2.survived, 2,
+                "R5-S5-02d: removing use_de must invalidate cached Killed for break_type, got {r2:?}"
             );
         }
 
@@ -3719,8 +3729,8 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R7-S5-L2: `AutoScoped` `changed_proofs` MUST detect shadowed
-        // `:wrap-cycles` inside `META.proof.*`!
+        // R7-S5-L2: `AutoScoped` `changed_proofs` MUST detect user slot
+        // `wrap_cycles` (no longer an ambient builtin!) inside `META.proof.*`!
         // ------------------------------------------------------------------
         {
             db.create_project("r7_wrap_cycles", None).unwrap();
@@ -3732,7 +3742,7 @@ mod tests {
                         r#"(:tx
                           (:introduce wrap_cycles : (:-> :U64 :U64) = (:lam ($x : :U64) $x))
                           (:introduce META.proof.p : :Str
-                            = (:str.concat "(vc \"wc\" (goal (= " (:str.concat (:str.from-u64 (:wrap-cycles 1)) " 1)))")))
+                            = (:str.concat "(vc \"wc\" (goal (= " (:str.concat (:str.from-u64 (wrap_cycles 1)) " 1)))")))
                           (:introduce META.mutant.break_wc : :Str
                             = "(:mutant (:override wrap_cycles = (:lam ($x : :U64) 2)))"))"#,
                     )
@@ -3749,7 +3759,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 r1.killed, 1,
-                "R7-S5-L2: AutoScoped mutant overriding shadowed :wrap-cycles must kill META.proof.p ({r1:?})"
+                "R7-S5-L2: AutoScoped mutant overriding user wrap_cycles must kill META.proof.p ({r1:?})"
             );
         }
 
@@ -3880,9 +3890,9 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R8-S5-02: Mutant delta referencing raw ambient builtin `:dir-empty`
-        // MUST include `dir_empty` in `delta_reads` / `qtt_cone` so shadowing
-        // `dir_empty` in the base commit cannot share cache with unshadowed commits!
+        // R8-S5-02: Disjoint `:`-prefixed builtin `:dir-empty` NEVER collides
+        // with user slot `dir_empty : :U64 = 1`, while a mutant referencing
+        // user slot `dir_empty` (no `:`) tracks `dir_empty` in `qtt_cone`!
         // ------------------------------------------------------------------
         {
             db.create_project("r8_amb_1", None).unwrap();
@@ -3893,8 +3903,9 @@ mod tests {
                     parse_tx_sexpr(
                         r#"(:tx
                           (:introduce dir_empty : :U64 = 1)
-                          (:introduce META.mutant.use_dir : :Str
-                            = "(:mutant (:expect-qtt) (:introduce m : :Dir = :dir-empty))"))"#,
+                          (:introduce ok_builtin : :Dir = :dir-empty)
+                          (:introduce META.mutant.use_user_slot : :Str
+                            = "(:mutant (:expect-qtt) (:introduce m : :Dir = dir_empty))"))"#,
                     )
                     .unwrap()
                     .delta,
@@ -3902,10 +3913,11 @@ mod tests {
                     "v1",
                 )
                 .unwrap();
+            db.check_commit(&v1, "r8_amb_1", Some("head")).unwrap();
             let r1 = db.mutate_commit_laws(&v1, "r8_amb_1", timeout).unwrap();
             assert_eq!(
                 r1.killed, 1,
-                "R8-S5-02: shadowed dir_empty : U64 must kill mutant ({r1:?})"
+                "R8-S5-02: user slot dir_empty : U64 must kill mutant expecting Dir ({r1:?})"
             );
 
             db.create_project("r8_amb_2", None).unwrap();
@@ -3915,8 +3927,9 @@ mod tests {
                     "head",
                     parse_tx_sexpr(
                         r#"(:tx
-                          (:introduce META.mutant.use_dir : :Str
-                            = "(:mutant (:expect-qtt) (:introduce m : :Dir = :dir-empty))"))"#,
+                          (:introduce dir_empty : :Dir = :dir-empty)
+                          (:introduce META.mutant.use_user_slot : :Str
+                            = "(:mutant (:expect-qtt) (:introduce m : :Dir = dir_empty))"))"#,
                     )
                     .unwrap()
                     .delta,
@@ -3927,7 +3940,7 @@ mod tests {
             let r2 = db.mutate_commit_laws(&v2, "r8_amb_2", timeout).unwrap();
             assert_eq!(
                 r2.survived, 1,
-                "R8-S5-02: unshadowed dir_empty must survive (no stale cache hit!): {r2:?}"
+                "R8-S5-02: user slot dir_empty : Dir must survive (no stale cache hit!): {r2:?}"
             );
             assert_eq!(r2.cached, 0, "R8-S5-02: v2 must NOT hit v1's Killed cache");
         }
@@ -4240,13 +4253,13 @@ mod tests {
         let timeout = Duration::from_millis(500);
 
         // ------------------------------------------------------------------
-        // R9-S5-01 (HIGH): `scoped_mutant_law_v6` MUST include `firewall_digest`
-        // so `AmbientGuard` / default-deny `EdgeMap` firewalls and Phase-2
-        // `EdgeMap` remaps never serve stale mutant-cache hits!
+        // R9-S5-01 (HIGH): `scoped_mutant_law` MUST include `firewall_digest`
+        // so default-deny `EdgeMap` firewalls and Phase-2 `EdgeMap` remaps
+        // never serve stale mutant-cache hits!
         // ------------------------------------------------------------------
         {
             let mut dir_user = SpecNode::new();
-            dir_user.clauses = parse_tx_sexpr("(:tx (:abstract f : (:-> :Dir :U64)))")
+            dir_user.clauses = parse_tx_sexpr("(:tx (:introduce ok : :U64 = 1))")
                 .unwrap()
                 .delta
                 .clauses;
@@ -4254,43 +4267,59 @@ mod tests {
             db.backend().put_envelope(&dir_env).unwrap();
             let dir_sh = SpecHash::from_content_hash(dir_env.content_hash());
 
-            // Project 1: mounts `@dir_sh` through a default-deny `EdgeMap.refs()` (`[] -> None`).
-            // Mutant `(:alias Dir = :U64)` triggers `AmbientGuard` -> ForbiddenPath -> Killed!
+            // Project 1: mounts `@dir_sh` through a Phase-2 `EdgeMap.defs()` forbidding `secret`.
+            // Mutant `(:extend Sub (:introduce secret : :U64 = 99))` hits ForbiddenPath -> Killed!
             db.create_project("r9_fw_1", None).unwrap();
-            let deny_refs = EdgeMap::split(
-                PathMap::identity(),
-                PathMap::identity().forbid_prefix(std::iter::empty::<String>()),
-            );
+            let forbid_secret = EdgeMap::unified(PathMap::identity().forbid_prefix(["secret"]));
             let mut delta1 = parse_tx_sexpr(
                 r#"(:tx
-                  (:introduce META.mutant.shadow_dir : :Str
-                    = "(:mutant (:expect-qtt) (:alias Dir = :U64))"))"#,
+                  (:extend Sub (:introduce base_ok : :U64 = 1))
+                  (:introduce META.mutant.add_secret : :Str
+                    = "(:mutant (:expect-qtt) (:extend Sub (:introduce secret : :U64 = 99)))"))"#,
             )
             .unwrap()
             .delta;
-            delta1.add_parents.push(ParentEdge::Static {
-                spec: dir_sh.clone(),
-                edge_map: deny_refs,
-            });
+            delta1.clauses.push(glam_obj::SlotClause::new(
+                SlotPath::single("Sub2"),
+                glam_obj::ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::late_bound_mapped(
+                        1,
+                        SlotPath::single("Sub"),
+                        forbid_secret,
+                    )],
+                    ..SpecDelta::default()
+                }),
+            ));
+            delta1
+                .add_parents
+                .push(ParentEdge::static_parent(dir_sh.clone()));
             let c1 = db
                 .commit_delta_on_ref("r9_fw_1", "head", delta1, "t", "v1 deny firewall")
                 .unwrap();
             let r1 = db.mutate_commit_laws(&c1, "r9_fw_1", timeout).unwrap();
             assert_eq!(
                 r1.killed, 1,
-                "R9-S5-01a: default-deny AmbientGuard must kill `(:alias Dir = :U64)`: {r1:?}"
+                "R9-S5-01a: EdgeMap forbid_prefix(secret) must kill `(:extend Sub (:introduce secret ...))`: {r1:?}"
             );
 
-            // Project 2: mounts `@dir_sh` with identity `EdgeMap` (no firewall!).
-            // Same slots & hashes, SAME mutant -> `f : (:-> Dir :U64)` typechecks -> MUST Survive (`cached == 0`)!
+            // Project 2: identical slots & mutant, but `Sub2 -> Sub` uses identity `EdgeMap` (no firewall!).
+            // MUST NOT hit Project 1's Killed cache (`cached == 0`, `survived == 1`)!
             db.create_project("r9_fw_2", None).unwrap();
             let mut delta2 = parse_tx_sexpr(
                 r#"(:tx
-                  (:introduce META.mutant.shadow_dir : :Str
-                    = "(:mutant (:expect-qtt) (:alias Dir = :U64))"))"#,
+                  (:extend Sub (:introduce base_ok : :U64 = 1))
+                  (:introduce META.mutant.add_secret : :Str
+                    = "(:mutant (:expect-qtt) (:extend Sub (:introduce secret : :U64 = 99)))"))"#,
             )
             .unwrap()
             .delta;
+            delta2.clauses.push(glam_obj::SlotClause::new(
+                SlotPath::single("Sub2"),
+                glam_obj::ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::late_bound_at(1, SlotPath::single("Sub"))],
+                    ..SpecDelta::default()
+                }),
+            ));
             delta2.add_parents.push(ParentEdge::static_parent(dir_sh));
             let c2 = db
                 .commit_delta_on_ref("r9_fw_2", "head", delta2, "t", "v2 no firewall")

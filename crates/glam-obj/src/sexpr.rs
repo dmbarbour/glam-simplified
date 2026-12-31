@@ -20,7 +20,7 @@ use glam_hash::SpecHash;
 use glam_kernel::{ArithOp, CtorDecl, IntKind, PrimOp, ResourceMode, Term, Usage};
 
 use crate::path::{EdgeMap, PathMap, SlotPath};
-use crate::resolve::{ResolvedObject, ResolvedSlot, is_ambient_builtin_global};
+use crate::resolve::{ResolvedObject, ResolvedSlot, is_builtin_global};
 use crate::spec::{ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SpecDelta};
 
 /// Structured parse/elaboration error with line/column coordinates.
@@ -486,32 +486,30 @@ fn validate_decl_slot_path(raw: &str, allow_dot: bool) -> Result<SlotPath, Sexpr
     Ok(sp)
 }
 
-fn map_ambient_builtin(kw: &str) -> Option<&'static str> {
+fn map_builtin_global(kw: &str) -> Option<&'static str> {
     match kw {
-        "Dir" => Some("Dir"),
-        "Blob" => Some("Blob"),
-        "Cursor" => Some("Cursor"),
-        "Obligation" => Some("Obligation"),
-        "dir-empty" | "dir_empty" => Some("dir_empty"),
-        "dir-insert-blob" | "dir_insert_blob" => Some("dir_insert_blob"),
-        "dir-insert-dir" | "dir_insert_dir" => Some("dir_insert_dir"),
-        "dir-insert-lazy-blob" | "dir_insert_lazy_blob" => Some("dir_insert_lazy_blob"),
-        "dir-tabulate-lazy" | "dir_tabulate_lazy" => Some("dir_tabulate_lazy"),
-        "array-tabulate" | "array_tabulate" => Some("array_tabulate"),
-        "array-map" | "array_map" => Some("array_map"),
-        "array-reduce" | "array_reduce" => Some("array_reduce"),
-        "array-scan" | "array_scan" => Some("array_scan"),
-        "array-u32-to-bytes-le" | "array_u32_to_bytes_le" => Some("array_u32_to_bytes_le"),
-        "array-get" | "array_get" => Some("array_get"),
-        "array-set" | "array_set" => Some("array_set"),
-        "array-len" | "array_len" => Some("array_len"),
-        "for-range" | "for_range" => Some("for_range"),
-        "for-range-lin" | "for_range_lin" => Some("for_range_lin"),
-        "iterate-until" | "iterate_until" => Some("iterate_until"),
-        "par-pair" | "par_pair" => Some("par_pair"),
-        "bytes-concat" | "bytes_concat" => Some("bytes_concat"),
-        "wrap-cycles" | "wrap_cycles" => Some("wrap_cycles"),
-        "wrap-taint" | "wrap_taint" => Some("wrap_taint"),
+        "Dir" => Some(":Dir"),
+        "Blob" => Some(":Blob"),
+        "Cursor" => Some(":Cursor"),
+        "Obligation" => Some(":Obligation"),
+        "dir-empty" | "dir_empty" => Some(":dir_empty"),
+        "dir-insert-blob" | "dir_insert_blob" => Some(":dir_insert_blob"),
+        "dir-insert-dir" | "dir_insert_dir" => Some(":dir_insert_dir"),
+        "dir-insert-lazy-blob" | "dir_insert_lazy_blob" => Some(":dir_insert_lazy_blob"),
+        "dir-tabulate-lazy" | "dir_tabulate_lazy" => Some(":dir_tabulate_lazy"),
+        "array-tabulate" | "array_tabulate" => Some(":array_tabulate"),
+        "array-map" | "array_map" => Some(":array_map"),
+        "array-reduce" | "array_reduce" => Some(":array_reduce"),
+        "array-scan" | "array_scan" => Some(":array_scan"),
+        "array-u32-to-bytes-le" | "array_u32_to_bytes_le" => Some(":array_u32_to_bytes_le"),
+        "array-get" | "array_get" => Some(":array_get"),
+        "array-set" | "array_set" => Some(":array_set"),
+        "array-len" | "array_len" => Some(":array_len"),
+        "for-range" | "for_range" => Some(":for_range"),
+        "for-range-lin" | "for_range_lin" => Some(":for_range_lin"),
+        "iterate-until" | "iterate_until" => Some(":iterate_until"),
+        "par-pair" | "par_pair" => Some(":par_pair"),
+        "bytes-concat" | "bytes_concat" => Some(":bytes_concat"),
         _ => None,
     }
 }
@@ -712,7 +710,7 @@ impl ElabCtx {
             return Ok(Term::Var(idx));
         }
 
-        // 2. Builtin keyword / core type / ambient builtin (`:name`)
+        // 2. Builtin keyword / core type / runtime builtin (`:name`)
         if let Some(kw) = a.strip_prefix(':') {
             match kw {
                 "_" => return Ok(Term::Global("@infer".into())),
@@ -732,8 +730,8 @@ impl ElabCtx {
                 "I32" => return Ok(Term::IntTy(IntKind::I32)),
                 "I64" => return Ok(Term::IntTy(IntKind::I64)),
                 _ => {
-                    if let Some(amb) = map_ambient_builtin(kw) {
-                        return Ok(Term::Global(amb.to_string()));
+                    if let Some(builtin) = map_builtin_global(kw) {
+                        return Ok(Term::Global(builtin.to_string()));
                     }
                     return Err(SexprError::elab(format!("unknown builtin atom ':{kw}'")));
                 }
@@ -2747,7 +2745,7 @@ struct PrintLookup<'a> {
 
 fn format_schema_name(
     name: &str,
-    known_slots: &BTreeSet<SlotPath>,
+    _known_slots: &BTreeSet<SlotPath>,
     lookup: &PrintLookup<'_>,
 ) -> String {
     if let Some(own) = lookup.own_schema
@@ -2755,12 +2753,10 @@ fn format_schema_name(
     {
         return ".".to_string();
     }
-    let is_unshadowed_builtin =
-        is_ambient_builtin_global(name) && !known_slots.contains(&SlotPath::from_dotted(name));
     if let Some(carets) = lookup.shift_carets
         && !name.starts_with('^')
         && !name.starts_with('@')
-        && !is_unshadowed_builtin
+        && !name.starts_with(':')
     {
         return format!("{carets}{name}");
     }
@@ -2823,7 +2819,7 @@ fn infer_match_scrut_data(
 fn build_print_env_and_data(
     obj: &ResolvedObject,
 ) -> (glam_kernel::Env, BTreeMap<String, Vec<CtorDecl>>) {
-    let mut env = crate::infer::ambient_synth_env();
+    let mut env = crate::infer::builtin_synth_env();
     for (p, slot) in &obj.slots {
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
@@ -2981,10 +2977,6 @@ fn sigil_for_usage(u: Usage) -> char {
     }
 }
 
-fn fmt_ambient_global(name: &str) -> String {
-    format!(":{name}")
-}
-
 fn fmt_term(
     term: &Term,
     locals: &mut Vec<(String, Option<Term>)>,
@@ -3051,10 +3043,8 @@ fn fmt_term(
                 } else {
                     out.push_str(&format!("_{rest}"));
                 }
-            } else if is_ambient_builtin_global(name)
-                && !known_slots.contains(&SlotPath::from_dotted(name))
-            {
-                out.push_str(&fmt_ambient_global(name));
+            } else if is_builtin_global(name) {
+                out.push_str(name);
             } else {
                 let sp = SlotPath::from_dotted(name);
                 let disp = format_schema_name(name, known_slots, known_data);

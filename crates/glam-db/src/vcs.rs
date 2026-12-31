@@ -1137,7 +1137,7 @@ impl GlamDb {
         let proof_paths_arc = Arc::new(proof_paths);
 
         // Build complete reverse-dependency adjacency map across ALL slot kinds
-        // (`Term`, `DataDecl`, `StructDecl`, `Abstract`), raw refs (including ambient builtins),
+        // (`Term`, `DataDecl`, `StructDecl`, `Abstract`), raw user-slot refs,
         // late-bound prefix inheritance (`^Proto`), and base-spec trait-bundle prefixes (`R5-S5-02`, `R6-S5-01`, `R7-S5-01`)!
         let mut rev_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
         let mut slot_refs_tmp = BTreeSet::new();
@@ -2229,7 +2229,7 @@ impl GlamDb {
                     changed_deps.push(dp.clone());
                 }
             }
-            // Write-skew detection (`R2-S5-02`) + ambient builtin shadowing (`R4-S5-02`)!
+            // Write-skew detection (`R2-S5-02`) + unresolved user-slot introduction (`R4-S5-02`)!
             let draft_touched = |p: &SlotPath| -> bool {
                 draft_writes.contains(p) || path_under_any_prefix(p, &draft_remove_trees)
             };
@@ -3222,9 +3222,9 @@ fn delta_uses_trait_bundles(delta: &SpecDelta) -> bool {
     })
 }
 
-/// Collect EVERY raw slot/global symbol referenced by `slot` (WITHOUT filtering out symbols
-/// absent from `obj.slots`, so ambient builtins like `dir_empty` or `Dir` are preserved for
-/// shadowing detection in OCC, `R4-S5-02`).
+/// Collect EVERY raw user-slot symbol referenced by `slot` (skipping disjoint `:`-prefixed
+/// runtime builtins, WITHOUT filtering out symbols absent from `obj.slots`, so newly introduced
+/// user slots are caught by OCC write-skew detection, `R4-S5-02`).
 fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
     for dep in slot.all_deps() {
         out.insert(dep.path().clone());
@@ -3396,7 +3396,7 @@ fn collect_term_slot_refs(root: &Term, out: &mut BTreeSet<SlotPath>) {
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
         match t {
-            Term::Global(name) if !name.starts_with("@layer.") => {
+            Term::Global(name) if !name.starts_with("@layer.") && !name.starts_with(':') => {
                 out.insert(SlotPath::from_dotted(name));
             }
             Term::DataTy { name, .. }
@@ -3556,9 +3556,8 @@ fn collect_clause_writes(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Ve
     }
 }
 
-/// Collect every `SlotPath` referenced via `ReadDep` OR raw term global/data/ctor
-/// references (including ambient builtins like `:dir-empty`/`:Dir`/`:wrap-cycles` that carry
-/// empty `deps` until shadowed in the host object, `R8-S5-02`) inside a `SpecDelta`'s clauses.
+/// Collect every user `SlotPath` referenced via `ReadDep` OR raw term global/data/ctor
+/// references (skipping disjoint `:`-prefixed runtime builtins) inside a `SpecDelta`'s clauses.
 fn collect_delta_reads(delta: &SpecDelta) -> Vec<SlotPath> {
     let mut out = Vec::new();
     collect_clause_reads(&SlotPath(vec![]), &delta.clauses, &mut out);
@@ -3587,7 +3586,8 @@ fn push_term_reads(prefix: &SlotPath, root: &Term, out: &mut Vec<SlotPath>) {
                     && !name.starts_with("@using:")
                     && !name.starts_with("@bundle:")
                     && !name.starts_with("@bundle-var:")
-                    && !name.starts_with("@meta:") =>
+                    && !name.starts_with("@meta:")
+                    && !name.starts_with(':') =>
             {
                 Some(
                     name.strip_prefix("@ctor:")
@@ -3611,11 +3611,6 @@ fn push_term_reads(prefix: &SlotPath, root: &Term, out: &mut Vec<SlotPath>) {
                 match SlotPath::resolve_relative(prefix, depth, &path) {
                     Ok(p) => out.push(p),
                     Err((_, rel)) => out.push(rel),
-                }
-                // Bare ambient-builtin names (e.g. `dir_empty`, `Dir`, `wrap_cycles`) inside a
-                // nested `:extend` can ALSO resolve to root-level shadowing slots!
-                if depth == 0 && !prefix.is_empty() {
-                    out.push(path);
                 }
             } else {
                 let p = SlotPath::from_dotted(sym);
@@ -4301,8 +4296,8 @@ fn collect_store_late_bound_and_trait_deps(
 
 /// Compute the complete localized QTT / evaluation blast-radius cone of a mutant `delta`
 /// covering `RemoveTree` subtrees, open `:data`/`:struct` child mutations, `DataDecl`/`StructDecl`/
-/// `Abstract` reverse dependents, ambient-builtin shadowing, composed/multi-hop/remapped late-bound
-/// inheritance, base-spec trait-bundle members, transitive schema `delta_reads`, and parent
+/// `Abstract` reverse dependents, composed/multi-hop/remapped late-bound inheritance,
+/// base-spec trait-bundle members, transitive schema `delta_reads`, and parent
 /// mutations (`R5-S5-02`, `R6-S5-01`, `R7-S5-01`, `R8-S5-01`, `R8-S5-02`).
 #[allow(clippy::too_many_arguments)]
 fn compute_mutant_qtt_cone(
@@ -4673,7 +4668,7 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v11");
+    h.write_str("scoped_mutant_law_v12");
 
     // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`, `R10-S5-02`).
     h.write_digest(obj.firewall_digest);

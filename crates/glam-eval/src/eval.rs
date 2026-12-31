@@ -364,22 +364,19 @@ pub fn std_eval_env() -> Env {
     let bytes_ty = Term::BytesTy;
     let str_ty = Term::StrTy;
 
-    // Opaque Merkle artifact & assembly types (first-order data).
-    env.insert_opaque("Dir", Term::Type(0));
-    env.insert_opaque("Blob", Term::Type(0));
-    env.insert_opaque("Cursor", Term::Type(0));
+    // Opaque Merkle artifact & assembly types (`:`-prefixed, disjoint from user slots).
+    env.insert_opaque(":Dir", Term::Type(0));
+    env.insert_opaque(":Blob", Term::Type(0));
+    env.insert_opaque(":Cursor", Term::Type(0));
     env.insert_opaque(
-        "Obligation",
+        ":Obligation",
         Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
     );
-    let u64_fn = Term::arrow(Usage::Many, u64_ty.clone(), u64_ty.clone());
-    env.insert_opaque("wrap_cycles", u64_fn.clone());
-    env.insert_opaque("wrap_taint", u64_fn);
 
-    // `array_tabulate : (0 T : Type 0) -> (n : U64) -> (f : U64 -> T) -> Array n T`
+    // `:array_tabulate : (0 T : Type 0) -> (n : U64) -> (f : U64 -> T) -> Array n T`
     // De Bruijn under `T` (2), `n` (1), `f` (0): `Array (Var 1) (Var 2)`
     env.insert_opaque(
-        "array_tabulate",
+        ":array_tabulate",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -395,9 +392,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
+    // `:array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
     env.insert_opaque(
-        "array_map",
+        ":array_map",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -421,9 +418,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
+    // `:array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
     env.insert_opaque(
-        "array_get",
+        ":array_get",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -439,9 +436,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
+    // `:array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
     env.insert_opaque(
-        "array_set",
+        ":array_set",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -465,9 +462,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
+    // `:array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
     env.insert_opaque(
-        "array_reduce",
+        ":array_reduce",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -495,9 +492,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
+    // `:array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
     env.insert_opaque(
-        "array_scan",
+        ":array_scan",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -529,9 +526,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
+    // `:array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
     env.insert_opaque(
-        "array_u32_to_bytes_le",
+        ":array_u32_to_bytes_le",
         Term::pi(
             Usage::Zero,
             u64_ty.clone(),
@@ -543,9 +540,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
+    // `:for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
     env.insert_opaque(
-        "for_range",
+        ":for_range",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -569,9 +566,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
+    // `:for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
     env.insert_opaque_linear_poly(
-        "for_range_lin",
+        ":for_range_lin",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -596,9 +593,9 @@ pub fn std_eval_env() -> Env {
         1,
     );
 
-    // `iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
+    // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
-        "iterate_until",
+        ":iterate_until",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -622,9 +619,9 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
+    // `:par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
     env.insert_opaque(
-        "par_pair",
+        ":par_pair",
         Term::pi(
             Usage::Zero,
             Term::Type(0),
@@ -645,54 +642,54 @@ pub fn std_eval_env() -> Env {
     );
 
     // Lazy Merkle `Dir` constructors callable directly from `glam` terms!
-    env.insert_opaque("dir_empty", Term::Global("Dir".into()));
+    env.insert_opaque(":dir_empty", Term::Global(":Dir".into()));
     env.insert_opaque(
-        "dir_insert_blob",
+        ":dir_insert_blob",
         Term::arrow(
             Usage::Many,
-            Term::Global("Dir".into()),
+            Term::Global(":Dir".into()),
             Term::arrow(
                 Usage::Many,
                 str_ty.clone(),
-                Term::arrow(Usage::Many, bytes_ty.clone(), Term::Global("Dir".into())),
+                Term::arrow(Usage::Many, bytes_ty.clone(), Term::Global(":Dir".into())),
             ),
         ),
     );
     env.insert_opaque(
-        "dir_insert_dir",
+        ":dir_insert_dir",
         Term::arrow(
             Usage::Many,
-            Term::Global("Dir".into()),
+            Term::Global(":Dir".into()),
             Term::arrow(
                 Usage::Many,
                 str_ty.clone(),
                 Term::arrow(
                     Usage::Many,
-                    Term::Global("Dir".into()),
-                    Term::Global("Dir".into()),
+                    Term::Global(":Dir".into()),
+                    Term::Global(":Dir".into()),
                 ),
             ),
         ),
     );
     env.insert_opaque(
-        "dir_insert_lazy_blob",
+        ":dir_insert_lazy_blob",
         Term::arrow(
             Usage::Many,
-            Term::Global("Dir".into()),
+            Term::Global(":Dir".into()),
             Term::arrow(
                 Usage::Many,
                 str_ty.clone(),
                 Term::arrow(
                     Usage::Many,
                     Term::lazy_ty(bytes_ty.clone()),
-                    Term::Global("Dir".into()),
+                    Term::Global(":Dir".into()),
                 ),
             ),
         ),
     );
-    // `dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> Dir`
+    // `:dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> :Dir`
     env.insert_opaque(
-        "dir_tabulate_lazy",
+        ":dir_tabulate_lazy",
         Term::arrow(
             Usage::Many,
             u64_ty,
@@ -703,7 +700,7 @@ pub fn std_eval_env() -> Env {
                     Term::u64_ty(),
                     Term::sigma(Usage::Many, str_ty, Term::lazy_ty(bytes_ty)),
                 ),
-                Term::Global("Dir".into()),
+                Term::Global(":Dir".into()),
             ),
         ),
     );
@@ -714,18 +711,18 @@ pub fn std_eval_env() -> Env {
 /// Builtin runtime arity and `Usage::Zero` erased-parameter bitmask (`bit i == 1` => arg `i` is erased).
 fn builtin_spec(name: &str) -> Option<(usize, u32)> {
     match name {
-        "array_tabulate" => Some((3, 0b0001)),
-        "array_map" => Some((5, 0b00111)),
-        "array_get" => Some((4, 0b0011)),
-        "array_set" => Some((5, 0b0011)),
-        "array_reduce" => Some((5, 0b0011)),
-        "array_scan" => Some((5, 0b0011)),
-        "array_u32_to_bytes_le" => Some((2, 0b0001)),
-        "for_range" | "for_range_lin" => Some((4, 0b0001)),
-        "iterate_until" => Some((4, 0b0001)),
-        "par_pair" => Some((4, 0b0011)),
-        "dir_insert_blob" | "dir_insert_dir" | "dir_insert_lazy_blob" => Some((3, 0)),
-        "dir_tabulate_lazy" => Some((2, 0)),
+        ":array_tabulate" => Some((3, 0b0001)),
+        ":array_map" => Some((5, 0b00111)),
+        ":array_get" => Some((4, 0b0011)),
+        ":array_set" => Some((5, 0b0011)),
+        ":array_reduce" => Some((5, 0b0011)),
+        ":array_scan" => Some((5, 0b0011)),
+        ":array_u32_to_bytes_le" => Some((2, 0b0001)),
+        ":for_range" | ":for_range_lin" => Some((4, 0b0001)),
+        ":iterate_until" => Some((4, 0b0001)),
+        ":par_pair" => Some((4, 0b0011)),
+        ":dir_insert_blob" | ":dir_insert_dir" | ":dir_insert_lazy_blob" => Some((3, 0)),
+        ":dir_tabulate_lazy" => Some((2, 0)),
         _ => None,
     }
 }
@@ -3351,15 +3348,15 @@ impl ObjectEvaluator {
                 if let Term::Global(name) = head {
                     match (name.as_str(), spine.as_slice()) {
                         (
-                            "array_get" | "for_range" | "for_range_lin" | "iterate_until",
+                            ":array_get" | ":for_range" | ":for_range_lin" | ":iterate_until",
                             [elem_ty, _, _, _],
                         )
-                        | ("array_reduce", [elem_ty, _, _, _, _]) => {
+                        | (":array_reduce", [elem_ty, _, _, _, _]) => {
                             self.charge_term_weight_div(elem_ty, 16).ok()?;
                             return Some(UnfoldTerm::Owned((*elem_ty).clone()));
                         }
-                        ("array_tabulate", [elem_ty, len, _])
-                        | ("array_set", [elem_ty, len, _, _, _]) => {
+                        (":array_tabulate", [elem_ty, len, _])
+                        | (":array_set", [elem_ty, len, _, _, _]) => {
                             self.charge_term_weight_div(elem_ty, 16).ok()?;
                             self.charge_term_weight_div(len, 16).ok()?;
                             return Some(UnfoldTerm::Owned(Term::array_ty(
@@ -3367,7 +3364,7 @@ impl ObjectEvaluator {
                                 (*elem_ty).clone(),
                             )));
                         }
-                        ("array_map", [_, elem_b, len, _, _]) => {
+                        (":array_map", [_, elem_b, len, _, _]) => {
                             self.charge_term_weight_div(elem_b, 16).ok()?;
                             self.charge_term_weight_div(len, 16).ok()?;
                             return Some(UnfoldTerm::Owned(Term::array_ty(
@@ -3375,7 +3372,7 @@ impl ObjectEvaluator {
                                 (*elem_b).clone(),
                             )));
                         }
-                        ("array_scan", [elem_ty, len, _, _, _]) => {
+                        (":array_scan", [elem_ty, len, _, _, _]) => {
                             self.charge_term_weight_div(elem_ty, 16).ok()?;
                             self.charge_term_weight_div(len, 16).ok()?;
                             let se = self.shift_bounded_eval(elem_ty, 1)?;
@@ -3385,7 +3382,7 @@ impl ObjectEvaluator {
                                 se,
                             )));
                         }
-                        ("par_pair", [ty_a, ty_b, _, _]) => {
+                        (":par_pair", [ty_a, ty_b, _, _]) => {
                             self.charge_term_weight_div(ty_a, 16).ok()?;
                             self.charge_term_weight_div(ty_b, 16).ok()?;
                             let sb = self.shift_bounded_eval(ty_b, 1)?;
@@ -3395,7 +3392,7 @@ impl ObjectEvaluator {
                                 sb,
                             )));
                         }
-                        ("array_u32_to_bytes_le", [_, _]) => {
+                        (":array_u32_to_bytes_le", [_, _]) => {
                             return Some(UnfoldTerm::Owned(Term::BytesTy));
                         }
                         _ => {}
@@ -4070,7 +4067,7 @@ impl ObjectEvaluator {
                 }
             }
             Term::Global(name) => {
-                if name == "dir_empty" {
+                if name == ":dir_empty" {
                     return Ok(Value::dir(Dir::new()));
                 }
                 if builtin_spec(name).is_some() {
@@ -4725,7 +4722,7 @@ impl ObjectEvaluator {
                 }
             }
             Term::Global(name) => {
-                if name == "dir_empty" {
+                if name == ":dir_empty" {
                     return Ok(EnvSlot::with_mult(mult, Value::dir(Dir::new())));
                 }
                 if builtin_spec(name).is_some() {
@@ -4990,7 +4987,7 @@ impl ObjectEvaluator {
             }
             if spine.len() < arity {
                 let mut saved = Vec::with_capacity(spine.len());
-                let env_snap = if name == "par_pair" {
+                let env_snap = if name == ":par_pair" {
                     Some(self.snapshot_env(env)?)
                 } else {
                     None
@@ -5635,7 +5632,7 @@ impl ObjectEvaluator {
             for (i, a) in args.into_iter().enumerate() {
                 if i < 32 && (erased_mask & (1u32 << i)) != 0 {
                     saved.push(PendingArg::Slot(EnvSlot::val(Value::Erased)));
-                } else if name == "par_pair" {
+                } else if name == ":par_pair" {
                     saved.push(a);
                 } else {
                     saved.push(PendingArg::Slot(self.force_pending_arg(
@@ -5657,7 +5654,7 @@ impl ObjectEvaluator {
         }
         let mut it = batch.into_iter();
         let val = match name {
-            "array_tabulate" => {
+            ":array_tabulate" => {
                 let _t = it.next().unwrap();
                 let n_u64 = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5676,7 +5673,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
                 Value::Array(Arc::new(ArrayBuf::from_values(vals)))
             }
-            "array_map" => {
+            ":array_map" => {
                 let (_a, _b, _n) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
                 let sc = SecondClassFn {
                     slot: self.force_pending_arg(
@@ -5695,7 +5692,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_map(&buf, &sc, depth + 1, task_live)?;
                 Value::Array(Arc::new(ArrayBuf::from_values(vals)))
             }
-            "array_get" => {
+            ":array_get" => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let Some(buf) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5712,7 +5709,7 @@ impl ObjectEvaluator {
                 buf.get(idx)
                     .ok_or_else(|| EvalError::PrimOpError(format!("index {idx} out of bounds")))?
             }
-            "array_set" => {
+            ":array_set" => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let EnvSlot::Val { val: arr_v, .. } =
                     self.force_pending_arg(it.next().unwrap(), Usage::One, depth, task_live)?
@@ -5740,7 +5737,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Array(arc_buf)
             }
-            "array_reduce" => {
+            ":array_reduce" => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let empty = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
                 let sc = SecondClassFn {
@@ -5759,7 +5756,7 @@ impl ObjectEvaluator {
                 };
                 self.parallel_reduce(&buf, empty, &sc, depth + 1, task_live)?
             }
-            "array_scan" => {
+            ":array_scan" => {
                 let (_t, _n) = (it.next().unwrap(), it.next().unwrap());
                 let empty = self.force_pending_val(it.next().unwrap(), depth, task_live)?;
                 let sc = SecondClassFn {
@@ -5784,7 +5781,7 @@ impl ObjectEvaluator {
                     total,
                 )
             }
-            "array_u32_to_bytes_le" => {
+            ":array_u32_to_bytes_le" => {
                 let _n = it.next().unwrap();
                 let Some(buf) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5814,8 +5811,8 @@ impl ObjectEvaluator {
                 }
                 Value::bytes(bytes)
             }
-            "for_range" | "for_range_lin" => {
-                let is_lin = name == "for_range_lin";
+            ":for_range" | ":for_range_lin" => {
+                let is_lin = name == ":for_range_lin";
                 let _s = it.next().unwrap();
                 let n = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5870,7 +5867,7 @@ impl ObjectEvaluator {
                 }
                 state
             }
-            "iterate_until" => {
+            ":iterate_until" => {
                 let _s = it.next().unwrap();
                 let max_iters = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
@@ -5915,7 +5912,7 @@ impl ObjectEvaluator {
                 }
                 state
             }
-            "par_pair" => {
+            ":par_pair" => {
                 let (_a, _b) = (it.next().unwrap(), it.next().unwrap());
                 let pa = it.next().unwrap();
                 let pb = it.next().unwrap();
@@ -5946,7 +5943,7 @@ impl ObjectEvaluator {
                 self.arena.alloc_symbolic(task_live, 1);
                 Value::pair(va, vb)
             }
-            "dir_insert_blob" => {
+            ":dir_insert_blob" => {
                 let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .into_dir_arc()
@@ -5974,7 +5971,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Dir(dir_arc)
             }
-            "dir_insert_dir" => {
+            ":dir_insert_dir" => {
                 let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .into_dir_arc()
@@ -5999,7 +5996,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Dir(dir_arc)
             }
-            "dir_insert_lazy_blob" => {
+            ":dir_insert_lazy_blob" => {
                 let Some(mut dir_arc) = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .into_dir_arc()
@@ -6027,7 +6024,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Value::Dir(dir_arc)
             }
-            "dir_tabulate_lazy" => {
+            ":dir_tabulate_lazy" => {
                 let n_u64 = self
                     .force_pending_val(it.next().unwrap(), depth, task_live)?
                     .as_u64()
@@ -6185,7 +6182,7 @@ impl ObjectEvaluator {
         task_live: &mut usize,
     ) -> Result<Option<Value>, EvalError> {
         match name {
-            "array_tabulate" if spine.len() == 3 => {
+            ":array_tabulate" if spine.len() == 3 => {
                 let n_u64 = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
@@ -6198,7 +6195,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_tabulate(n, &sc, depth + 1, task_live)?;
                 Ok(Some(Value::Array(Arc::new(ArrayBuf::from_values(vals)))))
             }
-            "array_map" if spine.len() == 5 => {
+            ":array_map" if spine.len() == 5 => {
                 let sc = SecondClassFn {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
                 };
@@ -6211,7 +6208,7 @@ impl ObjectEvaluator {
                 let vals = self.parallel_map(&buf, &sc, depth + 1, task_live)?;
                 Ok(Some(Value::Array(Arc::new(ArrayBuf::from_values(vals)))))
             }
-            "array_get" if spine.len() == 4 => {
+            ":array_get" if spine.len() == 4 => {
                 let Some(buf) = self
                     .eval_inner(spine[2], env, depth + 1, task_live)?
                     .into_array()
@@ -6229,7 +6226,7 @@ impl ObjectEvaluator {
                     .ok_or_else(|| EvalError::PrimOpError(format!("index {idx} out of bounds")))?;
                 Ok(Some(v))
             }
-            "array_set" if spine.len() == 5 => {
+            ":array_set" if spine.len() == 5 => {
                 let mut arc_buf = self.take_array_arg(spine[2], env, depth, task_live)?;
                 let idx = self
                     .eval_inner(spine[3], env, depth + 1, task_live)?
@@ -6249,7 +6246,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Array(arc_buf)))
             }
-            "array_reduce" if spine.len() == 5 => {
+            ":array_reduce" if spine.len() == 5 => {
                 let empty = self.eval_inner(spine[2], env, depth + 1, task_live)?;
                 let sc = SecondClassFn {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
@@ -6263,7 +6260,7 @@ impl ObjectEvaluator {
                 let out = self.parallel_reduce(&buf, empty, &sc, depth + 1, task_live)?;
                 Ok(Some(out))
             }
-            "array_scan" if spine.len() == 5 => {
+            ":array_scan" if spine.len() == 5 => {
                 let empty = self.eval_inner(spine[2], env, depth + 1, task_live)?;
                 let sc = SecondClassFn {
                     slot: self.eval_to_slot(spine[3], env, Usage::Many, depth + 1, task_live)?,
@@ -6282,7 +6279,7 @@ impl ObjectEvaluator {
                     total,
                 )))
             }
-            "array_u32_to_bytes_le" if spine.len() == 2 => {
+            ":array_u32_to_bytes_le" if spine.len() == 2 => {
                 let Some(buf) = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .into_array()
@@ -6311,8 +6308,8 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(Value::bytes(bytes)))
             }
-            "for_range" | "for_range_lin" if spine.len() == 4 => {
-                let is_lin = name == "for_range_lin";
+            ":for_range" | ":for_range_lin" if spine.len() == 4 => {
+                let is_lin = name == ":for_range_lin";
                 let n = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
@@ -6355,7 +6352,7 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(state))
             }
-            "iterate_until" if spine.len() == 4 => {
+            ":iterate_until" if spine.len() == 4 => {
                 let max_iters = self
                     .eval_inner(spine[1], env, depth + 1, task_live)?
                     .as_u64()
@@ -6394,7 +6391,7 @@ impl ObjectEvaluator {
                 }
                 Ok(Some(state))
             }
-            "par_pair" if spine.len() == 4 => {
+            ":par_pair" if spine.len() == 4 => {
                 let guard = self.acquire_worker_slots(1);
                 let (va, vb) = if guard.reserved > 0 {
                     let me_a = Arc::clone(self);
@@ -6426,7 +6423,7 @@ impl ObjectEvaluator {
                 self.arena.alloc_symbolic(task_live, 1);
                 Ok(Some(Value::pair(va, vb)))
             }
-            "dir_insert_blob" if spine.len() == 3 => {
+            ":dir_insert_blob" if spine.len() == 3 => {
                 let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .into_dir_arc()
@@ -6454,7 +6451,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir_arc)))
             }
-            "dir_insert_dir" if spine.len() == 3 => {
+            ":dir_insert_dir" if spine.len() == 3 => {
                 let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .into_dir_arc()
@@ -6479,7 +6476,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir_arc)))
             }
-            "dir_insert_lazy_blob" if spine.len() == 3 => {
+            ":dir_insert_lazy_blob" if spine.len() == 3 => {
                 let Some(mut dir_arc) = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .into_dir_arc()
@@ -6507,7 +6504,7 @@ impl ObjectEvaluator {
                     .map_err(EvalError::PrimOpError)?;
                 Ok(Some(Value::Dir(dir_arc)))
             }
-            "dir_tabulate_lazy" if spine.len() == 2 => {
+            ":dir_tabulate_lazy" if spine.len() == 2 => {
                 let n_u64 = self
                     .eval_inner(spine[0], env, depth + 1, task_live)?
                     .as_u64()
