@@ -482,7 +482,21 @@ impl SymExpr {
     }
 }
 
-/// McCarthy read-over-write simplification for `(select mem addr)`:
+/// Check if `a - b` cancels to a 64-bit constant `k` when `a` and `b` are ALREADY simplified,
+/// without re-invoking `.simplify()` on opaque subexpressions (`O(N)` linear on nested `Select`s, `R9-S4-02`).
+fn linear_const_diff_presimplified(a: &SymExpr, b: &SymExpr) -> Option<u64> {
+    let mut coeffs: BTreeMap<SymAtom, i128> = BTreeMap::new();
+    let mut const_acc: u64 = 0;
+    collect_linear_presimplified(a, 1, &mut coeffs, &mut const_acc);
+    collect_linear_presimplified(b, -1, &mut coeffs, &mut const_acc);
+    if coeffs.values().all(|&c| c == 0) {
+        Some(const_acc)
+    } else {
+        None
+    }
+}
+
+/// McCarthy read-over-write simplification for `(select mem addr)` where `addr` is ALREADY simplified:
 /// - `select(store(m, a, v), b)` -> `v` when `a - b == 0`
 /// - `select(store(m, a, v), b)` -> `select(m, b)` when `a - b == Const(k)` with `k != 0` (disjoint slots!)
 fn simplify_select(mem: &SymMem, addr: &SymExpr) -> SymExpr {
@@ -492,11 +506,10 @@ fn simplify_select(mem: &SymMem, addr: &SymExpr) -> SymExpr {
         }
         SymMem::Store(inner, store_addr, val) => {
             let sa = store_addr.simplify();
-            let diff = SymExpr::bv_sub(sa.clone(), addr.clone()).simplify();
-            match diff {
-                SymExpr::Const(0) => val.simplify(),
-                SymExpr::Const(_) => simplify_select(inner, addr),
-                _ => SymExpr::Select(
+            match linear_const_diff_presimplified(&sa, addr) {
+                Some(0) => val.simplify(),
+                Some(_) => simplify_select(inner, addr),
+                None => SymExpr::Select(
                     Box::new(SymMem::Store(
                         Box::new(inner.simplify()),
                         Box::new(sa),
@@ -542,6 +555,46 @@ impl SymAtom {
     }
 }
 
+fn collect_linear_presimplified(
+    expr: &SymExpr,
+    sign: i128,
+    coeffs: &mut BTreeMap<SymAtom, i128>,
+    const_acc: &mut u64,
+) {
+    match expr {
+        SymExpr::Const(v) => {
+            if sign > 0 {
+                *const_acc = const_acc.wrapping_add(*v);
+            } else {
+                *const_acc = const_acc.wrapping_sub(*v);
+            }
+        }
+        SymExpr::InitReg(r) => {
+            *coeffs.entry(SymAtom::InitReg(*r)).or_insert(0) += sign;
+        }
+        SymExpr::Param(s) => {
+            *coeffs.entry(SymAtom::Param(s.clone())).or_insert(0) += sign;
+        }
+        SymExpr::PoolAddr(k) => {
+            *coeffs.entry(SymAtom::PoolAddr(*k)).or_insert(0) += sign;
+        }
+        SymExpr::Sym(s) => {
+            *coeffs.entry(SymAtom::Sym(s.clone())).or_insert(0) += sign;
+        }
+        SymExpr::Add(a, b) => {
+            collect_linear_presimplified(a, sign, coeffs, const_acc);
+            collect_linear_presimplified(b, sign, coeffs, const_acc);
+        }
+        SymExpr::Sub(a, b) => {
+            collect_linear_presimplified(a, sign, coeffs, const_acc);
+            collect_linear_presimplified(b, -sign, coeffs, const_acc);
+        }
+        other => {
+            *coeffs.entry(SymAtom::Opaque(other.clone())).or_insert(0) += sign;
+        }
+    }
+}
+
 fn collect_linear(
     expr: &SymExpr,
     sign: i128,
@@ -578,15 +631,7 @@ fn collect_linear(
         }
         other => {
             let simp = other.simplify();
-            if let SymExpr::Const(v) = simp {
-                if sign > 0 {
-                    *const_acc = const_acc.wrapping_add(v);
-                } else {
-                    *const_acc = const_acc.wrapping_sub(v);
-                }
-            } else {
-                *coeffs.entry(SymAtom::Opaque(simp)).or_insert(0) += sign;
-            }
+            collect_linear_presimplified(&simp, sign, coeffs, const_acc);
         }
     }
 }

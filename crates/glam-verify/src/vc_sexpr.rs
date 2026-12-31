@@ -266,7 +266,7 @@ fn eval_hoare_prog(args: &[Sexpr], out: &mut VCSet, depth: usize) -> Result<(), 
                     assumptions.clone(),
                     Pred::aligned(addr.clone(), 8),
                 ));
-                let val = SymExpr::select(st.mem.clone(), addr).simplify();
+                let val = SymExpr::select(st.mem.clone(), addr);
                 st.set_reg(rd, val);
             }
             "assert-aligned" => {
