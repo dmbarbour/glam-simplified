@@ -19,10 +19,11 @@ use glam_obj::{
     SpecNode, SpecStore, blast_radius, check_object, eval_cone, parse_mutant_sexpr, resolve_object,
 };
 use glam_verify::{
-    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, MutantOutcome, MutationCache, MutationReport,
-    Pred, SolverBackend, VCSet, VerificationCondition, VerifyCache, VerifyFailure, VerifyOutcome,
-    VerifyReport, build_fn_log_add, is_vc_data_type, package_pcc_dir, parse_vc_spec,
-    run_law_mutations, vc_set_from_value_with_obj, verify_vc_set, verify_vc_set_detailed,
+    BuiltInSymbolicSolver, FnLogAddBug, LawMutant, LeanExportPackage, MutantOutcome, MutationCache,
+    MutationReport, Pred, SolverBackend, VCSet, VerificationCondition, VerifyCache, VerifyFailure,
+    VerifyOutcome, VerifyReport, build_fn_log_add, build_lean_export_package, is_vc_data_type,
+    package_pcc_dir, parse_vc_spec, run_law_mutations, vc_set_from_value_with_obj, verify_vc_set,
+    verify_vc_set_detailed,
 };
 
 use crate::backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s, to_verify_cert};
@@ -902,14 +903,14 @@ impl GlamDb {
         self.eval_spec_slot(&root_spec, path, cfg)
     }
 
-    /// Verify all object-declared `*.META.proof.*` obligations (and Scenario A `fn_log_add`
-    /// Hoare VCs when present) on `root_spec_cas`, backed by `cache.sqlite`, and store
-    /// `NodeKind::Witness` envelopes in `durable.sqlite`.
-    pub fn verify_spec_hoare(
+    /// Collect the resolved object, full `VCSet` (all `*.META.proof.*` obligations plus
+    /// Scenario A `fn_log_add` Hoare VCs when present), `*.META.tactic.*` hints, and `stack_align`.
+    pub fn collect_spec_verification_bundle(
         &self,
         root_spec_cas: &ContentHash,
         project: &str,
-    ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
+        require_proof_slots: bool,
+    ) -> Result<(ResolvedObject, VCSet, BTreeMap<String, String>, u64), DbError> {
         let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
         let has_fn_log_add = obj.slots.contains_key(&SlotPath::single("fn_log_add"));
         let stack_align = if has_fn_log_add {
@@ -934,12 +935,44 @@ impl GlamDb {
             for (_, vc) in frag.vcs.iter() {
                 all_vcs.push(vc.clone());
             }
-        } else if proof_slot_count == 0 {
+        } else if require_proof_slots && proof_slot_count == 0 {
             return Err(DbError::ProofVerificationFailed {
                 goal: "META.proof.*".into(),
                 reason: "object declares no *.META.proof.* slots to verify".into(),
             });
         }
+        Ok((obj, all_vcs, tactics, stack_align))
+    }
+
+    /// Build an independent Lean 4.37.1 verification package (`HoareVCs.lean` + `ObjectTerms.lean` +
+    /// `lean-toolchain` + `README.md`) for `root_spec_cas`.
+    pub fn export_spec_lean_package(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
+        ref_label: &str,
+    ) -> Result<LeanExportPackage, DbError> {
+        let (obj, all_vcs, _tactics, _align) =
+            self.collect_spec_verification_bundle(root_spec_cas, project, false)?;
+        Ok(build_lean_export_package(
+            &obj,
+            &all_vcs,
+            project,
+            ref_label,
+            &root_spec_cas.to_uri_string(),
+        ))
+    }
+
+    /// Verify all object-declared `*.META.proof.*` obligations (and Scenario A `fn_log_add`
+    /// Hoare VCs when present) on `root_spec_cas`, backed by `cache.sqlite`, and store
+    /// `NodeKind::Witness` envelopes in `durable.sqlite`.
+    pub fn verify_spec_hoare(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
+    ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
+        let (_obj, all_vcs, tactics, stack_align) =
+            self.collect_spec_verification_bundle(root_spec_cas, project, true)?;
 
         let mut verify_cache = VerifyCache::new();
         let mut cached_by_goal = BTreeMap::new();

@@ -21,6 +21,7 @@ pub use codec::{
 };
 pub use demo::{seed_demo_projects, seed_demo_projects_with_force};
 pub use error::DbError;
+pub use glam_verify::LeanExportPackage;
 pub use types::{
     CacheStats, CategoryStats, CommitNode, DiscoveryRecord, FootprintSummary, ProjectCacheStats,
     RefEntry, RefKind, RemoteEntry, RemoteRefEntry, SemanticChangeKind, SemanticDiffEntry,

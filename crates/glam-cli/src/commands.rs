@@ -949,14 +949,35 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
 fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     let mut json_mode = false;
+    let mut export_lean_dir: Option<PathBuf> = None;
     let mut target: Option<&str> = None;
-    for a in args {
-        match a.as_str() {
-            "--json" => json_mode = true,
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--export-lean" => {
+                if export_lean_dir.is_some() {
+                    return Err("--export-lean specified more than once".into());
+                }
+                let raw = args
+                    .get(i + 1)
+                    .ok_or("--export-lean requires an output directory path")?;
+                if raw.is_empty() || raw.starts_with('-') {
+                    return Err(format!("invalid --export-lean directory '{raw}'"));
+                }
+                export_lean_dir = Some(PathBuf::from(raw));
+                i += 2;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown verify flag '{other}'"));
             }
-            other if target.is_none() => target = Some(other),
+            other if target.is_none() => {
+                target = Some(other);
+                i += 1;
+            }
             other => return Err(format!("unexpected verify argument '{other}'")),
         }
     }
@@ -978,6 +999,41 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             return Err(e.to_string());
         }
     };
+
+    let lean_summary = if let Some(dir) = export_lean_dir {
+        let pkg = db
+            .export_spec_lean_package(&resolved.root_spec_cas, proj, ref_name)
+            .map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create lean export dir '{}': {e}", dir.display()))?;
+        let tc_path = dir.join("lean-toolchain");
+        let vc_path = dir.join("HoareVCs.lean");
+        let obj_path = dir.join("ObjectTerms.lean");
+        let readme_path = dir.join("README.md");
+        fs::write(&tc_path, &pkg.toolchain)
+            .map_err(|e| format!("write '{}': {e}", tc_path.display()))?;
+        fs::write(&vc_path, &pkg.hoare_vcs.lean_source)
+            .map_err(|e| format!("write '{}': {e}", vc_path.display()))?;
+        fs::write(&obj_path, &pkg.object_terms.lean_source)
+            .map_err(|e| format!("write '{}': {e}", obj_path.display()))?;
+        fs::write(&readme_path, &pkg.readme)
+            .map_err(|e| format!("write '{}': {e}", readme_path.display()))?;
+        let exported_slots = pkg.object_terms.exported_data.len()
+            + pkg.object_terms.exported_structs.len()
+            + pkg.object_terms.exported_abstracts.len()
+            + pkg.object_terms.exported_terms.len();
+        Some((
+            dir,
+            vc_path,
+            obj_path,
+            pkg.hoare_vcs.theorems.len(),
+            exported_slots,
+            pkg.object_terms.skipped_slots.len(),
+        ))
+    } else {
+        None
+    };
+
     if json_mode {
         let certs: Vec<String> = rep
             .certificates
@@ -991,8 +1047,17 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 )
             })
             .collect();
+        let lean_field = match &lean_summary {
+            Some((dir, vc_path, obj_path, vc_count, slot_count, skipped_count)) => format!(
+                ",\"lean_export\":{{\"dir\":{},\"hoare_vcs_file\":{},\"object_terms_file\":{},\"vc_theorems\":{vc_count},\"exported_slots\":{slot_count},\"skipped_slots\":{skipped_count}}}",
+                json::escape(&dir.to_string_lossy()),
+                json::escape(&vc_path.to_string_lossy()),
+                json::escape(&obj_path.to_string_lossy()),
+            ),
+            None => String::new(),
+        };
         println!(
-            "{{\"status\":\"verified\",\"project\":{},\"ref\":{},\"stack_align\":{align},\"solved\":{},\"cached\":{},\"witnesses\":{},\"certificates\":[{}]}}",
+            "{{\"status\":\"verified\",\"project\":{},\"ref\":{},\"stack_align\":{align},\"solved\":{},\"cached\":{},\"witnesses\":{},\"certificates\":[{}]{lean_field}}}",
             json::escape(proj),
             json::escape(ref_name),
             rep.solved_count,
@@ -1008,6 +1073,17 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             rep.certificates.len(),
             wits.len()
         );
+        if let Some((dir, vc_path, obj_path, vc_count, slot_count, skipped_count)) = &lean_summary {
+            println!(
+                "EXPORTED LEAN 4 -> {} (HoareVCs={}, ObjectTerms={} slots [{} skipped]):\n  {}\n  {}",
+                dir.display(),
+                vc_count,
+                slot_count,
+                skipped_count,
+                vc_path.display(),
+                obj_path.display(),
+            );
+        }
     }
     Ok(())
 }
@@ -2366,6 +2442,7 @@ pub(crate) fn shell_target_spec(
                 | "-e"
                 | "--entry"
                 | "--as"
+                | "--export-lean"
         ) {
             i += 2;
             continue;
@@ -2605,7 +2682,7 @@ fn print_help() {
            land <draft> [--into <ref>] [--policy auto-rebase|tier1|strict-cas] [--json]\n\
            check [<ref>] [--json]                 Incremental QTT check (persistent cache.sqlite)\n\
            eval [<ref>] <slot> [--threads N] [--json]\n\
-           verify [<ref>] [--json]                Verify *.META.proof.* + Hoare VCs\n\
+           verify [<ref>] [--export-lean <dir>] [--json]  Verify *.META.proof.* + Hoare VCs (optional Lean 4 export)\n\
            mutate [<ref>] [--timeout-ms N] [--json]\n\
            view [<ref>] [<slot>] [--html|--src]   Inspect docs/views/slots or canonical S-expr\n\
            query spec-hash|slots|mro|footprint|blast|search ... [--json]\n\
