@@ -9326,4 +9326,362 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn audit_r14_s2_astdepth_metering_scc_deps_and_traits() {
+        use crate::sexpr::{parse_term_sexpr, parse_tx_sexpr};
+        use glam_kernel::{Env, Term, Usage};
+        use std::collections::BTreeMap;
+
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).expect("parse tx");
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+
+        // ------------------------------------------------------------------
+        // R14-S2-01 (HIGH): `sexpr.rs` `ast_depth` MUST meter `push_binder_telescope`,
+        // `:alias`, and nested `(:let* ...)` `:borrow` chains!
+        // ------------------------------------------------------------------
+        {
+            // (1a) 4-level nested 75-binder telescope -> depth 300 > MAX_NON_LET_DEPTH (128)!
+            let mut nested_lam = String::from(":U64");
+            for _ in 0..4 {
+                let mut binders = String::new();
+                for _ in 0..74 {
+                    binders.push_str("(!x : :U64) ");
+                }
+                binders.push_str(&format!("(!x : {nested_lam})"));
+                nested_lam = format!("(:lam ({binders}) 0)");
+            }
+            assert!(
+                parse_term_sexpr(&nested_lam).is_err(),
+                "R14-S2-01a: nested binder telescopes exceeding MAX_NON_LET_DEPTH must be rejected"
+            );
+
+            // (1b) 3-level nested `(:let* ...)` each with 60 `:borrow` steps -> 180 > 128!
+            let mut nested_borrow = String::from("0");
+            for lvl in 0..3 {
+                let mut binds = String::new();
+                for i in 0..60 {
+                    binds.push_str(&format!(
+                        "($r_{lvl}_{i} : :U64 (:borrow $x as &b_{lvl}_{i} in 0)) "
+                    ));
+                }
+                nested_borrow = format!("(:let* ({binds}) {nested_borrow})");
+            }
+            let src_1b = format!("(:lam (($x : :U64)) {nested_borrow})");
+            assert!(
+                parse_term_sexpr(&src_1b).is_err(),
+                "R14-S2-01b: nested :let* :borrow chains exceeding MAX_NON_LET_DEPTH must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S2-02 (HIGH): Nominal `lower_with_sentinel` & `expand_using_binder_body`
+        // `StrVal`/`BytesVal` MUST charge `LowerCtx`!
+        // ------------------------------------------------------------------
+        {
+            // (2a) Nominal struct with 400 fields + 1,000-step `:let*` of `(:with ...)` -> 400k > 250k!
+            let mut store = SpecStore::new();
+            let mut node = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("Big"),
+                ClauseKind::Introduce {
+                    contract: Term::Type(0),
+                    body: SlotBody::StructSchema {
+                        is_opaque: true,
+                        mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                    },
+                },
+            ));
+            for i in 0..400usize {
+                node = node.with_clause(SlotClause::new(
+                    SlotPath::new(["Big", &format!("f{i}")]),
+                    ClauseKind::Introduce {
+                        contract: Term::Type(0),
+                        body: SlotBody::StructField {
+                            field_ty: Term::u64_ty(),
+                            deps: vec![],
+                        },
+                    },
+                ));
+            }
+            let with_step = Term::app(
+                Term::app(Term::Global("@with:Big".into()), Term::Var(0)),
+                Term::RecordVal(vec![("f0".into(), Term::u64_val(1))]),
+            );
+            let mut chain = Term::Var(0);
+            for _ in 0..1_000 {
+                chain = Term::let_in(
+                    Usage::Many,
+                    Term::Global("Big".into()),
+                    with_step.clone(),
+                    chain,
+                );
+            }
+            node = node.with_clause(SlotClause::new(
+                SlotPath::single("bomb"),
+                ClauseKind::Introduce {
+                    contract: Term::arrow(
+                        Usage::Many,
+                        Term::Global("Big".into()),
+                        Term::Global("Big".into()),
+                    ),
+                    body: SlotBody::term(
+                        Term::lam(Usage::Many, Term::Global("Big".into()), chain),
+                        vec![ReadDep::impl_dep(SlotPath::single("Big"))],
+                    ),
+                },
+            ));
+            let sh = store.insert(node);
+            let res = resolve_object(&mut store, sh);
+            assert!(
+                matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
+                "R14-S2-02a: nominal lower_with_sentinel must charge m fields (got {res:?})"
+            );
+
+            // (2b) 40 nested `@using:T` around 1 MiB `StrVal` -> 40 * 16385 = 655k > 250k!
+            let mut store2 = SpecStore::new();
+            let big_s = Term::StrVal("A".repeat(1_048_576));
+            let mut nested = big_s;
+            let mut ct = Term::StrTy;
+            for _ in 0..40 {
+                nested = Term::lam(Usage::Many, Term::Global("@using:T".into()), nested);
+                ct = Term::pi(Usage::Many, Term::Global("@using:T".into()), ct);
+            }
+            let sh2 = store2.insert(
+                SpecNode::new()
+                    .with_clause(SlotClause::new(
+                        SlotPath::new(["T", "m"]),
+                        ClauseKind::Abstract {
+                            contract: Term::u64_ty(),
+                            deps: vec![],
+                        },
+                    ))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("str_bomb"),
+                        ClauseKind::Introduce {
+                            contract: ct,
+                            body: SlotBody::term(nested, vec![]),
+                        },
+                    )),
+            );
+            let res2 = resolve_object(&mut store2, sh2);
+            assert!(
+                matches!(res2, Err(ObjError::ResourceLimitExceeded(_))),
+                "R14-S2-02b: expand_using_binder_body must charge StrVal weight per level (got {res2:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S2-03 (HIGH): `PathMap::try_compose_metered` identity fast-path
+        // MUST charge rule/segment clone work!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let b = store.insert(SpecNode::new());
+            let mut a_node = SpecNode::new();
+            for _ in 0..1_000 {
+                a_node = a_node.with_parent(ParentEdge::static_parent(b.clone()));
+            }
+            let a = store.insert(a_node);
+            let mut rules = BTreeMap::new();
+            for i in 0..1_000usize {
+                rules.insert(
+                    vec![format!("p{i}"), "a".into(), "b".into(), "c".into()],
+                    Some(vec![format!("q{i}"), "x".into(), "y".into(), "z".into()]),
+                );
+            }
+            let big_pm = PathMap::from_rules(rules).unwrap();
+            let root = store.insert(
+                SpecNode::new().with_parent(ParentEdge::mapped(a, EdgeMap::unified(big_pm))),
+            );
+            let res = resolve_object(&mut store, root);
+            assert!(
+                matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
+                "R14-S2-03: identity fast-path cloning 1000x 1000-rule PathMap must trip compose budget (got {res:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S2-04 (HIGH): `partition_inductives_by_scc` MUST inspect `def.ty`
+        // of opaque/non-alias slots (not just `def.body`)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Z_Tag () (A))
+                  (:abstract z_val : Z_Tag)
+                  (:data A_Holder () (Mk (~ (:match ^z_val ^Z_Tag (:Type 0) (:arm A () :U64))))))"#,
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh)
+                .expect("R14-S2-04: A_Holder referencing Z_Tag via opaque z_val.ty MUST register after Z_Tag");
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S2-05 (HIGH): Contract `ReadDep::Impl` (`:unfold`) MUST survive
+        // across `Introduce`/`Default`/`Replace` -> `Override(None)` AND stay
+        // C3 order-independent in `Abstract`-vs-`Introduce` diamonds!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce flag : :Bool = :true)
+                  (:introduce f : (:if (:unfold flag) :U64 :Bool) = 1)
+                  (:override f = 2))"#,
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh).expect(
+                "R14-S2-05a: Introduce (:unfold flag) contract dep must survive Override(None)",
+            );
+
+            let base = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce flag : :Bool = :true)
+                  (:abstract f : (:if flag :U64 :Bool)))"#,
+            );
+            let left = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base.clone()))
+                    .with_clause(
+                        parse_tx_sexpr("(:tx (:abstract f : (:if (:unfold flag) :U64 :Bool)))")
+                            .unwrap()
+                            .delta
+                            .clauses
+                            .pop()
+                            .unwrap(),
+                    ),
+            );
+            let right = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base))
+                    .with_clause(
+                        parse_tx_sexpr("(:tx (:introduce f : (:if flag :U64 :Bool) = 42))")
+                            .unwrap()
+                            .delta
+                            .clauses
+                            .pop()
+                            .unwrap(),
+                    ),
+            );
+            let j1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(left.clone()))
+                    .with_parent(ParentEdge::static_parent(right.clone())),
+            );
+            let j2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(right))
+                    .with_parent(ParentEdge::static_parent(left)),
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), j1)
+                .expect("R14-S2-05b: Join(Left, Right) must check cleanly");
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), j2)
+                .expect("R14-S2-05b: Join(Right, Left) must preserve Abstract (:unfold flag) dep symmetrically");
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S2-06 (MEDIUM): Phase-2 `remount_local_sym` MUST reject malformed
+        // in-memory `Term::Global`s (`@meta:0`, `a..b`, `Foo) (Bar`)!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let bad_child = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("x"),
+                ClauseKind::Introduce {
+                    contract: Term::u64_ty(),
+                    body: SlotBody::term(Term::Global("@meta:0".into()), vec![]),
+                },
+            )));
+            let host = store.insert(SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("A"),
+                ClauseKind::Extend(SpecDelta {
+                    add_parents: vec![ParentEdge::static_parent(bad_child)],
+                    ..SpecDelta::default()
+                }),
+            )));
+            let res = resolve_object(&mut store, host);
+            assert!(
+                matches!(res, Err(ObjError::EnvelopeDecode(_))),
+                "R14-S2-06: Phase-2 remount_local_sym must reject malformed Global '@meta:0' (got {res:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S2-07 (MEDIUM): `Introduce` vs `Remove + Introduce` diamond
+        // MUST return the exact same error variant in BOTH C3 orders!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let root = insert_tx(&mut store, "(:tx (:abstract x : :U64))");
+            let left = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(root.clone()))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(1), vec![]),
+                        },
+                    )),
+            );
+            let right = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(root))
+                    .with_clause(SlotClause::new(SlotPath::single("x"), ClauseKind::Remove))
+                    .with_clause(SlotClause::new(
+                        SlotPath::single("x"),
+                        ClauseKind::Introduce {
+                            contract: Term::u64_ty(),
+                            body: SlotBody::term(Term::u64_val(2), vec![]),
+                        },
+                    )),
+            );
+            let j1 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(left.clone()))
+                    .with_parent(ParentEdge::static_parent(right.clone())),
+            );
+            let j2 = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(right))
+                    .with_parent(ParentEdge::static_parent(left)),
+            );
+            let r1 = resolve_object(&mut store, j1);
+            let r2 = resolve_object(&mut store, j2);
+            assert!(
+                matches!(r1, Err(ObjError::AmbiguousIntroduction { .. }))
+                    && matches!(r2, Err(ObjError::AmbiguousIntroduction { .. })),
+                "R14-S2-07: Introduce vs Remove+Introduce diamond must agree in both C3 orders (r1={r1:?}, r2={r2:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R14-S2-08 (MEDIUM): `build_trait_infos` MUST pass `impl_deps` and
+        // `bundle_guards` when lowering trait member contracts and aliases!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :opaque Secret (x : :U64))
+                  (:extend Tr
+                    (:abstract mk_eq :
+                      (:-> ($ ^Secret)
+                           (:Eq ^Secret (:new (:unfold ^Secret) (x 1))
+                                        (:new (:unfold ^Secret) (x 1))))))
+                  (:introduce f : (:pi ((:using $t : Tr)) :U64) =
+                    (:lam ((:using $t : Tr)) 0)))"#,
+            );
+            check_object(&mut store, &mut CheckCache::new(), &Env::new(), sh)
+                .expect("R14-S2-08: build_trait_infos must honor (:unfold ^Secret) impl_deps in trait members");
+        }
+    }
 }
