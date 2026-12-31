@@ -597,6 +597,34 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 
 ---
 
+### Round 12 Active Findings Ledger (`b4dc5c9` — 21 Actionable: 4 Critical, 13 High, 4 Medium)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R12-S1-01** | S1 | **High** | `glam-kernel/src/check.rs:1197-1203,1545-1547,2601` | Closed-term Subject Reduction failure via non-substitution-invariant `borrow_field_ty` in `Term::Proj` and `Term::Match` | **OPEN** | *(queued: R12-1)* |
+| **R12-S1-02** | S1 | **High** | `glam-kernel/src/check.rs:205-210,1085-1186` | Incomplete `validate_nested_data_tys` / `validate_data_ty` skips `App`/`Proj`/`Force`/`TryAlt`/`Lam`/`Rec`, sub-exprs, `Usage::Zero` fields, & unshifted fallbacks | **OPEN** | *(queued: R12-1)* |
+| **R12-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:943-967` | Closed-term Subject Reduction failure via `TypeWalk::type_has` walking value-level subterms in `other =>` and `Term::App.fun` | **OPEN** | *(queued: R12-1)* |
+| **R12-S2-01** | S2 | **Critical** | `glam-obj/src/envelope.rs:85-98,775-779,882-903`, `path.rs:164-195`, `resolve.rs:1482-7485` | Empty-string wire sentinels (`@using:`, `@bundle:\|`, `@match:`, `@new:`, `@with:`, `DataTy("")`, `Ctor("::Mk")`) bypass `EdgeMap.refs()` firewalls & mounts | **OPEN** | *(queued: R12-2)* |
+| **R12-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:5418-5428,5627-5659,5723-5785` | Conflict-lattice C3 order-independence violations (`pending_contract_mismatch`, `Default(Some)` after `Remove`, `Remove -> Default(Some) -> Override(prior)` vs sibling) | **OPEN** | *(queued: R12-2)* |
+| **R12-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:3410-3414,3682-3730,3749-3842` | Phase-2 `local_spec` drops nested `remove_parents`/`replace_parents` and flattens pre-`Replace` diamond clauses alongside incomparable `Abstract`/`Default(None)` | **OPEN** | *(queued: R12-2)* |
+| **R12-S2-04** | S2 | **High** | `glam-obj/src/resolve.rs:1402-1441,3347-3403` | Phase-2 `collect_mapped_ancestors` runs before `c3::linearize` with owned `MappedSpec` sets and zero `MAX_C3_TOTAL_RULES` cap | **OPEN** | *(queued: R12-2)* |
+| **R12-S2-05** | S2 | **High** | `glam-obj/src/cache.rs:753-761,850`, `sexpr.rs:3982`, `infer.rs:2333-2509`, `resolve.rs:6346-7298` | Unmetered exponential `subst_params` OOM in `verify_match_opacity` & `fmt_match`, plus unweighted `StrVal`/`BytesVal` & unmetered trait-bundle cloning | **OPEN** | *(queued: R12-2)* |
+| **R12-S2-06** | S2 | **Medium** | `glam-obj/src/resolve.rs:124-143,6258-6463,7825-7834`, `cache.rs:611-629` | `is_substructural_term_ty` diverges from `glam_kernel::type_resource_mode`, causing ill-typed `elaborate_term()` & wrong trait member `Usage` | **OPEN** | *(queued: R12-2)* |
+| **R12-S2-07** | S2 | **Medium** | `glam-obj/src/resolve.rs:5343-5346,5527,5777-5780` | `Default(None)` preceding `Abstract(C)` / `Override(Some(C))` leaves `active_layers[0].contract` stuck at `Term::Type(0)` | **OPEN** | *(queued: R12-2)* |
+| **R12-S2-08** | S2 | **Medium** | `glam-obj/src/cache.rs:198-217,243`, `infer.rs:519-550`, `sexpr.rs:2876-2911` | `pre_mode_env` empty-ctor rollback causes `type_resource_mode` to fail closed, turning unrestricted `:data` fields of nominal `:struct`s linear | **OPEN** | *(queued: R12-2)* |
+| **R12-S3-01** | S3 | **Critical** | `glam-eval/src/eval.rs:1820-1843,2138-2140` | `stuck_elim_has_sort` returns `true` for `Term::Type(_)`, silently erasing live `U64` values typed by `Proj(r, T)` or `Force(lz)` | **OPEN** | *(queued: R12-3)* |
+| **R12-S3-02** | S3 | **Critical** | `glam-eval/src/eval.rs:2252,2261,4089` | `let_pair_slots` & `eval_to_slot(Term::Match)` set `erased_type_val = true` for `Term::Type(_)` binders, silently erasing live `U64` values | **OPEN** | *(queued: R12-3)* |
+| **R12-S3-03** | S3 | **Critical** | `glam-eval/src/eval.rs:4362-4412,5786-5795,6102-6208` | Off-by-`k` De Bruijn scope-shift mismatch after `subst_params_bounded_eval` (and unshifted `&spine[idx..]`) silently erases live `U64` values | **OPEN** | *(queued: R12-3)* |
+| **R12-S3-04** | S3 | **High** | `glam-eval/src/value.rs:240-250`, `eval.rs:2580-4630` | `ty_hint` dropped across `LazyHandle`/`Force`, `Term::Rec`, `Term::Borrow`, `eval_to_slot` fallback, & `Term::TryAlt` | **OPEN** | *(queued: R12-3)* |
+| **R12-S3-05** | S3 | **High** | `glam-eval/src/eval.rs:2788-2818,3222-3247` | Swapped `Term::array_ty(elem_ty, len)`, wrong `array_scan` type, missing arity checks, & missing builtin `App` erasure | **OPEN** | *(queued: R12-3)* |
+| **R12-S3-06** | S3 | **Medium** | `glam-eval/src/eval.rs:2938-2956` | Unmetered `O(AST_size)` `lh.expr.clone()` DoS amplification in `proj_is_erased_in_scope` | **OPEN** | *(queued: R12-3)* |
+| **R12-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:583-599,704-734` | `emit_opaque_call_arity` + `bind_fresh_load_param` strips `InitReg(SP)` / `sp_offset_params` taint, allowing unsound spill retention across opaque calls | **OPEN** | *(queued: R12-4)* |
+| **R12-S4-02** | S4 | **High** | `glam-verify/src/vc_sexpr.rs:226-274`, `vc.rs:496-508,795-845` | Unmetered `addi`/`add`/`sub`/`mv`/`mov64`/`pool` ops in `eval_hoare_prog` bypass `MAX_HOARE_PROG_NODES` & cause `O(N^2)` / stack-overflow DoS | **OPEN** | *(queued: R12-4)* |
+| **R12-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:4224-4298,4585-4638`, `glam-obj/src/resolve.rs:710-775,6010-6056` | Pre-existing orphan `:ctor`/`:field` clauses omitted from `compute_mutant_qtt_cone` & `slot_provenance` payloads -> stale `Killed`/`Survived` cache hits | **OPEN** | *(queued: R12-5)* |
+| **R12-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:1359-1532`, `glam-verify/src/bitblast.rs:953-1017` | `mutate_spec_laws` treats inconclusive / timed-out Tier-2 SAT outcomes as `MutantOutcome::Killed` and permanently poisons `cache.sqlite` | **OPEN** | *(queued: R12-5)* |
+
+---
+
 ## 12. Pre-Phase-5 Certification Scorecard
 
 Before retiring this review and opening Phase 5 implementation branches, every row below must record concrete, reproducible evidence:
