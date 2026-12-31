@@ -43,9 +43,11 @@ max_doubling_ratio = 2.6
 # (Trimmed to 3968 LOC [677 stmts / 388 arms] in Pre-Phase-5 kernel simplification `4524109`,
 #  adjusted to 4300 in Wave R7-1 for O(1)-stack `PartialEq`/`Drop` + `whnf_cow`, to 4650 in
 #  Wave R9-1 for iterative `Term::Debug` + WHNF frame split + metered clone/eq + `Borrow`
-#  congruence, and to 4780 in Wave R10-1 for context-aware `TypeWalk` + `Borrow` type-level/props
-#  + metered `with_visit`/`abelian_eq` + fail-closed `DepthGuard`/`is_prop`/`try_infer_zero` [`R10-S1-01..05`].)
-kernel_max_loc = 4780
+#  congruence, to 4780 in Wave R10-1 for context-aware `TypeWalk` + `Borrow` type-level/props
+#  + metered `with_visit`/`abelian_eq` + fail-closed `DepthGuard`/`is_prop`/`try_infer_zero` [`R10-S1-01..05`],
+#  and to 5020 in Wave R11-1 for zero-clone binder-shifted `TypeWalk` (`LetPair`/`Match`/`Borrow`/`Lam`/`Rec`),
+#  `validate_data_ty` ctx propagation, value-vs-type `BorrowTy` walk, & full `DepthGuard` coverage [`R11-S1-01..06`].)
+kernel_max_loc = 5020
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
