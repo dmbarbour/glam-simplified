@@ -19,7 +19,7 @@ pub use check::{
 pub use prim::{
     ArithOp, IntKind, PrimOp, eval_add_carry, eval_arith_checked, eval_mul_wide, eval_sub_borrow,
 };
-pub use term::{MatchArm, Term};
+pub use term::{BuiltinId, GlobalKey, MatchArm, Term};
 pub use usage::{ResourceMode, Usage};
 
 #[cfg(test)]
@@ -28,73 +28,65 @@ mod tests {
 
     fn assembly_env() -> Env {
         let mut env = Env::new();
-        env.insert_opaque("Cursor", Term::Type(0));
+        env.insert_opaque(GlobalKey::slot("Cursor"), Term::Type(0));
         env.insert_opaque(
-            "Obligation",
+            GlobalKey::slot("Obligation"),
             Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
         );
         env.insert_opaque(
-            "LabelDef",
+            GlobalKey::slot("LabelDef"),
             Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
         );
         env.insert_opaque(
-            "split",
+            GlobalKey::slot("split"),
             Term::arrow(
                 Usage::One,
-                Term::Global("Cursor".into()),
-                Term::sigma(
-                    Usage::One,
-                    Term::Global("Cursor".into()),
-                    Term::Global("Cursor".into()),
-                ),
+                Term::slot("Cursor"),
+                Term::sigma(Usage::One, Term::slot("Cursor"), Term::slot("Cursor")),
             ),
         );
         env.insert_opaque(
-            "write_u64",
+            GlobalKey::slot("write_u64"),
             Term::arrow(
                 Usage::One,
-                Term::Global("Cursor".into()),
-                Term::arrow(Usage::Many, Term::u64_ty(), Term::Global("Cursor".into())),
+                Term::slot("Cursor"),
+                Term::arrow(Usage::Many, Term::u64_ty(), Term::slot("Cursor")),
             ),
         );
         env.insert_opaque(
-            "concat",
+            GlobalKey::slot("concat"),
             Term::arrow(
                 Usage::One,
-                Term::Global("Cursor".into()),
-                Term::arrow(
-                    Usage::One,
-                    Term::Global("Cursor".into()),
-                    Term::Global("Cursor".into()),
-                ),
+                Term::slot("Cursor"),
+                Term::arrow(Usage::One, Term::slot("Cursor"), Term::slot("Cursor")),
             ),
         );
         env.insert_opaque(
-            "drop_cursor",
-            Term::arrow(Usage::One, Term::Global("Cursor".into()), Term::UnitTy),
+            GlobalKey::slot("drop_cursor"),
+            Term::arrow(Usage::One, Term::slot("Cursor"), Term::UnitTy),
         );
         env.insert_opaque(
-            "discharge",
+            GlobalKey::slot("discharge"),
             Term::pi(
                 Usage::Zero,
                 Term::Prop,
                 Term::pi(
                     Usage::One,
-                    Term::app(Term::Global("Obligation".into()), Term::Var(0)),
+                    Term::app(Term::slot("Obligation"), Term::Var(0)),
                     Term::pi(Usage::Zero, Term::Var(1), Term::UnitTy),
                 ),
             ),
         );
-        env.insert_opaque("P", Term::Prop);
-        env.insert_opaque("p1", Term::Global("P".into()));
-        env.insert_opaque("p2", Term::Global("P".into()));
+        env.insert_opaque(GlobalKey::slot("P"), Term::Prop);
+        env.insert_opaque(GlobalKey::slot("p1"), Term::slot("P"));
+        env.insert_opaque(GlobalKey::slot("p2"), Term::slot("P"));
         env.insert_opaque(
-            "F",
-            Term::arrow(Usage::Zero, Term::Global("P".into()), Term::Type(0)),
+            GlobalKey::slot("F"),
+            Term::arrow(Usage::Zero, Term::slot("P"), Term::Type(0)),
         );
         env.insert_opaque(
-            "mk_f",
-            Term::app(Term::Global("F".into()), Term::Global("p1".into())),
+            GlobalKey::slot("mk_f"),
+            Term::app(Term::slot("F"), Term::slot("p1")),
         );
         env
     }
@@ -126,29 +118,25 @@ mod tests {
         let env = assembly_env();
         let term = Term::lam(
             Usage::One,
-            Term::Global("Cursor".into()),
+            Term::slot("Cursor"),
             Term::let_pair(
-                Term::app(Term::Global("split".into()), Term::Var(0)),
+                Term::app(Term::slot("split"), Term::Var(0)),
                 Term::app(
                     Term::app(
-                        Term::Global("concat".into()),
+                        Term::slot("concat"),
                         Term::app(
-                            Term::app(Term::Global("write_u64".into()), Term::Var(1)),
+                            Term::app(Term::slot("write_u64"), Term::Var(1)),
                             Term::u64_val(1),
                         ),
                     ),
                     Term::app(
-                        Term::app(Term::Global("write_u64".into()), Term::Var(0)),
+                        Term::app(Term::slot("write_u64"), Term::Var(0)),
                         Term::u64_val(2),
                     ),
                 ),
             ),
         );
-        let ty = Term::arrow(
-            Usage::One,
-            Term::Global("Cursor".into()),
-            Term::Global("Cursor".into()),
-        );
+        let ty = Term::arrow(Usage::One, Term::slot("Cursor"), Term::slot("Cursor"));
         check(&env, &term, &ty).expect("valid linear cursor split/concat");
     }
 
@@ -157,12 +145,12 @@ mod tests {
         let env = assembly_env();
         let bad = Term::lam(
             Usage::One,
-            Term::app(Term::Global("Obligation".into()), Term::Global("P".into())),
+            Term::app(Term::slot("Obligation"), Term::slot("P")),
             Term::UnitVal,
         );
         let ty = Term::arrow(
             Usage::One,
-            Term::app(Term::Global("Obligation".into()), Term::Global("P".into())),
+            Term::app(Term::slot("Obligation"), Term::slot("P")),
             Term::UnitTy,
         );
         assert!(matches!(
@@ -180,17 +168,10 @@ mod tests {
         let env = assembly_env();
         let bad = Term::lam(
             Usage::One,
-            Term::Global("Cursor".into()),
-            Term::app(
-                Term::app(Term::Global("concat".into()), Term::Var(0)),
-                Term::Var(0),
-            ),
+            Term::slot("Cursor"),
+            Term::app(Term::app(Term::slot("concat"), Term::Var(0)), Term::Var(0)),
         );
-        let ty = Term::arrow(
-            Usage::One,
-            Term::Global("Cursor".into()),
-            Term::Global("Cursor".into()),
-        );
+        let ty = Term::arrow(Usage::One, Term::slot("Cursor"), Term::slot("Cursor"));
         assert!(matches!(
             check(&env, &bad, &ty),
             Err(KernelError::MultiplicityViolation {
@@ -221,13 +202,13 @@ mod tests {
         let env = assembly_env();
         let good = Term::lam(
             Usage::Zero,
-            Term::Global("P".into()),
+            Term::slot("P"),
             Term::lam(
                 Usage::One,
-                Term::app(Term::Global("Obligation".into()), Term::Global("P".into())),
+                Term::app(Term::slot("Obligation"), Term::slot("P")),
                 Term::app(
                     Term::app(
-                        Term::app(Term::Global("discharge".into()), Term::Global("P".into())),
+                        Term::app(Term::slot("discharge"), Term::slot("P")),
                         Term::Var(0),
                     ),
                     Term::Var(1),
@@ -236,10 +217,10 @@ mod tests {
         );
         let ty = Term::arrow(
             Usage::Zero,
-            Term::Global("P".into()),
+            Term::slot("P"),
             Term::arrow(
                 Usage::One,
-                Term::app(Term::Global("Obligation".into()), Term::Global("P".into())),
+                Term::app(Term::slot("Obligation"), Term::slot("P")),
                 Term::UnitTy,
             ),
         );
@@ -254,10 +235,10 @@ mod tests {
             Term::BoolTy,
             Term::lam(
                 Usage::One,
-                Term::Global("Cursor".into()),
+                Term::slot("Cursor"),
                 Term::If {
                     cond: Box::new(Term::Var(1)),
-                    then_br: Box::new(Term::app(Term::Global("drop_cursor".into()), Term::Var(0))),
+                    then_br: Box::new(Term::app(Term::slot("drop_cursor"), Term::Var(0))),
                     else_br: Box::new(Term::UnitVal),
                 },
             ),
@@ -265,7 +246,7 @@ mod tests {
         let ty = Term::arrow(
             Usage::Many,
             Term::BoolTy,
-            Term::arrow(Usage::One, Term::Global("Cursor".into()), Term::UnitTy),
+            Term::arrow(Usage::One, Term::slot("Cursor"), Term::UnitTy),
         );
         assert!(matches!(
             check(&env, &bad, &ty),
@@ -276,21 +257,17 @@ mod tests {
     #[test]
     fn strict_proof_irrelevance_identifies_distinct_proofs_of_same_prop() {
         let env = assembly_env();
-        let expected = Term::app(Term::Global("F".into()), Term::Global("p2".into()));
-        check(&env, &Term::Global("mk_f".into()), &expected).expect("Prop irrelevance");
+        let expected = Term::app(Term::slot("F"), Term::slot("p2"));
+        check(&env, &Term::slot("mk_f"), &expected).expect("Prop irrelevance");
     }
 
     #[test]
     fn opaque_global_does_not_unfold_while_transparent_does() {
         let mut env = Env::new();
-        env.insert_opaque("opaque_n", Term::u64_ty());
-        env.insert_transparent("trans_n", Term::u64_ty(), Term::u64_val(7));
+        env.insert_opaque(GlobalKey::slot("opaque_n"), Term::u64_ty());
+        env.insert_transparent(GlobalKey::slot("trans_n"), Term::u64_ty(), Term::u64_val(7));
 
-        let eq_trans = Term::eq(
-            Term::u64_ty(),
-            Term::Global("trans_n".into()),
-            Term::u64_val(7),
-        );
+        let eq_trans = Term::eq(Term::u64_ty(), Term::slot("trans_n"), Term::u64_val(7));
         check(
             &env,
             &Term::refl(Term::u64_ty(), Term::u64_val(7)),
@@ -298,11 +275,7 @@ mod tests {
         )
         .expect("transparent global unfolds");
 
-        let eq_opaque = Term::eq(
-            Term::u64_ty(),
-            Term::Global("opaque_n".into()),
-            Term::u64_val(7),
-        );
+        let eq_opaque = Term::eq(Term::u64_ty(), Term::slot("opaque_n"), Term::u64_val(7));
         assert!(
             check(
                 &env,
@@ -759,7 +732,7 @@ mod tests {
             Term::pi(Usage::Zero, sym_ok, Term::u64_ty()),
         );
         check(&lin_env, &erased_fn, &erased_ty).expect("0-multiplicity proof witness checks");
-        lin_env.insert_opaque("sym_a", Term::u64_ty());
+        lin_env.insert_opaque(GlobalKey::slot("sym_a"), Term::u64_ty());
         let _ = lin_env;
     }
 
@@ -826,7 +799,7 @@ mod tests {
         );
         let read_ty = Term::arrow(Usage::Many, borrow_uniq.clone(), Term::u64_ty());
         check(&env, &read_buf, &read_ty).expect("read-only borrow observer checks");
-        env.insert_transparent("read_buf", read_ty, read_buf);
+        env.insert_transparent(GlobalKey::slot("read_buf"), read_ty, read_buf);
 
         // Mutator consuming owned `!b : UniqBuf`
         let push_ty = Term::arrow(
@@ -834,13 +807,13 @@ mod tests {
             uniq_ty.clone(),
             Term::arrow(Usage::Many, Term::u64_ty(), uniq_ty.clone()),
         );
-        env.insert_opaque("push_buf", push_ty);
+        env.insert_opaque(GlobalKey::slot("push_buf"), push_ty);
         env.insert_opaque(
-            "drop_buf",
+            GlobalKey::slot("drop_buf"),
             Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
         );
         env.insert_opaque(
-            "discharge_ob",
+            GlobalKey::slot("discharge_ob"),
             Term::arrow(Usage::One, lin_ty.clone(), Term::u64_ty()),
         );
 
@@ -853,12 +826,12 @@ mod tests {
                 Term::prim(
                     PrimOp::IntAddWrap(IntKind::U64),
                     vec![
-                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
-                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
+                        Term::app(Term::slot("read_buf"), Term::Var(0)),
+                        Term::app(Term::slot("read_buf"), Term::Var(0)),
                     ],
                 ),
                 Term::app(
-                    Term::app(Term::Global("push_buf".into()), Term::Var(1)),
+                    Term::app(Term::slot("push_buf"), Term::Var(1)),
                     Term::Var(0),
                 ),
             ),
@@ -876,7 +849,7 @@ mod tests {
             uniq_ty.clone(),
             Term::borrow(
                 Term::Var(0),
-                Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                Term::app(Term::slot("drop_buf"), Term::Var(1)),
                 Term::Var(1),
             ),
         );
@@ -916,7 +889,7 @@ mod tests {
                     Term::let_in(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("drop_buf".into()), Term::Var(0)),
+                        Term::app(Term::slot("drop_buf"), Term::Var(0)),
                         Term::u64_val(1),
                     ),
                 ),
@@ -925,7 +898,7 @@ mod tests {
                     Term::let_in(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("drop_buf".into()), Term::Var(0)),
+                        Term::app(Term::slot("drop_buf"), Term::Var(0)),
                         Term::u64_val(2),
                     ),
                 ),
@@ -943,19 +916,13 @@ mod tests {
             Term::borrow(
                 Term::Var(0),
                 Term::try_alt(
-                    mk_res(
-                        false,
-                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
-                    ),
-                    mk_res(
-                        true,
-                        Term::app(Term::Global("read_buf".into()), Term::Var(0)),
-                    ),
+                    mk_res(false, Term::app(Term::slot("read_buf"), Term::Var(0))),
+                    mk_res(true, Term::app(Term::slot("read_buf"), Term::Var(0))),
                 ),
                 Term::let_in(
                     Usage::Many,
                     Term::UnitTy,
-                    Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                    Term::app(Term::slot("drop_buf"), Term::Var(1)),
                     Term::Var(1),
                 ),
             ),
@@ -972,14 +939,8 @@ mod tests {
             Usage::One,
             lin_ty.clone(),
             Term::try_alt(
-                mk_res(
-                    false,
-                    Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
-                ),
-                mk_res(
-                    true,
-                    Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
-                ),
+                mk_res(false, Term::app(Term::slot("discharge_ob"), Term::Var(0))),
+                mk_res(true, Term::app(Term::slot("discharge_ob"), Term::Var(0))),
             ),
         );
         check(
@@ -1196,7 +1157,7 @@ mod tests {
         // AUD-003b: Transparent alias hiding negative occurrence `Neg = \X -> X -> Eq Bool true false`
         let mut env_alias = Env::new();
         env_alias.insert_transparent(
-            "Neg",
+            GlobalKey::slot("Neg"),
             Term::arrow(Usage::Zero, Term::Type(0), Term::Type(0)),
             Term::lam(
                 Usage::Zero,
@@ -1212,7 +1173,7 @@ mod tests {
                 fields: vec![(
                     Usage::Zero,
                     Term::app(
-                        Term::Global("Neg".into()),
+                        Term::slot("Neg"),
                         Term::DataTy {
                             name: "BadAlias".into(),
                             args: vec![],
@@ -1408,7 +1369,7 @@ mod tests {
     fn audit_k3_substructural_borrow_rec_proj_sigma_tryalt_soundness() {
         let mut env = assembly_env();
         let u64_ty = Term::u64_ty();
-        let cursor_ty = Term::Global("Cursor".into());
+        let cursor_ty = Term::slot("Cursor");
         let prod_bool_u64 = Term::sigma(Usage::Many, Term::BoolTy, u64_ty.clone());
 
         env.register_inductive_with_mode(
@@ -1478,7 +1439,7 @@ mod tests {
             args: vec![],
         };
         env.insert_opaque(
-            "read_buf",
+            GlobalKey::slot("read_buf"),
             Term::arrow(
                 Usage::Many,
                 Term::borrow_ty(uniq_ty.clone()),
@@ -1486,7 +1447,7 @@ mod tests {
             ),
         );
         env.insert_opaque(
-            "drop_buf",
+            GlobalKey::slot("drop_buf"),
             Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
         );
 
@@ -1530,7 +1491,7 @@ mod tests {
                                 field_count: 2,
                                 body: Term::app(
                                     Term::app(
-                                        Term::Global("concat".into()),
+                                        Term::slot("concat"),
                                         Term::app(Term::Var(3), Term::Var(0)),
                                     ),
                                     Term::Var(4),
@@ -1585,12 +1546,12 @@ mod tests {
                 Term::lam(
                     Usage::Many,
                     Term::UnitTy,
-                    Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                    Term::app(Term::slot("read_buf"), Term::Var(1)),
                 ),
                 Term::let_in(
                     Usage::Many,
                     Term::UnitTy,
-                    Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                    Term::app(Term::slot("drop_buf"), Term::Var(1)),
                     Term::app(Term::Var(1), Term::UnitVal),
                 ),
             ),
@@ -1612,14 +1573,14 @@ mod tests {
                     Term::lam(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                        Term::app(Term::slot("read_buf"), Term::Var(1)),
                     ),
                     Term::lazy_val(Term::app(Term::Var(0), Term::UnitVal)),
                 ),
                 Term::let_in(
                     Usage::Many,
                     Term::UnitTy,
-                    Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                    Term::app(Term::slot("drop_buf"), Term::Var(1)),
                     Term::force(Term::Var(1)),
                 ),
             ),
@@ -1652,7 +1613,7 @@ mod tests {
                 Term::RecordVal(vec![("c".into(), Term::Var(0))]),
                 Term::proj(Term::Var(0), "c"),
                 Term::app(
-                    Term::app(Term::Global("concat".into()), Term::proj(Term::Var(1), "c")),
+                    Term::app(Term::slot("concat"), Term::proj(Term::Var(1), "c")),
                     Term::Var(0),
                 ),
             ),
@@ -1678,7 +1639,7 @@ mod tests {
                     Term::let_in(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                        Term::app(Term::slot("drop_buf"), Term::Var(1)),
                         mk_res(false, Term::u64_val(1)),
                     ),
                 ),
@@ -1732,7 +1693,7 @@ mod tests {
                     body: Term::let_in(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("drop_buf".into()), Term::Var(0)),
+                        Term::app(Term::slot("drop_buf"), Term::Var(0)),
                         mk_res(true, Term::u64_val(0)),
                     ),
                 }],
@@ -1967,12 +1928,12 @@ mod tests {
         );
 
         // AUD-015c: Stuck Match and LetPair congruence in def_eq
-        env.insert_transparent("seven", u64_ty.clone(), Term::u64_val(7));
+        env.insert_transparent(GlobalKey::slot("seven"), u64_ty.clone(), Term::u64_val(7));
         let stuck_lp1 = Term::let_pair(
             Term::Var(0),
             Term::prim(
                 PrimOp::IntAddWrap(IntKind::U64),
-                vec![Term::Var(0), Term::Global("seven".into())],
+                vec![Term::Var(0), Term::slot("seven")],
             ),
         );
         let stuck_lp2 = Term::let_pair(
@@ -2463,14 +2424,14 @@ mod tests {
                 type_args: vec![],
                 fields: vec![],
             };
-            env.insert_opaque("Cursor", Term::Type(0));
-            let cursor_ty = Term::Global("Cursor".into());
+            env.insert_opaque(GlobalKey::slot("Cursor"), Term::Type(0));
+            let cursor_ty = Term::slot("Cursor");
             env.insert_opaque(
-                "mk_cursor",
+                GlobalKey::slot("mk_cursor"),
                 Term::arrow(Usage::Many, Term::UnitTy, cursor_ty.clone()),
             );
             env.insert_opaque(
-                "concat_c",
+                GlobalKey::slot("concat_c"),
                 Term::arrow(
                     Usage::One,
                     cursor_ty.clone(),
@@ -2478,11 +2439,11 @@ mod tests {
                 ),
             );
             env.insert_opaque(
-                "drop_uniq",
+                GlobalKey::slot("drop_uniq"),
                 Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
             );
             env.insert_opaque(
-                "read_uniq",
+                GlobalKey::slot("read_uniq"),
                 Term::arrow(
                     Usage::Many,
                     Term::borrow_ty(uniq_ty.clone()),
@@ -2537,11 +2498,11 @@ mod tests {
                 Term::pair(
                     Usage::Many,
                     Term::UnitVal,
-                    Term::app(Term::Global("mk_cursor".into()), Term::UnitVal),
+                    Term::app(Term::slot("mk_cursor"), Term::UnitVal),
                     Term::sigma(Usage::Many, Term::UnitTy, cursor_ty.clone()),
                 ),
                 Term::app(
-                    Term::app(Term::Global("concat_c".into()), Term::Var(0)),
+                    Term::app(Term::slot("concat_c"), Term::Var(0)),
                     Term::Var(0),
                 ),
             );
@@ -2554,7 +2515,7 @@ mod tests {
                     ("a".into(), Term::UnitVal),
                     (
                         "b".into(),
-                        Term::app(Term::Global("mk_cursor".into()), Term::UnitVal),
+                        Term::app(Term::slot("mk_cursor"), Term::UnitVal),
                     ),
                 ]),
                 "a",
@@ -2707,8 +2668,12 @@ mod tests {
 
             // R2-S1-04(5) & R2-S1-05(4): whnf fuel exhaustion must fail closed, never allow
             // Usage::Many on UniqTok or RecordTy containing U64 -> U64!
-            env.insert_transparent("BurnInf", Term::BoolTy, Term::Global("BurnInf".into()));
-            let fuel_cond = Term::Global("BurnInf".into());
+            env.insert_transparent(
+                GlobalKey::slot("BurnInf"),
+                Term::BoolTy,
+                Term::slot("BurnInf"),
+            );
+            let fuel_cond = Term::slot("BurnInf");
             let fuel_uniq_lam = Term::lam(
                 Usage::Many,
                 Term::If {
@@ -2738,14 +2703,14 @@ mod tests {
             // R2-S1-Low2: Cyclic transparent Env definition must return Err(ReductionFuelExhausted), not stack overflow!
             let mut cyc_env = Env::new();
             cyc_env.insert_transparent(
-                "LoopLazy",
+                GlobalKey::slot("LoopLazy"),
                 Term::Type(0),
-                Term::lazy_ty(Term::Global("LoopLazy".into())),
+                Term::lazy_ty(Term::slot("LoopLazy")),
             );
             assert!(
                 infer_closed(
                     &cyc_env,
-                    &Term::RecordTy(vec![("x".into(), Term::Global("LoopLazy".into()))])
+                    &Term::RecordTy(vec![("x".into(), Term::slot("LoopLazy"))])
                 )
                 .is_err(),
                 "R2-S1-Low2: cyclic LoopLazy must fail closed cleanly without stack overflow"
@@ -2767,15 +2732,15 @@ mod tests {
                 }],
             )
             .unwrap();
-            env.insert_opaque("P", Term::Prop);
-            env.insert_opaque("p1", Term::Global("P".into()));
+            env.insert_opaque(GlobalKey::slot("P"), Term::Prop);
+            env.insert_opaque(GlobalKey::slot("p1"), Term::slot("P"));
             env.insert_opaque(
-                "F",
-                Term::arrow(Usage::Many, Term::Global("P".into()), Term::Type(0)),
+                GlobalKey::slot("F"),
+                Term::arrow(Usage::Many, Term::slot("P"), Term::Type(0)),
             );
             let pbox_p = Term::DataTy {
                 name: "PBox".into(),
-                args: vec![Term::Global("P".into())],
+                args: vec![Term::slot("P")],
             };
             let m1 = Term::Match {
                 scrutinee: Term::Var(0).into(),
@@ -2783,7 +2748,7 @@ mod tests {
                 arms: vec![MatchArm {
                     ctor_idx: 0,
                     field_count: 1,
-                    body: Term::app(Term::Global("F".into()), Term::Var(0)),
+                    body: Term::app(Term::slot("F"), Term::Var(0)),
                 }],
             };
             let m2 = Term::Match {
@@ -2792,7 +2757,7 @@ mod tests {
                 arms: vec![MatchArm {
                     ctor_idx: 0,
                     field_count: 1,
-                    body: Term::app(Term::Global("F".into()), Term::Global("p1".into())),
+                    body: Term::app(Term::slot("F"), Term::slot("p1")),
                 }],
             };
             assert!(
@@ -3985,7 +3950,7 @@ mod tests {
                 args: vec![],
             };
             env.insert_opaque(
-                "read_buf",
+                GlobalKey::slot("read_buf"),
                 Term::arrow(
                     Usage::Many,
                     Term::borrow_ty(uniq_ty.clone()),
@@ -3993,11 +3958,11 @@ mod tests {
                 ),
             );
             env.insert_opaque(
-                "drop_buf",
+                GlobalKey::slot("drop_buf"),
                 Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
             );
             env.insert_opaque(
-                "discharge_ob",
+                GlobalKey::slot("discharge_ob"),
                 Term::arrow(Usage::One, lin_ty.clone(), Term::u64_ty()),
             );
             let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
@@ -4018,7 +3983,7 @@ mod tests {
                             Term::let_in(
                                 Usage::Many,
                                 Term::u64_ty(),
-                                Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                                Term::app(Term::slot("read_buf"), Term::Var(1)),
                                 Term::refl(Term::BoolTy, Term::BoolVal(true)),
                             ),
                         ),
@@ -4032,7 +3997,7 @@ mod tests {
                     Term::let_in(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                        Term::app(Term::slot("drop_buf"), Term::Var(1)),
                         Term::force(Term::Var(1)),
                     ),
                 ),
@@ -4061,7 +4026,7 @@ mod tests {
                             Term::let_in(
                                 Usage::Many,
                                 Term::u64_ty(),
-                                Term::app(Term::Global("read_buf".into()), Term::Var(1)),
+                                Term::app(Term::slot("read_buf"), Term::Var(1)),
                                 Term::refl(Term::BoolTy, Term::BoolVal(true)),
                             ),
                         ),
@@ -4069,7 +4034,7 @@ mod tests {
                     Term::let_in(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("drop_buf".into()), Term::Var(1)),
+                        Term::app(Term::slot("drop_buf"), Term::Var(1)),
                         Term::let_in(
                             Usage::Many,
                             eq_tt.clone(),
@@ -4108,7 +4073,7 @@ mod tests {
                         Term::let_in(
                             Usage::Many,
                             Term::u64_ty(),
-                            Term::app(Term::Global("discharge_ob".into()), Term::Var(2)),
+                            Term::app(Term::slot("discharge_ob"), Term::Var(2)),
                             Term::refl(Term::BoolTy, Term::BoolVal(true)),
                         ),
                     ),
@@ -4133,7 +4098,7 @@ mod tests {
                     Term::let_in(
                         Usage::Many,
                         Term::u64_ty(),
-                        Term::app(Term::Global("discharge_ob".into()), Term::Var(1)),
+                        Term::app(Term::slot("discharge_ob"), Term::Var(1)),
                         Term::refl(Term::BoolTy, Term::BoolVal(true)),
                     ),
                     Term::UnitVal,
@@ -4164,7 +4129,7 @@ mod tests {
                                 Term::let_in(
                                     Usage::Many,
                                     Term::u64_ty(),
-                                    Term::app(Term::Global("discharge_ob".into()), Term::Var(1)),
+                                    Term::app(Term::slot("discharge_ob"), Term::Var(1)),
                                     Term::refl(Term::BoolTy, Term::BoolVal(true)),
                                 ),
                             ),
@@ -4194,7 +4159,7 @@ mod tests {
                             Term::let_in(
                                 Usage::Many,
                                 Term::u64_ty(),
-                                Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                                Term::app(Term::slot("discharge_ob"), Term::Var(0)),
                                 Term::refl(Term::BoolTy, Term::BoolVal(true)),
                             ),
                         ),
@@ -4379,7 +4344,7 @@ mod tests {
             fields: vec![],
         };
         env.insert_opaque(
-            "discharge_ob",
+            GlobalKey::slot("discharge_ob"),
             Term::arrow(Usage::One, lin_ty.clone(), Term::u64_ty()),
         );
         let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
@@ -4441,7 +4406,7 @@ mod tests {
                     Term::lam(
                         Usage::Many,
                         Term::UnitTy,
-                        Term::app(Term::Global("discharge_ob".into()), Term::Var(1)),
+                        Term::app(Term::slot("discharge_ob"), Term::Var(1)),
                     ),
                     Term::app(Term::Var(0), Term::UnitVal),
                 ),
@@ -4479,7 +4444,7 @@ mod tests {
             let discharge_into_refl = Term::let_in(
                 Usage::Many,
                 Term::u64_ty(),
-                Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                Term::app(Term::slot("discharge_ob"), Term::Var(0)),
                 refl_tt.clone(),
             );
             let fn_ty = Term::arrow(Usage::One, lin_ty.clone(), Term::UnitTy);
@@ -4518,7 +4483,7 @@ mod tests {
                     Term::let_in(
                         Usage::Many,
                         Term::u64_ty(),
-                        Term::app(Term::Global("discharge_ob".into()), Term::Var(0)),
+                        Term::app(Term::slot("discharge_ob"), Term::Var(0)),
                         Term::pair(
                             Usage::Many,
                             refl_tt.clone(),
@@ -4640,7 +4605,7 @@ mod tests {
                 .into(),
             };
             nenv.insert_transparent(
-                "double",
+                GlobalKey::slot("double"),
                 Term::arrow(Usage::Many, nat.clone(), nat.clone()),
                 double_body,
             );
@@ -4674,7 +4639,7 @@ mod tests {
                 .into(),
             };
             nenv.insert_transparent(
-                "add",
+                GlobalKey::slot("add"),
                 Term::arrow(
                     Usage::Many,
                     nat.clone(),
@@ -4684,9 +4649,9 @@ mod tests {
             );
             let mut pow2_13 = s(z.clone());
             for _ in 0..13 {
-                pow2_13 = Term::app(Term::Global("double".into()), pow2_13);
+                pow2_13 = Term::app(Term::slot("double"), pow2_13);
             }
-            let curried_add = Term::app(Term::app(Term::Global("add".into()), pow2_13), z);
+            let curried_add = Term::app(Term::app(Term::slot("add"), pow2_13), z);
             assert_eq!(
                 infer_closed(&nenv, &curried_add).expect(
                     "R7-S1-04: value-level curried App(App(add, double^13(1)), 0) must NOT unfold in typechecker"
@@ -4808,16 +4773,11 @@ mod tests {
             }
             slow = Term::let_in(Usage::Many, Term::BytesTy, Term::BytesVal(vec![0u8]), slow);
             check(&senv, &slow, &Term::Type(0)).expect("slow alias itself checks cleanly");
-            senv.insert_transparent("slow", Term::Type(0), slow);
+            senv.insert_transparent(GlobalKey::slot("slow"), Term::Type(0), slow);
 
             let mut chain = Term::UnitVal;
             for _ in 0..200 {
-                chain = Term::let_in(
-                    Usage::Many,
-                    Term::Global("slow".into()),
-                    Term::UnitVal,
-                    chain,
-                );
+                chain = Term::let_in(Usage::Many, Term::slot("slow"), Term::UnitVal, chain);
             }
             let t0 = std::time::Instant::now();
             let res = infer_closed(&senv, &chain);
@@ -4889,15 +4849,15 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
-            env.insert_opaque("b", Term::BoolTy);
-            env.insert_transparent("N30", Term::u64_ty(), Term::u64_val(1));
+            env.insert_opaque(GlobalKey::slot("b"), Term::BoolTy);
+            env.insert_transparent(GlobalKey::slot("N30"), Term::u64_ty(), Term::u64_val(1));
             for i in (0..30).rev() {
-                let next = Term::Global(format!("N{}", i + 1));
+                let next = Term::slot(format!("N{}", i + 1));
                 env.insert_transparent(
-                    format!("N{i}"),
+                    GlobalKey::slot(format!("N{i}")),
                     Term::u64_ty(),
                     Term::If {
-                        cond: Term::Global("b".into()).into(),
+                        cond: Term::slot("b").into(),
                         then_br: next.clone().into(),
                         else_br: next.into(),
                     },
@@ -4909,10 +4869,7 @@ mod tests {
                 vec![],
                 vec![CtorDecl {
                     name: "Mk".into(),
-                    fields: vec![(
-                        Usage::Many,
-                        Term::array_ty(Term::Global("N0".into()), Term::UnitTy),
-                    )],
+                    fields: vec![(Usage::Many, Term::array_ty(Term::slot("N0"), Term::UnitTy))],
                 }],
             );
             assert!(
@@ -4926,17 +4883,17 @@ mod tests {
             );
 
             let mut fenv = Env::new();
-            fenv.insert_transparent("G31", Term::Type(0), Term::UnitTy);
+            fenv.insert_transparent(GlobalKey::slot("G31"), Term::Type(0), Term::UnitTy);
             for i in (0..31).rev() {
-                let next = Term::Global(format!("G{}", i + 1));
+                let next = Term::slot(format!("G{}", i + 1));
                 fenv.insert_transparent(
-                    format!("G{i}"),
+                    GlobalKey::slot(format!("G{i}")),
                     Term::Type(0),
                     Term::sigma(Usage::Many, next.clone(), next),
                 );
             }
             let t1 = std::time::Instant::now();
-            let flat = is_flat_type(&fenv, &Term::Global("G0".into()));
+            let flat = is_flat_type(&fenv, &Term::slot("G0"));
             assert!(
                 !flat,
                 "R8-S1-02b: exponential DAG in is_flat_type must bail out as false under shared step cap"
@@ -4965,8 +4922,8 @@ mod tests {
                 else_br: Term::UnitVal.into(),
             };
             let _ = whnf(&Env::new(), &wrapped_if, 4096);
-            let app_a = Term::app(Term::Global("x".into()), f);
-            let app_b = Term::app(Term::Global("y".into()), f_clone);
+            let app_a = Term::app(Term::slot("x"), f);
+            let app_b = Term::app(Term::slot("y"), f_clone);
             let _ = def_eq_with_locals(&Env::new(), &[], &app_a, &app_b);
         }
 
@@ -5026,19 +4983,23 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
-            env.insert_transparent("big", Term::BytesTy, Term::BytesVal(vec![0u8; 1_048_576]));
+            env.insert_transparent(
+                GlobalKey::slot("big"),
+                Term::BytesTy,
+                Term::BytesVal(vec![0u8; 1_048_576]),
+            );
             let mut chain = Term::UnitVal;
             for _ in 0..500 {
                 let slice_call = Term::prim(
                     PrimOp::BytesSlice,
                     vec![
-                        Term::Global("big".into()),
+                        Term::slot("big"),
                         Term::u64_val(0),
                         Term::u64_val(1_048_576),
                     ],
                 );
-                let eq_ty = Term::eq(Term::BytesTy, slice_call, Term::Global("big".into()));
-                let pf = Term::refl(Term::BytesTy, Term::Global("big".into()));
+                let eq_ty = Term::eq(Term::BytesTy, slice_call, Term::slot("big"));
+                let pf = Term::refl(Term::BytesTy, Term::slot("big"));
                 chain = Term::let_in(Usage::Zero, eq_ty, pf, chain);
             }
             let t0 = std::time::Instant::now();
@@ -5064,12 +5025,12 @@ mod tests {
         {
             let mut env = Env::new();
             env.insert_opaque(
-                "read_u64",
+                GlobalKey::slot("read_u64"),
                 Term::arrow(Usage::Many, Term::borrow_ty(Term::u64_ty()), Term::u64_ty()),
             );
             let t = Term::borrow(
                 Term::u64_val(42),
-                Term::app(Term::Global("read_u64".into()), Term::Var(0)),
+                Term::app(Term::slot("read_u64"), Term::Var(0)),
                 Term::Var(0),
             );
             assert!(check(&env, &t, &Term::u64_ty()).is_ok());
@@ -5081,12 +5042,12 @@ mod tests {
 
             let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
             env.insert_opaque(
-                "p_read",
+                GlobalKey::slot("p_read"),
                 Term::arrow(Usage::Many, Term::borrow_ty(Term::u64_ty()), eq_tt.clone()),
             );
             let p1 = Term::borrow(
                 Term::u64_val(0),
-                Term::app(Term::Global("p_read".into()), Term::Var(0)),
+                Term::app(Term::slot("p_read"), Term::Var(0)),
                 Term::Var(0),
             );
             let p2 = Term::refl(Term::BoolTy, Term::BoolVal(true));
@@ -5103,7 +5064,7 @@ mod tests {
                     PrimOp::IntAddWrap(IntKind::U64),
                     vec![Term::u64_val(40), Term::u64_val(2)],
                 ),
-                Term::app(Term::Global("read_u64".into()), Term::Var(0)),
+                Term::app(Term::slot("read_u64"), Term::Var(0)),
                 Term::Var(0),
             );
             assert!(
@@ -5238,17 +5199,21 @@ mod tests {
         {
             let mut env = Env::new();
             let payload = vec![0u8; 4_194_304];
-            env.insert_transparent("big", Term::BytesTy, Term::BytesVal(payload.clone()));
             env.insert_transparent(
-                "big_lazy",
+                GlobalKey::slot("big"),
+                Term::BytesTy,
+                Term::BytesVal(payload.clone()),
+            );
+            env.insert_transparent(
+                GlobalKey::slot("big_lazy"),
                 Term::lazy_ty(Term::BytesTy),
                 Term::lazy_val(Term::BytesVal(payload)),
             );
             let mut chain = Term::UnitVal;
             for _ in 0..2_000 {
-                let force_call = Term::force(Term::Global("big_lazy".into()));
-                let eq_ty = Term::eq(Term::BytesTy, force_call, Term::Global("big".into()));
-                let pf = Term::refl(Term::BytesTy, Term::Global("big".into()));
+                let force_call = Term::force(Term::slot("big_lazy"));
+                let eq_ty = Term::eq(Term::BytesTy, force_call, Term::slot("big"));
+                let pf = Term::refl(Term::BytesTy, Term::slot("big"));
                 chain = Term::let_in(Usage::Zero, eq_ty, pf, chain);
             }
             let t0 = std::time::Instant::now();
@@ -5411,7 +5376,7 @@ mod tests {
             .unwrap();
             let payload = vec![0u8; 4_194_304];
             env.insert_transparent(
-                "big_ty",
+                GlobalKey::slot("big_ty"),
                 Term::Type(0),
                 Term::DataTy {
                     name: "BoxB".into(),
@@ -5419,7 +5384,7 @@ mod tests {
                 },
             );
             let fields: Vec<(String, Term)> = (0..2_000)
-                .map(|i| (format!("f{i}"), Term::Global("big_ty".into())))
+                .map(|i| (format!("f{i}"), Term::slot("big_ty")))
                 .collect();
             let t0 = std::time::Instant::now();
             let res_a = infer_closed(&env, &Term::RecordTy(fields));
@@ -5435,27 +5400,27 @@ mod tests {
 
             // (b) `abelian_eq` cloning 4 MiB neutral `Term::Borrow` across 2,000 `Let` bindings:
             let mut env2 = Env::new();
-            env2.insert_opaque("P", Term::Prop);
-            env2.insert_opaque("x", Term::u64_ty());
+            env2.insert_opaque(GlobalKey::slot("P"), Term::Prop);
+            env2.insert_opaque(GlobalKey::slot("x"), Term::u64_ty());
             env2.insert_opaque(
-                "mk_p",
-                Term::arrow(Usage::Many, Term::u64_ty(), Term::Global("P".into())),
+                GlobalKey::slot("mk_p"),
+                Term::arrow(Usage::Many, Term::u64_ty(), Term::slot("P")),
             );
             env2.insert_transparent(
-                "big_bor",
+                GlobalKey::slot("big_bor"),
                 Term::u64_ty(),
                 Term::borrow(Term::BytesVal(payload), Term::u64_val(0), Term::Var(0)),
             );
-            let p1 = Term::app(Term::Global("mk_p".into()), Term::Global("big_bor".into()));
+            let p1 = Term::app(Term::slot("mk_p"), Term::slot("big_bor"));
             let p2 = Term::app(
-                Term::Global("mk_p".into()),
+                Term::slot("mk_p"),
                 Term::prim(
                     PrimOp::IntAddWrap(IntKind::U64),
-                    vec![Term::Global("x".into()), Term::u64_val(1)],
+                    vec![Term::slot("x"), Term::u64_val(1)],
                 ),
             );
-            let eq_ty = Term::eq(Term::Global("P".into()), p1.clone(), p2);
-            let pf = Term::refl(Term::Global("P".into()), p1);
+            let eq_ty = Term::eq(Term::slot("P"), p1.clone(), p2);
+            let pf = Term::refl(Term::slot("P"), p1);
             let mut chain = Term::UnitVal;
             for _ in 0..2_000 {
                 chain = Term::let_in(Usage::Zero, eq_ty.clone(), pf.clone(), chain);
@@ -5482,34 +5447,34 @@ mod tests {
                 .stack_size(2 * 1024 * 1024)
                 .spawn(|| {
                     let mut env = Env::new();
-                    env.insert_opaque("P", Term::Prop);
-                    env.insert_opaque("p1", Term::Global("P".into()));
-                    env.insert_opaque("p2", Term::Global("P".into()));
+                    env.insert_opaque(GlobalKey::slot("P"), Term::Prop);
+                    env.insert_opaque(GlobalKey::slot("p1"), Term::slot("P"));
+                    env.insert_opaque(GlobalKey::slot("p2"), Term::slot("P"));
                     env.insert_opaque(
-                        "F",
-                        Term::arrow(Usage::Many, Term::Global("P".into()), Term::Type(0)),
+                        GlobalKey::slot("F"),
+                        Term::arrow(Usage::Many, Term::slot("P"), Term::Type(0)),
                     );
                     for j in (0..=25).rev() {
                         if j == 25 {
                             env.insert_transparent(
-                                "A_25_0",
+                                GlobalKey::slot("A_25_0"),
                                 Term::Type(0),
                                 Term::app(
-                                    Term::Global("F".into()),
-                                    Term::Global("p1".into()),
+                                    Term::slot("F"),
+                                    Term::slot("p1"),
                                 ),
                             );
                             env.insert_transparent(
-                                "B_25_0",
+                                GlobalKey::slot("B_25_0"),
                                 Term::Type(0),
                                 Term::app(
-                                    Term::Global("F".into()),
-                                    Term::Global("p2".into()),
+                                    Term::slot("F"),
+                                    Term::slot("p2"),
                                 ),
                             );
                         } else {
-                            let next_a = Term::Global(format!("A_{}_85", j + 1));
-                            let next_b = Term::Global(format!("B_{}_85", j + 1));
+                            let next_a = Term::slot(format!("A_{}_85", j + 1));
+                            let next_b = Term::slot(format!("B_{}_85", j + 1));
                             let term_a_j = Term::borrow(
                                 Term::app(
                                     Term::lam(
@@ -5520,40 +5485,40 @@ mod tests {
                                     Term::refl(Term::Type(0), next_a),
                                 ),
                                 Term::UnitVal,
-                                Term::Global("p1".into()),
+                                Term::slot("p1"),
                             );
                             env.insert_transparent(
-                                format!("A_{j}_0"),
+                                GlobalKey::slot(format!("A_{j}_0")),
                                 Term::Type(0),
-                                Term::app(Term::Global("F".into()), term_a_j),
+                                Term::app(Term::slot("F"), term_a_j),
                             );
                             env.insert_transparent(
-                                format!("B_{j}_0"),
+                                GlobalKey::slot(format!("B_{j}_0")),
                                 Term::Type(0),
                                 Term::app(
-                                    Term::Global("F".into()),
-                                    Term::Global("p2".into()),
+                                    Term::slot("F"),
+                                    Term::slot("p2"),
                                 ),
                             );
                         }
                         for k in 1..=85 {
                             env.insert_transparent(
-                                format!("A_{j}_{k}"),
+                                GlobalKey::slot(format!("A_{j}_{k}")),
                                 Term::Type(0),
-                                Term::lazy_ty(Term::Global(format!("A_{j}_{}", k - 1))),
+                                Term::lazy_ty(Term::slot(format!("A_{j}_{}", k - 1))),
                             );
                             env.insert_transparent(
-                                format!("B_{j}_{k}"),
+                                GlobalKey::slot(format!("B_{j}_{k}")),
                                 Term::Type(0),
-                                Term::lazy_ty(Term::Global(format!("B_{j}_{}", k - 1))),
+                                Term::lazy_ty(Term::slot(format!("B_{j}_{}", k - 1))),
                             );
                         }
                     }
                     let res = def_eq_with_locals(
                         &env,
                         &[],
-                        &Term::Global("A_0_85".into()),
-                        &Term::Global("B_0_85".into()),
+                        &Term::slot("A_0_85"),
+                        &Term::slot("B_0_85"),
                     );
                     assert!(
                         matches!(res, Err(KernelError::ReductionFuelExhausted)),
@@ -5748,15 +5713,10 @@ mod tests {
                 Term::BytesVal(vec![0u8; 4 * 1024 * 1024]),
                 Term::u64_ty(),
             );
-            env.insert_opaque("g_big", big_ty);
+            env.insert_opaque(GlobalKey::slot("g_big"), big_ty);
             let mut chain = Term::UnitVal;
             for _ in 0..10 {
-                chain = Term::let_in(
-                    Usage::Many,
-                    Term::u64_ty(),
-                    Term::Global("g_big".into()),
-                    chain,
-                );
+                chain = Term::let_in(Usage::Many, Term::u64_ty(), Term::slot("g_big"), chain);
             }
             assert!(
                 matches!(
@@ -5773,17 +5733,13 @@ mod tests {
                 Term::UnitTy,
                 Term::Var(0),
             );
-            env2.insert_transparent("big_bor_ty", Term::Type(0), big_bor);
+            env2.insert_transparent(GlobalKey::slot("big_bor_ty"), Term::Type(0), big_bor);
             let rec = Term::RecordTy(
                 (0..10)
                     .map(|i| {
                         (
                             format!("f{i}"),
-                            Term::sigma(
-                                Usage::Many,
-                                Term::Global("big_bor_ty".into()),
-                                Term::UnitTy,
-                            ),
+                            Term::sigma(Usage::Many, Term::slot("big_bor_ty"), Term::UnitTy),
                         )
                     })
                     .collect(),
@@ -5817,40 +5773,40 @@ mod tests {
                             Term::let_in(
                                 Usage::Zero,
                                 pi_28.clone(),
-                                Term::Global(format!("C_{}_28", j + 1)),
+                                Term::slot(format!("C_{}_28", j + 1)),
                                 Term::UnitVal,
                             )
                         } else {
                             Term::UnitVal
                         };
                         env.insert_transparent(
-                            format!("L_{j}_0"),
+                            GlobalKey::slot(format!("L_{j}_0")),
                             Term::Type(0),
                             Term::borrow(target_j, Term::UnitVal, Term::UnitTy),
                         );
                         for k in 1..=28 {
                             env.insert_transparent(
-                                format!("L_{j}_{k}"),
+                                GlobalKey::slot(format!("L_{j}_{k}")),
                                 Term::Type(0),
-                                Term::lazy_ty(Term::Global(format!("L_{j}_{}", k - 1))),
+                                Term::lazy_ty(Term::slot(format!("L_{j}_{}", k - 1))),
                             );
                         }
                         env.insert_transparent(
-                            format!("C_{j}_0"),
+                            GlobalKey::slot(format!("C_{j}_0")),
                             Term::Type(0),
                             Term::RecordTy(vec![(
                                 "a".into(),
-                                Term::Global(format!("L_{j}_28")),
+                                Term::slot(format!("L_{j}_28")),
                             )]),
                         );
                         for (k, pty) in pi_tys.iter().enumerate().skip(1) {
                             env.insert_transparent(
-                                format!("C_{j}_{k}"),
+                                GlobalKey::slot(format!("C_{j}_{k}")),
                                 pty.clone(),
                                 Term::lam(
                                     Usage::Many,
                                     Term::UnitTy,
-                                    Term::Global(format!("C_{j}_{}", k - 1)),
+                                    Term::slot(format!("C_{j}_{}", k - 1)),
                                 ),
                             );
                         }
@@ -5858,7 +5814,7 @@ mod tests {
                     let term = Term::let_in(
                         Usage::Zero,
                         pi_28,
-                        Term::Global("C_0_28".into()),
+                        Term::slot("C_0_28"),
                         Term::UnitVal,
                     );
                     let res = infer_closed(&env, &term);
@@ -5905,7 +5861,7 @@ mod tests {
             let big = Term::BytesVal(vec![0u8; 4 * 1024 * 1024]);
             let mut env_ex = Env::new();
             env_ex.insert_opaque(
-                "g",
+                GlobalKey::slot("g"),
                 Term::let_in(Usage::Many, Term::BytesTy, big.clone(), Term::u64_ty()),
             );
             let _ = whnf(
@@ -6034,17 +5990,14 @@ mod tests {
             }
 
             // (c) Concrete non-copyable & opaque borrowed fields MUST still work cleanly!
-            env.insert_opaque("Cursor", Term::Type(0));
+            env.insert_opaque(GlobalKey::slot("Cursor"), Term::Type(0));
             let ok_cur = Term::lam(
                 Usage::Many,
-                Term::borrow_ty(Term::RecordTy(vec![(
-                    "c".into(),
-                    Term::Global("Cursor".into()),
-                )])),
+                Term::borrow_ty(Term::RecordTy(vec![("c".into(), Term::slot("Cursor"))])),
                 Term::app(
                     Term::lam(
                         Usage::Many,
-                        Term::borrow_ty(Term::Global("Cursor".into())),
+                        Term::borrow_ty(Term::slot("Cursor")),
                         Term::UnitVal,
                     ),
                     Term::proj(Term::Var(0), "c"),
@@ -6397,10 +6350,10 @@ mod tests {
 
             // (2b) Opaque `X : Type(0)` with `x0 : X` in RecordTy/Proj/If/RecordVal:
             let mut env_x = Env::new();
-            env_x.insert_opaque("X", Term::Type(0));
-            env_x.insert_opaque("x0", Term::Global("X".into()));
-            let x_ty = Term::Global("X".into());
-            let x0 = Term::Global("x0".into());
+            env_x.insert_opaque(GlobalKey::slot("X"), Term::Type(0));
+            env_x.insert_opaque(GlobalKey::slot("x0"), Term::slot("X"));
+            let x_ty = Term::slot("X");
+            let x0 = Term::slot("x0");
             let bor_fn_ty_x = Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitTy);
             let g_x = Term::borrow(
                 Term::UnitVal,
@@ -6769,7 +6722,7 @@ mod tests {
         {
             let mut env = Env::new();
             env.insert_opaque(
-                "UnrBox",
+                GlobalKey::slot("UnrBox"),
                 Term::arrow(Usage::Zero, Term::Type(0), Term::Type(0)),
             );
             env.register_inductive_with_mode(
@@ -6787,10 +6740,7 @@ mod tests {
                 vec![(Usage::Zero, Term::Type(0))],
                 vec![CtorDecl {
                     name: "MkS".into(),
-                    fields: vec![(
-                        Usage::One,
-                        Term::app(Term::Global("UnrBox".into()), Term::Var(0)),
-                    )],
+                    fields: vec![(Usage::One, Term::app(Term::slot("UnrBox"), Term::Var(0)))],
                 }],
                 ResourceMode::LINEAR,
             )

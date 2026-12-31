@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use glam_eval::{EvalConfig, ObjectEvaluator, Value, std_eval_env};
-use glam_kernel::{IntKind, PrimOp, Term, Usage};
+use glam_kernel::{BuiltinId, IntKind, PrimOp, Term, Usage};
 use glam_obj::{
     CheckCache, ClauseKind, ReadDep, SlotBody, SlotClause, SlotPath, SpecNode, SpecStore,
     check_object,
@@ -77,10 +77,10 @@ fn main() {
                     body: SlotBody::term(
                         Term::app(
                             Term::app(
-                                Term::app(Term::Global(":array_tabulate".into()), u32_ty),
+                                Term::app(Term::builtin(BuiltinId::ArrayTabulate), u32_ty),
                                 Term::u64_val(n_insns),
                             ),
-                            Term::Global("encode_addi".into()),
+                            Term::slot("encode_addi"),
                         ),
                         vec![ReadDep::interface(SlotPath::single("encode_addi"))],
                     ),
@@ -93,10 +93,10 @@ fn main() {
                     body: SlotBody::term(
                         Term::app(
                             Term::app(
-                                Term::Global(":array_u32_to_bytes_le".into()),
+                                Term::builtin(BuiltinId::ArrayU32ToBytesLe),
                                 Term::u64_val(n_insns),
                             ),
-                            Term::Global("insns".into()),
+                            Term::slot("insns"),
                         ),
                         vec![ReadDep::interface(SlotPath::single("insns"))],
                     ),
@@ -117,7 +117,7 @@ fn main() {
                             Term::app(
                                 Term::app(
                                     Term::app(
-                                        Term::Global(":array_tabulate".into()),
+                                        Term::builtin(BuiltinId::ArrayTabulate),
                                         u64_ty.clone(),
                                     ),
                                     Term::u64_val(n_insns),
@@ -128,7 +128,7 @@ fn main() {
                                 Term::app(
                                     Term::app(
                                         Term::app(
-                                            Term::app(Term::Global(":array_scan".into()), u64_ty),
+                                            Term::app(Term::builtin(BuiltinId::ArrayScan), u64_ty),
                                             Term::u64_val(n_insns),
                                         ),
                                         Term::u64_val(0),

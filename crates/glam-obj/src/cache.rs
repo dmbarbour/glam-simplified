@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash, WireWriter};
 use glam_kernel::{
-    CtorDecl, Env, Term, Usage, check, infer_closed, infer_with_locals, is_copyable_type,
-    type_resource_mode, whnf,
+    CtorDecl, Env, GlobalKey, Term, Usage, check, infer_closed, infer_with_locals,
+    is_copyable_type, type_resource_mode, whnf,
 };
 
 use crate::ObjError;
@@ -27,8 +27,18 @@ fn hash_base_env(env: &Env) -> Digest {
     let mut w = WireWriter::new();
     let decls: Vec<_> = env.iter_decls().collect();
     w.write_u32(decls.len() as u32);
-    for (name, decl) in decls {
-        w.write_str(name);
+    for (key, decl) in decls {
+        match key {
+            GlobalKey::Slot(s) => {
+                w.write_u8(0).write_str(s);
+            }
+            GlobalKey::Builtin(b) => {
+                w.write_u8(1).write_u32(b.tag() as u32);
+            }
+            GlobalKey::Layer { idx, slot } => {
+                w.write_u8(2).write_u32(*idx).write_str(slot);
+            }
+        }
         w.write_u32(decl.linear_type_params_mask);
         write_term(&mut w, &decl.ty);
         match &decl.body {
@@ -66,7 +76,7 @@ fn hash_base_env(env: &Env) -> Digest {
             }
         }
     }
-    let mut h = CanonicalHasher::new(b"glam:base-env:v1");
+    let mut h = CanonicalHasher::new(b"glam:base-env:v2");
     h.write_bytes(w.as_slice());
     h.finish()
 }
@@ -164,7 +174,7 @@ fn check_resolved(
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
                 // Always override shadowed `base_env` decls with this object's slot (`R3-S2-01`).
-                schema_env.insert_opaque(path.env_symbol(), contract.clone());
+                schema_env.insert_opaque(GlobalKey::slot(path.env_symbol()), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
@@ -172,12 +182,12 @@ fn check_resolved(
                 let name = path.env_symbol();
                 if crate::infer::is_type_alias_contract(contract) {
                     schema_env.insert_transparent(
-                        name,
+                        GlobalKey::slot(name),
                         contract.clone(),
                         elaborate_layers(path, layers),
                     );
                 } else {
-                    schema_env.insert_opaque(name, contract.clone());
+                    schema_env.insert_opaque(GlobalKey::slot(name), contract.clone());
                 }
             }
             _ => {}
@@ -536,7 +546,10 @@ fn check_resolved(
                                                 | ResolvedSlot::Term { contract: ct, .. },
                                             ) = obj.slots.get(dp)
                                         {
-                                            local_env.insert_opaque(dp.env_symbol(), ct.clone());
+                                            local_env.insert_opaque(
+                                                GlobalKey::slot(dp.env_symbol()),
+                                                ct.clone(),
+                                            );
                                         }
                                     }
                                     ReadDep::Impl { path: dp, .. } => {
@@ -554,12 +567,15 @@ fn check_resolved(
                         }
                         let prev_term = elaborate_layers(path, &layers[..idx]);
                         local_env.insert_transparent(
-                            path.prior_symbol(0),
+                            GlobalKey::slot(path.prior_symbol(0)),
                             prev.contract.clone(),
                             prev_term,
                         );
                     } else {
-                        local_env.insert_opaque(path.prior_symbol(0), prev.contract.clone());
+                        local_env.insert_opaque(
+                            GlobalKey::slot(path.prior_symbol(0)),
+                            prev.contract.clone(),
+                        );
                     }
                 }
 
@@ -577,7 +593,10 @@ fn check_resolved(
                                 ResolvedSlot::Abstract { contract: ct, .. }
                                 | ResolvedSlot::Term { contract: ct, .. } => {
                                     if !visited_impls.contains(dp) {
-                                        local_env.insert_opaque(dp.env_symbol(), ct.clone());
+                                        local_env.insert_opaque(
+                                            GlobalKey::slot(dp.env_symbol()),
+                                            ct.clone(),
+                                        );
                                     }
                                 }
                                 ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {
@@ -627,7 +646,7 @@ fn check_resolved(
                     let wrapped = Term::let_in(
                         Usage::One,
                         layers[idx - 1].contract.clone(),
-                        Term::Global(prior_sym.clone()),
+                        Term::slot(prior_sym.clone()),
                         crate::resolve::replace_global_with_var(&layer.term, &prior_sym, 0),
                     );
                     check(&local_env, &wrapped, &layer.contract).map_err(|err| {
@@ -696,12 +715,15 @@ fn insert_impl_dep_transitive(
                                 ) = obj.slots.get(sub_dp)
                                 && !visited.contains(sub_dp)
                             {
-                                local_env.insert_opaque(sub_dp.env_symbol(), sct.clone());
+                                local_env.insert_opaque(
+                                    GlobalKey::slot(sub_dp.env_symbol()),
+                                    sct.clone(),
+                                );
                             }
                         }
                     }
                     ResolvedSlot::Abstract { contract: ct, .. } => {
-                        local_env.insert_opaque(dp.env_symbol(), ct.clone());
+                        local_env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
                     }
                     ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {}
                 }
@@ -714,7 +736,11 @@ fn insert_impl_dep_transitive(
                 }) = obj.slots.get(&dp)
                 {
                     let body = elaborate_layers(&dp, dep_layers);
-                    local_env.insert_transparent(dp.env_symbol(), ct.clone(), body);
+                    local_env.insert_transparent(
+                        GlobalKey::slot(dp.env_symbol()),
+                        ct.clone(),
+                        body,
+                    );
                 }
             }
         }

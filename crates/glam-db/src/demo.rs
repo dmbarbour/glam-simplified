@@ -9,7 +9,7 @@
 //! - `user/head`: User CLI macros (`conf.cli.smoke`, `conf.cli.inspect`) & viewer settings.
 
 use glam_hash::ContentHash;
-use glam_kernel::{IntKind, PrimOp, Term, Usage};
+use glam_kernel::{BuiltinId, IntKind, PrimOp, Term, Usage};
 use glam_obj::{
     ClauseKind, ParentEdge, ReadDep, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode,
     SpecStore, prior_ref,
@@ -88,10 +88,7 @@ pub fn seed_demo_projects_with_force(
     };
 
     // Live computed `META.doc.summary` and `META.view.html` referencing `abi.stack_align`!
-    let align_str = Term::prim(
-        PrimOp::StrFromU64,
-        vec![Term::Global("abi.stack_align".into())],
-    );
+    let align_str = Term::prim(PrimOp::StrFromU64, vec![Term::slot("abi.stack_align")]);
     let computed_summary = str_concat(
         str_concat(
             Term::StrVal("RV64I verified direct-style assembly system (stack_align=".into()),
@@ -148,34 +145,34 @@ pub fn seed_demo_projects_with_force(
     );
     let probe_bytes = Term::app(
         Term::app(
-            Term::Global(":array_u32_to_bytes_le".into()),
-            Term::Global("abi.stack_align".into()),
+            Term::builtin(BuiltinId::ArrayU32ToBytesLe),
+            Term::slot("abi.stack_align"),
         ),
         Term::app(
             Term::app(
-                Term::app(Term::Global(":array_tabulate".into()), u32_ty.clone()),
-                Term::Global("abi.stack_align".into()),
+                Term::app(Term::builtin(BuiltinId::ArrayTabulate), u32_ty.clone()),
+                Term::slot("abi.stack_align"),
             ),
-            Term::Global("encode_probe_addi".into()),
+            Term::slot("encode_probe_addi"),
         ),
     );
     let meta_out_dir = Term::app(
         Term::app(
             Term::app(
-                Term::Global(":dir_insert_dir".into()),
-                Term::Global(":dir_empty".into()),
+                Term::builtin(BuiltinId::DirInsertDir),
+                Term::builtin(BuiltinId::DirEmpty),
             ),
             Term::StrVal("bin".into()),
         ),
         Term::app(
             Term::app(
                 Term::app(
-                    Term::Global(":dir_insert_lazy_blob".into()),
-                    Term::Global(":dir_empty".into()),
+                    Term::builtin(BuiltinId::DirInsertLazyBlob),
+                    Term::builtin(BuiltinId::DirEmpty),
                 ),
                 Term::StrVal("rv64_probe.bin".into()),
             ),
-            Term::lazy_val(Term::Global("probe_code_bytes".into())),
+            Term::lazy_val(Term::slot("probe_code_bytes")),
         ),
     );
 
@@ -187,7 +184,7 @@ pub fn seed_demo_projects_with_force(
             ),
             Term::prim(
                 PrimOp::StrFromU64,
-                vec![Term::Global("abi.stack_align".into())],
+                vec![Term::slot("abi.stack_align")],
             ),
         ),
         Term::StrVal(
@@ -310,7 +307,7 @@ pub fn seed_demo_projects_with_force(
             .with_clause(SlotClause::new(
                 SlotPath::new(["asm", "result"]),
                 ClauseKind::Introduce {
-                    contract: Term::Global(":Dir".into()),
+                    contract: Term::builtin(BuiltinId::Dir),
                     body: SlotBody::term(
                         meta_out_dir,
                         vec![ReadDep::interface(SlotPath::single("probe_code_bytes"))],
@@ -330,8 +327,8 @@ pub fn seed_demo_projects_with_force(
                     contract: u64_ty.clone(),
                     body: SlotBody::term(
                         Term::app(
-                            Term::Global("fn_report".into()),
-                            Term::Global("abi.stack_align".into()),
+                            Term::slot("fn_report"),
+                            Term::slot("abi.stack_align"),
                         ),
                         vec![
                             ReadDep::interface(SlotPath::single("fn_report")),
@@ -384,7 +381,7 @@ pub fn seed_demo_projects_with_force(
                             Usage::Many,
                             u64_ty.clone(),
                             Term::app(
-                                Term::Global("wrap_cycles".into()),
+                                Term::slot("wrap_cycles"),
                                 Term::app(prior_ref(&exec_add_path), Term::Var(0)),
                             ),
                         ),
@@ -461,7 +458,7 @@ pub fn seed_demo_projects_with_force(
                             Usage::Many,
                             u64_ty,
                             Term::app(
-                                Term::Global("wrap_taint".into()),
+                                Term::slot("wrap_taint"),
                                 Term::app(prior_ref(&exec_add_path), Term::Var(0)),
                             ),
                         ),

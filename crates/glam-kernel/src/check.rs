@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::prim::{ArithOp, IntKind, PrimOp};
-use crate::term::{Term, push_children};
+use crate::term::{GlobalKey, Term, push_children};
 use crate::usage::{ResourceMode, Usage, UsageVec};
 
 /// Reduction fuel cap to guarantee decidable, bounded kernel checking.
@@ -56,7 +56,7 @@ pub struct InductiveDecl {
 /// Global typing environment (declarations + registered inductive datatypes).
 #[derive(Clone, Debug, Default)]
 pub struct Env {
-    decls: BTreeMap<String, Decl>,
+    decls: BTreeMap<GlobalKey, Decl>,
     inductives: BTreeMap<String, InductiveDecl>,
 }
 
@@ -64,17 +64,17 @@ impl Env {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn insert_opaque(&mut self, name: impl Into<String>, ty: Term) {
-        self.insert_opaque_linear_poly(name, ty, 0);
+    pub fn insert_opaque(&mut self, key: impl Into<GlobalKey>, ty: Term) {
+        self.insert_opaque_linear_poly(key, ty, 0);
     }
     pub fn insert_opaque_linear_poly(
         &mut self,
-        name: impl Into<String>,
+        key: impl Into<GlobalKey>,
         ty: Term,
         linear_type_params_mask: u32,
     ) {
         self.decls.insert(
-            name.into(),
+            key.into(),
             Decl {
                 ty,
                 body: None,
@@ -82,9 +82,9 @@ impl Env {
             },
         );
     }
-    pub fn insert_transparent(&mut self, name: impl Into<String>, ty: Term, body: Term) {
+    pub fn insert_transparent(&mut self, key: impl Into<GlobalKey>, ty: Term, body: Term) {
         self.decls.insert(
-            name.into(),
+            key.into(),
             Decl {
                 ty,
                 body: Some(body),
@@ -92,14 +92,14 @@ impl Env {
             },
         );
     }
-    pub fn get(&self, name: &str) -> Option<&Decl> {
-        self.decls.get(name)
+    pub fn get(&self, key: &GlobalKey) -> Option<&Decl> {
+        self.decls.get(key)
     }
     pub fn get_inductive(&self, name: &str) -> Option<&InductiveDecl> {
         self.inductives.get(name)
     }
-    pub fn iter_decls(&self) -> impl Iterator<Item = (&str, &Decl)> {
-        self.decls.iter().map(|(k, v)| (k.as_str(), v))
+    pub fn iter_decls(&self) -> impl Iterator<Item = (&GlobalKey, &Decl)> {
+        self.decls.iter()
     }
     pub fn iter_inductives(&self) -> impl Iterator<Item = (&str, &InductiveDecl)> {
         self.inductives.iter().map(|(k, v)| (k.as_str(), v))
@@ -336,7 +336,7 @@ struct LocalEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelError {
     UnboundVar(usize),
-    UnknownGlobal(String),
+    UnknownGlobal(GlobalKey),
     UnknownInductive(String),
     UnknownCtor(String, usize),
     UnknownField(String),

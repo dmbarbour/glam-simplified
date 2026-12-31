@@ -14,7 +14,9 @@ use glam_hash::{
     CasEnvelope, ContentHash, HashAlg, HashError, NodeKind, RefIdx, SpecHash, WireReader,
     WireWriter,
 };
-use glam_kernel::{ArithOp, IntKind, MatchArm, PrimOp, ResourceMode, Term, Usage};
+use glam_kernel::{
+    ArithOp, BuiltinId, GlobalKey, IntKind, MatchArm, PrimOp, ResourceMode, Term, Usage,
+};
 
 use crate::ObjError;
 use crate::path::{EdgeMap, PathMap, SlotPath};
@@ -101,6 +103,37 @@ fn reject_root_sentinel(s: &str) -> Result<(), ObjError> {
     Ok(())
 }
 
+fn builtin_from_wire_tag(tag: u32) -> Result<BuiltinId, ObjError> {
+    let b = match tag {
+        0 => BuiltinId::Dir,
+        1 => BuiltinId::Blob,
+        2 => BuiltinId::Cursor,
+        3 => BuiltinId::Obligation,
+        4 => BuiltinId::DirEmpty,
+        5 => BuiltinId::DirInsertBlob,
+        6 => BuiltinId::DirInsertDir,
+        7 => BuiltinId::DirInsertLazyBlob,
+        8 => BuiltinId::DirTabulateLazy,
+        9 => BuiltinId::ArrayTabulate,
+        10 => BuiltinId::ArrayMap,
+        11 => BuiltinId::ArrayGet,
+        12 => BuiltinId::ArraySet,
+        13 => BuiltinId::ArrayReduce,
+        14 => BuiltinId::ArrayScan,
+        15 => BuiltinId::ArrayU32ToBytesLe,
+        16 => BuiltinId::ForRange,
+        17 => BuiltinId::ForRangeLin,
+        18 => BuiltinId::IterateUntil,
+        19 => BuiltinId::ParPair,
+        _ => {
+            return Err(ObjError::EnvelopeDecode(format!(
+                "unknown BuiltinId wire tag {tag}"
+            )));
+        }
+    };
+    Ok(b)
+}
+
 fn validate_wire_global(s: &str) -> Result<(), ObjError> {
     reject_root_sentinel(s)?;
     if s.is_empty() {
@@ -143,7 +176,7 @@ fn validate_wire_global(s: &str) -> Result<(), ObjError> {
         }
         return Ok(());
     }
-    if s == "@infer" || s == "@auto" || crate::resolve::is_builtin_global(s) {
+    if s == "@infer" || s == "@auto" {
         return Ok(());
     }
     if crate::path::parse_slot_symbol(s).is_none() {
@@ -530,9 +563,18 @@ pub fn write_term(w: &mut WireWriter, root: &Term) {
                 Term::Var(i) => {
                     w.write_u8(2).write_u32(*i as u32);
                 }
-                Term::Global(s) => {
-                    w.write_u8(3).write_str(s);
-                }
+                Term::Global(key) => match key {
+                    GlobalKey::Slot(s) => {
+                        w.write_u8(3).write_str(s);
+                    }
+                    GlobalKey::Builtin(b) => {
+                        w.write_u8(41).write_u32(b.tag() as u32);
+                    }
+                    GlobalKey::Layer { .. } => {
+                        // Layer refs are internal to `glam-eval` and always rejected on decode.
+                        w.write_u8(42);
+                    }
+                },
                 Term::Pi {
                     mult,
                     param_ty,
@@ -865,7 +907,16 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<Term, ObjError> {
             3 => {
                 let g = r.read_str().map_err(ObjError::WireDecode)?;
                 validate_wire_global(&g)?;
-                Term::Global(g)
+                Term::slot(g)
+            }
+            41 => {
+                let tag_id = r.read_u32().map_err(ObjError::WireDecode)?;
+                Term::builtin(builtin_from_wire_tag(tag_id)?)
+            }
+            42 => {
+                return Err(ObjError::EnvelopeDecode(
+                    "GlobalKey::Layer is forbidden in wire envelopes".into(),
+                ));
             }
             4 | 5 | 8 => {
                 let usage = read_usage(r)?;

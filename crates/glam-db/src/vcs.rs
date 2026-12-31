@@ -12,7 +12,7 @@ use glam_eval::{Artifact, EvalConfig, EvalError, ObjectEvaluator, Value, std_eva
 use glam_hash::{
     ArtifactHash, CasEnvelope, ContentHash, Digest, FactHash, GoalHash, HashAlg, NodeKind, SpecHash,
 };
-use glam_kernel::{Env, Term};
+use glam_kernel::{Env, GlobalKey, Term};
 use glam_obj::{
     CheckCache, CheckReport, ClauseKind, MutantExpect, ParentEdge, ReadDep, ResolvedObject,
     ResolvedSlot, SlotBody, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore, blast_radius,
@@ -3176,7 +3176,7 @@ fn delta_has_destructive_parent_mut(delta: &SpecDelta) -> bool {
 fn term_uses_trait_bundle(root: &Term) -> bool {
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
-        if let Term::Global(name) = t
+        if let Term::Global(GlobalKey::Slot(name)) = t
             && (name.starts_with("@using:")
                 || name.starts_with("@bundle:")
                 || name.starts_with("@bundle-var:"))
@@ -3396,7 +3396,7 @@ fn collect_term_slot_refs(root: &Term, out: &mut BTreeSet<SlotPath>) {
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
         match t {
-            Term::Global(name) if !name.starts_with("@layer.") && !name.starts_with(':') => {
+            Term::Global(GlobalKey::Slot(name)) => {
                 out.insert(SlotPath::from_dotted(name));
             }
             Term::DataTy { name, .. }
@@ -3581,13 +3581,11 @@ fn push_term_reads(prefix: &SlotPath, root: &Term, out: &mut Vec<SlotPath>) {
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
         let sym_opt: Option<&str> = match t {
-            Term::Global(name)
-                if !name.starts_with("@layer.")
-                    && !name.starts_with("@using:")
+            Term::Global(GlobalKey::Slot(name))
+                if !name.starts_with("@using:")
                     && !name.starts_with("@bundle:")
                     && !name.starts_with("@bundle-var:")
-                    && !name.starts_with("@meta:")
-                    && !name.starts_with(':') =>
+                    && !name.starts_with("@meta:") =>
             {
                 Some(
                     name.strip_prefix("@ctor:")
@@ -4031,7 +4029,7 @@ fn collect_store_late_bound_and_trait_deps(
     ) {
         let mut stack = vec![term];
         while let Some(cur) = stack.pop() {
-            if let Term::Global(g) = cur {
+            if let Term::Global(GlobalKey::Slot(g)) = cur {
                 let mut syms: Vec<&str> = Vec::new();
                 if let Some(rest) = g
                     .strip_prefix("@using:")

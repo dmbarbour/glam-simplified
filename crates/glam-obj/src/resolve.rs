@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glam_hash::{CanonicalHasher, Digest, ImplHash, InterfaceHash, SpecHash};
-use glam_kernel::{CtorDecl, MatchArm, ResourceMode, Term, Usage};
+use glam_kernel::{CtorDecl, GlobalKey, MatchArm, ResourceMode, Term, Usage};
 
 use crate::ObjError;
 use crate::c3::{MappedSpec, linearize};
@@ -178,7 +178,7 @@ pub(crate) fn replace_global_with_var(term: &Term, target: &str, depth: usize) -
                 Term::Var(*i)
             }
         }
-        Term::Global(name) if name == target => Term::Var(depth),
+        Term::Global(GlobalKey::Slot(name)) if name == target => Term::Var(depth),
         _ => term.map_children(&mut |binders, child| {
             replace_global_with_var(child, target, depth + binders)
         }),
@@ -1623,7 +1623,7 @@ fn collect_term_bundle_guards(
     }
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {
-        if let Term::Global(g) = cur
+        if let Term::Global(GlobalKey::Slot(g)) = cur
             && let Some(rest) = g.strip_prefix("@bundle:")
             && let Some((_, i_full)) = rest.split_once('|')
             && !i_full.contains('#')
@@ -2298,7 +2298,11 @@ where
                 | Term::StrVal(_)
                 | Term::BytesTy
                 | Term::BytesVal(_) => vals.push(t.clone()),
-                Term::Global(name) => vals.push(Term::Global(map_sym(name, false)?)),
+                Term::Global(key) => match key {
+                    GlobalKey::Slot(name) => vals.push(Term::slot(map_sym(name, false)?)),
+                    GlobalKey::Builtin(b) => vals.push(Term::builtin(*b)),
+                    GlobalKey::Layer { idx, slot } => vals.push(Term::layer(*idx, slot.clone())),
+                },
                 Term::Pi {
                     mult,
                     param_ty,
@@ -2808,9 +2812,6 @@ fn transform_term_only(
                 }
                 return Ok(format!("@bundle:{mt}|{mi}"));
             }
-            if is_builtin_global(name) {
-                return Ok(name.to_string());
-            }
         }
         if name == "@infer" || name == "@auto" {
             return Ok(name.to_string());
@@ -2826,35 +2827,6 @@ fn transform_term_only(
             )))
         }
     })
-}
-
-/// Runtime builtin globals (`:`-prefixed, structurally disjoint from all user `SlotPath`s).
-pub fn is_builtin_global(name: &str) -> bool {
-    matches!(
-        name,
-        ":Dir"
-            | ":Blob"
-            | ":Cursor"
-            | ":Obligation"
-            | ":dir_empty"
-            | ":dir_insert_blob"
-            | ":dir_insert_dir"
-            | ":dir_insert_lazy_blob"
-            | ":dir_tabulate_lazy"
-            | ":array_tabulate"
-            | ":array_map"
-            | ":array_reduce"
-            | ":array_scan"
-            | ":array_u32_to_bytes_le"
-            | ":array_get"
-            | ":array_set"
-            | ":array_len"
-            | ":for_range"
-            | ":for_range_lin"
-            | ":iterate_until"
-            | ":par_pair"
-            | ":bytes_concat"
-    )
 }
 
 // ============================================================================
@@ -4447,9 +4419,6 @@ fn relativize_sym(sym: &str, prefix: &SlotPath) -> String {
             None => format!("@bundle:{rt}|{ri}"),
         };
     }
-    if is_builtin_global(sym) {
-        return sym.to_string();
-    }
     if let Some(gref) = parse_slot_symbol(sym) {
         match gref {
             GlobalSlotRef::Final { depth: 0, path } => {
@@ -4495,7 +4464,9 @@ fn relativize_term(term: &Term, prefix: &SlotPath) -> Term {
         return acc;
     }
     match term {
-        Term::Global(name) => Term::Global(relativize_sym(name, prefix)),
+        Term::Global(GlobalKey::Slot(name)) => Term::slot(relativize_sym(name, prefix)),
+        Term::Global(GlobalKey::Builtin(b)) => Term::builtin(*b),
+        Term::Global(GlobalKey::Layer { idx, slot }) => Term::layer(*idx, slot.clone()),
         Term::DataTy { name, args } => Term::DataTy {
             name: relativize_sym(name, prefix),
             args: args.iter().map(|a| relativize_term(a, prefix)).collect(),
@@ -4896,9 +4867,6 @@ fn remount_local_sym(
             });
         }
         return Ok(".".to_string());
-    }
-    if !in_sentinel_arg && !is_dir_prefix && is_builtin_global(sym) {
-        return Ok(sym.to_string());
     }
     if let Some(gref) = parse_slot_symbol(sym) {
         let (is_prior, depth, path) = match gref {
@@ -6388,7 +6356,7 @@ fn collect_trait_refs(term: &Term, out: &mut BTreeSet<SlotPath>) {
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {
         match cur {
-            Term::Global(g) => {
+            Term::Global(GlobalKey::Slot(g)) => {
                 if let Some(rest) = g
                     .strip_prefix("@using:")
                     .or_else(|| g.strip_prefix("@bundle-var:"))
@@ -6429,7 +6397,7 @@ fn build_mode_env<'a>(
 ) -> glam_kernel::Env {
     let mut env = crate::infer::builtin_synth_env();
     for (p, ct) in abstract_contracts {
-        env.insert_opaque(p.env_symbol(), ct.clone());
+        env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
     }
     let mut alias_entries: BTreeMap<SlotPath, (Term, Term)> = BTreeMap::new();
     for (p, ct, alias_body_opt) in term_contracts_and_aliases {
@@ -6438,7 +6406,7 @@ fn build_mode_env<'a>(
         {
             alias_entries.insert(p.clone(), (ct.clone(), body));
         } else {
-            env.insert_opaque(p.env_symbol(), ct.clone());
+            env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
         }
     }
     // Insert only acyclic type aliases transparently (Kahn topological filter).
@@ -6477,9 +6445,9 @@ fn build_mode_env<'a>(
     }
     for (p, (ct, body)) in alias_entries {
         if acyclic.contains(&p) {
-            env.insert_transparent(p.env_symbol(), ct, body);
+            env.insert_transparent(GlobalKey::slot(p.env_symbol()), ct, body);
         } else {
-            env.insert_opaque(p.env_symbol(), ct);
+            env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct);
         }
     }
     let data_items: Vec<_> = data_schemas
@@ -6888,7 +6856,7 @@ fn replace_trait_globals(
         return acc;
     }
     match term {
-        Term::Global(g) => {
+        Term::Global(GlobalKey::Slot(g)) => {
             if let Some(&j) = global_to_idx.get(g)
                 && j < cur_member
             {
@@ -6952,7 +6920,7 @@ fn expand_using_binder_body(
         while let Term::App { fun, arg } = cur {
             ctx.charge(1)?;
             if let Term::App { fun: bv, arg: v } = &**arg
-                && let Term::Global(g) = &**bv
+                && let Term::Global(GlobalKey::Slot(g)) = &**bv
                 && let Some(rest) = g.strip_prefix("@bundle-var:")
                 && matches!(&**v, Term::Var(idx) if *idx == depth)
             {
@@ -7079,28 +7047,28 @@ fn lower_term(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
         | Term::Proj { .. } => lower_unary_spine(term, ctx),
         Term::Pi {
             param_ty, body_ty, ..
-        } if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) => {
+        } if matches!(&**param_ty, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@using:")) => {
             lower_pi_using(param_ty, body_ty, ctx)
         }
         Term::Pi { .. } => lower_pi_spine(term, ctx),
-        Term::Lam { param_ty, body, .. } if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) => {
+        Term::Lam { param_ty, body, .. } if matches!(&**param_ty, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@using:")) => {
             lower_lam_using(param_ty, body, ctx)
         }
         Term::Lam { .. } => lower_lam_spine(term, ctx),
-        Term::App { fun, arg } if matches!(&**arg, Term::Global(g) if g.starts_with("@bundle:")) => {
+        Term::App { fun, arg } if matches!(&**arg, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@bundle:")) => {
             lower_bundle(fun, arg, ctx)
         }
-        Term::App { fun, arg } if matches!(&**fun, Term::Global(g) if g.starts_with("@match:")) => {
+        Term::App { fun, arg } if matches!(&**fun, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@match:")) => {
             lower_match_sentinel(fun, arg, ctx)
         }
-        Term::App { fun, arg } if matches!(&**fun, Term::Global(g) if g.starts_with("@new:")) => {
+        Term::App { fun, arg } if matches!(&**fun, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@new:")) => {
             lower_new_sentinel(fun, arg, ctx)
         }
         Term::App { fun, arg }
             if matches!(
                 &**fun,
                 Term::App { fun: inner, .. }
-                    if matches!(&**inner, Term::Global(g) if g.starts_with("@with:"))
+                    if matches!(&**inner, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@with:"))
             ) =>
         {
             lower_with_sentinel(fun, arg, ctx)
@@ -7112,7 +7080,8 @@ fn lower_term(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
             type_args,
             fields,
         } => lower_ctor(data_name, *ctor_idx, type_args, fields, ctx),
-        Term::Global(name) => lower_global(name, term, ctx),
+        Term::Global(GlobalKey::Slot(name)) => lower_global(name, term, ctx),
+        Term::Global(GlobalKey::Builtin(_) | GlobalKey::Layer { .. }) => Ok(term.clone()),
         Term::RecordVal(fields) => lower_record_val(fields, ctx),
         _ => lower_compound(term, ctx),
     }
@@ -7224,7 +7193,7 @@ fn lower_pi_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError>
         body_ty,
     } = cur
     {
-        if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) {
+        if matches!(&**param_ty, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@using:")) {
             break;
         }
         ctx.charge(1)?;
@@ -7248,7 +7217,7 @@ fn lower_lam_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError
         body,
     } = cur
     {
-        if matches!(&**param_ty, Term::Global(g) if g.starts_with("@using:")) {
+        if matches!(&**param_ty, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@using:")) {
             break;
         }
         ctx.charge(1)?;
@@ -7277,9 +7246,9 @@ fn lower_app_spine(term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError
     let mut args = Vec::new();
     let mut cur = term;
     while let Term::App { fun, arg } = cur {
-        if matches!(&**arg, Term::Global(g) if g.starts_with("@bundle:"))
-            || matches!(&**fun, Term::Global(g) if g.starts_with("@match:") || g.starts_with("@new:"))
-            || matches!(&**fun, Term::App { fun: inner, .. } if matches!(&**inner, Term::Global(g) if g.starts_with("@with:")))
+        if matches!(&**arg, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@bundle:"))
+            || matches!(&**fun, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@match:") || g.starts_with("@new:"))
+            || matches!(&**fun, Term::App { fun: inner, .. } if matches!(&**inner, Term::Global(GlobalKey::Slot(g)) if g.starts_with("@with:")))
         {
             break;
         }
@@ -7318,7 +7287,7 @@ fn lower_pi_using(
     body_ty: &Term,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Term, ObjError> {
-    let Term::Global(g) = param_ty else {
+    let Term::Global(GlobalKey::Slot(g)) = param_ty else {
         unreachable!()
     };
     let tpath =
@@ -7348,7 +7317,7 @@ fn lower_pi_using(
 
 #[inline(never)]
 fn lower_lam_using(param_ty: &Term, body: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
-    let Term::Global(g) = param_ty else {
+    let Term::Global(GlobalKey::Slot(g)) = param_ty else {
         unreachable!()
     };
     let tpath =
@@ -7378,7 +7347,9 @@ fn lower_lam_using(param_ty: &Term, body: &Term, ctx: &mut LowerCtx<'_>) -> Resu
 
 #[inline(never)]
 fn lower_bundle(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
-    let Term::Global(g) = arg else { unreachable!() };
+    let Term::Global(GlobalKey::Slot(g)) = arg else {
+        unreachable!()
+    };
     let (t_sym, i_full) = g
         .strip_prefix("@bundle:")
         .unwrap()
@@ -7431,7 +7402,7 @@ fn lower_bundle(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, 
             });
         }
         ctx.bundle_deps.push(mpath.clone());
-        let lowered_member = lower_term(&Term::Global(mpath.env_symbol()), ctx)?;
+        let lowered_member = lower_term(&Term::slot(mpath.env_symbol()), ctx)?;
         acc = Term::app(acc, lowered_member);
     }
     Ok(acc)
@@ -7439,7 +7410,9 @@ fn lower_bundle(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, 
 
 #[inline(never)]
 fn lower_match_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
-    let Term::Global(g) = fun else { unreachable!() };
+    let Term::Global(GlobalKey::Slot(g)) = fun else {
+        unreachable!()
+    };
     let dpath =
         parse_nonempty_sentinel_path(g.strip_prefix("@match:").unwrap(), "@match", ctx.caller)?;
     let Term::RecordVal(entries) = arg else {
@@ -7500,7 +7473,9 @@ fn lower_match_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Resul
 
 #[inline(never)]
 fn lower_new_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term, ObjError> {
-    let Term::Global(g) = fun else { unreachable!() };
+    let Term::Global(GlobalKey::Slot(g)) = fun else {
+        unreachable!()
+    };
     let spath = parse_nonempty_sentinel_path(g.strip_prefix("@new:").unwrap(), "@new", ctx.caller)?;
     let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
         return Err(ObjError::NotAStructSchema(spath));
@@ -7551,7 +7526,7 @@ fn lower_with_sentinel(fun: &Term, arg: &Term, ctx: &mut LowerCtx<'_>) -> Result
     else {
         unreachable!()
     };
-    let Term::Global(g) = &**inner else {
+    let Term::Global(GlobalKey::Slot(g)) = &**inner else {
         unreachable!()
     };
     let spath =
@@ -7717,7 +7692,7 @@ fn lower_global(name: &str, term: &Term, ctx: &mut LowerCtx<'_>) -> Result<Term,
             ),
         });
     }
-    if !name.starts_with('@') && !name.starts_with('^') && !name.starts_with(':') {
+    if !name.starts_with('@') && !name.starts_with('^') {
         let sp = SlotPath::from_dotted(name);
         if ctx.data_schemas.contains_key(&sp) {
             ctx.bundle_deps.push(sp.clone());
@@ -7997,7 +7972,7 @@ fn extract_data_app_spine(
         args.push((**arg).clone());
         cur = fun;
     }
-    if let Term::Global(name) = cur {
+    if let Term::Global(GlobalKey::Slot(name)) = cur {
         let sp = SlotPath::from_dotted(name);
         if let Some(info) = data_schemas.get(&sp)
             && !info.params.is_empty()
