@@ -40,12 +40,12 @@ max_doubling_ratio = 2.6
 
 [tcb]
 # Source LOC cap (non-blank, non-comment lines) for `glam-kernel`
-# (Adjusted from 2500 -> 3000 -> 3400 -> 3650 -> 3850 -> 3920 across Pre-Phase-5 Rounds 1-5:
-#  mutual-inductive SCC positivity, binder-depth uniformity, fail-closed whnf & type-level
-#  borrow/substructural guards, nested DataTy validation, zero-alloc `try_visit_children`,
-#  shared mutable fuel + bounded `subst` node/depth caps, iterative `Let` checking & `encode`,
-#  O(N) `infer_let_chain` usage folding, and `DepthGuard` on `check`/`def_eq`.)
-kernel_max_loc = 4050
+# (Adjusted from 2500 -> 4050 across Pre-Phase-5 hardening Rounds 1-6, then trimmed to 3968 LOC
+#  [~677 statements / 388 match arms] in the Pre-Phase-5 kernel simplification pass by unifying
+#  `TypeWalk`, `map_let_spine`, `check_inductive_field`, `check_val_type_level`, zero-alloc
+#  `as_subterms`, `with_two_locals`/`with_rec_locals`/`with_ctx_rollback`, and removing redundant
+#  `InductiveDecl`/`ctors` clones and dead rollback state.)
+kernel_max_loc = 4000
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
