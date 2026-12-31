@@ -249,6 +249,14 @@ pub struct VerifiedFrag {
     frame_escaped: bool,
     /// Sticky flag: `true` if any `emit_opaque_call*` retained caller-frame spill slots (`R5-S4-02`).
     retained_call_spill: bool,
+    /// `true` iff control flow can fall through past the end of this fragment (`R7-S4-01`).
+    fallthrough_reachable: bool,
+}
+
+impl VerifiedFrag {
+    pub fn fallthrough_reachable(&self) -> bool {
+        self.fallthrough_reachable
+    }
 }
 
 /// RV64I ABI caller-saved registers clobbered by any opaque call (`R2-S4-03`).
@@ -409,6 +417,7 @@ impl VerifiedFragBuilder {
     }
 
     pub fn add_vc(&mut self, name: impl Into<String>, goal: Pred) {
+        let name = name.into();
         collect_free_params_pred(&goal, &mut self.used_params);
         collect_free_mems_pred(&goal, &mut self.used_mems);
         if self.reachable {
@@ -416,6 +425,14 @@ impl VerifiedFragBuilder {
                 name,
                 self.state.assumptions.clone(),
                 goal,
+            ));
+        } else {
+            // Unreachable `add_vc` (e.g. postconditions placed after `emit_ret`/`emit_relax_j`)
+            // MUST NOT be silently dropped (`R7-S4-01`).
+            self.vcs.push(VerificationCondition::new(
+                format!("hoare_unreachable_vc_{name}"),
+                Vec::new(),
+                Pred::False,
             ));
         }
     }
@@ -656,9 +673,11 @@ impl VerifiedFragBuilder {
         }
     }
 
+    /// Unconditional return `ret` (`jalr x0, ra, 0`): marks fall-through unreachable (`R7-S4-01`).
     pub fn emit_ret(&mut self) {
         self.emitted = true;
         self.buf.emit_ret();
+        self.reachable = false;
     }
 
     /// Check all obligations of `contract` along an edge whose active assumptions are `edge_assumps`.
@@ -854,6 +873,7 @@ impl VerifiedFragBuilder {
             builder_mems: self.builder_mems,
             frame_escaped: self.frame_escaped,
             retained_call_spill: self.retained_call_spill,
+            fallthrough_reachable: self.reachable,
         }
     }
 }
@@ -1258,13 +1278,23 @@ pub fn concat_verified(
         ));
     }
 
-    // 0e. Enforce RV64I hardwired `x0 == 0` on spliced fragment states (`R6-S4-03`).
+    // 0e. Enforce RV64I hardwired `x0 == 0` on spliced fragment states (`R6-S4-03`, `R7-S4-02`).
     if pro.pre_entry_regs[0] != SymExpr::Const(0)
         || body.pre_entry_regs[0] != SymExpr::Const(0)
         || pro.post_state.regs[0] != SymExpr::Const(0)
+        || body.post_state.regs[0] != SymExpr::Const(0)
     {
         unconditional_vcs.push(VerificationCondition::new(
             "hoare_splice_x0_must_be_zero",
+            Vec::new(),
+            Pred::False,
+        ));
+    }
+
+    // 0f. Sequential Hoare splicing requires `pro` to fall through into `body` (`R7-S4-01`).
+    if !pro.fallthrough_reachable {
+        unconditional_vcs.push(VerificationCondition::new(
+            "hoare_splice_pro_unreachable_fallthrough",
             Vec::new(),
             Pred::False,
         ));
@@ -1388,6 +1418,7 @@ pub fn concat_verified(
         builder_mems: merged_bmems,
         frame_escaped: combined_escaped,
         retained_call_spill: combined_retained,
+        fallthrough_reachable: body.fallthrough_reachable,
     }
 }
 
@@ -1516,9 +1547,7 @@ pub fn build_fn_log_add(
         reg::SP,
         SymExpr::bv_add(body.state.reg(reg::SP), frame_param),
     );
-    body.emit_ret();
-
-    // Postcondition VCs for `fn_log_add`:
+    // Postcondition VCs for `fn_log_add` (checked immediately before `ret`, while reachable):
     body.add_vc(
         "post_a0_equals_sum",
         Pred::eq(body.state().reg(reg::A0), expected_sum),
@@ -1535,6 +1564,7 @@ pub fn build_fn_log_add(
         "post_ra_preserved",
         Pred::eq(body.state().reg(reg::RA), SymExpr::InitReg(reg::RA)),
     );
+    body.emit_ret();
     let body_frag = body.finish();
 
     // --- Step 2: Build PROLOGUE AFTER BODY using discovered callee-saved set ---
