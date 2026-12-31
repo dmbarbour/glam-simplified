@@ -1343,13 +1343,15 @@ impl ElabCtx {
                     }
                     other => (expect_atom(other, ":ctor target")?, false),
                 };
-                let (depth, dpath, cname) = if let Some(after_dot) = raw_target.strip_prefix('.') {
+                let up_depth = raw_target.bytes().take_while(|&b| b == b'^').count();
+                let target_rest = &raw_target[up_depth..];
+                let (depth, dpath, cname) = if let Some(after_dot) = target_rest.strip_prefix('.') {
                     if !crate::path::is_valid_slot_segment(after_dot) {
                         return Err(SexprError::elab(format!(
-                            "`:ctor` self-target must be `.<CtorName>` with a valid segment, got '{raw_target}'"
+                            "`:ctor` self-target must be `[`^`*].<CtorName>` with a valid segment, got '{raw_target}'"
                         )));
                     }
-                    (0usize, SlotPath(Vec::new()), after_dot.to_string())
+                    (up_depth, SlotPath(Vec::new()), after_dot.to_string())
                 } else {
                     let (is_prior, depth, full_p) = parse_surface_slot_ref(raw_target)?;
                     if is_prior || full_p.0.len() < 2 {
@@ -3813,8 +3815,8 @@ fn fmt_ctor(
         .map(|c| c.name.as_str())
         .unwrap_or("Ctor");
     let disp_dn = format_schema_name(data_name, known_slots, known_data);
-    let ctor_head = if disp_dn == "." {
-        format!(".{cname}")
+    let ctor_head = if disp_dn.ends_with('.') {
+        format!("{disp_dn}{cname}")
     } else {
         format!("{disp_dn}.{cname}")
     };
