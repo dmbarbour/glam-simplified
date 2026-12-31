@@ -491,7 +491,12 @@ fn is_flat_in_ctx(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term, depth: usize)
         return false;
     };
     let ok = |ctx: &mut Vec<LocalEntry>, t: &Term| {
-        is_prop(env, ctx, t) || is_flat_in_ctx(env, ctx, t, depth - 1)
+        (is_prop(env, ctx, t)
+            && !matches!(
+                whnf(env, t, DEFAULT_FUEL),
+                Ok(Term::Pi { .. } | Term::BorrowTy(_)) | Err(_)
+            ))
+            || is_flat_in_ctx(env, ctx, t, depth - 1)
     };
     match w {
         Term::UnitTy | Term::BoolTy | Term::IntTy(_) => true,
@@ -1215,14 +1220,17 @@ fn validate_nested_data_tys(
 }
 
 fn term_any(term: &Term, depth: usize, pred: &mut impl FnMut(usize, &Term) -> bool) -> bool {
-    pred(depth, term)
-        || term
-            .try_visit_children(&mut |d, c| {
-                (!term_any(c, depth.saturating_add(d), pred))
-                    .then_some(())
-                    .ok_or(())
-            })
-            .is_err()
+    let mut stack = vec![(term, depth)];
+    while let Some((cur, d)) = stack.pop() {
+        if pred(d, cur) {
+            return true;
+        }
+        let _ = cur.try_visit_children(&mut |delta, c| {
+            stack.push((c, d.saturating_add(delta)));
+            Ok::<(), ()>(())
+        });
+    }
+    false
 }
 
 fn mentions_var(target: usize, term: &Term) -> bool {
@@ -1250,17 +1258,37 @@ fn check_first_order_raw(env: &Env, ty: &Term, ctx: &str) -> Result<(), KernelEr
     ))
 }
 
-fn ensure_first_order(
+fn forbid_prop_runtime_capture(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
+    mode: Usage,
     ty: &Term,
+    u: &UsageVec,
     label: &str,
 ) -> Result<(), KernelError> {
-    if is_prop(env, ctx, ty) {
-        Ok(())
-    } else {
-        check_first_order_raw(env, ty, label)
+    if mode == Usage::Zero || !is_prop(env, ctx, ty) {
+        return Ok(());
     }
+    for (i, e) in ctx.iter().enumerate() {
+        if u.0[i] != Usage::Zero {
+            check_borrow_escape(contains_borrow_ty(env, &e.ty)?, label, &e.ty)?;
+            check_first_order_raw(env, &e.ty, label)?;
+            if e.mult == Usage::One || type_resource_mode_res(env, &e.ty)?.is_substructural() {
+                return check_mult(i, Usage::One, Usage::Zero);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shift_bounded(term: &Term, delta: isize, cutoff: usize) -> Result<Term, KernelError> {
+    if is_base_closed(term) {
+        return Ok(term.clone());
+    }
+    let (tn, _, _, _) = term_nodes_and_var(term, None, MAX_SUBST_NODES)
+        .ok_or(KernelError::ReductionFuelExhausted)?;
+    charge_infer_steps((tn / 8).max(1))?;
+    Ok(term.shift(delta, cutoff))
 }
 
 fn pop_type(ty: &Term, k: usize) -> Result<Term, KernelError> {
@@ -1275,7 +1303,7 @@ fn pop_type(ty: &Term, k: usize) -> Result<Term, KernelError> {
         return Err(KernelError::UnboundVar(0));
     }
     let dk = isize::try_from(k).map_err(|_| KernelError::UnboundVar(0))?;
-    Ok(ty.shift(-dk, 0))
+    shift_bounded(ty, -dk, 0)
 }
 
 #[derive(Clone, Copy)]
@@ -1499,7 +1527,7 @@ fn subst_top_bounded_with_fuel(
     }
     if let Some(f) = fuel {
         *f = f
-            .checked_sub(out_nodes / 128)
+            .checked_sub(out_nodes / 64)
             .ok_or(KernelError::ReductionFuelExhausted)?;
     } else {
         charge_infer_steps((out_nodes / 16).max(1))?;
@@ -1528,6 +1556,9 @@ fn subst_params_bounded(ty: &Term, args: &[Term], fuel: &mut usize) -> Result<Te
         return Ok(ty.clone());
     }
     let k = args.len();
+    *fuel = fuel
+        .checked_sub(k / 8)
+        .ok_or(KernelError::ReductionFuelExhausted)?;
     args.iter()
         .rev()
         .enumerate()
@@ -1722,7 +1753,7 @@ fn infer(
             let sd = isize::try_from(shift).map_err(|_| KernelError::UnboundVar(*idx))?;
             let mut u = z();
             u.0[pos] = mode;
-            Ok((ctx[pos].ty.shift(sd, 0), u))
+            Ok((shift_bounded(&ctx[pos].ty, sd, 0)?, u))
         }
 
         Term::Global(name) => {
@@ -1767,7 +1798,9 @@ fn infer(
                 "Lam.return",
                 &body_ty,
             )?;
-            Ok((Term::pi(*mult, (**param_ty).clone(), body_ty), body_u))
+            let fn_ty = Term::pi(*mult, (**param_ty).clone(), body_ty);
+            forbid_prop_runtime_capture(env, ctx, mode, &fn_ty, &body_u, "Prop.Lam")?;
+            Ok((fn_ty, body_u))
         }
 
         Term::App { fun, arg } => {
@@ -1787,6 +1820,8 @@ fn infer(
             if is_type_level(env, ctx, &param_ty)? {
                 let allow_sub = app_allows_substructural_arg(env, fun)?;
                 check_type_level_term(env, ctx, arg, allow_sub, "TypeArg", 32)?;
+            } else if matches!(whnf(env, &param_ty, DEFAULT_FUEL)?, Term::Prop) {
+                check_borrow_escape(contains_borrow_ty(env, arg)?, "PropArg", arg)?;
             }
             Ok((subst_top_bounded(&body_ty, arg)?, fun_u.add(&arg_u)))
         }
@@ -1800,14 +1835,12 @@ fn infer(
         } => {
             let s1 = ensure_sort(env, ctx, fst_ty)?;
             ensure_binding_mult(env, *fst_mult, fst_ty)?;
-            if *fst_mult != Usage::Zero && s1 != Term::Prop {
+            if *fst_mult != Usage::Zero {
                 check_first_order_raw(env, fst_ty, "Sigma.fst")?;
             }
             let s2 = with_local(ctx, *fst_mult, (**fst_ty).clone(), |ctx| {
                 let s2 = ensure_sort(env, ctx, snd_ty)?;
-                if s2 != Term::Prop {
-                    check_first_order_raw(env, snd_ty, "Sigma.snd")?;
-                }
+                check_first_order_raw(env, snd_ty, "Sigma.snd")?;
                 Ok(s2)
             })?;
             Ok((dep_sort(&s1, &s2, false), z()))
@@ -1860,8 +1893,11 @@ fn infer_let_chain(
             let bind_mode = mode * *mult;
             let val_m = cbv_mode(env, mode, *mult, ty)?;
             let val_u = check_expr(env, ctx, val, ty, val_m)?;
+            forbid_prop_runtime_capture(env, ctx, val_m, ty, &val_u, "Let.Prop")?;
             if is_type_level(env, ctx, ty)? {
                 check_type_level_term(env, ctx, val, false, "Let.TypeVal", 32)?;
+            } else if matches!(whnf(env, ty, DEFAULT_FUEL)?, Term::Prop) {
+                check_borrow_escape(contains_borrow_ty(env, val)?, "Let.PropVal", val)?;
             }
             for (a, v) in acc_u.0.iter_mut().zip(val_u.0.iter()) {
                 *a = *a + *v;
@@ -1916,21 +1952,21 @@ fn infer_complex(
                 return Err(KernelError::PairMultiplicityMismatch(sig_mult, *fst_mult));
             }
             ensure_binding_mult(env, sig_mult, &fst_ty)?;
-            if sig_mult != Usage::Zero && !is_prop(env, ctx, &fst_ty) {
+            if sig_mult != Usage::Zero {
                 check_first_order_raw(env, &fst_ty, "Pair.fst")?;
             }
             let u1_m = cbv_mode(env, mode, *fst_mult, &fst_ty)?;
             let u1 = check_expr(env, ctx, fst, &fst_ty, u1_m)?;
+            forbid_prop_runtime_capture(env, ctx, u1_m, &fst_ty, &u1, "Pair.fst")?;
             if is_type_level(env, ctx, &fst_ty)? {
                 check_type_level_term(env, ctx, fst, false, "Sigma.TypeArg", 32)?;
             }
             let exp_snd = subst_top_bounded(&snd_ty, fst)?;
-            if !is_prop(env, ctx, &exp_snd) {
-                check_first_order_raw(env, &exp_snd, "Pair.snd")?;
-            }
+            check_first_order_raw(env, &exp_snd, "Pair.snd")?;
             let sm = sigma_snd_usage(env, ctx, Usage::One, *fst_mult, &fst_ty, &exp_snd, true)?;
             let u2_m = cbv_mode(env, mode, sm, &exp_snd)?;
             let u2 = check_expr(env, ctx, snd, &exp_snd, u2_m)?;
+            forbid_prop_runtime_capture(env, ctx, u2_m, &exp_snd, &u2, "Pair.snd")?;
             if is_type_level(env, ctx, &exp_snd)? {
                 check_type_level_term(env, ctx, snd, false, "Pair.TypeVal", 32)?;
             }
@@ -2005,9 +2041,7 @@ fn infer_complex(
             let mut max_u = 0u32;
             for (fname, fty) in fields {
                 let s = ensure_sort(env, ctx, fty)?;
-                if s != Term::Prop {
-                    check_first_order_raw(env, fty, &format!("RecordTy.{fname}"))?;
-                }
+                check_first_order_raw(env, fty, &format!("RecordTy.{fname}"))?;
                 if let Term::Type(u) = s {
                     max_u = max_u.max(u);
                 }
@@ -2018,9 +2052,15 @@ fn infer_complex(
         Term::RecordVal(fields) => {
             check_unique_fields(fields)?;
             let (mut total_u, mut field_tys) = (z(), Vec::with_capacity(fields.len()));
+            let mut rec_nodes = 1usize;
             for (fname, fval) in fields {
                 let (fty, u) = infer(env, ctx, fval, mode)?;
-                ensure_first_order(env, ctx, &fty, &format!("RecordVal.{fname}"))?;
+                check_first_order_raw(env, &fty, &format!("RecordVal.{fname}"))?;
+                forbid_prop_runtime_capture(env, ctx, mode, &fty, &u, "RecordVal.Prop")?;
+                let (fnodes, _, _, _) =
+                    term_nodes_and_var(&fty, None, MAX_SUBST_NODES.saturating_sub(rec_nodes))
+                        .ok_or(KernelError::ReductionFuelExhausted)?;
+                rec_nodes = rec_nodes.saturating_add(fnodes);
                 if is_type_level(env, ctx, &fty)? {
                     check_type_level_term(env, ctx, fval, false, "RecordVal.TypeVal", 32)?;
                 }
@@ -2055,21 +2095,18 @@ fn infer_complex(
         Term::ArrayTy { len, elem_ty } => {
             let _ = check_expr(env, ctx, len, &Term::u64_ty(), Usage::Zero)?;
             let s = ensure_sort(env, ctx, elem_ty)?;
-            if s != Term::Prop {
-                check_first_order_raw(env, elem_ty, "ArrayTy.elem")?;
-            }
+            check_first_order_raw(env, elem_ty, "ArrayTy.elem")?;
             Ok((s, z()))
         }
         Term::LazyTy(inner) => {
             let s = ensure_sort(env, ctx, inner)?;
-            if s != Term::Prop {
-                check_first_order_raw(env, inner, "LazyTy")?;
-            }
+            check_first_order_raw(env, inner, "LazyTy")?;
             Ok((s, z()))
         }
         Term::LazyVal(expr) => {
             let (ty, u) = infer(env, ctx, expr, mode)?;
-            ensure_first_order(env, ctx, &ty, "LazyVal")?;
+            check_first_order_raw(env, &ty, "LazyVal")?;
+            forbid_prop_runtime_capture(env, ctx, mode, &ty, &u, "LazyVal.Prop")?;
             if is_type_level(env, ctx, &ty)? {
                 check_type_level_term(env, ctx, expr, false, "LazyVal.TypeVal", 32)?;
             }
@@ -2153,6 +2190,7 @@ fn infer_complex(
                 let exp = subst_params_bounded(ft, type_args, &mut fuel)?;
                 let m = cbv_mode(env, mode, *fm, &exp)?;
                 let fu = check_expr(env, ctx, fv, &exp, m)?;
+                forbid_prop_runtime_capture(env, ctx, m, &exp, &fu, "Ctor.Prop")?;
                 if is_type_level(env, ctx, &exp)? {
                     check_type_level_term(
                         env,
@@ -2255,6 +2293,7 @@ fn infer_complex(
                     check_mult(i, e.mult, Usage::Many)?;
                 }
             }
+            forbid_prop_runtime_capture(env, ctx, mode, &fn_ty, &body_u, "Prop.Rec")?;
             Ok((fn_ty, body_u))
         }
 
@@ -2273,8 +2312,9 @@ fn infer_complex(
                 "Borrow.obs",
                 &obs_ty,
             )?;
-            let obs_ty_outer = obs_ty.shift(-1, 0);
-            ensure_first_order(env, ctx, &obs_ty_outer, "Borrow.obs")?;
+            let obs_ty_outer = shift_bounded(&obs_ty, -1, 0)?;
+            check_first_order_raw(env, &obs_ty_outer, "Borrow.obs")?;
+            forbid_prop_runtime_capture(env, ctx, mode, &obs_ty_outer, &obs_u, "Borrow.obs")?;
             let target_use = if type_props(env, &target_ty, 16)?.1 {
                 mode * Usage::Many
             } else {

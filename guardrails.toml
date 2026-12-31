@@ -45,7 +45,7 @@ max_doubling_ratio = 2.6
 #  borrow/substructural guards, nested DataTy validation, zero-alloc `try_visit_children`,
 #  shared mutable fuel + bounded `subst` node/depth caps, iterative `Let` checking & `encode`,
 #  O(N) `infer_let_chain` usage folding, and `DepthGuard` on `check`/`def_eq`.)
-kernel_max_loc = 3920
+kernel_max_loc = 4050
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline
