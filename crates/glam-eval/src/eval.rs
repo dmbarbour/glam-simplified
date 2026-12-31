@@ -77,13 +77,7 @@ fn is_unfold_redex(t: &Term) -> bool {
 fn is_ground_non_dep_ty(t: &Term) -> bool {
     matches!(
         t,
-        Term::UnitTy
-            | Term::BoolTy
-            | Term::IntTy(_)
-            | Term::StrTy
-            | Term::BytesTy
-            | Term::Prop
-            | Term::Type(_)
+        Term::UnitTy | Term::BoolTy | Term::IntTy(_) | Term::StrTy | Term::BytesTy | Term::Sort(_)
     )
 }
 
@@ -221,8 +215,7 @@ fn term_within_nodes(term: &Term, max_nodes: usize, closed_only: bool) -> bool {
                 stack.push((primary, depth));
                 stack.push((fallback, depth));
             }
-            Term::Type(_)
-            | Term::Prop
+            Term::Sort(_)
             | Term::UnitTy
             | Term::UnitVal
             | Term::BoolTy
@@ -270,7 +263,7 @@ fn project_small_closed_ty_hint(ty: &Term) -> Option<Arc<Term>> {
                             | Term::IntTy(_)
                             | Term::StrTy
                             | Term::BytesTy
-                            | Term::Type(_)
+                            | Term::Sort(Sort::Val(_, _) | Sort::Comp(_) | Sort::Borrow(_))
                     ) {
                         has_interesting = true;
                     }
@@ -306,8 +299,8 @@ fn clone_small_closed_ty(ty: &Term) -> Option<Arc<Term>> {
 }
 
 use glam_kernel::{
-    BuiltinId, Env, GlobalKey, IntKind, PrimOp, Term, Usage, eval_add_carry, eval_arith_checked,
-    eval_mul_wide, eval_sub_borrow,
+    BuiltinId, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Sort, Term, Usage, eval_add_carry,
+    eval_arith_checked, eval_mul_wide, eval_sub_borrow,
 };
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
@@ -369,13 +362,19 @@ pub fn std_eval_env() -> Env {
     let bytes_ty = Term::BytesTy;
     let str_ty = Term::StrTy;
 
+    let ty0 = Term::type_u(0);
+    let any_val0 = Term::val_sort(0, ResourceMode::LINEAR_UNIQUE);
     // Opaque Merkle artifact & assembly types (`GlobalKey::Builtin`, disjoint from user slots).
-    env.insert_opaque(BuiltinId::Dir, Term::Type(0));
-    env.insert_opaque(BuiltinId::Blob, Term::Type(0));
-    env.insert_opaque(BuiltinId::Cursor, Term::Type(0));
+    env.insert_opaque(BuiltinId::Dir, ty0.clone());
+    env.insert_opaque(BuiltinId::Blob, ty0.clone());
+    env.insert_opaque(BuiltinId::Cursor, Term::val_sort(0, ResourceMode::LINEAR));
     env.insert_opaque(
         BuiltinId::Obligation,
-        Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
+        Term::arrow(
+            Usage::Zero,
+            Term::prop(),
+            Term::val_sort(0, ResourceMode::LINEAR),
+        ),
     );
 
     // `:array_tabulate : (0 T : Type 0) -> (n : U64) -> (f : U64 -> T) -> Array n T`
@@ -384,7 +383,7 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ArrayTabulate,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Many,
                 u64_ty.clone(),
@@ -402,10 +401,10 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ArrayMap,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
-                Term::Type(0),
+                ty0.clone(),
                 Term::pi(
                     Usage::Zero,
                     u64_ty.clone(),
@@ -428,7 +427,7 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ArrayGet,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -446,7 +445,7 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ArraySet,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -472,7 +471,7 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ArrayReduce,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -502,7 +501,7 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ArrayScan,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -550,7 +549,7 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ForRange,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::arrow(
                 Usage::Many,
                 u64_ty.clone(),
@@ -571,12 +570,12 @@ pub fn std_eval_env() -> Env {
         ),
     );
 
-    // `:for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
-    env.insert_opaque_linear_poly(
+    // `:for_range_lin : (0 S : Val(0, LIN_UNIQ)) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
+    env.insert_opaque(
         BuiltinId::ForRangeLin,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            any_val0,
             Term::arrow(
                 Usage::Many,
                 u64_ty.clone(),
@@ -595,7 +594,6 @@ pub fn std_eval_env() -> Env {
                 ),
             ),
         ),
-        1,
     );
 
     // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
@@ -603,7 +601,7 @@ pub fn std_eval_env() -> Env {
         BuiltinId::IterateUntil,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::arrow(
                 Usage::Many,
                 u64_ty.clone(),
@@ -629,10 +627,10 @@ pub fn std_eval_env() -> Env {
         BuiltinId::ParPair,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
-                Term::Type(0),
+                ty0,
                 Term::arrow(
                     Usage::Many,
                     Term::Var(1),
@@ -1220,8 +1218,7 @@ impl ObjectEvaluator {
             | Term::UnitVal
             | Term::BoolVal(_)
             | Term::IntVal(_, _)
-            | Term::Type(_)
-            | Term::Prop
+            | Term::Sort(_)
             | Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)
@@ -1575,7 +1572,10 @@ impl ObjectEvaluator {
                 Term::Global(name) => {
                     if let Some(contract) = self.lookup_slot_contract(name) {
                         // Never unfold `Prop`-contracted slots (opaque in `glam-obj` and already erased, `R5-S3-03`)!
-                        if matches!(contract, Term::Prop | Term::Eq { .. } | Term::IsFlat(_)) {
+                        if matches!(
+                            contract,
+                            Term::Sort(Sort::Prop) | Term::Eq { .. } | Term::IsFlat(_)
+                        ) {
                             break;
                         }
                         if let Ok(resolved) = self.resolve_global_eval_term(name) {
@@ -1775,7 +1775,7 @@ impl ObjectEvaluator {
             return false;
         }
         match ty {
-            Term::Prop => return true,
+            Term::Sort(Sort::Prop) => return true,
             Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)
@@ -1783,12 +1783,12 @@ impl ObjectEvaluator {
             | Term::BytesTy
             | Term::RecordTy(_)
             | Term::DataTy { .. }
-            | Term::Type(_) => return false,
+            | Term::Sort(_) => return false,
             _ => {}
         }
         let u = self.unfold_type_head(ty, 8);
         match u.as_ref() {
-            Term::Prop => true,
+            Term::Sort(Sort::Prop) => true,
             Term::Pi { body_ty, .. } => self.is_prop_family_binder(body_ty, depth - 1),
             _ => false,
         }
@@ -1818,8 +1818,7 @@ impl ObjectEvaluator {
         }
         match ty {
             Term::Eq { .. } | Term::IsFlat(_) => return true,
-            Term::Prop
-            | Term::Type(_)
+            Term::Sort(_)
             | Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)
@@ -1838,7 +1837,7 @@ impl ObjectEvaluator {
                     return false;
                 };
                 match self.unfold_type_head(contract, 8).as_ref() {
-                    Term::Prop => return true,
+                    Term::Sort(Sort::Prop) => return true,
                     Term::UnitTy
                     | Term::BoolTy
                     | Term::IntTy(_)
@@ -1864,7 +1863,7 @@ impl ObjectEvaluator {
         let unfolded = self.unfold_type_head(ty, 16);
         match unfolded.as_ref() {
             Term::Eq { .. } | Term::IsFlat(_) => true,
-            Term::Prop | Term::Type(_) => false,
+            Term::Sort(_) => false,
             Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) | Term::BorrowTy(elem_ty) => {
                 self.is_prop_type_in_scope(elem_ty, depth - 1, scope, env)
             }
@@ -1912,7 +1911,10 @@ impl ObjectEvaluator {
                 ret_ty,
                 arms,
             } => {
-                if matches!(self.unfold_type_head(ret_ty, 8).as_ref(), Term::Prop) {
+                if matches!(
+                    self.unfold_type_head(ret_ty, 8).as_ref(),
+                    Term::Sort(Sort::Prop)
+                ) {
                     return true;
                 }
                 if arms.is_empty() {
@@ -1983,9 +1985,9 @@ impl ObjectEvaluator {
             Term::Proj { .. } | Term::Force(_) => {
                 self.stuck_elim_is_prop(unfolded.as_ref(), env, scope, depth - 1)
             }
-            Term::Global(name) => self
-                .lookup_slot_contract(name)
-                .is_some_and(|c| matches!(self.unfold_type_head(c, 8).as_ref(), Term::Prop)),
+            Term::Global(name) => self.lookup_slot_contract(name).is_some_and(|c| {
+                matches!(self.unfold_type_head(c, 8).as_ref(), Term::Sort(Sort::Prop))
+            }),
             Term::App { .. } => self.app_head_returns_prop(unfolded.as_ref(), scope, env),
             _ => false,
         }
@@ -2006,7 +2008,10 @@ impl ObjectEvaluator {
         let Some(ty) = self.infer_erasure_type_hint(term, env, scope, 6) else {
             return false;
         };
-        matches!(self.unfold_type_head(ty.as_ref(), 8).as_ref(), Term::Prop)
+        matches!(
+            self.unfold_type_head(ty.as_ref(), 8).as_ref(),
+            Term::Sort(Sort::Prop)
+        )
     }
 
     fn let_pair_binder_hints<'a>(
@@ -2041,7 +2046,7 @@ impl ObjectEvaluator {
         }
         let u = self.unfold_type_head(ty, 8);
         match u.as_ref() {
-            Term::Prop => true,
+            Term::Sort(Sort::Prop) => true,
             Term::If {
                 then_br, else_br, ..
             } => {
@@ -2049,11 +2054,13 @@ impl ObjectEvaluator {
                     && self.is_prop_sort_result(else_br, depth - 1)
             }
             Term::Match { ret_ty, arms, .. } => {
-                matches!(self.unfold_type_head(ret_ty, 8).as_ref(), Term::Prop)
-                    || (!arms.is_empty()
-                        && arms
-                            .iter()
-                            .all(|a| self.is_prop_sort_result(&a.body, depth - 1)))
+                matches!(
+                    self.unfold_type_head(ret_ty, 8).as_ref(),
+                    Term::Sort(Sort::Prop)
+                ) || (!arms.is_empty()
+                    && arms
+                        .iter()
+                        .all(|a| self.is_prop_sort_result(&a.body, depth - 1)))
             }
             _ => false,
         }
@@ -2186,7 +2193,7 @@ impl ObjectEvaluator {
         }
         // Zero-cost O(1) fast paths for ground types and opaque/ambient globals (no unfolding needed).
         match ty {
-            Term::Prop | Term::Eq { .. } | Term::IsFlat(_) | Term::Type(_) => return true,
+            Term::Sort(_) | Term::Eq { .. } | Term::IsFlat(_) => return true,
             Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)
@@ -2207,7 +2214,7 @@ impl ObjectEvaluator {
                     return false;
                 };
                 match self.unfold_type_head(contract, 8).as_ref() {
-                    Term::Prop => return true,
+                    Term::Sort(Sort::Prop) => return true,
                     Term::UnitTy
                     | Term::BoolTy
                     | Term::IntTy(_)
@@ -2232,7 +2239,7 @@ impl ObjectEvaluator {
         }
         let unfolded = self.unfold_type_head(ty, 16);
         match unfolded.as_ref() {
-            Term::Prop | Term::Eq { .. } | Term::IsFlat(_) | Term::Type(_) => true,
+            Term::Sort(_) | Term::Eq { .. } | Term::IsFlat(_) => true,
             Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) | Term::BorrowTy(elem_ty) => {
                 self.is_prop_type_in_scope(elem_ty, depth - 1, scope, env)
             }
@@ -2271,7 +2278,10 @@ impl ObjectEvaluator {
                 ret_ty,
                 arms,
             } => {
-                if matches!(self.unfold_type_head(ret_ty, 8).as_ref(), Term::Prop) {
+                if matches!(
+                    self.unfold_type_head(ret_ty, 8).as_ref(),
+                    Term::Sort(Sort::Prop)
+                ) {
                     return true;
                 }
                 if arms.is_empty() {
@@ -2342,9 +2352,9 @@ impl ObjectEvaluator {
             Term::Proj { .. } | Term::Force(_) => {
                 self.stuck_elim_is_prop(unfolded.as_ref(), env, scope, depth - 1)
             }
-            Term::Global(name) => self
-                .lookup_slot_contract(name)
-                .is_some_and(|c| matches!(self.unfold_type_head(c, 8).as_ref(), Term::Prop)),
+            Term::Global(name) => self.lookup_slot_contract(name).is_some_and(|c| {
+                matches!(self.unfold_type_head(c, 8).as_ref(), Term::Sort(Sort::Prop))
+            }),
             Term::App { .. } => self.app_head_returns_prop(unfolded.as_ref(), scope, env),
             _ => false,
         }
@@ -2432,7 +2442,7 @@ impl ObjectEvaluator {
                 return Some(Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal));
             }
             if *erased_type_val {
-                return Some(Term::Prop);
+                return Some(Term::prop());
             }
             match val {
                 Value::Bool(b) => return Some(Term::BoolVal(*b)),
@@ -2789,8 +2799,7 @@ impl ObjectEvaluator {
                     stack.push((primary, depth));
                     stack.push((fallback, depth));
                 }
-                Term::Type(_)
-                | Term::Prop
+                Term::Sort(_)
                 | Term::UnitTy
                 | Term::UnitVal
                 | Term::BoolTy
@@ -2894,7 +2903,7 @@ impl ObjectEvaluator {
                     }
                     return match target {
                         Term::Eq { .. } | Term::IsFlat(_) => true,
-                        Term::Prop | Term::Type(_) => !check_prop_only,
+                        Term::Sort(_) => !check_prop_only,
                         Term::UnitTy
                         | Term::BoolTy
                         | Term::IntTy(_)
@@ -3110,7 +3119,7 @@ impl ObjectEvaluator {
             Term::IntVal(k, _) => Some(UnfoldTerm::Owned(Term::IntTy(*k))),
             Term::StrVal(_) => Some(UnfoldTerm::Owned(Term::StrTy)),
             Term::BytesVal(_) => Some(UnfoldTerm::Owned(Term::BytesTy)),
-            Term::Eq { .. } | Term::IsFlat(_) => Some(UnfoldTerm::Owned(Term::Prop)),
+            Term::Eq { .. } | Term::IsFlat(_) => Some(UnfoldTerm::Owned(Term::prop())),
             Term::Refl { ty, val } => {
                 if (small_only && (!is_small_term(ty) || !is_small_term(val)))
                     || self.charge_term_weight_div(ty, 16).is_err()
@@ -3680,8 +3689,7 @@ impl ObjectEvaluator {
             return res;
         }
         match term {
-            Term::Type(_)
-            | Term::Prop
+            Term::Sort(_)
             | Term::Eq { .. }
             | Term::Refl { .. }
             | Term::IsFlat(_)
@@ -3731,8 +3739,7 @@ impl ObjectEvaluator {
                 Term::Refl { .. } | Term::FlatProof(_) => true,
                 Term::Eq { .. }
                 | Term::IsFlat(_)
-                | Term::Type(_)
-                | Term::Prop
+                | Term::Sort(_)
                 | Term::UnitTy
                 | Term::BoolTy
                 | Term::IntTy(_)
@@ -4044,8 +4051,7 @@ impl ObjectEvaluator {
         self.charge_steps(1)?;
 
         match term {
-            Term::Type(_)
-            | Term::Prop
+            Term::Sort(_)
             | Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)
@@ -4549,7 +4555,7 @@ impl ObjectEvaluator {
             return Ok(Value::lazy(LazyHandle {
                 root_spec: Some(self.object.root_spec.clone()),
                 slot: None,
-                expr: Term::Prop,
+                expr: Term::prop(),
                 env_data: Vec::new(),
                 env_type_flags: Vec::new(),
                 env_ty_hints: Vec::new(),
@@ -6834,8 +6840,7 @@ impl ObjectEvaluator {
                         self.charge_steps(1)?;
                     }
                     match term {
-                        Term::Type(_)
-                        | Term::Prop
+                        Term::Sort(_)
                         | Term::UnitTy
                         | Term::BoolTy
                         | Term::IntTy(_)
@@ -7915,8 +7920,7 @@ fn runtime_var_uses_at_most_one_bounded(
             return 2;
         }
         match term {
-            Term::Type(_)
-            | Term::Prop
+            Term::Sort(_)
             | Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)

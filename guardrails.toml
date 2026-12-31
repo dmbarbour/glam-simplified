@@ -55,8 +55,11 @@ max_doubling_ratio = 2.6
 #  type-directed `Record`/`Pi` eta transitivity, & full `validate_nested_data_tys` parity [`R14-S1-01..04`],
 #  and temporarily to 5550 in Typed AST Separation Slice 1 for pure `BuiltinId`/`GlobalKey` enum definitions
 #  [+0 LOC in `check.rs`], then tightened to 5450 in `KernelSimplificationAndLean` A1 after deleting
-#  Abelian normalization from `def_eq` (`-193` LOC in `check.rs`; `5,425` actual) ahead of A2-A3 (target <= 3500).)
-kernel_max_loc = 5450
+#  Abelian normalization from `def_eq` (`-193` LOC in `check.rs`; `5,425` actual), then tightened
+#  to 4550 after Stratified Sorts (`Sort::{Prop, Val(u, ResourceMode), Comp(u), Borrow(u)}`) eliminated
+#  `TypeWalk`, `validate_nested_data_tys`, `check_type_level_term`, `type_has`, `type_props_scoped`,
+#  and `linear_type_params_mask` (`-1,009` LOC in `check.rs`; `4,524` actual).)
+kernel_max_loc = 4550
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

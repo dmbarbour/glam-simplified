@@ -5089,7 +5089,7 @@ fn resolve_single_slot_clauses(
                     apply_body(
                         body,
                         cl.source.spec.clone(),
-                        contract.clone().unwrap_or(ObjTerm::Type(0)),
+                        contract.clone().unwrap_or(ObjTerm::type_u(0)),
                         false,
                         &cl.bundle_guards,
                         &contract_bundle_guards,
@@ -5393,7 +5393,7 @@ fn resolve_single_slot_clauses(
                 let layer_ct = causal_c
                     .clone()
                     .or_else(|| contract.clone())
-                    .unwrap_or(ObjTerm::Type(0));
+                    .unwrap_or(ObjTerm::type_u(0));
                 if !*uses_prior {
                     clear_concrete(
                         &mut active_layers,
@@ -5693,7 +5693,7 @@ fn resolve_single_slot_clauses(
                 }
             }
         }
-        let ct = contract.unwrap_or(ObjTerm::Type(0));
+        let ct = contract.unwrap_or(ObjTerm::type_u(0));
         return Ok((
             SlotOutcome::Term(PendingObjTermSlot {
                 contract: ct,
@@ -5937,7 +5937,7 @@ pub(crate) fn collect_obj_final_slots(term: &ObjTerm, out: &mut BTreeSet<SlotPat
 
 fn is_obj_type_alias_contract(contract: &ObjTerm) -> bool {
     match contract {
-        ObjTerm::Type(_) => true,
+        ObjTerm::Sort(s) => !s.is_prop(),
         ObjTerm::Pi { body_ty, .. } | ObjTerm::UsingPi { body_ty, .. } => {
             is_obj_type_alias_contract(body_ty)
         }
@@ -5982,7 +5982,7 @@ fn collect_trait_refs(term: &ObjTerm, out: &mut BTreeSet<SlotPath>) {
 
 fn is_erased_trait_member(contract: &ObjTerm) -> bool {
     match contract {
-        ObjTerm::Type(_) | ObjTerm::Prop | ObjTerm::Eq { .. } | ObjTerm::IsFlat(_) => true,
+        ObjTerm::Sort(_) | ObjTerm::Eq { .. } | ObjTerm::IsFlat(_) => true,
         ObjTerm::Pi { body_ty, .. } | ObjTerm::UsingPi { body_ty, .. } => {
             is_erased_trait_member(body_ty)
         }
@@ -6700,8 +6700,7 @@ fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
             ctx.charge(term.node_weight().saturating_sub(1))?;
             Ok(term.clone())
         }
-        ObjTerm::Type(_)
-        | ObjTerm::Prop
+        ObjTerm::Sort(_)
         | ObjTerm::Var(_)
         | ObjTerm::Builtin(_)
         | ObjTerm::UnitTy

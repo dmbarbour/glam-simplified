@@ -3,7 +3,7 @@
 use glam_hash::{CanonicalHasher, TermHash};
 
 use crate::prim::{ArithOp, IntKind, PrimOp};
-use crate::usage::Usage;
+use crate::usage::{ResourceMode, Sort, Usage};
 
 /// Pattern-match arm for inductive `data` elimination (`Match`).
 ///
@@ -168,8 +168,7 @@ impl GlobalKey {
 /// terms hash identically.
 #[derive(Eq)]
 pub enum Term {
-    Type(u32),
-    Prop,
+    Sort(Sort),
     Var(usize),
     Global(GlobalKey),
     Pi {
@@ -285,8 +284,7 @@ pub enum Term {
 
 fn clone_leaf(t: &Term) -> Option<Term> {
     Some(match t {
-        Term::Type(u) => Term::Type(*u),
-        Term::Prop => Term::Prop,
+        Term::Sort(s) => Term::Sort(*s),
         Term::Var(i) => Term::Var(*i),
         Term::Global(s) => Term::Global(s.clone()),
         Term::UnitTy => Term::UnitTy,
@@ -372,8 +370,13 @@ impl core::fmt::Debug for Term {
                 Dbg::T(t) => {
                     budget -= 1;
                     match t {
-                        Type(u) => write!(f, "Type({u})")?,
-                        Prop => f.write_str("Prop")?,
+                        Sort(s) => match s {
+                            crate::usage::Sort::Prop => f.write_str("Prop")?,
+                            crate::usage::Sort::Val(u, m) if !m.is_substructural() => {
+                                write!(f, "Type({u})")?
+                            }
+                            other => write!(f, "Sort({other:?})")?,
+                        },
                         Var(i) => write!(f, "Var({i})")?,
                         Global(s) => write!(f, "Global({s:?})")?,
                         UnitTy => f.write_str("UnitTy")?,
@@ -482,6 +485,24 @@ impl Clone for Term {
 }
 
 impl Term {
+    pub const fn sort(s: Sort) -> Term {
+        Term::Sort(s)
+    }
+    pub const fn prop() -> Term {
+        Term::Sort(Sort::Prop)
+    }
+    pub const fn type_u(u: u32) -> Term {
+        Term::Sort(Sort::Val(u, ResourceMode::UNRESTRICTED))
+    }
+    pub const fn val_sort(u: u32, mode: ResourceMode) -> Term {
+        Term::Sort(Sort::Val(u, mode))
+    }
+    pub const fn comp_sort(u: u32) -> Term {
+        Term::Sort(Sort::Comp(u))
+    }
+    pub const fn borrow_sort(u: u32) -> Term {
+        Term::Sort(Sort::Borrow(u))
+    }
     pub fn slot(s: impl Into<String>) -> Term {
         Term::Global(GlobalKey::Slot(s.into()))
     }
@@ -854,7 +875,7 @@ impl Term {
             return false;
         }
         match (self, other) {
-            (Type(a), Type(b)) => a == b,
+            (Sort(a), Sort(b)) => a == b,
             (Var(a), Var(b)) => a == b,
             (Global(a), Global(b)) => a == b,
             (StrVal(a), StrVal(b)) => a == b,
@@ -1001,8 +1022,7 @@ impl Term {
     pub fn is_leaf(&self) -> bool {
         matches!(
             self,
-            Term::Type(_)
-                | Term::Prop
+            Term::Sort(_)
                 | Term::Var(_)
                 | Term::Global(_)
                 | Term::UnitTy
@@ -1062,8 +1082,17 @@ impl Term {
                 Enc::S(s) => _ = h.write_str(s),
                 Enc::U(n) => _ = h.write_usize(n),
                 Enc::T(cur) => match cur {
-                    Type(u) => _ = h.write_u8(0).write_u32(*u),
-                    Prop => _ = h.write_u8(1),
+                    Sort(s) => match s {
+                        crate::usage::Sort::Val(u, m) if !m.is_substructural() => {
+                            _ = h.write_u8(0).write_u32(*u);
+                        }
+                        crate::usage::Sort::Prop => _ = h.write_u8(1),
+                        crate::usage::Sort::Val(u, m) => {
+                            _ = h.write_u8(41).write_u32(*u).write_u8(m.tag());
+                        }
+                        crate::usage::Sort::Comp(u) => _ = h.write_u8(42).write_u32(*u),
+                        crate::usage::Sort::Borrow(u) => _ = h.write_u8(43).write_u32(*u),
+                    },
                     Var(i) => _ = h.write_u8(2).write_usize(*i),
                     Global(k) => {
                         h.write_u8(3);

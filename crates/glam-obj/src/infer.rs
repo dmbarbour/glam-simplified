@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam_kernel::{
-    BuiltinId, CtorDecl, Env, GlobalKey, MatchArm, PrimOp, Term, Usage, def_eq_with_locals,
-    infer_with_locals, is_copyable_type, is_flat_type, type_resource_mode, whnf,
+    BuiltinId, CtorDecl, Env, GlobalKey, MatchArm, PrimOp, ResourceMode, Term, Usage,
+    def_eq_with_locals, infer_with_locals, is_copyable_type_with_locals, is_flat_type,
+    type_resource_mode, whnf,
 };
 
 use crate::ObjError;
@@ -24,10 +25,10 @@ const MAX_UNIFY_DEPTH: usize = 64;
 const MAX_UNIFY_STEPS: usize = 4_096;
 const MAX_SYNTH_SUBST_NODES: usize = 65_536;
 
-/// True iff `contract` is a type-level synonym (`Type u` or `Pi(..., Type u)`).
+/// True iff `contract` is a type-level synonym (`Sort(non-Prop)` or `Pi(..., Sort(non-Prop))`).
 pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
     match contract {
-        Term::Type(_) => true,
+        Term::Sort(s) => !s.is_prop(),
         Term::Pi { body_ty, .. } => is_type_alias_contract(body_ty),
         _ => false,
     }
@@ -1005,13 +1006,19 @@ pub(crate) fn builtin_synth_env() -> Env {
     let mut env = Env::new();
     let u64_ty = Term::u64_ty();
     let u32_ty = Term::u32_ty();
+    let ty0 = Term::type_u(0);
+    let any_val0 = Term::val_sort(0, ResourceMode::LINEAR_UNIQUE);
     let dir_ty = Term::builtin(BuiltinId::Dir);
-    env.insert_opaque(BuiltinId::Dir, Term::Type(0));
-    env.insert_opaque(BuiltinId::Blob, Term::Type(0));
-    env.insert_opaque(BuiltinId::Cursor, Term::Type(0));
+    env.insert_opaque(BuiltinId::Dir, ty0.clone());
+    env.insert_opaque(BuiltinId::Blob, ty0.clone());
+    env.insert_opaque(BuiltinId::Cursor, Term::val_sort(0, ResourceMode::LINEAR));
     env.insert_opaque(
         BuiltinId::Obligation,
-        Term::arrow(Usage::Zero, Term::Prop, Term::Type(0)),
+        Term::arrow(
+            Usage::Zero,
+            Term::prop(),
+            Term::val_sort(0, ResourceMode::LINEAR),
+        ),
     );
     env.insert_opaque(BuiltinId::DirEmpty, dir_ty.clone());
     env.insert_opaque(
@@ -1072,7 +1079,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ArrayTabulate,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Many,
                 u64_ty.clone(),
@@ -1089,7 +1096,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ArrayGet,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -1106,7 +1113,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ArraySet,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -1131,10 +1138,10 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ArrayMap,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
-                Term::Type(0),
+                ty0.clone(),
                 Term::pi(
                     Usage::Zero,
                     u64_ty.clone(),
@@ -1156,7 +1163,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ArrayReduce,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -1185,7 +1192,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ArrayScan,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
                 u64_ty.clone(),
@@ -1231,7 +1238,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ForRange,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            ty0,
             Term::arrow(
                 Usage::Many,
                 u64_ty.clone(),
@@ -1251,12 +1258,12 @@ pub(crate) fn builtin_synth_env() -> Env {
             ),
         ),
     );
-    // `:for_range_lin : (0 S : Type 0) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
-    env.insert_opaque_linear_poly(
+    // `:for_range_lin : (0 S : Val(0, LIN_UNIQ)) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
+    env.insert_opaque(
         BuiltinId::ForRangeLin,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            any_val0.clone(),
             Term::arrow(
                 Usage::Many,
                 u64_ty.clone(),
@@ -1275,14 +1282,13 @@ pub(crate) fn builtin_synth_env() -> Env {
                 ),
             ),
         ),
-        1,
     );
-    // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
+    // `:iterate_until : (0 S : Val(0, LIN_UNIQ)) -> U64 -> (1 init : S) -> ((1 s : S) -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
         BuiltinId::IterateUntil,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            any_val0.clone(),
             Term::arrow(
                 Usage::Many,
                 u64_ty,
@@ -1302,15 +1308,15 @@ pub(crate) fn builtin_synth_env() -> Env {
             ),
         ),
     );
-    // `:par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
+    // `:par_pair : (0 A : Val(0, LIN_UNIQ)) -> (0 B : Val(0, LIN_UNIQ)) -> (1 a : A) -> (1 b : B) -> (A ⊗ B)`
     env.insert_opaque(
         BuiltinId::ParPair,
         Term::pi(
             Usage::Zero,
-            Term::Type(0),
+            any_val0.clone(),
             Term::pi(
                 Usage::Zero,
-                Term::Type(0),
+                any_val0,
                 Term::arrow(
                     Usage::One,
                     Term::Var(1),
@@ -1892,7 +1898,7 @@ impl<'a> SynthCtx<'a> {
                             field: field.to_string(),
                         });
                     };
-                    if is_borrowed && !is_copyable_type(self.env, fty) {
+                    if is_borrowed && !is_copyable_type_with_locals(self.env, locals, fty) {
                         return Err(self.err(format!(
                             "cannot project non-copyable field `{field}` from borrowed nominal struct `{}`; use `(:match &x ...)` directly",
                             sp.to_dotted()
@@ -2020,11 +2026,12 @@ impl<'a> SynthCtx<'a> {
             {
                 // Each constructor field `fi` lives under `0..fi` earlier fields (shift by `fi`)
                 // and borrowed match binds substructural fields as `&FieldTy` at `Usage::Many` (AUD-046).
+                let base_n = locals.len();
                 for (fi, (fm, fty)) in ctor.fields.iter().enumerate() {
                     let inst = self.subst_params_bounded(fty, type_args)?;
                     let shifted = inst.shift(fi as isize, 0);
                     let (bind_u, bind_ty) = if is_borrowed && *fm != Usage::Zero {
-                        if !is_copyable_type(self.env, &inst) {
+                        if !is_copyable_type_with_locals(self.env, &locals[..base_n], &inst) {
                             (Usage::Many, Term::borrow_ty(shifted))
                         } else {
                             (Usage::Many, shifted)
@@ -2168,7 +2175,7 @@ impl<'a> SynthCtx<'a> {
                 let (id, m) = self.fresh_meta();
                 let pty = match info.params.get(i) {
                     Some((_, t)) => self.subst_params_bounded(t, &pat_ta[..i])?,
-                    None => Term::Type(0),
+                    None => Term::type_u(0),
                 };
                 meta_ids.push((id, pty));
                 pat_ta.push(m);

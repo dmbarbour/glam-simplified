@@ -2796,19 +2796,20 @@ mod tests {
         {
             let mut store = SpecStore::new();
             let mut cache = CheckCache::new();
-            let comb_ty = Term::pi(
+            let comb_ty_lin = Term::pi(
                 Usage::Zero,
-                Term::Type(0),
+                Term::val_sort(0, glam_kernel::ResourceMode::LINEAR_UNIQUE),
+                Term::pi(Usage::One, Term::Var(0), Term::Var(1)),
+            );
+            let comb_ty_unr = Term::pi(
+                Usage::Zero,
+                Term::type_u(0),
                 Term::pi(Usage::One, Term::Var(0), Term::Var(1)),
             );
             let mut env_lin = Env::new();
-            env_lin.insert_opaque_linear_poly(
-                glam_kernel::GlobalKey::slot("comb"),
-                comb_ty.clone(),
-                1,
-            );
+            env_lin.insert_opaque(glam_kernel::GlobalKey::slot("comb"), comb_ty_lin);
             let mut env_unr = Env::new();
-            env_unr.insert_opaque(glam_kernel::GlobalKey::slot("comb"), comb_ty);
+            env_unr.insert_opaque(glam_kernel::GlobalKey::slot("comb"), comb_ty_unr);
 
             let tok_parent = insert_tx(&mut store, "(:tx (:struct :linear Tok (v : :U64)))");
             let h = store.insert(SpecNode {
@@ -2861,7 +2862,7 @@ mod tests {
             let mut base_env = Env::new();
             base_env.insert_transparent(
                 glam_kernel::GlobalKey::slot("ext_box"),
-                Term::Type(0),
+                Term::type_u(0),
                 Term::DataTy {
                     name: "Box".into(),
                     args: vec![],
@@ -2879,7 +2880,7 @@ mod tests {
             let ok_clause = SlotClause::new(
                 SlotPath::single("ok"),
                 ClauseKind::Introduce {
-                    contract: ObjTerm::Type(0),
+                    contract: ObjTerm::type_u(0),
                     body: SlotBody::term(
                         ObjTerm::DataTy {
                             data: SchemaRef::single("Box"),
@@ -3780,7 +3781,7 @@ mod tests {
             let h_wrap = insert_tx(
                 &mut store,
                 "(:tx
-                  (:data :linear Wrap ((~A : (:Type 0))) (Mk (! ~A)))
+                  (:data :linear :unique Wrap ((~A : (:Type 0 :linear :unique))) (Mk (! ~A)))
                   (:struct :unique UniqBox (x : :U64))
                   (:struct :linear :unique Holder (w : (:Data ^Wrap ^UniqBox))))",
             );
@@ -3923,7 +3924,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("Secret"),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::data_schema_with(
                                 vec![],
                                 true,
@@ -3935,7 +3936,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::new(["Secret", "Mk"]),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::ctor_field(
                                 vec![(Usage::Many, ObjTerm::u64_ty())],
                                 vec![],
@@ -3945,14 +3946,14 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("Public"),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::data_schema(vec![], vec![]),
                         },
                     ))
                     .with_clause(SlotClause::new(
                         SlotPath::new(["Public", "Ok"]),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::ctor_field(
                                 vec![(Usage::Many, ObjTerm::u64_ty())],
                                 vec![],
@@ -3962,7 +3963,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("ZEvil"),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::data_schema(
                                 vec![(Usage::Many, secret_ty)],
                                 vec![ReadDep::interface(SlotPath::single("Secret"))],
@@ -3972,7 +3973,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::new(["ZEvil", "Leak"]),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::ctor_field(
                                 vec![
                                     (Usage::Many, public_ty),
@@ -4425,9 +4426,9 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("pwn"),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::pi(Usage::Zero, ObjTerm::Type(0), ObjTerm::Var(0)),
+                            contract: ObjTerm::pi(Usage::Zero, ObjTerm::type_u(0), ObjTerm::Var(0)),
                             body: SlotBody::term(
-                                ObjTerm::lam(Usage::Zero, ObjTerm::Type(0), ObjTerm::slot("bad")),
+                                ObjTerm::lam(Usage::Zero, ObjTerm::type_u(0), ObjTerm::slot("bad")),
                                 vec![ReadDep::interface(SlotPath::single("bad"))],
                             ),
                         },
@@ -6445,7 +6446,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::single("Dir"),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::DataSchema {
                                 params: vec![],
                                 is_opaque: false,
@@ -6457,7 +6458,7 @@ mod tests {
                     .with_clause(SlotClause::new(
                         SlotPath::from_dotted("Dir.Mk"),
                         ClauseKind::Introduce {
-                            contract: ObjTerm::Type(0),
+                            contract: ObjTerm::type_u(0),
                             body: SlotBody::CtorField {
                                 fields: vec![],
                                 deps: vec![],
@@ -6628,7 +6629,7 @@ mod tests {
                             .with_clause(SlotClause::new(
                                 sp.clone(),
                                 ClauseKind::Introduce {
-                                    contract: ObjTerm::Type(0),
+                                    contract: ObjTerm::type_u(0),
                                     body: SlotBody::StructSchema {
                                         is_opaque: false,
                                         mode: glam_kernel::ResourceMode::UNRESTRICTED,
@@ -6638,7 +6639,7 @@ mod tests {
                             .with_clause(SlotClause::new(
                                 SlotPath::new([format!("S{i}"), "f".into()]),
                                 ClauseKind::Introduce {
-                                    contract: ObjTerm::Type(0),
+                                    contract: ObjTerm::type_u(0),
                                     body: SlotBody::StructField {
                                         field_ty: if i == 0 {
                                             ObjTerm::u64_ty()
@@ -7115,7 +7116,7 @@ mod tests {
                         .with_clause(SlotClause::new(
                             SlotPath::single("Dir"),
                             ClauseKind::Introduce {
-                                contract: ObjTerm::Type(0),
+                                contract: ObjTerm::type_u(0),
                                 body: SlotBody::term(ObjTerm::u64_ty(), vec![]),
                             },
                         )),
@@ -7269,7 +7270,7 @@ mod tests {
                     .map(|i| {
                         (
                             format!("f{i}"),
-                            Term::eq(Term::Prop, Term::Var(0), Term::Var(0)),
+                            Term::eq(Term::prop(), Term::Var(0), Term::Var(0)),
                         )
                     })
                     .collect(),
@@ -7282,7 +7283,7 @@ mod tests {
                         ("a".into(), Term::Var(0)),
                         ("b".into(), Term::Var(0)),
                     ]);
-                    Term::lazy_ty(Term::eq(Term::Prop, rv.clone(), rv))
+                    Term::lazy_ty(Term::eq(Term::prop(), rv.clone(), rv))
                 };
                 boom_ty = Term::pi(Usage::Zero, pty, boom_ty);
             }
@@ -8642,7 +8643,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("Secret"),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
                             params: vec![],
                             is_opaque: true,
@@ -8654,7 +8655,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["Secret", "S"]),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::CtorField {
                             fields: vec![(Usage::Many, ObjTerm::u64_ty())],
                             deps: vec![],
@@ -8664,9 +8665,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("D0"),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
-                            params: vec![(Usage::Zero, ObjTerm::Type(0))],
+                            params: vec![(Usage::Zero, ObjTerm::type_u(0))],
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8676,7 +8677,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["D0", "Mk"]),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::CtorField {
                             fields: vec![(Usage::Many, ObjTerm::RecordTy(mk_rec_fields("c", 10)))],
                             deps: vec![],
@@ -8686,9 +8687,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("D1"),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
-                            params: vec![(Usage::Zero, ObjTerm::Type(0))],
+                            params: vec![(Usage::Zero, ObjTerm::type_u(0))],
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8698,7 +8699,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["D1", "Mk"]),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::CtorField {
                             fields: vec![(
                                 Usage::Many,
@@ -8717,9 +8718,9 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::single("D2"),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
-                            params: vec![(Usage::Zero, ObjTerm::Type(0))],
+                            params: vec![(Usage::Zero, ObjTerm::type_u(0))],
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8729,7 +8730,7 @@ mod tests {
                 .with_clause(SlotClause::new(
                     SlotPath::new(["D2", "Mk"]),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::CtorField {
                             fields: vec![(
                                 Usage::Many,
@@ -8884,7 +8885,7 @@ mod tests {
                 &mut store,
                 r#"(:tx
                   (:struct :linear Tok (v : :U64))
-                  (:alias (BoxTok ($n : :U64)) = Tok)
+                  (:alias (BoxTok ($n : :U64)) : (:Type 0 :linear) = Tok)
                   (:introduce x : (BoxTok 1) = (:new Tok (v 1)))
                   (:override x = _x))"#,
             );
@@ -8905,7 +8906,11 @@ mod tests {
             .unwrap();
             kenv.insert_transparent(
                 glam_kernel::GlobalKey::slot("BoxTok"),
-                Term::pi(Usage::Many, Term::u64_ty(), Term::Type(0)),
+                Term::pi(
+                    Usage::Many,
+                    Term::u64_ty(),
+                    Term::val_sort(0, glam_kernel::ResourceMode::LINEAR),
+                ),
                 Term::lam(
                     Usage::Many,
                     Term::u64_ty(),
@@ -8949,7 +8954,7 @@ mod tests {
                 &mut store,
                 r#"(:tx
                   (:struct :linear Tok (v : :U64))
-                  (:alias (BoxTok ($n : :U64)) = Tok)
+                  (:alias (BoxTok ($n : :U64)) : (:Type 0 :linear) = Tok)
                   (:extend Tr
                     (:abstract tok : (^BoxTok 1))
                     (:abstract wit : (:sigma (~t : ^Tok) :U64)))
@@ -9473,7 +9478,7 @@ mod tests {
                 &mut store,
                 r#"(:tx
                   (:struct :linear Tok (v : :U64))
-                  (:introduce MyLin : (:Type 0) = Tok)
+                  (:introduce MyLin : (:Type 0 :linear) = Tok)
                   (:override MyLin = (:sigma (!x : _MyLin) :U64))
                   (:introduce v : MyLin =
                     (:pair (! (:new Tok (v 1))) 2 : (:sigma (!x : Tok) :U64)))
@@ -9600,7 +9605,7 @@ mod tests {
             let mut node = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::single("Big"),
                 ClauseKind::Introduce {
-                    contract: ObjTerm::Type(0),
+                    contract: ObjTerm::type_u(0),
                     body: SlotBody::StructSchema {
                         is_opaque: true,
                         mode: glam_kernel::ResourceMode::UNRESTRICTED,
@@ -9611,7 +9616,7 @@ mod tests {
                 node = node.with_clause(SlotClause::new(
                     SlotPath::new(["Big", &format!("f{i}")]),
                     ClauseKind::Introduce {
-                        contract: ObjTerm::Type(0),
+                        contract: ObjTerm::type_u(0),
                         body: SlotBody::StructField {
                             field_ty: ObjTerm::u64_ty(),
                             deps: vec![],
@@ -10051,6 +10056,83 @@ mod tests {
         assert!(
             check_object(&mut store, &mut CheckCache::new(), &Env::new(), bad_fn).is_err(),
             "A1: smuggling first-class function in :eq-subst motive MUST be rejected"
+        );
+    }
+
+    #[test]
+    fn stratified_sorts_surface_wire_and_roundtrip() {
+        let mut store = SpecStore::new();
+        let src = r#"(:tx
+          (:struct :linear LinTok (v : :U64))
+          (:struct :unique UniqBuf (v : :U64))
+          (:alias MyFn : (:Comp 0) = (:-> ($ :U64) :U64))
+          (:data :linear :unique SubWrap ((~A : (:Type 0 :linear :unique))) (Mk (! ~A)))
+          (:alias (AnyBox (~A : (:Type 0 :linear :unique))) : (:Type 0 :linear :unique) = (:Data SubWrap ~A))
+          (:introduce id_sub : (:pi ((~A : (:Type 0 :linear :unique)) (!x : ~A)) ~A)
+            = (:lam ((~A : (:Type 0 :linear :unique)) (!x : ~A)) !x))
+          (:introduce id_lin : (:pi ((~A : (:Type 0 :linear)) (!x : ~A)) ~A)
+            = (:lam ((~A : (:Type 0 :linear)) (!x : ~A)) !x))
+          (:introduce use_u64 : :U64 = (id_sub :U64 7))
+          (:introduce use_lin : LinTok = (id_lin LinTok (:new LinTok (v 1))))
+          (:introduce use_uniq : UniqBuf = (id_sub UniqBuf (:new UniqBuf (v 2))))
+          (:introduce use_fn : MyFn = (:lam ($x : :U64) (:u64.add.wrap $x 1)))
+          (:introduce wrap_uniq : (:Data SubWrap UniqBuf)
+            = (:ctor SubWrap.Mk (:type-args UniqBuf) (:new UniqBuf (v 3)))))"#;
+        let tx = parse_tx_sexpr(src).expect("parse stratified sort surface forms");
+        let node = SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        };
+        // Wire CasEnvelope canonical roundtrip (tags 0, 1, 51, 52, 53):
+        let env_bytes = pack_spec_envelope(&node, glam_hash::HashAlg::Blake3_256);
+        let unpacked = unpack_spec_envelope(&env_bytes).expect("unpack stratified sorts");
+        assert_eq!(node.spec_hash(), unpacked.spec_hash());
+        let h = store.insert(unpacked);
+        let rep = check_object(&mut store, &mut CheckCache::new(), &Env::new(), h)
+            .expect("stratified sorts object must typecheck");
+        // Printer -> parser lossless roundtrip:
+        let printed = print_resolved_object(&rep.resolved);
+        assert!(printed.contains("(:Comp 0)"), "{printed}");
+        assert!(printed.contains("(:Type 0 :linear :unique)"), "{printed}");
+        assert!(printed.contains("(:Type 0 :linear)"), "{printed}");
+        let reparsed = parse_tx_sexpr(&format!("(:tx {printed})"))
+            .expect("printed stratified sorts must re-parse");
+        let h2 = store.insert(SpecNode {
+            parents: reparsed.delta.add_parents,
+            clauses: reparsed.delta.clauses,
+        });
+        check_object(&mut store, &mut CheckCache::new(), &Env::new(), h2)
+            .expect("round-tripped stratified sorts object must typecheck");
+        // Passing `:unique UniqBuf` to `:Type 0 :linear` MUST be rejected!
+        let bad_tx = parse_tx_sexpr(
+            r#"(:tx
+              (:struct :unique UniqBuf (v : :U64))
+              (:introduce id_lin : (:pi ((~A : (:Type 0 :linear)) (!x : ~A)) ~A)
+                = (:lam ((~A : (:Type 0 :linear)) (!x : ~A)) !x))
+              (:introduce bad : UniqBuf = (id_lin UniqBuf (:new UniqBuf (v 1)))))"#,
+        )
+        .unwrap();
+        let bad_uniq_to_lin = store.insert(SpecNode {
+            parents: bad_tx.delta.add_parents,
+            clauses: bad_tx.delta.clauses,
+        });
+        assert!(
+            check_object(
+                &mut store,
+                &mut CheckCache::new(),
+                &Env::new(),
+                bad_uniq_to_lin
+            )
+            .is_err(),
+            "UNIQUE </= LINEAR must be rejected"
+        );
+        // Duplicate/invalid `:Type` modifiers MUST fail parse:
+        assert!(parse_term_sexpr("(:Type 0 :linear :linear)").is_err());
+        assert!(parse_term_sexpr("(:Type 0 :bogus)").is_err());
+        // `(:Borrow 0)` parses cleanly:
+        assert_eq!(
+            parse_term_sexpr("(:Borrow 0)").unwrap().0,
+            ObjTerm::borrow_sort(0)
         );
     }
 }
