@@ -4456,4 +4456,487 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r10_s5_diamond_land_firewall_swap_cone_and_impldeps() {
+        use glam_obj::path::{EdgeMap, PathMap};
+        use glam_obj::sexpr::parse_tx_sexpr;
+        use glam_obj::{ParentEdge, SpecDelta, SpecNode};
+
+        let home = temp_home("audit_r10_s5");
+        let db = GlamDb::open(&home).unwrap();
+        let timeout = Duration::from_millis(500);
+
+        // ------------------------------------------------------------------
+        // R10-S5-01 (HIGH): `land_draft` Tier 1 commutation MUST NOT commit
+        // an unresolvable `DiamondConflict` onto `head` across diamond
+        // `LateBound` prototypes (`Base -> P1, P2 -> Child` with `Child.x = 99`).
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r10_diamond_land", None).unwrap();
+            db.commit_delta_on_ref(
+                "r10_diamond_land",
+                "head",
+                parse_tx_sexpr(
+                    r#"(:tx
+                      (:extend Base (:introduce x : :U64 = 1))
+                      (:extend P1 (:add-parent ^Base))
+                      (:extend P2 (:add-parent ^Base))
+                      (:extend Child
+                        (:add-parent ^P1)
+                        (:add-parent ^P2)
+                        (:override x = 99)))"#,
+                )
+                .unwrap()
+                .delta,
+                "t",
+                "base diamond",
+            )
+            .unwrap();
+            db.open_draft("r10_diamond_land", "d1", "head").unwrap();
+
+            // `head` overrides `P1.x = 10` (Child.x remains 99!).
+            db.commit_delta_on_ref(
+                "r10_diamond_land",
+                "head",
+                parse_tx_sexpr("(:tx (:extend P1 (:override x = 10)))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "head override P1.x",
+            )
+            .unwrap();
+
+            // `draft` overrides `P2.x = 20` (Child.x remains 99!).
+            db.commit_delta_on_ref(
+                "r10_diamond_land",
+                "wip/d1",
+                parse_tx_sexpr("(:tx (:extend P2 (:override x = 20)))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "draft override P2.x",
+            )
+            .unwrap();
+
+            let outcome = db
+                .land_draft("r10_diamond_land", "wip/d1", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                !matches!(
+                    outcome,
+                    LandOutcome::Tier1Commuted { .. } | LandOutcome::Tier2Reverified { .. }
+                ),
+                "R10-S5-01: diamond LateBound conflicting overrides MUST be rejected, got {outcome:?}"
+            );
+
+            // `head` MUST remain valid & resolvable!
+            let head_ref = db
+                .backend()
+                .get_ref("r10_diamond_land", "head")
+                .unwrap()
+                .unwrap();
+            assert!(
+                db.resolve_commit(&head_ref.commit_hash).is_ok(),
+                "R10-S5-01: head must remain valid & resolvable after rejected diamond land"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S5-02 (HIGH): Swapping `EdgeMap` firewalls across sibling parents
+        // (BOTH Phase-2 `LateBound` AND Phase-1 `Static`) MUST change
+        // `firewall_digest` and NEVER serve a stale `Killed` mutant cache hit!
+        // ------------------------------------------------------------------
+        {
+            let forbid_x =
+                EdgeMap::unified(PathMap::identity().with_leaf_rule(&SlotPath::single("x"), None));
+            let id_em = EdgeMap::identity();
+
+            // (a) Phase-2 `LateBound` firewall swap
+            let mut d1 = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend P1 (:introduce ok1 : :U64 = 1))
+                  (:extend P2 (:introduce ok2 : :U64 = 2))
+                  (:introduce META.mutant.add_p1_x : :Str
+                    = "(:mutant (:expect-qtt) (:extend P1 (:introduce x : :U64 = 42)))"))"#,
+            )
+            .unwrap()
+            .delta;
+            let mut sub1 = SpecDelta::default();
+            sub1.add_parents.push(ParentEdge::late_bound_mapped(
+                1,
+                SlotPath::single("P1"),
+                forbid_x.clone(),
+            ));
+            sub1.add_parents.push(ParentEdge::late_bound_mapped(
+                1,
+                SlotPath::single("P2"),
+                id_em.clone(),
+            ));
+            d1.clauses.push(glam_obj::SlotClause::new(
+                SlotPath::single("Sub"),
+                glam_obj::ClauseKind::Extend(sub1),
+            ));
+            db.create_project("r10_fw_swap_1", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref("r10_fw_swap_1", "head", d1, "t", "forbid on P1")
+                .unwrap();
+            let r1 = db
+                .mutate_commit_laws(&c1, "r10_fw_swap_1", timeout)
+                .unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R10-S5-02a setup: forbidding x on P1 must kill introducing P1.x ({r1:?})"
+            );
+
+            // Project 2 swaps the `EdgeMap`s: `P1` gets `id`, `P2` gets `forbid x`!
+            let mut d2 = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend P1 (:introduce ok1 : :U64 = 1))
+                  (:extend P2 (:introduce ok2 : :U64 = 2))
+                  (:introduce META.mutant.add_p1_x : :Str
+                    = "(:mutant (:expect-qtt) (:extend P1 (:introduce x : :U64 = 42)))"))"#,
+            )
+            .unwrap()
+            .delta;
+            let mut sub2 = SpecDelta::default();
+            sub2.add_parents.push(ParentEdge::late_bound_mapped(
+                1,
+                SlotPath::single("P1"),
+                id_em.clone(),
+            ));
+            sub2.add_parents.push(ParentEdge::late_bound_mapped(
+                1,
+                SlotPath::single("P2"),
+                forbid_x.clone(),
+            ));
+            d2.clauses.push(glam_obj::SlotClause::new(
+                SlotPath::single("Sub"),
+                glam_obj::ClauseKind::Extend(sub2),
+            ));
+            db.create_project("r10_fw_swap_2", None).unwrap();
+            let c2 = db
+                .commit_delta_on_ref("r10_fw_swap_2", "head", d2, "t", "forbid on P2")
+                .unwrap();
+            let r2 = db
+                .mutate_commit_laws(&c2, "r10_fw_swap_2", timeout)
+                .unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R10-S5-02a: swapping LateBound firewalls MUST invalidate stale Killed cache ({r2:?})"
+            );
+            assert_eq!(r2.cached, 0, "R10-S5-02a: must not hit stale cache");
+
+            // (b) Phase-1 `Static` MRO firewall swap across distinct static parents:
+            // Proj A mounts `M1` with `forbid_z_refs` and `M2` with `id`; Proj B swaps them!
+            let forbid_z_refs = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity().with_leaf_rule(&SlotPath::single("z"), None),
+            );
+            let mut m1_node = SpecNode::new();
+            m1_node.clauses.extend(
+                parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let m1_sh =
+                glam_hash::SpecHash::from_content_hash(db.put_single_spec(&m1_node).unwrap());
+            let mut m2_node = SpecNode::new();
+            m2_node.clauses.extend(
+                parse_tx_sexpr("(:tx (:introduce b : :U64 = 2))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let m2_sh =
+                glam_hash::SpecHash::from_content_hash(db.put_single_spec(&m2_node).unwrap());
+
+            let mut sa = SpecDelta::default();
+            sa.add_parents
+                .push(ParentEdge::mapped(m1_sh.clone(), forbid_z_refs.clone()));
+            sa.add_parents
+                .push(ParentEdge::mapped(m2_sh.clone(), id_em.clone()));
+            let mut sb = SpecDelta::default();
+            sb.add_parents.push(ParentEdge::mapped(m1_sh, id_em));
+            sb.add_parents
+                .push(ParentEdge::mapped(m2_sh, forbid_z_refs));
+            db.create_project("r10_static_fw_a", None).unwrap();
+            let ca = db
+                .commit_delta_on_ref("r10_static_fw_a", "head", sa, "t", "static fw A")
+                .unwrap();
+            db.create_project("r10_static_fw_b", None).unwrap();
+            let cb = db
+                .commit_delta_on_ref("r10_static_fw_b", "head", sb, "t", "static fw B")
+                .unwrap();
+            let oa = db.resolve_commit(&ca).unwrap();
+            let ob = db.resolve_commit(&cb).unwrap();
+            assert_ne!(
+                oa.firewall_digest, ob.firewall_digest,
+                "R10-S5-02b: swapping Phase-1 Static MRO EdgeMaps across distinct parents MUST change firewall_digest"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S5-03 (HIGH): Diamond `LateBound` sibling prototypes (`Base -> P1, P2 -> Child`
+        // with `Child.x = 99`): adding/removing an override on `P1.x` (even to the SAME
+        // value `1` as `Base.x`!) MUST invalidate `mutate_commit_laws` cache for a mutant
+        // overriding `P2.x = 2`, while unrelated `Base.unrelated` edits STILL hit cache!
+        // ------------------------------------------------------------------
+        {
+            // Project 1: `P1` overrides `x = 3` -> mutant overriding `P2.x = 2` is Killed (`DiamondConflict`).
+            db.create_project("r10_sib_1", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r10_sib_1",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend Base
+                            (:introduce x : :U64 = 1)
+                            (:introduce unrelated : :U64 = 10))
+                          (:extend P1 (:add-parent ^Base) (:override x = 3))
+                          (:extend P2 (:add-parent ^Base))
+                          (:extend Child
+                            (:add-parent ^P1)
+                            (:add-parent ^P2)
+                            (:override x = 99))
+                          (:introduce META.mutant.ov_p2 : :Str
+                            = "(:mutant (:expect-qtt) (:extend P2 (:override x = 2)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "diamond with P1.x=3",
+                )
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&c1, "r10_sib_1", timeout).unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R10-S5-03 setup: P1.x=3 + mutant P2.x=2 must be Killed ({r1:?})"
+            );
+
+            // Project 2: `P1` does NOT override `x` -> mutant overriding `P2.x = 2` MUST Survive!
+            db.create_project("r10_sib_2", None).unwrap();
+            let c2 = db
+                .commit_delta_on_ref(
+                    "r10_sib_2",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend Base
+                            (:introduce x : :U64 = 1)
+                            (:introduce unrelated : :U64 = 10))
+                          (:extend P1 (:add-parent ^Base))
+                          (:extend P2 (:add-parent ^Base))
+                          (:extend Child
+                            (:add-parent ^P1)
+                            (:add-parent ^P2)
+                            (:override x = 99))
+                          (:introduce META.mutant.ov_p2 : :Str
+                            = "(:mutant (:expect-qtt) (:extend P2 (:override x = 2)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "diamond without P1.x override",
+                )
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&c2, "r10_sib_2", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R10-S5-03: removing P1.x override MUST invalidate stale Killed cache ({r2:?})"
+            );
+            assert_eq!(r2.cached, 0, "R10-S5-03: must not hit stale Killed cache");
+
+            // Project 3: `P1` overrides `x = 1` (EXACT SAME value as `Base.x = 1`!) ->
+            // mutant overriding `P2.x = 2` STILL produces `DiamondConflict` (Killed!), MUST NOT
+            // reuse Project 2's `Survived` cache hit!
+            db.create_project("r10_sib_3", None).unwrap();
+            let c3 = db
+                .commit_delta_on_ref(
+                    "r10_sib_3",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend Base
+                            (:introduce x : :U64 = 1)
+                            (:introduce unrelated : :U64 = 10))
+                          (:extend P1 (:add-parent ^Base) (:override x = 1))
+                          (:extend P2 (:add-parent ^Base))
+                          (:extend Child
+                            (:add-parent ^P1)
+                            (:add-parent ^P2)
+                            (:override x = 99))
+                          (:introduce META.mutant.ov_p2 : :Str
+                            = "(:mutant (:expect-qtt) (:extend P2 (:override x = 2)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "diamond with same-value P1.x=1 override",
+                )
+                .unwrap();
+            let r3 = db.mutate_commit_laws(&c3, "r10_sib_3", timeout).unwrap();
+            assert_eq!(
+                r3.killed, 1,
+                "R10-S5-03b: same-value P1.x=1 override MUST invalidate Project 2 Survived cache ({r3:?})"
+            );
+            assert_eq!(
+                r3.cached, 0,
+                "R10-S5-03b: must not hit stale Survived cache"
+            );
+
+            // Unrelated edit on `Base.unrelated = 20` in `r10_sib_2` MUST STILL hit cache!
+            let c2_unrel = db
+                .commit_delta_on_ref(
+                    "r10_sib_2",
+                    "head",
+                    parse_tx_sexpr("(:tx (:extend Base (:override unrelated = 20)))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "unrelated Base edit",
+                )
+                .unwrap();
+            let r2_unrel = db
+                .mutate_commit_laws(&c2_unrel, "r10_sib_2", timeout)
+                .unwrap();
+            assert_eq!(
+                r2_unrel.cached, 1,
+                "R10-S5-03: unrelated Base.unrelated edit MUST still reuse mutant cache ({r2_unrel:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S5-04 (HIGH): `compute_local_mutant_law_hash` MUST hash `impl_deps`
+        // on `Abstract`/`DataDecl`/`StructDecl` so single-project edits toggling
+        // `(:unfold Box)` against an `:opaque` mutant invalidate the mutant cache!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r10_impldeps", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r10_impldeps",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:data Box () (Mk))
+                          (:abstract x : (:pi ($b : Box) (:match $b (:unfold Box) (:Type 0) (:arm Mk () :U64))))
+                          (:introduce helper : :U64 = 1)
+                          (:introduce META.mutant.make_opaque : :Str
+                            = "(:mutant (:expect-qtt) (:remove-tree Box) (:data :opaque Box () (Mk)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 abstract with unfold Box",
+                )
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&c1, "r10_impldeps", timeout).unwrap();
+            assert_eq!(
+                r1.survived, 1,
+                "R10-S5-04 setup: x with (:unfold Box) allows making Box :opaque -> Survived ({r1:?})"
+            );
+
+            // Unrelated edit (`helper = 2`) MUST still hit cache!
+            let c_unrel = db
+                .commit_delta_on_ref(
+                    "r10_impldeps",
+                    "head",
+                    parse_tx_sexpr("(:tx (:override helper = 2))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "unrelated helper edit",
+                )
+                .unwrap();
+            let r_unrel = db
+                .mutate_commit_laws(&c_unrel, "r10_impldeps", timeout)
+                .unwrap();
+            assert_eq!(
+                r_unrel.cached, 1,
+                "R10-S5-04: unrelated helper edit must hit cache ({r_unrel:?})"
+            );
+
+            // Now drop `(:unfold Box)` from `x` in a fresh commit (identical `contract` AST,
+            // ONLY `impl_deps` changed from `{Box}` to `{}`!).
+            let c2 = db
+                .commit_delta_on_ref(
+                    "r10_impldeps",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:remove x)
+                          (:abstract x : (:pi ($b : Box) (:match $b Box (:Type 0) (:arm Mk () :U64)))))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v2 abstract without unfold Box",
+                )
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&c2, "r10_impldeps", timeout).unwrap();
+            assert_eq!(
+                r2.killed, 1,
+                "R10-S5-04: dropping (:unfold Box) on Abstract MUST invalidate stale Survived cache -> Killed ({r2:?})"
+            );
+            assert_eq!(r2.cached, 0, "R10-S5-04: must not hit stale Survived cache");
+
+            // Also verify `StructDecl` `impl_deps` invalidation in a single project!
+            db.create_project("r10_impldeps_struct", None).unwrap();
+            let cs1 = db
+                .commit_delta_on_ref(
+                    "r10_impldeps_struct",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:data Box () (Mk))
+                          (:struct Wrap (f : (:pi ($b : ^Box) (:match $b (:unfold ^Box) (:Type 0) (:arm Mk () :U64)))))
+                          (:introduce META.mutant.make_opaque : :Str
+                            = "(:mutant (:expect-qtt) (:remove-tree Box) (:data :opaque Box () (Mk)))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 struct with unfold Box",
+                )
+                .unwrap();
+            let rs1 = db
+                .mutate_commit_laws(&cs1, "r10_impldeps_struct", timeout)
+                .unwrap();
+            assert_eq!(
+                rs1.survived, 1,
+                "R10-S5-04b setup: StructDecl with (:unfold Box) survives ({rs1:?})"
+            );
+            let cs2 = db
+                .commit_delta_on_ref(
+                    "r10_impldeps_struct",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:remove-tree Wrap)
+                          (:struct Wrap (f : (:pi ($b : ^Box) (:match $b ^Box (:Type 0) (:arm Mk () :U64))))))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v2 struct without unfold Box",
+                )
+                .unwrap();
+            let rs2 = db
+                .mutate_commit_laws(&cs2, "r10_impldeps_struct", timeout)
+                .unwrap();
+            assert_eq!(
+                rs2.killed, 1,
+                "R10-S5-04b: dropping (:unfold Box) on StructDecl MUST invalidate stale Survived cache -> Killed ({rs2:?})"
+            );
+            assert_eq!(
+                rs2.cached, 0,
+                "R10-S5-04b: must not hit stale Survived cache"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

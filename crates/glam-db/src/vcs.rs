@@ -2227,6 +2227,74 @@ impl GlamDb {
                 rebased_spec = self.apply_delta_to_spec(&rebased_spec, d)?;
             }
 
+            // Defense-in-depth Tier 1 soundness check (`R10-S5-01`): resolve `rebased_spec`
+            // BEFORE committing onto `target_ref` and verify (1) resolution succeeds (never
+            // committing `DiamondConflict` / `AmbiguousIntroduction` / `ForbiddenPath`),
+            // (2) `firewall_digest` matches `target_resolved`, (3) every slot changed from
+            // `target_resolved` to `rebased_resolved` lies strictly inside `draft_touched \ target_touched`
+            // and matches `draft_resolved` structurally & in Phase-3 provenance, and (4) no
+            // observer in `rebased_resolved` has write-skew across `draft_touched` & `target_touched`.
+            let rebased_resolved_opt = if changed_deps.is_empty() {
+                match self.resolve_spec(&rebased_spec) {
+                    Ok(rebased_resolved) => {
+                        if rebased_resolved.firewall_digest != target_resolved.firewall_digest {
+                            changed_deps.push(SlotPath::single("<firewall>"));
+                        }
+                        let rebased_diff =
+                            diff_resolved_slot_paths(&target_resolved, &rebased_resolved);
+                        for p in &rebased_diff {
+                            let unexpected_slot = !draft_touched(p) || target_touched(p);
+                            let diverged_from_draft = match (
+                                draft_resolved.slots.get(p),
+                                rebased_resolved.slots.get(p),
+                            ) {
+                                (Some(ds), Some(rs)) => slot_structurally_changed(ds, rs),
+                                (None, None) => false,
+                                _ => true,
+                            } || draft_resolved.slot_provenance.get(p)
+                                != rebased_resolved.slot_provenance.get(p);
+                            if (unexpected_slot || diverged_from_draft) && !changed_deps.contains(p)
+                            {
+                                changed_deps.push(p.clone());
+                            }
+                        }
+                        for w in &draft_writes {
+                            let diverged_from_draft = match (
+                                draft_resolved.slots.get(w),
+                                rebased_resolved.slots.get(w),
+                            ) {
+                                (Some(ds), Some(rs)) => slot_structurally_changed(ds, rs),
+                                (None, None) => false,
+                                _ => true,
+                            } || draft_resolved.slot_provenance.get(w)
+                                != rebased_resolved.slot_provenance.get(w);
+                            if diverged_from_draft && !changed_deps.contains(w) {
+                                changed_deps.push(w.clone());
+                            }
+                        }
+                        if changed_deps.is_empty() {
+                            for obs in rebased_resolved.slots.keys() {
+                                let cone = slot_transitive_deps(&rebased_resolved, obs);
+                                let hits_draft =
+                                    draft_touched(obs) || cone.iter().any(&draft_touched);
+                                let hits_target =
+                                    target_touched(obs) || cone.iter().any(&target_touched);
+                                if hits_draft && hits_target && !changed_deps.contains(obs) {
+                                    changed_deps.push(obs.clone());
+                                }
+                            }
+                        }
+                        Some(rebased_resolved)
+                    }
+                    Err(_) => {
+                        changed_deps.push(SlotPath::single("<resolve_conflict>"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
             // Tier 1: Disjoint writes AND untouched symmetric read footprint -> instant sound commutation!
             if changed_deps.is_empty() {
                 let merged_delta = merge_deltas(&draft_deltas);
@@ -2259,7 +2327,7 @@ impl GlamDb {
                     },
                 )? {
                     CasSwapOutcome::Swapped => {
-                        if let Ok(resolved) = self.resolve_spec(&rebased_spec) {
+                        if let Some(resolved) = rebased_resolved_opt {
                             let records = build_discovery_records(project, target_ref, &resolved);
                             let _ = self
                                 .backend
@@ -3103,28 +3171,45 @@ fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
 }
 
 /// Structural (non-transitive) equality check on a `ResolvedSlot`'s own definition, ignoring
-/// transitive `InterfaceHash`/`ImplHash` cascades from `(:unfold ...)` dependencies (`R2-S5-02`).
+/// transitive `InterfaceHash`/`ImplHash` cascades from `(:unfold ...)` dependencies while
+/// faithfully tracking local `impl_deps` and `layer.deps` (`R2-S5-02`, `R10-S5-04`).
 fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
     match (old, new) {
         (
-            ResolvedSlot::Abstract { contract: c1, .. },
-            ResolvedSlot::Abstract { contract: c2, .. },
-        ) => c1 != c2,
+            ResolvedSlot::Abstract {
+                contract: c1,
+                impl_deps: d1,
+                ..
+            },
+            ResolvedSlot::Abstract {
+                contract: c2,
+                impl_deps: d2,
+                ..
+            },
+        ) => c1 != c2 || d1 != d2,
         (
             ResolvedSlot::Term {
                 contract: c1,
                 layers: l1,
+                contract_replaced: cr1,
                 ..
             },
             ResolvedSlot::Term {
                 contract: c2,
                 layers: l2,
+                contract_replaced: cr2,
                 ..
             },
         ) => {
             c1 != c2
+                || cr1 != cr2
                 || l1.len() != l2.len()
-                || l1.iter().zip(l2.iter()).any(|(a, b)| a.term != b.term)
+                || l1.iter().zip(l2.iter()).any(|(a, b)| {
+                    a.term != b.term
+                        || a.contract != b.contract
+                        || a.uses_prior != b.uses_prior
+                        || a.deps != b.deps
+                })
         }
         (
             ResolvedSlot::DataDecl {
@@ -3132,6 +3217,7 @@ fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
                 ctors: c1,
                 is_opaque: o1,
                 mode: m1,
+                impl_deps: d1,
                 ..
             },
             ResolvedSlot::DataDecl {
@@ -3139,23 +3225,26 @@ fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
                 ctors: c2,
                 is_opaque: o2,
                 mode: m2,
+                impl_deps: d2,
                 ..
             },
-        ) => p1 != p2 || c1 != c2 || o1 != o2 || m1 != m2,
+        ) => p1 != p2 || c1 != c2 || o1 != o2 || m1 != m2 || d1 != d2,
         (
             ResolvedSlot::StructDecl {
                 fields: f1,
                 is_opaque: o1,
                 mode: m1,
+                impl_deps: d1,
                 ..
             },
             ResolvedSlot::StructDecl {
                 fields: f2,
                 is_opaque: o2,
                 mode: m2,
+                impl_deps: d2,
                 ..
             },
-        ) => f1 != f2 || o1 != o2 || m1 != m2,
+        ) => f1 != f2 || o1 != o2 || m1 != m2 || d1 != d2,
         _ => true,
     }
 }
@@ -4163,6 +4252,21 @@ fn compute_mutant_qtt_cone(
         }
     };
 
+    // Inverse late-bound map (`inheritor_prefix -> [(target_prefix, edge_map)]`) so when a
+    // mutant affects a diamond inheritor `Child.x`, ALL sibling/ancestor `LateBound` parent
+    // slots (`P1.x`, remapped `P1.a`, `Base.x`) that can collide in Phase 3 enter `qtt_cone`
+    // WITHOUT pulling in unrelated slots under `Base` (`R10-S5-03`)!
+    let mut late_bound_parents: BTreeMap<SlotPath, Vec<(SlotPath, glam_obj::EdgeMap)>> =
+        BTreeMap::new();
+    for (tgt_pfx, inh_entries) in late_bound_rev {
+        for (inh, em) in inh_entries {
+            late_bound_parents
+                .entry(inh.clone())
+                .or_default()
+                .push((tgt_pfx.clone(), em.clone()));
+        }
+    }
+
     let mut qtt_cone: BTreeSet<SlotPath> = BTreeSet::new();
     let mut worklist: Vec<SlotPath> = seeds.into_iter().collect();
     let mut reached_base_trait = touches_base_trait;
@@ -4191,8 +4295,8 @@ fn compute_mutant_qtt_cone(
                 }
             }
         }
-        // Propagate across late-bound inheritance through each edge's exact `EdgeMap` on BOTH
-        // prefixes (supporting 0-live-slot remapped hops `ProtoA -> ProtoB(remap x->y) -> Child`)
+        // Propagate forward across late-bound inheritance through each edge's exact `EdgeMap` on
+        // BOTH prefixes (supporting 0-live-slot remapped hops `ProtoA -> ProtoB(remap x->y) -> Child`)
         // AND live slots (`R6-S5-01`, `R7-S5-01`, `R8-S5-01`).
         for (tgt_pfx, inh_entries) in late_bound_rev {
             if cur.starts_with(tgt_pfx) || tgt_pfx.starts_with(&cur) {
@@ -4202,10 +4306,19 @@ fn compute_mutant_qtt_cone(
                     None
                 };
                 for (inh, em) in inh_entries {
-                    if !qtt_cone.contains(inh) {
+                    let whole_prefix = rem.as_ref().is_none_or(SlotPath::is_empty);
+                    let inh_is_schema = matches!(
+                        obj.slots.get(inh),
+                        Some(ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. })
+                    );
+                    if (whole_prefix || inh_is_schema) && !qtt_cone.contains(inh) {
                         worklist.push(inh.clone());
                     }
-                    let mut dest_prefixes: Vec<SlotPath> = vec![inh.clone()];
+                    let mut dest_prefixes: Vec<SlotPath> = if whole_prefix {
+                        vec![inh.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     for pm in [em.defs(), em.refs()] {
                         if let Some(rel) = &rem {
                             if !rel.is_empty() {
@@ -4246,10 +4359,80 @@ fn compute_mutant_qtt_cone(
                             }
                         }
                     }
-                    for sp in obj.slots.keys() {
+                    for sp in obj.slots.keys().chain(obj.slot_provenance.keys()) {
                         if dest_prefixes.iter().any(|dp| sp.starts_with(dp))
                             && !qtt_cone.contains(sp)
                         {
+                            worklist.push(sp.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Propagate backward from affected diamond/multi-parent `LateBound` inheritors to sibling
+        // and ancestor `LateBound` parent slots (`R10-S5-03`)!
+        for (inh, parents) in &late_bound_parents {
+            if cur.starts_with(inh) && cur.0.len() > inh.0.len() {
+                let rel_inh = SlotPath(cur.0[inh.0.len()..].to_vec());
+                for (sib_tgt, sib_em) in parents {
+                    let cand = sib_tgt.join(&rel_inh);
+                    if !qtt_cone.contains(&cand) {
+                        worklist.push(cand);
+                    }
+                    // Invert explicit `EdgeMap` rewrite rules (e.g. `P1.a -> Child.x`).
+                    for pm in [sib_em.defs(), sib_em.refs()] {
+                        for (lhs, rhs_opt) in &pm.rules {
+                            let Some(rhs) = rhs_opt else {
+                                continue;
+                            };
+                            let lhs_sp = strip_leaf_marker(lhs);
+                            let rhs_sp = strip_leaf_marker(rhs);
+                            if cur.starts_with(&rhs_sp) {
+                                let suffix = SlotPath(cur.0[rhs_sp.0.len()..].to_vec());
+                                let pre = sib_tgt.join(&lhs_sp).join(&suffix);
+                                if !qtt_cone.contains(&pre) {
+                                    worklist.push(pre);
+                                }
+                            } else if rhs_sp.starts_with(&cur) {
+                                let pre = sib_tgt.join(&lhs_sp);
+                                if !qtt_cone.contains(&pre) {
+                                    worklist.push(pre);
+                                }
+                            }
+                        }
+                    }
+                    // Check live & provenance-tracked slots under `sib_tgt` whose mapped image overlaps `cur`.
+                    for sp in obj.slots.keys().chain(obj.slot_provenance.keys()) {
+                        if !sp.starts_with(sib_tgt) || qtt_cone.contains(sp) {
+                            continue;
+                        }
+                        let src_rel = SlotPath(sp.0[sib_tgt.0.len()..].to_vec());
+                        let hits_cur = [sib_em.defs(), sib_em.refs()].into_iter().any(|pm| {
+                            pm.apply_leaf(&src_rel).is_ok_and(|p| {
+                                p == cur || p.starts_with(&cur) || cur.starts_with(&p)
+                            }) || pm.apply_dir_prefix(&src_rel).is_ok_and(|p| {
+                                p == cur || p.starts_with(&cur) || cur.starts_with(&p)
+                            })
+                        });
+                        if hits_cur {
+                            worklist.push(sp.clone());
+                        }
+                    }
+                }
+            } else if (inh.starts_with(&cur) && cur.0.len() < inh.0.len())
+                || (cur == *inh
+                    && (remove_trees.contains(&cur)
+                        || matches!(
+                            obj.slots.get(&cur),
+                            Some(ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. })
+                        )))
+            {
+                for (sib_tgt, _) in parents {
+                    if !qtt_cone.contains(sib_tgt) {
+                        worklist.push(sib_tgt.clone());
+                    }
+                    for sp in obj.slots.keys().chain(obj.slot_provenance.keys()) {
+                        if sp.starts_with(sib_tgt) && !qtt_cone.contains(sp) {
                             worklist.push(sp.clone());
                         }
                     }
@@ -4261,14 +4444,15 @@ fn compute_mutant_qtt_cone(
     //  1) `delta_reads` (`R6-S5-01`, `R8-S5-02`),
     //  2) `delta_writes` (contract deps of written `Term`s, plus full deps of written
     //     `Abstract`/`DataDecl`/`StructDecl`s, `R9-S5-02`), and
-    //  3) any `Abstract`/`DataDecl`/`StructDecl` already in `qtt_cone` (whose hashes are
-    //     syntactic over alias names rather than unfolding transparent `:alias` bodies, `R9-S5-02`).
+    //  3) any `Abstract`/`DataDecl`/`StructDecl` or `Term` contract already in `qtt_cone`
+    //     (whose hashes are syntactic over alias names rather than unfolding transparent
+    //     `:alias` bodies, `R9-S5-02`, `R10-S5-03`).
     let mut forward_extra: BTreeSet<SlotPath> = BTreeSet::new();
     for rp in delta_reads {
         forward_extra.extend(slot_transitive_deps(obj, rp));
     }
-    for wp in delta_writes {
-        match obj.slots.get(wp) {
+    for sp in qtt_cone.iter().chain(delta_writes.iter()) {
+        match obj.slots.get(sp) {
             Some(ResolvedSlot::Term { contract, .. }) => {
                 let mut ct_refs = BTreeSet::new();
                 collect_term_slot_refs(contract, &mut ct_refs);
@@ -4283,21 +4467,9 @@ fn compute_mutant_qtt_cone(
                 | ResolvedSlot::DataDecl { .. }
                 | ResolvedSlot::StructDecl { .. },
             ) => {
-                forward_extra.extend(slot_transitive_deps(obj, wp));
+                forward_extra.extend(slot_transitive_deps(obj, sp));
             }
             None => {}
-        }
-    }
-    for sp in &qtt_cone {
-        if matches!(
-            obj.slots.get(sp),
-            Some(
-                ResolvedSlot::Abstract { .. }
-                    | ResolvedSlot::DataDecl { .. }
-                    | ResolvedSlot::StructDecl { .. }
-            )
-        ) {
-            forward_extra.extend(slot_transitive_deps(obj, sp));
         }
     }
     qtt_cone.extend(forward_extra);
@@ -4317,9 +4489,9 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v6");
+    h.write_str("scoped_mutant_law_v7");
 
-    // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`).
+    // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`, `R10-S5-02`).
     h.write_digest(obj.firewall_digest);
 
     // 1. Expectation tag & targets
@@ -4344,12 +4516,20 @@ fn compute_local_mutant_law_hash(
         }
     }
 
-    // 2. Local QTT footprint + Phase-3 slot provenance (`Default` vs `Introduce`, `Removed` vs
-    //    absent, explicit vs omitted `Default` contract, `R5-S5-02`, `R6-S5-01`, `R7-S5-01`, `R8-S5-03`).
+    let write_prov = |h: &mut glam_hash::CanonicalHasher, p: Option<&Digest>| {
+        if let Some(d) = p {
+            h.write_u8(1).write_digest(*d);
+        } else {
+            h.write_u8(0);
+        }
+    };
+
+    // 2. Local QTT footprint + Phase-3 slot provenance digest + `impl_deps` on
+    //    `Abstract`/`DataDecl`/`StructDecl` (`R5-S5-02`, `R6-S5-01`, `R7-S5-01`, `R8-S5-03`, `R10-S5-03`, `R10-S5-04`).
     h.write_usize(qtt_cone.len());
     for sp in qtt_cone {
         h.write_path(&sp.0);
-        h.write_u8(obj.slot_provenance.get(sp).copied().unwrap_or(0));
+        write_prov(&mut h, obj.slot_provenance.get(sp));
         if let Some(slot) = obj.slots.get(sp) {
             h.write_u8(1).write_digest(slot.interface_hash().digest());
             if let Some(ih) = slot.impl_hash() {
@@ -4358,23 +4538,43 @@ fn compute_local_mutant_law_hash(
                 h.write_u8(0);
             }
             match slot {
-                ResolvedSlot::DataDecl { ctors, .. } => {
+                ResolvedSlot::Abstract { impl_deps, .. } => {
+                    h.write_u8(1).write_usize(impl_deps.len());
+                    for dep in impl_deps {
+                        h.write_path(&dep.0);
+                    }
+                }
+                ResolvedSlot::DataDecl {
+                    ctors, impl_deps, ..
+                } => {
+                    h.write_u8(2).write_usize(impl_deps.len());
+                    for dep in impl_deps {
+                        h.write_path(&dep.0);
+                    }
                     h.write_usize(ctors.len());
                     for c in ctors {
                         let cp = sp.join(&SlotPath::single(&c.name));
-                        h.write_str(&c.name)
-                            .write_u8(obj.slot_provenance.get(&cp).copied().unwrap_or(0));
+                        h.write_str(&c.name);
+                        write_prov(&mut h, obj.slot_provenance.get(&cp));
                     }
                 }
-                ResolvedSlot::StructDecl { fields, .. } => {
+                ResolvedSlot::StructDecl {
+                    fields, impl_deps, ..
+                } => {
+                    h.write_u8(3).write_usize(impl_deps.len());
+                    for dep in impl_deps {
+                        h.write_path(&dep.0);
+                    }
                     h.write_usize(fields.len());
                     for (fname, _) in fields {
                         let fp = sp.join(&SlotPath::single(fname));
-                        h.write_str(fname)
-                            .write_u8(obj.slot_provenance.get(&fp).copied().unwrap_or(0));
+                        h.write_str(fname);
+                        write_prov(&mut h, obj.slot_provenance.get(&fp));
                     }
                 }
-                _ => {}
+                ResolvedSlot::Term { .. } => {
+                    h.write_u8(4);
+                }
             }
         } else {
             h.write_u8(0);
