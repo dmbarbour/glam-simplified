@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::prim::{ArithOp, IntKind, PrimOp};
+use crate::prim::{IntKind, PrimOp};
 use crate::term::{GlobalKey, Term, push_children};
 use crate::usage::{ResourceMode, Usage, UsageVec};
 
@@ -3717,12 +3717,6 @@ fn def_eq_inner(
     if term_eq_metered(&wa, &wb, fuel)? {
         return Ok(true);
     }
-    if let Some(fa) = try_fold_abelian_const(env, ctx, &wa, fuel, depth - 1)? {
-        return def_eq_inner(env, ctx, &fa, &wb, fuel, depth - 1);
-    }
-    if let Some(fb) = try_fold_abelian_const(env, ctx, &wb, fuel, depth - 1)? {
-        return def_eq_inner(env, ctx, &wa, &fb, fuel, depth - 1);
-    }
     let eq_res = def_eq_structural(env, ctx, &wa, &wb, fuel, depth - 1)?;
     if eq_res {
         return Ok(true);
@@ -3798,9 +3792,6 @@ fn def_eq_structural(
     fuel: &mut usize,
     depth: usize,
 ) -> Result<bool, KernelError> {
-    if let Some((k, ..)) = abelian_op(wa).or_else(|| abelian_op(wb)) {
-        return abelian_eq(env, ctx, k, wa, wb, fuel, depth);
-    }
     if let (Some((k1, m1, p1, b1)), Some((k2, m2, p2, b2))) = (as_binder(wa), as_binder(wb)) {
         return Ok(k1 == k2
             && m1 == m2
@@ -4043,197 +4034,5 @@ fn def_eq_structural(
             Ok(o1 == o2 && eq_slice(env, ctx, a1, a2, fuel, depth)?)
         }
         _ => Ok(false),
-    }
-}
-
-fn abelian_op(t: &Term) -> Option<(IntKind, bool, &Term, &Term)> {
-    let Term::PrimOp { op, args } = t else {
-        return None;
-    };
-    match (op, args.as_slice()) {
-        (PrimOp::IntAddWrap(k), [a, b]) | (PrimOp::IntExact(k, ArithOp::Add), [a, b, _]) => {
-            Some((*k, false, a, b))
-        }
-        (PrimOp::IntSubWrap(k), [a, b]) | (PrimOp::IntExact(k, ArithOp::Sub), [a, b, _]) => {
-            Some((*k, true, a, b))
-        }
-        _ => None,
-    }
-}
-
-/// Collect a linear combination of `IntKind` `k` terms; returns `Some(c)` iff all non-constant
-/// atoms cancel to `0` modulo `2^w`, unifying `abelian_eq` and `try_fold_abelian_const` (`R14-S1-01`).
-fn abelian_collect(
-    env: &Env,
-    ctx: &mut Vec<LocalEntry>,
-    k: IntKind,
-    mut work: Vec<(Term, u64)>,
-    fuel: &mut usize,
-    depth: usize,
-) -> Result<Option<u64>, KernelError> {
-    let (mut diff, mut atoms) = (0u64, Vec::new());
-    while let Some((t, sign)) = work.pop() {
-        *fuel = fuel
-            .checked_sub(1)
-            .ok_or(KernelError::ReductionFuelExhausted)?;
-        charge_infer_step()?;
-        let w = whnf_cow(env, &t, fuel, MAX_WHNF_DEPTH)?;
-        if let Term::IntVal(k2, v) = *w
-            && k2 == k
-        {
-            diff = k.normalize(diff.wrapping_add(sign.wrapping_mul(k.normalize(v))));
-        } else if let Some((k2, is_sub, lhs, rhs)) = abelian_op(&w)
-            && k2 == k
-        {
-            let rs = if is_sub {
-                k.normalize(0u64.wrapping_sub(sign))
-            } else {
-                sign
-            };
-            work.push((clone_metered(rhs, fuel)?, rs));
-            work.push((clone_metered(lhs, fuel)?, sign));
-        } else {
-            atoms.push((cow_into_owned_metered(w, fuel)?, sign));
-        }
-    }
-    let mut merged: Vec<(Term, u64)> = Vec::new();
-    for (atom, coeff) in atoms {
-        let mut found = false;
-        for (r, tot) in &mut merged {
-            if def_eq_inner(env, ctx, r, &atom, fuel, depth)? {
-                *tot = k.normalize(tot.wrapping_add(coeff));
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            merged.push((atom, k.normalize(coeff)));
-        }
-    }
-    Ok(merged
-        .iter()
-        .all(|(_, c)| *c == 0)
-        .then_some(k.normalize(diff)))
-}
-
-fn abelian_eq(
-    env: &Env,
-    ctx: &mut Vec<LocalEntry>,
-    k: IntKind,
-    a: &Term,
-    b: &Term,
-    fuel: &mut usize,
-    depth: usize,
-) -> Result<bool, KernelError> {
-    let work = vec![
-        (clone_metered(a, fuel)?, 1u64),
-        (clone_metered(b, fuel)?, k.normalize(u64::MAX)),
-    ];
-    Ok(abelian_collect(env, ctx, k, work, fuel, depth)? == Some(0))
-}
-
-/// Fold stuck `PrimOp`/`If`/elimination redexes whose abelian subexpressions cancel to a constant
-/// (e.g., `IntEq(x - x, 0) ~> true`) so `def_eq` stays strictly congruent with `abelian_eq` (`R14-S1-01`).
-fn try_fold_abelian_const(
-    env: &Env,
-    ctx: &mut Vec<LocalEntry>,
-    t: &Term,
-    fuel: &mut usize,
-    depth: usize,
-) -> Result<Option<Term>, KernelError> {
-    let _guard = DepthGuard::enter()?;
-    if depth == 0 {
-        return Ok(None);
-    }
-    if let Some((k, ..)) = abelian_op(t) {
-        let work = vec![(clone_metered(t, fuel)?, 1u64)];
-        return Ok(abelian_collect(env, ctx, k, work, fuel, depth - 1)?.map(|c| Term::IntVal(k, c)));
-    }
-    match t {
-        Term::PrimOp { op, args } => {
-            let mut folded: Option<Vec<Term>> = None;
-            for (i, a) in args.iter().enumerate() {
-                if matches!(op, PrimOp::IntExact(_, _)) && i == 2 {
-                    if let Some(f) = &mut folded {
-                        f.push(clone_metered(a, fuel)?);
-                    }
-                    continue;
-                }
-                if let Some(fa) = try_fold_abelian_const(env, ctx, a, fuel, depth - 1)? {
-                    let f = match &mut folded {
-                        Some(v) => v,
-                        None => {
-                            let mut v = Vec::with_capacity(args.len());
-                            for prev in &args[..i] {
-                                v.push(clone_metered(prev, fuel)?);
-                            }
-                            folded = Some(v);
-                            folded.as_mut().unwrap()
-                        }
-                    };
-                    f.push(fa);
-                } else if let Some(f) = &mut folded {
-                    f.push(clone_metered(a, fuel)?);
-                }
-            }
-            if let Some(f) = folded {
-                return Ok(Some(whnf_primop(env, *op, &f, fuel, MAX_WHNF_DEPTH)?));
-            }
-            Ok(None)
-        }
-        Term::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
-            if let Some(Term::BoolVal(b)) = try_fold_abelian_const(env, ctx, cond, fuel, depth - 1)?
-            {
-                return Ok(Some(clone_metered(
-                    if b { then_br } else { else_br },
-                    fuel,
-                )?));
-            }
-            Ok(None)
-        }
-        Term::App { fun, arg } => Ok(try_fold_abelian_const(env, ctx, fun, fuel, depth - 1)?
-            .map(|f| -> Result<Term, KernelError> { Ok(Term::app(f, clone_metered(arg, fuel)?)) })
-            .transpose()?),
-        Term::Proj { expr, field } => {
-            Ok(try_fold_abelian_const(env, ctx, expr, fuel, depth - 1)?
-                .map(|e| Term::proj(e, field)))
-        }
-        Term::Force(expr) => {
-            Ok(try_fold_abelian_const(env, ctx, expr, fuel, depth - 1)?.map(Term::force))
-        }
-        Term::LetPair { pair, body } => {
-            Ok(try_fold_abelian_const(env, ctx, pair, fuel, depth - 1)?
-                .map(|p| -> Result<Term, KernelError> {
-                    Ok(Term::let_pair(p, clone_metered(body, fuel)?))
-                })
-                .transpose()?)
-        }
-        Term::Match {
-            scrutinee,
-            ret_ty,
-            arms,
-        } => {
-            if let Some(s) = try_fold_abelian_const(env, ctx, scrutinee, fuel, depth - 1)? {
-                let mut cloned_arms = Vec::with_capacity(arms.len());
-                for a in arms {
-                    cloned_arms.push(crate::MatchArm {
-                        ctor_idx: a.ctor_idx,
-                        field_count: a.field_count,
-                        body: clone_metered(&a.body, fuel)?,
-                    });
-                }
-                return Ok(Some(Term::Match {
-                    scrutinee: Box::new(s),
-                    ret_ty: Box::new(clone_metered(ret_ty, fuel)?),
-                    arms: cloned_arms,
-                }));
-            }
-            Ok(None)
-        }
-        _ => Ok(None),
     }
 }

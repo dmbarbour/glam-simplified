@@ -329,6 +329,16 @@ fn check_resolved(
         }
     }
     let ind_names: Vec<String> = ind_group.iter().map(|(n, _, _, _)| n.clone()).collect();
+    for (_, ps, ctors, _) in &ind_group {
+        for (_, pty) in ps {
+            crate::abelian::insert_used_proof_builtins(&mut schema_env, pty);
+        }
+        for c in ctors {
+            for (_, fty) in &c.fields {
+                crate::abelian::insert_used_proof_builtins(&mut schema_env, fty);
+            }
+        }
+    }
     for scc in crate::infer::partition_inductives_by_scc(&ind_group, &schema_env) {
         let group: Vec<_> = scc.into_iter().map(|i| ind_group[i].clone()).collect();
         schema_env
@@ -380,18 +390,13 @@ fn check_resolved(
                 impl_deps,
                 ..
             } => {
-                let abs_env_owned;
-                let abs_env: &Env = if impl_deps.is_empty() {
-                    &schema_env
-                } else {
-                    let mut e = schema_env.clone();
-                    let mut visited_impls = HashSet::new();
-                    for dp in impl_deps {
-                        insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
-                    }
-                    abs_env_owned = e;
-                    &abs_env_owned
-                };
+                let mut e = schema_env.clone();
+                let mut visited_impls = HashSet::new();
+                for dp in impl_deps {
+                    insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
+                }
+                crate::abelian::insert_used_proof_builtins(&mut e, contract);
+                let abs_env: &Env = &e;
                 // Wrapping as `Unit -> contract↑1` rejects free `Var(0)` (shifted to `Var(1)`),
                 // non-sort terms (`42`), AND escaping top-level `BorrowTy`s, while allowing
                 // valid functions accepting borrowed args (`&Tok -> U64`) (`R6-S2-01`)!
@@ -623,6 +628,9 @@ fn check_resolved(
                     }
                 }
 
+                crate::abelian::insert_used_proof_builtins(&mut local_env, &layer.contract);
+                crate::abelian::insert_used_proof_builtins(&mut local_env, &layer.term);
+
                 // For cooperative overrides on `:linear`/`:unique` slots, check `@prior.<path>`
                 // through a `Usage::One` `Let` binding so duplicating/dropping `@prior` fails
                 // QTT linearity and matches `ResolvedSlot::elaborate_term` (`R11-S2-05`)!
@@ -725,6 +733,8 @@ fn insert_impl_dep_transitive(
                 }) = obj.slots.get(&dp)
                 {
                     let body = elaborate_layers(&dp, dep_layers);
+                    crate::abelian::insert_used_proof_builtins(local_env, ct);
+                    crate::abelian::insert_used_proof_builtins(local_env, &body);
                     local_env.insert_transparent(
                         GlobalKey::slot(dp.env_symbol()),
                         ct.clone(),

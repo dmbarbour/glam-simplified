@@ -82,7 +82,7 @@
           (:record (hi $hi) (lo $lo))))))
 
   ; =========================================================================
-  ; 3. Proof-guarded exact arithmetic (0-cost erased witnesses + Abelian def_eq!)
+  ; 3. Proof-guarded exact arithmetic (0-cost erased witnesses + propositional proofs!)
   ; =========================================================================
   (:extend exact
     (:introduce add_u64 :
@@ -100,7 +100,7 @@
       (:pi ((~a : :U64) (~b : :U64) (~pf : (:Eq :Bool (:u64.add.ok ~a ~b) :true)))
         (:Eq :U64 (:u64.add.exact ~a ~b ~pf) (:u64.add.wrap ~a ~b))) =
       (:lam ((~a : :U64) (~b : :U64) (~pf : (:Eq :Bool (:u64.add.ok ~a ~b) :true)))
-        (:refl :U64 (:u64.add.wrap ~a ~b))))
+        :_))
 
     (:introduce thm_exact_comm :
       (:pi ((~a : :U64) (~b : :U64)
@@ -110,7 +110,7 @@
       (:lam ((~a : :U64) (~b : :U64)
              (~p1 : (:Eq :Bool (:u64.add.ok ~a ~b) :true))
              (~p2 : (:Eq :Bool (:u64.add.ok ~b ~a) :true)))
-        (:refl :U64 (:u64.add.exact ~a ~b ~p1)))))
+        :_)))
 
   ; =========================================================================
   ; 4. Concrete evaluated samples verifying every tier end-to-end

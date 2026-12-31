@@ -508,75 +508,53 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_abelian_group_normalization_in_def_eq() {
+    fn def_eq_is_purely_structural_and_concrete_const_folds_only() {
         let env = Env::new();
         let i32_ty = Term::IntTy(IntKind::I32);
         let add_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntAddWrap(IntKind::I32), vec![x, y]);
         let sub_i32 = |x: Term, y: Term| Term::prim(PrimOp::IntSubWrap(IntKind::I32), vec![x, y]);
 
-        // `∀ (~a ~b : I32). Eq I32 ((a + b) - b) a` via `refl`!
-        let cancel_ty = Term::pi(
-            Usage::Zero,
-            i32_ty.clone(),
-            Term::pi(
-                Usage::Zero,
-                i32_ty.clone(),
-                Term::eq(
-                    i32_ty.clone(),
-                    sub_i32(add_i32(Term::Var(1), Term::Var(0)), Term::Var(0)),
-                    Term::Var(1),
-                ),
-            ),
+        // Workstream A1: Abelian normalization is NOT in `def_eq` (propositional synthesis in `glam-obj`
+        // discharges symbolic identities via explicit `:eq-subst` / `:eq-subst-prop` proofs instead).
+        let locals = vec![(Usage::Zero, i32_ty.clone()), (Usage::Zero, i32_ty.clone())];
+        assert!(
+            !def_eq_with_locals(
+                &env,
+                &locals,
+                &add_i32(Term::Var(1), Term::Var(0)),
+                &add_i32(Term::Var(0), Term::Var(1))
+            )
+            .unwrap()
         );
-        let cancel_pf = Term::lam(
-            Usage::Zero,
-            i32_ty.clone(),
-            Term::lam(
-                Usage::Zero,
-                i32_ty.clone(),
-                Term::refl(i32_ty.clone(), Term::Var(1)),
-            ),
+        assert!(
+            !def_eq_with_locals(
+                &env,
+                &locals,
+                &sub_i32(Term::Var(0), Term::Var(0)),
+                &Term::IntVal(IntKind::I32, 0)
+            )
+            .unwrap()
         );
-        check(&env, &cancel_pf, &cancel_ty).expect("(a + b) - b == a");
 
-        // Commutativity + identity + cancellation: `0 + (a + b) == (b + a) + (c - c)`
-        let locals = vec![
-            (Usage::Zero, i32_ty.clone()),
-            (Usage::Zero, i32_ty.clone()),
-            (Usage::Zero, i32_ty.clone()),
-        ];
-        let lhs = add_i32(
-            Term::IntVal(IntKind::I32, 0),
-            add_i32(Term::Var(2), Term::Var(1)),
-        );
-        let rhs = add_i32(
-            add_i32(Term::Var(1), Term::Var(2)),
-            sub_i32(Term::Var(0), Term::Var(0)),
-        );
-        assert!(def_eq_with_locals(&env, &locals, &lhs, &rhs).unwrap());
-
-        // Modular U8 wraparound: `255u8 + 1u8 + x == x`
-        let u8_locals = vec![(Usage::Zero, Term::u8_ty())];
-        let wrap_lhs = Term::prim(
+        // Concrete modular constant folding in `whnf_primop` still holds in `def_eq`: `255u8 + 1u8 == 0u8`!
+        let wrap_const = Term::prim(
             PrimOp::IntAddWrap(IntKind::U8),
-            vec![
-                Term::prim(
-                    PrimOp::IntAddWrap(IntKind::U8),
-                    vec![Term::u8_val(255), Term::u8_val(1)],
-                ),
-                Term::Var(0),
-            ],
+            vec![Term::u8_val(255), Term::u8_val(1)],
         );
-        assert!(def_eq_with_locals(&env, &u8_locals, &wrap_lhs, &Term::Var(0)).unwrap());
+        assert!(def_eq_with_locals(&env, &[], &wrap_const, &Term::u8_val(0)).unwrap());
 
-        // Soundness: unequal expressions MUST be rejected!
-        let bad_rhs = sub_i32(Term::Var(2), Term::Var(1));
-        assert!(!def_eq_with_locals(&env, &locals, &lhs, &bad_rhs).unwrap());
-        let off1 = add_i32(Term::Var(2), Term::IntVal(IntKind::I32, 1));
-        assert!(!def_eq_with_locals(&env, &locals, &Term::Var(2), &off1).unwrap());
-        // Cross-width mismatch: `a - a` (I32) != `0u64` (U64)
-        let zero_i32 = sub_i32(Term::Var(2), Term::Var(2));
-        assert!(!def_eq_with_locals(&env, &locals, &zero_i32, &Term::u64_val(0)).unwrap());
+        // Cross-width mismatch remains rejected: `0i32 != 0u64`.
+        assert!(
+            !def_eq_with_locals(&env, &[], &Term::IntVal(IntKind::I32, 0), &Term::u64_val(0))
+                .unwrap()
+        );
+
+        // BuiltinId tag roundtrip for all runtime + proof builtins (and invalid tags rejected).
+        for tag in 0..=120u16 {
+            if let Some(b) = BuiltinId::from_tag(tag) {
+                assert_eq!(b.tag(), tag);
+            }
+        }
     }
 
     #[test]
@@ -5398,41 +5376,30 @@ mod tests {
                 t0.elapsed()
             );
 
-            // (b) `abelian_eq` cloning 4 MiB neutral `Term::Borrow` across 2,000 `Let` bindings:
+            // (b) Without Abelian `def_eq` (Workstream A1), comparing a 4 MiB neutral `Term::Borrow`
+            //     against `x + 1` fails structural `def_eq` immediately in O(1) without cloning!
             let mut env2 = Env::new();
-            env2.insert_opaque(GlobalKey::slot("P"), Term::Prop);
             env2.insert_opaque(GlobalKey::slot("x"), Term::u64_ty());
-            env2.insert_opaque(
-                GlobalKey::slot("mk_p"),
-                Term::arrow(Usage::Many, Term::u64_ty(), Term::slot("P")),
-            );
             env2.insert_transparent(
                 GlobalKey::slot("big_bor"),
                 Term::u64_ty(),
                 Term::borrow(Term::BytesVal(payload), Term::u64_val(0), Term::Var(0)),
             );
-            let p1 = Term::app(Term::slot("mk_p"), Term::slot("big_bor"));
-            let p2 = Term::app(
-                Term::slot("mk_p"),
-                Term::prim(
-                    PrimOp::IntAddWrap(IntKind::U64),
-                    vec![Term::slot("x"), Term::u64_val(1)],
-                ),
+            let p1 = Term::slot("big_bor");
+            let p2 = Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::slot("x"), Term::u64_val(1)],
             );
-            let eq_ty = Term::eq(Term::slot("P"), p1.clone(), p2);
-            let pf = Term::refl(Term::slot("P"), p1);
-            let mut chain = Term::UnitVal;
-            for _ in 0..2_000 {
-                chain = Term::let_in(Usage::Zero, eq_ty.clone(), pf.clone(), chain);
-            }
+            let eq_ty = Term::eq(Term::u64_ty(), p1.clone(), p2);
+            let pf = Term::refl(Term::u64_ty(), p1);
             let t1 = std::time::Instant::now();
-            let res_b = infer_closed(&env2, &chain);
+            let res_b = check(&env2, &pf, &eq_ty);
             assert!(
-                matches!(res_b, Err(KernelError::ReductionFuelExhausted)),
-                "R10-S1-04b: abelian_eq must meter large neutral Borrow clones, got {res_b:?}"
+                res_b.is_err(),
+                "R10-S1-04b: big_bor vs x + 1 must fail immediately without cloning 4 MiB Borrow, got {res_b:?}"
             );
             assert!(
-                t1.elapsed().as_millis() < 1_000,
+                t1.elapsed().as_millis() < 100,
                 "R10-S1-04b: took {:?}",
                 t1.elapsed()
             );
@@ -6475,8 +6442,9 @@ mod tests {
     #[test]
     fn audit_r14_s1_defeq_abelian_prop_sigma_record_eta_and_validate() {
         // ------------------------------------------------------------------
-        // R14-S1-01 (HIGH): `abelian_eq` vs `whnf_primop` MUST preserve
-        // `def_eq` congruence, Closed-Term Subject Reduction, & Type Regularity!
+        // R14-S1-01 (HIGH) — eliminated structurally by Workstream A1:
+        // Without Abelian `def_eq`, `F(x - x)` and `F(0)` are NOT equated,
+        // so congruence / Subject Reduction / Type Regularity hold trivially!
         // ------------------------------------------------------------------
         {
             let env = Env::new();
@@ -6496,7 +6464,7 @@ mod tests {
             let fn_ty = Term::arrow(Usage::Many, Term::u64_ty(), Term::Type(0));
             let body = Term::lam(
                 Usage::Zero,
-                fn_ty.clone(),
+                fn_ty,
                 Term::lam(
                     Usage::Many,
                     Term::u64_ty(),
@@ -6520,41 +6488,11 @@ mod tests {
                     ),
                 ),
             );
-            let e = Term::app(body, f_fn.clone());
-            let ty_pre = infer_closed(&env, &e).expect("R14-S1-01a: pre-reduction infer");
-            let red = whnf(&env, &e, 4096).expect("R14-S1-01a: whnf");
-            let ty_post = infer_closed(&env, &red)
-                .expect("R14-S1-01a: Subject Reduction MUST hold on IntEq(x - x, 0) == true");
-            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
-
-            let e_reg = Term::app(
-                Term::lam(
-                    Usage::Zero,
-                    fn_ty,
-                    Term::lam(
-                        Usage::Many,
-                        Term::u64_ty(),
-                        Term::lam(
-                            Usage::Zero,
-                            Term::app(Term::Var(1), Term::u64_val(0)),
-                            Term::refl(
-                                Term::app(
-                                    Term::Var(2),
-                                    Term::prim(
-                                        PrimOp::IntSubWrap(IntKind::U64),
-                                        vec![Term::Var(1), Term::Var(1)],
-                                    ),
-                                ),
-                                Term::Var(0),
-                            ),
-                        ),
-                    ),
-                ),
-                f_fn,
+            let e = Term::app(body, f_fn);
+            assert!(
+                infer_closed(&env, &e).is_err(),
+                "R14-S1-01: F(x - x) and F(0) must not be equated in purely structural def_eq"
             );
-            let ty_reg = infer_closed(&env, &e_reg).expect("R14-S1-01b: infer");
-            infer_closed(&env, &ty_reg)
-                .expect("R14-S1-01b: Type Regularity MUST hold on abelian constant folding");
         }
 
         // ------------------------------------------------------------------

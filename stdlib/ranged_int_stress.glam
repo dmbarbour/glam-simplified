@@ -98,12 +98,13 @@
       (:lam ((~T : (:Type 0)) (~n : :U64) ($arr : (:Array ~n ~T)) ($idx : (^Fin ~n)))
         (:array_get ~T ~n $arr (:auto val $idx))))
 
-    ; Proof-carrying symbolic index shift: `(n + 1)` vs `(1 + n)` via kernel Abelian `def_eq`!
+    ; Proof-carrying symbolic index shift: `(a + b)` vs `(b + a)` via propositional `:eq-subst` + `:_`!
     (:introduce cast_comm :
       (:pi ((~a : :U64) (~b : :U64))
         (:-> ($ (^Fin (:u64.add.wrap ~a ~b))) (^Fin (:u64.add.wrap ~b ~a)))) =
       (:lam ((~a : :U64) (~b : :U64) ($f : (^Fin (:u64.add.wrap ~a ~b))))
-        $f)))
+        (:eq-subst :U64 (:lam (~n : :U64) (^Fin ~n))
+          (:u64.add.wrap ~a ~b) (:u64.add.wrap ~b ~a) :_ $f))))
 
   ; ===========================================================================
   ; 4. Type-Safe RV64I I-Type Encoder & `Fin`-Indexed Register ABI Table
