@@ -4227,4 +4227,233 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r9_s5_firewall_digest_abstract_cone_and_provenance_land() {
+        use glam_hash::{HashAlg, SpecHash};
+        use glam_obj::path::{EdgeMap, PathMap};
+        use glam_obj::sexpr::parse_tx_sexpr;
+        use glam_obj::{ParentEdge, SpecDelta, SpecNode};
+
+        let home = temp_home("audit_r9_s5");
+        let db = GlamDb::open(&home).unwrap();
+        let timeout = Duration::from_millis(500);
+
+        // ------------------------------------------------------------------
+        // R9-S5-01 (HIGH): `scoped_mutant_law_v6` MUST include `firewall_digest`
+        // so `AmbientGuard` / default-deny `EdgeMap` firewalls and Phase-2
+        // `EdgeMap` remaps never serve stale mutant-cache hits!
+        // ------------------------------------------------------------------
+        {
+            let mut dir_user = SpecNode::new();
+            dir_user.clauses = parse_tx_sexpr("(:tx (:abstract f : (:-> :Dir :U64)))")
+                .unwrap()
+                .delta
+                .clauses;
+            let dir_env = glam_obj::pack_spec_envelope(&dir_user, HashAlg::Blake3_256);
+            db.backend().put_envelope(&dir_env).unwrap();
+            let dir_sh = SpecHash::from_content_hash(dir_env.content_hash());
+
+            // Project 1: mounts `@dir_sh` through a default-deny `EdgeMap.refs()` (`[] -> None`).
+            // Mutant `(:alias Dir = :U64)` triggers `AmbientGuard` -> ForbiddenPath -> Killed!
+            db.create_project("r9_fw_1", None).unwrap();
+            let deny_refs = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity().forbid_prefix(std::iter::empty::<String>()),
+            );
+            let mut delta1 = parse_tx_sexpr(
+                r#"(:tx
+                  (:introduce META.mutant.shadow_dir : :Str
+                    = "(:mutant (:expect-qtt) (:alias Dir = :U64))"))"#,
+            )
+            .unwrap()
+            .delta;
+            delta1.add_parents.push(ParentEdge::Static {
+                spec: dir_sh.clone(),
+                edge_map: deny_refs,
+            });
+            let c1 = db
+                .commit_delta_on_ref("r9_fw_1", "head", delta1, "t", "v1 deny firewall")
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&c1, "r9_fw_1", timeout).unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R9-S5-01a: default-deny AmbientGuard must kill `(:alias Dir = :U64)`: {r1:?}"
+            );
+
+            // Project 2: mounts `@dir_sh` with identity `EdgeMap` (no firewall!).
+            // Same slots & hashes, SAME mutant -> `f : (:-> Dir :U64)` typechecks -> MUST Survive (`cached == 0`)!
+            db.create_project("r9_fw_2", None).unwrap();
+            let mut delta2 = parse_tx_sexpr(
+                r#"(:tx
+                  (:introduce META.mutant.shadow_dir : :Str
+                    = "(:mutant (:expect-qtt) (:alias Dir = :U64))"))"#,
+            )
+            .unwrap()
+            .delta;
+            delta2.add_parents.push(ParentEdge::static_parent(dir_sh));
+            let c2 = db
+                .commit_delta_on_ref("r9_fw_2", "head", delta2, "t", "v2 no firewall")
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&c2, "r9_fw_2", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R9-S5-01a: unfirewalled project must NOT hit firewalled Killed cache: {r2:?}"
+            );
+            assert_eq!(
+                r2.cached, 0,
+                "R9-S5-01a: r2 must not reuse r1's cache entry"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S5-02 (HIGH): `compute_mutant_qtt_cone` MUST expand forward/contract
+        // dependencies of `delta_writes` (and `Abstract`/`DataDecl`/`StructDecl`
+        // slots in `qtt_cone`) so changing an `:alias` used in an `:abstract`
+        // contract invalidates cached mutant verdicts, while unrelated body edits
+        // still hit the cache!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r9_abs_cone", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "r9_abs_cone",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:alias Alias = :U64)
+                          (:abstract x : Alias)
+                          (:introduce helper : :U64 = 1)
+                          (:introduce META.mutant.fill_x : :Str
+                            = "(:mutant (:expect-qtt) (:override x = :true))"))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "v1 Alias=U64",
+                )
+                .unwrap();
+            let r1 = db.mutate_commit_laws(&c1, "r9_abs_cone", timeout).unwrap();
+            assert_eq!(
+                r1.killed, 1,
+                "R9-S5-02 setup: `:override x = :true` against `x : Alias = U64` must be Killed ({r1:?})"
+            );
+
+            // Unrelated body edit (`helper = 2`) must still hit cache!
+            let c_unrel = db
+                .commit_delta_on_ref(
+                    "r9_abs_cone",
+                    "head",
+                    parse_tx_sexpr("(:tx (:override helper = 2))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "unrelated helper edit",
+                )
+                .unwrap();
+            let r_unrel = db
+                .mutate_commit_laws(&c_unrel, "r9_abs_cone", timeout)
+                .unwrap();
+            assert_eq!(
+                r_unrel.cached, 1,
+                "R9-S5-02: unrelated edit must still reuse local mutant cache ({r_unrel:?})"
+            );
+
+            // Now change `Alias = :Bool` — `x`'s `InterfaceHash` is unchanged (`Global("Alias")`),
+            // yet `(:override x = :true)` now typechecks (Survives)!
+            let c2 = db
+                .commit_delta_on_ref(
+                    "r9_abs_cone",
+                    "head",
+                    parse_tx_sexpr("(:tx (:override Alias = :Bool))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "v2 Alias=Bool",
+                )
+                .unwrap();
+            let r2 = db.mutate_commit_laws(&c2, "r9_abs_cone", timeout).unwrap();
+            assert_eq!(
+                r2.survived, 1,
+                "R9-S5-02: changing Alias from U64 to Bool MUST invalidate stale Killed cache hit ({r2:?})"
+            );
+            assert_eq!(
+                r2.cached, 0,
+                "R9-S5-02: c2 must not reuse c1's Killed cache"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R9-S5-03 (HIGH): `diff_resolved_slot_paths` MUST compare `slot_provenance`
+        // so `land_draft` Tier 1 commutation NEVER commits an unresolvable object
+        // onto `head` after a `LateBound` `:default` -> `:introduce` transition!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r9_prov_land", None).unwrap();
+            let _base = db
+                .commit_delta_on_ref(
+                    "r9_prov_land",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                          (:extend Proto (:default x : :U64 = 1))
+                          (:extend Child (:add-parent ^Proto)))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "base default",
+                )
+                .unwrap();
+            db.open_draft("r9_prov_land", "d1", "head").unwrap();
+
+            // `head` upgrades `Proto.x` from `:default` to `:introduce` with the SAME value `1` and type `:U64`!
+            db.commit_delta_on_ref(
+                "r9_prov_land",
+                "head",
+                parse_tx_sexpr("(:tx (:extend Proto (:introduce x : :U64 = 1)))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "head upgrade Proto.x to introduce",
+            )
+            .unwrap();
+
+            // `draft` introduces `Child.x = 2` (valid on `base` where `Child.x` was `:default`,
+            // but `AmbiguousIntroduction` on `head` where `Child.x` is now `:introduce`!).
+            let d_delta: SpecDelta =
+                parse_tx_sexpr("(:tx (:extend Child (:introduce x : :U64 = 2)))")
+                    .unwrap()
+                    .delta;
+            db.commit_delta_on_ref(
+                "r9_prov_land",
+                "wip/d1",
+                d_delta,
+                "t",
+                "draft intro Child.x",
+            )
+            .unwrap();
+
+            let outcome = db
+                .land_draft("r9_prov_land", "wip/d1", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(outcome, LandOutcome::Tier3WriteConflict { .. }),
+                "R9-S5-03: LateBound :default->:introduce provenance transition MUST trigger Tier3WriteConflict (NOT Tier1Commuted!), got {outcome:?}"
+            );
+
+            // Verify `head` remains completely valid & resolvable!
+            let head_ref = db
+                .backend()
+                .get_ref("r9_prov_land", "head")
+                .unwrap()
+                .unwrap();
+            assert!(
+                db.resolve_commit(&head_ref.commit_hash).is_ok(),
+                "R9-S5-03: head must remain valid & resolvable after rejected land"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

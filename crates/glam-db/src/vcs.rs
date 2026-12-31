@@ -3160,27 +3160,41 @@ fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
     }
 }
 
-/// Fast in-memory diff of every `SlotPath` added, removed, or structurally modified between
-/// two already-resolved objects (`R2-S5-03`, `R2-S5-04`), without falsely pulling in unmodified
-/// downstream `(:unfold ...)` observers as write-write conflicts.
+/// Fast in-memory diff of every `SlotPath` added, removed, structurally modified, or having
+/// changed Phase-3 provenance (`Default` vs `Introduce`, `Removed` vs absent, contracted vs
+/// uncontracted `Default`) between two resolved objects (`R2-S5-03`, `R2-S5-04`, `R9-S5-03`).
 fn diff_resolved_slot_paths(old: &ResolvedObject, new: &ResolvedObject) -> Vec<SlotPath> {
-    let mut changed = Vec::new();
+    let mut changed: BTreeSet<SlotPath> = BTreeSet::new();
     for (p, new_slot) in &new.slots {
         match old.slots.get(p) {
-            None => changed.push(p.clone()),
+            None => {
+                changed.insert(p.clone());
+            }
             Some(old_slot) => {
-                if slot_structurally_changed(old_slot, new_slot) {
-                    changed.push(p.clone());
+                if slot_structurally_changed(old_slot, new_slot)
+                    || old.slot_provenance.get(p) != new.slot_provenance.get(p)
+                {
+                    changed.insert(p.clone());
                 }
             }
         }
     }
     for p in old.slots.keys() {
         if !new.slots.contains_key(p) {
-            changed.push(p.clone());
+            changed.insert(p.clone());
         }
     }
-    changed
+    for (p, new_prov) in &new.slot_provenance {
+        if old.slot_provenance.get(p) != Some(new_prov) {
+            changed.insert(p.clone());
+        }
+    }
+    for p in old.slot_provenance.keys() {
+        if !new.slot_provenance.contains_key(p) {
+            changed.insert(p.clone());
+        }
+    }
+    changed.into_iter().collect()
 }
 
 /// Iteratively collect every slot path referenced via `Global`, `DataTy`, or `Ctor` inside `root`
@@ -3225,7 +3239,13 @@ fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotP
             }
             term_refs.clear();
             match slot {
-                ResolvedSlot::DataDecl { params, ctors, .. } => {
+                ResolvedSlot::DataDecl {
+                    params,
+                    ctors,
+                    impl_deps,
+                    ..
+                } => {
+                    term_refs.extend(impl_deps.iter().cloned());
                     for (_, pty) in params {
                         collect_term_slot_refs(pty, &mut term_refs);
                     }
@@ -3235,12 +3255,20 @@ fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotP
                         }
                     }
                 }
-                ResolvedSlot::StructDecl { fields, .. } => {
+                ResolvedSlot::StructDecl {
+                    fields, impl_deps, ..
+                } => {
+                    term_refs.extend(impl_deps.iter().cloned());
                     for (_, fty) in fields {
                         collect_term_slot_refs(fty, &mut term_refs);
                     }
                 }
-                ResolvedSlot::Abstract { contract, .. } => {
+                ResolvedSlot::Abstract {
+                    contract,
+                    impl_deps,
+                    ..
+                } => {
+                    term_refs.extend(impl_deps.iter().cloned());
                     collect_term_slot_refs(contract, &mut term_refs);
                 }
                 ResolvedSlot::Term {
@@ -4229,11 +4257,50 @@ fn compute_mutant_qtt_cone(
             }
         }
     }
-    // Use `slot_transitive_deps` (not just `eval_cone`) so `DataDecl`/`StructDecl`/`Abstract`
-    // dependencies of `delta_reads` enter `qtt_cone` (`R6-S5-01`, `R8-S5-02`).
+    // Expand forward/contract transitive dependencies of:
+    //  1) `delta_reads` (`R6-S5-01`, `R8-S5-02`),
+    //  2) `delta_writes` (contract deps of written `Term`s, plus full deps of written
+    //     `Abstract`/`DataDecl`/`StructDecl`s, `R9-S5-02`), and
+    //  3) any `Abstract`/`DataDecl`/`StructDecl` already in `qtt_cone` (whose hashes are
+    //     syntactic over alias names rather than unfolding transparent `:alias` bodies, `R9-S5-02`).
+    let mut forward_extra: BTreeSet<SlotPath> = BTreeSet::new();
     for rp in delta_reads {
-        qtt_cone.extend(slot_transitive_deps(obj, rp));
+        forward_extra.extend(slot_transitive_deps(obj, rp));
     }
+    for wp in delta_writes {
+        match obj.slots.get(wp) {
+            Some(ResolvedSlot::Term { contract, .. }) => {
+                let mut ct_refs = BTreeSet::new();
+                collect_term_slot_refs(contract, &mut ct_refs);
+                for cref in ct_refs {
+                    if obj.slots.contains_key(&cref) {
+                        forward_extra.extend(slot_transitive_deps(obj, &cref));
+                    }
+                }
+            }
+            Some(
+                ResolvedSlot::Abstract { .. }
+                | ResolvedSlot::DataDecl { .. }
+                | ResolvedSlot::StructDecl { .. },
+            ) => {
+                forward_extra.extend(slot_transitive_deps(obj, wp));
+            }
+            None => {}
+        }
+    }
+    for sp in &qtt_cone {
+        if matches!(
+            obj.slots.get(sp),
+            Some(
+                ResolvedSlot::Abstract { .. }
+                    | ResolvedSlot::DataDecl { .. }
+                    | ResolvedSlot::StructDecl { .. }
+            )
+        ) {
+            forward_extra.extend(slot_transitive_deps(obj, sp));
+        }
+    }
+    qtt_cone.extend(forward_extra);
     qtt_cone
 }
 
@@ -4250,7 +4317,10 @@ fn compute_local_mutant_law_hash(
     ext_parent_states: &[(SpecHash, bool)],
 ) -> GoalHash {
     let mut h = GoalHash::hasher();
-    h.write_str("scoped_mutant_law_v5");
+    h.write_str("scoped_mutant_law_v6");
+
+    // 0. Bind active non-identity `EdgeMap` firewalls/remaps & surviving guards (`R9-S5-01`).
+    h.write_digest(obj.firewall_digest);
 
     // 1. Expectation tag & targets
     match expect {
