@@ -4832,4 +4832,226 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r8_s1_sr_borrow_positivity_dos_clone_hash_and_prim_metering() {
+        // ------------------------------------------------------------------
+        // R8-S1-01: Closed-term Subject Reduction & BorrowTy escape via
+        //           Prop-containing containers + Term::Borrow / Sigma(Zero, ...)
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            // (a) Eq(BorrowTy(BoolTy), Var(0), Var(0)) hidden in RecordVal inside Borrow.obs
+            let t_a = Term::borrow(
+                Term::BoolVal(true),
+                Term::RecordVal(vec![(
+                    "p".into(),
+                    Term::eq(Term::borrow_ty(Term::BoolTy), Term::Var(0), Term::Var(0)),
+                )]),
+                Term::proj(Term::Var(0), "p"),
+            );
+            assert!(
+                infer_closed(&env, &t_a).is_err(),
+                "R8-S1-01a: Eq(BorrowTy(BoolTy), Var(0), Var(0)) in RecordVal inside Borrow must be rejected"
+            );
+
+            // (b) Direct BorrowTy(Eq(BoolTy, true, true)) smuggled via RecordVal out of Borrow
+            let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            let t_b = Term::borrow(
+                Term::UnitVal,
+                Term::RecordVal(vec![("p".into(), Term::borrow_ty(eq_tt.clone()))]),
+                Term::proj(Term::Var(0), "p"),
+            );
+            assert!(
+                infer_closed(&env, &t_b).is_err(),
+                "R8-S1-01b: BorrowTy(eq_tt) smuggled via RecordVal out of Borrow must be rejected"
+            );
+
+            // (c) BorrowTy inside Sigma(Zero, ...) passing check_type_level_term
+            let sig_prop = Term::sigma(Usage::Zero, Term::borrow_ty(eq_tt.clone()), eq_tt);
+            let t_c = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    Term::pi(Usage::Zero, Term::Type(0), Term::Prop),
+                    Term::UnitVal,
+                ),
+                Term::lam(Usage::Zero, Term::Type(0), sig_prop),
+            );
+            assert!(
+                infer_closed(&env, &t_c).is_err(),
+                "R8-S1-01c: BorrowTy inside Sigma(Zero, ...) must be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S1-02: Exponential CPU hang in `register_inductive` & `is_flat_type`
+        //           MUST hit `MAX_INFER_STEPS` rapidly instead of running >10^9 whnf calls!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.insert_opaque("b", Term::BoolTy);
+            env.insert_transparent("N30", Term::u64_ty(), Term::u64_val(1));
+            for i in (0..30).rev() {
+                let next = Term::Global(format!("N{}", i + 1));
+                env.insert_transparent(
+                    format!("N{i}"),
+                    Term::u64_ty(),
+                    Term::If {
+                        cond: Term::Global("b".into()).into(),
+                        then_br: next.clone().into(),
+                        else_br: next.into(),
+                    },
+                );
+            }
+            let t0 = std::time::Instant::now();
+            let res = env.register_inductive(
+                "Boom",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::array_ty(Term::Global("N0".into()), Term::UnitTy),
+                    )],
+                }],
+            );
+            assert!(
+                res.is_err(),
+                "R8-S1-02a: exponential DAG in register_inductive must fail cleanly via shared step cap, got {res:?}"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 2_000,
+                "R8-S1-02a: register_inductive must not hang exponentially, took {:?}",
+                t0.elapsed()
+            );
+
+            let mut fenv = Env::new();
+            fenv.insert_transparent("G31", Term::Type(0), Term::UnitTy);
+            for i in (0..31).rev() {
+                let next = Term::Global(format!("G{}", i + 1));
+                fenv.insert_transparent(
+                    format!("G{i}"),
+                    Term::Type(0),
+                    Term::sigma(Usage::Many, next.clone(), next),
+                );
+            }
+            let t1 = std::time::Instant::now();
+            let flat = is_flat_type(&fenv, &Term::Global("G0".into()));
+            assert!(
+                !flat,
+                "R8-S1-02b: exponential DAG in is_flat_type must bail out as false under shared step cap"
+            );
+            assert!(
+                t1.elapsed().as_millis() < 2_000,
+                "R8-S1-02b: is_flat_type must not hang exponentially, took {:?}",
+                t1.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S1-03: 25,000-deep non-`Let` AST (`Term::Force`) MUST NOT stack-overflow
+        //           in `Term::clone`, `Term::term_hash`, `whnf`, or `def_eq_with_locals`!
+        // ------------------------------------------------------------------
+        {
+            let mut f = Term::UnitVal;
+            for _ in 0..25_000 {
+                f = Term::force(f);
+            }
+            let f_clone = f.clone();
+            assert_eq!(f.term_hash(), f_clone.term_hash());
+            let wrapped_if = Term::If {
+                cond: Term::BoolVal(true).into(),
+                then_br: f.clone().into(),
+                else_br: Term::UnitVal.into(),
+            };
+            let _ = whnf(&Env::new(), &wrapped_if, 4096);
+            let app_a = Term::app(Term::Global("x".into()), f);
+            let app_b = Term::app(Term::Global("y".into()), f_clone);
+            let _ = def_eq_with_locals(&Env::new(), &[], &app_a, &app_b);
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S1-04: `Term::Match` on `:linear` inductive holding existential `Type(0)`
+        //           MUST NOT break Subject Reduction by smuggling `Uniq` into `RecordVal`!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "Uniq",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkUniq".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "LinBox",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBox".into(),
+                    fields: vec![(Usage::Zero, Term::Type(0))],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let uniq_ty = Term::DataTy {
+                name: "Uniq".into(),
+                args: vec![],
+            };
+            let term = Term::Match {
+                scrutinee: Box::new(Term::Ctor {
+                    data_name: "LinBox".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![uniq_ty],
+                }),
+                ret_ty: Box::new(Term::RecordTy(vec![("t".into(), Term::Type(0))])),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::RecordVal(vec![("t".into(), Term::Var(0))]),
+                }],
+            };
+            assert!(
+                infer_closed(&env, &term).is_err(),
+                "R8-S1-04: existential Type(0) Ctor field must not smuggle Uniq out of Match into RecordVal"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S1-05: Unmetered heap-churn DoS via `whnf_cow` `BytesSlice`/`BytesPushLe`
+        //           & `into_owned()` MUST hit `ReductionFuelExhausted` rapidly!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.insert_transparent("big", Term::BytesTy, Term::BytesVal(vec![0u8; 1_048_576]));
+            let mut chain = Term::UnitVal;
+            for _ in 0..500 {
+                let slice_call = Term::prim(
+                    PrimOp::BytesSlice,
+                    vec![
+                        Term::Global("big".into()),
+                        Term::u64_val(0),
+                        Term::u64_val(1_048_576),
+                    ],
+                );
+                let eq_ty = Term::eq(Term::BytesTy, slice_call, Term::Global("big".into()));
+                let pf = Term::refl(Term::BytesTy, Term::Global("big".into()));
+                chain = Term::let_in(Usage::Zero, eq_ty, pf, chain);
+            }
+            let t0 = std::time::Instant::now();
+            let res = infer_closed(&env, &chain);
+            assert!(
+                matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                "R8-S1-05: repeated 1 MiB BytesSlice in whnf_cow must exhaust INFER_STEPS, got {res:?}"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 2_000,
+                "R8-S1-05: BytesSlice heap-churn DoS must abort rapidly, took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }
