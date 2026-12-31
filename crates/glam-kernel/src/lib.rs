@@ -5285,4 +5285,285 @@ mod tests {
                 .expect("R9-S1-05: formatting KernelError on 7,000-deep Let chain must not overflow 2 MiB stack");
         }
     }
+
+    #[test]
+    fn audit_r10_s1_sr_borrow_sigma_metering_and_defeq_depth() {
+        // ------------------------------------------------------------------
+        // R10-S1-01 (HIGH): Closed-term Subject Reduction parity between
+        // `check_type_level_term` and `TypeWalk::type_has` for `Pi` (`is_prop`),
+        // `Eq`/`IsFlat` (with `bor = true`), and `Sigma(Zero, ...)`.
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let prop_pi = Term::pi(Usage::Many, Term::Prop, Term::Var(0));
+            let fn_ty = Term::arrow(Usage::Many, Term::UnitTy, Term::UnitTy);
+            let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+
+            for (name, ty_expr) in [
+                ("Pi(Prop->Var0)", prop_pi.clone()),
+                ("IsFlat(Unit->Unit)", Term::is_flat(fn_ty.clone())),
+                (
+                    "Eq(Type0, Unit->Unit, Unit->Unit)",
+                    Term::eq(Term::Type(0), fn_ty.clone(), fn_ty),
+                ),
+                (
+                    "Sigma(Zero, prop_pi, eq_tt)",
+                    Term::sigma(Usage::Zero, prop_pi, eq_tt),
+                ),
+            ] {
+                let t = Term::let_in(
+                    Usage::Zero,
+                    Term::Prop,
+                    ty_expr,
+                    Term::RecordTy(vec![("p".into(), Term::Var(0))]),
+                );
+                let ty1 = infer_closed(&env, &t)
+                    .unwrap_or_else(|e| panic!("R10-S1-01 ({name}): pre-whnf infer failed: {e}"));
+                let red = whnf(&env, &t, 4096).expect("whnf");
+                let ty2 = infer_closed(&env, &red).unwrap_or_else(|e| {
+                    panic!("R10-S1-01 ({name}): post-whnf Subject Reduction failed: {e}")
+                });
+                assert_eq!(ty1, ty2);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S1-02 (HIGH): `Term::Borrow` in `check_type_level_term` (must NOT
+        // skip `obs`/`cont`) and `TypeWalk::type_props` (benign `Borrow` preserves SR).
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            // (a) Borrow hiding `Unit -> Unit` in `cont` must be rejected BEFORE `whnf`:
+            let t_fn = Term::borrow(
+                Term::UnitVal,
+                Term::UnitVal,
+                Term::arrow(Usage::Many, Term::UnitTy, Term::UnitTy),
+            );
+            let bad = Term::let_in(
+                Usage::Zero,
+                Term::Type(0),
+                t_fn,
+                Term::RecordTy(vec![("f".into(), Term::Var(0))]),
+            );
+            assert!(
+                infer_closed(&env, &bad).is_err(),
+                "R10-S1-02a: Borrow((), (), Unit -> Unit) MUST be rejected pre-whnf"
+            );
+
+            // (b) Benign `Borrow((), (), UnitTy)` must satisfy Subject Reduction:
+            let t_unit = Term::borrow(Term::UnitVal, Term::UnitVal, Term::UnitTy);
+            let good = Term::let_in(
+                Usage::Zero,
+                Term::Type(0),
+                t_unit,
+                Term::lam(Usage::Many, Term::Var(0), Term::Var(0)),
+            );
+            assert!(
+                infer_closed(&env, &good).is_ok(),
+                "R10-S1-02b: pre-whnf benign Borrow type must check"
+            );
+            let red = whnf(&env, &good, 4096).expect("whnf");
+            assert!(
+                infer_closed(&env, &red).is_ok(),
+                "R10-S1-02b: post-whnf benign Borrow type must satisfy Subject Reduction"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S1-03 (HIGH): `sigma_snd_usage` must NOT grant `Usage::Many`
+        // for unknown `Term::Var(_)` `snd_ty` (prevents SR failure on `Type(0)` / `Cursor`).
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let t = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    Term::Type(1),
+                    Term::lam(
+                        Usage::Many,
+                        Term::sigma(Usage::Many, Term::UnitTy, Term::Var(1)),
+                        Term::let_pair(Term::Var(0), Term::UnitVal),
+                    ),
+                ),
+                Term::Type(0),
+            );
+            assert!(
+                infer_closed(&env, &t).is_err(),
+                "R10-S1-03: dropping unknown Var(_) snd_ty in LetPair must be rejected pre-whnf (matches post-whnf)"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S1-04 (HIGH): Metering in `TypeWalk::with_visit` & `abelian_eq`
+        // must abort multi-GiB heap-churn DoS rapidly with `ReductionFuelExhausted`!
+        // ------------------------------------------------------------------
+        {
+            // (a) `TypeWalk::with_visit` 4 MiB `DataTy` arg across 20,000 `RecordTy` fields:
+            let mut env = Env::new();
+            env.register_inductive(
+                "BoxB",
+                vec![(Usage::Zero, Term::BytesTy)],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
+            let payload = vec![0u8; 4_194_304];
+            env.insert_transparent(
+                "big_ty",
+                Term::Type(0),
+                Term::DataTy {
+                    name: "BoxB".into(),
+                    args: vec![Term::BytesVal(payload.clone())],
+                },
+            );
+            let fields: Vec<(String, Term)> = (0..2_000)
+                .map(|i| (format!("f{i}"), Term::Global("big_ty".into())))
+                .collect();
+            let t0 = std::time::Instant::now();
+            let res_a = infer_closed(&env, &Term::RecordTy(fields));
+            assert!(
+                matches!(res_a, Err(KernelError::ReductionFuelExhausted)),
+                "R10-S1-04a: TypeWalk::with_visit must meter large DataTy args, got {res_a:?}"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R10-S1-04a: took {:?}",
+                t0.elapsed()
+            );
+
+            // (b) `abelian_eq` cloning 4 MiB neutral `Term::Borrow` across 2,000 `Let` bindings:
+            let mut env2 = Env::new();
+            env2.insert_opaque("P", Term::Prop);
+            env2.insert_opaque("x", Term::u64_ty());
+            env2.insert_opaque(
+                "mk_p",
+                Term::arrow(Usage::Many, Term::u64_ty(), Term::Global("P".into())),
+            );
+            env2.insert_transparent(
+                "big_bor",
+                Term::u64_ty(),
+                Term::borrow(Term::BytesVal(payload), Term::u64_val(0), Term::Var(0)),
+            );
+            let p1 = Term::app(Term::Global("mk_p".into()), Term::Global("big_bor".into()));
+            let p2 = Term::app(
+                Term::Global("mk_p".into()),
+                Term::prim(
+                    PrimOp::IntAddWrap(IntKind::U64),
+                    vec![Term::Global("x".into()), Term::u64_val(1)],
+                ),
+            );
+            let eq_ty = Term::eq(Term::Global("P".into()), p1.clone(), p2);
+            let pf = Term::refl(Term::Global("P".into()), p1);
+            let mut chain = Term::UnitVal;
+            for _ in 0..2_000 {
+                chain = Term::let_in(Usage::Zero, eq_ty.clone(), pf.clone(), chain);
+            }
+            let t1 = std::time::Instant::now();
+            let res_b = infer_closed(&env2, &chain);
+            assert!(
+                matches!(res_b, Err(KernelError::ReductionFuelExhausted)),
+                "R10-S1-04b: abelian_eq must meter large neutral Borrow clones, got {res_b:?}"
+            );
+            assert!(
+                t1.elapsed().as_millis() < 1_000,
+                "R10-S1-04b: took {:?}",
+                t1.elapsed()
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R10-S1-05 (HIGH): `def_eq_inner` -> `try_infer_zero` -> `def_eq`
+        // `MAX_WHNF_DEPTH` reset amplification MUST NOT overflow a 2 MiB debug stack!
+        // ------------------------------------------------------------------
+        {
+            let h = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(|| {
+                    let mut env = Env::new();
+                    env.insert_opaque("P", Term::Prop);
+                    env.insert_opaque("p1", Term::Global("P".into()));
+                    env.insert_opaque("p2", Term::Global("P".into()));
+                    env.insert_opaque(
+                        "F",
+                        Term::arrow(Usage::Many, Term::Global("P".into()), Term::Type(0)),
+                    );
+                    for j in (0..=25).rev() {
+                        if j == 25 {
+                            env.insert_transparent(
+                                "A_25_0",
+                                Term::Type(0),
+                                Term::app(
+                                    Term::Global("F".into()),
+                                    Term::Global("p1".into()),
+                                ),
+                            );
+                            env.insert_transparent(
+                                "B_25_0",
+                                Term::Type(0),
+                                Term::app(
+                                    Term::Global("F".into()),
+                                    Term::Global("p2".into()),
+                                ),
+                            );
+                        } else {
+                            let next_a = Term::Global(format!("A_{}_85", j + 1));
+                            let next_b = Term::Global(format!("B_{}_85", j + 1));
+                            let term_a_j = Term::borrow(
+                                Term::app(
+                                    Term::lam(
+                                        Usage::Zero,
+                                        Term::eq(Term::Type(0), next_a.clone(), next_b),
+                                        Term::UnitVal,
+                                    ),
+                                    Term::refl(Term::Type(0), next_a),
+                                ),
+                                Term::UnitVal,
+                                Term::Global("p1".into()),
+                            );
+                            env.insert_transparent(
+                                format!("A_{j}_0"),
+                                Term::Type(0),
+                                Term::app(Term::Global("F".into()), term_a_j),
+                            );
+                            env.insert_transparent(
+                                format!("B_{j}_0"),
+                                Term::Type(0),
+                                Term::app(
+                                    Term::Global("F".into()),
+                                    Term::Global("p2".into()),
+                                ),
+                            );
+                        }
+                        for k in 1..=85 {
+                            env.insert_transparent(
+                                format!("A_{j}_{k}"),
+                                Term::Type(0),
+                                Term::lazy_ty(Term::Global(format!("A_{j}_{}", k - 1))),
+                            );
+                            env.insert_transparent(
+                                format!("B_{j}_{k}"),
+                                Term::Type(0),
+                                Term::lazy_ty(Term::Global(format!("B_{j}_{}", k - 1))),
+                            );
+                        }
+                    }
+                    let res = def_eq_with_locals(
+                        &env,
+                        &[],
+                        &Term::Global("A_0_85".into()),
+                        &Term::Global("B_0_85".into()),
+                    );
+                    assert!(
+                        matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                        "R10-S1-05: def_eq_inner amplification must fail closed via DepthGuard, got {res:?}"
+                    );
+                })
+                .unwrap();
+            h.join().expect(
+                "R10-S1-05: def_eq_inner depth amplification must not overflow 2 MiB stack",
+            );
+        }
+    }
 }
