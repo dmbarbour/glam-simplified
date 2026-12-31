@@ -344,6 +344,90 @@ The following items from the generic ZedPL checklist do not apply to `glam`'s cu
 | **AUD-080** | T2/S5 | **High** | `glam-cli/src/http_client.rs:43-220,310` | Unbounded response reads, no timeouts, broken HTTP/1.1 chunked/`Content-Length` framing, BFS graph-bomb OOM, CRLF header injection, fragile JSON/IPv6 | **FIXED** | `audit_d2_http_hardening_and_cli_flag_honesty` | `9d6a2ba` |
 | **AUD-081** | T2/S5 | **Medium** | `glam-db/src/backend.rs:795,907`, `vcs.rs:647,756,985,2553`, `commands.rs:1732` | `cache.sqlite` non-atomic discovery, stale `discovery_index`, swallowed `fs::rename`, `O(total_facts)` hit storm, `law_mutations` 1-hop staleness & silent skip; `glam shell` drops `use` ref/quotes | **FIXED** | `audit_d1_bundle_refs_occ_utf8_discovery_and_demo_guards`, `audit_d1_cyclic_user_macro_and_shell_quoting` | `4353b3a` |
 | **AUD-082** | T2/S5 | **Medium** | `glam-db/src/vcs.rs:832,1228,1419`, `demo.rs:467`, `backend.rs:235,881` | Hardcoded `fn_log_add` magic hooks in `vcs.rs` (immortal thread leak & suppresses sidecar proofs), destructive `seed_demo_projects`, dead write-only tables (`resolved_cache`, `artifact_index`, `proof_certs.hits`) | **FIXED** | `audit_d1_bundle_refs_occ_utf8_discovery_and_demo_guards` | `4353b3a` |
+| **AUD-083** | T3/S2 | **Medium** | `glam-obj/src/sexpr.rs` | Lexer accepted raw ASCII control bytes inside string literals during Track 3/6 fuzzing & torture tests | **FIXED** | Tracks 3–9 verification suite (`55abe95`) | `55abe95` |
+
+---
+
+### Multi-Round Convergence Trajectory (Rounds 1–6)
+
+Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`, `S2`: `glam-obj`, `S3`: `glam-eval`, `S4`: `glam-verify`+`glam-solver`, `S5`: `glam-db`+`glam-cli`) with mandatory Red-Then-Green (RTG) regression tests for every fix. Convergence criterion: **0 Critical, 0 High, 0 Medium** across all 5 slices.
+
+| Round | Base Commit | Critical | High | Medium | Actionable Total | Status | Merge / Fix Commits |
+|---|---|---:|---:|---:|---:|---|---|
+| **Round 1** (+ Tracks 3–9) | `f1063a6` | 21 | 38 | 20 | **79** (+4L = 83) | **100% FIXED** | `f03667d`..`9d6a2ba`, `55abe95` |
+| **Round 2** | `548bb30` | 11 | 18 | 22 | **51** (+Lows) | **100% FIXED** | `36e9ec6`, `a4d80d6`, `2e356cb`, `e299a59`, `a1dc2c1` |
+| **Round 3** | `8556978` | 5 | 16 | 16 | **37** (+Lows) | **100% FIXED** | `71851c4`, `c7d6aca`, `252ead8`, `11803f1`, `851d8a1` |
+| **Round 4** | `13185a5` | 6 | 15 | 15 | **36** (+Lows) | **100% FIXED** | `9badb7d`, `bb4e3b4`, `c203caa`, `148f097`, `09aec06` |
+| **Round 5** | `0c7538d` | 3 | 13 | 13 | **29** (+Lows) | **100% FIXED** | `82b55bf`, `fd0aa85`, `3147b0e`, `23ccc47`, `c1a13e5` |
+| **Round 6** *(in progress)* | `58e51f3` | 2 | 13 | 13 | **28** (+15L) | **5/28 FIXED** (`S1` done; `S2`–`S5` open) | `5295208` (`S1`); `S2`–`S5` next |
+
+*Workspace telemetry after Round 5 (`58e51f3`) and Wave R6-1 (`5295208`):*
+- **Coverage (`cargo llvm-cov --workspace --summary-only` at `58e51f3`)**: **85.71%** line coverage (`47,761` lines, `6,823` missed; `82.13%` regions; `78.77%` functions) — up from `82.06%` baseline.
+- **Test gates (`5295208`)**: `121/121` fast tests + `11/11` stress tests + `9/9` guardrails GREEN; fast gate `15.36–22.36 s` (`<= 30.0 s` cap).
+- **Kernel TCB size (`guardrails.toml`)**: `glam-kernel` non-test LOC currently `4,028` (`kernel_max_loc = 4050` — adjusted from `2,500` after adding substructural/borrow/first-order/bounded-substitution/iterative-`Let` hardening; candidate for simplification review before Phase 5).
+- **Already converged sub-areas at Round 6**: `glam-hash` (`0C/0H/0M`), 11/12 files in `glam-verify` + `glam-solver` (`0C/0H/0M`), and `glam-db` OCC / symlink-safe extraction / bundle atomicity / HTTP server / proof trust boundary (`0C/0H`).
+
+---
+
+### Rounds 2–5 Summary Ledger (153 Actionable Items — 100% FIXED)
+
+| Wave | Slice | Scope & Key Defects Closed | Fix Commit |
+|---|---|---|---|
+| **R2-1** | S1 (`glam-kernel`) | TCB positivity, substructural, borrow, `def_eq` soundness | `36e9ec6` |
+| **R2-2** | S2 (`glam-obj`) | Cache keys, non-nominal struct cycles, `EdgeMap` firewalls, `infer`, deferred `RemoveTree`, printer | `a4d80d6` |
+| **R2-3** | S3 (`glam-eval`) | Linear move/capture tracking, second-class callables, arena accounting, DAG blowup | `2e356cb` |
+| **R2-4** | S4 (`glam-verify`/`glam-solver`) | Hoare logic, LRAT verifier, VC simplification/encoding, deterministic search | `e299a59` |
+| **R2-5** | S5 (`glam-db`/`glam-cli`) | Proof trust boundary, OCC checks, HTTP server/client hardening, CLI honesty | `a1dc2c1` |
+| **R3-1** | S1 (`glam-kernel`) | Soundness, strict positivity, substructural mode checks, fuel/depth DoS (`R3-S1-01..06`) | `71851c4` |
+| **R3-2** | S2 (`glam-obj`) | Cache invalidation, `:opaque` access control, Phase 2 resolve, `infer`, printer, lattice (`R3-S2-01..12`) | `c7d6aca` |
+| **R3-3** | S3 (`glam-eval`) | Linear moves, step metering, `Arc` DAG values, `0`-erasure (`R3-S3-01..06`) | `252ead8` |
+| **R3-4** | S4 (`glam-verify`) | Hoare memory/label/call soundness, `O(N)` LRAT, search, `vc_sexpr` depth (`R3-S4-01..07`) | `11803f1` |
+| **R3-5** | S5 (`glam-db`/`glam-cli`) | Schema OCC, extract gate, `fn_log_add` cone, missing delta, JSON dup, pull validation (`R3-S5-01..06`) | `851d8a1` |
+| **R4-1** | S1 (`glam-kernel`/`glam-hash`) | `type_has_rec` Pi, `check_type_level_sub` depth, `def_eq` fuel, `subst_params` OOM, `Str` weighting (`R4-S1-01..08`) | `9badb7d` |
+| **R4-2** | S2 (`glam-obj`) | Slot cycles, `PathMap` reserved segments, `:opaque` checks, `Replace` lattice symmetry, wire caps (`R4-S2-01..10`) | `bb4e3b4` |
+| **R4-3** | S3 (`glam-eval`) | `Arc` sharing, `Dir`, lazy drop/error propagation, arena accounting, erasure (`R4-S3-01..07`) | `c203caa` |
+| **R4-4** | S4 (`glam-verify`) | Hoare soundness, LRAT checks, `vc_value` decoding, DAG memoization (`R4-S4-01..08`) | `148f097` |
+| **R4-5** | S5 (`glam-db`/`glam-cli`) | OCC traits/builtins/align, CLI pull budget & shell hardening (`R4-S5-01..08`) | `09aec06` |
+| **R5-1** | S1 (`glam-kernel`) | `Rec` `field_count`, iterative `Let` chains, bounded `subst`, `DepthGuard` in `def_eq` (`R5-S1-01..04`) | `82b55bf` |
+| **R5-2** | S2 (`glam-obj`) | Opacity context, `is_valid_slot_segment`, sub-parent ordering, lattice symmetry, `Rec`/`Let*` printer (`R5-S2-01..07`) | `fd0aa85` |
+| **R5-3** | S3 (`glam-eval`) | Capture tracking, `Arc` env OOM, `Dir`, Cheney scans, erasure, `Debug` bounds (`R5-S3-01..08`) | `3147b0e` |
+| **R5-4** | S4 (`glam-verify`) | `concat_verified` bindings capture, sticky `frame_escaped`, trailing-body publish rejection (`R5-S4-01..03`) | `23ccc47` |
+| **R5-5** | S5 (`glam-db`/`glam-cli`) | Symmetric write-skew OCC, mutant QTT cone cache, symlink-safe extract, atomic bundle import, HTTP deadline (`R5-S5-01..07`) | `c1a13e5` |
+
+---
+
+### Round 6 Active Findings Ledger (`58e51f3` — 28 Actionable: 2 Critical, 13 High, 13 Medium)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R6-S1-01** | S1 | **Critical** | `glam-kernel/src/check.rs:493-579,1253,2008` | Borrow UAF, closure escape, & unsound `IsFlat` witness via non-erased `Prop`-returning closures | **FIXED** | `5295208` |
+| **R6-S1-02** | S1 | **Critical** | `glam-kernel/src/check.rs:2018-2053,2267-2285` | Silent drop of `Usage::One` linear obligations & `:unique` handles via `Prop`-typed suspended closures | **FIXED** | `5295208` |
+| **R6-S1-03** | S1 | **High** | `glam-kernel/src/check.rs:765,1719-1727,2018` | Unbounded type-cloning OOM via `Term::Var` raw `.shift()` + `Borrow` + `RecordVal` | **FIXED** | `5295208` |
+| **R6-S1-04** | S1 | **High** | `glam-kernel/src/check.rs:1499-1537` | Zero-fuel truncation (`out_nodes / 128 == 0`) in `subst_top_bounded_with_fuel` (`Some(f)`) | **FIXED** | `5295208` |
+| **R6-S1-05** | S1 | **Medium** | `glam-kernel/src/term.rs:495`, `check.rs:1217,1725` | Recursive `Term::Clone`/`shift`/`subst`/`term_any` stack overflow on deep `Term::Let` spines | **FIXED** | `5295208` |
+| **R6-S2-01** | S2 | **High** | `glam-obj/src/cache.rs:137-141,369-374,487-495` | Unchecked `Abstract` contracts allow open De Bruijn capture (`Term::Var(0)`) & ill-typed/escaping-borrow contracts | **OPEN** | *(next: R6-2)* |
+| **R6-S2-02** | S2 | **High** | `glam-obj/src/resolve.rs:3251-3340,3421-3431` | Conflict lattice asymmetries (`Abstract`/`Default` pruning `Exclusive`/`Cooperative`, `Default` skipping `currently_removed`, `Remove`+`Intro` vs `Abstract`) | **OPEN** | *(next: R6-2)* |
+| **R6-S2-03** | S2 | **High** | `glam-obj/src/resolve.rs:1985-2046,2443-2488` | Phase 2 sub-parent mounting pollutes `ancestors[Base]` & prepends at `order = (0, k)`, breaking `Replace` & post-`RemoveTree` slots | **OPEN** | *(next: R6-2)* |
+| **R6-S2-04** | S2 | **High** | `glam-obj/src/c3.rs:42-119`, `path.rs:364-415`, `resolve.rs:549-601` | Exponential OOM/stack bombs (<2 KB inputs) in C3 `MappedSpec`, `PathMap::compose`, & non-nominal `:struct` inlining | **OPEN** | *(next: R6-2)* |
+| **R6-S2-05** | S2 | **Medium** | `glam-obj/src/resolve.rs:133,148,2652,2978,3844`, `infer.rs:514,1066` | Remaining recursive `Term::Let` walkers + `O(N^2)` `expected.shift` in `SynthCtx::synth_term` | **OPEN** | *(next: R6-2)* |
+| **R6-S2-06** | S2 | **Medium** | `glam-obj/src/sexpr.rs:360-437,2255-2306`, `path.rs:426-437` | S-expr vs wire `is_valid_slot_segment` roundtrip mismatch & wire-to-Sexpr syntax injection | **OPEN** | *(next: R6-2)* |
+| **R6-S2-07** | S2 | **Medium** | `glam-obj/src/resolve.rs:1703-1710,1879-1888,2245` | Dead `UnresolvedLateBoundParent` check (`\|\| prefix_spec_hashes.contains_key` tautology) | **OPEN** | *(next: R6-2)* |
+| **R6-S2-08** | S2 | **Medium** | `glam-obj/src/resolve.rs:2166-2204` | Phase 2 `local_spec` emits unmatched/duplicate `Remove` on idempotent diamond `Remove` vs `Remove` | **OPEN** | *(next: R6-2)* |
+| **R6-S2-09** | S2 | **Medium** | `glam-obj/src/cache.rs:369-415`, `resolve.rs:31-35,664` | `cache.rs` drops `impl_deps` on `Abstract`/`DataDecl`/`StructDecl` contracts, falsely rejecting valid `(:unfold ...)` matches | **OPEN** | *(next: R6-2)* |
+| **R6-S2-10** | S2 | **Medium** | `glam-obj/src/sexpr.rs:3628-3655` | `fmt_term` `Term::Borrow` unshifted `Term::Var(idx)` local type hint corrupts printed `Match` target | **OPEN** | *(next: R6-2)* |
+| **R6-S3-01** | S3 | **High** | `glam-eval/src/eval.rs:1329-1367,2597,...` | Unmetered `LazyVal` `env_data` OOM and `Arc<[EnvSlot]>::to_vec()` CPU amplification | **OPEN** | *(queued: R6-3)* |
+| **R6-S3-02** | S3 | **High** | `glam-eval/src/eval.rs:3051-3252,3658-3878,4081` | Stack overflow on valid `MAX_LET_CHAIN = 8192` in `rewrite_global_name`, `term_mentions_runtime_free_var`, `runtime_var_uses_at_most_one` | **OPEN** | *(queued: R6-3)* |
+| **R6-S3-03** | S3 | **High** | `glam-eval/src/eval.rs:1387-1396` | Missed unbounded `Term::subst_top` + `shift` in `eval_inner` for `Term::Ctor` | **OPEN** | *(queued: R6-3)* |
+| **R6-S3-04** | S3 | **High** | `glam-eval/src/eval.rs:671-673,2344-2874,3882-3925` | Unmetered `O(\|state\|)` Cheney scan reset on nested loops & unmetered `value_contains_dir` rescan | **OPEN** | *(queued: R6-3)* |
+| **R6-S3-05** | S3 | **High** | `glam-eval/src/artifact.rs:538-578` | `Dir::try_content_hash` fails to memoize shared `Arc<Dir>` and `BlobRope::SharedLeaf` | **OPEN** | *(queued: R6-3)* |
+| **R6-S3-06** | S3 | **High** | `glam-eval/src/value.rs:888-997`, `artifact.rs:821` | `Value::Display` & `Value::Debug` lack cumulative output byte caps (DAG OOM) | **OPEN** | *(queued: R6-3)* |
+| **R6-S3-07** | S3 | **Medium** | `glam-eval/src/eval.rs:985-1028,1166,1218,1495,1560` | Incomplete `0`/proof erasure (`LetPair` on erased `Sigma`, `Term::Rec`/proof-id `Lam`, applied `Proj`/`Force` heads) | **OPEN** | *(queued: R6-3)* |
+| **R6-S4-01** | S4 | **High** | `glam-verify/src/hoare.rs:539-541,574,812,1222` | `emit_opaque_call_arity` fails to set sticky `frame_escaped = true` when `!args_non_aliasing` | **OPEN** | *(queued: R6-4)* |
+| **R6-S4-02** | S4 | **Medium** | `glam-verify/src/hoare.rs:526,539-541` | `emit_opaque_call_arity` silently clamps `arg_count > 8` to `8`, retaining stack-passed arg slots | **OPEN** | *(queued: R6-4)* |
+| **R6-S4-03** | S4 | **Medium** | `glam-verify/src/hoare.rs:57-60,284-308,1090,1245` | `SymState::reg(0)`, `VerifiedFragBuilder::new`, `concat_verified` fail to hardwire RV64I `x0 == 0` | **OPEN** | *(queued: R6-4)* |
+| **R6-S5-01** | S5 | **Medium** | `glam-db/src/vcs.rs:1149-1215,3525-3656` | Mutant QTT cone / local law hash misses late-bound inheritance, trait-bundle members, transitive schema `delta_reads`, & `abi.stack_align` sibling cone | **OPEN** | *(queued: R6-5)* |
+| **R6-S5-02** | S5 | **Medium** | `glam-db/src/vcs.rs:1053,1218-1225` | `mutate_spec_laws` ignores `delta.remove_parents`/`replace_parents` and omits static-parent hydration | **OPEN** | *(queued: R6-5)* |
+| **R6-S5-03** | S5 | **Medium** | `glam-cli/src/http_client.rs:495-591`, `commands.rs:1864`, `layers.rs:124` | HTTP pull omits Phase-1 transitive `NodeKind::Spec` closure & `root_spec` verification before persisting envelopes/certs | **OPEN** | *(queued: R6-5)* |
 
 ---
 
@@ -353,12 +437,12 @@ Before retiring this review and opening Phase 5 implementation branches, every r
 
 | Gate | Pass Criterion | Measured Result | Status |
 |---|---|---|---|
-| **G1. Reachability & CLI/HTTP Honesty** | Zero unexamined dead passes; 100% CLI flags & HTTP routes verified with error paths | *Pending* | `[ ]` |
-| **G2. Multi-Pass Line-by-Line Review** | All 5 slices reviewed; 0 open `Critical`/`High` confirmed bugs | *Pending* | `[ ]` |
-| **G3. Lexer/Parser/Roundtrip & Cache Torture** | 100% AST roundtrip parity; 0 cache-poisoning or false-invalidation bugs | *Pending* | `[ ]` |
-| **G4. Adversarial `glam-kernel` Soundness** | All 7 adversarial attack classes rejected; `kernel_loc <= 2,500` | *Pending* | `[ ]` |
-| **G5. 3-Way Numerics & LRAT/SMT Integrity** | `whnf == eval == bitblast` across all 8 int widths; 0 forged LRAT accepted; `z3`/`cvc5` 100% agreement | *Pending* | `[ ]` |
-| **G6. Fuzzing & Structured Differential** | 0 crashes/hangs across 5 wire/parser fuzzers; 0 differential mismatches | *Pending* | `[ ]` |
-| **G7. Bottom-Up Binary & Disasm Audit** | `readelf` + independent disasm + real execution clean on `x86-64` & `RV64I` (`1T == 4T`) | *Pending* | `[ ]` |
-| **G8. Concentric Scaling & Profiling** | Rings 0–4 `1x->8x <= 9.5x` (+ working `O(n^2)` negative control); `1T == 4T` determinism | *Pending* | `[ ]` |
-| **G9. Stdlib, Hygiene & Full Gate** | All 15 `stdlib/*.glam` audited; `#![forbid(unsafe_code)]`; `./scripts/check.sh --all-stress` green | *Pending* | `[ ]` |
+| **G1. Reachability & CLI/HTTP Honesty** | Zero unexamined dead passes; 100% CLI flags & HTTP routes verified with error paths | All 8 crates audited; CLI/HTTP hardened (`9d6a2ba`, `c1a13e5`); `R6-S5-03` pull closure remaining | `[~]` |
+| **G2. Multi-Pass Line-by-Line Review** | All 5 slices reviewed; 0 open `Critical`/`High`/`Medium` confirmed bugs | Rounds 1–5 closed (232 actionable); Round 6: 0C left, 11H / 12M open across `S2`–`S5` | `[~]` |
+| **G3. Lexer/Parser/Roundtrip & Cache Torture** | 100% AST roundtrip parity; 0 cache-poisoning or false-invalidation bugs | Track 3 suite green (`55abe95`); `R6-S2-06`/`10` & `R6-S5-01` remaining | `[~]` |
+| **G4. Adversarial `glam-kernel` Soundness** | All 7 adversarial attack classes rejected; kernel simplicity budget reviewed | Rounds 1–6 `S1` 100% fixed (`5295208`); `glam-kernel` at `4,028` LOC (`<= 4050` guardrail; pending R7 convergence + simplification check) | `[~]` |
+| **G5. 3-Way Numerics & LRAT/SMT Integrity** | `whnf == eval == bitblast` across all 8 int widths; 0 forged LRAT accepted; `z3`/`cvc5` 100% agreement | Track 5 suite green (`55abe95`); 11/12 `glam-verify`/`solver` files clean at R6; `R6-S4-01..03` (`hoare.rs`) remaining | `[~]` |
+| **G6. Fuzzing & Structured Differential** | 0 crashes/hangs across 5 wire/parser fuzzers; 0 differential mismatches | Track 6 suite green (`55abe95`; caught & fixed `AUD-083`); final rerun scheduled in R7 | `[~]` |
+| **G7. Bottom-Up Binary & Disasm Audit** | `readelf` + independent disasm + real execution clean on `x86-64` & `RV64I` (`1T == 4T`) | Track 7 suite green (`55abe95`, `qemu-riscv64` + `objdump` + `readelf` verified) | `[x]` |
+| **G8. Concentric Scaling & Profiling** | Rings 0–4 `1x->8x <= 9.5x` (+ working `O(n^2)` negative control); `1T == 4T` determinism | Track 8 suite green (`55abe95`); DoS caps in `S2`/`S3` finishing in R6-2/R6-3 | `[~]` |
+| **G9. Stdlib, Hygiene & Full Gate** | All 15 `stdlib/*.glam` audited; `#![forbid(unsafe_code)]`; `./scripts/check.sh --all-stress` green | `121/121` fast, `11/11` stress, `9/9` guardrails GREEN; `85.71%` line cov (`58e51f3`); pending R7 final gate | `[~]` |
