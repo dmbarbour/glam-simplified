@@ -1,7 +1,7 @@
 # Plan: Typed AST Separation (`GlobalKey` + `ObjTerm`)
 
 - **Date:** 2026-12-31
-- **Status:** Next Up *(Highest priority pre-Phase-5 architectural refactor; precedes `glam-kernel` simplification & Lean 4 work)*
+- **Status:** In Progress — Slice 1 (`GlobalKey` + `BuiltinId`) DONE (`fc65191`); Slice 2 (`ObjTerm` + typed wire envelope) Next Up
 - **Owner:** Cross-Cutting AST Hygiene Track
 - **Prerequisite Done:** Ambient built-ins namespace collision removed (`e7a43ae`).
 
@@ -101,12 +101,10 @@ Once `ObjTerm` owns surface/wire specs and Phase 5 lowers `ObjTerm -> glam_kerne
 
 ## 3. Implementation Slices (Each Independently Verified & Merged `--no-ff`)
 
-### Slice 1 — `GlobalKey` & `BuiltinId` in `glam-kernel`, `glam-obj`, `glam-eval`, `glam-db` (Level 1)
-1. Add `BuiltinId` and `GlobalKey` to `crates/glam-kernel/src/term.rs`; change `Term::Global(String)` -> `Term::Global(GlobalKey)` and update `Env` (`insert_opaque`/`insert_transparent`/lookups).
-2. Remove `:bytes_concat` redundancy if nothing outside legacy tests requires it (or keep as explicit `BuiltinId::BytesConcat` if stdlib/roundtrip depends on it — verify first!).
-3. Update `glam-eval` to dispatch `GlobalKey::Builtin(id)` and `GlobalKey::Layer { idx, slot }` exhaustively with zero `strip_prefix("@layer.")` or `builtin_spec(&str)` calls.
-4. Update `glam-db` (`vcs.rs`, `codec.rs`, `demo.rs`) to match `GlobalKey::Slot(s)` exhaustively with zero `!name.starts_with(':') && !name.starts_with("@layer.")` checks.
-5. **Gate:** `cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && ./scripts/check.sh` 100% green (`kernel_loc <= 5500`).
+### Slice 1 — `GlobalKey` & `BuiltinId` in `glam-kernel`, `glam-obj`, `glam-eval`, `glam-db` (Level 1) — **DONE (`fc65191`)**
+- Added closed 20-variant `BuiltinId` (retiring dead zombie builtins `:bytes_concat` and `:array_len`) and typed `GlobalKey { Slot(String), Builtin(BuiltinId), Layer { idx, slot } }` in `glam-kernel/src/term.rs` (`+0` logic LOC in `check.rs`; `glam-kernel` `5,545 <= 5,550`).
+- Migrated `glam-obj` (`envelope.rs` tag `41` for `BuiltinId` + rejecting `:`-prefixed `Slot` and `Layer` on wire; deleted `is_builtin_global`), `glam-eval` (exhaustive `BuiltinId` + `GlobalKey::Layer` dispatch, zero `strip_prefix("@layer.")`), and `glam-db` (zero `starts_with(':')` / `starts_with("@layer.")` guards).
+- Gate verified: `166/166` fast (`19.909 s <= 30.0 s`), `10/10` stress across 8 binaries, `9/9` guardrails `[OK]`.
 
 ### Slice 2 — `ObjTerm`, `SlotRef`, & Typed Wire Envelope in `glam-obj` (Level 2 Core)
 1. Create `crates/glam-obj/src/ast.rs` defining `SlotRef`, `ObjCtorRef`, `ObjTerm`, iterative `Drop`, shared iterative traversal/remap helpers, and `TryFrom` / lowering to `glam_kernel::Term`.
