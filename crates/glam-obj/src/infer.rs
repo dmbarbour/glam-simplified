@@ -378,36 +378,38 @@ fn needs_synthesis(
     data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     has_nominal_structs: bool,
 ) -> bool {
-    match term {
-        Term::Global(name) if name == "@infer" || name == "@auto" => true,
-        Term::Proj { .. } if has_nominal_structs => true,
-        Term::Ctor {
-            data_name,
-            type_args,
-            fields,
-            ..
-        } => {
-            let sp = SlotPath::from_dotted(data_name);
-            let missing_ta =
-                type_args.is_empty() && data.get(&sp).is_some_and(|info| !info.params.is_empty());
-            missing_ta
-                || type_args
-                    .iter()
-                    .any(|a| needs_synthesis(a, data, has_nominal_structs))
-                || fields
-                    .iter()
-                    .any(|f| needs_synthesis(f, data, has_nominal_structs))
-        }
-        _ => term
-            .try_visit_children(&mut |_, c| {
-                if needs_synthesis(c, data, has_nominal_structs) {
-                    Err(())
-                } else {
-                    Ok(())
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Term::Global(name) if name == "@infer" || name == "@auto" => return true,
+            Term::Proj { .. } if has_nominal_structs => return true,
+            Term::Ctor {
+                data_name,
+                type_args,
+                fields,
+                ..
+            } => {
+                let sp = SlotPath::from_dotted(data_name);
+                if type_args.is_empty() && data.get(&sp).is_some_and(|info| !info.params.is_empty())
+                {
+                    return true;
                 }
-            })
-            .is_err(),
+                for a in type_args {
+                    stack.push(a);
+                }
+                for f in fields {
+                    stack.push(f);
+                }
+            }
+            _ => {
+                let _ = cur.try_visit_children(&mut |_, c| {
+                    stack.push(c);
+                    Ok::<(), ()>(())
+                });
+            }
+        }
     }
+    false
 }
 
 fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer]) -> Term {
@@ -1876,38 +1878,41 @@ fn subst_params(ty: &Term, args: &[Term]) -> Term {
 }
 
 pub(crate) fn collect_term_globals(term: &Term, out: &mut BTreeSet<String>) {
-    match term {
-        Term::Global(n) => {
-            out.insert(n.clone());
-        }
-        Term::DataTy { name, args } => {
-            out.insert(name.clone());
-            for a in args {
-                collect_term_globals(a, out);
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Term::Global(n) => {
+                out.insert(n.clone());
             }
-        }
-        Term::Ctor {
-            data_name,
-            type_args,
-            fields,
-            ..
-        } => {
-            let base = data_name
-                .split_once("::")
-                .map_or(data_name.as_str(), |(d, _)| d);
-            out.insert(base.to_string());
-            for a in type_args {
-                collect_term_globals(a, out);
+            Term::DataTy { name, args } => {
+                out.insert(name.clone());
+                for a in args {
+                    stack.push(a);
+                }
             }
-            for f in fields {
-                collect_term_globals(f, out);
+            Term::Ctor {
+                data_name,
+                type_args,
+                fields,
+                ..
+            } => {
+                let base = data_name
+                    .split_once("::")
+                    .map_or(data_name.as_str(), |(d, _)| d);
+                out.insert(base.to_string());
+                for a in type_args {
+                    stack.push(a);
+                }
+                for f in fields {
+                    stack.push(f);
+                }
             }
-        }
-        _ => {
-            let _ = term.try_visit_children(&mut |_, c| {
-                collect_term_globals(c, out);
-                Ok::<(), ()>(())
-            });
+            _ => {
+                let _ = cur.try_visit_children(&mut |_, c| {
+                    stack.push(c);
+                    Ok::<(), ()>(())
+                });
+            }
         }
     }
 }
