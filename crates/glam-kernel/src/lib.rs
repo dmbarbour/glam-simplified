@@ -5954,4 +5954,293 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r12_s1_borrow_field_sr_validate_data_and_type_has() {
+        // ------------------------------------------------------------------
+        // R12-S1-01 (HIGH): Closed-term Subject Reduction via `borrow_field_ty`
+        // in `Term::Proj` and `Term::Match`! Polymorphic/unknown-copyability
+        // borrowed fields MUST NOT infer `BorrowTy(Var)` pre-WHNF and bare
+        // `U64` post-WHNF.
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            // (a) `Term::Proj` on `&{x: T}` with polymorphic `T`:
+            let f_proj = Term::lam(
+                Usage::Zero,
+                Term::Type(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::borrow_ty(Term::RecordTy(vec![("x".into(), Term::Var(0))])),
+                    Term::app(
+                        Term::lam(Usage::Many, Term::borrow_ty(Term::Var(1)), Term::UnitVal),
+                        Term::proj(Term::Var(0), "x"),
+                    ),
+                ),
+            );
+            let e_proj = Term::app(f_proj, Term::u64_ty());
+            if let Ok(ty_pre) = infer_closed(&env, &e_proj) {
+                let red = whnf(&env, &e_proj, 4096).unwrap();
+                let ty_post = infer_closed(&env, &red).expect(
+                    "R12-S1-01a: if Proj on &{x: T} checks pre-WHNF, post-WHNF MUST also check (Subject Reduction)",
+                );
+                assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+            }
+
+            // (b) `Term::Match` on `&Box(T)` with polymorphic `T`:
+            env.register_inductive(
+                "Box",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkBox".into(),
+                    fields: vec![(Usage::Many, Term::Var(0))],
+                }],
+            )
+            .unwrap();
+            let f_match = Term::lam(
+                Usage::Zero,
+                Term::Type(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::borrow_ty(Term::DataTy {
+                        name: "Box".into(),
+                        args: vec![Term::Var(0)],
+                    }),
+                    Term::Match {
+                        scrutinee: Term::Var(0).into(),
+                        ret_ty: Term::UnitTy.into(),
+                        arms: vec![MatchArm {
+                            ctor_idx: 0,
+                            field_count: 1,
+                            body: Term::app(
+                                Term::lam(
+                                    Usage::Many,
+                                    Term::borrow_ty(Term::Var(2)),
+                                    Term::UnitVal,
+                                ),
+                                Term::Var(0),
+                            ),
+                        }],
+                    },
+                ),
+            );
+            let e_match = Term::app(f_match, Term::u64_ty());
+            if let Ok(ty_pre) = infer_closed(&env, &e_match) {
+                let red = whnf(&env, &e_match, 4096).unwrap();
+                let ty_post = infer_closed(&env, &red).expect(
+                    "R12-S1-01b: if Match on &Box(T) checks pre-WHNF, post-WHNF MUST also check (Subject Reduction)",
+                );
+                assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+            }
+
+            // (c) Concrete non-copyable & opaque borrowed fields MUST still work cleanly!
+            env.insert_opaque("Cursor", Term::Type(0));
+            let ok_cur = Term::lam(
+                Usage::Many,
+                Term::borrow_ty(Term::RecordTy(vec![(
+                    "c".into(),
+                    Term::Global("Cursor".into()),
+                )])),
+                Term::app(
+                    Term::lam(
+                        Usage::Many,
+                        Term::borrow_ty(Term::Global("Cursor".into())),
+                        Term::UnitVal,
+                    ),
+                    Term::proj(Term::Var(0), "c"),
+                ),
+            );
+            infer_closed(&env, &ok_cur).expect(
+                "R12-S1-01c: projecting concrete opaque Cursor from &Record yields &Cursor",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S1-02 (HIGH): `validate_nested_data_tys` / `validate_data_ty`
+        // MUST inspect `App`/`Borrow.target`/`Usage::Zero` fields and fail
+        // closed instead of silently returning `Ok(())` or using unshifted ctx!
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "LinTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkTok".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            env.register_inductive(
+                "UnrBox",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkBox".into(),
+                    fields: vec![(Usage::Many, Term::Var(0))],
+                }],
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "WrapApp",
+                vec![
+                    (
+                        Usage::Zero,
+                        Term::pi(Usage::Zero, Term::Type(0), Term::Type(0)),
+                    ),
+                    (Usage::Zero, Term::Type(0)),
+                ],
+                vec![CtorDecl {
+                    name: "MkWA".into(),
+                    fields: vec![(
+                        Usage::One,
+                        Term::app(
+                            Term::Var(1),
+                            Term::DataTy {
+                                name: "UnrBox".into(),
+                                args: vec![Term::Var(0)],
+                            },
+                        ),
+                    )],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let lin_tok = Term::DataTy {
+                name: "LinTok".into(),
+                args: vec![],
+            };
+
+            // (a) `WrapApp` with `App(Var(0), UnrBox(LinTok))`: must reject pre-WHNF!
+            let e_app = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    Term::pi(Usage::Zero, Term::Type(0), Term::Type(0)),
+                    Term::DataTy {
+                        name: "WrapApp".into(),
+                        args: vec![Term::Var(0), lin_tok.clone()],
+                    },
+                ),
+                Term::lam(Usage::Zero, Term::Type(0), Term::Var(0)),
+            );
+            assert!(
+                infer_closed(&env, &e_app).is_err(),
+                "R12-S1-02a: WrapApp(F, LinTok) containing UnrBox(LinTok) inside App MUST be rejected pre-WHNF"
+            );
+
+            // (b) Direct `Borrow.target` holding `UnrBox(LinTok)`:
+            env.register_inductive_with_mode(
+                "WrapBorTarget",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkWB".into(),
+                    fields: vec![(
+                        Usage::One,
+                        Term::borrow(
+                            Term::DataTy {
+                                name: "UnrBox".into(),
+                                args: vec![Term::Var(0)],
+                            },
+                            Term::UnitVal,
+                            Term::UnitTy,
+                        ),
+                    )],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            assert!(
+                infer_closed(
+                    &env,
+                    &Term::DataTy {
+                        name: "WrapBorTarget".into(),
+                        args: vec![lin_tok.clone()],
+                    }
+                )
+                .is_err(),
+                "R12-S1-02b: WrapBorTarget(LinTok) with ill-formed UnrBox(LinTok) in Borrow.target MUST be rejected"
+            );
+
+            // (c) `Usage::Zero` field holding `UnrBox(LinTok)`:
+            env.register_inductive_with_mode(
+                "WrapZero",
+                vec![(Usage::Zero, Term::Type(0))],
+                vec![CtorDecl {
+                    name: "MkWZ".into(),
+                    fields: vec![(
+                        Usage::Zero,
+                        Term::DataTy {
+                            name: "UnrBox".into(),
+                            args: vec![Term::Var(0)],
+                        },
+                    )],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            assert!(
+                infer_closed(
+                    &env,
+                    &Term::DataTy {
+                        name: "WrapZero".into(),
+                        args: vec![lin_tok],
+                    }
+                )
+                .is_err(),
+                "R12-S1-02c: WrapZero(LinTok) with ill-formed UnrBox(LinTok) in Usage::Zero field MUST be rejected"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R12-S1-03 (HIGH): `TypeWalk::type_has` MUST NOT walk value-level
+        // subterms in `Proj`/`RecordVal`/`App.fun`!
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let bor_fn_ty = Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitTy);
+            let g = Term::borrow(
+                Term::UnitVal,
+                Term::UnitVal,
+                Term::lam(Usage::Many, bor_fn_ty, Term::UnitVal),
+            );
+            let val = Term::app(
+                g,
+                Term::lam(Usage::Many, Term::borrow_ty(Term::UnitTy), Term::UnitVal),
+            );
+            let e = Term::let_in(
+                Usage::Many,
+                Term::UnitTy,
+                val,
+                Term::lam(
+                    Usage::Many,
+                    Term::BoolTy,
+                    Term::RecordTy(vec![(
+                        "a".into(),
+                        Term::proj(
+                            Term::If {
+                                cond: Term::Var(0).into(),
+                                then_br: Term::RecordVal(vec![
+                                    ("v".into(), Term::Var(1)),
+                                    ("t".into(), Term::UnitTy),
+                                ])
+                                .into(),
+                                else_br: Term::RecordVal(vec![
+                                    ("v".into(), Term::UnitVal),
+                                    ("t".into(), Term::UnitTy),
+                                ])
+                                .into(),
+                            },
+                            "t",
+                        ),
+                    )]),
+                ),
+            );
+            let ty_pre = infer_closed(&env, &e).expect("R12-S1-03 pre-WHNF must pass");
+            let red = whnf(&env, &e, 4096).unwrap();
+            let ty_post = infer_closed(&env, &red).expect(
+                "R12-S1-03 post-WHNF must preserve Subject Reduction when value-level App sits inside RecordVal",
+            );
+            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
+        }
+    }
 }
