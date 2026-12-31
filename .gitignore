@@ -1,5 +1,6 @@
 /target
 /results
+/formal/lean/.lake
 *.sqlite
 *.sqlite-journal
 *.sqlite-wal
