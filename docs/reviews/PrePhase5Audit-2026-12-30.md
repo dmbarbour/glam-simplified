@@ -590,10 +590,10 @@ Each round runs 5 fresh parallel slice auditors (`S1`: `glam-hash`+`glam-kernel`
 | **R11-S4-01** | S4 | **High** | `glam-verify/src/vc.rs:333-344,474-481`, `vc_value.rs:370-404` | Exponential `O(4^d)` AST/CPU OOM blowup in `rebuild_linear` cloning `SymAtom::Opaque` for `c in 2..=4` / `-c in 2..=4` | **FIXED** | `2640e4c` |
 | **R11-S4-02** | S4 | **High** | `glam-verify/src/hoare.rs:701,717,731-733` | Exponential `O(M^k)` AST/CPU OOM blowup in `emit_opaque_call_arity` re-storing raw unresolved `Select(Store(..), ..)` spill snapshots into `stack_mem` | **FIXED** | `2640e4c` |
 | **R11-S4-03** | S4 | **High** | `glam-verify/src/hoare.rs:569-593` | Exponential `O(2^k)` AST/CPU OOM blowup in `emit_ld` leaving nested `Select(Init(..), ..)` pointer-chases unbound without AST cap | **FIXED** | `2640e4c` |
-| **R11-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:4235-4247,4305-4368` | `compute_mutant_qtt_cone` does not climb from `LateBound`-propagated child slots to nested owning `:data`/`:struct` schemas | **OPEN** | *(queued: R11-5)* |
-| **R11-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:4211,4449-4475` | `compute_mutant_qtt_cone` does not propagate `delta_reads` forward through `late_bound_rev` to open-recursion inheritor overrides | **OPEN** | *(queued: R11-5)* |
-| **R11-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:4225-4233` | `compute_mutant_qtt_cone` omits `obj.slot_provenance` keys when seeding `RemoveTree` prefixes | **OPEN** | *(queued: R11-5)* |
-| **R11-S5-04** | S5 | **High** | `glam-db/src/vcs.rs:1094-1109,1205-1228,4580-4589` | `compute_local_mutant_law_hash` omits `full_eval_cone_hash` for non-`*.META.proof.*` targets of `(:expect-proof ...)` / `(:expect-vc ...)` | **OPEN** | *(queued: R11-5)* |
+| **R11-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:4235-4247,4305-4368` | `compute_mutant_qtt_cone` does not climb from `LateBound`-propagated child slots to nested owning `:data`/`:struct` schemas | **FIXED** | `3651f22` |
+| **R11-S5-02** | S5 | **High** | `glam-db/src/vcs.rs:4211,4449-4475` | `compute_mutant_qtt_cone` does not propagate `delta_reads` forward through `late_bound_rev` to open-recursion inheritor overrides | **FIXED** | `3651f22` |
+| **R11-S5-03** | S5 | **High** | `glam-db/src/vcs.rs:4225-4233` | `compute_mutant_qtt_cone` omits `obj.slot_provenance` keys when seeding `RemoveTree` prefixes | **FIXED** | `3651f22` |
+| **R11-S5-04** | S5 | **High** | `glam-db/src/vcs.rs:1094-1109,1205-1228,4580-4589` | `compute_local_mutant_law_hash` omits `full_eval_cone_hash` for non-`*.META.proof.*` targets of `(:expect-proof ...)` / `(:expect-vc ...)` | **FIXED** | `3651f22` |
 
 ---
 
