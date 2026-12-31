@@ -406,19 +406,80 @@ impl Dir {
     }
 
     /// Deterministic BLAKE3-256 `ArtifactHash` of this directory tree (propagating thunk errors).
+    /// Fully iterative with `Arc` DAG memoization so deep/shared `Dir` DAGs hash in `O(unique nodes)`
+    /// and `O(1)` Rust stack (`R3-S3-04`).
     pub fn try_content_hash(&self) -> Result<ArtifactHash, String> {
-        let mut hasher = glam_hash::blake3::Blake3Hasher::new();
-        hasher.update(ArtifactHash::DOMAIN_TAG);
-        hasher.update(&[1u8]); // Dir discriminator
-        hasher.update(&(self.entries.len() as u64).to_le_bytes());
-        for (name, entry) in &self.entries {
-            hasher.update(&(name.len() as u64).to_le_bytes());
-            hasher.update(name.as_bytes());
-            hasher.update(entry.try_get()?.try_content_hash()?.digest().as_bytes());
+        use std::collections::HashMap;
+        struct Frame<'a> {
+            key: Option<usize>,
+            hasher: glam_hash::blake3::Blake3Hasher,
+            entries: Vec<(&'a str, &'a LazyArtifact)>,
+            next_idx: usize,
         }
-        Ok(ArtifactHash::from_digest(glam_hash::Digest::from_bytes(
-            hasher.finalize(),
-        )))
+        fn new_frame<'a>(key: Option<usize>, dir: &'a Dir) -> Frame<'a> {
+            let mut hasher = glam_hash::blake3::Blake3Hasher::new();
+            hasher.update(ArtifactHash::DOMAIN_TAG);
+            hasher.update(&[1u8]); // Dir discriminator
+            hasher.update(&(dir.entries.len() as u64).to_le_bytes());
+            let entries: Vec<(&'a str, &'a LazyArtifact)> =
+                dir.entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            Frame {
+                key,
+                hasher,
+                entries,
+                next_idx: 0,
+            }
+        }
+        let mut memo: HashMap<usize, ArtifactHash> = HashMap::new();
+        let mut stack: Vec<Frame<'_>> = vec![new_frame(None, self)];
+        loop {
+            let next_action = {
+                let top = stack.last_mut().unwrap();
+                if top.next_idx < top.entries.len() {
+                    let (name, entry) = top.entries[top.next_idx];
+                    top.next_idx += 1;
+                    top.hasher.update(&(name.len() as u64).to_le_bytes());
+                    top.hasher.update(name.as_bytes());
+                    let key = Arc::as_ptr(&entry.inner) as usize;
+                    if let Some(&cached) = memo.get(&key) {
+                        top.hasher.update(cached.digest().as_bytes());
+                        None
+                    } else {
+                        Some((key, entry))
+                    }
+                } else {
+                    let finished = stack.pop().unwrap();
+                    let h = ArtifactHash::from_digest(glam_hash::Digest::from_bytes(
+                        finished.hasher.finalize(),
+                    ));
+                    if let Some(k) = finished.key {
+                        memo.insert(k, h);
+                    }
+                    if let Some(parent) = stack.last_mut() {
+                        parent.hasher.update(h.digest().as_bytes());
+                        None
+                    } else {
+                        return Ok(h);
+                    }
+                }
+            };
+            if let Some((key, entry)) = next_action {
+                match entry.try_get()? {
+                    Artifact::Blob(b) => {
+                        let h = b.content_hash();
+                        memo.insert(key, h);
+                        stack
+                            .last_mut()
+                            .unwrap()
+                            .hasher
+                            .update(h.digest().as_bytes());
+                    }
+                    Artifact::Dir(sub) => {
+                        stack.push(new_frame(Some(key), sub));
+                    }
+                }
+            }
+        }
     }
 
     /// Deterministic BLAKE3-256 `ArtifactHash` of this directory tree.
@@ -441,34 +502,75 @@ impl Dir {
         }
     }
 
-    /// Recursively collect all `(path_segments, BlobRope)` leaves in sorted order, propagating errors.
+    /// Iteratively collect all `(path_segments, BlobRope)` leaves in sorted order, propagating
+    /// errors in `O(1)` Rust stack (`R3-S3-04`).
     pub fn try_collect_blobs(&self) -> Result<Vec<(Vec<String>, BlobRope)>, String> {
-        let mut out = Vec::new();
-        self.try_collect_blobs_rec(&mut Vec::new(), &mut out)?;
-        Ok(out)
-    }
-
-    fn try_collect_blobs_rec(
-        &self,
-        prefix: &mut Vec<String>,
-        out: &mut Vec<(Vec<String>, BlobRope)>,
-    ) -> Result<(), String> {
-        for (name, entry) in &self.entries {
-            validate_dir_entry_name(name)?;
-            prefix.push(name.clone());
-            match entry.try_get()? {
-                Artifact::Blob(b) => out.push((prefix.clone(), b.clone())),
-                Artifact::Dir(sub) => sub.try_collect_blobs_rec(prefix, out)?,
-            }
-            prefix.pop();
+        struct CollectFrame<'a> {
+            entries: Vec<(&'a str, &'a LazyArtifact)>,
+            next_idx: usize,
+            pushed_name: bool,
         }
-        Ok(())
+        let mut out = Vec::new();
+        let mut prefix: Vec<String> = Vec::new();
+        let mut stack = vec![CollectFrame {
+            entries: self.entries.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+            next_idx: 0,
+            pushed_name: false,
+        }];
+        while let Some(top) = stack.last_mut() {
+            if top.next_idx < top.entries.len() {
+                let (name, entry) = top.entries[top.next_idx];
+                top.next_idx += 1;
+                validate_dir_entry_name(name)?;
+                match entry.try_get()? {
+                    Artifact::Blob(b) => {
+                        let mut full = prefix.clone();
+                        full.push(name.to_string());
+                        out.push((full, b.clone()));
+                    }
+                    Artifact::Dir(sub) => {
+                        prefix.push(name.to_string());
+                        stack.push(CollectFrame {
+                            entries: sub.entries.iter().map(|(k, v)| (k.as_str(), v)).collect(),
+                            next_idx: 0,
+                            pushed_name: true,
+                        });
+                    }
+                }
+            } else {
+                let done = stack.pop().unwrap();
+                if done.pushed_name {
+                    prefix.pop();
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Recursively collect all `(path_segments, BlobRope)` leaves in sorted order.
     pub fn collect_blobs(&self) -> Vec<(Vec<String>, BlobRope)> {
         self.try_collect_blobs()
             .expect("Dir::collect_blobs failed (use try_collect_blobs for fallible lazy thunks)")
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut stack: Vec<BTreeMap<String, LazyArtifact>> =
+            vec![std::mem::take(&mut self.entries)];
+        while let Some(map) = stack.pop() {
+            for (_, mut lazy) in map {
+                if let Some(inner) = Arc::get_mut(&mut lazy.inner)
+                    && let Some(Ok(Artifact::Dir(sub))) = inner.cache.get_mut()
+                    && !sub.entries.is_empty()
+                {
+                    stack.push(std::mem::take(&mut sub.entries));
+                }
+            }
+        }
     }
 }
 

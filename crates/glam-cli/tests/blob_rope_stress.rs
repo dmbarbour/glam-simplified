@@ -96,7 +96,7 @@ fn stress_test_8_balanced_blob_rope_and_ologn_slicing() {
     assert_eq!(
         ev.eval_slot(&SlotPath::single("demo_straddle_slice"))
             .unwrap(),
-        Value::Bytes(vec![0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa])
+        Value::bytes(vec![0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa])
     );
 
     // First pre-build and memoize the 256, 1024, and 4096 lazy trees so we measure PURE slice steps!
@@ -139,9 +139,9 @@ fn stress_test_8_balanced_blob_rope_and_ologn_slicing() {
     //   4096: offset 32772 = chunk 2048 (sub-chunk 0) byte 4 -> same `4..12`!
     let expected_chunk128: Vec<u8> = (4..12u64).map(|j| ((128 * 7 + j) & 255) as u8).collect();
     let expected_chunk0: Vec<u8> = (4..12u64).map(|j| (j & 255) as u8).collect();
-    assert_eq!(sl_256, Value::Bytes(expected_chunk128));
-    assert_eq!(sl_1024, Value::Bytes(expected_chunk0.clone()));
-    assert_eq!(sl_4096, Value::Bytes(expected_chunk0));
+    assert_eq!(sl_256, Value::bytes(expected_chunk128));
+    assert_eq!(sl_1024, Value::bytes(expected_chunk0.clone()));
+    assert_eq!(sl_4096, Value::bytes(expected_chunk0));
 
     // Straddling slice across chunk 127 (last 4 bytes: j=12..16) and chunk 128 (first 4 bytes: j=0..4)!
     let sl_straddle = ev
@@ -149,7 +149,7 @@ fn stress_test_8_balanced_blob_rope_and_ologn_slicing() {
         .unwrap();
     let mut expected_straddle: Vec<u8> = (12..16u64).map(|j| ((127 * 7 + j) & 255) as u8).collect();
     expected_straddle.extend((0..4u64).map(|j| ((128 * 7 + j) & 255) as u8));
-    assert_eq!(sl_straddle, Value::Bytes(expected_straddle));
+    assert_eq!(sl_straddle, Value::bytes(expected_straddle));
 
     // Genuine `O(log N)` proof: going from 256 -> 4,096 chunks (16x larger!) MUST grow slice steps
     // by `< 1.5x` (height 9 -> 13 is only +4 descent iterations!), NEVER linear (16x)!

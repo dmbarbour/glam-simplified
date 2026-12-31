@@ -176,7 +176,7 @@ fn decode_vc_inner(
     };
     let assumptions = decode_pred_list_inner(obj, &fields[1])?;
     let goal = decode_pred_inner(obj, &fields[2], 0)?;
-    Ok(VerificationCondition::new(name.clone(), assumptions, goal))
+    Ok(VerificationCondition::new(name.as_str(), assumptions, goal))
 }
 
 fn decode_pred_list_inner(obj: Option<&ResolvedObject>, val: &Value) -> Result<Vec<Pred>, String> {
@@ -326,7 +326,7 @@ fn decode_expr_inner(
     let d = depth + 1;
     match (ctor_name, fields.as_slice()) {
         ("Const", [Value::Int(IntKind::U64, n)]) => Ok(SymExpr::Const(*n)),
-        ("Sym", [Value::Str(s)]) => Ok(SymExpr::Sym(s.clone())),
+        ("Sym", [Value::Str(s)]) => Ok(SymExpr::Sym((**s).clone())),
         ("Add", [a, b]) => Ok(SymExpr::bv_add(
             decode_expr_inner(obj, a, d)?,
             decode_expr_inner(obj, b, d)?,
@@ -413,7 +413,7 @@ fn decode_mem_inner(
     let ctor_name = lookup_ctor_name(obj, data_name, *ctor_idx)?;
     let d = depth + 1;
     match (ctor_name, fields.as_slice()) {
-        ("InitMem", [Value::Str(s)]) => Ok(SymMem::Init(s.clone())),
+        ("InitMem", [Value::Str(s)]) => Ok(SymMem::Init((**s).clone())),
         ("Store", [m, addr, v]) => Ok(SymMem::store(
             decode_mem_inner(obj, m, d)?,
             decode_expr_inner(obj, addr, d)?,

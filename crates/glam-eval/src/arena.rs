@@ -8,7 +8,7 @@
 //!   TLS sharing across evaluators), and parallel worker threads fold their net live-node
 //!   deltas back into their parent task on join so `1T == NT` bounded memory holds strictly.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -52,7 +52,10 @@ impl ArenaTracker {
         }
         *task_live = task_live.saturating_add(n);
         self.total_allocs.fetch_add(n, Ordering::Relaxed);
-        let cur = self.current_live.fetch_add(n, Ordering::Relaxed) + n;
+        let cur = self
+            .current_live
+            .fetch_add(n, Ordering::Relaxed)
+            .saturating_add(n);
         self.peak_live.fetch_max(cur, Ordering::Relaxed);
     }
 
@@ -111,9 +114,10 @@ impl ArenaTracker {
     }
 }
 
-/// Count symbolic nodes in `v` in `O(size)` iff `v` contains NO nested `ArrayBuf::Generic`.
-/// Returns `None` immediately upon hitting any `ArrayBuf::Generic` (O(1) abort on DAGs).
+/// Count unique symbolic nodes in `v` in `O(unique nodes)` iff `v` contains NO nested
+/// `ArrayBuf::Generic`. Returns `None` immediately upon hitting any `ArrayBuf::Generic`.
 pub(crate) fn symbolic_count_if_no_generic_array(v: &Value) -> Option<usize> {
+    let mut visited: HashSet<(u8, usize)> = HashSet::new();
     let mut stack: Vec<&Value> = vec![v];
     let mut count = 0usize;
     while let Some(cur) = stack.pop() {
@@ -126,27 +130,35 @@ pub(crate) fn symbolic_count_if_no_generic_array(v: &Value) -> Option<usize> {
             | Value::Bytes(_)
             | Value::Blob(_)
             | Value::Dir(_) => {}
-            Value::Pair(a, b) => {
-                count = count.saturating_add(1);
-                stack.push(a);
-                stack.push(b);
+            Value::Pair(ab) => {
+                if visited.insert((7, Arc::as_ptr(ab) as usize)) {
+                    count = count.saturating_add(1);
+                    stack.push(&ab.0);
+                    stack.push(&ab.1);
+                }
             }
             Value::Record(fs) => {
-                count = count.saturating_add(1);
-                for (_, x) in fs {
-                    stack.push(x);
+                if visited.insert((6, Arc::as_ptr(fs) as usize)) {
+                    count = count.saturating_add(1);
+                    for (_, x) in fs.iter() {
+                        stack.push(x);
+                    }
                 }
             }
             Value::Data { fields, .. } => {
-                count = count.saturating_add(1);
-                for f in fields {
-                    stack.push(f);
+                if visited.insert((8, Arc::as_ptr(fields) as usize)) {
+                    count = count.saturating_add(1);
+                    for f in fields.iter() {
+                        stack.push(f);
+                    }
                 }
             }
             Value::Lazy(lh) => {
-                count = count.saturating_add(1);
-                for x in &lh.env_data {
-                    stack.push(x);
+                if visited.insert((10, Arc::as_ptr(lh) as usize)) {
+                    count = count.saturating_add(1);
+                    for x in &lh.env_data {
+                        stack.push(x);
+                    }
                 }
             }
             Value::Array(buf) => match buf.as_ref() {
@@ -159,12 +171,12 @@ pub(crate) fn symbolic_count_if_no_generic_array(v: &Value) -> Option<usize> {
 }
 
 /// Iteratively count unique retained symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`)
-/// reachable from `v`, memoizing shared `Arc<ArrayBuf>` DAG nodes so depth-N binary DAGs
-/// stay `O(unique nodes)` and never overflow the call stack (`R2-S3-07`, `R2-S3-10`).
+/// reachable from `v`, memoizing all `Arc`-shared DAG nodes so depth-N binary DAGs
+/// stay `O(unique nodes)` and never overflow the call stack (`R2-S3-07`, `R2-S3-10`, `R3-S3-05`).
 /// Uses cached `sym_nodes` on non-nested `ArrayBuf::Generic` so `for_range_lin` stays `O(1)`
 /// per iteration even over generic arrays (`R2-S3-11`).
 pub fn symbolic_node_count(v: &Value) -> usize {
-    let mut visited_arrays: HashMap<usize, ()> = HashMap::new();
+    let mut visited: HashSet<(u8, usize)> = HashSet::new();
     let mut stack: Vec<&Value> = vec![v];
     let mut count = 0usize;
     while let Some(cur) = stack.pop() {
@@ -177,27 +189,35 @@ pub fn symbolic_node_count(v: &Value) -> usize {
             | Value::Bytes(_)
             | Value::Blob(_)
             | Value::Dir(_) => {}
-            Value::Pair(a, b) => {
-                count = count.saturating_add(1);
-                stack.push(a);
-                stack.push(b);
+            Value::Pair(ab) => {
+                if visited.insert((7, Arc::as_ptr(ab) as usize)) {
+                    count = count.saturating_add(1);
+                    stack.push(&ab.0);
+                    stack.push(&ab.1);
+                }
             }
             Value::Record(fs) => {
-                count = count.saturating_add(1);
-                for (_, x) in fs {
-                    stack.push(x);
+                if visited.insert((6, Arc::as_ptr(fs) as usize)) {
+                    count = count.saturating_add(1);
+                    for (_, x) in fs.iter() {
+                        stack.push(x);
+                    }
                 }
             }
             Value::Data { fields, .. } => {
-                count = count.saturating_add(1);
-                for f in fields {
-                    stack.push(f);
+                if visited.insert((8, Arc::as_ptr(fields) as usize)) {
+                    count = count.saturating_add(1);
+                    for f in fields.iter() {
+                        stack.push(f);
+                    }
                 }
             }
             Value::Lazy(lh) => {
-                count = count.saturating_add(1);
-                for x in &lh.env_data {
-                    stack.push(x);
+                if visited.insert((10, Arc::as_ptr(lh) as usize)) {
+                    count = count.saturating_add(1);
+                    for x in &lh.env_data {
+                        stack.push(x);
+                    }
                 }
             }
             Value::Array(buf) => match buf.as_ref() {
@@ -207,8 +227,7 @@ pub fn symbolic_node_count(v: &Value) -> usize {
                     sym_nodes,
                     has_nested_array,
                 } => {
-                    let key = Arc::as_ptr(buf) as usize;
-                    if visited_arrays.insert(key, ()).is_none() {
+                    if visited.insert((9, Arc::as_ptr(buf) as usize)) {
                         if !*has_nested_array {
                             count = count.saturating_add(*sym_nodes);
                         } else {

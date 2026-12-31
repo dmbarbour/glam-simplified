@@ -418,7 +418,7 @@ mod tests {
             eval_1t
                 .eval_slot(&SlotPath::new(["META", "doc", "summary"]))
                 .unwrap(),
-            Value::Str("RV64I align=16".into())
+            Value::str("RV64I align=16")
         );
 
         // Blelloch parallel prefix scan: 4096 * 4 = 16384 total bytes, offset[1000] = 4000!
@@ -429,20 +429,21 @@ mod tests {
             .eval_slot(&SlotPath::single("offsets_and_total"))
             .unwrap();
         assert_eq!(scan_1t.content_hash(), scan_4t.content_hash());
-        let Value::Pair(prefixes, total) = scan_4t else {
+        let Some((prefixes, total)) = scan_4t.into_pair() else {
             panic!("expected pair");
         };
-        assert_eq!(*total, Value::Int(IntKind::U64, n_insns * 4));
-        let Value::Array(pbuf) = *prefixes else {
+        assert_eq!(total, Value::Int(IntKind::U64, n_insns * 4));
+        let Some(pbuf) = prefixes.into_array() else {
             panic!("expected array");
         };
         assert_eq!(pbuf.get(1000), Some(Value::Int(IntKind::U64, 4000)));
 
         // Lazy `asm.result` Dir: evaluating `asm.result` does NOT force `code_bytes` yet!
         let steps_before = eval_4t.steps_executed();
-        let Value::Dir(dir) = eval_4t
+        let Some(dir) = eval_4t
             .eval_slot(&SlotPath::new(["asm", "result"]))
             .unwrap()
+            .into_dir()
         else {
             panic!("expected Dir");
         };
@@ -454,7 +455,11 @@ mod tests {
         let Artifact::Blob(b4) = dir.open_path(&["text.bin"]).expect("text.bin") else {
             panic!("expected blob");
         };
-        let Value::Bytes(b1) = eval_1t.eval_slot(&SlotPath::single("code_bytes")).unwrap() else {
+        let Some(b1) = eval_1t
+            .eval_slot(&SlotPath::single("code_bytes"))
+            .unwrap()
+            .into_bytes()
+        else {
             panic!("expected bytes");
         };
         assert_eq!(b4.len(), (n_insns * 4) as usize);
@@ -872,7 +877,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let Value::Dir(lazy_dir) = ev_b.eval_slot(&glam_obj::SlotPath::single("root")).unwrap()
+        let Some(lazy_dir) = ev_b
+            .eval_slot(&glam_obj::SlotPath::single("root"))
+            .unwrap()
+            .into_dir()
         else {
             panic!("expected Dir");
         };
@@ -901,18 +909,18 @@ mod tests {
             a_gen.content_hash(),
             "AUD-067b: ArrayBuf content_hash must be representation-independent"
         );
-        let lh1 = Value::Lazy(Box::new(LazyHandle {
+        let lh1 = Value::lazy(LazyHandle {
             root_spec: None,
             slot: Some(SlotPath::single("a")),
             expr: Term::UnitVal,
             env_data: vec![],
-        }));
-        let lh2 = Value::Lazy(Box::new(LazyHandle {
+        });
+        let lh2 = Value::lazy(LazyHandle {
             root_spec: None,
             slot: Some(SlotPath::single("b")),
             expr: Term::UnitVal,
             env_data: vec![],
-        }));
+        });
         assert_ne!(
             lh1.content_hash(),
             lh2.content_hash(),
@@ -1679,6 +1687,341 @@ mod tests {
                     t0.elapsed()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn audit_r3_s3_linear_moves_steps_dag_oom_and_erasure() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+        let eval_src =
+            |src: &str, cfg: EvalConfig| -> (Arc<ObjectEvaluator>, glam_obj::ResolvedObject) {
+                let mut store = SpecStore::new();
+                let mut cache = CheckCache::new();
+                let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+                let h = store.insert(SpecNode {
+                    parents: tx.delta.add_parents,
+                    clauses: tx.delta.clauses,
+                });
+                let rep = check_object(&mut store, &mut cache, &std_eval_env(), h)
+                    .unwrap_or_else(|e| panic!("check failed: {e:?}\n{src}"));
+                let ev = ObjectEvaluator::new(rep.resolved.clone(), cfg);
+                (ev, rep.resolved)
+            };
+
+        // ------------------------------------------------------------------
+        // R3-S3-01: Destructive linear moves in `Usage::Many` contexts & `for_range_lin`
+        // MUST NOT produce `Value::Erased`, `1T != 2T` divergence, or crashes!
+        // ------------------------------------------------------------------
+        {
+            let src = "(:tx
+              (:introduce silent_wrong_value : (:prod :U64 :U64) =
+                (:let ($f : (:-> ($ :U64) (:prod :U64 :U64)))
+                  (:lam ($i : :U64)
+                    (:let (!x : :U64) 42
+                      (:let (!y : :U64) !x
+                        (:pair ($ !x) !y : (:prod :U64 :U64)))))
+                  ($f 0)))
+              (:introduce par_1t_vs_2t : (:prod :U64 :U64) =
+                (:let ($f : (:-> ($ :U64) (:prod :U64 :U64)))
+                  (:lam ($i : :U64)
+                    (:let (!x : :U64) 42
+                      (:par-pair :U64 :U64 (:let (!y : :U64) !x !y) !x)))
+                  ($f 0)))
+              (:introduce bad_for_range_lin : (:Array 4 :U64) =
+                (:let (!init : (:Array 4 :U64)) (:array-tabulate :U64 4 (:lam ($j : :U64) 10))
+                  (:for-range-lin (:Array 4 :U64) 2 !init
+                    (:lam (($i : :U64) (!a : (:Array 4 :U64)))
+                      (:let ($a2 : (:Array 4 :U64)) (:array-set :U64 4 !a 0 $i)
+                        (:array-set :U64 4 !a 1 (:array-get :U64 4 $a2 0))))))))";
+            let (ev1, _) = eval_src(
+                src,
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: 64,
+                },
+            );
+            let (ev2, _) = eval_src(
+                src,
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 2,
+                    par_threshold: 64,
+                },
+            );
+            let expected_pair =
+                Value::pair(Value::Int(IntKind::U64, 42), Value::Int(IntKind::U64, 42));
+            assert_eq!(
+                ev1.eval_slot(&SlotPath::single("silent_wrong_value"))
+                    .expect("R3-S3-01a"),
+                expected_pair,
+                "R3-S3-01a: Usage::Many context reading !x twice must produce (42, 42), not (Erased, 42)"
+            );
+            let p1 = ev1
+                .eval_slot(&SlotPath::single("par_1t_vs_2t"))
+                .expect("R3-S3-01b 1T");
+            let p2 = ev2
+                .eval_slot(&SlotPath::single("par_1t_vs_2t"))
+                .expect("R3-S3-01b 2T");
+            assert_eq!(p1, expected_pair, "R3-S3-01b: 1T must produce (42, 42)");
+            assert_eq!(p1, p2, "R3-S3-01b: 1T and 2T MUST be identical");
+
+            let arr = ev1
+                .eval_slot(&SlotPath::single("bad_for_range_lin"))
+                .expect("R3-S3-01c: multi-use !a in for_range_lin must not crash");
+            let Some(buf) = arr.into_array() else {
+                panic!("expected Array");
+            };
+            assert_eq!(buf.get(0), Some(Value::Int(IntKind::U64, 10)));
+            assert_eq!(buf.get(1), Some(Value::Int(IntKind::U64, 1)));
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S3-02: `PartialBuiltin` in `iterate_until` MUST charge steps per iteration!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                  (:introduce tbl : (:Array 1 (:prod :Bool :U64)) =
+                    (:array-tabulate (:prod :Bool :U64) 1
+                      (:lam ($i : :U64) (:pair ($ :false) 0 : (:prod :Bool :U64)))))
+                  (:introduce infinite_zero_step : :U64 =
+                    (:iterate-until :U64 18446744073709551615 0
+                      (:array-get (:prod :Bool :U64) 1 tbl))))",
+                EvalConfig {
+                    max_steps: 200,
+                    threads: 1,
+                    par_threshold: 64,
+                },
+            );
+            assert!(
+                matches!(
+                    ev.eval_slot(&SlotPath::single("infinite_zero_step")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R3-S3-02: PartialBuiltin in iterate_until must exhaust max_steps immediately"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S3-03 & R3-S3-04: Iterative `Value::encode_hash`, `Value::eq` (distinct-Arc DAGs),
+        // iterative `Drop for Value`, and iterative DAG-memoized `Dir` hash/collect/drop!
+        // ------------------------------------------------------------------
+        {
+            // R3-S3-03a + R3-S3-04a: dag40 distinct-Arc `v1 == v4` + dag1000 content_hash no stack overflow!
+            let dag_src = "(:tx
+              (:data Tree () (Leaf) (Node ($ (:Array 2 .))))
+              (:introduce dag40 : Tree =
+                (:for-range Tree 40 (:ctor Tree.Leaf)
+                  (:lam (($i : :U64) ($t : Tree))
+                    (:ctor Tree.Node (:array-tabulate Tree 2 (:lam ($j : :U64) $t))))))
+              (:introduce dag1000 : Tree =
+                (:for-range Tree 1000 (:ctor Tree.Leaf)
+                  (:lam (($i : :U64) ($t : Tree))
+                    (:ctor Tree.Node (:array-tabulate Tree 2 (:lam ($j : :U64) $t)))))))";
+            let (ev_a, _) = eval_src(dag_src, EvalConfig::default());
+            let (ev_b, _) = eval_src(dag_src, EvalConfig::default());
+            let v1 = ev_a.eval_slot(&SlotPath::single("dag40")).unwrap();
+            let v2 = ev_b.eval_slot(&SlotPath::single("dag40")).unwrap();
+            let t_eq = std::time::Instant::now();
+            assert_eq!(
+                v1, v2,
+                "R3-S3-04a: distinct-Arc dag40 equality must succeed in O(N)"
+            );
+            assert!(
+                t_eq.elapsed().as_millis() < 500,
+                "R3-S3-04a: dag40 eq took {:?}",
+                t_eq.elapsed()
+            );
+            let v1000 = ev_a.eval_slot(&SlotPath::single("dag1000")).unwrap();
+            let t_hash = std::time::Instant::now();
+            let _ = v1000.content_hash();
+            assert!(
+                t_hash.elapsed().as_millis() < 500,
+                "R3-S3-03a: dag1000 hash took {:?}",
+                t_hash.elapsed()
+            );
+
+            // R3-S3-03b: 20,000-deep Array-nested Chain AND 20,000-deep raw Value::Data chain
+            // hash, eq, and Drop must NOT stack overflow!
+            let mut chain_val = Value::data("Chain", 0, vec![]);
+            for _ in 0..20_000 {
+                chain_val = Value::data(
+                    "Chain",
+                    1,
+                    vec![Value::Array(Arc::new(ArrayBuf::generic(vec![chain_val])))],
+                );
+            }
+            let _ = chain_val.content_hash();
+            drop(chain_val);
+
+            let mut raw_data_chain = Value::Unit;
+            for _ in 0..20_000 {
+                raw_data_chain = Value::data("RawChain", 0, vec![raw_data_chain]);
+            }
+            let _ = raw_data_chain.content_hash();
+            drop(raw_data_chain);
+
+            // R3-S3-04b + 04c: `dir_dag40` O(N) hash/eq & 5,000-deep `Dir` hash/collect/drop!
+            let (ev_dir, _) = eval_src(
+                "(:tx
+                  (:introduce dir_dag40 : :Dir =
+                    (:for-range :Dir 40 :dir-empty
+                      (:lam (($i : :U64) ($d : :Dir))
+                        (:dir-insert-dir (:dir-insert-dir :dir-empty \"a\" $d) \"b\" $d))))
+                  (:introduce deep_dir : :Dir =
+                    (:for-range :Dir 5000 :dir-empty
+                      (:lam (($i : :U64) ($d : :Dir))
+                        (:dir-insert-dir :dir-empty \"d\" $d)))))",
+                EvalConfig::default(),
+            );
+            let t_dir = std::time::Instant::now();
+            let dd40 = ev_dir.eval_slot(&SlotPath::single("dir_dag40")).unwrap();
+            let _ = dd40.content_hash();
+            assert_eq!(dd40, dd40);
+            assert!(
+                t_dir.elapsed().as_millis() < 2000,
+                "R3-S3-04b: dir_dag40 hash/eq must be O(N), took {:?}",
+                t_dir.elapsed()
+            );
+            let Some(deep_d) = ev_dir
+                .eval_slot(&SlotPath::single("deep_dir"))
+                .unwrap()
+                .into_dir()
+            else {
+                panic!("expected Dir");
+            };
+            let _ = deep_d.try_content_hash().expect("R3-S3-04c hash");
+            assert!(
+                deep_d
+                    .try_collect_blobs()
+                    .expect("R3-S3-04c collect")
+                    .is_empty()
+            );
+            drop(deep_d);
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S3-05: Arc-shared `Value` payloads eliminate `oom_tree` clone OOM (depth-28 binary
+        // `Value::Data` DAG evaluates, hashes, compares across evaluators, and drops in <50ms and
+        // O(28) memory!), while bulk fresh allocations (`array_u32_to_bytes_le`, `BytesSlice`, COW
+        // `array_set`) charge step budget before allocating!
+        // ------------------------------------------------------------------
+        {
+            let oom_src = "(:tx
+              (:data Tree () (Leaf) (Node ($ .) ($ .)))
+              (:introduce oom_tree : Tree =
+                (:for-range Tree 28 (:ctor Tree.Leaf)
+                  (:lam (($i : :U64) ($t : Tree)) (:ctor Tree.Node $t $t)))))";
+            let t_oom = std::time::Instant::now();
+            let (ev_oom1, _) = eval_src(
+                oom_src,
+                EvalConfig {
+                    max_steps: 5_000,
+                    threads: 1,
+                    par_threshold: 64,
+                },
+            );
+            let (ev_oom2, _) = eval_src(
+                oom_src,
+                EvalConfig {
+                    max_steps: 5_000,
+                    threads: 1,
+                    par_threshold: 64,
+                },
+            );
+            let t1 = ev_oom1
+                .eval_slot(&SlotPath::single("oom_tree"))
+                .expect("R3-S3-05a: Arc-shared oom_tree evaluates in O(depth) memory");
+            let t2 = ev_oom2
+                .eval_slot(&SlotPath::single("oom_tree"))
+                .expect("R3-S3-05a: second evaluator oom_tree");
+            assert_eq!(
+                t1.content_hash(),
+                t2.content_hash(),
+                "R3-S3-05a: disjoint-Arc oom_tree DAG hashes must match in O(depth)"
+            );
+            assert_eq!(
+                t1, t2,
+                "R3-S3-05a: disjoint-Arc oom_tree DAG equality must run in O(depth)"
+            );
+            drop(t1);
+            drop(t2);
+            assert!(
+                t_oom.elapsed().as_millis() < 1000,
+                "R3-S3-05a: oom_tree eval+hash+eq+drop must be O(depth), took {:?}",
+                t_oom.elapsed()
+            );
+
+            let (ev_bulk, _) = eval_src(
+                "(:tx
+                  (:introduce big_arr : (:Array 4096 :U32) =
+                    (:array-tabulate :U32 4096 (:lam ($i : :U64) (:u32 1))))
+                  (:introduce bulk_bytes : (:Array 500 :Bytes) =
+                    (:array-tabulate :Bytes 500
+                      (:lam ($i : :U64) (:array-u32-to-bytes-le 4096 big_arr)))))",
+                EvalConfig {
+                    max_steps: 80_000,
+                    threads: 1,
+                    par_threshold: 4096,
+                },
+            );
+            assert!(
+                matches!(
+                    ev_bulk.eval_slot(&SlotPath::single("bulk_bytes")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R3-S3-05b: bulk array_u32_to_bytes_le allocations must charge step budget"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R3-S3-06: Parameterized type aliases, dependent Sigma, and Prop-typed RecordVal!
+        // ------------------------------------------------------------------
+        {
+            let (ev, _) = eval_src(
+                "(:tx
+                  (:introduce VecFn : (:-> ($ :U64) (:Type 0)) =
+                    (:lam ($n : :U64) (:-> ($ (:Array $n :U64)) :U64)))
+                  (:introduce head4 : (VecFn 4) =
+                    (:lam ($a : (:Array 4 :U64)) (:array-get :U64 4 $a 0)))
+                  (:introduce head4_alias : (VecFn 4) = head4)
+                  (:introduce test_pfn : :U64 =
+                    (:let ($f : (VecFn 4)) head4_alias
+                      ($f (:array-tabulate :U64 4 (:lam ($i : :U64) 99)))))
+                  (:abstract pf : (:Eq :U64 1 1))
+                  (:introduce EqTo : (:-> ($ :U64) (:Type 0)) =
+                    (:lam ($k : :U64) (:sigma ($x : :U64) (:Eq :U64 $x $k))))
+                  (:introduce test_psig : :U64 =
+                    (:let-pair ($v ~q) (:pair ($ 1) pf : (EqTo 1)) $v))
+                  (:introduce test_dsig : :U64 =
+                    (:let-pair (~P ~q) (:pair (~ (:Eq :U64 1 1)) pf : (:sigma (~P : :Prop) ~P)) 42))
+                  (:introduce r : (:Record (x :U64) (p (:pi (($i : :U64)) (:Eq :U64 $i $i)))) =
+                    (:record (x 42) (p (:lam ($i : :U64) (:refl :U64 $i)))))
+                  (:introduce test_rec_prop : :U64 = (:proj r x)))",
+                EvalConfig::default(),
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_pfn"))
+                    .expect("R3-S3-06a"),
+                Value::Int(IntKind::U64, 99)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_psig"))
+                    .expect("R3-S3-06b"),
+                Value::Int(IntKind::U64, 1)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_dsig"))
+                    .expect("R3-S3-06c"),
+                Value::Int(IntKind::U64, 42)
+            );
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("test_rec_prop"))
+                    .expect("R3-S3-06d"),
+                Value::Int(IntKind::U64, 42)
+            );
         }
     }
 }
