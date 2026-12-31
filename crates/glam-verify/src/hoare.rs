@@ -249,6 +249,10 @@ pub struct VerifiedFrag {
     frame_escaped: bool,
     /// Sticky flag: `true` if any `emit_opaque_call*` retained caller-frame spill slots (`R5-S4-02`).
     retained_call_spill: bool,
+    /// `Param` names appearing in `InitReg(SP)` offsets or safe SP-alignment predicates (`R8-S4-01`).
+    sp_offset_params: BTreeSet<String>,
+    /// `Param` names appearing in non-SP assumptions, non-SP registers, or stored memory values (`R8-S4-01`).
+    non_sp_params: BTreeSet<String>,
     /// `true` iff control flow can fall through past the end of this fragment (`R7-S4-01`).
     fallthrough_reachable: bool,
 }
@@ -295,6 +299,10 @@ pub struct VerifiedFragBuilder {
     frame_escaped: bool,
     /// Sticky flag: `true` once any opaque call retains caller-frame spill slots (`R5-S4-02`).
     retained_call_spill: bool,
+    /// `Param` names appearing in `InitReg(SP)` offsets or safe SP-alignment predicates (`R8-S4-01`).
+    sp_offset_params: BTreeSet<String>,
+    /// `Param` names appearing in non-SP assumptions, non-SP registers, or stored memory values (`R8-S4-01`).
+    non_sp_params: BTreeSet<String>,
 }
 
 impl VerifiedFragBuilder {
@@ -314,6 +322,8 @@ impl VerifiedFragBuilder {
         let pre_entry_mem = entry_state.stack_mem.clone();
         let mut used_params = BTreeSet::new();
         let mut used_mems = BTreeSet::new();
+        let mut sp_offset_params = BTreeSet::new();
+        let mut non_sp_params = BTreeSet::new();
         let mut frame_escaped = false;
         for p in &pre_assumptions {
             collect_free_params_pred(p, &mut used_params);
@@ -321,6 +331,7 @@ impl VerifiedFragBuilder {
             if pred_leaks_init_sp(p) {
                 frame_escaped = true;
             }
+            collect_sp_and_other_pred_params(p, &mut sp_offset_params, &mut non_sp_params);
         }
         for (idx, r) in pre_entry_regs.iter().enumerate().skip(1) {
             collect_free_params_expr(r, &mut used_params);
@@ -328,14 +339,22 @@ impl VerifiedFragBuilder {
             if idx == reg::SP as usize {
                 if !(expr_mentions_init_sp(r) && expr_is_pure_sp_offset(r)) {
                     frame_escaped = true;
+                } else {
+                    collect_free_params_expr(r, &mut sp_offset_params);
                 }
-            } else if expr_mentions_init_sp(r) {
-                frame_escaped = true;
+            } else {
+                if expr_mentions_init_sp(r) {
+                    frame_escaped = true;
+                }
+                collect_free_params_expr(r, &mut non_sp_params);
             }
         }
         collect_free_params_mem(&pre_entry_mem, &mut used_params);
         collect_free_mems_mem(&pre_entry_mem, &mut used_mems);
-        if mem_values_mention_init_sp(&pre_entry_mem) {
+        collect_mem_value_params(&pre_entry_mem, &mut non_sp_params);
+        if mem_values_mention_init_sp(&pre_entry_mem)
+            || !sp_offset_params.is_disjoint(&non_sp_params)
+        {
             frame_escaped = true;
         }
         Self {
@@ -359,6 +378,8 @@ impl VerifiedFragBuilder {
             builder_mems: BTreeSet::new(),
             frame_escaped,
             retained_call_spill: false,
+            sp_offset_params,
+            non_sp_params,
         }
     }
 
@@ -369,8 +390,16 @@ impl VerifiedFragBuilder {
         if rd == reg::SP {
             if !(expr_mentions_init_sp(val) && expr_is_pure_sp_offset(val)) {
                 self.frame_escaped = true;
+            } else {
+                collect_free_params_expr(val, &mut self.sp_offset_params);
             }
-        } else if expr_mentions_init_sp(val) {
+        } else {
+            if expr_mentions_init_sp(val) {
+                self.frame_escaped = true;
+            }
+            collect_free_params_expr(val, &mut self.non_sp_params);
+        }
+        if !self.sp_offset_params.is_disjoint(&self.non_sp_params) {
             self.frame_escaped = true;
         }
     }
@@ -387,6 +416,11 @@ impl VerifiedFragBuilder {
         collect_free_mems_expr(&sp, &mut self.used_mems);
         if !(expr_mentions_init_sp(&sp) && expr_is_pure_sp_offset(&sp)) {
             self.frame_escaped = true;
+        } else {
+            collect_free_params_expr(&sp, &mut self.sp_offset_params);
+            if !self.sp_offset_params.is_disjoint(&self.non_sp_params) {
+                self.frame_escaped = true;
+            }
         }
         self.state.set_reg(reg::SP, sp.clone());
         self.pre_entry_regs[reg::SP as usize] = sp.clone();
@@ -404,7 +438,8 @@ impl VerifiedFragBuilder {
         collect_free_mems_expr(&sa, &mut self.used_mems);
         collect_free_params_expr(&sv, &mut self.used_params);
         collect_free_mems_expr(&sv, &mut self.used_mems);
-        if expr_mentions_init_sp(&sv) {
+        collect_free_params_expr(&sv, &mut self.non_sp_params);
+        if expr_mentions_init_sp(&sv) || !self.sp_offset_params.is_disjoint(&self.non_sp_params) {
             self.frame_escaped = true;
         }
         self.state.store_stack(sa.clone(), sv.clone());
@@ -507,7 +542,8 @@ impl VerifiedFragBuilder {
             Pred::aligned(addr.clone(), 8),
         );
         let val = self.state.reg(rs2);
-        if expr_mentions_init_sp(&val) {
+        collect_free_params_expr(&val, &mut self.non_sp_params);
+        if expr_mentions_init_sp(&val) || !self.sp_offset_params.is_disjoint(&self.non_sp_params) {
             self.frame_escaped = true;
         }
         self.state.store_stack(addr, val);
@@ -816,6 +852,7 @@ impl VerifiedFragBuilder {
         self.builder_mems.insert(mem_name.clone());
         self.state.stack_mem = SymMem::Init(mem_name);
         for (addr, val) in &def.contract.expected_stack {
+            collect_free_params_expr(val, &mut self.non_sp_params);
             if expr_mentions_init_sp(val) {
                 self.frame_escaped = true;
             }
@@ -828,6 +865,14 @@ impl VerifiedFragBuilder {
             if pred_leaks_init_sp(p) {
                 self.frame_escaped = true;
             }
+            collect_sp_and_other_pred_params(
+                p,
+                &mut self.sp_offset_params,
+                &mut self.non_sp_params,
+            );
+        }
+        if !self.sp_offset_params.is_disjoint(&self.non_sp_params) {
+            self.frame_escaped = true;
         }
         self.state.assumptions = def.contract.extra_pre;
     }
@@ -873,6 +918,8 @@ impl VerifiedFragBuilder {
             builder_mems: self.builder_mems,
             frame_escaped: self.frame_escaped,
             retained_call_spill: self.retained_call_spill,
+            sp_offset_params: self.sp_offset_params,
+            non_sp_params: self.non_sp_params,
             fallthrough_reachable: self.reachable,
         }
     }
@@ -904,10 +951,35 @@ fn mem_mentions_init_sp(m: &SymMem) -> bool {
     }
 }
 
+/// Maximum power-of-two hardware stack alignment permitted without poisoning `frame_escaped` (`R8-S4-01`).
+/// Larger moduli (e.g. `1 << 63`) or non-powers-of-two (e.g. `3`) can pin concrete high address bits of `InitReg(SP)`.
+const MAX_SAFE_SP_ALIGN: u64 = 4096;
+
 fn mem_values_mention_init_sp(m: &SymMem) -> bool {
     match m {
         SymMem::Init(_) => false,
         SymMem::Store(inner, _, v) => expr_mentions_init_sp(v) || mem_values_mention_init_sp(inner),
+    }
+}
+
+fn collect_mem_value_params(m: &SymMem, out: &mut BTreeSet<String>) {
+    match m {
+        SymMem::Init(_) => {}
+        SymMem::Store(inner, _, v) => {
+            collect_mem_value_params(inner, out);
+            collect_free_params_expr(v, out);
+        }
+    }
+}
+
+/// Returns `true` iff `e` is composed solely of `Const`, `Param`, `Add`, and `Sub`.
+fn expr_is_pure_const_or_param(e: &SymExpr) -> bool {
+    match e {
+        SymExpr::Const(_) | SymExpr::Param(_) => true,
+        SymExpr::Add(a, b) | SymExpr::Sub(a, b) => {
+            expr_is_pure_const_or_param(a) && expr_is_pure_const_or_param(b)
+        }
+        _ => false,
     }
 }
 
@@ -921,6 +993,11 @@ fn expr_is_pure_sp_offset(e: &SymExpr) -> bool {
         }
         _ => false,
     }
+}
+
+#[inline]
+fn is_safe_sp_alignment(a: &SymExpr, align: u64) -> bool {
+    (1..=MAX_SAFE_SP_ALIGN).contains(&align) && align.is_power_of_two() && expr_is_pure_sp_offset(a)
 }
 
 fn pred_mentions_init_sp(p: &Pred) -> bool {
@@ -940,12 +1017,13 @@ fn pred_mentions_init_sp(p: &Pred) -> bool {
 }
 
 /// Returns `true` iff `p` mentions `InitReg(SP)` in any way other than a positive
-/// `Pred::Aligned(pure_sp_offset, _)` fact (preventing semantic aliasing assumptions such as
-/// `InitReg(A0) == InitReg(SP) - 16` from slipping past spill retention, `R5-S4-02`).
+/// `Pred::Aligned(pure_sp_offset, align)` with power-of-two `1 <= align <= MAX_SAFE_SP_ALIGN`
+/// (preventing semantic aliasing or bit-pinning assumptions such as `Aligned(SP - c, 1<<63)` or
+/// `InitReg(A0) == InitReg(SP) - 16` from slipping past spill retention, `R5-S4-02`, `R8-S4-01`).
 fn pred_leaks_init_sp(p: &Pred) -> bool {
     match p {
         Pred::True | Pred::False => false,
-        Pred::Aligned(a, _) => expr_mentions_init_sp(a) && !expr_is_pure_sp_offset(a),
+        Pred::Aligned(a, align) => expr_mentions_init_sp(a) && !is_safe_sp_alignment(a, *align),
         Pred::And(ps) => ps.iter().any(pred_leaks_init_sp),
         Pred::Eq(a, b)
         | Pred::Ne(a, b)
@@ -956,6 +1034,28 @@ fn pred_leaks_init_sp(p: &Pred) -> bool {
         Pred::Not(sub) => pred_mentions_init_sp(sub),
         Pred::Implies(a, b) => pred_mentions_init_sp(a) || pred_mentions_init_sp(b),
         Pred::Or(ps) => ps.iter().any(pred_mentions_init_sp),
+    }
+}
+
+/// Partition `Param` names in `p` into those appearing inside safe SP-alignment predicates
+/// (`sp_params`) vs those appearing in any other predicate (`other_params`). Any overlap lets
+/// another assumption correlate `InitReg(SP)` with an aliasable address (`R8-S4-01`).
+fn collect_sp_and_other_pred_params(
+    p: &Pred,
+    sp_params: &mut BTreeSet<String>,
+    other_params: &mut BTreeSet<String>,
+) {
+    match p {
+        Pred::True | Pred::False => {}
+        Pred::And(ps) => {
+            for sub in ps {
+                collect_sp_and_other_pred_params(sub, sp_params, other_params);
+            }
+        }
+        Pred::Aligned(a, align) if expr_mentions_init_sp(a) && is_safe_sp_alignment(a, *align) => {
+            collect_free_params_expr(a, sp_params);
+        }
+        other => collect_free_params_pred(other, other_params),
     }
 }
 
@@ -1262,12 +1362,97 @@ pub fn concat_verified(
         }
     }
 
-    // 0d. Cross-fragment SP-escape vs caller-spill-retention coherence (`R5-S4-02`).
-    let bindings_escape = bindings.values().any(expr_mentions_init_sp)
-        || body
-            .pre_assumptions
-            .iter()
-            .any(|p| pred_leaks_init_sp(&p.instantiate(bindings)));
+    // 0d. Cross-fragment SP-escape vs caller-spill-retention coherence (`R5-S4-02`, `R8-S4-01`).
+    let mut combined_sp_params = pro.sp_offset_params.clone();
+    let mut combined_non_sp_params = pro.non_sp_params.clone();
+    let mut bindings_escape = bindings.values().any(expr_mentions_init_sp);
+    for p in &body.sp_offset_params {
+        if let Some(bound) = bindings.get(p) {
+            if !expr_is_pure_const_or_param(bound) {
+                bindings_escape = true;
+            }
+            collect_free_params_expr(bound, &mut combined_sp_params);
+        } else {
+            combined_sp_params.insert(p.clone());
+        }
+    }
+    for p in &body.non_sp_params {
+        if let Some(bound) = bindings.get(p) {
+            collect_free_params_expr(bound, &mut combined_non_sp_params);
+        } else {
+            combined_non_sp_params.insert(p.clone());
+        }
+    }
+    for p in &body.pre_assumptions {
+        let inst_p = p.instantiate(bindings);
+        if pred_leaks_init_sp(&inst_p) {
+            bindings_escape = true;
+        }
+        collect_sp_and_other_pred_params(
+            &inst_p,
+            &mut combined_sp_params,
+            &mut combined_non_sp_params,
+        );
+    }
+    for (idx, r) in body.pre_entry_regs.iter().enumerate().skip(1) {
+        let inst_r = r.instantiate(bindings);
+        if idx == reg::SP as usize {
+            if !(expr_mentions_init_sp(&inst_r) && expr_is_pure_sp_offset(&inst_r)) {
+                bindings_escape = true;
+            } else {
+                collect_free_params_expr(&inst_r, &mut combined_sp_params);
+            }
+        } else {
+            if expr_mentions_init_sp(&inst_r) {
+                bindings_escape = true;
+            }
+            collect_free_params_expr(&inst_r, &mut combined_non_sp_params);
+        }
+    }
+    let inst_body_mem = body.pre_entry_mem.instantiate(bindings);
+    collect_mem_value_params(&inst_body_mem, &mut combined_non_sp_params);
+    if mem_values_mention_init_sp(&inst_body_mem) {
+        bindings_escape = true;
+    }
+    for c in body.label_contracts.values() {
+        let inst_c = c.instantiate(bindings);
+        for p in &inst_c.extra_pre {
+            if pred_leaks_init_sp(p) {
+                bindings_escape = true;
+            }
+            collect_sp_and_other_pred_params(
+                p,
+                &mut combined_sp_params,
+                &mut combined_non_sp_params,
+            );
+        }
+        for (&r, expr) in &inst_c.expected_regs {
+            if r == reg::ZERO {
+                continue;
+            }
+            if r == reg::SP {
+                if !(expr_mentions_init_sp(expr) && expr_is_pure_sp_offset(expr)) {
+                    bindings_escape = true;
+                } else {
+                    collect_free_params_expr(expr, &mut combined_sp_params);
+                }
+            } else {
+                if expr_mentions_init_sp(expr) {
+                    bindings_escape = true;
+                }
+                collect_free_params_expr(expr, &mut combined_non_sp_params);
+            }
+        }
+        for val in inst_c.expected_stack.values() {
+            if expr_mentions_init_sp(val) {
+                bindings_escape = true;
+            }
+            collect_free_params_expr(val, &mut combined_non_sp_params);
+        }
+    }
+    if !combined_sp_params.is_disjoint(&combined_non_sp_params) {
+        bindings_escape = true;
+    }
     let combined_escaped = pro.frame_escaped || body.frame_escaped || bindings_escape;
     let combined_retained = pro.retained_call_spill || body.retained_call_spill;
     if combined_escaped && combined_retained {
@@ -1418,6 +1603,8 @@ pub fn concat_verified(
         builder_mems: merged_bmems,
         frame_escaped: combined_escaped,
         retained_call_spill: combined_retained,
+        sp_offset_params: combined_sp_params,
+        non_sp_params: combined_non_sp_params,
         fallthrough_reachable: body.fallthrough_reachable,
     }
 }

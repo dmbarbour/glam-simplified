@@ -2682,4 +2682,132 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r8_s4_hoare_aligned_modulus_param_and_splice_escape() {
+        use crate::hoare::reg;
+        use glam_eval::LabelId;
+        use std::collections::BTreeMap;
+
+        let solver = BuiltInSymbolicSolver;
+
+        // ------------------------------------------------------------------
+        // R8-S4-01a: Exact 64-bit SP pinning via `Pred::Aligned(..., 1<<63)` + `Aligned(..., 3)`
+        // MUST poison `frame_escaped` and reject caller spill retention across opaque call!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let entry = SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(
+                    SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(0x10010)),
+                    1u64 << 63,
+                ),
+                Pred::aligned(
+                    SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(0x10010)),
+                    3,
+                ),
+            ]);
+            let mut b = VerifiedFragBuilder::new(entry);
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_opaque_call_arity("fn_clobber_0x10000", 16, 0);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R8-S4-01a: Aligned(SP - 0x10010, 1<<63) + Aligned(..., 3) pins SP and MUST reject spill retention"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S4-01b: Correlated `Param("p")` inside `Pred::Aligned(SP - p, 16)` + `Eq(p, PoolAddr(100) + 16)`
+        // MUST poison `frame_escaped` and reject caller spill retention!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let entry = SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(
+                    SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Param("p".into())),
+                    16,
+                ),
+                Pred::eq(
+                    SymExpr::Param("p".into()),
+                    SymExpr::bv_add(SymExpr::PoolAddr(100), SymExpr::Const(16)),
+                ),
+            ]);
+            let mut b = VerifiedFragBuilder::new(entry);
+            b.emit_addi(reg::SP, reg::SP, -16);
+            b.emit_sd(reg::S0, reg::SP, 0);
+            b.emit_load_pool(reg::A0, 100);
+            b.emit_opaque_call_arity("fn_zero_ptr", 16, 1);
+            b.emit_ld(reg::T0, reg::SP, 0);
+            b.add_vc(
+                "spill_intact",
+                Pred::eq(b.state().reg(reg::T0), SymExpr::InitReg(reg::S0)),
+            );
+            let frag = b.finish();
+            assert!(
+                verify_vc_set(&solver, &mut cache, &frag.vcs).is_err(),
+                "R8-S4-01b: Param correlated between SP-Aligned and PoolAddr Eq MUST poison frame_escaped"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R8-S4-01c: `concat_verified` instantiating a label contract's `extra_pre`
+        // or SP-offset `Param` with an aliasable `PoolAddr` MUST poison `combined_escaped`!
+        // ------------------------------------------------------------------
+        {
+            let mut cache = VerifyCache::new();
+            let pro_entry = SymState::entry(vec![Pred::aligned(SymExpr::InitReg(reg::SP), 16)]);
+            let mut pro = VerifiedFragBuilder::new(pro_entry);
+            pro.emit_addi(reg::SP, reg::SP, -16);
+            pro.emit_sd(reg::S0, reg::SP, 0);
+            pro.emit_load_pool(reg::A0, 100);
+            pro.emit_opaque_call_arity("fn_report", 16, 1);
+            let pro_frag = pro.finish();
+
+            let sp_after = SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Const(16));
+            let body_entry = SymState::entry(vec![
+                Pred::aligned(SymExpr::InitReg(reg::SP), 16),
+                Pred::aligned(sp_after.clone(), 16),
+            ]);
+            let mut body = VerifiedFragBuilder::new(body_entry);
+            body.require_entry_sp(sp_after.clone());
+            let mut lbl_regs = BTreeMap::new();
+            lbl_regs.insert(reg::SP, sp_after.clone());
+            let (lref, ldef) = split_typed_label_with_contract(
+                LabelId::new(801, 1),
+                LabelContract {
+                    expected_regs: lbl_regs,
+                    expected_stack: BTreeMap::new(),
+                    extra_pre: vec![Pred::aligned(
+                        SymExpr::bv_sub(SymExpr::InitReg(reg::SP), SymExpr::Param("k".into())),
+                        16,
+                    )],
+                },
+            );
+            body.emit_relax_j(&lref);
+            body.define_label(ldef);
+            let mut bindings = BTreeMap::new();
+            bindings.insert("k".into(), SymExpr::PoolAddr(100));
+            let spliced = concat_verified(pro_frag, body.finish(), &bindings);
+            assert!(
+                spliced
+                    .vcs
+                    .iter()
+                    .any(|(_, vc)| vc.name == "hoare_splice_escaped_frame_spill_retention"),
+                "R8-S4-01c: concat_verified must detect SP leak inside instantiated label_contract.extra_pre"
+            );
+            assert!(
+                verify_vc_set(&solver, &mut cache, &spliced.vcs).is_err(),
+                "R8-S4-01c: spliced fragment with label-contract SP leak + call spill retention must fail"
+            );
+        }
+    }
 }
