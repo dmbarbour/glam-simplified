@@ -161,6 +161,8 @@ impl Env {
              -> Result<Vec<LocalEntry>, (String, KernelError)> {
                 let mut ctx = Vec::with_capacity(params.len());
                 for (pmult, pty) in params {
+                    charge_infer_steps((ctx.len() / 16).max(1))
+                        .map_err(|e| (name.to_string(), e))?;
                     let ps = ensure_sort(env, &mut ctx, pty).map_err(|e| (name.to_string(), e))?;
                     ensure_no_borrow(ps, name, pty).map_err(|e| (name.to_string(), e))?;
                     ensure_binding_mult(*pmult, pty, ps).map_err(|e| (name.to_string(), e))?;
@@ -188,6 +190,7 @@ impl Env {
                         for ctor in ctors {
                             let lbl = format!("inductive {}::{}", name, ctor.name);
                             for (mult, fty) in &ctor.fields {
+                                charge_infer_steps((ctxs[idx].len() / 16).max(1))?;
                                 let fs = ensure_sort(self, &mut ctxs[idx], fty)?;
                                 if !fs.is_prop() {
                                     lvl = lvl.max(fs.level());
@@ -212,15 +215,21 @@ impl Env {
                     })()
                     .map_err(|e| (name.clone(), e))?;
                     let pc = PosCheck::new(self, name, params.len());
-                    let new_psp: Vec<bool> = (0..params.len())
-                        .map(|i| {
-                            let t = PosTarget::Param(params.len() - 1 - i);
-                            ctors
-                                .iter()
-                                .flat_map(|c| &c.fields)
-                                .all(|(_, fty)| pc.strictly_pos(t, fty, 0, 32))
-                        })
-                        .collect();
+                    let mut new_psp = Vec::with_capacity(params.len());
+                    for i in 0..params.len() {
+                        let t = PosTarget::Param(params.len() - 1 - i);
+                        let mut ok = true;
+                        for (_, fty) in ctors.iter().flat_map(|c| &c.fields) {
+                            if !pc
+                                .strictly_pos(t, fty, 0, 32)
+                                .map_err(|e| (name.clone(), e))?
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        new_psp.push(ok);
+                    }
                     let d = self.inductives.get_mut(name).unwrap();
                     if eff_mode != d.mode || lvl != d.level || new_psp != d.param_strictly_positive
                     {
@@ -246,15 +255,22 @@ impl Env {
             let mut reach = vec![vec![false; g_len]; g_len];
             for (i, (name, _, ctors, _)) in group.iter().enumerate() {
                 for (j, (other, _, _, _)) in group.iter().enumerate() {
-                    reach[i][j] = ctors
-                        .iter()
-                        .flat_map(|c| &c.fields)
-                        .any(|(_, f)| mentions_target(self, PosTarget::Data(other), f, 32));
+                    let mut found = false;
+                    for (_, f) in ctors.iter().flat_map(|c| &c.fields) {
+                        if mentions_target(self, PosTarget::Data(other), f, 32)
+                            .map_err(|e| (name.clone(), e))?
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    reach[i][j] = found;
                     charge_infer_step().map_err(|e| (name.clone(), e))?;
                 }
             }
             for k in 0..g_len {
                 for i in 0..g_len {
+                    charge_infer_steps((g_len / 64).max(1)).map_err(|e| (group[i].0.clone(), e))?;
                     if reach[i][k] {
                         for j in 0..g_len {
                             reach[i][j] |= reach[k][j];
@@ -267,19 +283,19 @@ impl Env {
                 for (j, (tname, _, _, _)) in group.iter().enumerate() {
                     if i == j || (reach[i][j] && reach[j][i]) {
                         for ctor in ctors {
-                            if ctor
-                                .fields
-                                .iter()
-                                .any(|(_, f)| !pc.strictly_pos(PosTarget::Data(tname), f, 0, 32))
-                            {
-                                charge_infer_step().map_err(|e| (name.clone(), e))?;
-                                return Err((
-                                    name.clone(),
-                                    KernelError::NonPositiveInductive(
+                            for (_, f) in &ctor.fields {
+                                if !pc
+                                    .strictly_pos(PosTarget::Data(tname), f, 0, 32)
+                                    .map_err(|e| (name.clone(), e))?
+                                {
+                                    return Err((
                                         name.clone(),
-                                        ctor.name.clone(),
-                                    ),
-                                ));
+                                        KernelError::NonPositiveInductive(
+                                            name.clone(),
+                                            ctor.name.clone(),
+                                        ),
+                                    ));
+                                }
                             }
                             charge_infer_step().map_err(|e| (name.clone(), e))?;
                         }
@@ -587,7 +603,7 @@ fn copy_status(
 ) -> Result<CopyStatus, KernelError> {
     match s {
         Sort::Prop | Sort::Borrow(_) => Ok(CopyStatus::Copyable),
-        Sort::Comp(_) => Ok(CopyStatus::NonCopyable),
+        Sort::Comp(_, _) => Ok(CopyStatus::NonCopyable),
         Sort::Val(0, m) if !m.is_substructural() => Ok(CopyStatus::Copyable),
         Sort::Val(_, m) if !m.is_substructural() => Ok(CopyStatus::NonCopyable),
         Sort::Val(_, _) => rigid_substructural_status(env, ctx, ty, 32),
@@ -784,7 +800,7 @@ fn unwrap_borrow(env: &Env, ty: &Term) -> Result<(bool, Term), KernelError> {
 fn ensure_first_order(s: Sort, label: &str, ty: &Term) -> Result<(), KernelError> {
     match s {
         Sort::Prop | Sort::Val(_, _) => Ok(()),
-        Sort::Comp(_) => Err(KernelError::FirstClassFunctionForbidden(
+        Sort::Comp(_, _) => Err(KernelError::FirstClassFunctionForbidden(
             label.into(),
             ty.clone().into(),
         )),
@@ -995,26 +1011,44 @@ impl<'a> PosTarget<'a> {
     }
 }
 
-fn mentions_target(env: &Env, target: PosTarget<'_>, term: &Term, depth: usize) -> bool {
+fn mentions_target(
+    env: &Env,
+    target: PosTarget<'_>,
+    term: &Term,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    charge_infer_step()?;
     if depth == 0 {
-        return true;
+        return Ok(true);
     }
-    let Ok(w) = whnf_if_redex(env, term) else {
-        return true;
+    let w = match whnf_if_redex(env, term) {
+        Ok(w) => w,
+        Err(e @ KernelError::ReductionFuelExhausted) => return Err(e),
+        Err(_) => return Ok(true),
     };
     match (&*w, target) {
-        (Term::DataTy { name, .. }, PosTarget::Data(t)) if name == t => true,
-        (Term::Var(i), PosTarget::Param(p)) if *i == p => true,
-        _ => w
-            .try_visit_children(&mut |d, c| {
+        (Term::DataTy { name, .. }, PosTarget::Data(t)) if name == t => Ok(true),
+        (Term::Var(i), PosTarget::Param(p)) if *i == p => Ok(true),
+        _ => {
+            enum Hit {
+                Found,
+                Err(KernelError),
+            }
+            match w.try_visit_children(&mut |d, c| {
                 let Some(st) = target.shift(d) else {
-                    return Err(());
+                    return Err(Hit::Found);
                 };
-                (!mentions_target(env, st, c, depth - 1))
-                    .then_some(())
-                    .ok_or(())
-            })
-            .is_err(),
+                if mentions_target(env, st, c, depth - 1).map_err(Hit::Err)? {
+                    Err(Hit::Found)
+                } else {
+                    Ok(())
+                }
+            }) {
+                Ok(()) => Ok(false),
+                Err(Hit::Found) => Ok(true),
+                Err(Hit::Err(e)) => Err(e),
+            }
+        }
     }
 }
 
@@ -1039,11 +1073,11 @@ impl<'a> PosCheck<'a> {
         bdepth: usize,
         body: &Term,
         depth: usize,
-    ) -> bool {
-        target
-            .shift(1)
-            .zip(bdepth.checked_add(1))
-            .is_some_and(|(st, nb)| self.strictly_pos(st, body, nb, depth))
+    ) -> Result<bool, KernelError> {
+        let Some((st, nb)) = target.shift(1).zip(bdepth.checked_add(1)) else {
+            return Ok(false);
+        };
+        self.strictly_pos(st, body, nb, depth)
     }
 
     fn strictly_pos(
@@ -1052,12 +1086,15 @@ impl<'a> PosCheck<'a> {
         term: &Term,
         bdepth: usize,
         depth: usize,
-    ) -> bool {
+    ) -> Result<bool, KernelError> {
+        charge_infer_step()?;
         if depth == 0 {
-            return false;
+            return Ok(false);
         }
-        let Ok(w) = whnf_if_redex(self.env, term) else {
-            return false;
+        let w = match whnf_if_redex(self.env, term) {
+            Ok(w) => w,
+            Err(e @ KernelError::ReductionFuelExhausted) => return Err(e),
+            Err(_) => return Ok(false),
         };
         match &*w {
             Term::DataTy { name, args } if name == self.self_name => {
@@ -1069,43 +1106,50 @@ impl<'a> PosCheck<'a> {
                             .and_then(|base| base.checked_add(bdepth))
                             .is_some_and(|exp| matches!(a, Term::Var(v) if *v == exp))
                     });
-                uniform
-                    || args
-                        .iter()
-                        .all(|a| !mentions_target(self.env, target, a, depth - 1))
+                if uniform {
+                    return Ok(true);
+                }
+                for a in args {
+                    if mentions_target(self.env, target, a, depth - 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            Term::DataTy { name, args } => self.env.get_inductive(name).is_some_and(|decl| {
-                args.len() == decl.param_strictly_positive.len()
-                    && args
-                        .iter()
-                        .zip(&decl.param_strictly_positive)
-                        .all(|(a, &sp)| {
-                            if sp {
-                                self.strictly_pos(target, a, bdepth, depth - 1)
-                            } else {
-                                !mentions_target(self.env, target, a, depth - 1)
-                            }
-                        })
-            }),
+            Term::DataTy { name, args } => {
+                let Some(decl) = self.env.get_inductive(name) else {
+                    return Ok(false);
+                };
+                if args.len() != decl.param_strictly_positive.len() {
+                    return Ok(false);
+                }
+                for (a, &sp) in args.iter().zip(&decl.param_strictly_positive) {
+                    let ok = if sp {
+                        self.strictly_pos(target, a, bdepth, depth - 1)?
+                    } else {
+                        !mentions_target(self.env, target, a, depth - 1)?
+                    };
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             Term::Pi {
                 param_ty, body_ty, ..
-            } => {
-                !mentions_target(self.env, target, param_ty, depth - 1)
-                    && self.under_binder(target, bdepth, body_ty, depth - 1)
-            }
-            Term::App { fun, arg } => {
-                !mentions_target(self.env, target, arg, depth - 1)
-                    && self.strictly_pos(target, fun, bdepth, depth - 1)
-            }
+            } => Ok(!mentions_target(self.env, target, param_ty, depth - 1)?
+                && self.under_binder(target, bdepth, body_ty, depth - 1)?),
+            Term::App { fun, arg } => Ok(!mentions_target(self.env, target, arg, depth - 1)?
+                && self.strictly_pos(target, fun, bdepth, depth - 1)?),
             // Explicit whitelist of strictly-positive type formers (`R3-S1-02`).
-            w if w.is_leaf() => true,
+            w if w.is_leaf() => Ok(true),
             Term::Sigma { fst_ty, snd_ty, .. } => {
-                self.strictly_pos(target, fst_ty, bdepth, depth - 1)
-                    && self.under_binder(target, bdepth, snd_ty, depth - 1)
+                Ok(self.strictly_pos(target, fst_ty, bdepth, depth - 1)?
+                    && self.under_binder(target, bdepth, snd_ty, depth - 1)?)
             }
             Term::ArrayTy { len, elem_ty } => {
-                !mentions_target(self.env, target, len, depth - 1)
-                    && self.strictly_pos(target, elem_ty, bdepth, depth - 1)
+                Ok(!mentions_target(self.env, target, len, depth - 1)?
+                    && self.strictly_pos(target, elem_ty, bdepth, depth - 1)?)
             }
             Term::LazyTy(inner) | Term::BorrowTy(inner) | Term::IsFlat(inner) => {
                 self.strictly_pos(target, inner, bdepth, depth - 1)
@@ -1114,12 +1158,10 @@ impl<'a> PosCheck<'a> {
                 cond,
                 then_br,
                 else_br,
-            } => {
-                !mentions_target(self.env, target, cond, depth - 1)
-                    && self.strictly_pos(target, then_br, bdepth, depth - 1)
-                    && self.strictly_pos(target, else_br, bdepth, depth - 1)
-            }
-            other => !mentions_target(self.env, target, other, depth - 1),
+            } => Ok(!mentions_target(self.env, target, cond, depth - 1)?
+                && self.strictly_pos(target, then_br, bdepth, depth - 1)?
+                && self.strictly_pos(target, else_br, bdepth, depth - 1)?),
+            other => Ok(!mentions_target(self.env, target, other, depth - 1)?),
         }
     }
 }
@@ -1255,11 +1297,11 @@ fn ensure_sort(env: &Env, ctx: &mut Vec<LocalEntry>, ty: &Term) -> Result<Sort, 
     Ok(s)
 }
 
-fn pi_sort(s1: Sort, s2: Sort) -> Sort {
-    if s2.is_prop() && !s1.is_borrow() {
+fn pi_sort(fn_mode: ResourceMode, s1: Sort, s2: Sort) -> Sort {
+    if s2.is_prop() && !s1.is_borrow() && !fn_mode.is_substructural() {
         Sort::Prop
     } else {
-        Sort::Comp(s1.level().max(s2.level()))
+        Sort::Comp(s1.level().max(s2.level()), fn_mode)
     }
 }
 
@@ -1448,6 +1490,7 @@ fn infer(
 
         Term::Pi {
             mult,
+            fn_mode,
             param_ty,
             body_ty,
         } => {
@@ -1458,7 +1501,7 @@ fn infer(
                 ensure_no_borrow(s2, "Pi.return", body_ty)?;
                 Ok(s2)
             })?;
-            Ok((Term::Sort(pi_sort(s1, s2)), z()))
+            Ok((Term::Sort(pi_sort(*fn_mode, s1, s2)), z()))
         }
 
         Term::Lam {
@@ -1479,7 +1522,28 @@ fn infer(
                 Ok((bt, bu))
             })?;
             check_mult(n, exp, body_u.pop_last())?;
-            let fn_ty = Term::pi(*mult, (**param_ty).clone(), body_ty);
+            // `R15-S1-02`: encode one-shot/unique closure capture discipline in `Pi.fn_mode`.
+            let mut cap_mode = ResourceMode::UNRESTRICTED;
+            if mode != Usage::Zero {
+                for (i, &used) in body_u.0.iter().enumerate().take(ctx.len()) {
+                    if used != Usage::Zero {
+                        let tail = ctx.split_off(i);
+                        let m = (|| -> Result<ResourceMode, KernelError> {
+                            let es = ensure_sort(env, ctx, &tail[0].ty)?;
+                            if !es.is_prop()
+                                && (tail[0].mult == Usage::One || es.mode().is_substructural())
+                            {
+                                Ok(ResourceMode::LINEAR.join(es.mode()))
+                            } else {
+                                Ok(ResourceMode::UNRESTRICTED)
+                            }
+                        })();
+                        ctx.extend(tail);
+                        cap_mode = cap_mode.join(m?);
+                    }
+                }
+            }
+            let fn_ty = Term::pi_mode(*mult, cap_mode, (**param_ty).clone(), body_ty);
             Ok((fn_ty, body_u))
         }
 
@@ -1490,6 +1554,7 @@ fn infer(
                 mult,
                 param_ty,
                 body_ty,
+                ..
             } = &w
             else {
                 return Err(KernelError::ExpectedPi(Box::new(w)));
@@ -1892,6 +1957,8 @@ fn infer_data_and_effects(
             let arg_use = mode * *mult;
             let body_u = with_rec_locals(ctx, *mult, arg_use, arg_ty, ret_ty, |ctx| {
                 let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
+                let body_s = ensure_sort(env, ctx, &body_ty)?;
+                forbid_prop_runtime_capture(env, ctx, mode, body_s, &body_u, "Prop.Rec")?;
                 check_mult(n + 1, arg_use, body_u.pop_last())?;
                 let _ = body_u.pop_last();
                 expect_sub(env, ctx, &body_ty, &shift_bounded(ret_ty, 1, 1)?)?;
@@ -2406,9 +2473,10 @@ fn as_binder(t: &Term) -> Option<(u8, Usage, &Term, &Term)> {
     match t {
         Term::Pi {
             mult,
+            fn_mode,
             param_ty,
             body_ty,
-        } => Some((0, *mult, param_ty, body_ty)),
+        } => Some((10 + fn_mode.tag(), *mult, param_ty, body_ty)),
         Term::Lam {
             mult,
             param_ty,
@@ -2431,34 +2499,23 @@ fn as_subterms(t: &Term) -> Option<(u8, usize, [&Term; 3])> {
         Term::Force(x) => Some((2, 1, [x, D, D])),
         Term::IsFlat(x) => Some((3, 1, [x, D, D])),
         Term::BorrowTy(x) => Some((4, 1, [x, D, D])),
-        Term::App { fun: a, arg: b } => Some((5, 2, [a, b, D])),
         Term::ArrayTy { len: a, elem_ty: b } => Some((6, 2, [a, b, D])),
         Term::TryAlt {
             primary: a,
             fallback: b,
         } => Some((7, 2, [a, b, D])),
-        Term::Eq {
-            ty: a,
-            lhs: b,
-            rhs: c,
-        } => Some((8, 3, [a, b, c])),
         Term::If {
             cond: a,
             then_br: b,
             else_br: c,
         } => Some((9, 3, [a, b, c])),
-        Term::Pair {
-            fst_mult: m,
-            fst: a,
-            snd: b,
-            sigma_ty: t,
-        } => Some((10 + m.tag(), 3, [t, a, b])),
         _ => None,
     }
 }
 
 /// Stratified subtyping preorder `a <: b` extending `def_eq` with sort subsorting
-/// (`Val(u, m1) <: Val(u, m2) <: Comp(u)`) and contravariant/covariant `Pi`.
+/// (`Val(u, m1) <: Val(u, m2)`, `Val(u, m1) <: Comp(u, m2)`, `Comp(u, m1) <: Comp(u, m2)` for `m1 ⊆ m2`)
+/// and contravariant/covariant `Pi`.
 fn sub_ty_inner(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -2488,15 +2545,18 @@ fn sub_ty_inner(
         (
             Term::Pi {
                 mult: m1,
+                fn_mode: fm1,
                 param_ty: p1,
                 body_ty: b1,
             },
             Term::Pi {
                 mult: m2,
+                fn_mode: fm2,
                 param_ty: p2,
                 body_ty: b2,
             },
-        ) => Ok(m1 == m2
+        ) => Ok(fm1.is_subset_of(*fm2)
+            && m1 == m2
             && sub_ty_inner(env, ctx, p2, p1, fuel, depth - 1)?
             && with_local(ctx, *m2, clone_metered(p2, fuel)?, |ctx| {
                 sub_ty_inner(env, ctx, b1, b2, fuel, depth - 1)
@@ -2535,11 +2595,13 @@ fn join_types(
         (
             Term::Pi {
                 mult: m1,
+                fn_mode: fm1,
                 param_ty: p1,
                 body_ty: b1,
             },
             Term::Pi {
                 mult: m2,
+                fn_mode: fm2,
                 param_ty: p2,
                 body_ty: b2,
             },
@@ -2548,7 +2610,7 @@ fn join_types(
             let jb = with_local(ctx, *m1, p1_c.clone(), |ctx| {
                 join_types(env, ctx, b1, b2, fuel, depth - 1)
             })?;
-            Ok(Term::pi(*m1, p1_c, jb))
+            Ok(Term::pi_mode(*m1, fm1.join(*fm2), p1_c, jb))
         }
         _ => Err(KernelError::TypeMismatch {
             expected: Box::new(a.clone()),
@@ -2595,6 +2657,101 @@ fn def_eq_inner(
     def_eq_after_whnf(env, ctx, &wa, &wb, fuel, depth - 1)
 }
 
+/// Type-directed definitional equality `a ≡ b : ty` (`R15-S1-03`, `R15-S1-04`),
+/// invariant under stratified `Pi` subtyping (`Prop` irrelevance, `Pi` eta, subsingleton & struct eta).
+fn def_eq_at(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+    a: &Term,
+    b: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    let _guard = DepthGuard::enter()?;
+    if term_eq_metered(a, b, fuel)? {
+        return Ok(true);
+    }
+    if *fuel == 0 || depth == 0 {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
+    *fuel -= 1;
+    charge_infer_step()?;
+    let wt = whnf_cow(env, ty, fuel, MAX_WHNF_DEPTH)?;
+    if is_prop(env, ctx, &wt)? {
+        return Ok(true);
+    }
+    match &*wt {
+        Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+            ..
+        } => {
+            let (wa, wb) = (
+                whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?,
+                whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?,
+            );
+            if term_eq_metered(&wa, &wb, fuel)? {
+                return Ok(true);
+            }
+            def_eq_pi_eta(
+                env,
+                ctx,
+                *mult,
+                param_ty,
+                body_ty,
+                &wa,
+                &wb,
+                fuel,
+                depth - 1,
+            )
+        }
+        Term::DataTy { .. } => {
+            if is_def_subsingleton(env, ctx, &wt, fuel, depth - 1)? {
+                return Ok(true);
+            }
+            let (wa, wb) = (
+                whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?,
+                whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?,
+            );
+            if term_eq_metered(&wa, &wb, fuel)?
+                || def_eq_structural(env, ctx, &wa, &wb, fuel, depth - 1)?
+            {
+                return Ok(true);
+            }
+            def_eq_struct_eta(env, ctx, &wa, &wb, &wt, fuel, depth - 1)
+        }
+        _ => def_eq_inner(env, ctx, a, b, fuel, depth - 1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn def_eq_pi_eta(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    mult: Usage,
+    param_ty: &Term,
+    body_ty: &Term,
+    wa: &Term,
+    wb: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    let p_owned = clone_metered(param_ty, fuel)?;
+    with_local(ctx, mult, p_owned, |ctx| {
+        let apply_v0 = |t: &Term, fuel: &mut usize| -> Result<Term, KernelError> {
+            match t {
+                Term::Lam { body, .. } => clone_metered(body, fuel),
+                other => Ok(Term::app(shift_bounded(other, 1, 0)?, Term::Var(0))),
+            }
+        };
+        let fa = apply_v0(wa, fuel)?;
+        let fb = apply_v0(wb, fuel)?;
+        def_eq_at(env, ctx, body_ty, &fa, &fb, fuel, depth)
+    })
+}
+
 fn def_eq_after_whnf(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -2606,28 +2763,96 @@ fn def_eq_after_whnf(
     if def_eq_structural(env, ctx, wa, wb, fuel, depth)? {
         return Ok(true);
     }
-    // Fall back to `Prop` proof-irrelevance OR Lean-style structure eta (for non-recursive
-    // single-constructor inductives and `Pi` returning one) ONLY when WHNF + structural disagrees!
-    if let Some(ta) = try_infer_zero(env, ctx, wa)? {
-        let a_prop = is_prop(env, ctx, &ta)?;
-        let a_eta = !a_prop
-            && matches!(
-                &*whnf_cow(env, &ta, fuel, MAX_WHNF_DEPTH)?,
-                Term::DataTy { .. } | Term::Pi { .. }
-            );
-        if (a_prop || a_eta)
-            && let Some(tb) = try_infer_zero(env, ctx, wb)?
-            && def_eq_inner(env, ctx, &ta, &tb, fuel, depth)?
-            && (a_prop || def_eq_struct_eta(env, ctx, wa, wb, &ta, fuel, depth)?)
-        {
-            return Ok(true);
+    // Fall back to type-directed `Prop` irrelevance, `Pi` eta, or Lean-style structure eta
+    // whenever `wa` and `wb` share a common supertype via `join_types` (`R15-S1-03`, `R15-S1-04`).
+    if let Some(ta) = try_infer_zero(env, ctx, wa)?
+        && let Some(tb) = try_infer_zero(env, ctx, wb)?
+    {
+        let ty_lub = if def_eq_inner(env, ctx, &ta, &tb, fuel, depth)? {
+            Some(ta)
+        } else {
+            match join_types(env, ctx, &ta, &tb, fuel, depth) {
+                Ok(t) => Some(t),
+                Err(KernelError::ReductionFuelExhausted) => {
+                    return Err(KernelError::ReductionFuelExhausted);
+                }
+                Err(_) => None,
+            }
+        };
+        if let Some(ty) = ty_lub {
+            let wt = whnf_cow(env, &ty, fuel, MAX_WHNF_DEPTH)?;
+            if is_prop(env, ctx, &wt)? {
+                return Ok(true);
+            }
+            match &*wt {
+                Term::DataTy { .. } => {
+                    return def_eq_struct_eta(env, ctx, wa, wb, &wt, fuel, depth);
+                }
+                Term::Pi {
+                    mult,
+                    param_ty,
+                    body_ty,
+                    ..
+                } => {
+                    return def_eq_pi_eta(env, ctx, *mult, param_ty, body_ty, wa, wb, fuel, depth);
+                }
+                _ => {}
+            }
         }
     }
     Ok(false)
 }
 
+/// Returns `true` iff every two well-typed inhabitants of `ty` are definitionally equal
+/// (`Prop`, non-recursive 1-ctor inductive whose fields are all definitional subsingletons,
+/// or `Pi` into a definitional subsingleton; closes `R15-S1-03` transitivity).
+fn is_def_subsingleton(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    ty: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    let _guard = DepthGuard::enter()?;
+    if depth == 0 || *fuel == 0 {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
+    *fuel -= 1;
+    charge_infer_step()?;
+    let wt = whnf_cow(env, ty, fuel, MAX_WHNF_DEPTH)?;
+    if is_prop(env, ctx, &wt)? {
+        return Ok(true);
+    }
+    match &*wt {
+        Term::DataTy { name, args } => {
+            let Some(decl) = env.get_inductive(name) else {
+                return Ok(false);
+            };
+            if decl.is_recursive || decl.ctors.len() != 1 {
+                return Ok(false);
+            }
+            for (_, fty) in &decl.ctors[0].fields {
+                let inst = subst_params_bounded(fty, args, fuel)?;
+                if !is_def_subsingleton(env, ctx, &inst, fuel, depth - 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+            ..
+        } => with_local(ctx, *mult, clone_metered(param_ty, fuel)?, |ctx| {
+            is_def_subsingleton(env, ctx, body_ty, fuel, depth - 1)
+        }),
+        _ => Ok(false),
+    }
+}
+
 /// Lean 4-style eta-equality for non-recursive single-constructor inductives (`!is_recursive && ctors.len() == 1`),
-/// covering 0-field unit structures, `Ctor(f_0, ..., f_{k-1}) ≡ x`, and `Pi` into structures.
+/// covering definitional subsingletons, `Ctor(f_0, ..., f_{k-1}) ≡ x`, and `Pi` into structures.
 fn def_eq_struct_eta(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -2641,6 +2866,9 @@ fn def_eq_struct_eta(
     if depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
+    if is_def_subsingleton(env, ctx, ty, fuel, depth)? {
+        return Ok(true);
+    }
     let wt = whnf_cow(env, ty, fuel, MAX_WHNF_DEPTH)?;
     match &*wt {
         Term::DataTy { name, args } => {
@@ -2652,9 +2880,6 @@ fn def_eq_struct_eta(
             }
             let ctor = &decl.ctors[0];
             let k = ctor.fields.len();
-            if k == 0 {
-                return Ok(true);
-            }
             let wa = whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?;
             let wb = whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?;
             let (fields, other) = match (&*wa, &*wb) {
@@ -2682,14 +2907,14 @@ fn def_eq_struct_eta(
                 let ret_ty = subst_params_bounded(fty, args, fuel)?;
                 let proj = Term::Match {
                     scrutinee: clone_metered(other, fuel)?.into(),
-                    ret_ty: ret_ty.into(),
+                    ret_ty: ret_ty.clone().into(),
                     arms: vec![crate::term::MatchArm {
                         ctor_idx: 0,
                         field_count: k,
                         body: Term::Var(k - 1 - i),
                     }],
                 };
-                if !def_eq_inner(env, ctx, fval, &proj, fuel, depth - 1)? {
+                if !def_eq_at(env, ctx, &ret_ty, fval, &proj, fuel, depth - 1)? {
                     return Ok(false);
                 }
             }
@@ -2699,6 +2924,7 @@ fn def_eq_struct_eta(
             mult,
             param_ty,
             body_ty,
+            ..
         } => with_local(ctx, *mult, clone_metered(param_ty, fuel)?, |ctx| {
             let fa = Term::app(shift_bounded(a, 1, 0)?, Term::Var(0));
             let fb = Term::app(shift_bounded(b, 1, 0)?, Term::Var(0));
@@ -2706,6 +2932,30 @@ fn def_eq_struct_eta(
         }),
         _ => Ok(false),
     }
+}
+
+fn eq_slice_typed(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    params: &[(Usage, Term)],
+    a: &[Term],
+    b: &[Term],
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    if a.len() != params.len() {
+        return eq_slice(env, ctx, a, b, fuel, depth);
+    }
+    for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+        let pty = subst_params_bounded(&params[i].1, &a[..i], fuel)?;
+        if !def_eq_at(env, ctx, &pty, x, y, fuel, depth)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn def_eq_structural(
@@ -2738,6 +2988,58 @@ fn def_eq_structural(
     match (wa, wb) {
         (Term::IntVal(k1, v1), Term::IntVal(k2, v2)) => {
             Ok(k1 == k2 && k1.normalize(*v1) == k2.normalize(*v2))
+        }
+        (
+            Term::Eq {
+                ty: t1,
+                lhs: l1,
+                rhs: r1,
+            },
+            Term::Eq {
+                ty: t2,
+                lhs: l2,
+                rhs: r2,
+            },
+        ) => Ok(def_eq_inner(env, ctx, t1, t2, fuel, depth)?
+            && def_eq_at(env, ctx, t1, l1, l2, fuel, depth)?
+            && def_eq_at(env, ctx, t1, r1, r2, fuel, depth)?),
+        (Term::App { fun: f1, arg: a1 }, Term::App { fun: f2, arg: a2 }) => {
+            if !def_eq_inner(env, ctx, f1, f2, fuel, depth)? {
+                return Ok(false);
+            }
+            if let Some(fty) = try_infer_zero(env, ctx, f1)?
+                && let Term::Pi { param_ty, .. } = &*whnf_cow(env, &fty, fuel, MAX_WHNF_DEPTH)?
+            {
+                return def_eq_at(env, ctx, param_ty, a1, a2, fuel, depth);
+            }
+            def_eq_inner(env, ctx, a1, a2, fuel, depth)
+        }
+        (
+            Term::Pair {
+                fst_mult: m1,
+                fst: a1,
+                snd: b1,
+                sigma_ty: t1,
+            },
+            Term::Pair {
+                fst_mult: m2,
+                fst: a2,
+                snd: b2,
+                sigma_ty: t2,
+            },
+        ) => {
+            if m1 != m2 || !def_eq_inner(env, ctx, t1, t2, fuel, depth)? {
+                return Ok(false);
+            }
+            if let Some((_, ft, st)) = ok_or_fuel(expect_sigma(env, t1))? {
+                if !def_eq_at(env, ctx, &ft, a1, a2, fuel, depth)? {
+                    return Ok(false);
+                }
+                let st_inst = subst_top_bounded(&st, a1)?;
+                return def_eq_at(env, ctx, &st_inst, b1, b2, fuel, depth);
+            }
+            Ok(def_eq_inner(env, ctx, a1, a2, fuel, depth)?
+                && def_eq_inner(env, ctx, b1, b2, fuel, depth)?)
         }
         (
             Term::Lam {
@@ -2914,7 +3216,14 @@ fn def_eq_structural(
                 def_eq_inner(env, ctx, b1, b2, fuel, depth)
             })?),
         (Term::DataTy { name: n1, args: a1 }, Term::DataTy { name: n2, args: a2 }) => {
-            Ok(n1 == n2 && eq_slice(env, ctx, a1, a2, fuel, depth)?)
+            if n1 != n2 {
+                return Ok(false);
+            }
+            if let Some(decl) = env.get_inductive(n1) {
+                eq_slice_typed(env, ctx, &decl.params, a1, a2, fuel, depth)
+            } else {
+                eq_slice(env, ctx, a1, a2, fuel, depth)
+            }
         }
         (
             Term::Ctor {
@@ -2929,10 +3238,32 @@ fn def_eq_structural(
                 type_args: t2,
                 fields: f2,
             },
-        ) => Ok(n1 == n2
-            && c1 == c2
-            && eq_slice(env, ctx, t1, t2, fuel, depth)?
-            && eq_slice(env, ctx, f1, f2, fuel, depth)?),
+        ) => {
+            if n1 != n2 || c1 != c2 {
+                return Ok(false);
+            }
+            if let Some(decl) = env.get_inductive(n1) {
+                if !eq_slice_typed(env, ctx, &decl.params, t1, t2, fuel, depth)? {
+                    return Ok(false);
+                }
+                if let Some(ctor) = decl.ctors.get(*c1)
+                    && f1.len() == f2.len()
+                    && f1.len() == ctor.fields.len()
+                {
+                    for ((x, y), (_, fty)) in f1.iter().zip(f2).zip(&ctor.fields) {
+                        let inst = subst_params_bounded(fty, t1, fuel)?;
+                        if !def_eq_at(env, ctx, &inst, x, y, fuel, depth)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+            Ok(
+                eq_slice(env, ctx, t1, t2, fuel, depth)?
+                    && eq_slice(env, ctx, f1, f2, fuel, depth)?,
+            )
+        }
         (Term::PrimOp { op: o1, args: a1 }, Term::PrimOp { op: o2, args: a2 }) => {
             Ok(o1 == o2 && eq_slice(env, ctx, a1, a2, fuel, depth)?)
         }

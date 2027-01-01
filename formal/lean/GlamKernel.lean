@@ -6,6 +6,8 @@ import GlamKernel.Typing
 import GlamKernel.Metatheory
 
 -- Verify zero `sorryAx` and zero custom axioms on every flagship metatheory theorem.
+#print axioms GlamKernel.GlamSort.mode_mono
+#print axioms GlamKernel.GlamSort.substructural_val_not_sub_unr_comp
 #print axioms GlamKernel.steps_confluent
 #print axioms GlamKernel.SubTy.trans
 #print axioms GlamKernel.HasType.weaken
@@ -17,6 +19,8 @@ import GlamKernel.Metatheory
 #print axioms GlamKernel.borrowTy_forbidden_in_sigma_snd
 #print axioms GlamKernel.borrowTy_forbidden_in_lazyTy
 #print axioms GlamKernel.second_class_function_not_first_order
+#print axioms GlamKernel.one_shot_closure_capture_discipline
+#print axioms GlamKernel.substructural_pi_cannot_bind_many
 #print axioms GlamKernel.speculation_unique_isolation
 #print axioms GlamKernel.speculation_failure_payload_discardable
 #print axioms GlamKernel.prop_sigma_no_large_elim

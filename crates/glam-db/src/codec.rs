@@ -301,7 +301,8 @@ fn fmt_term_brief_inner(
                 glam_kernel::Sort::Prop => "Prop".to_string(),
                 glam_kernel::Sort::Val(u, m) if !m.is_substructural() => format!("Type {u}"),
                 glam_kernel::Sort::Val(u, m) => format!("Type {u} {m:?}"),
-                glam_kernel::Sort::Comp(u) => format!("Comp {u}"),
+                glam_kernel::Sort::Comp(u, m) if !m.is_substructural() => format!("Comp {u}"),
+                glam_kernel::Sort::Comp(u, m) => format!("Comp {u} {m:?}"),
                 glam_kernel::Sort::Borrow(u) => format!("Borrow {u}"),
             };
             let _ = push_capped(out, &label, max_len, truncated);
@@ -330,6 +331,7 @@ fn fmt_term_brief_inner(
             mult,
             param_ty,
             body_ty,
+            ..
         } => {
             if push_capped(out, &format!("({mult} _) : "), max_len, truncated) {
                 fmt_term_brief_inner(param_ty, next, max_depth, max_len, out, truncated);

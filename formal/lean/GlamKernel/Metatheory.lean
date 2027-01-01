@@ -114,10 +114,12 @@ theorem HasType.ren_zero {Γ Δ e T u} {ρ : Nat → Nat}
     | pi _ _ hbm _ hnb ihA ihB =>
       intro _ Δ ρ hρ
       exact .pi (Or.inl rfl) (ihA rfl hρ) hbm (ihB rfl (hρ.lift _ _ _)) hnb
-    | lam _ _ hbm _ _ _ hnb ihA ihb ihB =>
+    | lam _ _ hbm _ _ _ hnb _ _ ihA ihb ihB _ =>
       intro hm Δ ρ hρ; subst hm
-      exact .lam (Or.inl rfl) (ihA rfl hρ) hbm (ihb rfl (hρ.lift _ _ _)) rfl
+      exact .lam (sorts := fun _ => .type0) (Or.inl rfl) (ihA rfl hρ) hbm (ihb rfl (hρ.lift _ _ _)) rfl
         (ihB rfl (hρ.lift _ _ _)) hnb
+        (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+        (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
     | app _ _ _ hbm _ ihf ihA iha =>
       intro hm Δ ρ hρ; subst hm
       simp only [Term.ren, Term.ren_subst0]
@@ -216,10 +218,12 @@ theorem HasType.to_zero {Γ mode e T u} (h : HasType Γ mode e T u) :
   | var _ hi =>
     simpa [UsageVec.single_zero_mode] using HasType.var (mode := .zero) (Or.inl rfl) hi
   | pi _ hA hbm hB hnb => exact .pi (Or.inl rfl) hA hbm hB hnb
-  | lam _ hA hbm _ _ hB hnb _ ihb _ =>
-    exact .lam (Or.inl rfl) hA hbm
+  | lam _ hA hbm _ _ hB hnb _ _ _ ihb _ _ =>
+    exact .lam (sorts := fun _ => .type0) (Or.inl rfl) hA hbm
       (zero_change_mults ihb (SameTypes.cons rfl (SameTypes.refl _))) rfl
       (zero_change_mults hB (SameTypes.cons rfl (SameTypes.refl _))) hnb
+      (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+      (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
   | app _ _ hA hbm _ ihf _ iha =>
     simpa [Usage.zero_mul, UsageVec.scale_zeros, UsageVec.add_zeros_zeros] using
       HasType.app (Or.inl rfl) ihf hA hbm iha
@@ -480,14 +484,78 @@ theorem HasType.weaken_at {Δ Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVe
         simp [length_weakenCtxPrefix]; omega
       rw [hlen, insZero_zeros, ← hlen2]
       exact .pi hm (HasType.ren_zero hA hρ) hbm (HasType.ren_zero hB (hρ.lift _ _ _)) hnb
-    | @lam _ modeL mL AL _ _ _ _ _ _ hm hA hbm hb hall hB hnb _ ihb _ =>
+    | @lam _ modeL fmL mL AL _ _ _ _ _ u_b sorts hm hA hbm hb hall hB hnb hsorts hcap _ ihb _ _ =>
       intro Δ Γ hEq; subst hEq
       have hρ := renOk_ins Δ e0 Γ
+      have hlenu : u_b.length = (Δ ++ Γ).length := Nat.succ.inj hb.usage_len
+      have hku : Δ.length ≤ u_b.length := by rw [hlenu, List.length_append]; omega
       have hb' := ihb (⟨modeL * mL, AL⟩ :: Δ) Γ rfl
       simp only [List.length_cons, insZero, weakenCtxPrefix] at hb'
       rw [← Term.ren_ext (liftRen_insRen Δ.length), ← Term.ren_ext (liftRen_insRen Δ.length)] at hb'
-      exact .lam hm (HasType.ren_zero hA hρ) hbm hb' hall (HasType.ren_zero hB (hρ.lift _ _ _)) hnb
-    | @app _ _ _ _ _ _ _ _ u_f u_a hm hf hA hbm ha ihf _ iha =>
+      let sorts' : Nat → GlamSort := fun i =>
+        if i < Δ.length then sorts i else if i = Δ.length then .type0 else sorts (i - 1)
+      refine .lam (fm := fmL) (sorts := sorts') hm (HasType.ren_zero hA hρ) hbm hb' hall
+        (HasType.ren_zero hB (hρ.lift _ _ _)) hnb ?_ ?_
+      · intro i hi hne
+        by_cases hlt : i < Δ.length
+        · rw [getU_insZero_lt hlt hku] at hne
+          have hi0 : i < (Δ ++ Γ).length := by rw [List.length_append]; omega
+          have hs0 := HasType.ren_zero (hsorts i hi0 hne) hρ
+          rcases hρ i hi0 with ⟨hi', hty⟩
+          have hren : insRen Δ.length i = i := by simp [insRen, hlt]
+          have hsEq : sorts' i = sorts i := by simp [sorts', hlt]
+          rw [hsEq]
+          simpa [Term.ren, hren, hty hi'] using hs0
+        · by_cases heq : i = Δ.length
+          · subst heq; rw [getU_insZero_eq hku] at hne; exact absurd rfl hne
+          · cases i with
+            | zero => omega
+            | succ j =>
+              have hle : Δ.length ≤ j := by omega
+              rw [getU_insZero_gt hle hku] at hne
+              have hj0 : j < (Δ ++ Γ).length := by
+                simp only [List.length_append, List.length_cons, length_weakenCtxPrefix] at hi ⊢; omega
+              have hs0 := HasType.ren_zero (hsorts j hj0 hne) hρ
+              rcases hρ j hj0 with ⟨hj', hty⟩
+              have hren : insRen Δ.length j = j + 1 := by simp only [insRen]; split <;> omega
+              have h1n : ¬ (j + 1 < Δ.length) := by omega
+              have h2n : ¬ (j + 1 = Δ.length) := by omega
+              have hsEq : sorts' (j + 1) = sorts j := by simp [sorts', h1n, h2n]
+              rw [hsEq]
+              simpa [Term.ren, hren, hty hj'] using hs0
+      · intro i hi hne hnp hsubc
+        by_cases hlt : i < Δ.length
+        · rw [getU_insZero_lt hlt hku] at hne
+          have hi0 : i < (Δ ++ Γ).length := by rw [List.length_append]; omega
+          have hsEq : sorts' i = sorts i := by simp [sorts', hlt]
+          have h1' : i < (weakenCtxPrefix Δ).length := by rw [length_weakenCtxPrefix]; exact hlt
+          rw [hsEq] at hnp hsubc ⊢
+          rw [List.getElem_append_left h1', weakenCtxPrefix_get_mult Δ i hlt h1'] at hsubc
+          have hsubc0 : (Δ ++ Γ)[i].mult = .one ∨ (sorts i).mode.isSubstructural = true := by
+            simpa [List.getElem_append_left hlt] using hsubc
+          exact hcap i hi0 hne hnp hsubc0
+        · by_cases heq : i = Δ.length
+          · subst heq; rw [getU_insZero_eq hku] at hne; exact absurd rfl hne
+          · cases i with
+            | zero => omega
+            | succ j =>
+              have hle : Δ.length ≤ j := by omega
+              rw [getU_insZero_gt hle hku] at hne
+              have hj0 : j < (Δ ++ Γ).length := by
+                simp only [List.length_append, List.length_cons, length_weakenCtxPrefix] at hi ⊢; omega
+              have h1n : ¬ (j + 1 < Δ.length) := by omega
+              have h2n : ¬ (j + 1 = Δ.length) := by omega
+              have hsEq : sorts' (j + 1) = sorts j := by simp [sorts', h1n, h2n]
+              rw [hsEq] at hnp hsubc ⊢
+              have h1' : (weakenCtxPrefix Δ).length ≤ j + 1 := by rw [length_weakenCtxPrefix]; omega
+              rw [List.getElem_append_right h1'] at hsubc
+              have hidx : j + 1 - (weakenCtxPrefix Δ).length = (j - Δ.length) + 1 := by
+                rw [length_weakenCtxPrefix]; omega
+              simp only [hidx, List.getElem_cons_succ] at hsubc
+              have hsubc0 : (Δ ++ Γ)[j].mult = .one ∨ (sorts j).mode.isSubstructural = true := by
+                simpa [List.getElem_append_right hle] using hsubc
+              exact hcap j hj0 hne hnp hsubc0
+    | @app _ _ _ _ _ _ _ _ _ u_f u_a hm hf hA hbm ha ihf _ iha =>
       intro Δ Γ hEq; subst hEq
       have hρ := renOk_ins Δ e0 Γ
       have hlenf : u_f.length = (Δ ++ Γ).length := hf.usage_len
@@ -874,10 +942,12 @@ theorem HasType.subst_zero {Γ Δ e T u} {σ : Nat → Term}
     | pi _ _ hbm _ hnb ihA ihB =>
       intro _ Δ σ hσ
       exact .pi (Or.inl rfl) (ihA rfl hσ) hbm (ihB rfl (hσ.lift _ _ _)) hnb
-    | lam _ _ hbm _ _ _ hnb ihA ihb ihB =>
+    | lam _ _ hbm _ _ _ hnb _ _ ihA ihb ihB _ =>
       intro hm Δ σ hσ; subst hm
-      exact .lam (Or.inl rfl) (ihA rfl hσ) hbm (ihb rfl (hσ.lift _ _ _)) rfl
+      exact .lam (sorts := fun _ => .type0) (Or.inl rfl) (ihA rfl hσ) hbm (ihb rfl (hσ.lift _ _ _)) rfl
         (ihB rfl (hσ.lift _ _ _)) hnb
+        (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+        (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
     | app _ _ _ hbm _ ihf ihA iha =>
       intro hm Δ σ hσ; subst hm
       simp only [Term.subst, Term.subst_subst0]
@@ -1066,7 +1136,7 @@ theorem type_regularity {Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVec}
   | boolVal _ => exact ⟨_, .boolTy (Or.inl rfl)⟩
   | var _ hi => exact hwf.lookup_sort _ hi
   | pi _ _ _ _ _ => exact ⟨_, .sort (Or.inl rfl)⟩
-  | lam _ hA hbm _ _ hB hnb =>
+  | lam _ hA hbm _ _ hB hnb _ _ =>
     exact ⟨_, .pi (Or.inl rfl) hA hbm
       (HasType.zero_change_mults hB (HasType.SameTypes.cons rfl (HasType.SameTypes.refl _))) hnb⟩
   | app _ hf hA hbm ha ihf _ _ =>
@@ -1111,8 +1181,8 @@ theorem borrowTy_never_first_order {Γ A s u}
   exact ⟨rfl, rfl⟩
 
 /-- **Borrow Non-Escape in `Pi` return types:** no function can return a `&B` borrow type. -/
-theorem borrowTy_forbidden_in_pi_return {Γ mode m A B T u} :
-    ¬ HasType Γ mode (.pi m A (.borrowTy B)) T u := by
+theorem borrowTy_forbidden_in_pi_return {Γ mode fm m A B T u} :
+    ¬ HasType Γ mode (.pi fm m A (.borrowTy B)) T u := by
   intro h
   rcases HasType.pi_inv h with ⟨_, s2, _, _, hB, hnb, _⟩
   have ⟨_, hb⟩ := borrowTy_never_first_order hB
@@ -1145,30 +1215,32 @@ theorem borrow_obs_cannot_be_borrowTy {Γ B sObs}
   rw [hnfo] at hfo
   cases hfo
 
-/-- **Second-Class Function Isolation:** every `Pi` whose codomain is non-`Prop` has sort `Comp u`,
+/-- **Second-Class Function Isolation:** every `Pi` whose codomain is non-`Prop` has sort `Comp u m`,
     never first-order (`Val` or `Prop`). -/
-theorem second_class_function_not_first_order {Γ m A B s u}
-    (h : HasType Γ .zero (.pi m A B) (.sort s) u)
+theorem second_class_function_not_first_order {Γ fm m A B s u}
+    (h : HasType Γ .zero (.pi fm m A B) (.sort s) u)
     (hNonProp : ∀ s2, HasType (⟨m, A⟩ :: Γ) .zero B (.sort s2) (UsageVec.zeros (Γ.length + 1)) →
       s2.isProp = false) :
-    s.isFirstOrder = false ∧ ∃ lvl, s = .comp lvl := by
+    s.isFirstOrder = false ∧ ∃ lvl m', s = .comp lvl m' ∧ fm.sub m' = true := by
   rcases HasType.pi_inv h with ⟨s1, s2, _, _, hB, _, hsub⟩
   have hs := SubTy.sort_inv hsub
   have hnp := hNonProp s2 hB
-  rcases GlamSort.piSort_nonprop_is_comp (s1 := s1) hnp with ⟨u0, hu0⟩
+  rcases GlamSort.piSort_nonprop_is_comp (fnMode := fm) (s1 := s1) hnp with ⟨u0, hu0⟩
   rw [hu0] at hs
   cases s with
-  | comp u1 => exact ⟨rfl, u1, rfl⟩
+  | comp u1 m1 =>
+    simp [GlamSort.sub] at hs
+    exact ⟨rfl, u1, m1, rfl, hs.2⟩
   | prop => cases hs
   | val _ _ => cases hs
   | borrow _ => cases hs
 
 /-- **Second-Class Functions Forbidden in `Sigma`:** a non-`Prop` `Pi` type cannot inhabit a `Sigma` field. -/
-theorem second_class_function_forbidden_in_sigma_snd {Γ mode m1 A1 m2 A2 B2 T u}
+theorem second_class_function_forbidden_in_sigma_snd {Γ mode m1 A1 fm2 m2 A2 B2 T u}
     (hNonProp : ∀ s2,
       HasType (⟨m2, A2⟩ :: ⟨m1, A1⟩ :: Γ) .zero B2 (.sort s2) (UsageVec.zeros (Γ.length + 2)) →
       s2.isProp = false) :
-    ¬ HasType Γ mode (.sigma m1 A1 (.pi m2 A2 B2)) T u := by
+    ¬ HasType Γ mode (.sigma m1 A1 (.pi fm2 m2 A2 B2)) T u := by
   intro h
   rcases HasType.sigma_inv h with ⟨_, s2, _, _, _, _, hB, hfo, _⟩
   have ⟨hnfo, _⟩ := second_class_function_not_first_order hB hNonProp
@@ -1176,15 +1248,74 @@ theorem second_class_function_forbidden_in_sigma_snd {Γ mode m1 A1 m2 A2 B2 T u
   cases hfo
 
 /-- **Second-Class Functions Forbidden in `LazyTy`:** a non-`Prop` `Pi` type cannot inhabit `LazyTy`. -/
-theorem second_class_function_forbidden_in_lazyTy {Γ mode m A B T u}
+theorem second_class_function_forbidden_in_lazyTy {Γ mode fm m A B T u}
     (hNonProp : ∀ s2, HasType (⟨m, A⟩ :: Γ) .zero B (.sort s2) (UsageVec.zeros (Γ.length + 1)) →
       s2.isProp = false) :
-    ¬ HasType Γ mode (.lazyTy (.pi m A B)) T u := by
+    ¬ HasType Γ mode (.lazyTy (.pi fm m A B)) T u := by
   intro h
   rcases HasType.lazyTy_inv h with ⟨s, hA, hfo, _⟩
   have ⟨hnfo, _⟩ := second_class_function_not_first_order hA hNonProp
   rw [hnfo] at hfo
   cases hfo
+
+/-- **One-Shot Closure Capture Discipline (`R15-S1-02`):**
+    in any runtime (`mode = .one`) closure `λ x : A. b : Pi fm2 m2 A2 B2 | u`, every captured
+    outer variable `i` (`getU u i ≠ .zero`) whose sort is non-`Prop` and linear/substructural
+    forces `LINEAR ⊆ fm2` and `si.mode ⊆ fm2` (cannot be subsumed to unrestricted `Fn`). -/
+theorem one_shot_closure_capture_discipline {Γ m A b fm2 m2 A2 B2 u}
+    (h : HasType Γ .one (.lam m A b) (.pi fm2 m2 A2 B2) u) :
+    ∀ (i : Nat) (hi : i < Γ.length),
+      UsageVec.getU u i ≠ .zero →
+      ∃ si,
+        HasType Γ .zero (Term.shift (i + 1) Γ[i].ty) (.sort si) (UsageVec.zeros Γ.length) ∧
+        (si.isProp = false →
+          (Γ[i].mult = .one ∨ si.mode.isSubstructural = true) →
+          ResourceMode.lin.sub fm2 = true ∧ si.mode.sub fm2 = true) := by
+  have aux : ∀ {Γ' mode e T u}, HasType Γ' mode e T u →
+      e = .lam m A b →
+      SubTy T (.pi fm2 m2 A2 B2) →
+      ∀ (i : Nat) (hi : i < Γ'.length),
+        UsageVec.getU u i ≠ .zero →
+        ∃ si,
+          HasType Γ' .zero (Term.shift (i + 1) Γ'[i].ty) (.sort si) (UsageVec.zeros Γ'.length) ∧
+          (si.isProp = false →
+            (Γ'[i].mult = .one ∨ si.mode.isSubstructural = true) →
+            ResourceMode.lin.sub fm2 = true ∧ si.mode.sub fm2 = true) := by
+    intro Γ' mode e T u h
+    induction h with
+    | @lam _ _ fm1 _ _ _ _ _ _ _ _ sorts _ _ _ _ _ _ _ hsorts hcap =>
+      intro he hsub i hi hne
+      cases he
+      rcases SubTy.pi_inv hsub with ⟨hfm, _, _, _⟩
+      refine ⟨sorts i, hsorts i hi hne, fun hnp hsubc => ?_⟩
+      rcases hcap i hi hne hnp hsubc with ⟨hlin, hmode⟩
+      exact ⟨ResourceMode.sub_trans hlin hfm, ResourceMode.sub_trans hmode hfm⟩
+    | sub _ hsub1 _ ih =>
+      intro he hsub2
+      exact ih he (SubTy.trans hsub1 hsub2)
+    | sort | unitTy | unitVal | boolTy | boolVal | var | pi | app | letE | sigma | pair
+    | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | tryAlt | eqTy | refl =>
+      intro he; cases he
+  exact aux h rfl (SubTy.refl _)
+
+/-- **Substructural `Pi` Cannot Bind `Many` (`R15-S1-01` + `R15-S1-02`):**
+    every substructural `Pi` type (`fm.isSubstructural = true`, e.g., a one-shot closure
+    capturing a linear/unique resource) has a substructural sort under EVERY valid subsorting
+    and therefore can NEVER be bound with multiplicity `Many`. -/
+theorem substructural_pi_cannot_bind_many {Γ fm m A B s u}
+    (h : HasType Γ .zero (.pi fm m A B) (.sort s) u)
+    (hsub : fm.isSubstructural = true) :
+    s.mode.isSubstructural = true ∧ ¬ BindingMultOk .many s := by
+  rcases HasType.pi_inv h with ⟨s1, s2, _, _, _, _, hSubTy⟩
+  have hs := SubTy.sort_inv hSubTy
+  have hm1 := GlamSort.piSort_mode_sub fm s1 s2
+  have hm2 := GlamSort.mode_mono hs
+  have hm := ResourceMode.sub_trans hm1 hm2
+  have hss : s.mode.isSubstructural = true := ResourceMode.isSubstructural_mono hm hsub
+  refine ⟨hss, fun hbm => ?_⟩
+  have hf := hbm rfl
+  rw [hss] at hf
+  cases hf
 
 /-- **Speculation Unique-Capture Isolation (`UniqueCapturedInSpeculation`):**
     in any well-typed `TryAlt primary fallback`, every variable `i` consumed (`getU u i ≠ 0`)
@@ -1214,14 +1345,15 @@ theorem speculation_unique_isolation {Γ mode primary fallback T u}
   | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | eqTy | refl =>
     cases he
 
-/-- **Speculation Failure-Payload Discardability (`H3/BUG-L-TRYALT`, `R7-S1-05`):**
+/-- **Speculation Failure-Payload Discardability (`H3/BUG-L-TRYALT`, `R7-S1-05`, `R15-S1-01`):**
     in any runtime (`mode = .one`) well-typed `TryAlt primary fallback : T`,
     there exists `sndTy` (with `Sigma Many Bool sndTy <: T`) whose discarded failure payload type
-    `sndTy[false]` has a copyable/erased sort (`Prop` or non-substructural). -/
+    `sndTy[false]` has a strictly first-order AND copyable/erased sort (`Prop` or `Val _ UNR`). -/
 theorem speculation_failure_payload_discardable {Γ primary fallback T u}
     (h : HasType Γ .one (.tryAlt primary fallback) T u) :
     ∃ sndTy sFail,
       HasType Γ .zero (Term.subst0 (.boolVal false) sndTy) (.sort sFail) (UsageVec.zeros Γ.length) ∧
+      sFail.isFirstOrder = true ∧
       (sFail.isProp = true ∨ sFail.mode.isSubstructural = false) ∧
       SubTy (.sigma .many .boolTy sndTy) T := by
   generalize he : Term.tryAlt primary fallback = e at h
@@ -1229,10 +1361,11 @@ theorem speculation_failure_payload_discardable {Γ primary fallback T u}
   induction h with
   | @tryAlt Γ' _ _ _ sndTy' _ _ _ _ sFail _ _ _ _ _ _ hFailTy hFailCopy =>
     cases he; subst hm
-    exact ⟨sndTy', sFail, hFailTy rfl, hFailCopy rfl, SubTy.refl _⟩
+    rcases hFailCopy rfl with ⟨hfo, hcp⟩
+    exact ⟨sndTy', sFail, hFailTy rfl, hfo, hcp, SubTy.refl _⟩
   | sub _ hsub _ ih =>
-    rcases ih he hm with ⟨sndTy', sFail, hFailTy, hFailCopy, hs⟩
-    exact ⟨sndTy', sFail, hFailTy, hFailCopy, SubTy.trans hs hsub⟩
+    rcases ih he hm with ⟨sndTy', sFail, hFailTy, hfo, hFailCopy, hs⟩
+    exact ⟨sndTy', sFail, hFailTy, hfo, hFailCopy, SubTy.trans hs hsub⟩
   | sort | unitTy | unitVal | boolTy | boolVal | var | pi | lam | app | letE | sigma | pair
   | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | eqTy | refl =>
     cases he
@@ -1273,7 +1406,7 @@ theorem subject_reduction_zero {Γ : Ctx} {e e' T : Term} {u : UsageVec}
     induction h with
     | sort _ | unitTy _ | unitVal _ | boolTy _ | boolVal _ | var _ _ =>
       intro _ _ _ hstep; cases hstep
-    | @pi _ _ mP _ _ _ _ _ hA hbm hB hnb ihA ihB =>
+    | @pi _ _ _ mP _ _ _ _ _ hA hbm hB hnb ihA ihB =>
       intro _ hwf _ hstep
       cases hstep with
       | piParam hsA =>
@@ -1282,7 +1415,7 @@ theorem subject_reduction_zero {Γ : Ctx} {e e' T : Term} {u : UsageVec}
         exact .pi (Or.inl rfl) hA' hbm hB' hnb
       | piBody hsB =>
         exact .pi (Or.inl rfl) hA hbm (ihB rfl (.cons hwf hA hbm) hsB) hnb
-    | @lam ΓL _ mL AL bL BL s1L s2L _ _ _ hA hbm hb _ hB hnb ihA ihb ihB =>
+    | @lam ΓL _ fmL mL AL bL BL s1L s2L _ _ _ _ hA hbm hb _ hB hnb _ _ ihA ihb ihB _ =>
       intro hm hwf _ hstep; subst hm
       have hbm0 : BindingMultOk (Usage.zero * mL) s1L := fun h => by cases h
       have hwf' : CtxWf (⟨Usage.zero * mL, AL⟩ :: ΓL) := .cons hwf hA hbm0
@@ -1292,21 +1425,25 @@ theorem subject_reduction_zero {Γ : Ctx} {e e' T : Term} {u : UsageVec}
         have hconv : SubTy A' AL := SubTy.of_conv (Conv.symm (Conv.of_step hsA))
         have hb' := HasType.narrow_zero (Usage.zero * mL) hb hconv hA
         have hB' := HasType.narrow_zero (Usage.zero * mL) hB hconv hA
-        have hlam' : HasType ΓL .zero (.lam mL A' bL) (.pi mL A' BL) (UsageVec.zeros ΓL.length) :=
-          .lam (Or.inl rfl) hA' hbm hb' rfl hB' hnb
-        have hPiOrig : HasType ΓL .zero (.pi mL AL BL) (.sort (GlamSort.piSort s1L s2L)) (UsageVec.zeros ΓL.length) :=
+        have hlam' : HasType ΓL .zero (.lam mL A' bL) (.pi fmL mL A' BL) (UsageVec.zeros ΓL.length) :=
+          .lam (sorts := fun _ => .type0) (Or.inl rfl) hA' hbm hb' rfl hB' hnb
+            (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+            (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+        have hPiOrig : HasType ΓL .zero (.pi fmL mL AL BL) (.sort (GlamSort.piSort fmL s1L s2L)) (UsageVec.zeros ΓL.length) :=
           .pi (Or.inl rfl) hA hbm
             (HasType.zero_change_mults hB (HasType.SameTypes.cons rfl (HasType.SameTypes.refl _))) hnb
         exact .sub hlam' (SubTy.of_conv (Conv.pi (Conv.symm (Conv.of_step hsA)) (Conv.refl BL))) hPiOrig
       | lamBody hsb =>
-        exact .lam (Or.inl rfl) hA hbm (ihb rfl hwf' hsb) rfl hB hnb
-    | @app ΓA _ fA _ mA _ BA _ _ _ _ hf hA hbm ha ihf _ iha =>
+        exact .lam (sorts := fun _ => .type0) (Or.inl rfl) hA hbm (ihb rfl hwf' hsb) rfl hB hnb
+          (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+          (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+    | @app ΓA _ fA _ _ mA _ BA _ _ _ _ hf hA hbm ha ihf _ iha =>
       intro hm hwf _ hstep; subst hm
       have ha0 : HasType ΓA .zero _ _ (UsageVec.zeros ΓA.length) := ha.to_zero
       cases hstep with
       | beta _ _ _ _ =>
-        rcases HasType.lam_inv hf with ⟨s1', _, B', _, hA', _, hb', _, hB', _, hSubPi⟩
-        rcases SubTy.pi_inv hSubPi with ⟨rfl, hSubDom, hSubCod⟩
+        rcases HasType.lam_inv hf with ⟨_, s1', _, B', _, hA', _, hb', _, hB', _, hSubPi⟩
+        rcases SubTy.pi_inv hSubPi with ⟨_, rfl, hSubDom, hSubCod⟩
         have ha' : HasType ΓA .zero _ _ (UsageVec.zeros ΓA.length) := .sub ha0 hSubDom hA'
         have hBodySub := HasType.subst0_zero hb' ha'
         rcases type_regularity hwf hf with ⟨_, hPiSort⟩
@@ -1881,15 +2018,74 @@ theorem HasType.subst_at_pure {Δ Γ : Ctx} {mode q : Usage} {A v e T : Term} {u
         simp [length_substCtxPrefix]
       rw [h1, dropAt_zeros, ← h2]
       exact .pi hm (HasType.subst_zero hA hσ) hbm (HasType.subst_zero hB (hσ.lift _ _ _)) hnb
-    | lam hm hA hbm hb hall hB hnb _ ihb _ =>
+    | @lam _ _ fmL _ _ _ _ _ _ _ u_b sorts hm hA hbm hb hall hB hnb hsorts hcap _ ihb _ _ =>
       intro Δ Γ hEq hv0' hv1'; subst hEq
       have hσ := substOkZero_at Δ q A v Γ hv0'
       have hb' := ihb (⟨_, _⟩ :: Δ) Γ rfl hv0' (fun hne => hv1' hne)
       simp only [List.length_cons, dropAt, substCtxPrefix] at hb'
       rw [← Term.subst_ext (liftSubst_substAt Δ.length v),
           ← Term.subst_ext (liftSubst_substAt Δ.length v)] at hb'
-      exact .lam hm (HasType.subst_zero hA hσ) hbm hb' hall (HasType.subst_zero hB (hσ.lift _ _ _)) hnb
-    | @app _ modeA _ argA mA tyA _ _ u_f u_a hm hf hA hbm ha ihf _ iha =>
+      let sorts' : Nat → GlamSort := fun i => if i < Δ.length then sorts i else sorts (i + 1)
+      refine .lam (fm := fmL) (sorts := sorts') hm (HasType.subst_zero hA hσ) hbm hb' hall
+        (HasType.subst_zero hB (hσ.lift _ _ _)) hnb ?_ ?_
+      · intro i hi hne
+        by_cases hlt : i < Δ.length
+        · rw [getU_dropAt_lt hlt] at hne
+          have hi0 : i < (Δ ++ ⟨q, A⟩ :: Γ).length := by simp; omega
+          have hs0 := HasType.subst_zero (hsorts i hi0 hne) hσ
+          have hsEq : sorts' i = sorts i := by simp [sorts', hlt]
+          have h1' : i < (substCtxPrefix v Δ).length := by rw [length_substCtxPrefix]; exact hlt
+          have htyEq : Term.subst (substAt Δ.length v) (Term.shift (i + 1) (Δ ++ ⟨q, A⟩ :: Γ)[i].ty) =
+              Term.shift (i + 1) (substCtxPrefix v Δ ++ Γ)[i].ty := by
+            rw [List.getElem_append_left hlt, List.getElem_append_left h1']
+            exact substCtxPrefix_get_ty v Δ i hlt h1'
+          rw [hsEq, ← htyEq]; exact hs0
+        · have hge : Δ.length ≤ i := by omega
+          rw [getU_dropAt_ge hge] at hne
+          have hi0 : i + 1 < (Δ ++ ⟨q, A⟩ :: Γ).length := by
+            simp only [List.length_append, List.length_cons, length_substCtxPrefix] at hi ⊢; omega
+          have hs0 := HasType.subst_zero (hsorts (i + 1) hi0 hne) hσ
+          have hsEq : sorts' i = sorts (i + 1) := by simp [sorts', hlt]
+          have htyEq : Term.subst (substAt Δ.length v) (Term.shift (i + 1 + 1) (Δ ++ ⟨q, A⟩ :: Γ)[i + 1].ty) =
+              Term.shift (i + 1) (substCtxPrefix v Δ ++ Γ)[i].ty := by
+            rw [List.getElem_append_right (by omega),
+                List.getElem_append_right (by rw [length_substCtxPrefix]; exact hge)]
+            have hsub : i + 1 - Δ.length = (i - Δ.length) + 1 := by omega
+            simp only [hsub, List.getElem_cons_succ, length_substCtxPrefix, Term.shift, Term.subst_ren]
+            rw [Term.ren_as_subst]
+            apply Term.subst_ext; intro k
+            simp only [Function.comp, substAt]
+            have h1' : ¬ (k + (i + 1 + 1) < Δ.length) := by omega
+            have h2' : ¬ (k + (i + 1 + 1) = Δ.length) := by omega
+            simp only [h1', h2', ↓reduceIte]
+            have hk : k + (i + 1 + 1) - 1 = k + (i + 1) := by omega
+            rw [hk]
+          rw [hsEq, ← htyEq]; exact hs0
+      · intro i hi hne hnp hsubc
+        by_cases hlt : i < Δ.length
+        · rw [getU_dropAt_lt hlt] at hne
+          have hi0 : i < (Δ ++ ⟨q, A⟩ :: Γ).length := by simp; omega
+          have hsEq : sorts' i = sorts i := by simp [sorts', hlt]
+          have h1' : i < (substCtxPrefix v Δ).length := by rw [length_substCtxPrefix]; exact hlt
+          rw [hsEq] at hnp hsubc ⊢
+          rw [List.getElem_append_left h1', substCtxPrefix_get_mult v Δ i hlt h1'] at hsubc
+          have hsubc0 : (Δ ++ ⟨q, A⟩ :: Γ)[i].mult = .one ∨ (sorts i).mode.isSubstructural = true := by
+            simpa [List.getElem_append_left hlt] using hsubc
+          exact hcap i hi0 hne hnp hsubc0
+        · have hge : Δ.length ≤ i := by omega
+          rw [getU_dropAt_ge hge] at hne
+          have hi0 : i + 1 < (Δ ++ ⟨q, A⟩ :: Γ).length := by
+            simp only [List.length_append, List.length_cons, length_substCtxPrefix] at hi ⊢; omega
+          have hsEq : sorts' i = sorts (i + 1) := by simp [sorts', hlt]
+          have h1' : (substCtxPrefix v Δ).length ≤ i := by rw [length_substCtxPrefix]; exact hge
+          rw [hsEq] at hnp hsubc ⊢
+          rw [List.getElem_append_right h1'] at hsubc
+          have hsub : i + 1 - Δ.length = (i - Δ.length) + 1 := by omega
+          have hsubc0 : (Δ ++ ⟨q, A⟩ :: Γ)[i + 1].mult = .one ∨ (sorts (i + 1)).mode.isSubstructural = true := by
+            simpa [List.getElem_append_right (by omega : Δ.length ≤ i + 1),
+                   length_substCtxPrefix, hsub] using hsubc
+          exact hcap (i + 1) hi0 hne hnp hsubc0
+    | @app _ modeA _ argA _ mA tyA _ _ u_f u_a hm hf hA hbm ha ihf _ iha =>
       intro Δ Γ hEq hv0' hv1'; subst hEq
       have hσ := substOkZero_at Δ q A v Γ hv0'
       have hlen_fa : u_f.length = (UsageVec.scale (modeA * mA) u_a).length := by
@@ -2384,6 +2580,41 @@ def UsageCompat (Γ : Ctx) (u' u : UsageVec) : Prop :=
 theorem UsageCompat.refl {Γ u} (hl : u.length = Γ.length) : UsageCompat Γ u u :=
   ⟨hl, hl, fun _ _ _ => rfl, fun _ => Usage.le_refl _⟩
 
+private theorem usage_le_add {a1 a2 b1 b2 : Usage} :
+    Usage.le a1 a2 = true → Usage.le b1 b2 = true →
+    Usage.le (a1 + b1) (a2 + b2) = true := by
+  cases a1 <;> cases a2 <;> cases b1 <;> cases b2 <;> decide
+
+private theorem usage_le_mul (k : Usage) {a1 a2 : Usage} :
+    Usage.le a1 a2 = true →
+    Usage.le (k * a1) (k * a2) = true := by
+  cases k <;> cases a1 <;> cases a2 <;> decide
+
+theorem UsageCompat.add {Γ u1' u1 u2' u2}
+    (h1 : UsageCompat Γ u1' u1) (h2 : UsageCompat Γ u2' u2) :
+    UsageCompat Γ (UsageVec.add u1' u2') (UsageVec.add u1 u2) := by
+  rcases h1 with ⟨hl1', hl1, hlin1, hle1⟩
+  rcases h2 with ⟨hl2', hl2, hlin2, hle2⟩
+  refine ⟨by rw [UsageVec.length_add (hl1'.trans hl2'.symm), hl1'],
+          by rw [UsageVec.length_add (hl1.trans hl2.symm), hl1], ?_, ?_⟩
+  · intro i hi hm1
+    rw [UsageVec.getU_add (hl1'.trans hl2'.symm), UsageVec.getU_add (hl1.trans hl2.symm),
+        hlin1 i hi hm1, hlin2 i hi hm1]
+  · intro i
+    rw [UsageVec.getU_add (hl1'.trans hl2'.symm), UsageVec.getU_add (hl1.trans hl2.symm)]
+    exact usage_le_add (hle1 i) (hle2 i)
+
+theorem UsageCompat.scale (k : Usage) {Γ u' u}
+    (h : UsageCompat Γ u' u) :
+    UsageCompat Γ (UsageVec.scale k u') (UsageVec.scale k u) := by
+  rcases h with ⟨hl', hl, hlin, hle⟩
+  refine ⟨by rw [UsageVec.length_scale, hl'], by rw [UsageVec.length_scale, hl], ?_, ?_⟩
+  · intro i hi hm1
+    rw [UsageVec.getU_scale, UsageVec.getU_scale, hlin i hi hm1]
+  · intro i
+    rw [UsageVec.getU_scale, UsageVec.getU_scale]
+    exact usage_le_mul k (hle i)
+
 private theorem boolVal_usage_zeros {Γ mode b T u} (h : HasType Γ mode (.boolVal b) T u) :
     u = UsageVec.zeros Γ.length := by
   generalize he : Term.boolVal b = e at h
@@ -2394,7 +2625,9 @@ private theorem boolVal_usage_zeros {Γ mode b T u} (h : HasType Γ mode (.boolV
   | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | tryAlt | eqTy | refl =>
     cases he
 
-/-- Quantitative CBV / resource-preserving head reduction step at `mode = .one`. -/
+/-- Quantitative CBV / resource-preserving reduction step at `mode = .one`
+    (all head redexes + CBV evaluation-context congruences `appFun`, `appArg`,
+    `letVal`, `ifCond`, `forceInner`). -/
 inductive QuantStep (Γ : Ctx) : Term → Term → Prop where
   | betaPure {m A b v} :
       (∀ A' u, HasType Γ (argMode .one m) v A' u → u = UsageVec.zeros Γ.length) →
@@ -2402,6 +2635,21 @@ inductive QuantStep (Γ : Ctx) : Term → Term → Prop where
   | zetaPure {m A v b} :
       (∀ A' u, HasType Γ (argMode .one m) v A' u → u = UsageVec.zeros Γ.length) →
       QuantStep Γ (.letE m A v b) (Term.subst0 v b)
+  | appFun {f f' a} :
+      QuantStep Γ f f' →
+      QuantStep Γ (.app f a) (.app f' a)
+  | appArg {f a a'} :
+      QuantStep Γ a a' →
+      QuantStep Γ (.app f a) (.app f a')
+  | letVal {m A v v' b} :
+      QuantStep Γ v v' →
+      QuantStep Γ (.letE m A v b) (.letE m A v' b)
+  | ifCond {c c' t e} :
+      QuantStep Γ c c' →
+      QuantStep Γ (.ifE c t e) (.ifE c' t e)
+  | forceInner {e e'} :
+      QuantStep Γ e e' →
+      QuantStep Γ (.force e) (.force e')
   | ifTrue (t e : Term) :
       QuantStep Γ (.ifE (.boolVal true) t e) t
   | ifFalse (t e : Term) :
@@ -2413,9 +2661,25 @@ inductive QuantStep (Γ : Ctx) : Term → Term → Prop where
   | tryAltFalse (m : Usage) (s T fb : Term) :
       QuantStep Γ (.tryAlt (.pair m (.boolVal false) s T) fb) fb
 
+theorem QuantStep.toStep {Γ : Ctx} {e e' : Term} (h : QuantStep Γ e e') : Step e e' := by
+  induction h with
+  | betaPure _ => exact .beta _ _ _ _
+  | zetaPure _ => exact .zeta _ _ _ _
+  | appFun _ ih => exact .appFun ih
+  | appArg _ ih => exact .appArg ih
+  | letVal _ ih => exact .letVal ih
+  | ifCond _ ih => exact .ifCond ih
+  | forceInner _ ih => exact .forceInner ih
+  | ifTrue _ _ => exact .ifTrue _ _
+  | ifFalse _ _ => exact .ifFalse _ _
+  | forceLazy _ => exact .forceLazy _
+  | tryAltTrue _ _ _ _ => exact .tryAltTrue _ _ _ _
+  | tryAltFalse _ _ _ _ => exact .tryAltFalse _ _ _ _
+
 /-- **Quantitative Subject Reduction & Linear Resource Conservation (`mode = .one`):**
-    Evaluating any quantitative redex preserves the exact type `T`, preserves linear (`One`)
-    consumption identically on every linear binder, and never increases resource consumption. -/
+    Evaluating any quantitative CBV redex or congruence preserves the exact type `T`,
+    preserves linear (`One`) consumption identically on every linear binder, and never
+    increases resource consumption. -/
 theorem subject_reduction_quant {Γ : Ctx} {e e' T : Term} {u : UsageVec}
     (hwf : CtxWf Γ) (h : HasType Γ .one e T u) (hstep : QuantStep Γ e e') :
     ∃ u', HasType Γ .one e' T u' ∧ UsageCompat Γ u' u := by
@@ -2427,12 +2691,12 @@ theorem subject_reduction_quant {Γ : Ctx} {e e' T : Term} {u : UsageVec}
       intro hm hwf _ hstep
       rcases ih hm hwf hstep with ⟨u', h', hcompat⟩
       exact ⟨u', .sub h' hsub hT2, hcompat⟩
-    | @app ΓA _ _ argA _ _ _ _ u_f u_a _ hf hA hbm ha =>
+    | @app ΓA _ fA argA _ mA tyA BA _ u_f u_a _ hf hA hbm ha ihf _ iha =>
       intro hm hwf _ hstep; subst hm
       cases hstep with
       | @betaPure mL _ bodyA _ hpure =>
-        rcases HasType.lam_inv hf with ⟨s1', _, B', u_x, hA', _, hb', hall', hB', _, hSubPi⟩
-        rcases SubTy.pi_inv hSubPi with ⟨rfl, hSubDom, hSubCod⟩
+        rcases HasType.lam_inv hf with ⟨_, s1', _, B', u_x, hA', _, hb', hall', hB', _, hSubPi⟩
+        rcases SubTy.pi_inv hSubPi with ⟨_, rfl, hSubDom, hSubCod⟩
         have huv : u_a = UsageVec.zeros ΓA.length := hpure _ _ ha
         have ha0' : HasType ΓA .zero argA _ (UsageVec.zeros ΓA.length) := .sub ha.to_zero hSubDom hA'
         have hBody : HasType ΓA .one (Term.subst0 argA bodyA) (Term.subst0 argA B') u_f := by
@@ -2460,7 +2724,44 @@ theorem subject_reduction_quant {Γ : Ctx} {e e' T : Term} {u : UsageVec}
         refine ⟨_, .sub hBody (SubTy.subst0 hSubCod) hTargetSort, ?_⟩
         rw [huv, UsageVec.scale_zeros, ← Nat.succ.inj hb'.usage_len, UsageVec.add_zeros_right]
         exact UsageCompat.refl (Nat.succ.inj hb'.usage_len)
-    | @letE ΓL _ mL _ vL bL BL _ u_v u_x u_b _ hA hbm hv hb hall =>
+      | appFun hsf =>
+        rcases ihf rfl hwf hsf with ⟨u_f', hf', hcompat_f⟩
+        exact ⟨_, .app (Or.inr rfl) hf' hA hbm ha,
+          UsageCompat.add hcompat_f (UsageCompat.scale _ (UsageCompat.refl ha.usage_len))⟩
+      | @appArg _ _ a' hsa =>
+        have hlen_fa : u_f.length = (UsageVec.scale (Usage.one * mA) u_a).length := by
+          rw [hf.usage_len, UsageVec.length_scale, ha.usage_len]
+        rcases type_regularity hwf hf with ⟨_, hPiSort⟩
+        rcases HasType.pi_inv hPiSort with ⟨_, _, _, _, hBsort, _, _⟩
+        have hTargetSort := HasType.subst0_zero hBsort ha.to_zero
+        have hConvRes : Conv (Term.subst0 a' BA) (Term.subst0 argA BA) :=
+          Conv.subst0 (Conv.symm (Conv.of_step hsa.toStep)) (Conv.refl BA)
+        cases hma : argMode .one mA with
+        | zero =>
+          have ha0 : HasType ΓA .zero argA tyA u_a := by rwa [hma] at ha
+          have hu_a : u_a = UsageVec.zeros ΓA.length := HasType.zero_mode_zeros ha0
+          have ha' : HasType ΓA .zero a' tyA (UsageVec.zeros ΓA.length) :=
+            subject_reduction_zero hwf ha0 hsa.toStep
+          have ha'' : HasType ΓA (argMode .one mA) a' tyA u_a := by rwa [hma, hu_a]
+          have happ' : HasType ΓA .one (.app fA a') (Term.subst0 a' BA)
+              (UsageVec.add u_f (UsageVec.scale (Usage.one * mA) u_a)) :=
+            .app (Or.inr rfl) hf hA hbm ha''
+          exact ⟨_, .sub happ' (SubTy.of_conv hConvRes) hTargetSort,
+            UsageCompat.refl (by rw [UsageVec.length_add hlen_fa, hf.usage_len])⟩
+        | one =>
+          rw [hma] at iha
+          rcases iha rfl hwf hsa with ⟨u_a', ha', hcompat_a⟩
+          have ha'' : HasType ΓA (argMode .one mA) a' tyA u_a' := by rwa [hma]
+          have happ' : HasType ΓA .one (.app fA a') (Term.subst0 a' BA)
+              (UsageVec.add u_f (UsageVec.scale (Usage.one * mA) u_a')) :=
+            .app (Or.inr rfl) hf hA hbm ha''
+          exact ⟨_, .sub happ' (SubTy.of_conv hConvRes) hTargetSort,
+            UsageCompat.add (UsageCompat.refl hf.usage_len) (UsageCompat.scale _ hcompat_a)⟩
+        | many =>
+          cases argMode_isMode .one mA with
+          | inl h => rw [h] at hma; cases hma
+          | inr h => rw [h] at hma; cases hma
+    | @letE ΓL _ mL AL vL bL BL s1L u_v u_x u_b _ hA hbm hv hb hall _ ihv _ =>
       intro hm hwf _ hstep; subst hm
       cases hstep with
       | zetaPure hpure =>
@@ -2487,18 +2788,54 @@ theorem subject_reduction_quant {Γ : Ctx} {e e' T : Term} {u : UsageVec}
         refine ⟨_, hBody, ?_⟩
         rw [huv, UsageVec.scale_zeros, ← Nat.succ.inj hb.usage_len, UsageVec.add_zeros_left]
         exact UsageCompat.refl (Nat.succ.inj hb.usage_len)
-    | @ifE Γ' _ _ _ _ _ u_c u_t u_e u_br _ hc ht he hjb =>
+      | @letVal _ _ _ v' _ hsv =>
+        have hbm' : BindingMultOk (Usage.one * mL) s1L := by simpa [Usage.one_mul] using hbm
+        have hwf' : CtxWf (⟨Usage.one * mL, AL⟩ :: ΓL) := .cons hwf hA hbm'
+        rcases type_regularity hwf' hb with ⟨_, hBsort⟩
+        have hTargetSort := HasType.subst0_zero hBsort hv.to_zero
+        have hConvRes : Conv (Term.subst0 v' BL) (Term.subst0 vL BL) :=
+          Conv.subst0 (Conv.symm (Conv.of_step hsv.toStep)) (Conv.refl BL)
+        have hlen_vb : (UsageVec.scale (Usage.one * mL) u_v).length = u_b.length := by
+          rw [UsageVec.length_scale, hv.usage_len, Nat.succ.inj hb.usage_len]
+        cases hma : argMode .one mL with
+        | zero =>
+          have hv0 : HasType ΓL .zero vL AL u_v := by rwa [hma] at hv
+          have hu_v : u_v = UsageVec.zeros ΓL.length := HasType.zero_mode_zeros hv0
+          have hv' : HasType ΓL .zero v' AL (UsageVec.zeros ΓL.length) :=
+            subject_reduction_zero hwf hv0 hsv.toStep
+          have hv'' : HasType ΓL (argMode .one mL) v' AL u_v := by rwa [hma, hu_v]
+          have hlet' : HasType ΓL .one (.letE mL AL v' bL) (Term.subst0 v' BL)
+              (UsageVec.add (UsageVec.scale (Usage.one * mL) u_v) u_b) :=
+            .letE (Or.inr rfl) hA hbm hv'' hb hall
+          exact ⟨_, .sub hlet' (SubTy.of_conv hConvRes) hTargetSort,
+            UsageCompat.refl (by rw [UsageVec.length_add hlen_vb, UsageVec.length_scale, hv.usage_len])⟩
+        | one =>
+          rw [hma] at ihv
+          rcases ihv rfl hwf hsv with ⟨u_v', hv', hcompat_v⟩
+          have hv'' : HasType ΓL (argMode .one mL) v' AL u_v' := by rwa [hma]
+          have hlet' : HasType ΓL .one (.letE mL AL v' bL) (Term.subst0 v' BL)
+              (UsageVec.add (UsageVec.scale (Usage.one * mL) u_v') u_b) :=
+            .letE (Or.inr rfl) hA hbm hv'' hb hall
+          exact ⟨_, .sub hlet' (SubTy.of_conv hConvRes) hTargetSort,
+            UsageCompat.add (UsageCompat.scale _ hcompat_v)
+              (UsageCompat.refl (Nat.succ.inj hb.usage_len))⟩
+        | many =>
+          cases argMode_isMode .one mL with
+          | inl h => rw [h] at hma; cases hma
+          | inr h => rw [h] at hma; cases hma
+    | @ifE Γ' _ _ _ _ _ u_c u_t u_e u_br _ hc ht he hjb ihc _ _ =>
       intro hm hwf _ hstep; subst hm
-      have huc : u_c = UsageVec.zeros Γ'.length := by
-        cases hstep with
-        | ifTrue _ _ => exact boolVal_usage_zeros hc
-        | ifFalse _ _ => exact boolVal_usage_zeros hc
       have hbr_len : u_br.length = Γ'.length := by
         have := UsageVec.joinBranch_length hjb; rwa [Ctx.length_mults] at this
-      have hadd : UsageVec.add u_c u_br = u_br := by
-        rw [huc, ← hbr_len, UsageVec.add_zeros_left]
       cases hstep with
+      | ifCond hsc =>
+        rcases ihc rfl hwf hsc with ⟨u_c', hc', hcompat_c⟩
+        exact ⟨_, .ifE (Or.inr rfl) hc' ht he hjb,
+          UsageCompat.add hcompat_c (UsageCompat.refl hbr_len)⟩
       | ifTrue _ _ =>
+        have huc : u_c = UsageVec.zeros Γ'.length := boolVal_usage_zeros hc
+        have hadd : UsageVec.add u_c u_br = u_br := by
+          rw [huc, ← hbr_len, UsageVec.add_zeros_left]
         refine ⟨u_t, ht, ht.usage_len, by rw [hadd]; exact hbr_len, ?_, ?_⟩
         · intro i hi hm1
           rw [hadd]
@@ -2508,6 +2845,9 @@ theorem subject_reduction_quant {Γ : Ctx} {e e' T : Term} {u : UsageVec}
           rw [hadd, UsageVec.joinBranch_getU hjb i]
           exact Usage.le_max_left _ _
       | ifFalse _ _ =>
+        have huc : u_c = UsageVec.zeros Γ'.length := boolVal_usage_zeros hc
+        have hadd : UsageVec.add u_c u_br = u_br := by
+          rw [huc, ← hbr_len, UsageVec.add_zeros_left]
         refine ⟨u_e, he, he.usage_len, by rw [hadd]; exact hbr_len, ?_, ?_⟩
         · intro i hi hm1
           rw [hadd]
@@ -2516,9 +2856,12 @@ theorem subject_reduction_quant {Γ : Ctx} {e e' T : Term} {u : UsageVec}
         · intro i
           rw [hadd, UsageVec.joinBranch_getU hjb i]
           exact Usage.le_max_right _ _
-    | force _ he =>
+    | force _ he ihe =>
       intro hm hwf _ hstep; subst hm
       cases hstep with
+      | forceInner hse =>
+        rcases ihe rfl hwf hse with ⟨u', he', hcompat⟩
+        exact ⟨u', .force (Or.inr rfl) he', hcompat⟩
       | forceLazy _ =>
         rcases HasType.lazyVal_inv he with ⟨A', _, he', _, _, hSubL⟩
         have hConvA := SubTy.lazyTy_inv hSubL

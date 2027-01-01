@@ -458,8 +458,11 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                     Sort::Val(u, m) => {
                         w.write_u8(51).write_u32(*u).write_u8(m.tag());
                     }
-                    Sort::Comp(u) => {
+                    Sort::Comp(u, m) if !m.is_substructural() => {
                         w.write_u8(52).write_u32(*u);
+                    }
+                    Sort::Comp(u, m) => {
+                        w.write_u8(54).write_u32(*u).write_u8(m.tag());
                     }
                     Sort::Borrow(u) => {
                         w.write_u8(53).write_u32(*u);
@@ -477,10 +480,15 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                 }
                 ObjTerm::Pi {
                     mult,
+                    fn_mode,
                     param_ty,
                     body_ty,
                 } => {
-                    w.write_u8(4);
+                    if fn_mode.is_substructural() {
+                        w.write_u8(55).write_u8(fn_mode.tag());
+                    } else {
+                        w.write_u8(4);
+                    }
                     write_usage(w, *mult);
                     stack.push(WriteItem::Term(body_ty));
                     stack.push(WriteItem::Term(param_ty));
@@ -802,7 +810,7 @@ enum UnaryOp {
 
 #[derive(Clone, Copy)]
 enum BinaryOp {
-    Pi,
+    Pi(ResourceMode),
     Lam,
     App,
     Sigma,
@@ -967,6 +975,37 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 ObjTerm::val_sort(u, mode)
             }
             52 => ObjTerm::comp_sort(r.read_u32().map_err(ObjError::WireDecode)?),
+            54 => {
+                let u = r.read_u32().map_err(ObjError::WireDecode)?;
+                let mtag = r.read_u8().map_err(ObjError::WireDecode)?;
+                let mode = ResourceMode::from_tag(mtag).ok_or_else(|| {
+                    ObjError::EnvelopeDecode(format!("invalid Sort::Comp ResourceMode tag {mtag}"))
+                })?;
+                if !mode.is_substructural() {
+                    return Err(ObjError::EnvelopeDecode(format!(
+                        "non-canonical Sort::Comp(UNRESTRICTED) tag {mtag}"
+                    )));
+                }
+                ObjTerm::comp_sort_mode(u, mode)
+            }
+            55 => {
+                let mtag = r.read_u8().map_err(ObjError::WireDecode)?;
+                let fn_mode = ResourceMode::from_tag(mtag).ok_or_else(|| {
+                    ObjError::EnvelopeDecode(format!("invalid Pi fn_mode tag {mtag}"))
+                })?;
+                if !fn_mode.is_substructural() {
+                    return Err(ObjError::EnvelopeDecode(format!(
+                        "non-canonical Pi(UNRESTRICTED) tag {mtag}"
+                    )));
+                }
+                let usage = read_usage(r)?;
+                frames.push(TermFrame::Binary {
+                    op: BinaryOp::Pi(fn_mode),
+                    usage,
+                    first: None,
+                });
+                continue 'decode;
+            }
             53 => ObjTerm::borrow_sort(r.read_u32().map_err(ObjError::WireDecode)?),
             2 => ObjTerm::Var(r.read_u32().map_err(ObjError::WireDecode)? as usize),
             3 => ObjTerm::Slot(read_slot_ref(r)?),
@@ -1061,7 +1100,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
             4 | 5 | 8 => {
                 let usage = read_usage(r)?;
                 let op = match tag {
-                    4 => BinaryOp::Pi,
+                    4 => BinaryOp::Pi(ResourceMode::UNRESTRICTED),
                     5 => BinaryOp::Lam,
                     _ => BinaryOp::Sigma,
                 };
@@ -1306,8 +1345,9 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     usage,
                     first: Some(a),
                 } => match op {
-                    BinaryOp::Pi => ObjTerm::Pi {
+                    BinaryOp::Pi(fn_mode) => ObjTerm::Pi {
                         mult: usage,
+                        fn_mode,
                         param_ty: Box::new(a),
                         body_ty: Box::new(completed),
                     },

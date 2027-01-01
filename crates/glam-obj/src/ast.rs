@@ -144,6 +144,7 @@ pub enum ObjTerm {
     Builtin(BuiltinId),
     Pi {
         mult: Usage,
+        fn_mode: ResourceMode,
         param_ty: Box<ObjTerm>,
         body_ty: Box<ObjTerm>,
     },
@@ -436,7 +437,17 @@ impl core::fmt::Debug for ObjTerm {
                         }
                         other => {
                             match other {
-                                Pi { mult: m, .. } => write!(f, "Pi({m:?}, ")?,
+                                Pi {
+                                    mult: m,
+                                    fn_mode: fm,
+                                    ..
+                                } => {
+                                    if fm.is_substructural() {
+                                        write!(f, "Pi({m:?}, {fm:?}, ")?
+                                    } else {
+                                        write!(f, "Pi({m:?}, ")?
+                                    }
+                                }
                                 Lam { mult: m, .. } => write!(f, "Lam({m:?}, ")?,
                                 App { .. } => f.write_str("App(")?,
                                 Let { mult: m, .. } => write!(f, "Let({m:?}, ")?,
@@ -582,7 +593,10 @@ impl ObjTerm {
         ObjTerm::Sort(Sort::Val(u, mode))
     }
     pub const fn comp_sort(u: u32) -> Self {
-        ObjTerm::Sort(Sort::Comp(u))
+        ObjTerm::Sort(Sort::Comp(u, ResourceMode::UNRESTRICTED))
+    }
+    pub const fn comp_sort_mode(u: u32, mode: ResourceMode) -> Self {
+        ObjTerm::Sort(Sort::Comp(u, mode))
     }
     pub const fn borrow_sort(u: u32) -> Self {
         ObjTerm::Sort(Sort::Borrow(u))
@@ -591,14 +605,21 @@ impl ObjTerm {
         ObjTerm::IntVal(IntKind::U8, n as u64)
     }
     pub fn pi(mult: Usage, p: ObjTerm, b: ObjTerm) -> Self {
+        Self::pi_mode(mult, ResourceMode::UNRESTRICTED, p, b)
+    }
+    pub fn pi_mode(mult: Usage, fn_mode: ResourceMode, p: ObjTerm, b: ObjTerm) -> Self {
         ObjTerm::Pi {
             mult,
+            fn_mode,
             param_ty: p.into(),
             body_ty: b.into(),
         }
     }
     pub fn arrow(mult: Usage, p: ObjTerm, r: ObjTerm) -> Self {
         ObjTerm::pi(mult, p, r.shift(1, 0))
+    }
+    pub fn arrow_mode(mult: Usage, fn_mode: ResourceMode, p: ObjTerm, r: ObjTerm) -> Self {
+        ObjTerm::pi_mode(mult, fn_mode, p, r.shift(1, 0))
     }
     pub fn lam(mult: Usage, p: ObjTerm, b: ObjTerm) -> Self {
         ObjTerm::Lam {
@@ -776,9 +797,10 @@ impl ObjTerm {
         match self {
             Pi {
                 mult: m,
+                fn_mode: fm,
                 param_ty: p,
                 body_ty: b,
-            } => Self::pi(*m, f(0, p), f(1, b)),
+            } => Self::pi_mode(*m, *fm, f(0, p), f(1, b)),
             Lam {
                 mult: m,
                 param_ty: p,
@@ -1056,8 +1078,19 @@ impl ObjTerm {
             (Slot(a), Slot(b)) => a == b,
             (Builtin(a), Builtin(b)) => a == b,
             (StrVal(a), StrVal(b)) => a == b,
-            (Pi { mult: a, .. }, Pi { mult: b, .. })
-            | (Lam { mult: a, .. }, Lam { mult: b, .. })
+            (
+                Pi {
+                    mult: a,
+                    fn_mode: fa,
+                    ..
+                },
+                Pi {
+                    mult: b,
+                    fn_mode: fb,
+                    ..
+                },
+            ) => a == b && fa == fb,
+            (Lam { mult: a, .. }, Lam { mult: b, .. })
             | (Let { mult: a, .. }, Let { mult: b, .. })
             | (Sigma { fst_mult: a, .. }, Sigma { fst_mult: b, .. })
             | (Pair { fst_mult: a, .. }, Pair { fst_mult: b, .. })
@@ -1393,7 +1426,12 @@ impl ObjTerm {
                         glam_kernel::Sort::Val(u, m) => {
                             _ = h.write_u8(51).write_u32(*u).write_u8(m.tag());
                         }
-                        glam_kernel::Sort::Comp(u) => _ = h.write_u8(52).write_u32(*u),
+                        glam_kernel::Sort::Comp(u, m) if !m.is_substructural() => {
+                            _ = h.write_u8(52).write_u32(*u);
+                        }
+                        glam_kernel::Sort::Comp(u, m) => {
+                            _ = h.write_u8(54).write_u32(*u).write_u8(m.tag());
+                        }
                         glam_kernel::Sort::Borrow(u) => _ = h.write_u8(53).write_u32(*u),
                     },
                     Var(i) => _ = h.write_u8(2).write_usize(*i),
@@ -1536,6 +1574,15 @@ impl ObjTerm {
                         trait_ref.encode(h);
                         h.write_usize(*var_idx);
                     }
+                    Pi {
+                        mult: m,
+                        fn_mode: fm,
+                        ..
+                    } if fm.is_substructural() => {
+                        h.write_u8(55).write_u8(fm.tag()).write_u8(m.tag());
+                        push_obj_children(cur, &mut tmp);
+                        stack.extend(tmp.drain(..).rev().map(Enc::T));
+                    }
                     other => {
                         let (tag, u) = match other {
                             Pi { mult: m, .. } => (4, Some(*m)),
@@ -1655,8 +1702,8 @@ pub fn obj_term_to_kernel(root: &ObjTerm, caller: &SlotPath) -> Result<Term, Obj
                 let built = {
                     let mut it = vals.drain(start..);
                     match cur {
-                        ObjTerm::Pi { mult, .. } => {
-                            Term::pi(*mult, it.next().unwrap(), it.next().unwrap())
+                        ObjTerm::Pi { mult, fn_mode, .. } => {
+                            Term::pi_mode(*mult, *fn_mode, it.next().unwrap(), it.next().unwrap())
                         }
                         ObjTerm::Lam { mult, .. } => {
                             Term::lam(*mult, it.next().unwrap(), it.next().unwrap())
@@ -1824,9 +1871,12 @@ pub fn kernel_term_to_obj(root: &Term) -> ObjTerm {
                 let built = {
                     let mut it = vals.drain(start..);
                     match cur {
-                        Term::Pi { mult, .. } => {
-                            ObjTerm::pi(*mult, it.next().unwrap(), it.next().unwrap())
-                        }
+                        Term::Pi { mult, fn_mode, .. } => ObjTerm::pi_mode(
+                            *mult,
+                            *fn_mode,
+                            it.next().unwrap(),
+                            it.next().unwrap(),
+                        ),
                         Term::Lam { mult, .. } => {
                             ObjTerm::lam(*mult, it.next().unwrap(), it.next().unwrap())
                         }

@@ -6943,17 +6943,18 @@ fn lower_pi_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
     let mut cur = term;
     while let ObjTerm::Pi {
         mult,
+        fn_mode,
         param_ty,
         body_ty,
     } = cur
     {
         ctx.charge(1)?;
-        frames.push((*mult, lower_obj_term(param_ty, ctx)?));
+        frames.push((*mult, *fn_mode, lower_obj_term(param_ty, ctx)?));
         cur = body_ty;
     }
     let mut acc = lower_obj_term(cur, ctx)?;
-    for (mult, pty) in frames.into_iter().rev() {
-        acc = ObjTerm::pi(mult, pty, acc);
+    for (mult, fn_mode, pty) in frames.into_iter().rev() {
+        acc = ObjTerm::pi_mode(mult, fn_mode, pty, acc);
     }
     Ok(acc)
 }
@@ -7024,11 +7025,23 @@ fn lower_using_pi(
     };
     let expanded = expand_using_binder_body(body_ty, &tpath, &tinfo, ctx, 0)?;
     let mut acc = lower_obj_term(&expanded, ctx)?;
+    let mut seen_one = false;
+    let mut modes = Vec::with_capacity(tinfo.members.len());
+    for m in &tinfo.members {
+        modes.push(if seen_one {
+            ResourceMode::LINEAR_UNIQUE
+        } else {
+            ResourceMode::UNRESTRICTED
+        });
+        if m.usage == Usage::One {
+            seen_one = true;
+        }
+    }
     let mut mglobals = BTreeSet::new();
-    for m in tinfo.members.iter().rev() {
+    for (m, fn_mode) in tinfo.members.iter().zip(modes).rev() {
         ctx.charge(m.contract_weight)?;
         collect_obj_refs(&m.contract, &mut mglobals);
-        acc = ObjTerm::pi(m.usage, m.contract.clone(), acc);
+        acc = ObjTerm::pi_mode(m.usage, fn_mode, m.contract.clone(), acc);
     }
     for mgsp in mglobals {
         if ctx.known_slots.contains(&mgsp) {
