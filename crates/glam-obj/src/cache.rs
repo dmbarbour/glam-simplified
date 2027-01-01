@@ -426,13 +426,19 @@ fn check_resolved(
                 impl_deps,
                 ..
             } => {
-                let mut e = schema_env.clone();
-                let mut visited_impls = HashSet::new();
-                for dp in impl_deps {
-                    insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
-                }
-                crate::abelian::insert_used_proof_builtins(&mut e, contract);
-                let abs_env: &Env = &e;
+                let abs_env_owned;
+                let abs_env: &Env = if impl_deps.is_empty() {
+                    &schema_env
+                } else {
+                    let mut e = schema_env.clone();
+                    let mut visited_impls = HashSet::new();
+                    for dp in impl_deps {
+                        insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
+                    }
+                    crate::abelian::insert_used_proof_builtins(&mut e, contract);
+                    abs_env_owned = e;
+                    &abs_env_owned
+                };
                 // Wrapping as `Unit -> contract↑1` rejects free `Var(0)` (shifted to `Var(1)`),
                 // non-sort terms (`42`), AND escaping top-level `BorrowTy`s, while allowing
                 // valid functions accepting borrowed args (`&Tok -> U64`) (`R6-S2-01`)!

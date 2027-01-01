@@ -11211,4 +11211,196 @@ mod tests {
             assert_eq!(rep.resolved.slots.len(), 15);
         }
     }
+
+    #[test]
+    fn audit_r18_c_stage2_scaling_guarded_contract_symmetry_and_env_reuse() {
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse_tx({src}): {e}"));
+            let mut node = SpecNode::new();
+            node.parents.extend(tx.delta.add_parents);
+            node.clauses.extend(tx.delta.clauses);
+            store.insert(node)
+        };
+        let rt_env = builtin_runtime_env();
+
+        // 1. R18-HA-03a: C3 order symmetry for guarded vs unguarded sibling `Abstract` / `Default`
+        //    contracts (both `[A, B]` and `[B, A]` MUST reject with `OverrideContractMismatch`).
+        {
+            let mut store = SpecStore::new();
+            let env_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend T (:abstract m : :U64))
+                  (:extend I (:introduce m : :U64 = 1))
+                  (:extend J (:introduce m : :U64 = 2))
+                  (:introduce use_t : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) $t.m)))"#,
+            )
+            .unwrap();
+            let abs_f = insert_tx(
+                &mut store,
+                "(:tx (:abstract f : (:Eq :U64 (use_t (:bundle T I)) 1)))",
+            );
+            let virt_em = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity().with_prefix_rule(["I", "m"], Some(["J", "m"])),
+            );
+            let a_guarded = store.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                spec: abs_f.clone(),
+                edge_map: virt_em.clone(),
+            }));
+            let b_unguarded =
+                store.insert(SpecNode::new().with_parent(ParentEdge::static_parent(abs_f)));
+
+            let join_ab = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(a_guarded.clone()),
+                    ParentEdge::static_parent(b_unguarded.clone()),
+                ],
+                clauses: env_tx.delta.clauses.clone(),
+            });
+            let join_ba = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(b_unguarded),
+                    ParentEdge::static_parent(a_guarded),
+                ],
+                clauses: env_tx.delta.clauses.clone(),
+            });
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join_ab),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R18-HA-03a: [A_guarded, B_unguarded] MUST reject with OverrideContractMismatch"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join_ba),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R18-HA-03a: [B_unguarded, A_guarded] MUST reject with OverrideContractMismatch"
+            );
+
+            // 2. R18-HA-03b: Guarded `Override` / `Introduce` over unguarded `^Base` MUST NOT
+            //    silently mutate lowered contract from `I.m` to `J.m` without `Replace`!
+            let sub_ovr = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:extend Child
+                    (:add-parent ^Base)
+                    (:override f : (:Eq :U64 (^use_t (:bundle ^T ^I)) 1) = (:refl :U64 2))))"#,
+            );
+            let base_intro_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend Base
+                    (:introduce f : (:Eq :U64 (^use_t (:bundle ^T ^I)) 1) = (:refl :U64 1))))"#,
+            )
+            .unwrap();
+            let mut ovr_clauses = env_tx.delta.clauses.clone();
+            ovr_clauses.extend(base_intro_tx.delta.clauses);
+            let root_ovr = store.insert(SpecNode {
+                parents: vec![ParentEdge::Static {
+                    spec: sub_ovr,
+                    edge_map: virt_em.clone(),
+                }],
+                clauses: ovr_clauses,
+            });
+            let res_ovr = resolve_object(&mut store, root_ovr);
+            assert!(
+                matches!(res_ovr, Err(ObjError::OverrideContractMismatch { .. })),
+                "R18-HA-03b1: guarded Override over unguarded Introduce MUST raise OverrideContractMismatch, got {res_ovr:?}"
+            );
+
+            let sub_intro = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:extend Child
+                    (:add-parent ^Base)
+                    (:introduce f : (:Eq :U64 (^use_t (:bundle ^T ^I)) 1) = (:refl :U64 2))))"#,
+            );
+            let base_abs_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend Base
+                    (:abstract f : (:Eq :U64 (^use_t (:bundle ^T ^I)) 1))))"#,
+            )
+            .unwrap();
+            let mut intro_clauses = env_tx.delta.clauses;
+            intro_clauses.extend(base_abs_tx.delta.clauses);
+            let root_intro = store.insert(SpecNode {
+                parents: vec![ParentEdge::Static {
+                    spec: sub_intro,
+                    edge_map: virt_em,
+                }],
+                clauses: intro_clauses,
+            });
+            let res_intro = resolve_object(&mut store, root_intro);
+            assert!(
+                matches!(res_intro, Err(ObjError::OverrideContractMismatch { .. })),
+                "R18-HA-03b2: guarded Introduce over unguarded Abstract MUST raise OverrideContractMismatch, got {res_intro:?}"
+            );
+        }
+
+        // 3. R18-HC-01: Stage-2 schema fixpoint on M=80 dependent schemas + K=20 alias hops
+        //    must converge in O(M + K) without O(M^2 * K) rebuild blowup!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let m = 80usize;
+            let k = 20usize;
+            let mut src = String::from(
+                "(:tx (:abstract Big : (:Type 1)) (:data S0 () (Mk ($ (:Record (b ^Big)))))",
+            );
+            for i in 1..=m {
+                src.push_str(&format!(" (:data S{i} () (Mk ($ ^S{}) ($ ^X1)))", i - 1));
+            }
+            src.push_str(&format!(" (:introduce X{k} : (:Type 0) = :U64)"));
+            for j in (1..k).rev() {
+                src.push_str(&format!(
+                    " (:introduce X{j} : (:Type 0) = (:prod X{} :U64))",
+                    j + 1
+                ));
+            }
+            src.push(')');
+            let sh = insert_tx(&mut store, &src);
+            let t0 = std::time::Instant::now();
+            let rep = check_object(&mut store, &mut cache, &rt_env, sh)
+                .expect("R18-HC-01: Stage-2 M=80 x K=20 chain must converge cleanly");
+            assert!(
+                t0.elapsed().as_millis() < 2_500,
+                "R18-HC-01: Stage-2 M=80 x K=20 must not blow up O(N^3) (took {:?})",
+                t0.elapsed()
+            );
+            assert!(rep.resolved.slots.contains_key(&SlotPath::single("S80")));
+        }
+
+        // 4. R18-HC-04: 80 aliases + 300 Abstracts + 150 inferred slots must not clone full Env O(N*|env|)!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let mut src = String::from(
+                "(:tx (:introduce id_t : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T) = (:lam ((~T : (:Type 0)) ($x : ~T)) $x))",
+            );
+            for i in 0..80 {
+                src.push_str(&format!(
+                    " (:introduce Al{i} : (:Type 0) = (:prod :U64 :U64))"
+                ));
+            }
+            for i in 0..300 {
+                src.push_str(&format!(" (:abstract Abs{i} : :U64)"));
+            }
+            for i in 0..150 {
+                src.push_str(&format!(" (:introduce val{i} : :U64 = (:auto id_t {i}))"));
+            }
+            src.push(')');
+            let sh = insert_tx(&mut store, &src);
+            let t0 = std::time::Instant::now();
+            let rep = check_object(&mut store, &mut cache, &rt_env, sh)
+                .expect("R18-HC-04: wide Abstract + inferred slots must check cleanly");
+            assert!(
+                t0.elapsed().as_millis() < 2_500,
+                "R18-HC-04: wide Abstract/infer pass took {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(rep.resolved.slots.len(), 531);
+        }
+    }
 }
