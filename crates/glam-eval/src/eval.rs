@@ -287,8 +287,8 @@ use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 use crate::arena::{ArenaStats, ArenaTracker, symbolic_node_count_with_work};
 use crate::artifact::{Artifact, BlobRope, Dir, LazyArtifact};
 use crate::value::{
-    ArrayBuf, ENV_FLAG_BORROW_TYPE_VAL, ENV_FLAG_ERASED_TYPE_VAL, ENV_FLAG_PROP_FAMILY, LazyHandle,
-    Value,
+    ArrayBuf, ENV_FLAG_BORROW_TYPE_VAL, ENV_FLAG_ERASED_TYPE_VAL, ENV_FLAG_NON_PROP_SORT,
+    ENV_FLAG_PROP_FAMILY, LazyHandle, Value,
 };
 
 /// Execution limits & concurrency settings (keeps untrusted `META.view.*` evaluation safe).
@@ -397,6 +397,7 @@ enum EnvSlot {
         prop_family: bool,
         erased_type_val: bool,
         borrow_type_val: bool,
+        non_prop_sort_val: bool,
         ty_hint: Option<Arc<Term>>,
     },
     SecondClass {
@@ -441,18 +442,21 @@ enum LocalTy<'a> {
     Shared(Arc<Term>),
 }
 
-/// Lockstep local erasure/type-hint + `Prop`-family + erased/borrow type-value + optional
-/// known-value binder scope (`R10-S3-03`, `R10-S3-04`, `R14-S3-04`, `R17-S3-02`, `R17-S3-03`).
+/// Lockstep local erasure/type-hint, `Prop`-family, erased/borrow/non-Prop-sort type-value,
+/// and optional known-value binder scope (`R10-S3-03`, `R10-S3-04`, `R14-S3-04`, `R17-S3-02`,
+/// `R17-S3-03`, `R20-HA-04`).
 struct ErasureScope<'a> {
     locals: Vec<(bool, LocalTy<'a>)>,
     prop_vars: Vec<bool>,
     erased_type_vals: Vec<bool>,
     borrow_type_vals: Vec<bool>,
+    non_prop_sort_vals: Vec<bool>,
     vals: Vec<Option<Value>>,
 }
 
 type ScopeTail<'a> = (
     Vec<(bool, LocalTy<'a>)>,
+    Vec<bool>,
     Vec<bool>,
     Vec<bool>,
     Vec<bool>,
@@ -466,6 +470,7 @@ impl<'a> ErasureScope<'a> {
             prop_vars: Vec::new(),
             erased_type_vals: Vec::new(),
             borrow_type_vals: Vec::new(),
+            non_prop_sort_vals: Vec::new(),
             vals: Vec::new(),
         }
     }
@@ -477,10 +482,19 @@ impl<'a> ErasureScope<'a> {
 
     #[inline]
     fn push(&mut self, erased: bool, ty: LocalTy<'a>, is_prop_family: bool) {
-        self.push_full(erased, ty, is_prop_family, is_prop_family, false, None);
+        self.push_full(
+            erased,
+            ty,
+            is_prop_family,
+            is_prop_family,
+            false,
+            false,
+            None,
+        );
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn push_full(
         &mut self,
         erased: bool,
@@ -488,18 +502,21 @@ impl<'a> ErasureScope<'a> {
         is_prop_family: bool,
         is_erased_type_val: bool,
         is_borrow_type_val: bool,
+        is_non_prop_sort_val: bool,
         val: Option<Value>,
     ) {
-        let (v_pf, v_etv, v_btv) = val
+        let (v_pf, v_etv, v_btv, v_nps) = val
             .as_ref()
             .map(Value::erased_flags)
-            .unwrap_or((false, false, false));
+            .unwrap_or((false, false, false, false));
         let pf = is_prop_family || v_pf;
+        let nps = is_non_prop_sort_val || v_nps;
         self.locals.push((erased, ty));
         self.prop_vars.push(pf);
         self.erased_type_vals
-            .push(is_erased_type_val || v_etv || pf);
+            .push(is_erased_type_val || v_etv || pf || nps);
         self.borrow_type_vals.push(is_borrow_type_val || v_btv);
+        self.non_prop_sort_vals.push(nps);
         self.vals.push(val);
     }
 
@@ -511,7 +528,15 @@ impl<'a> ErasureScope<'a> {
         is_prop_family: bool,
         val: Option<Value>,
     ) {
-        self.push_full(erased, ty, is_prop_family, is_prop_family, false, val);
+        self.push_full(
+            erased,
+            ty,
+            is_prop_family,
+            is_prop_family,
+            false,
+            false,
+            val,
+        );
     }
 
     #[inline]
@@ -520,6 +545,7 @@ impl<'a> ErasureScope<'a> {
         self.prop_vars.pop();
         self.erased_type_vals.pop();
         self.borrow_type_vals.pop();
+        self.non_prop_sort_vals.pop();
         self.vals.pop();
     }
 
@@ -529,6 +555,7 @@ impl<'a> ErasureScope<'a> {
         self.prop_vars.truncate(n);
         self.erased_type_vals.truncate(n);
         self.borrow_type_vals.truncate(n);
+        self.non_prop_sort_vals.truncate(n);
         self.vals.truncate(n);
     }
 
@@ -541,6 +568,8 @@ impl<'a> ErasureScope<'a> {
             .resize(self.erased_type_vals.len() + k, false);
         self.borrow_type_vals
             .resize(self.borrow_type_vals.len() + k, false);
+        self.non_prop_sort_vals
+            .resize(self.non_prop_sort_vals.len() + k, false);
         self.vals.resize(self.vals.len() + k, None);
     }
 
@@ -551,6 +580,7 @@ impl<'a> ErasureScope<'a> {
             self.prop_vars.split_off(at),
             self.erased_type_vals.split_off(at),
             self.borrow_type_vals.split_off(at),
+            self.non_prop_sort_vals.split_off(at),
             self.vals.split_off(at),
         )
     }
@@ -561,7 +591,8 @@ impl<'a> ErasureScope<'a> {
         self.prop_vars.extend(tail.1);
         self.erased_type_vals.extend(tail.2);
         self.borrow_type_vals.extend(tail.3);
-        self.vals.extend(tail.4);
+        self.non_prop_sort_vals.extend(tail.4);
+        self.vals.extend(tail.5);
     }
 }
 
@@ -633,34 +664,39 @@ impl UnfoldTerm<'_> {
 impl EnvSlot {
     #[inline]
     fn val(v: Value) -> Self {
-        Self::val_full(v, false, false, false, false, None)
+        Self::val_full(v, false, false, false, false, false, None)
     }
 
     #[inline]
     fn with_mult(mult: Usage, v: Value) -> Self {
-        Self::val_full(v, mult == Usage::One, false, false, false, None)
+        Self::val_full(v, mult == Usage::One, false, false, false, false, None)
     }
 
-    /// Canonical normalizing constructor (`R17-S3-04`): NEVER stores `Value::ErasedMeta(_)`
-    /// inside `EnvSlot::Val.val`, folding its 3-bit metadata flags directly into the slot fields!
+    /// Canonical normalizing constructor (`R17-S3-04`, `R20-HA-04`): NEVER stores
+    /// `Value::ErasedMeta(_)` inside `EnvSlot::Val.val`, folding its 4-bit metadata flags directly
+    /// into the slot fields!
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn val_full(
         v: Value,
         linear: bool,
         prop_family: bool,
         erased_type_val: bool,
         borrow_type_val: bool,
+        non_prop_sort_val: bool,
         ty_hint: Option<Arc<Term>>,
     ) -> Self {
         if v.is_erased() {
-            let (v_pf, v_etv, v_btv) = v.erased_flags();
+            let (v_pf, v_etv, v_btv, v_nps) = v.erased_flags();
             let pf = prop_family || v_pf;
+            let nps = non_prop_sort_val || v_nps;
             EnvSlot::Val {
                 val: Value::Erased,
                 linear,
                 prop_family: pf,
-                erased_type_val: erased_type_val || v_etv || pf,
+                erased_type_val: erased_type_val || v_etv || pf || nps,
                 borrow_type_val: borrow_type_val || v_btv,
+                non_prop_sort_val: nps,
                 ty_hint,
             }
         } else {
@@ -670,19 +706,26 @@ impl EnvSlot {
                 prop_family,
                 erased_type_val,
                 borrow_type_val,
+                non_prop_sort_val,
                 ty_hint,
             }
         }
     }
 
     #[inline]
-    fn erased_full(prop_family: bool, erased_type_val: bool, borrow_type_val: bool) -> Self {
+    fn erased_full(
+        prop_family: bool,
+        erased_type_val: bool,
+        borrow_type_val: bool,
+        non_prop_sort_val: bool,
+    ) -> Self {
         EnvSlot::Val {
             val: Value::Erased,
             linear: false,
             prop_family,
-            erased_type_val: erased_type_val || prop_family,
+            erased_type_val: erased_type_val || prop_family || non_prop_sort_val,
             borrow_type_val,
+            non_prop_sort_val,
             ty_hint: None,
         }
     }
@@ -695,6 +738,7 @@ impl EnvSlot {
                 prop_family,
                 erased_type_val,
                 borrow_type_val,
+                non_prop_sort_val,
                 ..
             } => {
                 if val.is_erased() {
@@ -702,6 +746,7 @@ impl EnvSlot {
                         prop_family,
                         erased_type_val,
                         borrow_type_val,
+                        non_prop_sort_val,
                     ))
                 } else {
                     Ok(val)
@@ -741,6 +786,7 @@ impl EnvSlot {
                 prop_family,
                 erased_type_val,
                 borrow_type_val,
+                non_prop_sort_val,
                 ..
             } => {
                 (if *prop_family {
@@ -753,6 +799,10 @@ impl EnvSlot {
                     0
                 }) | (if *borrow_type_val {
                     ENV_FLAG_BORROW_TYPE_VAL
+                } else {
+                    0
+                }) | (if *non_prop_sort_val {
+                    ENV_FLAG_NON_PROP_SORT
                 } else {
                     0
                 })
@@ -1091,26 +1141,34 @@ impl ObjectEvaluator {
             return Err(EvalError::StepBudgetExhausted(self.config.max_steps));
         }
         // Erase type schemas (`DataDecl`/`StructDecl`), `0`-erased `Abstract` slots, and non-Sort
-        // erased `Term` slots (`R3-S3-06`, `R18-HA-06`).
+        // erased `Term` slots (including dynamic `dyn_ty` contracts evaluated at runtime,
+        // `R3-S3-06`, `R18-HA-06`, `R20-HB-03`).
         let mut is_sort_slot = false;
         if let Some(slot) = self.object.slots.get(path) {
             match slot {
                 ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {
                     return Ok(Value::Erased);
                 }
-                ResolvedSlot::Abstract { contract, .. } if self.is_erased_type(contract, 16) => {
-                    self.check_step_budget()?;
-                    return Ok(Value::Erased);
-                }
-                ResolvedSlot::Term { contract, .. } if self.is_erased_type(contract, 16) => {
-                    self.check_step_budget()?;
-                    if self.is_non_prop_sort_ty(contract) {
-                        is_sort_slot = true;
-                    } else {
+                ResolvedSlot::Abstract { contract, .. } => {
+                    let (erased, _) =
+                        self.type_erased_and_sort_runtime(contract, &[], depth + 1, task_live)?;
+                    if erased {
+                        self.check_step_budget()?;
                         return Ok(Value::Erased);
                     }
                 }
-                _ => {}
+                ResolvedSlot::Term { contract, .. } => {
+                    let (erased, is_dyn_sort) =
+                        self.type_erased_and_sort_runtime(contract, &[], depth + 1, task_live)?;
+                    if erased {
+                        self.check_step_budget()?;
+                        if self.is_non_prop_sort_ty(contract) || is_dyn_sort {
+                            is_sort_slot = true;
+                        } else {
+                            return Ok(Value::Erased);
+                        }
+                    }
+                }
             }
             self.check_step_budget()?;
         }
@@ -1489,28 +1547,102 @@ impl ObjectEvaluator {
     }
 
     /// True iff `ty` is `Prop` or a `Pi` family returning `Prop` (for binding polymorphic `P : Prop`
-    /// or `P : A -> Prop` type variables in `is_erased_type_in_scope`, `R8-S3-02`).
+    /// or `P : A -> Prop` type variables in `is_erased_type_in_scope`, `R8-S3-02`, `R20-HA-04`).
     fn is_prop_family_binder(&self, ty: &Term, depth: usize) -> bool {
-        if depth == 0 {
-            return false;
+        let scope = ErasureScope::new();
+        self.is_prop_family_binder_in_scope(ty, &scope, &[], depth)
+    }
+
+    fn is_prop_family_binder_in_scope(
+        &self,
+        ty: &Term,
+        scope: &ErasureScope<'_>,
+        env: &[EnvSlot],
+        depth: usize,
+    ) -> bool {
+        let mut cur_root = UnfoldTerm::Borrowed(ty);
+        let mut pushed = 0usize;
+        let mut rem = depth;
+        while rem > 0 {
+            rem -= 1;
+            match cur_root.as_ref() {
+                Term::Sort(Sort::Prop) => return true,
+                Term::UnitTy
+                | Term::BoolTy
+                | Term::IntTy(_)
+                | Term::StrTy
+                | Term::BytesTy
+                | Term::DataTy { .. }
+                | Term::Sort(_) => return false,
+                Term::Pi { body_ty, .. } => {
+                    pushed += 1;
+                    cur_root = match cur_root {
+                        UnfoldTerm::Borrowed(Term::Pi { body_ty, .. }) => {
+                            UnfoldTerm::Borrowed(body_ty.as_ref())
+                        }
+                        _ => UnfoldTerm::Owned((**body_ty).clone()),
+                    };
+                    continue;
+                }
+                Term::Var(idx) if *idx >= pushed => {
+                    let v = *idx - pushed;
+                    return if v < scope.len() {
+                        let pos = scope.len() - 1 - v;
+                        scope.erased_type_vals[pos]
+                            && !scope.prop_vars[pos]
+                            && !scope.borrow_type_vals[pos]
+                            && !scope.non_prop_sort_vals[pos]
+                    } else {
+                        db_pos(env.len(), v - scope.len()).ok().is_some_and(|pos| {
+                            matches!(
+                                &env[pos],
+                                EnvSlot::Val {
+                                    prop_family: false,
+                                    erased_type_val: true,
+                                    borrow_type_val: false,
+                                    non_prop_sort_val: false,
+                                    ..
+                                }
+                            )
+                        })
+                    };
+                }
+                _ => {}
+            }
+            let u = self.unfold_type_head(cur_root.as_ref(), 8);
+            match u.as_ref() {
+                Term::Sort(Sort::Prop) => return true,
+                Term::Pi { body_ty, .. } => {
+                    pushed += 1;
+                    cur_root = UnfoldTerm::Owned((**body_ty).clone());
+                }
+                Term::Var(idx) if *idx >= pushed => {
+                    let v = *idx - pushed;
+                    return if v < scope.len() {
+                        let pos = scope.len() - 1 - v;
+                        scope.erased_type_vals[pos]
+                            && !scope.prop_vars[pos]
+                            && !scope.borrow_type_vals[pos]
+                            && !scope.non_prop_sort_vals[pos]
+                    } else {
+                        db_pos(env.len(), v - scope.len()).ok().is_some_and(|pos| {
+                            matches!(
+                                &env[pos],
+                                EnvSlot::Val {
+                                    prop_family: false,
+                                    erased_type_val: true,
+                                    borrow_type_val: false,
+                                    non_prop_sort_val: false,
+                                    ..
+                                }
+                            )
+                        })
+                    };
+                }
+                _ => return false,
+            }
         }
-        match ty {
-            Term::Sort(Sort::Prop) => return true,
-            Term::UnitTy
-            | Term::BoolTy
-            | Term::IntTy(_)
-            | Term::StrTy
-            | Term::BytesTy
-            | Term::DataTy { .. }
-            | Term::Sort(_) => return false,
-            _ => {}
-        }
-        let u = self.unfold_type_head(ty, 8);
-        match u.as_ref() {
-            Term::Sort(Sort::Prop) => true,
-            Term::Pi { body_ty, .. } => self.is_prop_family_binder(body_ty, depth - 1),
-            _ => false,
-        }
+        false
     }
 
     #[inline]
@@ -1639,6 +1771,13 @@ impl ObjectEvaluator {
                 body_ty,
                 ..
             } => {
+                // Runnable type-level function types (`A -> ... -> Type u / Comp u / Borrow u`)
+                // are NOT erased runtime types (`R18-HA-02`, `R20-HA-05`)!
+                if !strict_prop
+                    && self.is_runnable_type_fn_ty_in_scope(unfolded.as_ref(), scope, env)
+                {
+                    return false;
+                }
                 // In `glam-kernel::pi_sort`, a `Pi` has sort `Prop` iff `s2.is_prop() &&
                 // !s1.is_borrow() && !fn_mode.is_substructural()` (`R16-HA-02`, `R17-S3-02`).
                 if strict_prop
@@ -1647,13 +1786,13 @@ impl ObjectEvaluator {
                 {
                     return false;
                 }
-                let is_pf = self.is_prop_family_binder(param_ty, 8);
+                let is_pf = self.is_prop_family_binder_in_scope(param_ty, scope, env, 8);
                 let is_btv = matches!(
                     self.unfold_type_head(param_ty, 8).as_ref(),
                     Term::Sort(Sort::Borrow(_))
                 );
                 let hint = self.local_ty_shared(param_ty);
-                scope.push_full(false, hint, is_pf, is_pf, is_btv, None);
+                scope.push_full(false, hint, is_pf, is_pf, is_btv, false, None);
                 let res = self.is_erased_or_prop_type_in_scope(
                     body_ty,
                     depth - 1,
@@ -1766,9 +1905,11 @@ impl ObjectEvaluator {
                 arms.iter().all(|a| check_arm(a, None, scope))
             }
             Term::Let { ty, val, body, .. } => {
-                let is_pf = self.is_prop_family_binder(ty, 8)
+                let is_pf = self.is_prop_family_binder_in_scope(ty, scope, env, 8)
                     || self.is_prop_family_term_in_scope(val, env, scope, 4);
+                let is_nps = self.is_non_prop_sort_val_type(val, scope, env, 6);
                 let is_etv = is_pf
+                    || is_nps
                     || self.is_erased_or_prop_type_in_scope(val, depth - 1, scope, env, false);
                 let is_btv = matches!(
                     self.unfold_type_head(ty, 8).as_ref(),
@@ -1776,7 +1917,7 @@ impl ObjectEvaluator {
                 ) || self.is_borrow_sort_type(val, scope, env, 6);
                 let known_v = self.eval_env_val(val, env, scope, 6);
                 let hint = self.local_ty_shared(ty);
-                scope.push_full(false, hint, is_pf, is_etv, is_btv, known_v);
+                scope.push_full(false, hint, is_pf, is_etv, is_btv, is_nps, known_v);
                 let ok =
                     self.is_erased_or_prop_type_in_scope(body, depth - 1, scope, env, strict_prop);
                 scope.pop();
@@ -2086,7 +2227,7 @@ impl ObjectEvaluator {
                 .is_some_and(|c| self.is_prop_family_binder(c, 8)),
             _ => self
                 .infer_erasure_type_hint(term, env, scope, 4)
-                .is_some_and(|ty| self.is_prop_family_binder(ty.as_ref(), 8)),
+                .is_some_and(|ty| self.is_prop_family_binder_in_scope(ty.as_ref(), scope, env, 8)),
         }
     }
 
@@ -2095,14 +2236,15 @@ impl ObjectEvaluator {
         self.is_prop_family_term_in_scope(term, env, &mut scope, 6)
     }
 
-    /// Construct an erased `EnvSlot` preserving `prop_family`, `erased_type_val`, and
-    /// `borrow_type_val` flags (`R13-S3-04`, `R17-S3-02`).
+    /// Construct an erased `EnvSlot` preserving `prop_family`, `erased_type_val`,
+    /// `borrow_type_val`, and `non_prop_sort_val` flags (`R13-S3-04`, `R17-S3-02`, `R20-HA-04`).
     fn erased_slot_for_term(&self, term: &Term, env: &[EnvSlot]) -> EnvSlot {
         let mut scope = ErasureScope::new();
         let is_pf = self.is_prop_family_term(term, env);
-        let is_etv = is_pf || self.is_erased_type_in_env(term, 8, env);
+        let is_nps = self.is_non_prop_sort_val_type(term, &mut scope, env, 8);
+        let is_etv = is_pf || is_nps || self.is_erased_type_in_env(term, 8, env);
         let is_btv = self.is_borrow_sort_type(term, &mut scope, env, 8);
-        EnvSlot::erased_full(is_pf, is_etv, is_btv)
+        EnvSlot::erased_full(is_pf, is_etv, is_btv, is_nps)
     }
 
     /// True iff `ty` has a `Sort::Borrow(_)` sort in `glam-kernel` (`R16-HA-02`, `R17-S3-02`).
@@ -2260,7 +2402,7 @@ impl ObjectEvaluator {
                 ) || self.is_borrow_sort_type(val, scope, env, depth - 1);
                 let known_v = self.eval_env_val(val, env, scope, 6);
                 let hint = self.local_ty_shared(ty);
-                scope.push_full(false, hint, is_pf, is_pf, is_btv, known_v);
+                scope.push_full(false, hint, is_pf, is_pf, is_btv, false, known_v);
                 let ok = self.is_borrow_sort_type(body, scope, env, depth - 1);
                 scope.pop();
                 ok
@@ -2324,13 +2466,114 @@ impl ObjectEvaluator {
         self.is_borrow_sort_type(ty, &mut scope, env, 8)
     }
 
+    /// True iff `ty` evaluates to a non-`Prop` `Sort` value (`Sort::Val` / `Sort::Comp` /
+    /// `Sort::Borrow`, NEVER `Sort::Prop` and NEVER `BorrowTy`, `R20-HA-04`).
+    fn is_non_prop_sort_val_type<'a>(
+        &'a self,
+        ty: &Term,
+        scope: &mut ErasureScope<'a>,
+        env: &[EnvSlot],
+        depth: usize,
+    ) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match ty {
+            Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_)) => return true,
+            Term::Sort(Sort::Prop)
+            | Term::UnitTy
+            | Term::BoolTy
+            | Term::IntTy(_)
+            | Term::StrTy
+            | Term::BytesTy
+            | Term::UnitVal
+            | Term::BoolVal(_)
+            | Term::IntVal(_, _)
+            | Term::StrVal(_)
+            | Term::BytesVal(_)
+            | Term::DataTy { .. }
+            | Term::ArrayTy { .. }
+            | Term::LazyTy(_)
+            | Term::BorrowTy(_)
+            | Term::Pi { .. }
+            | Term::Sigma { .. }
+            | Term::Eq { .. }
+            | Term::IsFlat(_)
+            | Term::Refl { .. }
+            | Term::FlatProof(_)
+            | Term::Ctor { .. }
+            | Term::Pair { .. }
+            | Term::Lam { .. }
+            | Term::Rec { .. }
+            | Term::PrimOp { .. } => return false,
+            _ => {}
+        }
+        let u = self.unfold_type_head(ty, 8);
+        match u.as_ref() {
+            Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_)) => true,
+            Term::Var(idx) => self.is_non_prop_sort_var(*idx, scope, env),
+            Term::If {
+                cond,
+                then_br,
+                else_br,
+            } => match self.eval_env_val(cond, env, scope, 6) {
+                Some(Value::Bool(true)) => {
+                    self.is_non_prop_sort_val_type(then_br, scope, env, depth - 1)
+                }
+                Some(Value::Bool(false)) => {
+                    self.is_non_prop_sort_val_type(else_br, scope, env, depth - 1)
+                }
+                _ => {
+                    self.is_non_prop_sort_val_type(then_br, scope, env, depth - 1)
+                        && self.is_non_prop_sort_val_type(else_br, scope, env, depth - 1)
+                }
+            },
+            Term::Let { ty, val, body, .. } => {
+                let is_pf = self.is_prop_family_binder_in_scope(ty, scope, env, 8);
+                let is_nps = self.is_non_prop_sort_val_type(val, scope, env, depth - 1);
+                let known_v = self.eval_env_val(val, env, scope, 6);
+                let hint = self.local_ty_shared(ty);
+                scope.push_full(false, hint, is_pf, is_pf || is_nps, false, is_nps, known_v);
+                let ok = self.is_non_prop_sort_val_type(body, scope, env, depth - 1);
+                scope.pop();
+                ok
+            }
+            Term::Force(inner) => {
+                if let Some(Value::Lazy(ref lh)) = self.eval_env_val(inner, env, scope, 6) {
+                    if lh.env_data.len() >= 16 && self.charge_steps(lh.env_data.len() / 16).is_err()
+                    {
+                        return false;
+                    }
+                    let lh_slots = self.reconstruct_lazy_slots(
+                        &lh.env_data,
+                        &lh.env_type_flags,
+                        &lh.env_ty_hints,
+                    );
+                    let mut lh_scope = ErasureScope::new();
+                    return self.is_non_prop_sort_val_type(
+                        &lh.expr,
+                        &mut lh_scope,
+                        &lh_slots,
+                        depth - 1,
+                    );
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn is_non_prop_sort_val_in_env(&self, ty: &Term, env: &[EnvSlot]) -> bool {
+        let mut scope = ErasureScope::new();
+        self.is_non_prop_sort_val_type(ty, &mut scope, env, 8)
+    }
+
     /// True iff `Var(idx)` in `(scope, env)` is bound to a non-`Prop` `Sort` type value
-    /// (`!prop_family && erased_type_val`, e.g., `~S : Type 1` instantiated to `Type 0`/`Comp 0`,
-    /// `R19-S3-02`).
+    /// (`non_prop_sort_val == true`, NEVER `Sort::Prop` and NEVER `BorrowTy`, `R19-S3-02`, `R20-HA-04`).
     fn is_non_prop_sort_var(&self, idx: usize, scope: &ErasureScope<'_>, env: &[EnvSlot]) -> bool {
         if idx < scope.len() {
             let pos = scope.len() - 1 - idx;
-            !scope.prop_vars[pos] && scope.erased_type_vals[pos]
+            scope.non_prop_sort_vals[pos]
         } else {
             db_pos(env.len(), idx - scope.len())
                 .ok()
@@ -2338,8 +2581,7 @@ impl ObjectEvaluator {
                     matches!(
                         &env[pos],
                         EnvSlot::Val {
-                            prop_family: false,
-                            erased_type_val: true,
+                            non_prop_sort_val: true,
                             ..
                         }
                     )
@@ -2357,16 +2599,58 @@ impl ObjectEvaluator {
         scope: &ErasureScope<'_>,
         env: &[EnvSlot],
     ) -> bool {
-        let mut root = self.unfold_type_head(ty, 8);
-        if !matches!(root.as_ref(), Term::Pi { .. }) {
-            return false;
+        // Zero-cost fast path avoiding `unfold_type_head` step charges on ground non-`Pi` types.
+        match ty {
+            Term::UnitTy
+            | Term::BoolTy
+            | Term::IntTy(_)
+            | Term::StrTy
+            | Term::BytesTy
+            | Term::DataTy { .. }
+            | Term::ArrayTy { .. }
+            | Term::LazyTy(_)
+            | Term::BorrowTy(_)
+            | Term::Sigma { .. }
+            | Term::Eq { .. }
+            | Term::IsFlat(_)
+            | Term::Sort(_) => return false,
+            _ => {}
         }
+        let mut root = if matches!(ty, Term::Pi { .. }) {
+            UnfoldTerm::Borrowed(ty)
+        } else {
+            let u = self.unfold_type_head(ty, 8);
+            if !matches!(u.as_ref(), Term::Pi { .. }) {
+                return false;
+            }
+            u
+        };
         let mut pushed = 0usize;
         for _ in 0..32 {
             let mut cur: &Term = root.as_ref();
             while let Term::Pi { body_ty, .. } = cur {
                 pushed += 1;
                 cur = body_ty.as_ref();
+            }
+            match cur {
+                Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_)) => return true,
+                Term::Sort(Sort::Prop)
+                | Term::UnitTy
+                | Term::BoolTy
+                | Term::IntTy(_)
+                | Term::StrTy
+                | Term::BytesTy
+                | Term::DataTy { .. }
+                | Term::ArrayTy { .. }
+                | Term::LazyTy(_)
+                | Term::BorrowTy(_)
+                | Term::Sigma { .. }
+                | Term::Eq { .. }
+                | Term::IsFlat(_) => return false,
+                Term::Var(idx) if *idx >= pushed => {
+                    return self.is_non_prop_sort_var(*idx - pushed, scope, env);
+                }
+                _ => {}
             }
             let next = self.unfold_type_head(cur, 8);
             if matches!(next.as_ref(), Term::Pi { .. }) {
@@ -2396,9 +2680,10 @@ impl ObjectEvaluator {
     }
 
     /// Runtime-aware erasure predicate for binding/return type annotations (`Let`, `Lam`, `Pair`,
-    /// `Ctor`, `Match`, `R19-S3-07`): checks static `is_erased_type_in_env` first (`O(1)` for
-    /// ground/non-dynamic types), and only when `ty` stays stuck on a dynamic type term evaluates
-    /// `eval_dynamic_type_flags` (hitting `self.memo` in `O(1)` for concrete `Sort` globals).
+    /// `Ctor`, `Match`, `Borrow`, `eval_slot_depth`, `R19-S3-07`, `R20-HB-03`): checks static
+    /// `is_erased_type_in_env` first (`O(1)` for ground/non-dynamic types), and only when `ty`
+    /// stays stuck on a dynamic type term evaluates `eval_dynamic_type_flags` (hitting `self.memo`
+    /// in `O(1)` for concrete `Sort` globals).
     #[inline(never)]
     fn type_is_erased_runtime(
         self: &Arc<Self>,
@@ -2407,24 +2692,39 @@ impl ObjectEvaluator {
         depth: usize,
         task_live: &mut usize,
     ) -> Result<bool, EvalError> {
+        Ok(self
+            .type_erased_and_sort_runtime(ty, env, depth, task_live)?
+            .0)
+    }
+
+    #[inline(never)]
+    fn type_erased_and_sort_runtime(
+        self: &Arc<Self>,
+        ty: &Term,
+        env: &[EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<(bool, bool), EvalError> {
         if self.is_erased_type_in_env(ty, 16, env) {
             self.check_step_budget()?;
-            return Ok(true);
+            let nps = self.is_non_prop_sort_val_in_env(ty, env);
+            return Ok((true, nps));
         }
         self.check_step_budget()?;
         if !is_dynamic_type_term(ty) {
-            return Ok(false);
+            return Ok((false, false));
         }
         let u = self.unfold_type_head(ty, 8);
         self.check_step_budget()?;
         if !is_dynamic_type_term(u.as_ref()) {
-            return Ok(false);
+            return Ok((false, false));
         }
         if matches!(u.as_ref(), Term::Global(k) if !self.is_concrete_sort_global(k)) {
-            return Ok(false);
+            return Ok((false, false));
         }
-        let (_pf, etv, _btv) = self.eval_dynamic_type_flags(None, ty, env, depth, task_live)?;
-        Ok(etv)
+        let (_pf, etv, _btv, nps) =
+            self.eval_dynamic_type_flags(None, ty, env, depth, task_live)?;
+        Ok((etv, nps))
     }
 
     /// True iff `term` is a runnable dynamic type-level function (`A -> ... -> Type u / Comp u / Borrow u`,
@@ -2542,7 +2842,7 @@ impl ObjectEvaluator {
         let GlobalKey::Layer { idx, slot } = key else {
             return Err(EvalError::UnknownSlot(format!("{key:?}")));
         };
-        let is_sort_global = self.is_concrete_sort_global(key);
+        let mut is_sort_global = self.is_concrete_sort_global(key);
         if !is_sort_global {
             let erased = self.is_erased_proof_term(term, env, 8);
             self.check_step_budget()?;
@@ -2550,6 +2850,19 @@ impl ObjectEvaluator {
                 let s = self.erased_slot_for_term(term, env);
                 self.check_step_budget()?;
                 return s.into_value();
+            }
+            if let Some(c) = self.lookup_slot_contract(key)
+                && is_dynamic_type_term(c)
+            {
+                let (c_etv, c_nps) =
+                    self.type_erased_and_sort_runtime(c, &[], depth + 1, task_live)?;
+                if c_etv {
+                    if c_nps {
+                        is_sort_global = true;
+                    } else {
+                        return Ok(Value::Erased);
+                    }
+                }
             }
         }
         let lk = (*idx, slot.clone());
@@ -2616,7 +2929,7 @@ impl ObjectEvaluator {
         v1: &Value,
         env: &[EnvSlot],
     ) -> bool {
-        let (v1_pf, v1_etv, v1_btv) = v1.erased_flags();
+        let (v1_pf, v1_etv, v1_btv, v1_nps) = v1.erased_flags();
         let mut sig_scope = ErasureScope::new();
         let hint = self.local_ty_shared(fst_ty);
         sig_scope.push_full(
@@ -2625,6 +2938,7 @@ impl ObjectEvaluator {
             v1_pf,
             v1_etv,
             v1_btv,
+            v1_nps,
             Some(v1.clone()),
         );
         self.is_erased_type_in_scope(snd_ty, 16, &mut sig_scope, env)
@@ -2650,7 +2964,7 @@ impl ObjectEvaluator {
         let ret_erased = self.type_is_erased_runtime(ret_ty, env, depth, task_live)?;
         self.check_step_budget()?;
         if ret_erased && !arms.is_empty() {
-            let mut first_flags: Option<(bool, bool, bool)> = None;
+            let mut first_flags: Option<(bool, bool, bool, bool)> = None;
             let mut all_same = true;
             for (i, arm) in arms.iter().enumerate() {
                 if i > 0 && i.is_multiple_of(16) {
@@ -2661,20 +2975,21 @@ impl ObjectEvaluator {
                     break;
                 }
                 let pf = self.is_prop_family_term(&arm.body, env);
-                let etv = pf || self.is_erased_type_in_env(&arm.body, 8, env);
+                let nps = self.is_non_prop_sort_val_in_env(&arm.body, env);
+                let etv = pf || nps || self.is_erased_type_in_env(&arm.body, 8, env);
                 let btv = self.is_borrow_sort_type_in_env(&arm.body, env);
                 if let Some(f0) = first_flags {
-                    if (pf, etv, btv) != f0 {
+                    if (pf, etv, btv, nps) != f0 {
                         all_same = false;
                         break;
                     }
                 } else {
-                    first_flags = Some((pf, etv, btv));
+                    first_flags = Some((pf, etv, btv, nps));
                 }
             }
             self.check_step_budget()?;
-            if all_same && let Some((pf, etv, btv)) = first_flags {
-                return Ok(Some(Value::erased_with_flags(pf, etv, btv)));
+            if all_same && let Some((pf, etv, btv, nps)) = first_flags {
+                return Ok(Some(Value::erased_with_flags(pf, etv, btv, nps)));
             }
         }
         Ok(None)
@@ -2716,9 +3031,8 @@ impl ObjectEvaluator {
 
     /// Evaluate a dynamic (`If`/`Match`/`App`/`Force`/`Let`/`LetPair`/`Borrow`/`Global`) `Sort`-typed
     /// expression at runtime (`mult != Usage::Zero`) on a cloned `env` to recover exact
-    /// `(prop_family, erased_type_val, borrow_type_val)` flags when static analysis cannot fold
-    /// the branch (`R17-S3-05`, `R17-S3-06`, `R18-HA-06`). Gracefully falls back to static flags if the
-    /// expression touches an `:abstract` slot; always propagates `StepBudgetExhausted`.
+    /// `(prop_family, erased_type_val, borrow_type_val, non_prop_sort_val)` flags when static
+    /// analysis cannot fold the branch (`R17-S3-05`, `R17-S3-06`, `R18-HA-06`, `R20-HA-04`).
     fn eval_dynamic_type_flags(
         self: &Arc<Self>,
         ty_opt: Option<&Term>,
@@ -2726,10 +3040,13 @@ impl ObjectEvaluator {
         env: &[EnvSlot],
         depth: usize,
         task_live: &mut usize,
-    ) -> Result<(bool, bool, bool), EvalError> {
-        let mut pf = ty_opt.is_some_and(|ty| self.is_prop_family_binder(ty, 8))
+    ) -> Result<(bool, bool, bool, bool), EvalError> {
+        let empty = ErasureScope::new();
+        let mut pf = ty_opt
+            .is_some_and(|ty| self.is_prop_family_binder_in_scope(ty, &empty, env, 8))
             || self.is_prop_family_term(val, env);
-        let mut etv = pf || self.is_erased_type_in_env(val, 8, env);
+        let mut nps = self.is_non_prop_sort_val_in_env(val, env);
+        let mut etv = pf || nps || self.is_erased_type_in_env(val, 8, env);
         let mut btv = ty_opt.is_some_and(|ty| {
             matches!(
                 self.unfold_type_head(ty, 8).as_ref(),
@@ -2739,10 +3056,7 @@ impl ObjectEvaluator {
         self.check_step_budget()?;
         let is_sort_ty = ty_opt.is_none_or(|ty| match self.unfold_type_head(ty, 8).as_ref() {
             Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_)) => true,
-            Term::Var(idx) => {
-                let empty = ErasureScope::new();
-                self.is_non_prop_sort_var(*idx, &empty, env)
-            }
+            Term::Var(idx) => self.is_non_prop_sort_var(*idx, &empty, env),
             _ => false,
         });
         let is_dynamic_val = is_dynamic_type_term(val);
@@ -2750,16 +3064,17 @@ impl ObjectEvaluator {
             let mut tmp_env = self.clone_env_metered(env)?;
             match self.eval_inner(val, &mut tmp_env, depth + 1, task_live) {
                 Ok(v) if v.is_erased() => {
-                    let (v_pf, v_etv, v_btv) = v.erased_flags();
+                    let (v_pf, v_etv, v_btv, v_nps) = v.erased_flags();
                     pf |= v_pf;
-                    etv |= v_etv || pf;
+                    nps |= v_nps;
+                    etv |= v_etv || pf || nps;
                     btv |= v_btv;
                 }
                 Err(e @ EvalError::StepBudgetExhausted(_)) => return Err(e),
                 _ => {}
             }
         }
-        Ok((pf, etv || pf, btv))
+        Ok((pf, etv || pf || nps, btv, nps))
     }
 
     /// Project a caller argument into a closed term suitable for substituting into a callee's
@@ -2826,14 +3141,16 @@ impl ObjectEvaluator {
         env: &[EnvSlot],
     ) -> (EnvSlot, EnvSlot) {
         let mut scope = ErasureScope::new();
-        let (v1_pf, v1_etv, v1_btv) = v1.erased_flags();
-        let (v2_pf, v2_etv, v2_btv) = v2.erased_flags();
-        let (mut pf1, mut etv1, mut btv1, mut th1) = (v1_pf, v1_etv, v1_btv, None);
-        let (mut pf2, mut etv2, mut btv2, mut th2) = (v2_pf, v2_etv, v2_btv, None);
+        let (v1_pf, v1_etv, v1_btv, v1_nps) = v1.erased_flags();
+        let (v2_pf, v2_etv, v2_btv, v2_nps) = v2.erased_flags();
+        let (mut pf1, mut etv1, mut btv1, mut nps1, mut th1) =
+            (v1_pf, v1_etv, v1_btv, v1_nps, None);
+        let (mut pf2, mut etv2, mut btv2, mut nps2, mut th2) =
+            (v2_pf, v2_etv, v2_btv, v2_nps, None);
         if let Some(pty) = self.infer_erasure_type_hint(pair, env, &mut scope, 6) {
             let u = self.unfold_type_head(pty.as_ref(), 8);
             if let Term::Sigma { fst_ty, snd_ty, .. } = u.as_ref() {
-                pf1 |= self.is_prop_family_binder(fst_ty, 8);
+                pf1 |= self.is_prop_family_binder_in_scope(fst_ty, &scope, env, 8);
                 etv1 |= pf1;
                 btv1 |= matches!(
                     self.unfold_type_head(fst_ty, 8).as_ref(),
@@ -2846,7 +3163,7 @@ impl ObjectEvaluator {
                     None
                 };
                 let snd_ref = snd_inst.as_ref().unwrap_or(snd_ty);
-                pf2 |= self.is_prop_family_binder(snd_ref, 8);
+                pf2 |= self.is_prop_family_binder_in_scope(snd_ref, &scope, env, 8);
                 etv2 |= pf2;
                 btv2 |= matches!(
                     self.unfold_type_head(snd_ref, 8).as_ref(),
@@ -2858,24 +3175,42 @@ impl ObjectEvaluator {
         if let Term::Pair { fst, snd, .. } = pair {
             if v1.is_erased() {
                 pf1 |= self.is_prop_family_term(fst, env);
-                etv1 |= pf1 || self.is_erased_type_in_env(fst, 8, env);
+                nps1 |= self.is_non_prop_sort_val_in_env(fst, env);
+                etv1 |= pf1 || nps1 || self.is_erased_type_in_env(fst, 8, env);
                 btv1 |= self.is_borrow_sort_type_in_env(fst, env);
             }
             if v2.is_erased() {
                 pf2 |= self.is_prop_family_term(snd, env);
-                etv2 |= pf2 || self.is_erased_type_in_env(snd, 8, env);
+                nps2 |= self.is_non_prop_sort_val_in_env(snd, env);
+                etv2 |= pf2 || nps2 || self.is_erased_type_in_env(snd, 8, env);
                 btv2 |= self.is_borrow_sort_type_in_env(snd, env);
             }
         }
         let s1 = if v1.is_erased() {
-            EnvSlot::val_full(Value::Erased, false, pf1, etv1 || pf1, btv1, th1)
+            EnvSlot::val_full(
+                Value::Erased,
+                false,
+                pf1,
+                etv1 || pf1 || nps1,
+                btv1,
+                nps1,
+                th1,
+            )
         } else {
-            EnvSlot::val_full(v1, false, false, false, false, th1)
+            EnvSlot::val_full(v1, false, false, false, false, false, th1)
         };
         let s2 = if v2.is_erased() {
-            EnvSlot::val_full(Value::Erased, false, pf2, etv2 || pf2, btv2, th2)
+            EnvSlot::val_full(
+                Value::Erased,
+                false,
+                pf2,
+                etv2 || pf2 || nps2,
+                btv2,
+                nps2,
+                th2,
+            )
         } else {
-            EnvSlot::val_full(v2, false, false, false, false, th2)
+            EnvSlot::val_full(v2, false, false, false, false, false, th2)
         };
         (s1, s2)
     }
@@ -2944,22 +3279,38 @@ impl ObjectEvaluator {
                     }),
                     _ => None,
                 };
-                let (v_pf, v_etv, v_btv) = v.erased_flags();
+                let (v_pf, v_etv, v_btv, v_nps) = v.erased_flags();
                 if let Some(ref fty) = fty_opt {
                     let th = project_small_closed_ty_hint(fty);
                     if v.is_erased() {
-                        let pf = v_pf || self.is_prop_family_binder(fty, 8);
+                        let pf = v_pf || self.is_prop_family_binder_in_scope(fty, &scope, env, 8);
                         let btv = v_btv
                             || matches!(
                                 self.unfold_type_head(fty, 8).as_ref(),
                                 Term::Sort(Sort::Borrow(_))
                             );
-                        EnvSlot::val_full(Value::Erased, false, pf, v_etv || pf, btv, th)
+                        EnvSlot::val_full(
+                            Value::Erased,
+                            false,
+                            pf,
+                            v_etv || pf || v_nps,
+                            btv,
+                            v_nps,
+                            th,
+                        )
                     } else {
-                        EnvSlot::val_full(v, false, false, false, false, th)
+                        EnvSlot::val_full(v, false, false, false, false, false, th)
                     }
                 } else if v.is_erased() {
-                    EnvSlot::val_full(Value::Erased, false, v_pf, v_etv || v_pf, v_btv, None)
+                    EnvSlot::val_full(
+                        Value::Erased,
+                        false,
+                        v_pf,
+                        v_etv || v_pf || v_nps,
+                        v_btv,
+                        v_nps,
+                        None,
+                    )
                 } else {
                     EnvSlot::val(v)
                 }
@@ -3017,7 +3368,7 @@ impl ObjectEvaluator {
             }
             Term::UnitVal => Some(Value::Unit),
             Term::BoolVal(b) => Some(Value::Bool(*b)),
-            Term::IntVal(k, v) => Some(Value::Int(*k, *v)),
+            Term::IntVal(k, v) => Some(Value::Int(*k, k.normalize(*v))),
             Term::StrVal(s) => {
                 if s.len() > MAX_FOLD_BYTES || self.charge_steps(s.len() / 64).is_err() {
                     return None;
@@ -3457,9 +3808,28 @@ impl ObjectEvaluator {
             | Term::IntTy(_)
             | Term::StrTy
             | Term::BytesTy
-            | Term::DataTy { .. }
-            | Term::ArrayTy { .. }
-            | Term::LazyTy(_) => Some(UnfoldTerm::Owned(Term::type_u(0))),
+            | Term::DataTy { .. } => Some(UnfoldTerm::Owned(Term::type_u(0))),
+            Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
+                if self.is_prop_type_in_scope(elem_ty, 8, scope, env) {
+                    Some(UnfoldTerm::Owned(Term::prop()))
+                } else {
+                    Some(UnfoldTerm::Owned(Term::type_u(0)))
+                }
+            }
+            Term::Pi { fn_mode, .. } => {
+                if self.is_prop_type_in_scope(term, 8, scope, env) {
+                    Some(UnfoldTerm::Owned(Term::prop()))
+                } else {
+                    Some(UnfoldTerm::Owned(Term::Sort(Sort::Comp(0, *fn_mode))))
+                }
+            }
+            Term::Sigma { .. } => {
+                if self.is_prop_type_in_scope(term, 8, scope, env) {
+                    Some(UnfoldTerm::Owned(Term::prop()))
+                } else {
+                    Some(UnfoldTerm::Owned(Term::type_u(0)))
+                }
+            }
             Term::BorrowTy(_) => Some(UnfoldTerm::Owned(Term::Sort(Sort::Borrow(0)))),
             Term::Sort(Sort::Prop) => Some(UnfoldTerm::Owned(Term::type_u(0))),
             Term::Sort(s) => Some(UnfoldTerm::Owned(Term::type_u(s.level().saturating_add(1)))),
@@ -3836,8 +4206,9 @@ impl ObjectEvaluator {
                 let pf = (flags & ENV_FLAG_PROP_FAMILY) != 0;
                 let etv = (flags & ENV_FLAG_ERASED_TYPE_VAL) != 0;
                 let btv = (flags & ENV_FLAG_BORROW_TYPE_VAL) != 0;
+                let nps = (flags & ENV_FLAG_NON_PROP_SORT) != 0;
                 let hint = env_ty_hints.get(i).and_then(|h| h.as_ref().map(Arc::clone));
-                EnvSlot::val_full(v.clone(), false, pf, etv || pf, btv, hint)
+                EnvSlot::val_full(v.clone(), false, pf, etv || pf || nps, btv, nps, hint)
             })
             .collect()
     }
@@ -4058,8 +4429,8 @@ impl ObjectEvaluator {
                     }
                 } else if let Some(Value::Pair(p)) = self.lookup_env_val(pair, env, scope.len(), 6)
                 {
-                    let (pf0, etv0, btv0) = p.0.erased_flags();
-                    let (pf1, etv1, btv1) = p.1.erased_flags();
+                    let (pf0, etv0, btv0, nps0) = p.0.erased_flags();
+                    let (pf1, etv1, btv1, nps1) = p.1.erased_flags();
                     let saved_len = scope.len();
                     scope.push_full(
                         p.0.is_erased(),
@@ -4067,6 +4438,7 @@ impl ObjectEvaluator {
                         pf0,
                         etv0,
                         btv0,
+                        nps0,
                         Some(p.0.clone()),
                     );
                     scope.push_full(
@@ -4075,6 +4447,7 @@ impl ObjectEvaluator {
                         pf1,
                         etv1,
                         btv1,
+                        nps1,
                         Some(p.1.clone()),
                     );
                     let res = self.is_erased_proof_term_in_scope(body, env, depth - 1, scope);
@@ -4288,8 +4661,9 @@ impl ObjectEvaluator {
         self.charge_steps(1)?;
 
         match term {
-            Term::Sort(Sort::Borrow(_)) => Ok(Value::erased_with_flags(false, true, true)),
-            Term::Sort(_) => Ok(Value::erased_with_flags(false, true, false)),
+            Term::Sort(Sort::Prop) => Ok(Value::erased_with_flags(false, true, false, false)),
+            Term::Sort(Sort::Borrow(_)) => Ok(Value::erased_with_flags(false, true, true, true)),
+            Term::Sort(_) => Ok(Value::erased_with_flags(false, true, false, true)),
             Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)
@@ -4298,19 +4672,30 @@ impl ObjectEvaluator {
             | Term::FlatProof(_)
             | Term::DataTy { .. }
             | Term::Refl { .. } => Ok(Value::Erased),
-            Term::Eq { .. } | Term::IsFlat(_) => Ok(Value::erased_with_flags(true, true, false)),
+            Term::Eq { .. } | Term::IsFlat(_) => {
+                Ok(Value::erased_with_flags(true, true, false, false))
+            }
             Term::BorrowTy(elem_ty) => {
                 let mut scope = ErasureScope::new();
                 let etv = self.is_erased_or_prop_type_in_scope(elem_ty, 8, &mut scope, env, true);
                 self.check_step_budget()?;
-                Ok(Value::erased_with_flags(false, etv, true))
+                Ok(Value::erased_with_flags(false, etv, true, false))
             }
-            Term::ArrayTy { .. } | Term::LazyTy(_) | Term::Pi { .. } | Term::Sigma { .. } => {
+            Term::Pi { .. } => {
+                let mut scope = ErasureScope::new();
+                let pf = self.is_prop_type_in_scope(term, 8, &mut scope, env);
+                let etv = pf
+                    || (self.is_erased_type_in_env(term, 8, env)
+                        && !self.is_runnable_type_fn_ty_in_env(term, env));
+                self.check_step_budget()?;
+                Ok(Value::erased_with_flags(pf, etv, false, false))
+            }
+            Term::ArrayTy { .. } | Term::LazyTy(_) | Term::Sigma { .. } => {
                 let mut scope = ErasureScope::new();
                 let pf = self.is_prop_type_in_scope(term, 8, &mut scope, env);
                 let etv = pf || self.is_erased_type_in_env(term, 8, env);
                 self.check_step_budget()?;
-                Ok(Value::erased_with_flags(pf, etv, false))
+                Ok(Value::erased_with_flags(pf, etv, false, false))
             }
             Term::UnitVal => Ok(Value::Unit),
             Term::BoolVal(b) => Ok(Value::Bool(*b)),
@@ -4335,6 +4720,7 @@ impl ObjectEvaluator {
                         prop_family,
                         erased_type_val,
                         borrow_type_val,
+                        non_prop_sort_val,
                         ..
                     } => {
                         if val.is_erased() {
@@ -4342,6 +4728,7 @@ impl ObjectEvaluator {
                                 *prop_family,
                                 *erased_type_val,
                                 *borrow_type_val,
+                                *non_prop_sort_val,
                             ))
                         } else {
                             Ok(val.clone())
@@ -4411,7 +4798,7 @@ impl ObjectEvaluator {
                     || self.is_erased_proof_term(fst, env, 8);
                 self.check_step_budget()?;
                 let v1 = if fst_erased {
-                    let (pf, etv, btv) = if *fst_mult != Usage::Zero {
+                    let (pf, etv, btv, nps) = if *fst_mult != Usage::Zero {
                         let fst_ty_opt = match unfolded_sig.as_ref() {
                             Term::Sigma { fst_ty, .. } => Some(fst_ty.as_ref()),
                             _ => None,
@@ -4419,12 +4806,13 @@ impl ObjectEvaluator {
                         self.eval_dynamic_type_flags(fst_ty_opt, fst, env, depth, task_live)?
                     } else {
                         let pf = self.is_prop_family_term(fst, env);
-                        let etv = pf || self.is_erased_type_in_env(fst, 8, env);
+                        let nps = self.is_non_prop_sort_val_in_env(fst, env);
+                        let etv = pf || nps || self.is_erased_type_in_env(fst, 8, env);
                         let btv = self.is_borrow_sort_type_in_env(fst, env);
                         self.check_step_budget()?;
-                        (pf, etv, btv)
+                        (pf, etv, btv, nps)
                     };
-                    Value::erased_with_flags(pf, etv, btv)
+                    Value::erased_with_flags(pf, etv, btv, nps)
                 } else {
                     self.eval_inner(fst, env, depth + 1, task_live)?
                 };
@@ -4458,9 +4846,9 @@ impl ObjectEvaluator {
                     } else {
                         snd_ty_inst.as_deref()
                     };
-                    let (pf, etv, btv) =
+                    let (pf, etv, btv, nps) =
                         self.eval_dynamic_type_flags(dyn_ty, snd, env, depth, task_live)?;
-                    Value::erased_with_flags(pf, etv, btv)
+                    Value::erased_with_flags(pf, etv, btv, nps)
                 } else {
                     self.eval_inner(snd, env, depth + 1, task_live)?
                 };
@@ -4502,17 +4890,19 @@ impl ObjectEvaluator {
                         return Ok(Value::Erased);
                     }
                     let t_pf = self.is_prop_family_term(then_br, env);
-                    let t_etv = t_pf || self.is_erased_type_in_env(then_br, 8, env);
+                    let t_nps = self.is_non_prop_sort_val_in_env(then_br, env);
+                    let t_etv = t_pf || t_nps || self.is_erased_type_in_env(then_br, 8, env);
                     let t_btv = self.is_borrow_sort_type_in_env(then_br, env);
                     let e_pf = self.is_prop_family_term(else_br, env);
-                    let e_etv = e_pf || self.is_erased_type_in_env(else_br, 8, env);
+                    let e_nps = self.is_non_prop_sort_val_in_env(else_br, env);
+                    let e_etv = e_pf || e_nps || self.is_erased_type_in_env(else_br, 8, env);
                     let e_btv = self.is_borrow_sort_type_in_env(else_br, env);
                     self.check_step_budget()?;
-                    if (t_pf, t_etv, t_btv) == (e_pf, e_etv, e_btv)
+                    if (t_pf, t_etv, t_btv, t_nps) == (e_pf, e_etv, e_btv, e_nps)
                         && !is_dynamic_type_term(then_br)
                         && !is_dynamic_type_term(else_br)
                     {
-                        return Ok(Value::erased_with_flags(t_pf, t_etv, t_btv));
+                        return Ok(Value::erased_with_flags(t_pf, t_etv, t_btv, t_nps));
                     }
                 }
                 let Value::Bool(b) = self.eval_inner(cond, env, depth + 1, task_live)? else {
@@ -4660,7 +5050,7 @@ impl ObjectEvaluator {
                     let erased_val = erased_field || self.is_erased_proof_term(f, env, 8);
                     self.check_step_budget()?;
                     if erased_val {
-                        let (pf, etv, btv) = if !field_is_zero {
+                        let (pf, etv, btv, nps) = if !field_is_zero {
                             self.eval_dynamic_type_flags(
                                 field_ty_opt.as_deref(),
                                 f,
@@ -4670,12 +5060,13 @@ impl ObjectEvaluator {
                             )?
                         } else {
                             let pf = self.is_prop_family_term(f, env);
-                            let etv = pf || self.is_erased_type_in_env(f, 8, env);
+                            let nps = self.is_non_prop_sort_val_in_env(f, env);
+                            let etv = pf || nps || self.is_erased_type_in_env(f, 8, env);
                             let btv = self.is_borrow_sort_type_in_env(f, env);
                             self.check_step_budget()?;
-                            (pf, etv, btv)
+                            (pf, etv, btv, nps)
                         };
-                        vals.push(Value::erased_with_flags(pf, etv, btv));
+                        vals.push(Value::erased_with_flags(pf, etv, btv, nps));
                     } else {
                         vals.push(self.eval_inner(f, env, depth + 1, task_live)?);
                     }
@@ -4717,33 +5108,8 @@ impl ObjectEvaluator {
                 self.eval_inner(&arm.body, &mut next_env, depth + 1, task_live)
             }
             Term::Borrow { target, obs, cont } => {
-                let target_slot =
-                    self.eval_to_slot(target, env, Usage::Many, depth + 1, task_live)?;
-                let target_slot = self.attach_binding_ty_hint(target_slot, None, target, env)?;
-                let mut obs_env = self.extend_env_metered(env, 1)?;
-                obs_env.push(target_slot.clone());
-                let obs_erased = self.is_erased_proof_term(obs, &obs_env, 8);
-                self.check_step_budget()?;
-                let obs_slot = if obs_erased {
-                    let (obs_pf, obs_etv, obs_btv) =
-                        self.eval_dynamic_type_flags(None, obs, &obs_env, depth, task_live)?;
-                    EnvSlot::erased_full(obs_pf, obs_etv, obs_btv)
-                } else {
-                    let obs_val = self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
-                    if obs_val.is_erased() {
-                        let (ov_pf, ov_etv, ov_btv) = obs_val.erased_flags();
-                        let obs_pf = ov_pf || self.is_prop_family_term(obs, &obs_env);
-                        let obs_etv =
-                            ov_etv || obs_pf || self.is_erased_type_in_env(obs, 8, &obs_env);
-                        let obs_btv = ov_btv || self.is_borrow_sort_type_in_env(obs, &obs_env);
-                        self.check_step_budget()?;
-                        EnvSlot::erased_full(obs_pf, obs_etv, obs_btv)
-                    } else {
-                        let th = self.infer_small_closed_ty(obs, &obs_env);
-                        self.check_step_budget()?;
-                        EnvSlot::val(obs_val).with_ty_hint(th)
-                    }
-                };
+                let (target_slot, obs_slot) =
+                    self.eval_borrow_slots(target, obs, env, depth, task_live)?;
                 // Push restored `target_slot` as non-linear (`linear: false`) so copyable borrowed
                 // Arrays legally reused multiple times in `cont` are never wiped (`R2-S3-02`, `R10-S3-05`)!
                 let mut cont_env = self.extend_env_metered(env, 2)?;
@@ -4767,6 +5133,76 @@ impl ObjectEvaluator {
             }
             Term::App { .. } => self.eval_app_spine(term, env, depth, task_live),
         }
+    }
+
+    /// Shared out-of-line helper for all 3 `Term::Borrow` evaluators (`eval_inner`, `eval_to_slot`,
+    /// `apply_callable_to_slot`) keeping stack frames small and using runtime-aware
+    /// `type_is_erased_runtime` for both `target` and `obs` (`R20-HB-03`).
+    #[inline(never)]
+    fn eval_borrow_slots(
+        self: &Arc<Self>,
+        target: &Term,
+        obs: &Term,
+        env: &mut [EnvSlot],
+        depth: usize,
+        task_live: &mut usize,
+    ) -> Result<(EnvSlot, EnvSlot), EvalError> {
+        let target_slot = match self.eval_to_slot(target, env, Usage::Many, depth + 1, task_live) {
+            Ok(s) => s,
+            Err(EvalError::AbstractSlot(slot_name)) => {
+                let mut scope = ErasureScope::new();
+                let tgt_erased = self
+                    .infer_erasure_type_hint(target, env, &mut scope, 6)
+                    .is_some_and(|ty| {
+                        self.type_is_erased_runtime(ty.as_ref(), env, depth, task_live)
+                            .unwrap_or(false)
+                    });
+                if tgt_erased {
+                    let (pf, etv, btv, nps) =
+                        self.eval_dynamic_type_flags(None, target, env, depth, task_live)?;
+                    EnvSlot::erased_full(pf, etv, btv, nps)
+                } else {
+                    return Err(EvalError::AbstractSlot(slot_name));
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let target_slot = self.attach_binding_ty_hint(target_slot, None, target, env)?;
+        let mut obs_env = self.extend_env_metered(env, 1)?;
+        obs_env.push(target_slot.clone());
+        let mut obs_erased = self.is_erased_proof_term(obs, &obs_env, 8);
+        self.check_step_budget()?;
+        if !obs_erased {
+            let mut scope = ErasureScope::new();
+            if let Some(obs_ty) = self.infer_erasure_type_hint(obs, &obs_env, &mut scope, 6)
+                && is_dynamic_type_term(obs_ty.as_ref())
+                && self.type_is_erased_runtime(obs_ty.as_ref(), &obs_env, depth, task_live)?
+            {
+                obs_erased = true;
+            }
+        }
+        let obs_slot = if obs_erased {
+            let (obs_pf, obs_etv, obs_btv, obs_nps) =
+                self.eval_dynamic_type_flags(None, obs, &obs_env, depth, task_live)?;
+            EnvSlot::erased_full(obs_pf, obs_etv, obs_btv, obs_nps)
+        } else {
+            let obs_val = self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
+            if obs_val.is_erased() {
+                let (ov_pf, ov_etv, ov_btv, ov_nps) = obs_val.erased_flags();
+                let obs_pf = ov_pf || self.is_prop_family_term(obs, &obs_env);
+                let obs_nps = ov_nps || self.is_non_prop_sort_val_in_env(obs, &obs_env);
+                let obs_etv =
+                    ov_etv || obs_pf || obs_nps || self.is_erased_type_in_env(obs, 8, &obs_env);
+                let obs_btv = ov_btv || self.is_borrow_sort_type_in_env(obs, &obs_env);
+                self.check_step_budget()?;
+                EnvSlot::erased_full(obs_pf, obs_etv, obs_btv, obs_nps)
+            } else {
+                let th = self.infer_small_closed_ty(obs, &obs_env);
+                self.check_step_budget()?;
+                EnvSlot::val(obs_val).with_ty_hint(th)
+            }
+        };
+        Ok((target_slot, obs_slot))
     }
 
     #[inline(never)]
@@ -4794,20 +5230,22 @@ impl ObjectEvaluator {
                     && !self.is_runnable_type_fn_ty_in_env(ty, &next_env));
             self.check_step_budget()?;
             let slot = if erased {
-                let (is_pf, is_etv, is_btv) = if *mult != Usage::Zero {
+                let (is_pf, is_etv, is_btv, is_nps) = if *mult != Usage::Zero {
                     self.eval_dynamic_type_flags(Some(ty), val, &next_env, depth, task_live)?
                 } else {
-                    let is_pf = self.is_prop_family_binder(ty, 8)
+                    let empty = ErasureScope::new();
+                    let is_pf = self.is_prop_family_binder_in_scope(ty, &empty, &next_env, 8)
                         || self.is_prop_family_term(val, &next_env);
-                    let is_etv = is_pf || self.is_erased_type_in_env(val, 8, &next_env);
+                    let is_nps = self.is_non_prop_sort_val_in_env(val, &next_env);
+                    let is_etv = is_pf || is_nps || self.is_erased_type_in_env(val, 8, &next_env);
                     let is_btv = matches!(
                         self.unfold_type_head(ty, 8).as_ref(),
                         Term::Sort(Sort::Borrow(_))
                     ) || self.is_borrow_sort_type_in_env(val, &next_env);
                     self.check_step_budget()?;
-                    (is_pf, is_etv, is_btv)
+                    (is_pf, is_etv, is_btv, is_nps)
                 };
-                EnvSlot::erased_full(is_pf, is_etv, is_btv)
+                EnvSlot::erased_full(is_pf, is_etv, is_btv, is_nps)
                     .with_ty_hint(project_small_closed_ty_hint(ty))
             } else {
                 let eff_mult =
@@ -4869,10 +5307,15 @@ impl ObjectEvaluator {
             let is_dynamic_type_expr = is_dynamic_type_term(inner);
             if !is_dynamic_type_expr {
                 let pf = self.is_prop_family_term(inner, env);
-                let etv = pf || self.is_erased_type_in_env(inner, 8, env);
+                let nps = self.is_non_prop_sort_val_in_env(inner, env);
+                let etv = pf || nps || self.is_erased_type_in_env(inner, 8, env);
                 let btv = self.is_borrow_sort_type_in_env(inner, env);
                 self.check_step_budget()?;
-                let canon_expr = if btv && etv {
+                let canon_expr = if btv && nps {
+                    Term::Sort(Sort::Borrow(0))
+                } else if nps {
+                    Term::type_u(0)
+                } else if btv && etv {
                     Term::borrow_ty(Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal))
                 } else if btv {
                     Term::borrow_ty(Term::UnitTy)
@@ -5013,20 +5456,22 @@ impl ObjectEvaluator {
                     && !self.is_runnable_type_fn_ty_in_env(ty, &next_env));
             self.check_step_budget()?;
             let slot = if erased {
-                let (is_pf, is_etv, is_btv) = if *lm != Usage::Zero {
+                let (is_pf, is_etv, is_btv, is_nps) = if *lm != Usage::Zero {
                     self.eval_dynamic_type_flags(Some(ty), val, &next_env, depth, task_live)?
                 } else {
-                    let is_pf = self.is_prop_family_binder(ty, 8)
+                    let empty = ErasureScope::new();
+                    let is_pf = self.is_prop_family_binder_in_scope(ty, &empty, &next_env, 8)
                         || self.is_prop_family_term(val, &next_env);
-                    let is_etv = is_pf || self.is_erased_type_in_env(val, 8, &next_env);
+                    let is_nps = self.is_non_prop_sort_val_in_env(val, &next_env);
+                    let is_etv = is_pf || is_nps || self.is_erased_type_in_env(val, 8, &next_env);
                     let is_btv = matches!(
                         self.unfold_type_head(ty, 8).as_ref(),
                         Term::Sort(Sort::Borrow(_))
                     ) || self.is_borrow_sort_type_in_env(val, &next_env);
                     self.check_step_budget()?;
-                    (is_pf, is_etv, is_btv)
+                    (is_pf, is_etv, is_btv, is_nps)
                 };
-                EnvSlot::erased_full(is_pf, is_etv, is_btv)
+                EnvSlot::erased_full(is_pf, is_etv, is_btv, is_nps)
                     .with_ty_hint(project_small_closed_ty_hint(ty))
             } else {
                 let eff_lm = if *lm == Usage::One && self.check_linear_single_use(ty, body, 0, 0)? {
@@ -5097,11 +5542,13 @@ impl ObjectEvaluator {
                         prop_family,
                         erased_type_val,
                         borrow_type_val,
+                        non_prop_sort_val,
                         ty_hint,
                     } => {
                         let pf = *prop_family;
                         let etv = *erased_type_val;
                         let btv = *borrow_type_val;
+                        let nps = *non_prop_sort_val;
                         let th = ty_hint.clone();
                         // Move linear `Usage::One` CoW buffers (`Array`/`Dir`) in `O(1)` ONLY when
                         // the binding site verified single runtime use (`linear == true`, `R2-S3-11`,
@@ -5112,7 +5559,7 @@ impl ObjectEvaluator {
                             && matches!(val, Value::Array(_) | Value::Dir(_))
                         {
                             let moved = std::mem::replace(val, Value::Erased);
-                            Ok(EnvSlot::val_full(moved, true, pf, etv, btv, th))
+                            Ok(EnvSlot::val_full(moved, true, pf, etv, btv, nps, th))
                         } else {
                             Ok(EnvSlot::val_full(
                                 val.clone(),
@@ -5120,6 +5567,7 @@ impl ObjectEvaluator {
                                 pf,
                                 etv,
                                 btv,
+                                nps,
                                 th,
                             ))
                         }
@@ -5143,7 +5591,7 @@ impl ObjectEvaluator {
                     }
                     // Remaining builtins (`Dir`, `Blob`, `Cursor`, `Obligation`) are runtime type
                     // constructors (NOT erased `Prop`/type-of-erased-values, `R15-S3-01`)!
-                    return Ok(EnvSlot::erased_full(false, false, false));
+                    return Ok(EnvSlot::erased_full(false, false, false, false));
                 }
                 if self.is_function_global(key)
                     && self
@@ -5167,6 +5615,18 @@ impl ObjectEvaluator {
                         self.check_step_budget()?;
                         return Ok(s);
                     }
+                    if let Some(c) = self.lookup_slot_contract(key)
+                        && is_dynamic_type_term(c)
+                        && !self.is_runnable_type_fn_ty(c)
+                    {
+                        let (c_etv, c_nps) =
+                            self.type_erased_and_sort_runtime(c, &[], depth + 1, task_live)?;
+                        if c_etv && !c_nps {
+                            let s = self.erased_slot_for_term(term, env);
+                            self.check_step_budget()?;
+                            return Ok(s);
+                        }
+                    }
                 }
                 let is_fn = self.is_function_global(key);
                 self.check_step_budget()?;
@@ -5184,8 +5644,8 @@ impl ObjectEvaluator {
                     .and_then(project_small_closed_ty_hint);
                 let val = self.eval_inner(term, env, depth + 1, task_live)?;
                 if val.is_erased() {
-                    let (v_pf, v_etv, v_btv) = val.erased_flags();
-                    Ok(EnvSlot::erased_full(v_pf, v_etv, v_btv).with_ty_hint(th))
+                    let (v_pf, v_etv, v_btv, v_nps) = val.erased_flags();
+                    Ok(EnvSlot::erased_full(v_pf, v_etv, v_btv, v_nps).with_ty_hint(th))
                 } else {
                     Ok(EnvSlot::with_mult(mult, val).with_ty_hint(th))
                 }
@@ -5210,33 +5670,8 @@ impl ObjectEvaluator {
             }
             Term::Borrow { target, obs, cont } => {
                 self.charge_steps(1)?;
-                let target_slot =
-                    self.eval_to_slot(target, env, Usage::Many, depth + 1, task_live)?;
-                let target_slot = self.attach_binding_ty_hint(target_slot, None, target, env)?;
-                let mut obs_env = self.extend_env_metered(env, 1)?;
-                obs_env.push(target_slot.clone());
-                let obs_erased = self.is_erased_proof_term(obs, &obs_env, 8);
-                self.check_step_budget()?;
-                let obs_slot = if obs_erased {
-                    let (obs_pf, obs_etv, obs_btv) =
-                        self.eval_dynamic_type_flags(None, obs, &obs_env, depth, task_live)?;
-                    EnvSlot::erased_full(obs_pf, obs_etv, obs_btv)
-                } else {
-                    let obs_val = self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
-                    if obs_val.is_erased() {
-                        let (ov_pf, ov_etv, ov_btv) = obs_val.erased_flags();
-                        let obs_pf = ov_pf || self.is_prop_family_term(obs, &obs_env);
-                        let obs_etv =
-                            ov_etv || obs_pf || self.is_erased_type_in_env(obs, 8, &obs_env);
-                        let obs_btv = ov_btv || self.is_borrow_sort_type_in_env(obs, &obs_env);
-                        self.check_step_budget()?;
-                        EnvSlot::erased_full(obs_pf, obs_etv, obs_btv)
-                    } else {
-                        let th = self.infer_small_closed_ty(obs, &obs_env);
-                        self.check_step_budget()?;
-                        EnvSlot::val(obs_val).with_ty_hint(th)
-                    }
-                };
+                let (target_slot, obs_slot) =
+                    self.eval_borrow_slots(target, obs, env, depth, task_live)?;
                 let mut cont_env = self.extend_env_metered(env, 2)?;
                 cont_env.push(target_slot);
                 cont_env.push(obs_slot);
@@ -5252,9 +5687,9 @@ impl ObjectEvaluator {
                     && !self.is_runnable_type_fn_term(term, env);
                 self.check_step_budget()?;
                 if erased {
-                    let (pf, etv, btv) =
+                    let (pf, etv, btv, nps) =
                         self.eval_dynamic_type_flags(None, term, env, depth, task_live)?;
-                    return Ok(EnvSlot::erased_full(pf, etv, btv));
+                    return Ok(EnvSlot::erased_full(pf, etv, btv, nps));
                 }
                 let Value::Bool(b) = self.eval_inner(cond, env, depth + 1, task_live)? else {
                     return Err(EvalError::TypeError("If expected Bool".into()));
@@ -5275,9 +5710,9 @@ impl ObjectEvaluator {
                     && !self.is_runnable_type_fn_ty_in_env(ret_ty, env);
                 self.check_step_budget()?;
                 if ret_erased {
-                    let (pf, etv, btv) =
+                    let (pf, etv, btv, nps) =
                         self.eval_dynamic_type_flags(Some(ret_ty), term, env, depth, task_live)?;
-                    return Ok(EnvSlot::erased_full(pf, etv, btv));
+                    return Ok(EnvSlot::erased_full(pf, etv, btv, nps));
                 }
                 let Some((data_name, ctor_idx, fields)) = self
                     .eval_inner(scrutinee, env, depth + 1, task_live)?
@@ -5306,12 +5741,13 @@ impl ObjectEvaluator {
             _ => {
                 let val = self.eval_inner(term, env, depth + 1, task_live)?;
                 if val.is_erased() {
-                    let (v_pf, v_etv, v_btv) = val.erased_flags();
+                    let (v_pf, v_etv, v_btv, v_nps) = val.erased_flags();
                     let pf = v_pf || self.is_prop_family_term(term, env);
-                    let etv = v_etv || pf || self.is_erased_type_in_env(term, 8, env);
+                    let nps = v_nps || self.is_non_prop_sort_val_in_env(term, env);
+                    let etv = v_etv || pf || nps || self.is_erased_type_in_env(term, 8, env);
                     let btv = v_btv || self.is_borrow_sort_type_in_env(term, env);
                     self.check_step_budget()?;
-                    Ok(EnvSlot::erased_full(pf, etv, btv))
+                    Ok(EnvSlot::erased_full(pf, etv, btv, nps))
                 } else {
                     Ok(EnvSlot::with_mult(mult, val))
                 }
@@ -5341,6 +5777,7 @@ impl ObjectEvaluator {
                     prop_family,
                     erased_type_val,
                     borrow_type_val,
+                    non_prop_sort_val,
                     ty_hint,
                     ..
                 } => EnvSlot::val_full(
@@ -5349,6 +5786,7 @@ impl ObjectEvaluator {
                     prop_family,
                     erased_type_val,
                     borrow_type_val,
+                    non_prop_sort_val,
                     ty_hint,
                 ),
                 sc => sc,
@@ -5393,41 +5831,45 @@ impl ObjectEvaluator {
         // Erase applied `Prop` proofs immediately before resolving abstract heads (`R4-S3-04`, `R13-S3-04`),
         // while allowing concrete `Sort`-returning type functions (like `choose_ty ($f ())`) to
         // execute and produce exact runtime `ErasedMeta` flags (`R17-S3-05`, `R17-S3-06`)!
-        let erased = self.is_erased_proof_term(term, env, 8);
+        let mut erased = self.is_erased_proof_term(term, env, 8);
         self.check_step_budget()?;
+        let mut h_check = term;
+        while let Term::App { fun, .. } = h_check {
+            h_check = fun;
+        }
+        let head_unrunnable = match h_check {
+            Term::Global(GlobalKey::Builtin(b)) => {
+                is_erased_proof_builtin(*b) || builtin_spec(*b).is_none()
+            }
+            Term::Global(k) => self.resolve_global_eval_term(k).is_err(),
+            Term::Var(idx) => db_pos(env.len(), *idx).is_ok_and(|pos| match &env[pos] {
+                EnvSlot::Val {
+                    val: Value::Erased, ..
+                } => true,
+                EnvSlot::SecondClass { term: sc_t, .. } => matches!(
+                    sc_t.as_ref(),
+                    Term::Global(k) if self.resolve_global_eval_term(k).is_err()
+                ),
+                _ => false,
+            }),
+            _ => false,
+        };
+        if !erased && head_unrunnable {
+            let mut scope = ErasureScope::new();
+            if let Some(rty) = self.infer_erasure_type_hint(term, env, &mut scope, 6)
+                && is_dynamic_type_term(rty.as_ref())
+                && self.type_is_erased_runtime(rty.as_ref(), env, depth, task_live)?
+            {
+                erased = true;
+            }
+        }
         if erased {
             let mut scope = ErasureScope::new();
             let is_prop_val = self
                 .infer_erasure_type_hint(term, env, &mut scope, 4)
                 .is_some_and(|t| self.is_prop_type_in_scope(t.as_ref(), 8, &mut scope, env));
             self.check_step_budget()?;
-            if is_prop_val {
-                let slot = self.erased_slot_for_term(term, env);
-                self.check_step_budget()?;
-                return Ok(slot);
-            }
-            let mut h_check = term;
-            while let Term::App { fun, .. } = h_check {
-                h_check = fun;
-            }
-            let head_unrunnable = match h_check {
-                Term::Global(GlobalKey::Builtin(b)) => {
-                    is_erased_proof_builtin(*b) || builtin_spec(*b).is_none()
-                }
-                Term::Global(k) => self.resolve_global_eval_term(k).is_err(),
-                Term::Var(idx) => db_pos(env.len(), *idx).is_ok_and(|pos| match &env[pos] {
-                    EnvSlot::Val {
-                        val: Value::Erased, ..
-                    } => true,
-                    EnvSlot::SecondClass { term: sc_t, .. } => matches!(
-                        sc_t.as_ref(),
-                        Term::Global(k) if self.resolve_global_eval_term(k).is_err()
-                    ),
-                    _ => false,
-                }),
-                _ => false,
-            };
-            if head_unrunnable {
+            if is_prop_val || head_unrunnable {
                 let slot = self.erased_slot_for_term(term, env);
                 self.check_step_budget()?;
                 return Ok(slot);
@@ -5546,6 +5988,7 @@ impl ObjectEvaluator {
                             prop_family,
                             prop_family,
                             borrow_type_val,
+                            false,
                         ));
                     }
                     EnvSlot::Val { .. } => {
@@ -5609,6 +6052,16 @@ impl ObjectEvaluator {
                         let runnable =
                             self.is_runnable_type_fn_ty_in_scope(inst, &empty_scope, &start_env);
                         (erased, runnable)
+                    } else if i == 0 {
+                        let empty_scope = ErasureScope::new();
+                        let erased =
+                            self.type_is_erased_runtime(param_ty, &start_env, depth, task_live)?;
+                        let runnable = self.is_runnable_type_fn_ty_in_scope(
+                            param_ty,
+                            &empty_scope,
+                            &start_env,
+                        );
+                        (erased, runnable)
                     } else {
                         let erased =
                             self.is_erased_type_in_scope(param_ty, 16, &mut lam_scope, &start_env);
@@ -5619,12 +6072,17 @@ impl ObjectEvaluator {
                     let param_erased =
                         *mult == Usage::Zero || (raw_param_erased && !is_runnable_fn);
                     self.check_step_budget()?;
-                    let (is_pf, is_etv, is_btv) = if param_erased && *mult != Usage::Zero {
+                    let (is_pf, is_etv, is_btv, is_nps) = if param_erased && *mult != Usage::Zero {
                         self.eval_dynamic_type_flags(Some(eff_param_ty), a, env, depth, task_live)?
                     } else if param_erased {
-                        let pf = self.is_prop_family_binder(eff_param_ty, 8)
-                            || self.is_prop_family_term(a, env);
-                        let etv = pf || self.is_erased_type_in_env(a, 8, env);
+                        let pf = self.is_prop_family_binder_in_scope(
+                            eff_param_ty,
+                            &lam_scope,
+                            &start_env,
+                            8,
+                        ) || self.is_prop_family_term(a, env);
+                        let nps = self.is_non_prop_sort_val_in_env(a, env);
+                        let etv = pf || nps || self.is_erased_type_in_env(a, 8, env);
                         let btv = matches!(eff_param_ty, Term::Sort(Sort::Borrow(_)))
                             || (!is_ground_non_dep_ty(eff_param_ty)
                                 && matches!(
@@ -5633,11 +6091,16 @@ impl ObjectEvaluator {
                                 ))
                             || self.is_borrow_sort_type_in_env(a, env);
                         self.check_step_budget()?;
-                        (pf, etv, btv)
+                        (pf, etv, btv, nps)
                     } else {
-                        let pf = self.is_prop_family_binder(eff_param_ty, 8);
+                        let pf = self.is_prop_family_binder_in_scope(
+                            eff_param_ty,
+                            &lam_scope,
+                            &start_env,
+                            8,
+                        );
                         self.check_step_budget()?;
-                        (pf, pf, false)
+                        (pf, pf, false, false)
                     };
                     let p_hint = self.local_ty_shared(param_ty);
                     let th_opt = if param_erased {
@@ -5645,18 +6108,21 @@ impl ObjectEvaluator {
                     } else {
                         None
                     };
-                    lam_scope.push_full(param_erased, p_hint, is_pf, is_etv, is_btv, None);
+                    lam_scope.push_full(param_erased, p_hint, is_pf, is_etv, is_btv, is_nps, None);
+                    let unresolved_dyn_param =
+                        i > 0 && inst_param_ty.is_none() && is_dynamic_type_term(param_ty);
                     let eff = if param_erased {
                         Usage::Zero
                     } else if *mult == Usage::One
                         && (!may_be_dep || inst_param_ty.is_some())
+                        && !unresolved_dyn_param
                         && self.check_linear_single_use(param_ty, body, 0, rem_lams)?
                     {
                         Usage::One
                     } else {
                         Usage::Many
                     };
-                    mults.push(Some((eff, is_pf, is_etv, is_btv, th_opt)));
+                    mults.push(Some((eff, is_pf, is_etv, is_btv, is_nps, th_opt)));
                     cur = body;
                 } else {
                     mults.push(None);
@@ -5666,7 +6132,7 @@ impl ObjectEvaluator {
             // BEFORE any `PendingArg::Uneval` clones `env` (`Arc::strong_count` stays 1)!
             let mut slots_out: Vec<Option<PendingArg>> = vec![None; total_args];
             for (i, (a, m_opt)) in spine.iter().zip(mults.iter()).enumerate() {
-                if matches!(m_opt, Some((Usage::One, _, _, _, _))) {
+                if matches!(m_opt, Some((Usage::One, _, _, _, _, _))) {
                     let s = self.eval_to_slot(a, env, Usage::One, depth + 1, task_live)?;
                     let s = self.attach_binding_ty_hint(s, None, a, env)?;
                     slots_out[i] = Some(PendingArg::Slot(s));
@@ -5676,9 +6142,9 @@ impl ObjectEvaluator {
             for (i, (a, m_opt)) in spine.into_iter().zip(mults).enumerate() {
                 if let Some(pa) = slots_out[i].take() {
                     args.push_back(pa);
-                } else if let Some((Usage::Zero, is_pf, is_etv, is_btv, th_opt)) = m_opt {
+                } else if let Some((Usage::Zero, is_pf, is_etv, is_btv, is_nps, th_opt)) = m_opt {
                     args.push_back(PendingArg::Slot(
-                        EnvSlot::erased_full(is_pf, is_etv, is_btv).with_ty_hint(th_opt),
+                        EnvSlot::erased_full(is_pf, is_etv, is_btv, is_nps).with_ty_hint(th_opt),
                     ));
                 } else {
                     let snap = match env_snap {
@@ -5711,10 +6177,24 @@ impl ObjectEvaluator {
         };
         match self.apply_callable_to_slot(root, start_env, args, res_mult, depth + 1, task_live) {
             Ok(s) => Ok(s),
-            Err(EvalError::AbstractSlot(_)) if erased => {
-                let slot = self.erased_slot_for_term(term, env);
-                self.check_step_budget()?;
-                Ok(slot)
+            Err(EvalError::AbstractSlot(slot_name)) => {
+                let mut ret_erased = erased;
+                if !ret_erased {
+                    let mut scope = ErasureScope::new();
+                    if let Some(rty) = self.infer_erasure_type_hint(term, env, &mut scope, 6)
+                        && is_dynamic_type_term(rty.as_ref())
+                        && self.type_is_erased_runtime(rty.as_ref(), env, depth, task_live)?
+                    {
+                        ret_erased = true;
+                    }
+                }
+                if ret_erased {
+                    let slot = self.erased_slot_for_term(term, env);
+                    self.check_step_budget()?;
+                    Ok(slot)
+                } else {
+                    Err(EvalError::AbstractSlot(slot_name))
+                }
             }
             Err(e) => Err(e),
         }
@@ -5770,7 +6250,7 @@ impl ObjectEvaluator {
                                     PendingArg::Slot(s) => s.ty_hint().cloned(),
                                     _ => None,
                                 };
-                                let (arg_pf, arg_etv, arg_btv) = match &arg {
+                                let (arg_pf, arg_etv, arg_btv, arg_nps) = match &arg {
                                     PendingArg::Uneval { term, env } => {
                                         if *mult != Usage::Zero {
                                             self.eval_dynamic_type_flags(
@@ -5782,28 +6262,40 @@ impl ObjectEvaluator {
                                             )?
                                         } else {
                                             let pf = self.is_prop_family_term(term, env);
-                                            let etv =
-                                                pf || self.is_erased_type_in_env(term, 8, env);
+                                            let nps = self.is_non_prop_sort_val_in_env(term, env);
+                                            let etv = pf
+                                                || nps
+                                                || self.is_erased_type_in_env(term, 8, env);
                                             let btv = self.is_borrow_sort_type_in_env(term, env);
-                                            (pf, etv, btv)
+                                            (pf, etv, btv, nps)
                                         }
                                     }
                                     PendingArg::Slot(EnvSlot::Val {
                                         prop_family,
                                         erased_type_val,
                                         borrow_type_val,
+                                        non_prop_sort_val,
                                         ..
-                                    }) => (*prop_family, *erased_type_val, *borrow_type_val),
-                                    PendingArg::Slot(_) => (false, false, false),
+                                    }) => (
+                                        *prop_family,
+                                        *erased_type_val,
+                                        *borrow_type_val,
+                                        *non_prop_sort_val,
+                                    ),
+                                    PendingArg::Slot(_) => (false, false, false, false),
                                 };
-                                let is_pf = self.is_prop_family_binder(param_ty, 8) || arg_pf;
-                                let is_etv = is_pf || arg_etv;
+                                let empty = ErasureScope::new();
+                                let is_pf = self
+                                    .is_prop_family_binder_in_scope(param_ty, &empty, &cur_env, 8)
+                                    || arg_pf;
+                                let is_nps = arg_nps;
+                                let is_etv = is_pf || is_nps || arg_etv;
                                 let is_btv = matches!(
                                     self.unfold_type_head(param_ty, 8).as_ref(),
                                     Term::Sort(Sort::Borrow(_))
                                 ) || arg_btv;
                                 self.check_step_budget()?;
-                                EnvSlot::erased_full(is_pf, is_etv, is_btv).with_ty_hint(
+                                EnvSlot::erased_full(is_pf, is_etv, is_btv, is_nps).with_ty_hint(
                                     project_small_closed_ty_hint(param_ty).or(arg_ty_hint),
                                 )
                             } else {
@@ -5907,7 +6399,7 @@ impl ObjectEvaluator {
                                     && !self.is_runnable_type_fn_ty_in_env(ty, &cur_env));
                             self.check_step_budget()?;
                             let slot = if erased {
-                                let (is_pf, is_etv, is_btv) = if *mult != Usage::Zero {
+                                let (is_pf, is_etv, is_btv, is_nps) = if *mult != Usage::Zero {
                                     self.eval_dynamic_type_flags(
                                         Some(ty),
                                         val,
@@ -5916,19 +6408,23 @@ impl ObjectEvaluator {
                                         task_live,
                                     )?
                                 } else {
-                                    let is_pf = self.is_prop_family_binder(ty, 8)
+                                    let empty = ErasureScope::new();
+                                    let is_pf = self
+                                        .is_prop_family_binder_in_scope(ty, &empty, &cur_env, 8)
                                         || self.is_prop_family_term(val, &cur_env);
-                                    let is_etv =
-                                        is_pf || self.is_erased_type_in_env(val, 8, &cur_env);
+                                    let is_nps = self.is_non_prop_sort_val_in_env(val, &cur_env);
+                                    let is_etv = is_pf
+                                        || is_nps
+                                        || self.is_erased_type_in_env(val, 8, &cur_env);
                                     let is_btv = matches!(
                                         self.unfold_type_head(ty, 8).as_ref(),
                                         Term::Sort(Sort::Borrow(_))
                                     ) || self
                                         .is_borrow_sort_type_in_env(val, &cur_env);
                                     self.check_step_budget()?;
-                                    (is_pf, is_etv, is_btv)
+                                    (is_pf, is_etv, is_btv, is_nps)
                                 };
-                                EnvSlot::erased_full(is_pf, is_etv, is_btv)
+                                EnvSlot::erased_full(is_pf, is_etv, is_btv, is_nps)
                                     .with_ty_hint(project_small_closed_ty_hint(ty))
                             } else {
                                 let eff_mult = if *mult == Usage::One
@@ -5966,43 +6462,13 @@ impl ObjectEvaluator {
                             cur_ref = body;
                         }
                         Term::Borrow { target, obs, cont } => {
-                            let target_slot = self.eval_to_slot(
+                            let (target_slot, obs_slot) = self.eval_borrow_slots(
                                 target,
+                                obs,
                                 &mut cur_env,
-                                Usage::Many,
-                                depth + 1,
+                                depth,
                                 task_live,
                             )?;
-                            let target_slot =
-                                self.attach_binding_ty_hint(target_slot, None, target, &cur_env)?;
-                            let mut obs_env = self.extend_env_metered(&cur_env, 1)?;
-                            obs_env.push(target_slot.clone());
-                            let obs_erased = self.is_erased_proof_term(obs, &obs_env, 8);
-                            self.check_step_budget()?;
-                            let obs_slot = if obs_erased {
-                                let (obs_pf, obs_etv, obs_btv) = self.eval_dynamic_type_flags(
-                                    None, obs, &obs_env, depth, task_live,
-                                )?;
-                                EnvSlot::erased_full(obs_pf, obs_etv, obs_btv)
-                            } else {
-                                let obs_val =
-                                    self.eval_inner(obs, &mut obs_env, depth + 1, task_live)?;
-                                if obs_val.is_erased() {
-                                    let (ov_pf, ov_etv, ov_btv) = obs_val.erased_flags();
-                                    let obs_pf = ov_pf || self.is_prop_family_term(obs, &obs_env);
-                                    let obs_etv = ov_etv
-                                        || obs_pf
-                                        || self.is_erased_type_in_env(obs, 8, &obs_env);
-                                    let obs_btv =
-                                        ov_btv || self.is_borrow_sort_type_in_env(obs, &obs_env);
-                                    self.check_step_budget()?;
-                                    EnvSlot::erased_full(obs_pf, obs_etv, obs_btv)
-                                } else {
-                                    let th = self.infer_small_closed_ty(obs, &obs_env);
-                                    self.check_step_budget()?;
-                                    EnvSlot::val(obs_val).with_ty_hint(th)
-                                }
-                            };
                             cur_env.push(target_slot);
                             cur_env.push(obs_slot);
                             cur_ref = cont;
@@ -6016,10 +6482,10 @@ impl ObjectEvaluator {
                                 && !self.is_runnable_type_fn_term(cur_ref, &cur_env);
                             self.check_step_budget()?;
                             if erased {
-                                let (pf, etv, btv) = self.eval_dynamic_type_flags(
+                                let (pf, etv, btv, nps) = self.eval_dynamic_type_flags(
                                     None, cur_ref, &cur_env, depth, task_live,
                                 )?;
-                                return Ok(EnvSlot::erased_full(pf, etv, btv));
+                                return Ok(EnvSlot::erased_full(pf, etv, btv, nps));
                             }
                             let Value::Bool(b) =
                                 self.eval_inner(cond, &mut cur_env, depth + 1, task_live)?
@@ -6038,14 +6504,14 @@ impl ObjectEvaluator {
                                 && !self.is_runnable_type_fn_ty_in_env(ret_ty, &cur_env);
                             self.check_step_budget()?;
                             if ret_erased {
-                                let (pf, etv, btv) = self.eval_dynamic_type_flags(
+                                let (pf, etv, btv, nps) = self.eval_dynamic_type_flags(
                                     Some(ret_ty),
                                     cur_ref,
                                     &cur_env,
                                     depth,
                                     task_live,
                                 )?;
-                                return Ok(EnvSlot::erased_full(pf, etv, btv));
+                                return Ok(EnvSlot::erased_full(pf, etv, btv, nps));
                             }
                             let Some((data_name, ctor_idx, fields)) = self
                                 .eval_inner(scrutinee, &mut cur_env, depth + 1, task_live)?
@@ -6104,6 +6570,7 @@ impl ObjectEvaluator {
                                         prop_family,
                                         prop_family,
                                         borrow_type_val,
+                                        false,
                                     ));
                                 }
                                 EnvSlot::Val { .. } => {
@@ -6165,13 +6632,14 @@ impl ObjectEvaluator {
                             let head_val =
                                 self.eval_inner(cur_ref, &mut cur_env, depth + 1, task_live)?;
                             if head_val.is_erased() {
-                                let (h_pf, h_etv, h_btv) = head_val.erased_flags();
+                                let (h_pf, h_etv, h_btv, h_nps) = head_val.erased_flags();
                                 let slot = self.erased_slot_for_term(cur_ref, &cur_env);
                                 self.check_step_budget()?;
                                 let EnvSlot::Val {
                                     prop_family,
                                     erased_type_val,
                                     borrow_type_val,
+                                    non_prop_sort_val,
                                     ..
                                 } = slot
                                 else {
@@ -6181,6 +6649,7 @@ impl ObjectEvaluator {
                                     h_pf || prop_family,
                                     h_etv || erased_type_val,
                                     h_btv || borrow_type_val,
+                                    h_nps || non_prop_sort_val,
                                 ));
                             }
                             return Err(EvalError::TypeError(format!(
@@ -6706,6 +7175,7 @@ impl ObjectEvaluator {
                         prop_family,
                         prop_family,
                         borrow_type_val,
+                        false,
                     )),
                     EnvSlot::Val { .. } => Err(EvalError::TypeError(
                         "builtin `EqSubst` returned non-callable value with extra args".into(),
@@ -6773,6 +7243,7 @@ impl ObjectEvaluator {
                     *prop_family,
                     *prop_family,
                     *borrow_type_val,
+                    false,
                 ))
             }
             EnvSlot::Val { .. } => Err(EvalError::TypeError(
