@@ -12,13 +12,13 @@ This file is a concise living index of **active reviews**, **active/queued plans
 
 ## Active Reviews
 
-- **[Pre-Phase-5 Comprehensive Audit](reviews/PrePhase5Audit-2026-12-30.md)** *(Paused post-Round 14 — 452/452 C/H/M closed across R1–R14; ambient built-ins eliminated in `e7a43ae`)* — 9-track top-down + bottom-up verification audit + 14 adversarial convergence rounds. Paused after Round 14 + ambient built-ins elimination to execute the kernel simplification & Lean 4 plan before final convergence certification and opening Phase 5.
+- **[Pre-Phase-5 Comprehensive Audit](reviews/PrePhase5Audit-2026-12-30.md)** *(R1–R14 `452/452` + Horizontal `H1`–`H4` `27/27` + 29-Item Lows Sweep DONE in `2e9fea9`, `fb4562c`)* — 9-track verification audit, 14 vertical adversarial rounds, and 4 cross-cutting horizontal passes (`H1` compile-time tag/bijection tables & exhaustiveness, `H2` boundary dedup, `H3` 4-engine semantic parity across `glam-kernel`/`formal/lean`/`glam-eval`/`lean_export`, `H4` 29-item deferred lows sweep: `10` superseded, `11` fixed, `8` kept deferred). Ready for optional final vertical convergence sign-off before opening Phase 5.
 
 ---
 
 ## Active & Queued Plans
 
-- **[`glam-kernel` Simplification & Lean 4 Formalization / Verification Export](plans/KernelSimplificationAndLean-2026-12-31.md)** *(Core Workstreams DONE — A1 `1a6b60e`, A2 Stratified Sorts `caff4e7`, A3a Record Desugaring `de79269` [`4,391` LOC], B1 Lean 4.37.1 Core Metatheory `b3ee0cc` [`5,766` LOC, zero `sorry`/custom axioms], B2 `glam verify --export-lean` `75b853a`; Step 5 Final Audit Convergence & Deferred-Lows Sweep Next)* — Trimmed `glam-kernel` (`5,549` -> `4,391` LOC, `-1,158` cumulative), formalized core QTT/stratified-sort/borrow/speculation metatheory in zero-dependency Lean 4.37.1 (`formal/lean/`), and added independent Lean 4 Hoare VC & erased dependent-type export (`glam verify --export-lean <dir>`).
+- **[`glam-kernel` Simplification & Lean 4 Formalization / Verification Export](plans/KernelSimplificationAndLean-2026-12-31.md)** *(Core Workstreams & Horizontal Audits `H1`–`H4` DONE — A1 `1a6b60e`, A2 Stratified Sorts `caff4e7`, A3a Record Desugaring `de79269`, B1 Lean 4.37.1 Core Metatheory `b3ee0cc` + `BUG-L-TRYALT` `fb4562c` [`17` flagship theorems], B2 `glam verify --export-lean` `75b853a` + `BUG-X1..X6` `fb4562c`, H1–H4 `2e9fea9`, `fb4562c` [`4,545` kernel LOC, `check.rs` `2,743`])* — Trimmed `glam-kernel`, formalized core QTT/stratified-sort/borrow/speculation metatheory in zero-dependency Lean 4.37.1 (`formal/lean/`), added independent Lean 4 Hoare VC & erased dependent-type export, and closed all H1–H4 horizontal parity & backlog items.
 - **[Safe Packed Little-Endian `FlatSlab` Byte-Codec for `ArrayBuf`](plans/FlatSlabArrayBuf-2026-12-30.md)** *(Queued)* — Collapse `ArrayBuf::{U8, U32, I32, U64, Generic}` into `ArrayBuf::{Flat(FlatSlab), Generic(Vec<Value>)}` using `#![forbid(unsafe_code)]` little-endian codecs covering all `IsFlat` scalars, flat structs (`AoS`), flat enums, and nested fixed arrays (`0` kernel LOC).
 
 ---
