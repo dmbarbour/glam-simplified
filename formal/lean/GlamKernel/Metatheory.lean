@@ -111,13 +111,13 @@ theorem HasType.ren_zero {Γ Δ e T u} {ρ : Nat → Nat}
       rw [hty hi']
       simpa [Term.ren, UsageVec.single_zero_mode] using
         HasType.var (Γ := Δ) (mode := .zero) (Or.inl rfl) hi'
-    | pi _ _ hbm _ hnb ihA ihB =>
+    | pi _ _ hbm _ hnb hpfm hpone ihA ihB =>
       intro _ Δ ρ hρ
-      exact .pi (Or.inl rfl) (ihA rfl hρ) hbm (ihB rfl (hρ.lift _ _ _)) hnb
-    | lam _ _ hbm _ _ _ hnb _ _ ihA ihb ihB _ =>
+      exact .pi (Or.inl rfl) (ihA rfl hρ) hbm (ihB rfl (hρ.lift _ _ _)) hnb hpfm hpone
+    | lam _ _ hbm _ _ _ hnb hpfm hpone _ _ ihA ihb ihB _ =>
       intro hm Δ ρ hρ; subst hm
       exact .lam (sorts := fun _ => .type0) (Or.inl rfl) (ihA rfl hρ) hbm (ihb rfl (hρ.lift _ _ _)) rfl
-        (ihB rfl (hρ.lift _ _ _)) hnb
+        (ihB rfl (hρ.lift _ _ _)) hnb hpfm hpone
         (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
         (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
     | app _ _ _ hbm _ ihf ihA iha =>
@@ -217,11 +217,11 @@ theorem HasType.to_zero {Γ mode e T u} (h : HasType Γ mode e T u) :
   | boolVal _ => exact .boolVal (Or.inl rfl)
   | var _ hi =>
     simpa [UsageVec.single_zero_mode] using HasType.var (mode := .zero) (Or.inl rfl) hi
-  | pi _ hA hbm hB hnb => exact .pi (Or.inl rfl) hA hbm hB hnb
-  | lam _ hA hbm _ _ hB hnb _ _ _ ihb _ _ =>
+  | pi _ hA hbm hB hnb hpfm hpone => exact .pi (Or.inl rfl) hA hbm hB hnb hpfm hpone
+  | lam _ hA hbm _ _ hB hnb hpfm hpone _ _ _ ihb _ _ =>
     exact .lam (sorts := fun _ => .type0) (Or.inl rfl) hA hbm
       (zero_change_mults ihb (SameTypes.cons rfl (SameTypes.refl _))) rfl
-      (zero_change_mults hB (SameTypes.cons rfl (SameTypes.refl _))) hnb
+      (zero_change_mults hB (SameTypes.cons rfl (SameTypes.refl _))) hnb hpfm hpone
       (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
       (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
   | app _ _ hA hbm _ ihf _ iha =>
@@ -476,15 +476,15 @@ theorem HasType.weaken_at {Δ Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVe
       have hi_add : i < Δ.length + Γ.length := by rwa [← hlen]
       rw [hlen, insZero_single Δ.length Γ.length i _ hi_add, ← hlen2]
       exact HasType.var hm hi'
-    | pi hm hA hbm hB hnb =>
+    | pi hm hA hbm hB hnb hpfm hpone =>
       intro Δ Γ hEq; subst hEq
       have hρ := renOk_ins Δ e0 Γ
       have hlen : (Δ ++ Γ).length = Δ.length + Γ.length := List.length_append
       have hlen2 : (weakenCtxPrefix Δ ++ e0 :: Γ).length = Δ.length + Γ.length + 1 := by
         simp [length_weakenCtxPrefix]; omega
       rw [hlen, insZero_zeros, ← hlen2]
-      exact .pi hm (HasType.ren_zero hA hρ) hbm (HasType.ren_zero hB (hρ.lift _ _ _)) hnb
-    | @lam _ modeL fmL mL AL _ _ _ _ _ u_b sorts hm hA hbm hb hall hB hnb hsorts hcap _ ihb _ _ =>
+      exact .pi hm (HasType.ren_zero hA hρ) hbm (HasType.ren_zero hB (hρ.lift _ _ _)) hnb hpfm hpone
+    | @lam _ modeL fmL mL AL _ _ _ _ _ u_b sorts hm hA hbm hb hall hB hnb hpfm hpone hsorts hcap _ ihb _ _ =>
       intro Δ Γ hEq; subst hEq
       have hρ := renOk_ins Δ e0 Γ
       have hlenu : u_b.length = (Δ ++ Γ).length := Nat.succ.inj hb.usage_len
@@ -495,7 +495,7 @@ theorem HasType.weaken_at {Δ Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVe
       let sorts' : Nat → GlamSort := fun i =>
         if i < Δ.length then sorts i else if i = Δ.length then .type0 else sorts (i - 1)
       refine .lam (fm := fmL) (sorts := sorts') hm (HasType.ren_zero hA hρ) hbm hb' hall
-        (HasType.ren_zero hB (hρ.lift _ _ _)) hnb ?_ ?_
+        (HasType.ren_zero hB (hρ.lift _ _ _)) hnb hpfm hpone ?_ ?_
       · intro i hi hne
         by_cases hlt : i < Δ.length
         · rw [getU_insZero_lt hlt hku] at hne
@@ -939,13 +939,13 @@ theorem HasType.subst_zero {Γ Δ e T u} {σ : Nat → Term}
     | boolTy _ => intro _ _ _ _; exact .boolTy (Or.inl rfl)
     | boolVal _ => intro _ _ _ _; exact .boolVal (Or.inl rfl)
     | @var _ _ i _ hi => intro _ _ _ hσ; exact hσ i hi
-    | pi _ _ hbm _ hnb ihA ihB =>
+    | pi _ _ hbm _ hnb hpfm hpone ihA ihB =>
       intro _ Δ σ hσ
-      exact .pi (Or.inl rfl) (ihA rfl hσ) hbm (ihB rfl (hσ.lift _ _ _)) hnb
-    | lam _ _ hbm _ _ _ hnb _ _ ihA ihb ihB _ =>
+      exact .pi (Or.inl rfl) (ihA rfl hσ) hbm (ihB rfl (hσ.lift _ _ _)) hnb hpfm hpone
+    | lam _ _ hbm _ _ _ hnb hpfm hpone _ _ ihA ihb ihB _ =>
       intro hm Δ σ hσ; subst hm
       exact .lam (sorts := fun _ => .type0) (Or.inl rfl) (ihA rfl hσ) hbm (ihb rfl (hσ.lift _ _ _)) rfl
-        (ihB rfl (hσ.lift _ _ _)) hnb
+        (ihB rfl (hσ.lift _ _ _)) hnb hpfm hpone
         (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
         (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
     | app _ _ _ hbm _ ihf ihA iha =>
@@ -1135,10 +1135,10 @@ theorem type_regularity {Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVec}
   | boolTy _ => exact ⟨_, .sort (Or.inl rfl)⟩
   | boolVal _ => exact ⟨_, .boolTy (Or.inl rfl)⟩
   | var _ hi => exact hwf.lookup_sort _ hi
-  | pi _ _ _ _ _ => exact ⟨_, .sort (Or.inl rfl)⟩
-  | lam _ hA hbm _ _ hB hnb _ _ =>
+  | pi _ _ _ _ _ _ _ => exact ⟨_, .sort (Or.inl rfl)⟩
+  | lam _ hA hbm _ _ hB hnb hpfm hpone _ _ =>
     exact ⟨_, .pi (Or.inl rfl) hA hbm
-      (HasType.zero_change_mults hB (HasType.SameTypes.cons rfl (HasType.SameTypes.refl _))) hnb⟩
+      (HasType.zero_change_mults hB (HasType.SameTypes.cons rfl (HasType.SameTypes.refl _))) hnb hpfm hpone⟩
   | app _ hf hA hbm ha ihf _ _ =>
     rcases ihf hwf with ⟨sPi, hPi⟩
     rcases HasType.pi_inv hPi with ⟨_, s2, _, _, hB, _, _⟩
@@ -1283,7 +1283,7 @@ theorem one_shot_closure_capture_discipline {Γ m A b fm2 m2 A2 B2 u}
             ResourceMode.lin.sub fm2 = true ∧ si.mode.sub fm2 = true) := by
     intro Γ' mode e T u h
     induction h with
-    | @lam _ _ fm1 _ _ _ _ _ _ _ _ sorts _ _ _ _ _ _ _ hsorts hcap =>
+    | @lam _ _ fm1 _ _ _ _ _ _ _ _ sorts _ _ _ _ _ _ _ _ _ hsorts hcap =>
       intro he hsub i hi hne
       cases he
       rcases SubTy.pi_inv hsub with ⟨hfm, _, _, _⟩
@@ -1345,16 +1345,16 @@ theorem speculation_unique_isolation {Γ mode primary fallback T u}
   | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | eqTy | refl =>
     cases he
 
-/-- **Speculation Failure-Payload Discardability (`H3/BUG-L-TRYALT`, `R7-S1-05`, `R15-S1-01`):**
+/-- **Speculation Failure-Payload Discardability (`H3/BUG-L-TRYALT`, `R7-S1-05`, `R15-S1-01`, `R17-S1-05`):**
     in any runtime (`mode = .one`) well-typed `TryAlt primary fallback : T`,
     there exists `sndTy` (with `Sigma Many Bool sndTy <: T`) whose discarded failure payload type
-    `sndTy[false]` has a strictly first-order AND copyable/erased sort (`Prop` or `Val _ UNR`). -/
+    `sndTy[false]` has a strictly first-order AND level-0 copyable/erased sort (`Prop` or `Val 0 UNR`). -/
 theorem speculation_failure_payload_discardable {Γ primary fallback T u}
     (h : HasType Γ .one (.tryAlt primary fallback) T u) :
     ∃ sndTy sFail,
       HasType Γ .zero (Term.subst0 (.boolVal false) sndTy) (.sort sFail) (UsageVec.zeros Γ.length) ∧
       sFail.isFirstOrder = true ∧
-      (sFail.isProp = true ∨ sFail.mode.isSubstructural = false) ∧
+      (sFail.isProp = true ∨ (sFail.level = 0 ∧ sFail.mode.isSubstructural = false)) ∧
       SubTy (.sigma .many .boolTy sndTy) T := by
   generalize he : Term.tryAlt primary fallback = e at h
   generalize hm : Usage.one = mode at h
@@ -1406,16 +1406,16 @@ theorem subject_reduction_zero {Γ : Ctx} {e e' T : Term} {u : UsageVec}
     induction h with
     | sort _ | unitTy _ | unitVal _ | boolTy _ | boolVal _ | var _ _ =>
       intro _ _ _ hstep; cases hstep
-    | @pi _ _ _ mP _ _ _ _ _ hA hbm hB hnb ihA ihB =>
+    | @pi _ _ _ mP _ _ _ _ _ hA hbm hB hnb hpfm hpone ihA ihB =>
       intro _ hwf _ hstep
       cases hstep with
       | piParam hsA =>
         have hA' := ihA rfl hwf hsA
         have hB' := HasType.narrow_zero mP hB (SubTy.of_conv (Conv.symm (Conv.of_step hsA))) hA
-        exact .pi (Or.inl rfl) hA' hbm hB' hnb
+        exact .pi (Or.inl rfl) hA' hbm hB' hnb hpfm hpone
       | piBody hsB =>
-        exact .pi (Or.inl rfl) hA hbm (ihB rfl (.cons hwf hA hbm) hsB) hnb
-    | @lam ΓL _ fmL mL AL bL BL s1L s2L _ _ _ _ hA hbm hb _ hB hnb _ _ ihA ihb ihB _ =>
+        exact .pi (Or.inl rfl) hA hbm (ihB rfl (.cons hwf hA hbm) hsB) hnb hpfm hpone
+    | @lam ΓL _ fmL mL AL bL BL s1L s2L _ _ _ _ hA hbm hb _ hB hnb hpfm hpone _ _ ihA ihb ihB _ =>
       intro hm hwf _ hstep; subst hm
       have hbm0 : BindingMultOk (Usage.zero * mL) s1L := fun h => by cases h
       have hwf' : CtxWf (⟨Usage.zero * mL, AL⟩ :: ΓL) := .cons hwf hA hbm0
@@ -1426,15 +1426,15 @@ theorem subject_reduction_zero {Γ : Ctx} {e e' T : Term} {u : UsageVec}
         have hb' := HasType.narrow_zero (Usage.zero * mL) hb hconv hA
         have hB' := HasType.narrow_zero (Usage.zero * mL) hB hconv hA
         have hlam' : HasType ΓL .zero (.lam mL A' bL) (.pi fmL mL A' BL) (UsageVec.zeros ΓL.length) :=
-          .lam (sorts := fun _ => .type0) (Or.inl rfl) hA' hbm hb' rfl hB' hnb
+          .lam (sorts := fun _ => .type0) (Or.inl rfl) hA' hbm hb' rfl hB' hnb hpfm hpone
             (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
             (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
         have hPiOrig : HasType ΓL .zero (.pi fmL mL AL BL) (.sort (GlamSort.piSort fmL s1L s2L)) (UsageVec.zeros ΓL.length) :=
           .pi (Or.inl rfl) hA hbm
-            (HasType.zero_change_mults hB (HasType.SameTypes.cons rfl (HasType.SameTypes.refl _))) hnb
+            (HasType.zero_change_mults hB (HasType.SameTypes.cons rfl (HasType.SameTypes.refl _))) hnb hpfm hpone
         exact .sub hlam' (SubTy.of_conv (Conv.pi (Conv.symm (Conv.of_step hsA)) (Conv.refl BL))) hPiOrig
       | lamBody hsb =>
-        exact .lam (sorts := fun _ => .type0) (Or.inl rfl) hA hbm (ihb rfl hwf' hsb) rfl hB hnb
+        exact .lam (sorts := fun _ => .type0) (Or.inl rfl) hA hbm (ihb rfl hwf' hsb) rfl hB hnb hpfm hpone
           (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
           (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
     | @app ΓA _ fA _ _ mA _ BA _ _ _ _ hf hA hbm ha ihf _ iha =>
@@ -2010,15 +2010,15 @@ theorem HasType.subst_at_pure {Δ Γ : Ctx} {mode q : Usage} {A v e T : Term} {u
           rw [h1, dropAt_single_gt Δ.length Γ.length i _ hgt, ← h2, htyEq]
           simp only [Term.subst, substAt, hlt, heq, ↓reduceIte]
           exact HasType.var hm hi2
-    | pi hm hA hbm hB hnb =>
+    | pi hm hA hbm hB hnb hpfm hpone =>
       intro Δ Γ hEq hv0' _; subst hEq
       have hσ := substOkZero_at Δ q A v Γ hv0'
       have h1 : (Δ ++ ⟨q, A⟩ :: Γ).length = Δ.length + Γ.length + 1 := by simp; omega
       have h2 : (substCtxPrefix v Δ ++ Γ).length = Δ.length + Γ.length := by
         simp [length_substCtxPrefix]
       rw [h1, dropAt_zeros, ← h2]
-      exact .pi hm (HasType.subst_zero hA hσ) hbm (HasType.subst_zero hB (hσ.lift _ _ _)) hnb
-    | @lam _ _ fmL _ _ _ _ _ _ _ u_b sorts hm hA hbm hb hall hB hnb hsorts hcap _ ihb _ _ =>
+      exact .pi hm (HasType.subst_zero hA hσ) hbm (HasType.subst_zero hB (hσ.lift _ _ _)) hnb hpfm hpone
+    | @lam _ _ fmL _ _ _ _ _ _ _ u_b sorts hm hA hbm hb hall hB hnb hpfm hpone hsorts hcap _ ihb _ _ =>
       intro Δ Γ hEq hv0' hv1'; subst hEq
       have hσ := substOkZero_at Δ q A v Γ hv0'
       have hb' := ihb (⟨_, _⟩ :: Δ) Γ rfl hv0' (fun hne => hv1' hne)
@@ -2027,7 +2027,7 @@ theorem HasType.subst_at_pure {Δ Γ : Ctx} {mode q : Usage} {A v e T : Term} {u
           ← Term.subst_ext (liftSubst_substAt Δ.length v)] at hb'
       let sorts' : Nat → GlamSort := fun i => if i < Δ.length then sorts i else sorts (i + 1)
       refine .lam (fm := fmL) (sorts := sorts') hm (HasType.subst_zero hA hσ) hbm hb' hall
-        (HasType.subst_zero hB (hσ.lift _ _ _)) hnb ?_ ?_
+        (HasType.subst_zero hB (hσ.lift _ _ _)) hnb hpfm hpone ?_ ?_
       · intro i hi hne
         by_cases hlt : i < Δ.length
         · rw [getU_dropAt_lt hlt] at hne

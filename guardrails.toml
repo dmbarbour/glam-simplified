@@ -66,8 +66,11 @@ max_doubling_ratio = 2.6
 #  and `BUG-K1` (`4,545` actual; `check.rs` = `2,743`, +16 LOC), then to 4910 in Wave R15-A for
 #  `Sort::Comp(u, ResourceMode)` / `Term::Pi { fn_mode }` closure-capture discipline, `is_def_subsingleton`,
 #  type-directed `def_eq_at`/`def_eq_pi_eta`, `Rec` prop-capture check, and `Result`-metered
-#  `PosCheck`/`mentions_target` (`R15-S1-01..06`; `4,894` actual; `check.rs` = `3,048`).)
-kernel_max_loc = 4910
+#  `PosCheck`/`mentions_target` (`R15-S1-01..06`; `4,894` actual; `check.rs` = `3,048`), then to 4990
+#  in Wave R17-A for `replace_inductive_group` dependent-inductive check, `Prop`-sorted `Pi(One, non-Prop, _)`
+#  & `Prop` sort-isolation guards in `Pi`/`Lam`/`App`/`sub_ty_inner`/`join_types`, and opaque `Global`
+#  sort-aware `rigid_substructural_status` (`R17-S1-01..04`; `~4,980` actual).)
+kernel_max_loc = 4990
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

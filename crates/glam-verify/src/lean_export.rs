@@ -5194,15 +5194,15 @@ mod tests {
                 ()
                 (:refl :U64 42))))
           (:introduce borrow_lin_comp : (:Comp 0 :linear) =
-            (:let (!t : (:Comp 0 :linear)) (:pi :linear (($x : :U64)) (:Eq :U64 0 0))
+            (:let (!t : (:Comp 0 :linear)) (:pi :linear (($x : :U64)) (:pi (($r : (:& :U64))) (:Eq :U64 0 0)))
               (:borrow !t as &b ($r : :U64)
                 0
                 !t)))
           (:introduce match_arity0 : (:pi (($x : Flag)) (:Comp 0 :linear)) =
             (:lam (($x : Flag))
               (:match $x Flag (:Comp 0 :linear)
-                (:arm A () (:pi :linear (($y : :U64)) (:Eq :U64 0 0)))
-                (:arm B () (:pi :linear (($y : :U64)) (:Eq :U64 1 1))))))
+                (:arm A () (:pi :linear (($y : :U64)) (:pi (($r : (:& :U64))) (:Eq :U64 0 0))))
+                (:arm B () (:pi :linear (($y : :U64)) (:pi (($r : (:& :U64))) (:Eq :U64 1 1)))))))
           (:introduce match_arity1 : (:pi (($t : Flag)) (:pi (($x : :U64)) (:Comp 0))) =
             (:lam (($t : Flag))
               (:match $t Flag (:pi (($x : :U64)) (:Comp 0))

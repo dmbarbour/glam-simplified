@@ -104,12 +104,45 @@ impl Env {
         self.inductives = other.inductives.clone();
     }
 
-    /// Atomically replace an already-registered inductive SCC (used by untrusted synthesis
-    /// fixed-point loops in `glam-obj::infer`, `R16-HC-05`); rolls back on any error.
+    /// Atomically replace an already-registered inductive SCC (`R16-HC-05`); rejects if any
+    /// outside inductive references a member of `group` (`R17-S1-01`) and rolls back on error.
     pub fn replace_inductive_group(
         &mut self,
         group: Vec<InductiveSpec>,
     ) -> Result<(), (String, KernelError)> {
+        let gnames: BTreeSet<&str> = group.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        for (other, d) in &self.inductives {
+            if gnames.contains(other.as_str()) {
+                continue;
+            }
+            let terms = d
+                .params
+                .iter()
+                .map(|(_, p)| p)
+                .chain(d.ctors.iter().flat_map(|c| c.fields.iter().map(|(_, f)| f)));
+            for t in terms {
+                let hit = term_any(
+                    t,
+                    0,
+                    &mut |_, x| matches!(x, Term::DataTy { name, .. } | Term::Ctor { data_name: name, .. } if gnames.contains(name.as_str())),
+                ) || (term_any(
+                    t,
+                    0,
+                    &mut |_, x| matches!(x, Term::Global(g) if self.decls.get(g).is_some_and(|dl| dl.body.is_some())),
+                ) && gnames
+                    .iter()
+                    .any(|gn| mentions_target(self, PosTarget::Data(gn), t, 32).unwrap_or(true)));
+                if hit {
+                    return Err((
+                        other.clone(),
+                        KernelError::NonPositiveInductive(
+                            other.clone(),
+                            "inductive has existing dependents".into(),
+                        ),
+                    ));
+                }
+            }
+        }
         let saved: Vec<(String, InductiveDecl)> = group
             .iter()
             .filter_map(|(n, _, _, _)| self.inductives.remove(n).map(|d| (n.clone(), d)))
@@ -644,18 +677,24 @@ fn rigid_substructural_status(
         Term::DataTy { name, .. } => Ok(
             if env
                 .get_inductive(name)
-                .is_some_and(|d| d.mode.is_substructural())
+                .is_some_and(|d| d.mode.is_substructural() || d.level >= 1)
             {
                 CopyStatus::NonCopyable
             } else {
                 CopyStatus::Unknown
             },
         ),
-        Term::Global(g) => Ok(if env.get(g).is_some_and(|d| d.body.is_none()) {
-            CopyStatus::NonCopyable
-        } else {
-            CopyStatus::Unknown
-        }),
+        Term::Global(g) => Ok(
+            if let Some(d) = env.get(g)
+                && d.body.is_none()
+                && let Ok(Term::Sort(s)) = whnf(env, &d.ty, DEFAULT_FUEL)
+                && (s.is_comp() || matches!(s, Sort::Val(u, m) if u >= 1 || m.is_substructural()))
+            {
+                CopyStatus::NonCopyable
+            } else {
+                CopyStatus::Unknown
+            },
+        ),
         Term::Sigma {
             fst_mult,
             fst_ty,
@@ -1520,7 +1559,23 @@ fn infer(
                 ensure_no_borrow(s2, "Pi.return", body_ty)?;
                 Ok(s2)
             })?;
-            Ok((Term::Sort(pi_sort(*fn_mode, s1, s2)), z()))
+            // `R17-S1-03`: forbid uninhabitable substructural `fn_mode` on `Prop`-codomain `Pi`
+            // (makes `pi_sort` strictly sort-preserving under `SubTy`).
+            if s2.is_prop() && fn_mode.is_substructural() {
+                return Err(KernelError::SubstructuralRequiresLinearUsage(
+                    body_ty.clone(),
+                ));
+            }
+            let ps = pi_sort(*fn_mode, s1, s2);
+            // `R17-S1-02`: `Prop`-sorted functions are erased and cannot declare `Usage::One` non-Prop params.
+            if ps.is_prop() && *mult == Usage::One && !s1.is_prop() {
+                return Err(KernelError::MultiplicityViolation {
+                    binder_depth: n,
+                    declared: Usage::One,
+                    consumed: Usage::Zero,
+                });
+            }
+            Ok((Term::Sort(ps), z()))
         }
 
         Term::Lam {
@@ -1540,7 +1595,10 @@ fn infer(
                 forbid_prop_runtime_capture(env, ctx, mode, s2, &bu, "Prop.Lam")?;
                 Ok((bt, bu))
             })?;
-            check_mult(n, exp, body_u.pop_last())?;
+            let param_used = body_u.pop_last();
+            if !(s1.is_prop() && exp == Usage::One) {
+                check_mult(n, exp, param_used)?;
+            }
             // `R15-S1-02`: encode one-shot/unique closure capture discipline in `Pi.fn_mode`.
             let mut cap_mode = ResourceMode::UNRESTRICTED;
             if mode != Usage::Zero {
@@ -1571,15 +1629,33 @@ fn infer(
             let w = whnf(env, &fun_ty, DEFAULT_FUEL)?;
             let Term::Pi {
                 mult,
+                fn_mode,
                 param_ty,
                 body_ty,
-                ..
             } = &w
             else {
                 return Err(KernelError::ExpectedPi(Box::new(w)));
             };
             let s_param = ensure_sort(env, ctx, param_ty)?;
             ensure_binding_mult(*mult, param_ty, s_param)?;
+            // `R17-S1-02`: defense-in-depth against unchecked `Prop`-sorted `Pi(One, non-Prop, Prop)` globals.
+            if *mult == Usage::One
+                && !s_param.is_prop()
+                && pi_sort(
+                    *fn_mode,
+                    s_param,
+                    with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
+                        ensure_sort(env, ctx, body_ty)
+                    })?,
+                )
+                .is_prop()
+            {
+                return Err(KernelError::MultiplicityViolation {
+                    binder_depth: n,
+                    declared: Usage::One,
+                    consumed: Usage::Zero,
+                });
+            }
             let arg_u = check_expr_cbv(env, ctx, arg, param_ty, mode, *mult, "App.Prop")?;
             Ok((subst_top_bounded(body_ty, arg)?, fun_u.add(&arg_u)))
         }
@@ -2576,6 +2652,9 @@ fn sub_ty_inner(
             },
         ) => Ok(fm1.is_subset_of(*fm2)
             && m1 == m2
+            && (fm1.is_substructural()
+                || !fm2.is_substructural()
+                || matches!(try_infer_zero(env, ctx, &wa)?, Some(Term::Sort(s)) if !s.is_prop()))
             && sub_ty_inner(env, ctx, p2, p1, fuel, depth - 1)?
             && with_local(ctx, *m2, clone_metered(p2, fuel)?, |ctx| {
                 sub_ty_inner(env, ctx, b1, b2, fuel, depth - 1)
@@ -2624,7 +2703,14 @@ fn join_types(
                 param_ty: p2,
                 body_ty: b2,
             },
-        ) if m1 == m2 && def_eq_inner(env, ctx, p1, p2, fuel, depth - 1)? => {
+        ) if m1 == m2
+            && (fm1.is_substructural() == fm2.is_substructural()
+                || matches!(
+                    try_infer_zero(env, ctx, if fm1.is_substructural() { &wb } else { &wa })?,
+                    Some(Term::Sort(s)) if !s.is_prop()
+                ))
+            && def_eq_inner(env, ctx, p1, p2, fuel, depth - 1)? =>
+        {
             let p1_c = clone_metered(p1, fuel)?;
             let jb = with_local(ctx, *m1, p1_c.clone(), |ctx| {
                 join_types(env, ctx, b1, b2, fuel, depth - 1)
