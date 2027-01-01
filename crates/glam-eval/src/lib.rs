@@ -6488,4 +6488,216 @@ mod tests {
             Value::Int(IntKind::U64, 88)
         );
     }
+
+    #[test]
+    fn audit_r19_s3_sort_etv_poly_prop_lam_lazy_arr_invoke_ctor_and_dyn_ty() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let run_slot_cfg = |src: &str, slot: &str, cfg: EvalConfig| -> Result<Value, EvalError> {
+            let tx = parse_tx_sexpr(src).expect("parse tx");
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep =
+                check_object(&mut store, &mut cache, &std_eval_env(), root).expect("check_object");
+            ObjectEvaluator::new(rep.resolved, cfg).eval_slot(&SlotPath::single(slot))
+        };
+        let run_slot = |src: &str, slot: &str| -> Result<Value, EvalError> {
+            run_slot_cfg(src, slot, EvalConfig::default())
+        };
+
+        // 1. R19-S3-01: eval_inner(Term::Sort(_)) MUST preserve `erased_type_val = true` for
+        //    Sort::Val / Sort::Comp / Sort::Borrow!
+        let src_s3_01 = r#"(:tx
+          (:abstract abs_u1 : (:pi ((~S : (:Type 1)) ($u : :Unit)) ~S))
+          (:introduce dyn_u1 : (:pi (($f : (:-> :Unit :Bool))) :U64) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:let ($S : (:Type 1))
+                (:if ($f ()) (:Type 0) (:sigma ($A : (:Type 0)) :U64))
+                (:let ($x : $S) (abs_u1 $S ()) 77))))
+          (:introduce main : :U64 = (dyn_u1 (:lam (($u : :Unit)) :true))))"#;
+        assert_eq!(
+            run_slot(src_s3_01, "main").expect("R19-S3-01: dynamic Type 0 selection preserves etv"),
+            Value::Int(IntKind::U64, 77)
+        );
+
+        // 2. R19-S3-02a & b: Universe-polymorphic `~S : Type 1` instantiated to `Type 0` in
+        //    higher-order `(:-> :Bool ~S)` and polymorphic `(:let ($T : ~S) (:if ...) $T)`!
+        let src_s3_02a = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce choose_ty : (:-> :Bool (:Type 0)) =
+            (:lam (($b : :Bool)) (:if $b :Prop :U64)))
+          (:introduce helper : (:pi ((~S : (:Type 1)) ($f : (:-> :Bool ~S)) ($b : :Bool)) ~S) =
+            (:lam ((~S : (:Type 1)) ($f : (:-> :Bool ~S)) ($b : :Bool)) ($f $b)))
+          (:introduce main : :U64 =
+            (:let ($T : (:Type 0)) (helper (:Type 0) choose_ty :true)
+              (:let ($x : $T) (abs_poly $T ()) 99))))"#;
+        assert_eq!(
+            run_slot(src_s3_02a, "main")
+                .expect("R19-S3-02a: HO polymorphic Pi -> ~S preserves runnable type fn"),
+            Value::Int(IntKind::U64, 99)
+        );
+
+        let src_s3_02b = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce id_s : (:pi ((~S : (:Type 1)) ($f : (:-> :Unit :Bool)) ($t : ~S) ($u : ~S)) ~S) =
+            (:lam ((~S : (:Type 1)) ($f : (:-> :Unit :Bool)) ($t : ~S) ($u : ~S))
+              (:let ($T : ~S) (:if ($f ()) $t $u) $T)))
+          (:introduce main : :U64 =
+            (:let ($T : (:Type 0)) (id_s (:Type 0) (:lam (($u : :Unit)) :true) :Prop :U64)
+              (:let ($x : $T) (abs_poly $T ()) 88))))"#;
+        assert_eq!(
+            run_slot(src_s3_02b, "main")
+                .expect("R19-S3-02b: polymorphic Let : ~S evaluates dynamic type flags"),
+            Value::Int(IntKind::U64, 88)
+        );
+
+        // 3. R19-S3-03: Pure Prop-sorted proof lambda with dynamic `If` body MUST erase cleanly
+        //    (NOT misclassify as SecondClass and fail with FirstClassFunctionEscaped)!
+        let src_s3_03 = r#"(:tx
+          (:introduce test : (:pi ((~P : :Prop) ($p : ~P)) :U64) =
+            (:lam ((~P : :Prop) ($p : ~P))
+              (:borrow (:lam (($u : :Unit)) (:if :true $p $p)) &rf ($f $o1) ()
+                (:borrow () &ru ($u2 $o2) $f 42))))
+          (:introduce main : :U64 = (test (:Eq :U64 0 0) (:refl :U64 0))))"#;
+        assert_eq!(
+            run_slot(src_s3_03, "main")
+                .expect("R19-S3-03: Prop-sorted proof lambda with If body must erase cleanly"),
+            Value::Int(IntKind::U64, 42)
+        );
+
+        // 4. R19-S3-04: `eval_lazy_val` MUST retain captured `Value::Array` used in dynamic Sort Let!
+        let src_s3_04 = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce mk_lazy : (:pi (($arr : (:Array 1 :Bool))) (:Lazy :U64)) =
+            (:lam (($arr : (:Array 1 :Bool)))
+              (:lazy
+                (:let ($T : (:Type 0))
+                  (:if (:array-get :Bool 1 $arr 0) :Prop :U64)
+                  (:let ($x : $T) (abs_poly $T ()) 99)))))
+          (:introduce main : :U64 =
+            (:let ($arr : (:Array 1 :Bool))
+              (:array-tabulate :Bool 1 (:lam (($i : :U64)) :true))
+              (:force (mk_lazy $arr)))))"#;
+        assert_eq!(
+            run_slot(src_s3_04, "main")
+                .expect("R19-S3-04: LazyVal must retain Array used inside dynamic Sort Let"),
+            Value::Int(IntKind::U64, 99)
+        );
+
+        // 5. R19-S3-05: `invoke_sc_slots` MUST preserve `prop_family`/`etv`/`btv` on erased callbacks!
+        let src_s3_05 = r#"(:tx
+          (:abstract abs_pf : (:pi ((~P : :Prop) ($u : :Unit)) ~P))
+          (:introduce main : :U64 =
+            (:borrow
+              (:for-range :Prop 1 (:Eq :U64 0 0)
+                (:lam (($i : :U64) ($acc : :Prop)) (:Eq :U64 $i $i)))
+              &rp ($P $obs) ()
+              (:let ($h : $P) (abs_pf $P ()) 91))))"#;
+        assert_eq!(
+            run_slot(src_s3_05, "main")
+                .expect("R19-S3-05: for-range over Prop must preserve prop_family flags"),
+            Value::Int(IntKind::U64, 91)
+        );
+
+        // 6. R19-S3-06 (+ Low): `Term::Ctor` must NOT deep-clone field types per iteration (borrow via Cow),
+        //    and `match_erased_short_circuit` must meter large arm lists!
+        {
+            let big = "a".repeat(32_768);
+            let src_s3_06 = format!(
+                r#"(:tx
+                  (:data BigBox () (Mk ($ (:Eq :Str "{big}" "{big}"))))
+                  (:introduce main : :U64 =
+                    (:for-range :U64 2000 0
+                      (:lam (($i : :U64) ($acc : :U64))
+                        (:let ($b : BigBox) (:ctor BigBox.Mk (:refl :Str "{big}")) $acc)))))"#
+            );
+            let t0 = std::time::Instant::now();
+            assert_eq!(
+                run_slot(&src_s3_06, "main").expect("R19-S3-06: Ctor borrows field_ty via Cow"),
+                Value::Int(IntKind::U64, 0)
+            );
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R19-S3-06: Term::Ctor must not deep-clone 64KB field_ty 2000 times (took {:?})",
+                t0.elapsed()
+            );
+
+            // Low: 256-arm erased Match short-circuit in a loop must charge step budget!
+            let mut msrc = String::from("(:tx (:data Wide ()");
+            for i in 0..256 {
+                msrc.push_str(&format!(" (C{i})"));
+            }
+            msrc.push_str(
+                ") (:introduce main : :U64 = (:for-range :U64 200 0 (:lam (($i : :U64) ($acc : :U64)) (:let ($T : (:Type 0)) (:match (:ctor Wide.C0) Wide (:Type 0)",
+            );
+            for i in 0..256 {
+                msrc.push_str(&format!(" (:arm C{i} () :Unit)"));
+            }
+            msrc.push_str(") $acc)))))");
+            // 200 iterations * (256/16 = 16 steps for arms + loop overhead) > 3500 steps
+            let low_res = run_slot_cfg(
+                &msrc,
+                "main",
+                EvalConfig {
+                    max_steps: 2_500,
+                    ..EvalConfig::default()
+                },
+            );
+            assert!(
+                matches!(low_res, Err(EvalError::StepBudgetExhausted(_))),
+                "R19-S3-06-Low: match_erased_short_circuit must charge steps across 256 arms, got {low_res:?}"
+            );
+        }
+
+        // 7. R19-S3-07: Direct dynamic type annotations (`dyn_ty`, `(choose_ty ($f ()))`) and
+        //    `Borrow` on `If` with `:abstract` condition returning `:Prop`/`:U64`!
+        let src_s3_07a = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce dyn_ty : (:Type 0) =
+            (:if (:array-get :Bool 1 (:array-tabulate :Bool 1 (:lam (($i : :U64)) :true)) 0)
+              :Prop :U64))
+          (:introduce choose_ty : (:-> :Bool (:Type 0)) =
+            (:lam (($b : :Bool)) (:if $b :Prop :U64)))
+          (:introduce main_global : :U64 =
+            (:let ($x : dyn_ty) (abs_poly dyn_ty ()) 87))
+          (:introduce dyn_app : (:pi (($f : (:-> :Unit :Bool))) :U64) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:let ($x : (choose_ty ($f ()))) (abs_poly (choose_ty ($f ())) ()) 86)))
+          (:introduce main_app : :U64 =
+            (dyn_app (:lam (($u : :Unit)) :true))))"#;
+        assert_eq!(
+            run_slot(src_s3_07a, "main_global")
+                .expect("R19-S3-07a1: direct dynamic global type annotation"),
+            Value::Int(IntKind::U64, 87)
+        );
+        assert_eq!(
+            run_slot(src_s3_07a, "main_app")
+                .expect("R19-S3-07a2: direct dynamic App type annotation"),
+            Value::Int(IntKind::U64, 86)
+        );
+
+        let src_s3_07b = r#"(:tx
+          (:abstract abs_f : (:-> :Unit :Bool))
+          (:introduce main_obs : (:sigma (!A : (:Type 0)) :U64) =
+            (:borrow 0 &ru ($u2 $T) (:if (abs_f ()) :Prop :U64)
+              (:pair (! $T) 82 : (:sigma (!A : (:Type 0)) :U64))))
+          (:introduce main_tgt : (:sigma (!A : (:Type 0)) :U64) =
+            (:borrow (:if (abs_f ()) :Prop :U64) &rt ($T $obs) ()
+              (:pair (! $T) 83 : (:sigma (!A : (:Type 0)) :U64)))))"#;
+        assert_eq!(
+            run_slot(src_s3_07b, "main_obs")
+                .expect("R19-S3-07b1: Borrow obs If returning Prop/U64 with abstract cond"),
+            Value::pair(Value::Erased, Value::Int(IntKind::U64, 82))
+        );
+        assert_eq!(
+            run_slot(src_s3_07b, "main_tgt")
+                .expect("R19-S3-07b2: Borrow target If returning Prop/U64 with abstract cond"),
+            Value::pair(Value::Erased, Value::Int(IntKind::U64, 83))
+        );
+    }
 }
