@@ -300,6 +300,7 @@ def cmd_stress_plan(args: argparse.Namespace) -> int:
                 "package": entry["package"],
                 "target": entry["target"],
                 "cone_hash": cone_hash,
+                "exclusive": bool(entry.get("exclusive", False)),
                 "run": should_run,
                 "reason": reason,
             }

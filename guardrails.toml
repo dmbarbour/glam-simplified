@@ -271,3 +271,55 @@ cone = [
   "stdlib/logic.glam",
   "stdlib/speculate_crdt_stress.glam",
 ]
+
+[[stress_tests]]
+name = "stress_test_audit_kernel_deep_stack_and_fuel_scaling"
+package = "glam-kernel"
+target = "audit_scaling_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-kernel/tests/audit_scaling_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_audit_obj_deep_stack_and_scaling"
+package = "glam-obj"
+target = "audit_scaling_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-obj/tests/audit_scaling_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_audit_eval_deep_stack_and_metering_scaling"
+package = "glam-eval"
+target = "audit_scaling_stress"
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-eval/tests/audit_scaling_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_track8_concentric_rings_and_quadratic_negative_control"
+package = "glam-cli"
+target = "track8_concentric_scaling"
+exclusive = true
+cone = [
+  "Cargo.toml",
+  "crates/glam-hash/src",
+  "crates/glam-kernel/src",
+  "crates/glam-obj/src",
+  "crates/glam-eval/src",
+  "crates/glam-verify/src",
+  "crates/glam-db/src",
+  "crates/glam-cli/tests/track8_concentric_scaling.rs",
+]

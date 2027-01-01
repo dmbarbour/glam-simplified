@@ -3961,14 +3961,13 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R5-S1-02: `infer_let_chain` fast-paths closed `body_ty` in O(N) AND charges
-        //           `INFER_STEPS` for open `body_ty` unwinds so 2,000 x 32k-node unwinds
-        //           never spin CPU without exhausting the step budget!
+        // R5-S1-02 (fast structural smoke; full 2,000-Let scaling in `audit_scaling_stress`):
+        //           `infer_let_chain` fast-paths closed `body_ty` AND charges `INFER_STEPS`!
         // ------------------------------------------------------------------
         {
-            // (a) Closed `body_ty`: unwinds in O(N) fast!
+            // (a) Closed `body_ty` under outer Lets finishes fast in O(N):
             let mut closed_t = Term::refl(Term::type_u(0), Term::Var(0));
-            for _ in 0..13 {
+            for _ in 0..8 {
                 closed_t = Term::let_in(
                     Usage::Zero,
                     Term::type_u(0),
@@ -3977,35 +3976,40 @@ mod tests {
                 );
             }
             closed_t = Term::let_in(Usage::Zero, Term::type_u(0), Term::UnitTy, closed_t);
-            for _ in 0..2_000 {
+            for _ in 0..64 {
                 closed_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, closed_t);
             }
             assert!(
                 infer_closed(&Env::new(), &closed_t).is_ok(),
-                "R5-S1-02a: closed body_ty under 2,000 outer Lets must finish fast in O(N)"
+                "R5-S1-02a: closed body_ty under outer Lets must finish fast in O(N)"
             );
 
-            // (b) Open `body_ty` (references an outer lambda binder `Var(2014)`):
-            //     must charge `INFER_STEPS` and hit `ReductionFuelExhausted` quickly!
-            let mut open_t = Term::refl(Term::type_u(0), Term::Var(0));
-            for _ in 0..13 {
-                open_t = Term::let_in(
-                    Usage::Zero,
-                    Term::type_u(0),
-                    Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
-                    open_t,
-                );
+            // (b) Fast `INFER_STEPS` exhaustion probe (also seeds R5-S1-04 below):
+            let mut env_ex = Env::new();
+            let payload = vec![0u8; 4_194_304];
+            env_ex.insert_transparent(
+                GlobalKey::slot("big"),
+                Term::BytesTy,
+                Term::BytesVal(payload.clone()),
+            );
+            env_ex.insert_transparent(
+                GlobalKey::slot("big_lazy"),
+                Term::lazy_ty(Term::BytesTy),
+                Term::lazy_val(Term::BytesVal(payload)),
+            );
+            let mut ex_chain = Term::UnitVal;
+            for _ in 0..32 {
+                let force_call = Term::force(Term::slot("big_lazy"));
+                let eq_ty = Term::eq(Term::BytesTy, force_call, Term::slot("big"));
+                let pf = Term::refl(Term::BytesTy, Term::slot("big"));
+                ex_chain = Term::let_in(Usage::Zero, eq_ty, pf, ex_chain);
             }
-            // Bind `T0 = Var(2000)` (outer lambda param) so `body_ty` stays open through all 2,000 outer Lets!
-            open_t = Term::let_in(Usage::Zero, Term::type_u(0), Term::Var(2000), open_t);
-            for _ in 0..2_000 {
-                open_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, open_t);
-            }
-            let wrapped = Term::lam(Usage::Zero, Term::type_u(0), open_t);
-            let res = infer_closed(&Env::new(), &wrapped);
             assert!(
-                matches!(res, Err(KernelError::ReductionFuelExhausted)),
-                "R5-S1-02b: open 2000 x 32k-node Let unwind must charge INFER_STEPS and exhaust budget, got {res:?}"
+                matches!(
+                    infer_closed(&env_ex, &ex_chain),
+                    Err(KernelError::ReductionFuelExhausted)
+                ),
+                "R5-S1-02b: metered work must exhaust INFER_STEPS cleanly"
             );
         }
 
@@ -4354,116 +4358,22 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R6-S1-03: Type-cloning OOM amplification via Term::Var.shift + Borrow + Ctor
-        //           MUST hit ReductionFuelExhausted cleanly without GB allocation!
+        // R6-S1-03..05 (fast structural smoke; full 100k-str/200x170/3k-stack
+        // scaling coverage lives in `tests/audit_scaling_stress.rs`):
         // ------------------------------------------------------------------
         {
-            let mut env_r6 = Env::new();
-            reg_rec(&mut env_r6, "PairP", &[Sort::Prop, Sort::Prop]);
-            reg_rec(&mut env_r6, "PairT", &[Sort::TYPE0, Sort::TYPE0]);
-            reg_rec(&mut env_r6, "Rec40", &[Sort::TYPE0; 40]);
-            let big = Term::StrVal("a".repeat(100_000));
-            let eq_ty = Term::eq(Term::StrTy, big, Term::StrVal(String::new()));
-            let mut cur_ty = rec_ty("PairP", vec![eq_ty.clone(), eq_ty.clone()]);
-            let mut tys = vec![cur_ty.clone()];
-            for _ in 0..8 {
-                cur_ty = rec_ty("PairT", vec![cur_ty.clone(), cur_ty]);
-                tys.push(cur_ty.clone());
+            let mut e = Term::UnitVal;
+            for _ in 0..64 {
+                e = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, e);
             }
-            let mut body = rec_val("Rec40", vec![tys[8].clone(); 40], vec![Term::Var(1); 40]);
-            for k in (0..8).rev() {
-                body = Term::borrow(
-                    rec_val(
-                        "PairT",
-                        vec![tys[k].clone(), tys[k].clone()],
-                        vec![Term::Var(1), Term::Var(1)],
-                    ),
-                    Term::UnitVal,
-                    body,
-                );
-            }
-            body = Term::borrow(
-                rec_val(
-                    "PairP",
-                    vec![eq_ty.clone(), eq_ty.clone()],
-                    vec![Term::Var(0), Term::Var(0)],
-                ),
-                Term::UnitVal,
-                body,
-            );
-            let term = Term::lam(Usage::Many, eq_ty, body);
-            let res = infer_closed(&env_r6, &term);
-            assert!(
-                matches!(res, Err(KernelError::ReductionFuelExhausted)),
-                "R6-S1-03: exponential type-cloning via Borrow+Ctor must fail closed under MAX_SUBST_NODES, got {res:?}"
-            );
-        }
-
-        // ------------------------------------------------------------------
-        // R6-S1-04: Zero-fuel truncation (`out_nodes / 128 == 0`) in
-        //           `subst_top_bounded_with_fuel` (`Some(f)` branch) MUST NOT
-        //           allow 2000 x 2000 free substitutions in `subst_params_bounded`!
-        // ------------------------------------------------------------------
-        {
-            let mut env = Env::new();
-            let p_cnt = 200usize;
-            let f_cnt = 170usize;
-            let params: Vec<(Usage, Term)> =
-                (0..p_cnt).map(|_| (Usage::Zero, Term::type_u(0))).collect();
-            let field_ty = Term::Var(p_cnt - 1);
-            let fields: Vec<(Usage, Term)> = (0..f_cnt)
-                .map(|_| (Usage::Zero, field_ty.clone()))
-                .collect();
-            env.register_inductive(
-                "Wide",
-                params,
-                vec![CtorDecl {
-                    name: "MkWide".into(),
-                    fields,
-                }],
-            )
-            .unwrap();
-            let ctor_term = Term::Ctor {
-                data_name: "Wide".into(),
-                ctor_idx: 0,
-                type_args: vec![Term::UnitTy; p_cnt],
-                fields: vec![Term::UnitVal; f_cnt],
-            };
-            let t0 = std::time::Instant::now();
-            let res = infer_closed(&env, &ctor_term);
-            assert!(
-                matches!(res, Err(KernelError::ReductionFuelExhausted)),
-                "R6-S1-04: 400x400 subst_params_bounded must exhaust DEFAULT_FUEL instead of charging 0 fuel, got {res:?}"
+            let t = Term::lam(
+                Usage::Many,
+                Term::eq(Term::UnitTy, e, Term::UnitVal),
+                Term::Var(0),
             );
             assert!(
-                t0.elapsed().as_millis() < 2_000,
-                "R6-S1-04: fuel exhaustion should trigger quickly, took {:?}",
-                t0.elapsed()
-            );
-        }
-
-        // ------------------------------------------------------------------
-        // R6-S1-05: 7,500-deep `Term::Let` spine inside `Eq` accessed via
-        //           `Term::Var(0)` and `pop_type` MUST NOT stack-overflow on a 2 MiB stack!
-        // ------------------------------------------------------------------
-        {
-            let h = std::thread::Builder::new()
-                .stack_size(2 * 1024 * 1024)
-                .spawn(|| {
-                    let mut e = Term::UnitVal;
-                    for _ in 0..3_000 {
-                        e = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, e);
-                    }
-                    let t = Term::lam(
-                        Usage::Many,
-                        Term::eq(Term::UnitTy, e, Term::UnitVal),
-                        Term::Var(0),
-                    );
-                    let _ = infer_closed(&Env::new(), &t);
-                })
-                .unwrap();
-            h.join().expect(
-                "R6-S1-05: 7,500-deep Term::Let inside Eq must not stack-overflow 2 MiB stack",
+                infer_closed(&Env::new(), &t).is_ok(),
+                "R6-S1-05 smoke: Let spine inside Eq must infer cleanly"
             );
         }
     }
@@ -5385,8 +5295,8 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R9-S1-04: Unmetered heap-churn & PartialEq DoS in non-PrimOp whnf_cow
-        //           (`Force`) & `def_eq_inner` MUST exhaust fuel/INFER_STEPS rapidly!
+        // R9-S1-04 & R9-S1-05 (fast structural smoke; full 4 MiB x 2,000 &
+        // 7,000-deep 2 MiB stack stress lives in `tests/audit_scaling_stress.rs`):
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
@@ -5402,44 +5312,24 @@ mod tests {
                 Term::lazy_val(Term::BytesVal(payload)),
             );
             let mut chain = Term::UnitVal;
-            for _ in 0..2_000 {
+            for _ in 0..32 {
                 let force_call = Term::force(Term::slot("big_lazy"));
                 let eq_ty = Term::eq(Term::BytesTy, force_call, Term::slot("big"));
                 let pf = Term::refl(Term::BytesTy, Term::slot("big"));
                 chain = Term::let_in(Usage::Zero, eq_ty, pf, chain);
             }
-            let t0 = std::time::Instant::now();
             let res = infer_closed(&env, &chain);
             assert!(
                 matches!(res, Err(KernelError::ReductionFuelExhausted)),
-                "R9-S1-04: repeated 4 MiB Force/def_eq must exhaust fuel/steps, got {res:?}"
+                "R9-S1-04 smoke: repeated 4 MiB Force/def_eq must exhaust fuel/steps, got {res:?}"
             );
-            assert!(
-                t0.elapsed().as_millis() < 1_000,
-                "R9-S1-04: Force/def_eq churn must abort rapidly, took {:?}",
-                t0.elapsed()
-            );
-        }
 
-        // ------------------------------------------------------------------
-        // R9-S1-05: Formatting `KernelError` / `Term::fmt` on a 7,000-deep
-        //           `Term::Let` chain MUST NOT stack-overflow on a 2 MiB thread!
-        // ------------------------------------------------------------------
-        {
-            let h = std::thread::Builder::new()
-                .stack_size(2 * 1024 * 1024)
-                .spawn(|| {
-                    let mut t = Term::StrTy;
-                    for _ in 0..7_000 {
-                        t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, t);
-                    }
-                    let err = infer_closed(&Env::new(), &Term::flat_proof(t)).unwrap_err();
-                    let s = format!("{err}");
-                    assert!(!s.is_empty());
-                })
-                .unwrap();
-            h.join()
-                .expect("R9-S1-05: formatting KernelError on 7,000-deep Let chain must not overflow 2 MiB stack");
+            let mut t = Term::StrTy;
+            for _ in 0..64 {
+                t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, t);
+            }
+            let err = infer_closed(&Env::new(), &Term::flat_proof(t)).unwrap_err();
+            assert!(!format!("{err}").is_empty());
         }
     }
 
@@ -8586,23 +8476,28 @@ mod tests {
         // 4. R19-S1-03: `Env::replace_inductive_group` MUST enter `DepthGuard` so stale `INFER_STEPS`
         //    from a prior `ReductionFuelExhausted` call never spuriously rejects valid replacement!
         {
-            // Exhaust `INFER_STEPS` on this thread first via a deep open Let unwind:
-            let mut open_t = Term::refl(Term::type_u(0), Term::Var(0));
-            for _ in 0..13 {
-                open_t = Term::let_in(
-                    Usage::Zero,
-                    Term::type_u(0),
-                    Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
-                    open_t,
-                );
+            // Fast `INFER_STEPS` exhaustion on this thread (~5ms instead of 2,000-Let bomb):
+            let mut env_ex = Env::new();
+            let payload = vec![0u8; 4_194_304];
+            env_ex.insert_transparent(
+                GlobalKey::slot("big"),
+                Term::BytesTy,
+                Term::BytesVal(payload.clone()),
+            );
+            env_ex.insert_transparent(
+                GlobalKey::slot("big_lazy"),
+                Term::lazy_ty(Term::BytesTy),
+                Term::lazy_val(Term::BytesVal(payload)),
+            );
+            let mut ex_chain = Term::UnitVal;
+            for _ in 0..32 {
+                let force_call = Term::force(Term::slot("big_lazy"));
+                let eq_ty = Term::eq(Term::BytesTy, force_call, Term::slot("big"));
+                let pf = Term::refl(Term::BytesTy, Term::slot("big"));
+                ex_chain = Term::let_in(Usage::Zero, eq_ty, pf, ex_chain);
             }
-            open_t = Term::let_in(Usage::Zero, Term::type_u(0), Term::Var(2000), open_t);
-            for _ in 0..2_000 {
-                open_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, open_t);
-            }
-            let wrapped = Term::lam(Usage::Zero, Term::type_u(0), open_t);
             assert!(matches!(
-                infer_closed(&Env::new(), &wrapped),
+                infer_closed(&env_ex, &ex_chain),
                 Err(KernelError::ReductionFuelExhausted)
             ));
 

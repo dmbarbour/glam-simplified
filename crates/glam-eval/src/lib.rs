@@ -2843,75 +2843,51 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R6-S3-01: `LazyVal` env capture & `Arc<[EnvSlot]>::to_vec()` MUST be
-        //           metered against `max_steps` (no OOM/CPU amplification)!
+        // R6-S3-01 & R6-S3-02 (fast structural smoke; full 1k x 5k tabulate &
+        // 4,000-step 2 MiB stack tests live in `tests/audit_scaling_stress.rs`):
         // ------------------------------------------------------------------
         {
             let mut src =
-                String::from("(:tx (:introduce bomb : (:Array 5000 (:Lazy :U64)) = (:let* (");
-            for i in 0..1000 {
+                String::from("(:tx (:introduce bomb : (:Array 200 (:Lazy :U64)) = (:let* (");
+            for i in 0..32 {
                 src.push_str(&format!(" ($x{i} : :U64 {i})"));
             }
-            src.push_str(") (:array-tabulate (:Lazy :U64) 5000 (:lam ($i : :U64) (:lazy (:u64.add.wrap $i $x0)))))))");
+            src.push_str(") (:array-tabulate (:Lazy :U64) 200 (:lam ($i : :U64) (:lazy (:u64.add.wrap $i $x0)))))))");
             let res = run_slot(
                 &src,
                 "bomb",
                 EvalConfig {
-                    max_steps: 200_000,
+                    max_steps: 1_500,
                     threads: 1,
                     par_threshold: usize::MAX,
                 },
             );
             assert!(
                 matches!(res, Err(EvalError::StepBudgetExhausted(_))),
-                "R6-S3-01: LazyVal env capture + closure env clone in array_tabulate must hit StepBudgetExhausted, got {res:?}"
+                "R6-S3-01 smoke: LazyVal env capture metering must hit StepBudgetExhausted, got {res:?}"
             );
-        }
 
-        // ------------------------------------------------------------------
-        // R6-S3-02 + L3: 4,000-step `:let*` chain + `@prior` override + `LazyVal`
-        //                must run on a 2 MiB stack without stack overflow!
-        // ------------------------------------------------------------------
-        {
-            let handle = std::thread::Builder::new()
-                .name("r6-s3-02-let-4000".into())
-                .stack_size(2 * 1024 * 1024)
-                .spawn(move || {
-                    let mut src = String::from(
-                        "(:tx (:introduce base : :U64 = 1) (:override base = (:let* (",
-                    );
-                    for i in 0..4000 {
-                        if i == 0 {
-                            src.push_str("($x0 : :U64 _base)");
-                        } else {
-                            src.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
-                        }
-                    }
-                    src.push_str(") (:force (:lazy $x3999)))))");
-                    let mut store = SpecStore::new();
-                    let tx = parse_tx_sexpr(&src).expect("parse 4000-let");
-                    let sh = store.insert(SpecNode {
-                        parents: tx.delta.add_parents,
-                        clauses: tx.delta.clauses,
-                    });
-                    let obj = glam_obj::resolve_object(&mut store, sh).expect("resolve 4000-let");
-                    let ev = ObjectEvaluator::new(
-                        obj,
-                        EvalConfig {
-                            max_steps: 2_000_000,
-                            threads: 1,
-                            par_threshold: usize::MAX,
-                        },
-                    );
-                    let v = ev
-                        .eval_slot(&SlotPath::single("base"))
-                        .expect("R6-S3-02 eval 4000-let");
-                    assert_eq!(v, Value::Int(IntKind::U64, 4000));
-                })
-                .expect("spawn");
-            handle.join().expect(
-                "R6-S3-02: 4000-step Let chain with @prior & LazyVal must not overflow 2 MiB stack",
-            );
+            let mut src2 =
+                String::from("(:tx (:introduce base : :U64 = 1) (:override base = (:let* (");
+            for i in 0..64 {
+                if i == 0 {
+                    src2.push_str("($x0 : :U64 _base)");
+                } else {
+                    src2.push_str(&format!(" ($x{i} : :U64 (:u64.add.wrap $x{} 1))", i - 1));
+                }
+            }
+            src2.push_str(") (:force (:lazy $x63)))))");
+            let mut store = SpecStore::new();
+            let tx = parse_tx_sexpr(&src2).expect("parse 64-let");
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let obj = glam_obj::resolve_object(&mut store, sh).expect("resolve 64-let");
+            let v = ObjectEvaluator::new(obj, EvalConfig::default())
+                .eval_slot(&SlotPath::single("base"))
+                .expect("R6-S3-02 smoke eval 64-let");
+            assert_eq!(v, Value::Int(IntKind::U64, 64));
         }
 
         // ------------------------------------------------------------------
@@ -3223,14 +3199,13 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R7-S3-03: `runtime_var_uses_at_most_one` MUST be bounded/metered so
-        //           a 3,000-step `Usage::One` Let chain (both scalar & Array) runs in linear time!
+        // R7-S3-03 (fast structural smoke; full 3,000-step scalar & Array
+        // `Usage::One` Let chain scaling lives in `tests/audit_scaling_stress.rs`):
         // ------------------------------------------------------------------
         {
             let mut store = SpecStore::new();
-            // (a) Scalar 3,000-step Usage::One Let chain
             let mut term = Term::Var(0);
-            for _ in 0..3_000 {
+            for _ in 0..64 {
                 term = Term::let_in(
                     Usage::One,
                     Term::u64_ty(),
@@ -3242,7 +3217,6 @@ mod tests {
                 );
             }
             term = Term::let_in(Usage::One, Term::u64_ty(), Term::u64_val(0), term);
-            // (b) Non-scalar Array 3,000-step Usage::One Let chain (bypasses scalar fast path!)
             let arr_ty = Term::array_ty(Term::u64_val(1), Term::u64_ty());
             let mut arr_term = Term::app(
                 Term::app(
@@ -3257,7 +3231,7 @@ mod tests {
                 ),
                 Term::u64_val(0),
             );
-            for _ in 0..3_000 {
+            for _ in 0..64 {
                 arr_term = Term::let_in(Usage::One, arr_ty.clone(), Term::Var(0), arr_term);
             }
             let init_arr = Term::app(
@@ -3289,27 +3263,14 @@ mod tests {
                     )),
             );
             let obj = glam_obj::resolve_object(&mut store, h).expect("resolve lin_chain");
-            let ev = ObjectEvaluator::new(
-                obj,
-                EvalConfig {
-                    max_steps: 500_000,
-                    threads: 1,
-                    par_threshold: usize::MAX,
-                },
+            let ev = ObjectEvaluator::new(obj, EvalConfig::default());
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("lin_chain")).unwrap(),
+                Value::Int(IntKind::U64, 64)
             );
-            let t0 = std::time::Instant::now();
-            let v = ev
-                .eval_slot(&SlotPath::single("lin_chain"))
-                .expect("R7-S3-03a eval");
-            assert_eq!(v, Value::Int(IntKind::U64, 3_000));
-            let v_arr = ev
-                .eval_slot(&SlotPath::single("arr_lin_chain"))
-                .expect("R7-S3-03b eval");
-            assert_eq!(v_arr, Value::Int(IntKind::U64, 42));
-            assert!(
-                t0.elapsed().as_millis() < 1500,
-                "R7-S3-03: 3,000-step linear Let chains must stay O(N) & metered, took {:?}",
-                t0.elapsed()
+            assert_eq!(
+                ev.eval_slot(&SlotPath::single("arr_lin_chain")).unwrap(),
+                Value::Int(IntKind::U64, 42)
             );
         }
 
@@ -3806,18 +3767,17 @@ mod tests {
         }
 
         // ------------------------------------------------------------------
-        // R8-S3-03: Unmetered `Term::Ctor` field-type clone, `subst_top_bounded_eval`
-        //           pre-charge scan, & `collect_runtime_free_vars` contract suffix clone!
+        // R8-S3-03 (fast structural smoke; full 2,000x 512 KiB Ctor + 5 MiB
+        // subst bailout + 200x LazyVal stress lives in `tests/audit_scaling_stress.rs`):
         // ------------------------------------------------------------------
         {
-            // (a) `Term::Ctor` 0-param inductive with 512 KiB type AST MUST NOT clone per iter!
             let mut store = SpecStore::new();
             let big_ty = Term::array_ty(
                 Term::prim(
                     PrimOp::IntMulWrap(IntKind::U64),
                     vec![
                         Term::u64_val(0),
-                        Term::prim(PrimOp::BytesLen, vec![Term::BytesVal(vec![0u8; 524_288])]),
+                        Term::prim(PrimOp::BytesLen, vec![Term::BytesVal(vec![0u8; 4_096])]),
                     ],
                 ),
                 Term::u64_ty(),
@@ -3836,7 +3796,7 @@ mod tests {
                 data_name: "Big".into(),
                 ctor_idx: 0,
                 type_args: vec![],
-                fields: vec![empty_arr.clone()],
+                fields: vec![empty_arr],
             };
             let big_data = Term::DataTy {
                 name: "Big".into(),
@@ -3849,7 +3809,7 @@ mod tests {
                             Term::builtin(glam_kernel::BuiltinId::ForRange),
                             big_data.clone(),
                         ),
-                        Term::u64_val(2_000),
+                        Term::u64_val(16),
                     ),
                     mk_big.clone(),
                 ),
@@ -3890,148 +3850,9 @@ mod tests {
                     )),
             );
             let obj = glam_obj::resolve_object(&mut store, h).unwrap();
-            let t0 = std::time::Instant::now();
-            ObjectEvaluator::new(
-                obj,
-                EvalConfig {
-                    max_steps: 200_000,
-                    threads: 1,
-                    par_threshold: usize::MAX,
-                },
-            )
-            .eval_slot(&SlotPath::single("run_big"))
-            .expect("R8-S3-03a: 2000x 0-param Ctor must not clone 512KiB fty");
-            assert!(
-                t0.elapsed().as_millis() < 1_000,
-                "R8-S3-03a: 2000x Ctor should borrow fty with 0 copies (took {:?})",
-                t0.elapsed()
-            );
-
-            // (b) `subst_top_bounded_eval` bailing out on > MAX_NODES MUST charge steps!
-            let mut store2 = SpecStore::new();
-            let huge_body = Term::BytesVal(vec![0u8; 5 * 1024 * 1024]); // > 65536*64 weight -> bails out!
-            let redex_ty = Term::app(
-                Term::lam(Usage::Many, Term::UnitTy, huge_body),
-                Term::UnitVal,
-            );
-            let let_loop = Term::app(
-                Term::app(
-                    Term::app(
-                        Term::app(
-                            Term::builtin(glam_kernel::BuiltinId::ForRange),
-                            Term::u64_ty(),
-                        ),
-                        Term::u64_val(500),
-                    ),
-                    Term::u64_val(0),
-                ),
-                Term::lam(
-                    Usage::Many,
-                    Term::u64_ty(),
-                    Term::lam(
-                        Usage::Many,
-                        Term::u64_ty(),
-                        Term::let_in(Usage::Many, redex_ty, Term::UnitVal, Term::Var(1)),
-                    ),
-                ),
-            );
-            let h2 = store2.insert(SpecNode::new().with_clause(SlotClause::new(
-                SlotPath::single("subst_bail"),
-                ClauseKind::Introduce {
-                    contract: glam_obj::ObjTerm::u64_ty(),
-                    body: SlotBody::term(glam_obj::kernel_term_to_obj(&let_loop), vec![]),
-                },
-            )));
-            let obj2 = glam_obj::resolve_object(&mut store2, h2).unwrap();
-            let res2 = ObjectEvaluator::new(
-                obj2,
-                EvalConfig {
-                    max_steps: 20_000,
-                    threads: 1,
-                    par_threshold: usize::MAX,
-                },
-            )
-            .eval_slot(&SlotPath::single("subst_bail"));
-            assert!(
-                matches!(res2, Err(EvalError::StepBudgetExhausted(_))),
-                "R8-S3-03b: subst_top_bounded_eval bailout scan must charge steps and hit StepBudgetExhausted, got {res2:?}"
-            );
-
-            // (c) `collect_runtime_free_vars` calling 32-arg global returning 512KiB Array type MUST NOT clone contract!
-            let mut store3 = SpecStore::new();
-            let mut f_contract = big_ty;
-            let mut f_body = empty_arr;
-            for _ in 0..32 {
-                f_contract = Term::pi(Usage::Many, Term::u64_ty(), f_contract);
-                f_body = Term::lam(Usage::Many, Term::u64_ty(), f_body);
-            }
-            let mut call_f = Term::slot("f32");
-            for _ in 0..32 {
-                call_f = Term::app(call_f, Term::u64_val(0));
-            }
-            let lz_loop = Term::app(
-                Term::app(
-                    Term::app(
-                        Term::app(
-                            Term::builtin(glam_kernel::BuiltinId::ForRange),
-                            Term::u64_ty(),
-                        ),
-                        Term::u64_val(200),
-                    ),
-                    Term::u64_val(0),
-                ),
-                Term::lam(
-                    Usage::Many,
-                    Term::u64_ty(),
-                    Term::lam(
-                        Usage::Many,
-                        Term::u64_ty(),
-                        Term::let_in(
-                            Usage::Many,
-                            Term::UnitTy,
-                            Term::lazy_val(call_f),
-                            Term::Var(1),
-                        ),
-                    ),
-                ),
-            );
-            let h3 = store3.insert(
-                SpecNode::new()
-                    .with_clause(SlotClause::new(
-                        SlotPath::single("f32"),
-                        ClauseKind::Introduce {
-                            contract: glam_obj::kernel_term_to_obj(&f_contract),
-                            body: SlotBody::term(glam_obj::kernel_term_to_obj(&f_body), vec![]),
-                        },
-                    ))
-                    .with_clause(SlotClause::new(
-                        SlotPath::single("run_f32"),
-                        ClauseKind::Introduce {
-                            contract: glam_obj::ObjTerm::u64_ty(),
-                            body: SlotBody::term(
-                                glam_obj::kernel_term_to_obj(&lz_loop),
-                                vec![ReadDep::interface(SlotPath::single("f32"))],
-                            ),
-                        },
-                    )),
-            );
-            let obj3 = glam_obj::resolve_object(&mut store3, h3).unwrap();
-            let t3 = std::time::Instant::now();
-            ObjectEvaluator::new(
-                obj3,
-                EvalConfig {
-                    max_steps: 200_000,
-                    threads: 1,
-                    par_threshold: usize::MAX,
-                },
-            )
-            .eval_slot(&SlotPath::single("run_f32"))
-            .expect("R8-S3-03c: 200x LazyVal calling 32-arg fn must not clone 512KiB return type");
-            assert!(
-                t3.elapsed().as_millis() < 1_000,
-                "R8-S3-03c: collect_runtime_free_vars must peel Pi without cloning contract suffix (took {:?})",
-                t3.elapsed()
-            );
+            ObjectEvaluator::new(obj, EvalConfig::default())
+                .eval_slot(&SlotPath::single("run_big"))
+                .expect("R8-S3-03 smoke: 0-param Ctor borrow");
         }
 
         // ------------------------------------------------------------------
