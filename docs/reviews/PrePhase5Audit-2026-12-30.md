@@ -788,6 +788,39 @@ Every one of the **29** unfixed Low findings logged across Rounds 1–14 was re-
 
 ---
 
+### Round 16 Horizontal Audit Ledger (`8fa98b1` — 22 Unique Actionable: 1 Critical, 14 High, 7 Medium — ALL 22/22 FIXED)
+
+Horizontal passes exercised the 3-theme protocol (`HA`: AST & Representation Boundaries, `HB`: Invariant Duplication & TCB Minimization, `HC`: End-to-End Threat & Cost Flows). Notably, `glam-kernel`, `formal/lean/`, `glam-hash`, and `glam-solver` recorded **0 Critical / 0 High / 0 Medium** findings. Two `>= 3` root-cause clusters (`glam-eval` erasure and `glam-verify/src/lean_export.rs` partial walkers) received structural unifications rather than point patches.
+
+| ID | Pass | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R16-HA-01** | HA | **High** | `glam-obj/src/{ast,envelope,sexpr,infer}.rs` | `ObjTerm::UsingPi` lacked `fn_mode` (wire tag `56`), breaking `:linear`/`:unique` trait-parameterized closures & `:alias` multi-binder `fn_mode` | **FIXED** | `86f4eb0` (R16-A) |
+| **R16-HA-02** | HA | **High** | `glam-eval/src/eval.rs` | `is_erased_or_prop_type_in_scope` dropped `fn_mode.is_substructural()` / `is_borrow_sort_type` on `Pi` and non-`Prop` `Sort` on `Global` under `strict_prop` | **FIXED** | `68beb9f` (R16-B) |
+| **R16-HA-03** | HA | **High** | `glam-obj/src/resolve.rs` | Phase 3 contract checks compared raw `ObjTerm` equality including `guard_id` (spurious `ContractMismatch` across guarded mounts) & dropped `extra_guarded_contracts` firewall preservation | **FIXED** | `86f4eb0` (R16-A) |
+| **R16-HA-04** | HA | **Medium** | `glam-obj/src/ast.rs` | `ObjTerm::encode` omitted `0`/`1` presence discriminant for `UsingPi`/`UsingLam`/`Bundle`/`BundleVar` guards (canonical hash collision risk) | **FIXED** | `86f4eb0` (R16-A) |
+| **R16-HA-05** | HA | **Medium** | `glam-db/src/codec.rs` | Non-canonical `Witness` `env.refs`, unused/duplicate/permuted `Commit` `env.refs`, and unsorted/duplicate `FootprintSummary` keys accepted on decode | **FIXED** | `16e8016` (R16-D) |
+| **R16-HA-06** | HA | **Medium** | `glam-verify/src/lean_export.rs` | Partial AST walkers (`is_lean_prop_valued_type_inner` / `term_emitted_prop_arity`) omitted `Term::Match` & `Term::Borrow` (`Comp`/`Borrow` -> `Prop` erasure parity) | **FIXED** | `99d4c91` (R16-C) |
+| **R16-HB-01** | HB | **High** | `glam-eval/src/eval.rs` | Destructive `std::mem::replace(val, Value::Erased)` in `eval_to_slot` & `take_linear_val` wiped non-unique linear values shared across borrows/closures -> restricted to `Value::Array(_) \| Value::Dir(_)` | **FIXED** | `68beb9f` (R16-B) |
+| **R16-HB-02** | HB | **High** | `glam-eval/src/eval.rs` | `project_arg_for_param_ty` evaluated `is_prop_type_in_scope` before checking `prop_family: true` vars, and `eval_to_slot_let_chain` missed `is_erased_proof_term` fast-path | **FIXED** | `68beb9f` (R16-B) |
+| **R16-HB-03** | HB | **High** | `glam-eval/src/{value,arena,eval}.rs` | Erasure metadata (`prop_family`, `erased_type_val`) lost across `Pair`/`LetPair`, `Ctor`/`Match`, and `Value::Var` -> unified proof-irrelevant `Value::ErasedMeta(u8)` | **FIXED** | `68beb9f` (R16-B) |
+| **R16-HB-04** | HB | **Medium** | `glam-eval/src/eval.rs` | `project_closed_ty_inner` missed `Term::Pi` arm and lacked `binder_depth` tracking across nested binders | **FIXED** | `68beb9f` (R16-B) |
+| **R16-HB-05** | HB | **High** | `glam-verify/src/lean_export.rs:2051` | `Term::Ctor` field check erroneously appended `&fields[..fi]` into `try_subst_params`, shifting de Bruijn indices past `type_args` | **FIXED** | `99d4c91` (R16-C) |
+| **R16-HB-06** | HB | **High** | `glam-verify/src/lean_export.rs:2189` | `Term::Eq` and `Term::Refl` only rewrote `Comp`/`Borrow` -> `Prop` at arity `0`, missing higher-arity `k >= 1` function types | **FIXED** | `99d4c91` (R16-C) |
+| **R16-HB-07** | HB | **High** | `glam-verify/src/lean_export.rs` | `term_emitted_prop_arity` missed `Term::Let`, `Term::LetPair`, `Term::Borrow`, and `Term::Match` (overlaps `R16-HA-06`) -> exhaustive binder-aware walker | **FIXED** | `99d4c91` (R16-C) |
+| **R16-HB-08** | HB | **High** | `glam-verify/src/lean_export.rs` | `effective_lean_universe_of_type` & `check_no_promoted_universe_clash` missed `Let`/`LetPair`/`Borrow`/`Match`/`If` under `Pi` & `Match` arms -> exhaustive walkers + per-arm clash checks | **FIXED** | `99d4c91` (R16-C) |
+| **R16-HB-09** | HB | **Medium** | `glam-verify/src/lean_export.rs` | `emit_term(Term::Borrow)` did not rewrite `Comp`/`Borrow` -> `Prop` target/obs types or propagate `tgt_prop_arity`/`obs_prop_arity` to `obs`/`cont` | **FIXED** | `99d4c91` (R16-C) |
+| **R16-HB-10** | HB | **Medium** | `glam-obj/src/cache.rs` | `verify_match_opacity` shifted `inst_raw` prematurely before substituting ctor fields -> use unshifted `&inst_raw` | **FIXED** | `86f4eb0` (R16-A) |
+| **R16-HC-01** | HC | **Critical** | `glam-db/src/vcs.rs` | Trojan/crafted imported `CommitNode` bypassed QTT on Fast-Forward/Tier-1, replayed unauthenticated `C.delta != C.root_spec`, and trusted spoofed `write_set`/`read_set` -> full in-memory delta replay verification + recomputed writes/reads + cached `check_spec` on FF/Tier-1 | **FIXED** | `16e8016` (R16-D) |
+| **R16-HC-02** | HC | **High** | `glam-obj/src/sexpr.rs` | Unbounded AST node expansion in `ElabCtx` / `:seq` desugaring -> `MAX_ELAB_NODES = 500_000` + `:seq` pre-charging | **FIXED** | `86f4eb0` (R16-A) |
+| **R16-HC-03** | HC | **High** | `glam-verify/src/lean_export.rs` | Exponential `O(2^N)` slot-DAG CPU DoS in `effective_lean_universe_of_type` & `is_lean_prop_valued_type_inner` -> shared `MAX_SLOT_EXPORT_WORK = 65_536`, `slot_effective_universe`/`slot_lean_prop_arity` memos, and early `slot_deps` pre-filter | **FIXED** | `99d4c91` (R16-C) |
+| **R16-HC-04** | HC | **High** | `glam-eval/src/eval.rs` | Exponential / repeated `project_closed_ty_inner` calls in `eval_app_spine_to_slot` -> strict 64-node budget + single hoisted projection | **FIXED** | `68beb9f` (R16-B) |
+| **R16-HC-05** | HC | **High** | `glam-obj/src/infer.rs`, `glam-kernel/src/check.rs` | Stage-2 inductive fixed-point re-registered all groups in `O(N^3)` -> topological SCC + dirty-worklist + atomic `Env::replace_inductive_group` (`O(N)`) | **FIXED** | `86f4eb0` (R16-A) |
+| **R16-HC-06** | HC | **High** | `glam-db/src/vcs.rs`, `glam-eval/src/artifact.rs` | DAG shared-leaf `Dir` extraction disk/hash bomb -> upfront `MAX_EXTRACT_TOTAL_BYTES = 512 MiB` cap + `BlobRope::shared_leaf_key`/`as_contiguous_slice` dedup | **FIXED** | `16e8016` (R16-D) |
+| **R16-HC-07** | HC | **Medium** | `glam-db/src/{bundle,vcs}.rs`, `glam-cli/src/http_client.rs` | `O(C * S)` repeated `validate_staged_spec_closure` + duplicate `RefHint` refresh amplification + unbounded bundle counts -> shared `verified_specs` memo, deduplicated `refs_to_refresh`/`staged_ref_entries`, `MAX_BUNDLE_RECORDS`/`MAX_BUNDLE_REF_HINTS` | **FIXED** | `16e8016` (R16-D) |
+| **R16-HB-L3/L4** | HB *(Low)* | **Low** | `glam-cli/src/commands.rs`, `glam-kernel/src/{check,usage}.rs` | Added shared `reject_symlink_path` guard to `glam export -o` (matching `--export-lean`); trimmed dead `Term::Pi` branch & redundant `whnf_cow` in `def_eq_struct_eta` and unused `Sort::is_first_order` (`kernel_loc` 4,909 -> 4,906) | **FIXED** | `86f4eb0`, `16e8016` |
+
+---
+
 ## 12. Pre-Phase-5 Certification Scorecard
 
 Before retiring this review and opening Phase 5 implementation branches, every row below records concrete, reproducible evidence:
