@@ -531,8 +531,22 @@ impl GlamDb {
             let mut child_hashes = Vec::new();
             collect_static_spec_refs(node, &mut child_hashes);
             for ch in child_hashes.into_iter().rev() {
-                if store.get(&ch).is_some() && !visited.contains(&ch) {
-                    stack.push((ch, false));
+                if store.get(&ch).is_some() {
+                    if !visited.contains(&ch) {
+                        stack.push((ch, false));
+                    }
+                } else {
+                    match self.backend.get_envelope(ch.as_content_hash())? {
+                        Some(existing) if existing.kind == NodeKind::Spec => {}
+                        Some(existing) => {
+                            return Err(DbError::InvalidInput(format!(
+                                "spec references {} envelope {} where Spec was required",
+                                existing.kind.name(),
+                                ch.as_content_hash()
+                            )));
+                        }
+                        None => return Err(DbError::UnknownSpecHash(ch)),
+                    }
                 }
             }
         }
@@ -2069,6 +2083,19 @@ impl GlamDb {
         let parent_commit = self.get_commit(&parent_commit_h)?;
         let parent_resolved = self.resolve_commit(&parent_commit_h)?;
 
+        // Validate every static `SpecHash` referenced by `delta` (including `remove_parents`,
+        // `replace_parents`, and nested `Extend` clauses) BEFORE persisting so a missing or
+        // non-`Spec` hash can never be committed and brick future export/pull/import (`R19-S5-01`).
+        let mut delta_spec_refs = Vec::new();
+        collect_delta_static_spec_refs(&delta, &mut delta_spec_refs);
+        let mut checked_delta_refs: HashSet<ContentHash> = HashSet::new();
+        for sh in delta_spec_refs {
+            let ch = sh.into_content_hash();
+            if checked_delta_refs.insert(ch.clone()) {
+                self.validate_spec_closure(&ch)?;
+            }
+        }
+
         let new_spec_cas = self.apply_delta_to_spec(&parent_commit.root_spec, &delta)?;
 
         // Hydrate & typecheck outside the SQLite write lock!
@@ -2537,11 +2564,15 @@ impl GlamDb {
                 }
             }
 
-            // Replay all draft deltas onto `target_head.root_spec` OUTSIDE the SQLite write lock!
+            // Replay all draft deltas onto `target_head.root_spec` OUTSIDE the SQLite write lock,
+            // retaining each intermediate step's `SpecNode` hash so multi-commit drafts persist a
+            // 1-to-1 `CommitNode <-> SpecDelta <-> SpecNode` chain (`R19-S5-02`)!
             let target_commit = self.get_commit(&target_head)?;
             let mut rebased_spec = target_commit.root_spec.clone();
+            let mut step_specs: Vec<ContentHash> = Vec::with_capacity(draft_deltas.len());
             for d in &draft_deltas {
                 rebased_spec = self.apply_delta_to_spec(&rebased_spec, d)?;
+                step_specs.push(rebased_spec.clone());
             }
 
             // Defense-in-depth Tier 1 soundness check (`R10-S5-01`): resolve `rebased_spec`
@@ -2618,23 +2649,19 @@ impl GlamDb {
                 // committing Tier 1 (O(1) `typecheck_facts` cache hits for valid local drafts;
                 // fail-closed against any unverified imported/pulled target or draft commit!).
                 self.check_spec(&rebased_spec, project, None)?;
-                let merged_delta = merge_deltas(&draft_deltas);
-                let rebased_commit_h = self.put_commit(&CommitNode {
-                    parents: vec![target_head.clone()],
-                    root_spec: rebased_spec.clone(),
-                    delta: Some(merged_delta),
-                    read_set: draft_reads.clone(),
-                    write_set: draft_writes.iter().cloned().collect(),
-                    witnesses: verified_draft_witnesses.clone(),
-                    change_id: draft_entry.change_id.clone(),
-                    author: draft_commit.author.clone(),
-                    message: format!(
-                        "{} (commuted onto {})",
-                        draft_commit.message,
-                        target_head.short_hex()
-                    ),
-                    timestamp_s: now_unix_s(),
-                })?;
+                let rebased_commit_h = self.put_rebased_commit_chain(
+                    &target_head,
+                    &rebased_spec,
+                    &step_specs,
+                    &draft_deltas,
+                    &draft_reads,
+                    &draft_writes.iter().cloned().collect::<Vec<_>>(),
+                    &verified_draft_witnesses,
+                    draft_entry.change_id.clone(),
+                    &draft_commit.author,
+                    &draft_commit.message,
+                    "commuted",
+                )?;
                 match self.backend.cas_swap_ref(
                     Some(&target_head),
                     &RefEntry {
@@ -2776,22 +2803,19 @@ impl GlamDb {
                 verified_draft_witnesses.clone()
             };
 
-            let rebased_commit_h = self.put_commit(&CommitNode {
-                parents: vec![target_head.clone()],
-                root_spec: rebased_spec,
-                delta: Some(merged_delta),
-                read_set: refreshed_reads,
-                write_set: refreshed_writes,
-                witnesses: verified_witnesses,
-                change_id: draft_entry.change_id.clone(),
-                author: draft_commit.author.clone(),
-                message: format!(
-                    "{} (tier-2 re-verified onto {})",
-                    draft_commit.message,
-                    target_head.short_hex()
-                ),
-                timestamp_s: now_unix_s(),
-            })?;
+            let rebased_commit_h = self.put_rebased_commit_chain(
+                &target_head,
+                &rebased_spec,
+                &step_specs,
+                &draft_deltas,
+                &refreshed_reads,
+                &refreshed_writes,
+                &verified_witnesses,
+                draft_entry.change_id.clone(),
+                &draft_commit.author,
+                &draft_commit.message,
+                "tier-2 re-verified",
+            )?;
 
             match self.backend.cas_swap_ref(
                 Some(&target_head),
@@ -2876,6 +2900,83 @@ impl GlamDb {
             }
         }
         Ok((out, all_ok))
+    }
+
+    /// Persist a linear chain of rebased `CommitNode`s (one per `SpecDelta` step) onto
+    /// `target_head`, preserving the 1-to-1 `CommitNode <-> SpecDelta <-> SpecNode` invariant
+    /// across multi-commit drafts so downstream `land_draft` / `verify_draft_deltas_match_resolved`
+    /// reproduces exact provenance and semantics (`R19-S5-02`).
+    #[allow(clippy::too_many_arguments)]
+    fn put_rebased_commit_chain(
+        &self,
+        target_head: &ContentHash,
+        rebased_spec: &ContentHash,
+        step_specs: &[ContentHash],
+        draft_deltas: &[SpecDelta],
+        final_reads: &FootprintSummary,
+        final_writes: &[SlotPath],
+        final_witnesses: &[ContentHash],
+        change_id: Option<String>,
+        author: &str,
+        message: &str,
+        tag: &str,
+    ) -> Result<ContentHash, DbError> {
+        let ts = now_unix_s();
+        if draft_deltas.is_empty() {
+            return self.put_commit(&CommitNode {
+                parents: vec![target_head.clone()],
+                root_spec: rebased_spec.clone(),
+                delta: Some(SpecDelta::default()),
+                read_set: final_reads.clone(),
+                write_set: final_writes.to_vec(),
+                witnesses: final_witnesses.to_vec(),
+                change_id,
+                author: author.to_string(),
+                message: format!("{message} ({tag} onto {})", target_head.short_hex()),
+                timestamp_s: ts,
+            });
+        }
+        let total = draft_deltas.len();
+        let mut cur_parent = target_head.clone();
+        for (idx, (step_spec, step_delta)) in step_specs.iter().zip(draft_deltas.iter()).enumerate()
+        {
+            let is_tip = idx + 1 == total;
+            let step_msg = if is_tip {
+                format!("{message} ({tag} onto {})", target_head.short_hex())
+            } else {
+                format!(
+                    "{message} ({tag} step {}/{} onto {})",
+                    idx + 1,
+                    total,
+                    target_head.short_hex()
+                )
+            };
+            cur_parent = self.put_commit(&CommitNode {
+                parents: vec![cur_parent],
+                root_spec: step_spec.clone(),
+                delta: Some(step_delta.clone()),
+                read_set: if is_tip {
+                    final_reads.clone()
+                } else {
+                    FootprintSummary::default()
+                },
+                write_set: if is_tip {
+                    final_writes.to_vec()
+                } else {
+                    collect_delta_writes(step_delta)
+                },
+                witnesses: if is_tip {
+                    final_witnesses.to_vec()
+                } else {
+                    Vec::new()
+                },
+                change_id: change_id.clone(),
+                author: author.to_string(),
+                message: step_msg,
+                timestamp_s: ts,
+            })?;
+        }
+        Ok(cur_parent)
     }
 
     fn apply_delta_to_spec(
@@ -3466,8 +3567,26 @@ impl GlamDb {
             }
         }
 
+        // Memoize `resolve_commit` per unique `commit_h` and persist all discovery updates in ONE
+        // batched SQLite transaction so multi-RefHint bundles cannot trigger `O(R)` commit unpack /
+        // resolution / fsync amplification (`R19-S5-04`).
+        let mut resolved_by_commit: HashMap<ContentHash, Option<ResolvedObject>> = HashMap::new();
+        let mut discovery_batches: Vec<(String, String, Vec<DiscoveryRecord>)> = Vec::new();
         for ((proj, ref_name), commit_h) in refs_to_refresh {
-            self.refresh_discovery_for_ref(&proj, &ref_name, &commit_h)?;
+            let resolved_opt = resolved_by_commit
+                .entry(commit_h.clone())
+                .or_insert_with(|| self.resolve_commit(&commit_h).ok());
+            if let Some(resolved) = resolved_opt {
+                let records = build_discovery_records(&proj, &ref_name, resolved);
+                discovery_batches.push((proj, ref_name, records));
+            }
+        }
+        if !discovery_batches.is_empty() {
+            let refs: Vec<(&str, &str, Vec<DiscoveryRecord>)> = discovery_batches
+                .iter()
+                .map(|(p, r, recs)| (p.as_str(), r.as_str(), recs.clone()))
+                .collect();
+            let _ = self.backend.replace_discovery_records_batch(&refs);
         }
         Ok(summary)
     }

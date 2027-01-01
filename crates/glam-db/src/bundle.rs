@@ -190,7 +190,11 @@ pub fn validate_staged_commit_refs<B: StorageBackend>(
         label,
         verified_specs,
     )?;
+    let mut seen_witnesses: HashSet<&ContentHash> = HashSet::new();
     for wh in &commit.witnesses {
+        if !seen_witnesses.insert(wh) {
+            continue;
+        }
         if let Some(&idx) = staged_by_hash.get(wh) {
             let k = staged_envelopes[idx].kind;
             if k != NodeKind::Witness {
@@ -208,7 +212,11 @@ pub fn validate_staged_commit_refs<B: StorageBackend>(
             )));
         }
     }
+    let mut seen_parents: HashSet<&ContentHash> = HashSet::new();
     for ph in &commit.parents {
+        if !seen_parents.insert(ph) {
+            continue;
+        }
         if let Some(&idx) = staged_by_hash.get(ph) {
             let k = staged_envelopes[idx].kind;
             if k != NodeKind::Commit {
@@ -494,8 +502,9 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
     }
 
     // Zero-parse transitive `NodeKind::Spec` closure verification with shared `verified_specs`
-    // memo across all commits and ref targets (`R5-S5-04`, `R16-HC-07`).
+    // and `verified_commits` memos across all commits and ref targets (`R5-S5-04`, `R16-HC-07`, `R19-S5-04`).
     let mut verified_specs: HashSet<ContentHash> = HashSet::new();
+    let mut verified_commits: HashSet<ContentHash> = HashSet::new();
 
     // Validate every staged `Commit`'s `root_spec` closure, `witnesses`/`parents` kinds, and
     // `delta` static parent closures in Phase 1 (`R5-S5-04`, `R17-S5-02`).
@@ -508,9 +517,13 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
             &ch.to_string(),
             &mut verified_specs,
         )?;
+        verified_commits.insert(ch.clone());
     }
 
     let mut check_commit_hash = |commit_hash: &ContentHash, label: &str| -> Result<(), DbError> {
+        if verified_commits.contains(commit_hash) {
+            return Ok(());
+        }
         if let Some(&idx) = staged_by_hash.get(commit_hash) {
             let k = staged_envelopes[idx].kind;
             if k != NodeKind::Commit {
@@ -529,6 +542,7 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                     &mut verified_specs,
                 )?;
             }
+            verified_commits.insert(commit_hash.clone());
             return Ok(());
         }
         let Some(existing) = backend.get_envelope(commit_hash)? else {
@@ -551,6 +565,7 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
             label,
             &mut verified_specs,
         )?;
+        verified_commits.insert(commit_hash.clone());
         Ok(())
     };
 
@@ -606,6 +621,91 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                 } else {
                     staged_ref_idx.insert(key, staged_ref_entries.len());
                     staged_ref_entries.push(entry);
+                }
+            }
+        }
+    }
+
+    // `R19-S5-03`: Under `ProofImportMode::VerifyEager`, verify all already-local
+    // `NodeKind::Witness` envelopes reachable from imported commits or `0x02` RefHints
+    // (and their locally-present ancestor commits), checking exact `(backend, witness_trace)`
+    // against `VerifiedLocally` certs at `CHECKER_VERSION` (parity with `http_client.rs`, `R18-HC-03`).
+    drop(check_commit_hash);
+    if matches!(mode, ProofImportMode::VerifyEager) && !verified_commits.is_empty() {
+        let locally_verified_certs: HashMap<glam_hash::GoalHash, (String, String)> = backend
+            .load_verified_proof_certs()?
+            .into_iter()
+            .filter(|c| {
+                c.status == VerificationStatus::VerifiedLocally && c.checker_ver == CHECKER_VERSION
+            })
+            .map(|c| (c.goal_hash, (c.backend, c.witness_trace)))
+            .collect();
+        let mut commit_queue: Vec<ContentHash> = verified_commits.iter().cloned().collect();
+        let mut seen_commits: HashSet<ContentHash> = verified_commits.clone();
+        let mut checked_local_witnesses: HashSet<ContentHash> = HashSet::new();
+        while let Some(ch) = commit_queue.pop() {
+            let commit_owned;
+            let commit_ref: &CommitNode = if let Some(sc) = staged_commits.get(&ch) {
+                sc
+            } else if let Some(existing) = backend.get_envelope(&ch)? {
+                if existing.kind != NodeKind::Commit {
+                    return Err(DbError::InvalidBundle(format!(
+                        "ancestor commit ref {ch} is {}, expected commit",
+                        existing.kind.name()
+                    )));
+                }
+                commit_owned = unpack_commit_envelope(&existing)?;
+                &commit_owned
+            } else {
+                continue;
+            };
+            for wh in &commit_ref.witnesses {
+                if staged_by_hash.contains_key(wh) || !checked_local_witnesses.insert(wh.clone()) {
+                    continue;
+                }
+                if let Some(local_env) = backend.get_envelope(wh)? {
+                    if local_env.kind != NodeKind::Witness {
+                        return Err(DbError::InvalidBundle(format!(
+                            "commit {ch} witness ref {wh} is {}, expected witness",
+                            local_env.kind.name()
+                        )));
+                    }
+                    let wit = unpack_witness_envelope(&local_env)?;
+                    let actual_goal = wit.vc.goal_hash();
+                    if actual_goal != wit.claimed_goal {
+                        return Err(DbError::ProofVerificationFailed {
+                            goal: wit.vc.name,
+                            reason: format!(
+                                "claimed goal {} != actual VC goal {}",
+                                wit.claimed_goal, actual_goal
+                            ),
+                        });
+                    }
+                    if locally_verified_certs
+                        .get(&actual_goal)
+                        .is_some_and(|(b, t)| *b == wit.backend && *t == wit.witness_trace)
+                    {
+                        continue;
+                    }
+                    let cert = verify_witness_envelope(
+                        &local_env,
+                        project_hint,
+                        &ProofImportMode::VerifyEager,
+                    )?;
+                    if let Some(&pos) = staged_cert_idx.get(&cert.goal_hash) {
+                        staged_certs[pos] = cert;
+                    } else {
+                        staged_cert_idx.insert(cert.goal_hash, staged_certs.len());
+                        staged_certs.push(cert);
+                    }
+                    proofs_verified_locally += 1;
+                }
+            }
+            for ph in &commit_ref.parents {
+                if seen_commits.insert(ph.clone())
+                    && (staged_commits.contains_key(ph) || backend.has_envelope(ph)?)
+                {
+                    commit_queue.push(ph.clone());
                 }
             }
         }

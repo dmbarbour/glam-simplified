@@ -323,21 +323,7 @@ fn compose_layers(db: &GlamDb, layers: Vec<ParsedLayer>) -> Result<ResolvedCliTa
                 for p in pending_parents.drain(..).rev() {
                     node.parents.push(ParentEdge::static_parent(p));
                 }
-                if let Some(rp) = delta.replace_parents {
-                    node.parents = rp;
-                } else {
-                    node.parents.extend(delta.add_parents);
-                    if !delta.remove_parents.is_empty() {
-                        node.parents.retain(|e| {
-                            !matches!(
-                                e,
-                                ParentEdge::Static { spec, .. }
-                                    if delta.remove_parents.contains(spec)
-                            )
-                        });
-                    }
-                }
-                node.clauses = delta.clauses;
+                apply_delta_parents(&mut node, delta);
                 let sh = store.insert(node);
                 pending_parents.push(sh);
             }
@@ -445,21 +431,7 @@ pub fn resolve_user_config_readonly(
                 for p in pending_parents.drain(..).rev() {
                     node.parents.push(ParentEdge::static_parent(p));
                 }
-                if let Some(rp) = delta.replace_parents {
-                    node.parents = rp;
-                } else {
-                    node.parents.extend(delta.add_parents);
-                    if !delta.remove_parents.is_empty() {
-                        node.parents.retain(|e| {
-                            !matches!(
-                                e,
-                                ParentEdge::Static { spec, .. }
-                                    if delta.remove_parents.contains(spec)
-                            )
-                        });
-                    }
-                }
-                node.clauses = delta.clauses;
+                apply_delta_parents(&mut node, delta);
                 hydrate_node_static_parents(db, &node, &mut store)?;
                 let sh = store.insert(node);
                 pending_parents.push(sh);
@@ -477,6 +449,24 @@ pub fn resolve_user_config_readonly(
     };
     let obj = glam_obj::resolve_object(&mut store, root_sh).map_err(|e| e.to_string())?;
     Ok(Some(obj))
+}
+
+/// Apply `replace_parents`, then `remove_parents`, then `add_parents` onto `node`
+/// (matching `glam_db::vcs::apply_delta_to_spec`, `R19-S5-05`).
+fn apply_delta_parents(node: &mut SpecNode, delta: SpecDelta) {
+    if let Some(rp) = delta.replace_parents {
+        node.parents = rp;
+    }
+    if !delta.remove_parents.is_empty() {
+        node.parents.retain(|e| {
+            !matches!(
+                e,
+                ParentEdge::Static { spec, .. } if delta.remove_parents.contains(spec)
+            )
+        });
+    }
+    node.parents.extend(delta.add_parents);
+    node.clauses = delta.clauses;
 }
 
 fn hydrate_node_static_parents(
@@ -528,4 +518,53 @@ pub fn resolve_user_config(
         format!("{}/{}", target.project_label, target.ref_label)
     };
     Ok(Some((label, obj)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam_hash::{ContentHash, Digest, SpecHash};
+    use glam_obj::{EdgeMap, PathMap};
+
+    #[test]
+    fn audit_r19_s5_05_apply_delta_parents_order() {
+        let p1 = SpecHash::from_content_hash(ContentHash::blake3(Digest::from_bytes([1; 32])));
+        let p2 = SpecHash::from_content_hash(ContentHash::blake3(Digest::from_bytes([2; 32])));
+        let fw = EdgeMap::unified(PathMap::identity().forbid_prefix(["secret"]));
+
+        // 1. `remove_parents` BEFORE `add_parents` (re-adding `p1` with firewall edge map keeps it!)
+        let mut node1 = SpecNode::new().with_parent(ParentEdge::static_parent(p1.clone()));
+        apply_delta_parents(
+            &mut node1,
+            SpecDelta {
+                remove_parents: vec![p1.clone()],
+                add_parents: vec![ParentEdge::Static {
+                    spec: p1.clone(),
+                    edge_map: fw,
+                }],
+                ..SpecDelta::default()
+            },
+        );
+        assert_eq!(
+            node1.parents.len(),
+            1,
+            "R19-S5-05a: remove-parent + add-parent of same spec must keep newly added guarded edge"
+        );
+
+        // 2. `replace_parents` BEFORE `add_parents` (does not drop `add_parents`!)
+        let mut node2 = SpecNode::new();
+        apply_delta_parents(
+            &mut node2,
+            SpecDelta {
+                replace_parents: Some(vec![ParentEdge::static_parent(p1)]),
+                add_parents: vec![ParentEdge::static_parent(p2)],
+                ..SpecDelta::default()
+            },
+        );
+        assert_eq!(
+            node2.parents.len(),
+            2,
+            "R19-S5-05b: replace-parents + add-parent must keep both P1 and P2"
+        );
+    }
 }

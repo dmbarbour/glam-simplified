@@ -7078,4 +7078,399 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r19_s5_delta_refs_multicommit_land_bundle_local_wit_and_dos() {
+        use crate::bundle::{ProofImportMode, encode_bundle};
+        use crate::codec::{WitnessPayload, pack_commit_envelope, pack_witness_envelope};
+        use glam_hash::{ContentHash, Digest, HashAlg, SpecHash};
+        use glam_obj::{
+            ParentEdge, SlotPath, SpecDelta, SpecNode, SpecStore, pack_spec_envelope,
+            parse_tx_sexpr,
+        };
+        use glam_verify::{Pred, SymExpr, VerificationCondition};
+
+        let home = temp_home("r19_s5");
+        let db = GlamDb::open(&home).unwrap();
+
+        // ------------------------------------------------------------------
+        // 1. R19-S5-01: `commit_delta_on_ref_expect_base` MUST validate
+        //    `delta` static SpecHash refs (including `remove_parents` /
+        //    cancelled `replace_parents`) and `put_spec_tree` MUST reject
+        //    missing child SpecHashes!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r19_s5_01", None).unwrap();
+            let base_c = db
+                .commit_delta_on_ref(
+                    "r19_s5_01",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce x : :U64 = 1))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "base",
+                )
+                .unwrap();
+
+            // Case A: missing SpecHash in `remove_parents` must be rejected at commit time!
+            let missing_sh =
+                SpecHash::from_content_hash(ContentHash::blake3(Digest::from_bytes([0xCD; 32])));
+            let res_missing = db.commit_delta_on_ref(
+                "r19_s5_01",
+                "head",
+                SpecDelta {
+                    remove_parents: vec![missing_sh.clone()],
+                    ..SpecDelta::default()
+                },
+                "t",
+                "bad missing remove_parent",
+            );
+            assert!(
+                res_missing.is_err(),
+                "R19-S5-01a: commit with missing SpecHash in remove_parents MUST fail, got {res_missing:?}"
+            );
+
+            // Case B: existing Commit hash (non-Spec kind) in `remove_parents` must be rejected!
+            let res_non_spec = db.commit_delta_on_ref(
+                "r19_s5_01",
+                "head",
+                SpecDelta {
+                    remove_parents: vec![SpecHash::from_content_hash(base_c.clone())],
+                    ..SpecDelta::default()
+                },
+                "t",
+                "bad commit-kind remove_parent",
+            );
+            assert!(
+                res_non_spec.is_err(),
+                "R19-S5-01b: commit with Commit-kind hash in remove_parents MUST fail, got {res_non_spec:?}"
+            );
+
+            // Case C: `put_spec_tree` with a child SpecHash absent from both store and backend!
+            let mut store = SpecStore::new();
+            let bad_root =
+                store.insert(SpecNode::new().with_parent(ParentEdge::static_parent(missing_sh)));
+            let res_put = db.put_spec_tree(&store, bad_root);
+            assert!(
+                res_put.is_err(),
+                "R19-S5-01c: put_spec_tree with missing child SpecHash MUST fail, got {res_put:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 2. R19-S5-02: Multi-commit `land_draft` (`wip/feat -> wip/staging -> head`)
+        //    MUST preserve 1-to-1 `CommitNode <-> SpecDelta <-> SpecNode` chain!
+        // ------------------------------------------------------------------
+        {
+            // Variant A: 2-commit draft (`Introduce y` + `Override y`) landed via Tier 1
+            // onto `wip/staging`, then Fast-Forwarded onto `head`!
+            db.create_project("r19_s5_02a", None).unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02a",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce x : :U64 = 1))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "base",
+            )
+            .unwrap();
+            db.open_draft("r19_s5_02a", "staging", "head").unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02a",
+                "wip/staging",
+                parse_tx_sexpr("(:tx (:introduce s : :U64 = 100))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "staging s",
+            )
+            .unwrap();
+            db.open_draft("r19_s5_02a", "feat", "head").unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02a",
+                "wip/feat",
+                parse_tx_sexpr("(:tx (:introduce y : :U64 = 10))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "feat y1",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02a",
+                "wip/feat",
+                parse_tx_sexpr("(:tx (:override y = 20))").unwrap().delta,
+                "t",
+                "feat y2",
+            )
+            .unwrap();
+            let land1 = db
+                .land_draft(
+                    "r19_s5_02a",
+                    "wip/feat",
+                    "wip/staging",
+                    LandPolicy::AutoRebase,
+                )
+                .expect("R19-S5-02a1: landing wip/feat -> wip/staging");
+            assert!(
+                matches!(land1, LandOutcome::Tier1Commuted { .. }),
+                "expected Tier1Commuted, got {land1:?}"
+            );
+            let land2 = db
+                .land_draft("r19_s5_02a", "wip/staging", "head", LandPolicy::AutoRebase)
+                .expect("R19-S5-02a2: subsequent Fast-Forward wip/staging -> head MUST NOT fail as tampered CommitNode");
+            assert!(
+                matches!(land2, LandOutcome::FastForward { .. }),
+                "expected FastForward, got {land2:?}"
+            );
+
+            // Variant B: Tier-2 multi-commit draft (`Introduce z = y` + cooperative `Override z = _z + 5`)
+            // landed onto `wip/staging` (which mutated `y: 10 -> 20`, triggering Tier-2!), then
+            // Fast-Forwarded onto `head`!
+            db.create_project("r19_s5_02b", None).unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02b",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce y : :U64 = 10))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "base y",
+            )
+            .unwrap();
+            db.open_draft("r19_s5_02b", "staging", "head").unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02b",
+                "wip/staging",
+                parse_tx_sexpr("(:tx (:override y = 20))").unwrap().delta,
+                "t",
+                "staging y=20",
+            )
+            .unwrap();
+            db.open_draft("r19_s5_02b", "feat", "head").unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02b",
+                "wip/feat",
+                parse_tx_sexpr("(:tx (:introduce z : :U64 = y))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "feat z=y",
+            )
+            .unwrap();
+            db.commit_delta_on_ref(
+                "r19_s5_02b",
+                "wip/feat",
+                parse_tx_sexpr("(:tx (:override z = (:u64.add.wrap _z 5)))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "feat z=_z+5",
+            )
+            .unwrap();
+            let land_b1 = db
+                .land_draft(
+                    "r19_s5_02b",
+                    "wip/feat",
+                    "wip/staging",
+                    LandPolicy::AutoRebase,
+                )
+                .expect("R19-S5-02b1: Tier-2 landing multi-commit wip/feat -> wip/staging");
+            assert!(
+                matches!(land_b1, LandOutcome::Tier2Reverified { .. }),
+                "expected Tier2Reverified, got {land_b1:?}"
+            );
+            let land_b2 = db
+                .land_draft("r19_s5_02b", "wip/staging", "head", LandPolicy::AutoRebase)
+                .expect(
+                    "R19-S5-02b2: subsequent Fast-Forward wip/staging -> head MUST NOT fail as tampered CommitNode",
+                );
+            assert!(
+                matches!(land_b2, LandOutcome::FastForward { .. }),
+                "expected FastForward, got {land_b2:?}"
+            );
+            let head_c = db
+                .get_ref("r19_s5_02b", "head")
+                .unwrap()
+                .unwrap()
+                .commit_hash;
+            let resolved = db.resolve_commit(&head_c).unwrap();
+            let z_val = glam_eval::ObjectEvaluator::new(resolved, glam_eval::EvalConfig::default())
+                .eval_slot(&SlotPath::single("z"))
+                .unwrap();
+            assert_eq!(
+                z_val,
+                glam_eval::Value::Int(glam_kernel::IntKind::U64, 25),
+                "R19-S5-02b: slot `z` must evaluate to 20 + 5 = 25"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 3. R19-S5-03: `bundle.rs` `VerifyEager` import MUST verify already-
+        //    local `NodeKind::Witness` envelopes referenced by imported
+        //    commits or `0x02` RefHints!
+        // ------------------------------------------------------------------
+        {
+            let home_w = temp_home("r19_s5_03");
+            let db_w = GlamDb::open(&home_w).unwrap();
+            let empty_spec_env = pack_spec_envelope(&SpecNode::new(), HashAlg::Blake3_256);
+            let empty_spec_h = empty_spec_env.content_hash();
+
+            // False VC (`1 == 2`) with forged witness trace imported under `--lazy-proofs`
+            let false_vc = VerificationCondition::new(
+                "forged_r19_s5_03",
+                vec![],
+                Pred::Eq(SymExpr::Const(1), SymExpr::Const(2)),
+            );
+            let forged_wit_env = pack_witness_envelope(
+                &WitnessPayload {
+                    claimed_goal: false_vc.goal_hash(),
+                    vc: false_vc,
+                    backend: "sat-lrat-cadical".into(),
+                    witness_trace: "lrat-v1:\n999 0 0\n".into(),
+                },
+                HashAlg::Blake3_256,
+            );
+            let forged_wit_h = forged_wit_env.content_hash();
+            let commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: empty_spec_h.clone(),
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![forged_wit_h],
+                    change_id: None,
+                    author: "attacker".into(),
+                    message: "lazy forged".into(),
+                    timestamp_s: 1,
+                },
+                HashAlg::Blake3_256,
+            );
+            let commit_h = commit_env.content_hash();
+
+            // Step 1: Lazy-import `forged_wit_env` + `empty_spec_env` (no commit yet)
+            let lazy_b = encode_bundle(&[empty_spec_env.clone(), forged_wit_env], &[]);
+            db_w.import_bundle(&lazy_b, None, &ProofImportMode::Lazy)
+                .expect("lazy seed forged witness");
+
+            // Step 2: Eager-import bundle containing ONLY `[commit_env]` + RefHint (omitting witness!)
+            let eager_b1 = encode_bundle(
+                std::slice::from_ref(&commit_env),
+                &[("r19_bad".into(), "head".into(), commit_h.clone())],
+            );
+            let res_b1 = db_w.import_bundle(&eager_b1, None, &ProofImportMode::VerifyEager);
+            assert!(
+                res_b1.is_err(),
+                "R19-S5-03a: VerifyEager bundle import MUST reject commit referencing forged local witness, got {res_b1:?}"
+            );
+
+            // Step 3: Lazy-import `commit_env` too, then Eager-import 0-envelope RefHint-only bundle!
+            let lazy_c = encode_bundle(&[commit_env], &[]);
+            db_w.import_bundle(&lazy_c, None, &ProofImportMode::Lazy)
+                .expect("lazy seed commit");
+            let eager_b2 = encode_bundle(&[], &[("r19_bad2".into(), "head".into(), commit_h)]);
+            let res_b2 = db_w.import_bundle(&eager_b2, None, &ProofImportMode::VerifyEager);
+            assert!(
+                res_b2.is_err(),
+                "R19-S5-03b: VerifyEager RefHint-only bundle MUST reject local commit with forged witness, got {res_b2:?}"
+            );
+
+            // Step 4: Positive control — valid local lazy witness IS upgraded to VerifiedLocally!
+            let valid_vc = VerificationCondition::new(
+                "valid_r19_s5_03",
+                vec![],
+                Pred::Eq(SymExpr::Const(7), SymExpr::Const(7)),
+            );
+            let valid_goal = valid_vc.goal_hash();
+            let valid_wit_env = pack_witness_envelope(
+                &WitnessPayload {
+                    claimed_goal: valid_goal,
+                    vc: valid_vc,
+                    backend: "built-in-symbolic".into(),
+                    witness_trace: "built-in-symbolic:valid".into(),
+                },
+                HashAlg::Blake3_256,
+            );
+            let valid_wit_h = valid_wit_env.content_hash();
+            let good_commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: empty_spec_h,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![valid_wit_h],
+                    change_id: None,
+                    author: "alice".into(),
+                    message: "lazy valid".into(),
+                    timestamp_s: 2,
+                },
+                HashAlg::Blake3_256,
+            );
+            let good_commit_h = good_commit_env.content_hash();
+            let lazy_good = encode_bundle(&[valid_wit_env, good_commit_env], &[]);
+            db_w.import_bundle(&lazy_good, None, &ProofImportMode::Lazy)
+                .expect("lazy seed valid witness");
+            let eager_good =
+                encode_bundle(&[], &[("r19_good".into(), "head".into(), good_commit_h)]);
+            let sum_good = db_w
+                .import_bundle(&eager_good, None, &ProofImportMode::VerifyEager)
+                .expect("R19-S5-03c: VerifyEager RefHint-only bundle with valid local witness must succeed");
+            assert_eq!(
+                sum_good.proofs_verified_locally, 1,
+                "R19-S5-03c: valid local UnverifiedCandidate witness must be upgraded"
+            );
+            let cert = db_w.backend().get_proof_cert(valid_goal).unwrap().unwrap();
+            assert_eq!(cert.status, VerificationStatus::VerifiedLocally);
+            let _ = std::fs::remove_dir_all(&home_w);
+        }
+
+        // ------------------------------------------------------------------
+        // 4. R19-S5-04: Bundle with 20,000 duplicate `parents` + 2,000
+        //    `RefHint`s pointing to the same commit MUST NOT trigger
+        //    `O(R * |parents|)` SQLite query amplification!
+        // ------------------------------------------------------------------
+        {
+            let home_dos = temp_home("r19_s5_04");
+            let db_dos = GlamDb::open(&home_dos).unwrap();
+            let empty_spec_env = pack_spec_envelope(&SpecNode::new(), HashAlg::Blake3_256);
+            let empty_spec_h = empty_spec_env.content_hash();
+            let absent_parent = ContentHash::blake3(Digest::from_bytes([0xAB; 32]));
+            let wide_commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![absent_parent; 20_000],
+                    root_spec: empty_spec_h,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "dos".into(),
+                    message: "dup parents".into(),
+                    timestamp_s: 1,
+                },
+                HashAlg::Blake3_256,
+            );
+            let wide_commit_h = wide_commit_env.content_hash();
+            let hints: Vec<(String, String, ContentHash)> = (0..2_000)
+                .map(|i| ("r19_dos".into(), format!("r{i}"), wide_commit_h.clone()))
+                .collect();
+            let bundle = encode_bundle(&[empty_spec_env, wide_commit_env], &hints);
+            let t0 = std::time::Instant::now();
+            db_dos
+                .import_bundle(&bundle, None, &ProofImportMode::VerifyEager)
+                .expect("R19-S5-04: deduplicated wide-parent + many-hint bundle must succeed");
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R19-S5-04: bundle import with 20k dup parents x 2k ref hints must be O(1) per unique hash (took {:?})",
+                t0.elapsed()
+            );
+            let _ = std::fs::remove_dir_all(&home_dos);
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
