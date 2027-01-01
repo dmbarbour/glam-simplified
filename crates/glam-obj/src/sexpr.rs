@@ -610,7 +610,7 @@ fn count_obj_nodes_capped(root: &ObjTerm, cap: usize) -> usize {
     let mut stack: Vec<&ObjTerm> = vec![root];
     let mut count = 0usize;
     while let Some(cur) = stack.pop() {
-        count += 1;
+        count = count.saturating_add(cur.node_weight());
         if count >= cap {
             return cap;
         }
@@ -766,8 +766,14 @@ impl ElabCtx {
         self.elab_depth += 1;
         self.ast_depth += 1;
         let res = match s {
-            Sexpr::Str(v) => Ok(ObjTerm::StrVal(v.clone())),
-            Sexpr::Bytes(b) => Ok(ObjTerm::BytesVal(b.clone())),
+            Sexpr::Str(v) => {
+                self.charge_nodes(v.len() / 64)?;
+                Ok(ObjTerm::StrVal(v.clone()))
+            }
+            Sexpr::Bytes(b) => {
+                self.charge_nodes(b.len() / 64)?;
+                Ok(ObjTerm::BytesVal(b.clone()))
+            }
             Sexpr::Atom(a) => self.elab_atom(a),
             Sexpr::List(items) => self.elab_list(items),
         };

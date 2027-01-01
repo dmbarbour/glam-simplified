@@ -10906,4 +10906,309 @@ mod tests {
             assert_eq!(rep.resolved.slots.len(), n + 1);
         }
     }
+
+    #[test]
+    fn audit_r17_s2_root_anchored_hash_cache_seq_guards_history_stage2() {
+        let rt_env = Env::new();
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            })
+        };
+
+        // ------------------------------------------------------------------
+        // 1. R17-S2-01 (CRITICAL): Phase-2 synthesized `local_spec`s carrying
+        //    distinct `RootAnchored` `SlotRef` or `SchemaRef` targets must NEVER
+        //    collide on `SpecHash` in `SpecStore`!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce X : :U64 = 11)
+                  (:introduce Y : :U64 = 22)
+                  (:data DX () (Mk ($ :U64)))
+                  (:data DY () (Mk ($ :U64)))
+                  (:extend A
+                    (:introduce v : :U64 = (:u64.sub.wrap ^X ^Y))
+                    (:introduce d : (:sigma ($a : ^DX) ^DY) = (:pair (:ctor ^DX.Mk 1) (:ctor ^DY.Mk 2) : (:sigma ($a : ^DX) ^DY))))
+                  (:extend B
+                    (:introduce v : :U64 = (:u64.sub.wrap ^Y ^X))
+                    (:introduce d : (:sigma ($a : ^DY) ^DX) = (:pair (:ctor ^DY.Mk 1) (:ctor ^DX.Mk 2) : (:sigma ($a : ^DY) ^DX))))
+                  (:extend C (:add-parent ^A))
+                  (:extend D (:add-parent ^B)))"#,
+            );
+            let rep = check_object(&mut store, &mut cache, &rt_env, sh)
+                .expect("R17-S2-01: distinct RootAnchored local_specs must not collide");
+            let cv = rep.resolved.slots[&SlotPath::from_dotted("C.v")]
+                .top_term()
+                .unwrap();
+            let dv = rep.resolved.slots[&SlotPath::from_dotted("D.v")]
+                .top_term()
+                .unwrap();
+            assert_ne!(
+                cv, dv,
+                "R17-S2-01a: C.v (X - Y) and D.v (Y - X) must not collide on RootAnchored SlotRef!"
+            );
+            let ResolvedSlot::Term { contract: cd, .. } =
+                &rep.resolved.slots[&SlotPath::from_dotted("C.d")]
+            else {
+                panic!("expected Term slot C.d");
+            };
+            let ResolvedSlot::Term { contract: dd, .. } =
+                &rep.resolved.slots[&SlotPath::from_dotted("D.d")]
+            else {
+                panic!("expected Term slot D.d");
+            };
+            assert_ne!(
+                cd, dd,
+                "R17-S2-01b: C.d (DX * DY) and D.d (DY * DX) must not collide on RootAnchored SchemaRef!"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 2. R17-S2-02 (HIGH): `CheckCache` `data_digest` must hash nominal
+        //    constructor field `Usage` tags so changing an `:abstract` type's
+        //    sort from `:Type 0` to `(:Type 0 :linear)` invalidates cached
+        //    consumers of an already-`:linear` `:struct` containing that field!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let v1 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract T : (:Type 0))
+                  (:struct :linear Box (x : :U64) (t : ^T))
+                  (:introduce use_box : (:pi ((!b : Box)) :U64) =
+                    (:lam ((!b : Box))
+                      (:match !b Box :U64
+                        (:arm Mk ($t $x) $x)))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, v1)
+                .expect("R17-S2-02: v1 (T : Type 0) must check and populate CheckCache");
+
+            let v2 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract T : (:Type 0 :linear))
+                  (:struct :linear Box (x : :U64) (t : ^T))
+                  (:introduce use_box : (:pi ((!b : Box)) :U64) =
+                    (:lam ((!b : Box))
+                      (:match !b Box :U64
+                        (:arm Mk ($t $x) $x)))))"#,
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &rt_env, v2).is_err(),
+                "R17-S2-02: v2 (T : Type 0 :linear) must NOT get a stale cache hit on use_box!"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 3. R17-S2-03 (HIGH): `:seq` AST node cap must charge `node_weight()`
+        //    for large `StrVal`/`BytesVal` payloads (not `1` per literal!).
+        // ------------------------------------------------------------------
+        {
+            let big = "a".repeat(65_536); // weight = 1025
+            let inner = format!(
+                "(:seq (!c : :Str) \"{big}\" \"{big}\" \"{big}\" \"{big}\" \"{big}\" \"{big}\" \"{big}\" \"{big}\" \"{big}\" \"{big}\")"
+            );
+            // 10 outer steps, each duplicating a 10-element `:seq` type carrying 10x 64 KiB strings
+            // => > 500_000 weighted nodes while raw AST node count is tiny (~200).
+            let mut outer_args = String::new();
+            for _ in 0..55 {
+                outer_args.push_str(" 0");
+            }
+            let src = format!("(:tx (:introduce bomb : :U64 = (:seq (!d : {inner}){outer_args})))");
+            assert!(
+                parse_tx_sexpr(&src).is_err(),
+                "R17-S2-03: weighted :seq string duplication bomb must fail parse_tx_sexpr budget"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 4. R17-S2-04 (HIGH): `extra_guarded_contracts` must be compared
+        //    against lowered `pt.contract` in Phase 5 (catching virtualized
+        //    `BundleGuard` contract divergence!), and cleared on `Remove` /
+        //    post-`Remove` `Default(Some)`.
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let p_abs = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract f : (:Eq :U64 (use_t (:bundle T Inst)) (use_t (:bundle T Inst)))))"#,
+            );
+            let em_fake = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity()
+                    .with_prefix_rule(["Inst"], Some(["Real"]))
+                    .with_prefix_rule(["Inst", "m"], Some(["Fake", "m"])),
+            );
+            let base_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend T (:abstract m : :U64))
+                  (:extend Real (:introduce m : :U64 = 0))
+                  (:extend Fake (:introduce m : :U64 = 1))
+                  (:introduce use_t : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) $t.m))
+                  (:introduce f : (:Eq :U64 (use_t (:bundle T Real)) (use_t (:bundle T Real))) =
+                    (:refl :U64 (use_t (:bundle T Real)))))"#,
+            )
+            .unwrap();
+            let host_mismatch = store.insert(SpecNode {
+                parents: vec![ParentEdge::Static {
+                    spec: p_abs.clone(),
+                    edge_map: em_fake.clone(),
+                }],
+                clauses: base_tx.delta.clauses,
+            });
+            assert!(
+                matches!(
+                    resolve_object(&mut store, host_mismatch),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R17-S2-04a: virtualized BundleGuard contract divergence must raise OverrideContractMismatch"
+            );
+
+            // Remove + re-Default(Some) must clear pre-Remove `extra_guarded_contracts`!
+            let mid_remove = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::Static {
+                        spec: p_abs,
+                        edge_map: em_fake,
+                    })
+                    .with_clause(SlotClause::new(SlotPath::single("f"), ClauseKind::Remove)),
+            );
+            let redef_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend T (:abstract m : :U64))
+                  (:extend Real (:introduce m : :U64 = 0))
+                  (:extend Fake (:introduce m : :U64 = 1))
+                  (:introduce use_t : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) $t.m))
+                  (:default f : (:Eq :U64 (use_t (:bundle T Real)) (use_t (:bundle T Real))) =
+                    (:refl :U64 (use_t (:bundle T Real)))))"#,
+            )
+            .unwrap();
+            let host_ok = store.insert(SpecNode {
+                parents: vec![ParentEdge::static_parent(mid_remove)],
+                clauses: redef_tx.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &rt_env, host_ok)
+                .expect("R17-S2-04b: Remove + post-Remove Default(Some) must clear stale extra_guarded_contracts");
+        }
+
+        // ------------------------------------------------------------------
+        // 5. R17-S2-05 (MEDIUM): Contract-less cooperative `Override` in a
+        //    diamond must pair `causal_c` with its OWN `BundleGuard`s (not
+        //    ambient `contract_bundle_guards` from an incomparable sibling!).
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let p_base_raw = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce f : (:Eq :U64 (use_t (:bundle T Inst)) (use_t (:bundle T Inst))) =
+                    (:refl :U64 (use_t (:bundle T Inst)))))"#,
+            );
+            let em_base = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity()
+                    .with_prefix_rule(["Inst"], Some(["Real"]))
+                    .with_prefix_rule(["Inst", "m"], Some(["Real", "m"])),
+            );
+            let base_node = store.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                spec: p_base_raw,
+                edge_map: em_base,
+            }));
+            // Left inherits Base directly and cooperatively overrides `f` with a re-stated
+            // unguarded contract (`contract_bundle_guards = []`) that lowers identically to `Real.m`.
+            let left_clause = parse_tx_sexpr(
+                r#"(:tx
+                  (:override f : (:Eq :U64 (use_t (:bundle T Real)) (use_t (:bundle T Real))) = _f))"#,
+            )
+            .unwrap()
+            .delta
+            .clauses
+            .pop()
+            .unwrap();
+            let left_node = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base_node.clone()))
+                    .with_clause(left_clause),
+            );
+            // Right inherits Base (NOT Left!) and cooperatively overrides `f` WITHOUT re-stating contract!
+            let right_node = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(base_node))
+                    .with_clause(
+                        parse_tx_sexpr("(:tx (:override f = _f))")
+                            .unwrap()
+                            .delta
+                            .clauses
+                            .pop()
+                            .unwrap(),
+                    ),
+            );
+            let diamond_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend T (:abstract m : :U64))
+                  (:extend Real (:introduce m : :U64 = 1))
+                  (:extend Fake (:introduce m : :U64 = 0))
+                  (:introduce use_t : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) $t.m)))"#,
+            )
+            .unwrap();
+            let join = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(right_node),
+                    ParentEdge::static_parent(left_node),
+                ],
+                clauses: diamond_tx.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &rt_env, join).expect(
+                "R17-S2-05: contract-less cooperative Override must inherit causal_c's own BundleGuards",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 6. R17-S2-06 (MEDIUM): Stage-2 schema fixpoint must handle
+        //    multi-hop alias chains, non-alias slot-contract schema deps,
+        //    and stale early-alias invalidation cleanly!
+        // ------------------------------------------------------------------
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Big () (MkBig ($ (:Type 0))))
+                  (:data A_Data () (MkA ($ (:Record (f ^Al1)))))
+                  (:introduce Al1 : (:Type 1) = Al2)
+                  (:introduce Al2 : (:Type 1) = Z_Struct)
+                  (:struct :opaque Z_Struct (b : (:Record (x ^Big))))
+                  (:introduce Al_Big : (:Type 1) = (:Record (z Z_Lvl)))
+                  (:struct :opaque A_Early (r : (:Record (x ^Al_Big))))
+                  (:struct :opaque Z_Lvl (t : (:Record (k ^Big))))
+                  (:abstract z_val : Z_Box)
+                  (:introduce id_z : (:pi ((~T : (:Type 1)) ($x : ~T)) (:Type 1)) =
+                    (:lam ((~T : (:Type 1)) ($x : ~T)) (:sigma (~y : ~T) :U64)))
+                  (:data A_Dep () (MkAD ($ (:Record (e (:auto ^id_z ^z_val))))))
+                  (:struct :opaque Z_Box (b : (:Record (x ^Big))))
+                  (:introduce check_a_data : (:Type 1) = A_Data)
+                  (:introduce check_a_early : (:Type 1) = A_Early)
+                  (:introduce check_a_dep : (:Type 1) = A_Dep))"#,
+            );
+            let rep = check_object(&mut store, &mut cache, &rt_env, sh)
+                .expect("R17-S2-06: multi-hop alias, early-alias invalidation, and slot-contract schema deps must converge");
+            assert_eq!(rep.resolved.slots.len(), 15);
+        }
+    }
 }

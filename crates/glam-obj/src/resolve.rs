@@ -1086,7 +1086,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             lowered_nodes: &mut nodes,
             object_lowered_nodes: &mut total_object_lowered_nodes,
         };
-        lowered_obj_abstracts.insert(p.clone(), lower_obj_term(&ct, &mut ctx)?);
+        let lowered_ct = lower_obj_term(&ct, &mut ctx)?;
         if let Some(extras) = abstract_extra_guarded_contracts.get(&p) {
             for (ect, eguards) in extras {
                 let mut e_bdeps = Vec::new();
@@ -1104,9 +1104,17 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     lowered_nodes: &mut e_nodes,
                     object_lowered_nodes: &mut total_object_lowered_nodes,
                 };
-                let _ = lower_obj_term(ect, &mut ectx)?;
+                let lowered_ect = lower_obj_term(ect, &mut ectx)?;
+                if lowered_ect != lowered_ct {
+                    return Err(ObjError::OverrideContractMismatch {
+                        path: p.clone(),
+                        expected: Box::new(lowered_ect),
+                        found: Box::new(lowered_ct),
+                    });
+                }
             }
         }
+        lowered_obj_abstracts.insert(p.clone(), lowered_ct);
         if !bdeps.is_empty() || !deps.is_empty() {
             let entry = schema_ref_deps.entry(p.clone()).or_default();
             for d in bdeps {
@@ -1160,7 +1168,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             lowered_nodes: &mut nodes,
             object_lowered_nodes: &mut total_object_lowered_nodes,
         };
-        lowered_contracts.insert(p.clone(), lower_obj_term(&pt.contract, &mut ctx)?);
+        let lowered_ct = lower_obj_term(&pt.contract, &mut ctx)?;
         for (ect, eguards) in &pt.extra_guarded_contracts {
             let mut e_bdeps = Vec::new();
             let mut e_nodes = 0usize;
@@ -1177,8 +1185,16 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 lowered_nodes: &mut e_nodes,
                 object_lowered_nodes: &mut total_object_lowered_nodes,
             };
-            let _ = lower_obj_term(ect, &mut ectx)?;
+            let lowered_ect = lower_obj_term(ect, &mut ectx)?;
+            if lowered_ect != lowered_ct {
+                return Err(ObjError::OverrideContractMismatch {
+                    path: p.clone(),
+                    expected: Box::new(lowered_ect),
+                    found: Box::new(lowered_ct),
+                });
+            }
         }
+        lowered_contracts.insert(p.clone(), lowered_ct);
         if !bdeps.is_empty() {
             let entry = schema_ref_deps.entry(p.clone()).or_default();
             for d in bdeps {
@@ -1221,6 +1237,13 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                     object_lowered_nodes: &mut total_object_lowered_nodes,
                 };
                 layer.contract = lower_obj_term(&layer.contract, &mut ct_ctx)?;
+                if layer.contract != pt.contract {
+                    return Err(ObjError::OverrideContractMismatch {
+                        path: p.clone(),
+                        expected: Box::new(pt.contract.clone()),
+                        found: Box::new(layer.contract.clone()),
+                    });
+                }
             }
             let mut ctx = LowerCtx {
                 caller: &p,
@@ -3492,17 +3515,13 @@ fn resolve_sub_prefix_inheritance(
                 parents: rel_edges,
                 clauses: local_clauses,
             };
-            // `Bundle.guard_id` is an internal Phase 1–2 runtime field omitted from wire envelopes
-            // (`SpecNode::spec_hash`), so two synthesized `local_spec`s with identical clauses but
-            // distinct `BundleGuard`s (e.g. `A0` vs `A1` in `R10-S2-01`) would otherwise collide in
-            // `SpecStore` and drop one prefix's `guard_id`. Mix `pending_local_guards` into the
-            // transient synthetic `SpecHash` whenever guards are present!
-            let p_sh = if pending_local_guards.is_empty() {
-                store.insert(local_spec)
-            } else {
-                let base_sh = local_spec.spec_hash();
-                let mut gh = CanonicalHasher::new(b"glam-obj/local-spec-guarded/v1");
-                gh.write_spec_hash(&base_sh);
+            // Always hash transient synthesized `local_spec` via `SpecNode::encode` +
+            // `pending_local_guards` (`R10-S2-01`, `R17-S2-01`) so internal-only Phase-2 fields
+            // (`RootAnchored` `SlotRef`/`SchemaRef` paths, per-occurrence `guard_id`/`trait_guard_id`,
+            // and `BundleGuard`s) NEVER collide in `SpecStore` or with wire `CasEnvelope` hashes!
+            let p_sh = {
+                let mut gh = CanonicalHasher::new(b"glam-obj/local-spec/v1");
+                local_spec.encode(&mut gh);
                 gh.write_usize(pending_local_guards.len());
                 for (cl_idx, bgs) in &pending_local_guards {
                     gh.write_usize(*cl_idx).write_usize(bgs.len());
@@ -4586,10 +4605,13 @@ fn supersedes_branch(
             ))
 }
 
+type CausalContract = (ObjTerm, Vec<BundleGuard>);
+type HistoryEntry = (usize, BranchAction, Option<CausalContract>, bool);
+
 /// Return indices in `history` of maximal causal ancestors of `cl` (clauses strictly preceding
 /// `cl` in causal order that are not superseded by any later causal ancestor of `cl`, `R7-S2-07`).
 fn maximal_causal_ancestors(
-    history: &[(usize, BranchAction, Option<ObjTerm>, bool)],
+    history: &[HistoryEntry],
     clauses: &[FlatClause],
     cl: &FlatClause,
     ancestors: &AncestorMap,
@@ -4626,7 +4648,7 @@ type ActiveBranch = (MappedSpec, BranchAction, Option<ObjTerm>, (usize, usize));
 fn has_unshared_destructive(
     branch_src: &MappedSpec,
     other_src: &MappedSpec,
-    history: &[(usize, BranchAction, Option<ObjTerm>, bool)],
+    history: &[HistoryEntry],
     clauses: &[FlatClause],
     ancestors: &AncestorMap,
 ) -> bool {
@@ -4643,7 +4665,7 @@ fn has_unshared_destructive(
 /// `Exclusive`/`Removed` reset!).
 fn find_active_conflict(
     active_branches: &[ActiveBranch],
-    history: &[(usize, BranchAction, Option<ObjTerm>, bool)],
+    history: &[HistoryEntry],
     clauses: &[FlatClause],
     ancestors: &AncestorMap,
 ) -> Option<(SpecHash, SpecHash)> {
@@ -4694,7 +4716,7 @@ fn find_active_contract_mismatch(
 /// incomparable conflicting branches (`R11-S2-03`, `R12-S2-02b`).
 fn find_max_ancs_conflict(
     max_ancs: &[usize],
-    history: &[(usize, BranchAction, Option<ObjTerm>, bool)],
+    history: &[HistoryEntry],
     clauses: &[FlatClause],
     ancestors: &AncestorMap,
 ) -> Option<(SpecHash, SpecHash)> {
@@ -4724,19 +4746,19 @@ fn find_max_ancs_conflict(
 /// Check whether `max_ancs` contains any pair of incomparable branches with mismatching contracts (`R12-S2-02a`).
 fn find_max_ancs_contract_mismatch(
     max_ancs: &[usize],
-    history: &[(usize, BranchAction, Option<ObjTerm>, bool)],
+    history: &[HistoryEntry],
     clauses: &[FlatClause],
     ancestors: &AncestorMap,
 ) -> Option<(ObjTerm, ObjTerm)> {
     for (idx_a, &hi) in max_ancs.iter().enumerate() {
         let (ci, _, ref ct_i, _) = history[hi];
-        let Some(ti) = ct_i else {
+        let Some((ti, _)) = ct_i else {
             continue;
         };
         let src_i = &clauses[ci].source;
         for &hj in &max_ancs[idx_a + 1..] {
             let (cj, _, ref ct_j, _) = history[hj];
-            let Some(tj) = ct_j else {
+            let Some((tj, _)) = ct_j else {
                 continue;
             };
             let src_j = &clauses[cj].source;
@@ -4789,9 +4811,8 @@ fn resolve_single_slot_clauses(
     let mut active_struct_field: Option<(ObjTerm, Vec<ReadDep>)> = None;
     let mut is_default_only = false;
     let mut active_branches: Vec<ActiveBranch> = Vec::new();
-    // `(cl_idx, action, causal_contract, has_concrete_term_at_point)`
-    let mut history: Vec<(usize, BranchAction, Option<ObjTerm>, bool)> =
-        Vec::with_capacity(clauses.len());
+    // `(cl_idx, action, causal_contract_with_guards, has_concrete_term_at_point)`
+    let mut history: Vec<HistoryEntry> = Vec::with_capacity(clauses.len());
     let mut pending_conflict: Option<(SpecHash, SpecHash)> = None;
     // Unresolved ancestor conflicts/contract mismatches swallowed by a non-`Replace`/non-`Remove`
     // clause (`(owner, a, b)`): cleared ONLY when a descendant `Replace` or `Remove` supersedes `owner`
@@ -4824,18 +4845,17 @@ fn resolve_single_slot_clauses(
 
     for (cl_idx, cl) in clauses.iter().enumerate() {
         let max_ancs = maximal_causal_ancestors(&history, clauses, cl, ancestors);
-        let anc_contract = |max_ancs: &[usize],
-                            history: &[(usize, BranchAction, Option<ObjTerm>, bool)]|
-         -> Option<ObjTerm> {
-            max_ancs.iter().find_map(|&hi| history[hi].2.clone())
-        };
+        let anc_contract =
+            |max_ancs: &[usize], history: &[HistoryEntry]| -> Option<CausalContract> {
+                max_ancs.iter().find_map(|&hi| history[hi].2.clone())
+            };
         let anc_has_concrete = max_ancs.iter().any(|&hi| history[hi].3);
         let check_anc_contract = |new_c: &ObjTerm,
                                   max_ancs: &[usize],
-                                  history: &[(usize, BranchAction, Option<ObjTerm>, bool)]|
+                                  history: &[HistoryEntry]|
          -> Result<(), ObjError> {
             for &hi in max_ancs {
-                if let Some(anc_c) = &history[hi].2
+                if let Some((anc_c, _)) = &history[hi].2
                     && !anc_c.eq_ignoring_guards(new_c)
                 {
                     return Err(ObjError::OverrideContractMismatch {
@@ -4941,7 +4961,7 @@ fn resolve_single_slot_clauses(
                 history.push((
                     cl_idx,
                     BranchAction::Abstract,
-                    Some(c.clone()),
+                    Some((c.clone(), cl.bundle_guards.clone())),
                     anc_has_concrete,
                 ));
             }
@@ -4973,7 +4993,10 @@ fn resolve_single_slot_clauses(
                 let has_incomparable = active_branches.iter().any(|(prev, act, _, pord)| {
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
                 });
-                let causal_c = c.clone().or_else(|| anc_contract(&max_ancs, &history));
+                let causal_c: Option<CausalContract> = c
+                    .as_ref()
+                    .map(|ct| (ct.clone(), cl.bundle_guards.clone()))
+                    .or_else(|| anc_contract(&max_ancs, &history));
                 let has_concrete_here = matches!(body, SlotBody::Term { .. }) || anc_has_concrete;
                 let has_incomp_conflict = active_branches.iter().find(|(prev, act, _, pord)| {
                     !supersedes_branch(prev, *act, *pord, cl, ancestors)
@@ -5013,6 +5036,7 @@ fn resolve_single_slot_clauses(
                         currently_removed = false;
                         contract = Some(ct.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
+                        extra_guarded_contracts.clear();
                         contract_deps = extract_contract_deps(ct, body);
                         active_branches.push((
                             cl.source.clone(),
@@ -5120,13 +5144,21 @@ fn resolve_single_slot_clauses(
                         &mut active_struct_schema,
                         &mut active_struct_field,
                     );
+                    let (layer_ct, layer_ct_guards) = causal_c
+                        .clone()
+                        .or_else(|| {
+                            contract
+                                .as_ref()
+                                .map(|ct| (ct.clone(), contract_bundle_guards.clone()))
+                        })
+                        .unwrap_or_else(|| (ObjTerm::type_u(0), Vec::new()));
                     apply_body(
                         body,
                         cl.source.spec.clone(),
-                        contract.clone().unwrap_or(ObjTerm::type_u(0)),
+                        layer_ct,
                         false,
                         &cl.bundle_guards,
-                        &contract_bundle_guards,
+                        &layer_ct_guards,
                         &mut active_layers,
                         &mut active_data_schema,
                         &mut active_ctor_field,
@@ -5296,7 +5328,7 @@ fn resolve_single_slot_clauses(
                 history.push((
                     cl_idx,
                     BranchAction::Exclusive,
-                    Some(c.clone()),
+                    Some((c.clone(), cl.bundle_guards.clone())),
                     matches!(body, SlotBody::Term { .. }),
                 ));
             }
@@ -5356,7 +5388,11 @@ fn resolve_single_slot_clauses(
                 } else {
                     BranchAction::Exclusive
                 };
-                let causal_c = c.clone().or_else(|| anc_contract(&max_ancs, &history));
+                let causal_c: Option<CausalContract> = c
+                    .as_ref()
+                    .map(|ct| (ct.clone(), cl.bundle_guards.clone()))
+                    .or_else(|| anc_contract(&max_ancs, &history));
+                let causal_c_term = causal_c.as_ref().map(|(ct, _)| ct.clone());
                 let has_concrete_here = matches!(body, SlotBody::Term { .. }) || anc_has_concrete;
 
                 if currently_removed {
@@ -5368,7 +5404,7 @@ fn resolve_single_slot_clauses(
                         active_branches.push((
                             cl.source.clone(),
                             cur_action,
-                            causal_c.clone(),
+                            causal_c_term,
                             cl.order,
                         ));
                         pending_contract_mismatch =
@@ -5407,7 +5443,7 @@ fn resolve_single_slot_clauses(
 
                 // Re-evaluate live-frontier conflicts & contract mismatches symmetrically after
                 // pruning superseded ancestors (`R11-S2-03`, `R12-S2-02`)!
-                active_branches.push((cl.source.clone(), cur_action, causal_c.clone(), cl.order));
+                active_branches.push((cl.source.clone(), cur_action, causal_c_term, cl.order));
                 pending_conflict =
                     find_active_conflict(&active_branches, &history, clauses, ancestors);
                 pending_contract_mismatch =
@@ -5439,10 +5475,14 @@ fn resolve_single_slot_clauses(
                     history.push((cl_idx, cur_action, causal_c, has_concrete_here));
                     continue;
                 }
-                let layer_ct = causal_c
+                let (layer_ct, layer_ct_guards) = causal_c
                     .clone()
-                    .or_else(|| contract.clone())
-                    .unwrap_or(ObjTerm::type_u(0));
+                    .or_else(|| {
+                        contract
+                            .as_ref()
+                            .map(|ct| (ct.clone(), contract_bundle_guards.clone()))
+                    })
+                    .unwrap_or_else(|| (ObjTerm::type_u(0), Vec::new()));
                 if !*uses_prior {
                     clear_concrete(
                         &mut active_layers,
@@ -5458,7 +5498,7 @@ fn resolve_single_slot_clauses(
                     layer_ct,
                     *uses_prior,
                     &cl.bundle_guards,
-                    &contract_bundle_guards,
+                    &layer_ct_guards,
                     &mut active_layers,
                     &mut active_data_schema,
                     &mut active_ctor_field,
@@ -5540,7 +5580,7 @@ fn resolve_single_slot_clauses(
                 history.push((
                     cl_idx,
                     BranchAction::Exclusive,
-                    Some(c.clone()),
+                    Some((c.clone(), cl.bundle_guards.clone())),
                     matches!(body, SlotBody::Term { .. }),
                 ));
             }
@@ -5583,6 +5623,7 @@ fn resolve_single_slot_clauses(
                 currently_removed = true;
                 contract = None;
                 contract_bundle_guards.clear();
+                extra_guarded_contracts.clear();
                 contract_deps.clear();
                 is_default_only = false;
                 clear_concrete(

@@ -800,8 +800,9 @@ pub(crate) fn synthesize_object_implicits(
             }
         };
 
-        // Precompute schema refs per early alias so schema -> alias -> schema edges are captured.
-        let mut alias_schema_refs: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
+        // Transitive closure of schema deps through multi-hop `acyclic_aliases` AND non-alias
+        // slot contracts (`lowered_obj_abstracts` / `lowered_obj_terms` contracts, `R17-S2-06`).
+        let mut alias_direct_refs: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
         for ap in &acyclic_aliases {
             if let Some(pt) = lowered_obj_terms.get(ap) {
                 let mut refs = BTreeSet::new();
@@ -809,17 +810,70 @@ pub(crate) fn synthesize_object_implicits(
                 for l in &pt.layers {
                     collect_obj_schema_refs(&l.term, &mut refs);
                 }
-                refs.retain(|r| schema_set.contains(r));
-                if !refs.is_empty() {
-                    alias_schema_refs.insert(ap.clone(), refs);
+                alias_direct_refs.insert(ap.clone(), refs);
+            }
+        }
+        let mut slot_contract_direct_refs: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
+        for (p, ct) in &lowered_obj_abstracts {
+            let mut refs = BTreeSet::new();
+            collect_obj_schema_refs(ct, &mut refs);
+            if !refs.is_empty() {
+                slot_contract_direct_refs.insert(p.clone(), refs);
+            }
+        }
+        for (p, pt) in &lowered_obj_terms {
+            if acyclic_aliases.contains(p) {
+                continue;
+            }
+            let mut refs = BTreeSet::new();
+            collect_obj_schema_refs(&pt.contract, &mut refs);
+            if !refs.is_empty() {
+                slot_contract_direct_refs.insert(p.clone(), refs);
+            }
+        }
+
+        let expand_transitive_schema_deps =
+            |seeds: &BTreeSet<SlotPath>,
+             out_schemas: &mut BTreeSet<SlotPath>,
+             out_aliases: &mut BTreeSet<SlotPath>| {
+                let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
+                let mut work: Vec<SlotPath> = seeds.iter().cloned().collect();
+                while let Some(r) = work.pop() {
+                    if !visited.insert(r.clone()) {
+                        continue;
+                    }
+                    if schema_set.contains(&r) {
+                        out_schemas.insert(r);
+                    } else if let Some(arefs) = alias_direct_refs.get(&r) {
+                        out_aliases.insert(r);
+                        for next in arefs {
+                            if !visited.contains(next) {
+                                work.push(next.clone());
+                            }
+                        }
+                    } else if let Some(crefs) = slot_contract_direct_refs.get(&r) {
+                        for next in crefs {
+                            if !visited.contains(next) {
+                                work.push(next.clone());
+                            }
+                        }
+                    }
                 }
+            };
+
+        let mut alias_schema_deps: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
+        for (ap, seeds) in &alias_direct_refs {
+            let mut deps = BTreeSet::new();
+            let mut used_aliases = BTreeSet::new();
+            expand_transitive_schema_deps(seeds, &mut deps, &mut used_aliases);
+            if !deps.is_empty() {
+                alias_schema_deps.insert(ap.clone(), deps);
             }
         }
 
         let mut schema_deps: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
         let mut rev_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
-        let mut early_alias_schema_users: BTreeSet<SlotPath> = BTreeSet::new();
-        let early_alias_set: BTreeSet<SlotPath> = early_alias_paths.iter().cloned().collect();
+        let mut alias_to_schema_users: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
         for p in &schema_nodes {
             let mut raw_refs = BTreeSet::new();
             if let Some(info) = lowered_obj_data.get(p) {
@@ -839,15 +893,10 @@ pub(crate) fn synthesize_object_implicits(
                 raw_refs.extend(info.impl_deps.iter().cloned());
             }
             let mut deps = BTreeSet::new();
-            for r in &raw_refs {
-                if early_alias_set.contains(r) {
-                    early_alias_schema_users.insert(p.clone());
-                }
-                if schema_set.contains(r) {
-                    deps.insert(r.clone());
-                } else if let Some(arefs) = alias_schema_refs.get(r) {
-                    deps.extend(arefs.iter().cloned());
-                }
+            let mut used_aliases = BTreeSet::new();
+            expand_transitive_schema_deps(&raw_refs, &mut deps, &mut used_aliases);
+            for ap in used_aliases {
+                alias_to_schema_users.entry(ap).or_default().push(p.clone());
             }
             for d in &deps {
                 rev_schema_deps
@@ -968,7 +1017,7 @@ pub(crate) fn synthesize_object_implicits(
 
         for round in 0..max_rounds {
             let mut next_dirty: BTreeSet<SlotPath> = BTreeSet::new();
-            let mut round_upgraded_any = false;
+            let mut round_upgraded_schemas: BTreeSet<SlotPath> = BTreeSet::new();
 
             for (cur_si, scc) in schema_sccs.iter().enumerate() {
                 let mut scc_changed_ast = false;
@@ -1133,7 +1182,8 @@ pub(crate) fn synthesize_object_implicits(
                                 .fields
                                 .iter()
                                 .map(|(_, fty)| {
-                                    let u = if s.mode.is_substructural() {
+                                    let u = if type_resource_mode(&base_env, fty).is_substructural()
+                                    {
                                         Usage::One
                                     } else {
                                         Usage::Many
@@ -1152,8 +1202,22 @@ pub(crate) fn synthesize_object_implicits(
                             ));
                         }
                     }
-                    if !group.is_empty() {
-                        let _ = base_env.replace_inductive_group(group);
+                    if !group.is_empty() && base_env.replace_inductive_group(group).is_err() {
+                        // A downstream inductive already registered in `base_env` references a
+                        // member of `group` (`R17-S1-01`); rebuild `base_env` cleanly from the
+                        // current converged schemas (`R17-S2-06`).
+                        base_env = build_synth_env(
+                            &lowered_obj_terms,
+                            &done_terms,
+                            &done_abstracts,
+                            lowered_obj_data,
+                            lowered_obj_structs,
+                            &done_data,
+                            &done_structs,
+                            &data_params_ready,
+                            &acyclic_aliases,
+                            &elaborate_partial_layers,
+                        );
                     }
                     for p in scc {
                         let sym = p.env_symbol();
@@ -1162,7 +1226,7 @@ pub(crate) fn synthesize_object_implicits(
                             let old_m = registered_meta.get(&sym).copied();
                             if old_m != Some(new_m) {
                                 registered_meta.insert(sym, new_m);
-                                round_upgraded_any = true;
+                                round_upgraded_schemas.insert(p.clone());
                                 if let Some(deps) = rev_schema_deps.get(p) {
                                     for dep in deps {
                                         let dep_si = scc_idx_of[dep];
@@ -1187,22 +1251,134 @@ pub(crate) fn synthesize_object_implicits(
                 }
             }
 
-            // If an inductive's `(level, mode)` upgraded, re-queue early-synthesized aliases so
-            // Pass 2 (and any schema referencing those aliases) sees converged levels/modes!
-            if round_upgraded_any && !early_alias_paths.is_empty() {
+            // If an inductive's `(level, mode)` upgraded, invalidate affected early-synthesized
+            // aliases, rebuild `base_env` so stale transparent aliases are purged BEFORE the next
+            // round, and re-run lightweight trial synthesis on them against the upgraded `base_env`
+            // so dependent schemas see converged levels/modes (`R17-S2-06`)!
+            if !round_upgraded_schemas.is_empty() && !early_alias_paths.is_empty() {
+                let mut invalidated_aliases: Vec<SlotPath> = Vec::new();
                 for ap in &early_alias_paths {
+                    let depends_on_upgraded = alias_schema_deps
+                        .get(ap)
+                        .is_some_and(|ds| ds.iter().any(|d| round_upgraded_schemas.contains(d)));
+                    if !depends_on_upgraded {
+                        continue;
+                    }
                     let pt = &lowered_obj_terms[ap];
                     let dt = done_terms.get_mut(ap).unwrap();
+                    let mut cleared_any = false;
                     for (i, l) in pt.layers.iter().enumerate() {
                         if needs_synthesis(&l.term, lowered_obj_data) {
                             dt.layer_terms[i] = None;
+                            cleared_any = true;
+                        }
+                    }
+                    if cleared_any {
+                        invalidated_aliases.push(ap.clone());
+                        if let Some(users) = alias_to_schema_users.get(ap) {
+                            for u in users {
+                                next_dirty.insert(u.clone());
+                            }
                         }
                     }
                 }
-                for u in &early_alias_schema_users {
-                    next_dirty.insert(u.clone());
+                if !invalidated_aliases.is_empty() {
+                    let invalidated_set: BTreeSet<SlotPath> =
+                        invalidated_aliases.iter().cloned().collect();
+                    early_alias_paths.retain(|ap| !invalidated_set.contains(ap));
+                    base_env = build_synth_env(
+                        &lowered_obj_terms,
+                        &done_terms,
+                        &done_abstracts,
+                        lowered_obj_data,
+                        lowered_obj_structs,
+                        &done_data,
+                        &done_structs,
+                        &data_params_ready,
+                        &acyclic_aliases,
+                        &elaborate_partial_layers,
+                    );
+                    for path in &ordered_paths {
+                        if !invalidated_set.contains(path) {
+                            continue;
+                        }
+                        let pt = &lowered_obj_terms[path];
+                        let layer_count = pt.layers.len();
+                        let mut ok = true;
+                        let mut trial_terms: Vec<Option<Term>> =
+                            done_terms[path].layer_terms.clone();
+                        let trial_cts: Vec<Option<Term>> = done_terms[path].layer_contracts.clone();
+                        for idx in 0..layer_count {
+                            if trial_cts[idx].is_none() {
+                                ok = false;
+                                break;
+                            }
+                            if trial_terms[idx].is_some() {
+                                continue;
+                            }
+                            let l = &pt.layers[idx];
+                            let ideps: BTreeSet<SlotPath> = l
+                                .deps
+                                .iter()
+                                .filter_map(|d| match d {
+                                    ReadDep::Impl { path, .. } => Some(path.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            let mut env = base_env.clone();
+                            insert_pending_impl_paths(
+                                &mut env,
+                                &ideps,
+                                &lowered_obj_terms,
+                                &done_terms,
+                                &done_abstracts,
+                            );
+                            crate::abelian::insert_used_obj_proof_builtins(&mut env, &l.term);
+                            let resolved_ct = trial_cts[idx].as_ref().unwrap();
+                            crate::abelian::insert_used_proof_builtins(&mut env, resolved_ct);
+                            let mut locals = Vec::new();
+                            let mut synth = SynthCtx {
+                                env: &mut env,
+                                data: &done_data,
+                                structs: &done_structs,
+                                impl_deps: &ideps,
+                                slot: path,
+                                next_meta: 0,
+                                subst_budget: MAX_SYNTH_SUBST_NODES,
+                            };
+                            match synth.synth_term(&mut locals, &l.term, Some(resolved_ct)) {
+                                Ok(rt) => {
+                                    trial_terms[idx] = Some(rt);
+                                }
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let dt = done_terms.get_mut(path).unwrap();
+                            dt.layer_terms = trial_terms;
+                            if let Some(ct) = dt.contract.clone()
+                                && let Some(body) = elaborate_partial_layers(
+                                    path,
+                                    &lowered_obj_terms[path],
+                                    dt,
+                                    layer_count,
+                                )
+                            {
+                                register_used_synthetic_records(&mut base_env, &ct);
+                                register_used_synthetic_records(&mut base_env, &body);
+                                base_env.insert_transparent(
+                                    GlobalKey::slot(path.env_symbol()),
+                                    ct,
+                                    body,
+                                );
+                                early_alias_paths.push(path.clone());
+                            }
+                        }
+                    }
                 }
-                early_alias_paths.clear();
             }
 
             if next_dirty.is_empty() {

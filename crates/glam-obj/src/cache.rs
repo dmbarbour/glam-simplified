@@ -388,6 +388,15 @@ fn check_resolved(
             for &sp in &ind.param_strictly_positive {
                 data_digest_h.write_bool(sp);
             }
+            // Hash constructor field usages (`Usage::Zero`/`One`/`Many`) so editing an
+            // `:abstract` type's substructural sort invalidates nominal `:struct` caches (`R17-S2-02`).
+            data_digest_h.write_usize(ind.ctors.len());
+            for c in &ind.ctors {
+                data_digest_h.write_usize(c.fields.len());
+                for (u, _) in &c.fields {
+                    data_digest_h.write_u8(u.tag());
+                }
+            }
         }
     }
     env_with_data.copy_inductives_from(&schema_env);
