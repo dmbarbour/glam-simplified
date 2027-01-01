@@ -1153,7 +1153,7 @@ impl ObjTerm {
             | (Rec { mult: a, .. }, Rec { mult: b, .. }) => a == b,
             (BoolVal(a), BoolVal(b)) => a == b,
             (IntTy(a), IntTy(b)) => a == b,
-            (IntVal(k1, v1), IntVal(k2, v2)) => k1 == k2 && v1 == v2,
+            (IntVal(k1, v1), IntVal(k2, v2)) => k1 == k2 && k1.normalize(*v1) == k2.normalize(*v2),
             (BytesVal(a), BytesVal(b)) => a == b,
             (PrimOp { op: o1, args: a1 }, PrimOp { op: o2, args: a2 }) => {
                 o1 == o2 && a1.len() == a2.len()

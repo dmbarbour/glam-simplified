@@ -207,6 +207,103 @@ fn check_resolved(
     }
 
     // Collect all `DataDecl`s and nominal `StructDecl`s for one atomic group registration.
+    // Expose every schema's explicit `impl_deps` AND any type-alias `ReadDep::Impl` callees
+    // referenced by schemas inside a dedicated `reg_env` (copied ONLY when schemas actually
+    // unfold non-aliases) so inductive checking unfolds `(:unfold f)` / alias-unfolded callees
+    // without leaking non-alias bodies into `schema_env` or `env_with_data` (`R20-HB-04`/`HB-05`)!
+    let mut schema_worklist: Vec<String> = Vec::new();
+    let mut schema_explicit_impls: Vec<(SlotPath, SlotPath)> = Vec::new();
+    for (path, slot) in &obj.slots {
+        match slot {
+            ResolvedSlot::DataDecl {
+                params,
+                ctors,
+                impl_deps,
+                ..
+            } => {
+                has_data = true;
+                for dp in impl_deps {
+                    schema_explicit_impls.push((path.clone(), dp.clone()));
+                }
+                let mut refs = BTreeSet::new();
+                for (_, pty) in params {
+                    crate::infer::collect_term_globals(pty, &mut refs);
+                }
+                for c in ctors {
+                    for (_, fty) in &c.fields {
+                        crate::infer::collect_term_globals(fty, &mut refs);
+                    }
+                }
+                schema_worklist.extend(refs);
+            }
+            ResolvedSlot::StructDecl {
+                fields,
+                is_opaque,
+                mode,
+                impl_deps,
+                ..
+            } if *is_opaque || mode.is_substructural() => {
+                has_data = true;
+                for dp in impl_deps {
+                    schema_explicit_impls.push((path.clone(), dp.clone()));
+                }
+                let mut refs = BTreeSet::new();
+                for (_, fty) in fields {
+                    crate::infer::collect_term_globals(fty, &mut refs);
+                }
+                schema_worklist.extend(refs);
+            }
+            _ => {}
+        }
+    }
+    let mut alias_refs: BTreeSet<SlotPath> = BTreeSet::new();
+    if has_data {
+        let mut seen_schema_refs: BTreeSet<String> = BTreeSet::new();
+        while let Some(g) = schema_worklist.pop() {
+            if !seen_schema_refs.insert(g.clone()) {
+                continue;
+            }
+            let gsp = SlotPath::from_dotted(&g);
+            if let Some(ResolvedSlot::Term {
+                contract, layers, ..
+            }) = obj.slots.get(&gsp)
+                && crate::infer::is_type_alias_contract(contract)
+            {
+                alias_refs.insert(gsp.clone());
+                for l in layers {
+                    for d in &l.deps {
+                        if let ReadDep::Impl { path: dp, .. } = d {
+                            schema_explicit_impls.push((gsp.clone(), dp.clone()));
+                        }
+                    }
+                }
+                let mut next = BTreeSet::new();
+                crate::infer::collect_term_globals(contract, &mut next);
+                for l in layers {
+                    crate::infer::collect_term_globals(&l.term, &mut next);
+                }
+                schema_worklist.extend(next);
+            } else if let Some(ResolvedSlot::StructDecl { fields, .. }) = obj.slots.get(&gsp) {
+                let mut next = BTreeSet::new();
+                for (_, fty) in fields {
+                    crate::infer::collect_term_globals(fty, &mut next);
+                }
+                schema_worklist.extend(next);
+            }
+        }
+    }
+    let mut reg_env_owned;
+    let reg_env: &mut Env = if has_data && !schema_explicit_impls.is_empty() {
+        reg_env_owned = schema_env.clone();
+        let mut visited = HashSet::new();
+        for (req, dp) in &schema_explicit_impls {
+            insert_impl_dep_transitive(obj, req, dp, &mut reg_env_owned, &mut visited)?;
+        }
+        &mut reg_env_owned
+    } else {
+        &mut schema_env
+    };
+
     // Pre-populate real `DataDecl` ctors alongside nominal struct modes ONLY when the object
     // actually declares a nominal `StructDecl` (avoiding redundant double inductive checking!).
     let has_nominal_struct = obj.slots.values().any(|s| {
@@ -239,7 +336,7 @@ fn check_resolved(
             }
         }
         Some(crate::infer::build_pre_mode_env(
-            &schema_env,
+            reg_env,
             &data_items,
             &nom_structs,
         ))
@@ -248,7 +345,6 @@ fn check_resolved(
     };
 
     let mut ind_group = Vec::new();
-    let mut schema_worklist: Vec<String> = Vec::new();
     for (path, slot) in &obj.slots {
         match slot {
             ResolvedSlot::DataDecl {
@@ -258,20 +354,9 @@ fn check_resolved(
                 interface_hash,
                 ..
             } => {
-                has_data = true;
                 data_digest_h
                     .write_path(&path.0)
                     .write_digest(interface_hash.digest());
-                let mut refs = BTreeSet::new();
-                for (_, pty) in params {
-                    crate::infer::collect_term_globals(pty, &mut refs);
-                }
-                for c in ctors {
-                    for (_, fty) in &c.fields {
-                        crate::infer::collect_term_globals(fty, &mut refs);
-                    }
-                }
-                schema_worklist.extend(refs);
                 ind_group.push((path.env_symbol(), params.clone(), ctors.clone(), *mode));
             }
             ResolvedSlot::StructDecl {
@@ -281,16 +366,13 @@ fn check_resolved(
                 interface_hash,
                 ..
             } if *is_opaque || mode.is_substructural() => {
-                has_data = true;
                 data_digest_h
                     .write_path(&path.0)
                     .write_digest(interface_hash.digest());
-                let mut refs = BTreeSet::new();
                 let pe = pre_mode_env.as_ref().expect("has_nominal_struct");
                 let ctor_fields: Vec<(Usage, _)> = fields
                     .iter()
                     .map(|(_, fty)| {
-                        crate::infer::collect_term_globals(fty, &mut refs);
                         let u = if type_resource_mode(pe, fty).is_substructural() {
                             Usage::One
                         } else {
@@ -299,7 +381,6 @@ fn check_resolved(
                         (u, fty.clone())
                     })
                     .collect();
-                schema_worklist.extend(refs);
                 ind_group.push((
                     path.env_symbol(),
                     Vec::new(),
@@ -313,38 +394,15 @@ fn check_resolved(
             _ => {}
         }
     }
-    // Fold transitively referenced `:alias` bodies into `data_digest` so editing an alias
-    // used by any `:data` or nominal `:struct` invalidates dependent cache keys (AUD-035).
+    // Fold transitively referenced `:alias` bodies and explicit schema `impl_deps` into
+    // `data_digest` so editing an alias or unfolded callee invalidates dependent caches (AUD-035).
     if has_data {
-        let mut seen_schema_refs: BTreeSet<String> = BTreeSet::new();
-        let mut alias_refs: BTreeSet<SlotPath> = BTreeSet::new();
-        while let Some(g) = schema_worklist.pop() {
-            if !seen_schema_refs.insert(g.clone()) {
-                continue;
-            }
-            let gsp = SlotPath::from_dotted(&g);
-            if let Some(ResolvedSlot::Term {
-                contract, layers, ..
-            }) = obj.slots.get(&gsp)
-                && crate::infer::is_type_alias_contract(contract)
-            {
-                alias_refs.insert(gsp);
-                let mut next = BTreeSet::new();
-                crate::infer::collect_term_globals(contract, &mut next);
-                for l in layers {
-                    crate::infer::collect_term_globals(&l.term, &mut next);
-                }
-                schema_worklist.extend(next);
-            } else if let Some(ResolvedSlot::StructDecl { fields, .. }) = obj.slots.get(&gsp) {
-                let mut next = BTreeSet::new();
-                for (_, fty) in fields {
-                    crate::infer::collect_term_globals(fty, &mut next);
-                }
-                schema_worklist.extend(next);
-            }
+        let mut all_schema_impls = alias_refs;
+        for (_, dp) in &schema_explicit_impls {
+            all_schema_impls.insert(dp.clone());
         }
-        data_digest_h.write_usize(alias_refs.len());
-        for ap in alias_refs {
+        data_digest_h.write_usize(all_schema_impls.len());
+        for ap in all_schema_impls {
             if let Some(slot) = obj.slots.get(&ap) {
                 data_digest_h
                     .write_path(&ap.0)
@@ -358,17 +416,17 @@ fn check_resolved(
     let ind_names: Vec<String> = ind_group.iter().map(|(n, _, _, _)| n.clone()).collect();
     for (_, ps, ctors, _) in &ind_group {
         for (_, pty) in ps {
-            crate::abelian::insert_used_proof_builtins(&mut schema_env, pty);
+            crate::abelian::insert_used_proof_builtins(reg_env, pty);
         }
         for c in ctors {
             for (_, fty) in &c.fields {
-                crate::abelian::insert_used_proof_builtins(&mut schema_env, fty);
+                crate::abelian::insert_used_proof_builtins(reg_env, fty);
             }
         }
     }
-    for scc in crate::infer::partition_inductives_by_scc(&ind_group, &schema_env) {
+    for scc in crate::infer::partition_inductives_by_scc(&ind_group, reg_env) {
         let group: Vec<_> = scc.into_iter().map(|i| ind_group[i].clone()).collect();
-        schema_env
+        reg_env
             .register_inductive_group(group)
             .map_err(|(name, err)| ObjError::KernelCheckFailed {
                 slot: SlotPath::from_dotted(&name),
@@ -378,7 +436,7 @@ fn check_resolved(
     // Hash computed `InductiveDecl` metadata (`level`, `mode`, `is_recursive`, `psp`) into
     // `data_digest` so changes to referenced `Abstract` sorts invalidate cache (`R3-S2-02`).
     for name in &ind_names {
-        if let Some(ind) = schema_env.get_inductive(name) {
+        if let Some(ind) = reg_env.get_inductive(name) {
             data_digest_h
                 .write_str(name)
                 .write_u32(ind.level)
@@ -399,7 +457,11 @@ fn check_resolved(
             }
         }
     }
-    env_with_data.copy_inductives_from(&schema_env);
+    env_with_data.copy_inductives_from(reg_env);
+    if has_data && !schema_explicit_impls.is_empty() {
+        let reg_snapshot = reg_env.clone();
+        schema_env.copy_inductives_from(&reg_snapshot);
+    }
     let data_digest = has_data.then(|| data_digest_h.finish());
     let base_env_digest = hash_base_env(base_env);
     let has_opaque_schema = obj.slots.values().any(|s| {
@@ -426,14 +488,28 @@ fn check_resolved(
                 impl_deps,
                 ..
             } => {
+                let mut abs_refs = BTreeSet::new();
+                crate::infer::collect_term_globals(contract, &mut abs_refs);
+                let mut abs_alias_deps: Vec<SlotPath> = Vec::new();
+                for g in abs_refs {
+                    let gsp = SlotPath::from_dotted(&g);
+                    if let Some(ResolvedSlot::Term { contract: act, .. }) = obj.slots.get(&gsp)
+                        && crate::infer::is_type_alias_contract(act)
+                    {
+                        abs_alias_deps.push(gsp);
+                    }
+                }
                 let abs_env_owned;
-                let abs_env: &Env = if impl_deps.is_empty() {
+                let abs_env: &Env = if impl_deps.is_empty() && abs_alias_deps.is_empty() {
                     &schema_env
                 } else {
                     let mut e = schema_env.clone();
                     let mut visited_impls = HashSet::new();
                     for dp in impl_deps {
                         insert_impl_dep_transitive(obj, path, dp, &mut e, &mut visited_impls)?;
+                    }
+                    for ap in &abs_alias_deps {
+                        insert_impl_dep_transitive(obj, path, ap, &mut e, &mut visited_impls)?;
                     }
                     crate::abelian::insert_used_proof_builtins(&mut e, contract);
                     abs_env_owned = e;
@@ -764,6 +840,7 @@ fn insert_impl_dep_transitive(
                                     | ResolvedSlot::Term { contract: sct, .. },
                                 ) = obj.slots.get(sub_dp)
                                 && !visited.contains(sub_dp)
+                                && !crate::infer::is_type_alias_contract(sct)
                             {
                                 crate::abelian::insert_used_proof_builtins(local_env, sct);
                                 local_env.insert_opaque(
