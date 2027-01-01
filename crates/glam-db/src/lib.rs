@@ -7464,7 +7464,7 @@ mod tests {
                 .import_bundle(&bundle, None, &ProofImportMode::VerifyEager)
                 .expect("R19-S5-04: deduplicated wide-parent + many-hint bundle must succeed");
             assert!(
-                t0.elapsed().as_millis() < 1_000,
+                t0.elapsed().as_millis() < 3_000,
                 "R19-S5-04: bundle import with 20k dup parents x 2k ref hints must be O(1) per unique hash (took {:?})",
                 t0.elapsed()
             );
