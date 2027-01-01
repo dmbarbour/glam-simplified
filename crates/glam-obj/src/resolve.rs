@@ -4915,9 +4915,18 @@ fn resolve_single_slot_clauses(
                         contract = Some(c.clone());
                         contract_source = Some(cl.source.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
-                        for d in deps {
-                            contract_deps.push((cl.source.clone(), d.clone()));
-                        }
+                    } else {
+                        // Preserve incomparable guarded/unguarded contracts and deps even while
+                        // an incomparable `Remove` is active (`R20-HB-01`); a later `Replace`
+                        // superseding `Remove` will clear the conflict without losing this branch!
+                        extra_guarded_contracts.push((
+                            cl.source.clone(),
+                            c.clone(),
+                            cl.bundle_guards.clone(),
+                        ));
+                    }
+                    for d in deps {
+                        contract_deps.push((cl.source.clone(), d.clone()));
                     }
                     active_branches.push((
                         cl.source.clone(),
@@ -4933,20 +4942,17 @@ fn resolve_single_slot_clauses(
                             found: Box::new(c.clone()),
                         });
                     }
-                    if has_incomp_removed_conflict.is_none() {
-                        if !cl.bundle_guards.is_empty()
-                            || !contract_bundle_guards.is_empty()
-                            || !extra_guarded_contracts.is_empty()
-                        {
-                            extra_guarded_contracts.push((
-                                cl.source.clone(),
-                                c.clone(),
-                                cl.bundle_guards.clone(),
-                            ));
-                        }
-                        for d in deps {
-                            contract_deps.push((cl.source.clone(), d.clone()));
-                        }
+                    // Unconditionally record `(owner, c, guards)` and `contract_deps` so a later
+                    // guarded `Replace` superseding `contract_source` never drops an incomparable
+                    // unguarded sibling contract (`R20-HB-01`, `R20-HA-01`); `has_any_guard` strips
+                    // unguarded entries at the end with zero Phase-5 lowering cost!
+                    extra_guarded_contracts.push((
+                        cl.source.clone(),
+                        c.clone(),
+                        cl.bundle_guards.clone(),
+                    ));
+                    for d in deps {
+                        contract_deps.push((cl.source.clone(), d.clone()));
                     }
                     active_branches.push((
                         cl.source.clone(),
@@ -5025,6 +5031,16 @@ fn resolve_single_slot_clauses(
                         .all(|&hi| history[hi].1 == BranchAction::Removed);
                 if currently_removed {
                     if has_incomp_conflict.is_some() {
+                        if let Some(ct) = c {
+                            extra_guarded_contracts.push((
+                                cl.source.clone(),
+                                ct.clone(),
+                                cl.bundle_guards.clone(),
+                            ));
+                            for d in extract_contract_deps(ct, body) {
+                                contract_deps.push((cl.source.clone(), d));
+                            }
+                        }
                         active_branches.push((
                             cl.source.clone(),
                             BranchAction::Abstract,
@@ -5117,20 +5133,13 @@ fn resolve_single_slot_clauses(
                                 found: Box::new(ct.clone()),
                             });
                         }
-                        if has_incomp_conflict.is_none() {
-                            if !cl.bundle_guards.is_empty()
-                                || !contract_bundle_guards.is_empty()
-                                || !extra_guarded_contracts.is_empty()
-                            {
-                                extra_guarded_contracts.push((
-                                    cl.source.clone(),
-                                    ct.clone(),
-                                    cl.bundle_guards.clone(),
-                                ));
-                            }
-                            for d in cdeps {
-                                contract_deps.push((cl.source.clone(), d));
-                            }
+                        extra_guarded_contracts.push((
+                            cl.source.clone(),
+                            ct.clone(),
+                            cl.bundle_guards.clone(),
+                        ));
+                        for d in cdeps {
+                            contract_deps.push((cl.source.clone(), d));
                         }
                     } else {
                         contract = Some(ct.clone());
@@ -5274,9 +5283,6 @@ fn resolve_single_slot_clauses(
                 let intro_cdeps = extract_contract_deps(c, body);
                 if !currently_removed
                     && let (Some(csrc), Some(ec)) = (contract_source.take(), contract.as_ref())
-                    && (!contract_bundle_guards.is_empty()
-                        || !cl.bundle_guards.is_empty()
-                        || !extra_guarded_contracts.is_empty())
                 {
                     extra_guarded_contracts.push((
                         csrc,
@@ -5447,11 +5453,7 @@ fn resolve_single_slot_clauses(
                                 found: Box::new(new_c.clone()),
                             });
                         }
-                        if let Some(csrc) = contract_source.take()
-                            && (!contract_bundle_guards.is_empty()
-                                || !cl.bundle_guards.is_empty()
-                                || !extra_guarded_contracts.is_empty())
-                        {
+                        if let Some(csrc) = contract_source.take() {
                             extra_guarded_contracts.push((
                                 csrc,
                                 existing_c.clone(),
@@ -5831,10 +5833,19 @@ fn resolve_single_slot_clauses(
             .iter()
             .any(|(_, _, g)| !g.is_empty());
     let extra_guarded_contracts: Vec<(ObjTerm, Vec<BundleGuard>)> = if has_any_guard {
-        extra_guarded_contracts
-            .into_iter()
-            .map(|(_, c, g)| (c, g))
-            .collect()
+        let mut deduped: Vec<(ObjTerm, Vec<BundleGuard>)> = Vec::new();
+        let mut seen_unguarded: Vec<ObjTerm> = Vec::new();
+        for (_, c, g) in extra_guarded_contracts {
+            if g.is_empty() {
+                if !seen_unguarded.contains(&c) {
+                    seen_unguarded.push(c.clone());
+                    deduped.push((c, g));
+                }
+            } else {
+                deduped.push((c, g));
+            }
+        }
+        deduped
     } else {
         Vec::new()
     };
@@ -6172,15 +6183,18 @@ fn build_mode_env<'a>(
     let mut env = crate::infer::builtin_synth_env();
     for (p, ct) in abstract_contracts {
         crate::infer::register_used_synthetic_records(&mut env, ct);
+        crate::abelian::insert_used_proof_builtins(&mut env, ct);
         env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
     }
     let mut alias_entries: BTreeMap<SlotPath, (Term, Term)> = BTreeMap::new();
     for (p, ct, alias_body_opt) in term_contracts_and_aliases {
         crate::infer::register_used_synthetic_records(&mut env, ct);
+        crate::abelian::insert_used_proof_builtins(&mut env, ct);
         if let Some(body) = alias_body_opt
             && crate::infer::is_type_alias_contract(ct)
         {
             crate::infer::register_used_synthetic_records(&mut env, &body);
+            crate::abelian::insert_used_proof_builtins(&mut env, &body);
             alias_entries.insert(p.clone(), (ct.clone(), body));
         } else {
             env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
@@ -6189,16 +6203,19 @@ fn build_mode_env<'a>(
     for info in data_schemas.values() {
         for (_, pty) in &info.params {
             crate::infer::register_used_synthetic_records(&mut env, pty);
+            crate::abelian::insert_used_proof_builtins(&mut env, pty);
         }
         for c in &info.ctors {
             for (_, fty) in &c.fields {
                 crate::infer::register_used_synthetic_records(&mut env, fty);
+                crate::abelian::insert_used_proof_builtins(&mut env, fty);
             }
         }
     }
     for info in struct_schemas.values() {
         for (_, fty) in &info.fields {
             crate::infer::register_used_synthetic_records(&mut env, fty);
+            crate::abelian::insert_used_proof_builtins(&mut env, fty);
         }
     }
     // Insert only acyclic type aliases transparently (Kahn topological filter).
@@ -6334,11 +6351,13 @@ fn build_trait_infos(
     let mut pre_env = crate::infer::builtin_synth_env();
     for (p, (ct, _)) in resolved_abstracts {
         if let Ok(k) = obj_term_to_kernel(ct, p) {
+            crate::abelian::insert_used_proof_builtins(&mut pre_env, &k);
             pre_env.insert_opaque(GlobalKey::slot(p.env_symbol()), k);
         }
     }
     for (p, pt) in resolved_terms {
         if let Ok(k) = obj_term_to_kernel(&pt.contract, p) {
+            crate::abelian::insert_used_proof_builtins(&mut pre_env, &k);
             pre_env.insert_opaque(GlobalKey::slot(p.env_symbol()), k);
         }
     }
@@ -6410,6 +6429,7 @@ fn build_trait_infos(
         if let Some(k) =
             crate::infer::synth_term_for_mode(&mut seed_env, &tmp_data, &tmp_structs, p, ct)
         {
+            crate::abelian::insert_used_proof_builtins(&mut seed_env, &k);
             seed_env.insert_opaque(GlobalKey::slot(p.env_symbol()), k);
         }
     }
@@ -6697,8 +6717,10 @@ fn build_trait_infos(
                 tpath,
                 raw_ct,
             )
-            .is_some_and(|k| glam_kernel::type_resource_mode(&mode_env, &k).is_substructural())
-            {
+            .is_some_and(|k| {
+                crate::abelian::insert_used_proof_builtins(&mut mode_env, &k);
+                glam_kernel::type_resource_mode(&mode_env, &k).is_substructural()
+            }) {
                 Usage::One
             } else {
                 Usage::Many

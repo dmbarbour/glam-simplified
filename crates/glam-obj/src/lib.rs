@@ -11663,4 +11663,320 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r20_b_obj_guards_stage2_alias_impl_mode_and_intval() {
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse_tx({src}): {e}"));
+            let mut node = SpecNode::new();
+            node.parents.extend(tx.delta.add_parents);
+            node.clauses.extend(tx.delta.clauses);
+            store.insert(node)
+        };
+        let rt_env = builtin_runtime_env();
+
+        // 1. R20-HB-01 / HA-01: C3-order symmetry for active-Remove + guarded-Abstract + Replace
+        //    AND unguarded-Abstract + guarded-Replace!
+        {
+            let mut store = SpecStore::new();
+            // Repro A: firewall bypass via LeftRem + RightAbsFw + LeftRep
+            let base = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:extend T (:abstract x : :U64))
+                  (:abstract f : (:pi ((:using $m : T)) :U64)))"#,
+            );
+            let left_rem = insert_tx(
+                &mut store,
+                &format!("(:tx (:add-parent @{base}) (:remove f))"),
+            );
+            let left_rep = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{left_rem})
+                      (:replace f : (:pi ((:using $m : T)) :U64) = (:lam ((:using $m : T)) 1)))"#
+                ),
+            );
+            let right_abs = insert_tx(
+                &mut store,
+                "(:tx (:abstract f : (:pi ((:using $m : T)) :U64)))",
+            );
+            let fw = EdgeMap::unified(PathMap::identity().forbid_prefix(["T", "secret"]));
+            let right_abs_fw = store.insert(SpecNode::new().with_parent(ParentEdge::Static {
+                spec: right_abs,
+                edge_map: fw,
+            }));
+            let mid = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(right_abs_fw),
+                    ParentEdge::static_parent(left_rem),
+                ],
+                clauses: vec![],
+            });
+            let secret_tx = parse_tx_sexpr("(:tx (:extend T (:abstract secret : :U64)))").unwrap();
+            let join1 = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(left_rep.clone()),
+                    ParentEdge::static_parent(mid.clone()),
+                ],
+                clauses: secret_tx.delta.clauses.clone(),
+            });
+            let join2 = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(mid),
+                    ParentEdge::static_parent(left_rep),
+                ],
+                clauses: secret_tx.delta.clauses,
+            });
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join1),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R20-HB-01a1: [LeftRep, Mid(RightAbsFw, LeftRem)] MUST reject ForbiddenPath"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join2),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R20-HB-01a2: [Mid(RightAbsFw, LeftRem), LeftRep] MUST reject ForbiddenPath"
+            );
+
+            // Repro B: virtualized BundleGuard OverrideContractMismatch bypass
+            let em_fake = EdgeMap::split(
+                PathMap::identity(),
+                PathMap::identity()
+                    .with_prefix_rule(["Inst"], Some(["Real"]))
+                    .with_prefix_rule(["Inst", "m"], Some(["Fake", "m"])),
+            );
+            let base_b = insert_tx(&mut store, "(:tx (:abstract f : :U64))");
+            let left_rep_b = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{base_b})
+                      (:replace f : (:Eq :U64 (use_t (:bundle T Inst)) (use_t (:bundle T Inst))) =
+                        (:refl :U64 (use_t (:bundle T Inst)))))"#
+                ),
+            );
+            let right_abs_b = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract f : (:Eq :U64 (use_t (:bundle T Real)) (use_t (:bundle T Real)))))"#,
+            );
+            let mid_b = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(right_abs_b),
+                    ParentEdge::Static {
+                        spec: base_b,
+                        edge_map: em_fake.clone(),
+                    },
+                ],
+                clauses: vec![],
+            });
+            let env_tx = parse_tx_sexpr(
+                r#"(:tx
+                  (:extend T (:abstract m : :U64))
+                  (:extend Real (:introduce m : :U64 = 0))
+                  (:extend Fake (:introduce m : :U64 = 1))
+                  (:introduce use_t : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) $t.m)))"#,
+            )
+            .unwrap();
+            let join_b1 = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::Static {
+                        spec: left_rep_b.clone(),
+                        edge_map: em_fake.clone(),
+                    },
+                    ParentEdge::static_parent(mid_b.clone()),
+                ],
+                clauses: env_tx.delta.clauses.clone(),
+            });
+            let join_b2 = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(mid_b),
+                    ParentEdge::Static {
+                        spec: left_rep_b,
+                        edge_map: em_fake,
+                    },
+                ],
+                clauses: env_tx.delta.clauses,
+            });
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join_b1),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R20-HB-01b1 / HA-01: [LeftRep@em_fake, Mid(RightAbs, Base@em_fake)] MUST reject OverrideContractMismatch"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join_b2),
+                    Err(ObjError::OverrideContractMismatch { .. })
+                ),
+                "R20-HB-01b2 / HA-01: [Mid(RightAbs, Base@em_fake), LeftRep@em_fake] MUST reject OverrideContractMismatch"
+            );
+        }
+
+        // 2. R20-HC-04: Alternating 50-schema chain `S_0 -> W_0 -> ... -> S_24 -> W_24`
+        //    (and `a_i : S_i` chain) MUST converge in O(N) without ReductionFuelExhausted!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let mut src = String::from(
+                "(:tx (:data S0 () (MkS ($ (:Record (x :U64))))) (:data W0 () (MkW ($ ^S0)))",
+            );
+            for i in 1..25 {
+                src.push_str(&format!(
+                    " (:data S{i} () (MkS ($ ^W{}) ($ (:Record (x :U64))))) (:data W{i} () (MkW ($ ^S{i})))",
+                    i - 1
+                ));
+            }
+            src.push(')');
+            let sh = insert_tx(&mut store, &src);
+            check_object(&mut store, &mut cache, &rt_env, sh)
+                .expect("R20-HC-04a: 50 alternating synth/plain schemas must converge in O(N)");
+
+            let mut src2 =
+                String::from("(:tx (:data S0 () (MkS ($ (:Record (x :U64))))) (:abstract a0 : S0)");
+            for i in 1..25 {
+                src2.push_str(&format!(
+                    " (:data S{i} () (MkS ($ (:Record (x :U64))) (~ (:Eq ^S{} ^a{} ^a{})))) (:abstract a{i} : S{i})",
+                    i - 1,
+                    i - 1,
+                    i - 1
+                ));
+            }
+            src2.push(')');
+            let sh2 = insert_tx(&mut store, &src2);
+            check_object(&mut store, &mut cache, &rt_env, sh2).expect(
+                "R20-HC-04b: 25 schemas interleaved with abstract a_i : S_i must converge in O(N)",
+            );
+        }
+
+        // 3. R20-HB-04: Alias synthesis with unready non-alias `ReadDep::Impl`, lower-layer
+        //    `uses_prior` `ReadDep::Impl`, and Pass-1 `AliasBody` synthetic record registration!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh1 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data :linear LinTok () (Mk))
+                  (:introduce pick : :Bool = (:proj (:record (b :false)) b))
+                  (:alias MyRec : (:Type 0) =
+                    (:Record (x (:if (:unfold pick) LinTok :U64)))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh1)
+                .expect("R20-HB-04a: :alias unfolding pending non-alias pick must synthesize unrestricted Record");
+
+            let base_p = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data :linear LinTok () (Mk))
+                  (:introduce flag : :Bool = :false)
+                  (:alias A : (:Type 0 :linear) = (:if (:unfold flag) LinTok :U64)))"#,
+            );
+            // Pass-1 `AliasBody` path (no pending schema):
+            let child_p = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{base_p})
+                      (:override A : (:Type 0 :linear) = (:Record (x (:unfold _A))))
+                      (:introduce dup : (:-> A (:sigma ($a : A) A)) =
+                        (:lam (($v : A)) (:pair $v $v : (:sigma ($a : A) A)))))"#
+                ),
+            );
+            check_object(&mut store, &mut cache, &rt_env, child_p)
+                .expect("R20-HB-04b1: Pass-1 uses_prior :alias override must inherit lower-layer ReadDep::Impl flag");
+            // Stage-1 early-alias path (with pending schema referencing `A`):
+            let child_p_stage1 = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{base_p})
+                      (:override A : (:Type 0 :linear) = (:Record (x (:unfold _A))))
+                      (:data Wrap () (WMk ($ (:Record (a ^A)))))
+                      (:introduce dup : (:-> Wrap (:sigma ($a : Wrap) Wrap)) =
+                        (:lam (($v : Wrap)) (:pair $v $v : (:sigma ($a : Wrap) Wrap)))))"#
+                ),
+            );
+            check_object(&mut store, &mut cache, &rt_env, child_p_stage1)
+                .expect("R20-HB-04b2: Stage-1 uses_prior :alias override must inherit lower-layer ReadDep::Impl flag");
+        }
+
+        // 4. R20-HB-05 / HA-02: Stage-2 schema unfolding non-alias `f` referencing opaque `:abstract g`!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh1 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data :linear LinTok () (Mk))
+                  (:abstract g : :Bool)
+                  (:introduce f : :Bool = g)
+                  (:data :linear S ()
+                    (Mk (! (:Record (x (:Lazy (:if (:unfold ^f) ^LinTok :U64))))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh1).expect(
+                "R20-HB-05: Stage-2 schema unfolding non-alias f -> g must keep g in scope",
+            );
+
+            let sh2 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract g : (:Type 0))
+                  (:introduce f : (:sigma ($T : (:Type 0 :linear)) :U64) =
+                    (:pair g 1 : (:sigma ($T : (:Type 0 :linear)) :U64)))
+                  (:data D () (Mk ($ (:Record (v (:let-pair ($T $n) (:unfold ^f) $T)))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh2)
+                .expect("R20-HA-02: Stage-2 schema unfolding non-alias f -> g must infer unrestricted Record");
+        }
+
+        // 5. R20-HA-03: `build_mode_env` and `build_trait_infos` must insert proof builtins!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh1 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Idx (($a : :U64) ($b : :U64) (~pf : (:Eq :U64 $a $b))) (IMk))
+                  (:introduce v : (:Data Idx (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2)) =
+                    (:ctor Idx.IMk (:type-args (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2))))
+                  (:override v =
+                    (:let ($a : (:Data Idx (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2))) _v
+                      (:let ($b : (:Data Idx (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2))) _v
+                        $a))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh1)
+                .expect("R20-HA-03a: unrestricted cooperative override with proof-builtin type must have prior_mult = Many");
+
+            let sh2 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Idx (($a : :U64) ($b : :U64) (~pf : (:Eq :U64 $a $b))) (IMk))
+                  (:extend T
+                    (:abstract m : (:Data ^Idx (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2))))
+                  (:extend Inst
+                    (:introduce m : (:Data ^Idx (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2)) =
+                      (:ctor ^Idx.IMk (:type-args (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2)))))
+                  (:introduce use_t : (:pi ((:using $t : T)) :U64) = (:lam ((:using $t : T)) 42))
+                  (:introduce main : :U64 = (use_t (:bundle T Inst))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh2)
+                .expect("R20-HA-03b: unrestricted trait member with proof-builtin type must have usage = Many");
+        }
+
+        // 6. R20-HA-L1 / HB-07a: `ObjTerm::IntVal` normalization in `PartialEq`!
+        assert_eq!(
+            ObjTerm::IntVal(glam_kernel::IntKind::U8, 257),
+            ObjTerm::IntVal(glam_kernel::IntKind::U8, 1),
+            "R20-HA-L1: ObjTerm::IntVal PartialEq must normalize bit-width"
+        );
+    }
 }
