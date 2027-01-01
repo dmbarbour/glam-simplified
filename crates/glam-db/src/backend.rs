@@ -119,6 +119,18 @@ pub trait StorageBackend {
         ref_name: &str,
         records: &[DiscoveryRecord],
     ) -> Result<(), DbError>;
+    /// Batch-replace discovery index rows for multiple `(project, ref_name)` targets in ONE
+    /// atomic SQLite transaction (prevents `O(R)` fsync amplification on multi-RefHint bundle
+    /// imports, `R19-S5-04`).
+    fn replace_discovery_records_batch(
+        &self,
+        batches: &[(&str, &str, Vec<DiscoveryRecord>)],
+    ) -> Result<(), DbError> {
+        for (project, ref_name, records) in batches {
+            self.replace_discovery_records(project, ref_name, records)?;
+        }
+        Ok(())
+    }
     fn search_discovery(
         &self,
         query: &str,
@@ -981,34 +993,46 @@ impl StorageBackend for SqliteBackend {
         ref_name: &str,
         records: &[DiscoveryRecord],
     ) -> Result<(), DbError> {
+        self.replace_discovery_records_batch(&[(project, ref_name, records.to_vec())])
+    }
+
+    fn replace_discovery_records_batch(
+        &self,
+        batches: &[(&str, &str, Vec<DiscoveryRecord>)],
+    ) -> Result<(), DbError> {
+        if batches.is_empty() {
+            return Ok(());
+        }
         self.cache.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> Result<(), DbError> {
-            self.cache.execute(
-                "DELETE FROM discovery_index WHERE project = ?1 AND ref_name = ?2",
-                params![project, ref_name],
-            )?;
             let ts = now_unix_s() as i64;
-            let mut stmt = self.cache.prepare(
+            let mut del_stmt = self
+                .cache
+                .prepare("DELETE FROM discovery_index WHERE project = ?1 AND ref_name = ?2")?;
+            let mut ins_stmt = self.cache.prepare(
                 "INSERT OR REPLACE INTO discovery_index(project, ref_name, slot_path, doc_summary, doc_tags, contract_repr, impl_hash, byte_len, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
-            for rec in records {
-                let byte_len = (rec.slot_path.len()
-                    + rec.doc_summary.len()
-                    + rec.doc_tags.len()
-                    + rec.contract_repr.len()
-                    + 32) as i64;
-                stmt.execute(params![
-                    &rec.project,
-                    &rec.ref_name,
-                    &rec.slot_path,
-                    &rec.doc_summary,
-                    &rec.doc_tags,
-                    &rec.contract_repr,
-                    rec.impl_hash.map(|h| h.as_bytes().to_vec()),
-                    byte_len,
-                    ts,
-                ])?;
+            for (project, ref_name, records) in batches {
+                del_stmt.execute(params![project, ref_name])?;
+                for rec in records {
+                    let byte_len = (rec.slot_path.len()
+                        + rec.doc_summary.len()
+                        + rec.doc_tags.len()
+                        + rec.contract_repr.len()
+                        + 32) as i64;
+                    ins_stmt.execute(params![
+                        &rec.project,
+                        &rec.ref_name,
+                        &rec.slot_path,
+                        &rec.doc_summary,
+                        &rec.doc_tags,
+                        &rec.contract_repr,
+                        rec.impl_hash.map(|h| h.as_bytes().to_vec()),
+                        byte_len,
+                        ts,
+                    ])?;
+                }
             }
             Ok(())
         })();
