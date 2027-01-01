@@ -62,6 +62,21 @@ pub fn resolve_home_dir(cli_override: Option<&Path>) -> PathBuf {
 /// Hard step budget for untrusted `META.doc.*` / `META.view.*` evaluation.
 pub const VIEW_EVAL_MAX_STEPS: usize = 200_000;
 
+/// Maximum UTF-8 byte length stored per string field (`doc_summary`, `doc_tags`, `contract_repr`)
+/// in `discovery_index` (`R20-HC-01`: prevents `StrConcat` doubling RAM/disk amplification).
+const MAX_DISCOVERY_FIELD_BYTES: usize = 512;
+
+/// Hard cap on total `discovery_index` rows inserted during a single bulk `import_bundle`
+/// (`R20-HC-01`: bounds `O(R * M)` cache writes across up to `MAX_BUNDLE_REF_HINTS = 10_000` refs).
+const MAX_IMPORT_DISCOVERY_ROWS: usize = 20_000;
+
+/// Hard cap on `ObjectEvaluator::eval_slot` calls per commit while building `discovery_index`
+/// (`R20-HC-01`: bounds CPU when a commit declares many expensive `*.META.doc.*` slots).
+const MAX_DISCOVERY_EVAL_CALLS: usize = 128;
+
+/// Hard step budget per individual `META.doc.*` evaluation inside `build_discovery_records`.
+const DISCOVERY_EVAL_MAX_STEPS: usize = 50_000;
+
 /// Hard step budget for `META.proof.*` / law-mutation evaluator invocations (`H2`).
 pub const PROOF_EVAL_MAX_STEPS: usize = 2_000_000;
 
@@ -572,7 +587,8 @@ impl GlamDb {
         let mut visited = HashSet::new();
         let mut stack: Vec<ContentHash> = vec![root_cas.clone()];
         while let Some(cas_h) = stack.pop() {
-            if !visited.insert(cas_h.clone()) {
+            let sh = SpecHash::from_content_hash(cas_h.clone());
+            if store.get(&sh).is_some() || !visited.insert(cas_h.clone()) {
                 continue;
             }
             let env = self
@@ -586,7 +602,9 @@ impl GlamDb {
                 });
             }
             for r in &env.refs {
-                if !visited.contains(r) {
+                if !visited.contains(r)
+                    && store.get(&SpecHash::from_content_hash(r.clone())).is_none()
+                {
                     let child_env = self
                         .backend
                         .get_envelope(r)?
@@ -597,7 +615,7 @@ impl GlamDb {
                 }
             }
             let spec = SpecNode::from_envelope(&env)?;
-            store.insert_with_hash(SpecHash::from_content_hash(cas_h), spec);
+            store.insert_with_hash(sh, spec);
         }
         Ok(SpecHash::from_content_hash(root_cas.clone()))
     }
@@ -859,6 +877,18 @@ impl GlamDb {
         ref_name: Option<&str>,
     ) -> Result<CheckReport, DbError> {
         let (mut store, root_sh) = self.hydrate_spec_store(root_spec_cas)?;
+        self.check_store_spec(&mut store, root_sh, project, ref_name)
+    }
+
+    /// Incrementally QTT-check an already-hydrated `(store, root_sh)` in memory using persistent
+    /// `typecheck_facts` in `cache.sqlite` without touching `durable.sqlite` (`R20-HC-05`).
+    fn check_store_spec(
+        &self,
+        store: &mut SpecStore,
+        root_sh: SpecHash,
+        project: &str,
+        ref_name: Option<&str>,
+    ) -> Result<CheckReport, DbError> {
         let mut cache = CheckCache::new();
         let existing_facts = self.backend.load_typecheck_facts()?;
         let existing_set: HashSet<FactHash> = existing_facts.iter().copied().collect();
@@ -867,7 +897,7 @@ impl GlamDb {
         }
 
         let env = default_kernel_env();
-        let report = check_object(&mut store, &mut cache, &env, root_sh)?;
+        let report = check_object(store, &mut cache, &env, root_sh)?;
 
         for f in cache.iter_facts() {
             if !existing_set.contains(f) {
@@ -948,23 +978,21 @@ impl GlamDb {
         self.eval_spec_slot(&root_spec, path, cfg)
     }
 
-    /// Collect the resolved object, full `VCSet` (all `*.META.proof.*` obligations plus
-    /// Scenario A `fn_log_add` Hoare VCs when present), `*.META.tactic.*` hints, and `stack_align`.
-    pub fn collect_spec_verification_bundle(
-        &self,
-        root_spec_cas: &ContentHash,
-        project: &str,
+    /// Collect the full `VCSet` (all `*.META.proof.*` obligations plus Scenario A `fn_log_add`
+    /// Hoare VCs when present), `*.META.tactic.*` hints, and `stack_align` from an already
+    /// QTT-checked `ResolvedObject` (`R20-HC-05`).
+    fn collect_resolved_verification_bundle(
+        obj: &ResolvedObject,
         require_proof_slots: bool,
-    ) -> Result<(ResolvedObject, VCSet, BTreeMap<String, String>, u64), DbError> {
-        let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
+    ) -> Result<(VCSet, BTreeMap<String, String>, u64), DbError> {
         let has_fn_log_add = obj.slots.contains_key(&SlotPath::single("fn_log_add"));
         let stack_align = if has_fn_log_add {
-            Self::resolved_stack_align_checked(&obj)?
+            Self::resolved_stack_align_checked(obj)?
         } else {
-            Self::resolved_stack_align(&obj)
+            Self::resolved_stack_align(obj)
         };
 
-        let (mut all_vcs, tactics, proof_slot_count) = collect_object_vcs(&obj)?;
+        let (mut all_vcs, tactics, proof_slot_count) = collect_object_vcs(obj)?;
 
         // If Scenario A's `fn_log_add` is present, also include its full branch/splice Hoare VCs.
         if has_fn_log_add {
@@ -986,6 +1014,20 @@ impl GlamDb {
                 reason: "object declares no *.META.proof.* slots to verify".into(),
             });
         }
+        Ok((all_vcs, tactics, stack_align))
+    }
+
+    /// Collect the resolved object, full `VCSet` (all `*.META.proof.*` obligations plus
+    /// Scenario A `fn_log_add` Hoare VCs when present), `*.META.tactic.*` hints, and `stack_align`.
+    pub fn collect_spec_verification_bundle(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
+        require_proof_slots: bool,
+    ) -> Result<(ResolvedObject, VCSet, BTreeMap<String, String>, u64), DbError> {
+        let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
+        let (all_vcs, tactics, stack_align) =
+            Self::collect_resolved_verification_bundle(&obj, require_proof_slots)?;
         Ok((obj, all_vcs, tactics, stack_align))
     }
 
@@ -1009,15 +1051,16 @@ impl GlamDb {
     }
 
     /// Verify all object-declared `*.META.proof.*` obligations (and Scenario A `fn_log_add`
-    /// Hoare VCs when present) on `root_spec_cas`, backed by `cache.sqlite`, and store
-    /// `NodeKind::Witness` envelopes in `durable.sqlite`.
-    pub fn verify_spec_hoare(
+    /// Hoare VCs when present) on an already QTT-checked `ResolvedObject`, backed by
+    /// `cache.sqlite`, persisting `NodeKind::Witness` envelopes ONLY after every VC succeeds
+    /// (`R20-HC-05`).
+    fn verify_resolved_hoare(
         &self,
-        root_spec_cas: &ContentHash,
+        obj: &ResolvedObject,
         project: &str,
     ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
-        let (_obj, all_vcs, tactics, stack_align) =
-            self.collect_spec_verification_bundle(root_spec_cas, project, true)?;
+        let (all_vcs, tactics, stack_align) =
+            Self::collect_resolved_verification_bundle(obj, true)?;
 
         let mut verify_cache = VerifyCache::new();
         let mut cached_by_goal = BTreeMap::new();
@@ -1103,6 +1146,18 @@ impl GlamDb {
             }
         }
         Ok((report, witness_hashes, stack_align))
+    }
+
+    /// Verify all object-declared `*.META.proof.*` obligations (and Scenario A `fn_log_add`
+    /// Hoare VCs when present) on `root_spec_cas`, backed by `cache.sqlite`, and store
+    /// `NodeKind::Witness` envelopes in `durable.sqlite`.
+    pub fn verify_spec_hoare(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
+    ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
+        let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
+        self.verify_resolved_hoare(&obj, project)
     }
 
     /// Verify all object-declared `*.META.proof.*` obligations on `commit_hash` (or a `Spec` hash).
@@ -2081,7 +2136,6 @@ impl GlamDb {
             ref_entry.commit_hash.clone()
         };
         let parent_commit = self.get_commit(&parent_commit_h)?;
-        let parent_resolved = self.resolve_commit(&parent_commit_h)?;
 
         // Validate every static `SpecHash` referenced by `delta` (including `remove_parents`,
         // `replace_parents`, and nested `Extend` clauses) BEFORE persisting so a missing or
@@ -2096,22 +2150,14 @@ impl GlamDb {
             }
         }
 
-        let new_spec_cas = self.apply_delta_to_spec(&parent_commit.root_spec, &delta)?;
-
-        // Hydrate & typecheck outside the SQLite write lock!
-        let (mut store, new_root_sh) = self.hydrate_spec_store(&new_spec_cas)?;
-        let mut cache = CheckCache::new();
-        let existing_facts = self.backend.load_typecheck_facts()?;
-        let existing_set: HashSet<FactHash> = existing_facts.iter().copied().collect();
-        for f in existing_facts {
-            cache.insert_fact(f);
-        }
-        let report = check_object(&mut store, &mut cache, &default_kernel_env(), new_root_sh)?;
-        for f in cache.iter_facts() {
-            if !existing_set.contains(f) {
-                let _ = self.backend.put_typecheck_fact(*f, project);
-            }
-        }
+        // Hydrate `parent_commit.root_spec` ONCE, build `new_spec` in memory, and typecheck
+        // BEFORE persisting anything to `durable.sqlite` (`R20-HC-05`: 0 orphan SpecNodes on error).
+        let (mut store, parent_sh) = self.hydrate_spec_store(&parent_commit.root_spec)?;
+        let parent_resolved = resolve_object(&mut store, parent_sh.clone())?;
+        self.hydrate_delta_static_refs(&mut store, &delta)?;
+        let new_spec = apply_delta_in_store(&store, &parent_sh, &delta)?;
+        let new_root_sh = store.insert(new_spec.clone());
+        let report = self.check_store_spec(&mut store, new_root_sh.clone(), project, None)?;
 
         // Union syntactic `collect_delta_writes` with actual resolved slot changes so `<parents>`
         // mutations and open `:data`/`:struct` schema extensions record the exact affected schema
@@ -2125,18 +2171,26 @@ impl GlamDb {
         let read_set =
             compute_edit_read_set(&parent_resolved, &report.resolved, &write_set, Some(&delta));
 
-        let new_commit_h = self.put_commit(&CommitNode {
-            parents: vec![parent_commit_h.clone()],
-            root_spec: new_spec_cas,
-            delta: Some(delta),
-            read_set,
-            write_set,
-            witnesses: vec![],
-            change_id: ref_entry.change_id.clone(),
-            author: author.to_string(),
-            message: message.to_string(),
-            timestamp_s: now_unix_s(),
-        })?;
+        let new_spec_env = new_spec.to_envelope(HashAlg::Blake3_256);
+        let new_spec_cas = new_spec_env.content_hash();
+        let new_commit_env = pack_commit_envelope(
+            &CommitNode {
+                parents: vec![parent_commit_h.clone()],
+                root_spec: new_spec_cas,
+                delta: Some(delta),
+                read_set,
+                write_set,
+                witnesses: vec![],
+                change_id: ref_entry.change_id.clone(),
+                author: author.to_string(),
+                message: message.to_string(),
+                timestamp_s: now_unix_s(),
+            },
+            HashAlg::Blake3_256,
+        );
+        let new_commit_h = new_commit_env.content_hash();
+        self.backend
+            .put_envelopes_and_refs_atomic(&[new_spec_env, new_commit_env], &[])?;
 
         let swap = self.backend.cas_swap_ref(
             Some(&parent_commit_h),
@@ -2210,16 +2264,23 @@ impl GlamDb {
             .or_else(|| draft_commit.parents.first().cloned())
             .ok_or_else(|| DbError::InvalidInput("draft has no base commit".into()))?;
 
-        // Collect all sequential deltas, RemoveTree prefixes, & union read/write sets along `base -> draft`.
+        // Collect all sequential deltas, RemoveTree prefixes, witnesses, & union read/write sets
+        // along `base -> draft` (`R20-HB-02`: authenticate witnesses across ALL commits in chain!).
         let DraftChain {
             deltas: draft_deltas,
             writes: mut draft_writes,
             remove_trees: draft_remove_trees,
             reads: mut draft_reads,
+            witnesses: mut draft_all_witnesses,
             has_parent_mut: draft_has_parent_mut,
             has_destructive_parent_mut: draft_has_destructive_parent_mut,
             has_missing_delta: draft_has_missing_delta,
         } = self.collect_draft_chain(&base_commit_h, &draft_commit_h)?;
+        for wh in &draft_commit.witnesses {
+            if !draft_all_witnesses.contains(wh) {
+                draft_all_witnesses.push(wh.clone());
+            }
+        }
 
         // `R16-HC-01`: authenticate `draft_commit` before landing ANY tier (never trust unverified
         // imported/pulled `CommitNode`s!).
@@ -2252,10 +2313,11 @@ impl GlamDb {
             draft_reads.artifact_guard = recomputed_draft_reads.artifact_guard;
         }
 
-        // `R17-S5-02`: authenticate `draft_commit.witnesses` locally so unverified, missing, or
-        // non-Witness refs can NEVER be fast-forwarded onto `target_ref` or copied into Tier-1/2!
+        // `R17-S5-02` & `R20-HB-02`: authenticate witnesses across EVERY commit in `base..draft`
+        // locally so unverified, missing, or non-Witness refs on intermediate OR tip commits can
+        // NEVER be fast-forwarded onto `target_ref` or copied into Tier-1/2!
         let (verified_draft_witnesses, all_draft_witnesses_verified) =
-            self.filter_verified_witnesses(&draft_commit.witnesses)?;
+            self.filter_verified_witnesses(&draft_all_witnesses)?;
 
         let mut verified_delta_matches_root = false;
 
@@ -2564,26 +2626,42 @@ impl GlamDb {
                 }
             }
 
-            // Replay all draft deltas onto `target_head.root_spec` OUTSIDE the SQLite write lock,
-            // retaining each intermediate step's `SpecNode` hash so multi-commit drafts persist a
-            // 1-to-1 `CommitNode <-> SpecDelta <-> SpecNode` chain (`R19-S5-02`)!
-            let target_commit = self.get_commit(&target_head)?;
-            let mut rebased_spec = target_commit.root_spec.clone();
-            let mut step_specs: Vec<ContentHash> = Vec::with_capacity(draft_deltas.len());
-            for d in &draft_deltas {
-                rebased_spec = self.apply_delta_to_spec(&rebased_spec, d)?;
-                step_specs.push(rebased_spec.clone());
+            // Fast fail for `Tier1Only` before hydrating `target_head`'s spec store when read-set
+            // divergence is already detected (`R20-HC-05`).
+            if !changed_deps.is_empty() && policy == LandPolicy::Tier1Only {
+                return Ok(LandOutcome::Tier2VerificationFailed {
+                    target_head,
+                    changed_deps,
+                    error: "read-set changed and policy is Tier1Only".into(),
+                });
             }
 
-            // Defense-in-depth Tier 1 soundness check (`R10-S5-01`): resolve `rebased_spec`
-            // BEFORE committing onto `target_ref` and verify (1) resolution succeeds (never
-            // committing `DiamondConflict` / `AmbiguousIntroduction` / `ForbiddenPath`),
+            // Replay all draft deltas onto `target_head.root_spec` purely IN MEMORY (`SpecStore`)
+            // OUTSIDE the SQLite write lock (`R19-S5-02`, `R20-HC-05`): `O(D)` hydration and ZERO
+            // orphan `SpecNode`s written to `durable.sqlite` if Tier-1/Tier-2 verification fails!
+            let target_commit = self.get_commit(&target_head)?;
+            let (mut rebased_store, mut rebased_sh) =
+                self.hydrate_spec_store(&target_commit.root_spec)?;
+            let mut step_spec_nodes: Vec<SpecNode> = Vec::with_capacity(draft_deltas.len());
+            let mut step_specs: Vec<ContentHash> = Vec::with_capacity(draft_deltas.len());
+            for d in &draft_deltas {
+                self.hydrate_delta_static_refs(&mut rebased_store, d)?;
+                let new_spec = apply_delta_in_store(&rebased_store, &rebased_sh, d)?;
+                rebased_sh = rebased_store.insert(new_spec.clone());
+                step_specs.push(rebased_sh.as_content_hash().clone());
+                step_spec_nodes.push(new_spec);
+            }
+            let rebased_spec = rebased_sh.as_content_hash().clone();
+
+            // Defense-in-depth Tier 1 soundness check (`R10-S5-01`): resolve `rebased_sh`
+            // in memory BEFORE committing onto `target_ref` and verify (1) resolution succeeds
+            // (never committing `DiamondConflict` / `AmbiguousIntroduction` / `ForbiddenPath`),
             // (2) `firewall_digest` matches `target_resolved`, (3) every slot changed from
             // `target_resolved` to `rebased_resolved` lies strictly inside `draft_touched \ target_touched`
             // and matches `draft_resolved` structurally & in Phase-3 provenance, and (4) no
             // observer in `rebased_resolved` has write-skew across `draft_touched` & `target_touched`.
             let rebased_resolved_opt = if changed_deps.is_empty() {
-                match self.resolve_spec(&rebased_spec) {
+                match resolve_object(&mut rebased_store, rebased_sh.clone()) {
                     Ok(rebased_resolved) => {
                         if rebased_resolved.firewall_digest != target_resolved.firewall_digest {
                             changed_deps.push(SlotPath::single("<firewall>"));
@@ -2645,13 +2723,13 @@ impl GlamDb {
 
             // Tier 1: Disjoint writes AND untouched symmetric read footprint -> instant sound commutation!
             if changed_deps.is_empty() {
-                // `R16-HC-01`: defense-in-depth cached QTT check on `rebased_spec` before
-                // committing Tier 1 (O(1) `typecheck_facts` cache hits for valid local drafts;
-                // fail-closed against any unverified imported/pulled target or draft commit!).
-                self.check_spec(&rebased_spec, project, None)?;
-                let rebased_commit_h = self.put_rebased_commit_chain(
+                // `R16-HC-01` & `R20-HC-05`: defense-in-depth cached QTT check IN MEMORY before
+                // persisting any rebased `SpecNode`s / `CommitNode`s to `durable.sqlite`!
+                self.check_store_spec(&mut rebased_store, rebased_sh, project, None)?;
+                let rebased_commit_h = self.put_rebased_specs_and_commit_chain(
                     &target_head,
                     &rebased_spec,
+                    &step_spec_nodes,
                     &step_specs,
                     &draft_deltas,
                     &draft_reads,
@@ -2700,30 +2778,19 @@ impl GlamDb {
                 });
             }
 
-            // Re-check QTT types + affected Hoare/proof VCs OUTSIDE the SQLite write lock!
-            let (mut store, rebased_sh) = self.hydrate_spec_store(&rebased_spec)?;
-            let mut cache = CheckCache::new();
-            let existing_facts = self.backend.load_typecheck_facts()?;
-            let existing_set: HashSet<FactHash> = existing_facts.iter().copied().collect();
-            for f in existing_facts {
-                cache.insert_fact(f);
-            }
-            let check_res = check_object(&mut store, &mut cache, &default_kernel_env(), rebased_sh);
-            let check_report = match check_res {
-                Ok(r) => r,
-                Err(e) => {
-                    return Ok(LandOutcome::Tier2VerificationFailed {
-                        target_head,
-                        changed_deps,
-                        error: format!("incremental QTT re-check failed: {e}"),
-                    });
-                }
-            };
-            for f in cache.iter_facts() {
-                if !existing_set.contains(f) {
-                    let _ = self.backend.put_typecheck_fact(*f, project);
-                }
-            }
+            // Re-check QTT types + affected Hoare/proof VCs IN MEMORY OUTSIDE the SQLite write
+            // lock BEFORE persisting any rebased `SpecNode`s (`R20-HC-05`: 0 orphan SpecNodes)!
+            let check_report =
+                match self.check_store_spec(&mut rebased_store, rebased_sh, project, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Ok(LandOutcome::Tier2VerificationFailed {
+                            target_head,
+                            changed_deps,
+                            error: format!("incremental QTT re-check failed: {e}"),
+                        });
+                    }
+                };
 
             let merged_delta = merge_deltas(&draft_deltas);
             let mut refreshed_writes: Vec<SlotPath> = draft_writes.iter().cloned().collect();
@@ -2740,8 +2807,8 @@ impl GlamDb {
                 Some(&merged_delta),
             );
 
-            // Generalized Tier 2 Hoare re-verification (AUD-075, R2-S5-Low16): run BEFORE
-            // writing the rebased commit so newly verified `witness_hashes` are persisted on it!
+            // Generalized Tier 2 Hoare re-verification (AUD-075, R2-S5-Low16, R20-HC-05): verify
+            // in-memory `check_report.resolved` BEFORE writing rebased specs or commits!
             let mut affected_slots: BTreeSet<SlotPath> = changed_deps.iter().cloned().collect();
             affected_slots.extend(refreshed_writes.iter().cloned());
             affected_slots.extend(intervening_writes.iter().cloned());
@@ -2789,7 +2856,7 @@ impl GlamDb {
             });
 
             let verified_witnesses = if fn_log_add_affected || any_meta_proof_affected {
-                match self.verify_spec_hoare(&rebased_spec, project) {
+                match self.verify_resolved_hoare(&check_report.resolved, project) {
                     Ok((_, wits, _)) => wits,
                     Err(e) => {
                         return Ok(LandOutcome::Tier2VerificationFailed {
@@ -2803,9 +2870,10 @@ impl GlamDb {
                 verified_draft_witnesses.clone()
             };
 
-            let rebased_commit_h = self.put_rebased_commit_chain(
+            let rebased_commit_h = self.put_rebased_specs_and_commit_chain(
                 &target_head,
                 &rebased_spec,
+                &step_spec_nodes,
                 &step_specs,
                 &draft_deltas,
                 &refreshed_reads,
@@ -2902,15 +2970,16 @@ impl GlamDb {
         Ok((out, all_ok))
     }
 
-    /// Persist a linear chain of rebased `CommitNode`s (one per `SpecDelta` step) onto
-    /// `target_head`, preserving the 1-to-1 `CommitNode <-> SpecDelta <-> SpecNode` invariant
-    /// across multi-commit drafts so downstream `land_draft` / `verify_draft_deltas_match_resolved`
-    /// reproduces exact provenance and semantics (`R19-S5-02`).
+    /// Persist all rebased `SpecNode`s AND the linear chain of rebased `CommitNode`s (one per
+    /// `SpecDelta` step) onto `target_head` in ONE single atomic SQLite transaction (`R19-S5-02`,
+    /// `R20-HC-05`), preserving the 1-to-1 `CommitNode <-> SpecDelta <-> SpecNode` invariant
+    /// without per-step fsyncs or pre-validation orphan writes!
     #[allow(clippy::too_many_arguments)]
-    fn put_rebased_commit_chain(
+    fn put_rebased_specs_and_commit_chain(
         &self,
         target_head: &ContentHash,
         rebased_spec: &ContentHash,
+        step_spec_nodes: &[SpecNode],
         step_specs: &[ContentHash],
         draft_deltas: &[SpecDelta],
         final_reads: &FootprintSummary,
@@ -2923,20 +2992,30 @@ impl GlamDb {
     ) -> Result<ContentHash, DbError> {
         let ts = now_unix_s();
         if draft_deltas.is_empty() {
-            return self.put_commit(&CommitNode {
-                parents: vec![target_head.clone()],
-                root_spec: rebased_spec.clone(),
-                delta: Some(SpecDelta::default()),
-                read_set: final_reads.clone(),
-                write_set: final_writes.to_vec(),
-                witnesses: final_witnesses.to_vec(),
-                change_id,
-                author: author.to_string(),
-                message: format!("{message} ({tag} onto {})", target_head.short_hex()),
-                timestamp_s: ts,
-            });
+            let env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![target_head.clone()],
+                    root_spec: rebased_spec.clone(),
+                    delta: Some(SpecDelta::default()),
+                    read_set: final_reads.clone(),
+                    write_set: final_writes.to_vec(),
+                    witnesses: final_witnesses.to_vec(),
+                    change_id,
+                    author: author.to_string(),
+                    message: format!("{message} ({tag} onto {})", target_head.short_hex()),
+                    timestamp_s: ts,
+                },
+                HashAlg::Blake3_256,
+            );
+            let h = env.content_hash();
+            self.backend.put_envelopes_and_refs_atomic(&[env], &[])?;
+            return Ok(h);
         }
         let total = draft_deltas.len();
+        let mut envelopes: Vec<CasEnvelope> = Vec::with_capacity(step_spec_nodes.len() + total);
+        for snode in step_spec_nodes {
+            envelopes.push(snode.to_envelope(HashAlg::Blake3_256));
+        }
         let mut cur_parent = target_head.clone();
         for (idx, (step_spec, step_delta)) in step_specs.iter().zip(draft_deltas.iter()).enumerate()
         {
@@ -2951,70 +3030,39 @@ impl GlamDb {
                     target_head.short_hex()
                 )
             };
-            cur_parent = self.put_commit(&CommitNode {
-                parents: vec![cur_parent],
-                root_spec: step_spec.clone(),
-                delta: Some(step_delta.clone()),
-                read_set: if is_tip {
-                    final_reads.clone()
-                } else {
-                    FootprintSummary::default()
+            let env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![cur_parent],
+                    root_spec: step_spec.clone(),
+                    delta: Some(step_delta.clone()),
+                    read_set: if is_tip {
+                        final_reads.clone()
+                    } else {
+                        FootprintSummary::default()
+                    },
+                    write_set: if is_tip {
+                        final_writes.to_vec()
+                    } else {
+                        collect_delta_writes(step_delta)
+                    },
+                    witnesses: if is_tip {
+                        final_witnesses.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    change_id: change_id.clone(),
+                    author: author.to_string(),
+                    message: step_msg,
+                    timestamp_s: ts,
                 },
-                write_set: if is_tip {
-                    final_writes.to_vec()
-                } else {
-                    collect_delta_writes(step_delta)
-                },
-                witnesses: if is_tip {
-                    final_witnesses.to_vec()
-                } else {
-                    Vec::new()
-                },
-                change_id: change_id.clone(),
-                author: author.to_string(),
-                message: step_msg,
-                timestamp_s: ts,
-            })?;
+                HashAlg::Blake3_256,
+            );
+            cur_parent = env.content_hash();
+            envelopes.push(env);
         }
+        self.backend
+            .put_envelopes_and_refs_atomic(&envelopes, &[])?;
         Ok(cur_parent)
-    }
-
-    fn apply_delta_to_spec(
-        &self,
-        base_spec_cas: &ContentHash,
-        delta: &SpecDelta,
-    ) -> Result<ContentHash, DbError> {
-        let (store, base_sh) = self.hydrate_spec_store(base_spec_cas)?;
-        let new_spec = if delta.remove_parents.is_empty() && delta.replace_parents.is_none() {
-            // Create a lightweight child SpecNode extending `base_sh` — preserves all ancestor
-            // CAS nodes untouched and maximizes per-layer cache reuse!
-            let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(base_sh));
-            for p in &delta.add_parents {
-                child.parents.push(p.clone());
-            }
-            for c in &delta.clauses {
-                child.clauses.push(c.clone());
-            }
-            child
-        } else {
-            let mut modified = store
-                .get(&base_sh)
-                .ok_or_else(|| DbError::UnknownSpecHash(base_sh.clone()))?
-                .clone();
-            if let Some(repl) = &delta.replace_parents {
-                modified.parents = repl.clone();
-            }
-            if !delta.remove_parents.is_empty() {
-                modified.parents.retain(|e| match e {
-                    ParentEdge::Static { spec, .. } => !delta.remove_parents.contains(spec),
-                    ParentEdge::LateBound { .. } => true,
-                });
-            }
-            modified.parents.extend(delta.add_parents.iter().cloned());
-            modified.clauses.extend(delta.clauses.iter().cloned());
-            modified
-        };
-        self.put_single_spec(&new_spec)
     }
 
     /// Hydrate any `ParentEdge::Static` specs referenced inside `delta` (including nested `Extend`
@@ -3058,29 +3106,7 @@ impl GlamDb {
         let (mut store, mut cur_sh) = self.hydrate_spec_store(base_spec_cas)?;
         for d in deltas {
             self.hydrate_delta_static_refs(&mut store, d)?;
-            let new_spec = if d.remove_parents.is_empty() && d.replace_parents.is_none() {
-                let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(cur_sh));
-                child.parents.extend(d.add_parents.iter().cloned());
-                child.clauses.extend(d.clauses.iter().cloned());
-                child
-            } else {
-                let mut modified = store
-                    .get(&cur_sh)
-                    .ok_or_else(|| DbError::UnknownSpecHash(cur_sh.clone()))?
-                    .clone();
-                if let Some(repl) = &d.replace_parents {
-                    modified.parents = repl.clone();
-                }
-                if !d.remove_parents.is_empty() {
-                    modified.parents.retain(|e| match e {
-                        ParentEdge::Static { spec, .. } => !d.remove_parents.contains(spec),
-                        ParentEdge::LateBound { .. } => true,
-                    });
-                }
-                modified.parents.extend(d.add_parents.iter().cloned());
-                modified.clauses.extend(d.clauses.iter().cloned());
-                modified
-            };
+            let new_spec = apply_delta_in_store(&store, &cur_sh, d)?;
             cur_sh = store.insert(new_spec);
         }
         let replayed = resolve_object(&mut store, cur_sh).map_err(|e| {
@@ -3141,10 +3167,18 @@ impl GlamDb {
         let mut writes = BTreeSet::new();
         let mut remove_trees = BTreeSet::new();
         let mut reads = FootprintSummary::default();
+        let mut witnesses = Vec::new();
+        let mut seen_witnesses: HashSet<ContentHash> = HashSet::new();
         let mut has_parent_mut = false;
         let mut has_destructive_parent_mut = false;
         let mut has_missing_delta = false;
         for (_, c) in chain {
+            // Accumulate every commit's witnesses across `base..tip` (`R20-HB-02`).
+            for wh in c.witnesses {
+                if seen_witnesses.insert(wh.clone()) {
+                    witnesses.push(wh);
+                }
+            }
             // Multi-parent merge commits cannot be faithfully rebased onto a diverged target
             // by replaying only `c.delta` (`R5-S5-06`).
             if c.parents.len() > 1 {
@@ -3197,6 +3231,7 @@ impl GlamDb {
             writes,
             remove_trees,
             reads,
+            witnesses,
             has_parent_mut,
             has_destructive_parent_mut,
             has_missing_delta,
@@ -3567,26 +3602,44 @@ impl GlamDb {
             }
         }
 
-        // Memoize `resolve_commit` per unique `commit_h` and persist all discovery updates in ONE
-        // batched SQLite transaction so multi-RefHint bundles cannot trigger `O(R)` commit unpack /
-        // resolution / fsync amplification (`R19-S5-04`).
-        let mut resolved_by_commit: HashMap<ContentHash, Option<ResolvedObject>> = HashMap::new();
-        let mut discovery_batches: Vec<(String, String, Vec<DiscoveryRecord>)> = Vec::new();
-        for ((proj, ref_name), commit_h) in refs_to_refresh {
-            let resolved_opt = resolved_by_commit
-                .entry(commit_h.clone())
-                .or_insert_with(|| self.resolve_commit(&commit_h).ok());
-            if let Some(resolved) = resolved_opt {
-                let records = build_discovery_records(&proj, &ref_name, resolved);
-                discovery_batches.push((proj, ref_name, records));
+        // Memoize BOTH `resolve_commit` AND `build_discovery_records` per unique `commit_h`,
+        // share borrowed slices across RefHints (zero per-ref cloning), cap bulk-import discovery
+        // rows at `MAX_IMPORT_DISCOVERY_ROWS`, and persist in ONE SQLite transaction (`R19-S5-04`,
+        // `R20-HC-01`).
+        let mut records_by_commit: HashMap<ContentHash, Vec<DiscoveryRecord>> = HashMap::new();
+        let mut batch_plan: Vec<(&str, &str, Option<&ContentHash>, usize)> = Vec::new();
+        let mut total_rows = 0usize;
+        for ((proj, ref_name), commit_h) in &refs_to_refresh {
+            if total_rows >= MAX_IMPORT_DISCOVERY_ROWS {
+                // Still clear any stale rows for overwritten refs without adding new rows.
+                batch_plan.push((proj.as_str(), ref_name.as_str(), None, 0));
+                continue;
             }
+            if !records_by_commit.contains_key(commit_h) {
+                let recs = self
+                    .resolve_commit(commit_h)
+                    .ok()
+                    .map(|resolved| build_discovery_records("", "", &resolved))
+                    .unwrap_or_default();
+                records_by_commit.insert(commit_h.clone(), recs);
+            }
+            let recs = &records_by_commit[commit_h];
+            let take = recs.len().min(MAX_IMPORT_DISCOVERY_ROWS - total_rows);
+            total_rows += take;
+            batch_plan.push((proj.as_str(), ref_name.as_str(), Some(commit_h), take));
         }
-        if !discovery_batches.is_empty() {
-            let refs: Vec<(&str, &str, Vec<DiscoveryRecord>)> = discovery_batches
+        if !batch_plan.is_empty() {
+            let batches: Vec<(&str, &str, &[DiscoveryRecord])> = batch_plan
                 .iter()
-                .map(|(p, r, recs)| (p.as_str(), r.as_str(), recs.clone()))
+                .map(|(p, r, ch_opt, take)| {
+                    let slice: &[DiscoveryRecord] = match ch_opt {
+                        Some(ch) => &records_by_commit[*ch][..*take],
+                        None => &[],
+                    };
+                    (*p, *r, slice)
+                })
                 .collect();
-            let _ = self.backend.replace_discovery_records_batch(&refs);
+            let _ = self.backend.replace_discovery_records_batch(&batches);
         }
         Ok(summary)
     }
@@ -3661,9 +3714,43 @@ struct DraftChain {
     writes: BTreeSet<SlotPath>,
     remove_trees: BTreeSet<SlotPath>,
     reads: FootprintSummary,
+    witnesses: Vec<ContentHash>,
     has_parent_mut: bool,
     has_destructive_parent_mut: bool,
     has_missing_delta: bool,
+}
+
+/// Apply `delta` onto `base_sh` purely in memory inside `store` without mutating `durable.sqlite`
+/// (`R20-HC-05`: unified across `commit_delta_on_ref_expect_base`, `land_draft`, and
+/// `verify_draft_deltas_match_resolved`).
+fn apply_delta_in_store(
+    store: &SpecStore,
+    base_sh: &SpecHash,
+    delta: &SpecDelta,
+) -> Result<SpecNode, DbError> {
+    if delta.remove_parents.is_empty() && delta.replace_parents.is_none() {
+        let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(base_sh.clone()));
+        child.parents.extend(delta.add_parents.iter().cloned());
+        child.clauses.extend(delta.clauses.iter().cloned());
+        Ok(child)
+    } else {
+        let mut modified = store
+            .get(base_sh)
+            .ok_or_else(|| DbError::UnknownSpecHash(base_sh.clone()))?
+            .clone();
+        if let Some(repl) = &delta.replace_parents {
+            modified.parents = repl.clone();
+        }
+        if !delta.remove_parents.is_empty() {
+            modified.parents.retain(|e| match e {
+                ParentEdge::Static { spec, .. } => !delta.remove_parents.contains(spec),
+                ParentEdge::LateBound { .. } => true,
+            });
+        }
+        modified.parents.extend(delta.add_parents.iter().cloned());
+        modified.clauses.extend(delta.clauses.iter().cloned());
+        Ok(modified)
+    }
 }
 
 fn delta_has_parent_mut(delta: &SpecDelta) -> bool {
@@ -4305,6 +4392,17 @@ fn describe_slot(slot: Option<&ResolvedSlot>) -> String {
     }
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 fn build_discovery_records(
     project: &str,
     ref_name: &str,
@@ -4313,23 +4411,28 @@ fn build_discovery_records(
     let ev = ObjectEvaluator::new(
         obj.clone(),
         EvalConfig {
-            max_steps: VIEW_EVAL_MAX_STEPS,
+            max_steps: DISCOVERY_EVAL_MAX_STEPS,
             threads: 1,
             par_threshold: usize::MAX,
         },
     );
-    let eval_s = |p: &SlotPath| -> Option<String> {
-        if !obj.slots.contains_key(p) {
+    let mut eval_calls = 0usize;
+    let mut eval_s = |p: &SlotPath| -> Option<String> {
+        if eval_calls >= MAX_DISCOVERY_EVAL_CALLS || !obj.slots.contains_key(p) {
             return None;
         }
-        ev.eval_slot(p).ok().and_then(Value::into_str)
+        eval_calls += 1;
+        ev.eval_slot(p)
+            .ok()
+            .and_then(Value::into_str)
+            .map(|s| truncate_utf8_bytes(&s, MAX_DISCOVERY_FIELD_BYTES))
     };
 
     let root_summary_path = SlotPath::new(["META", "doc", "summary"]);
     let doc_summary = eval_s(&root_summary_path).unwrap_or_default();
     let doc_tags = eval_s(&SlotPath::new(["META", "doc", "tags"])).unwrap_or_default();
 
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(obj.slots.len());
     for (path, slot) in &obj.slots {
         let mut attached_doc = path.0.clone();
         attached_doc.extend(["META".into(), "doc".into(), "summary".into()]);
@@ -4342,18 +4445,21 @@ fn build_discovery_records(
                 String::new()
             }
         });
-        let contract_repr = match slot {
-            ResolvedSlot::Abstract { contract, .. } => {
-                format!("abstract : {}", format_term_brief(contract))
-            }
-            ResolvedSlot::Term { contract, .. } => format_term_brief(contract),
-            ResolvedSlot::DataDecl { ctors, .. } => {
-                format!("data({} ctors)", ctors.len())
-            }
-            ResolvedSlot::StructDecl { fields, .. } => {
-                format!("struct({} fields)", fields.len())
-            }
-        };
+        let contract_repr = truncate_utf8_bytes(
+            &match slot {
+                ResolvedSlot::Abstract { contract, .. } => {
+                    format!("abstract : {}", format_term_brief(contract))
+                }
+                ResolvedSlot::Term { contract, .. } => format_term_brief(contract),
+                ResolvedSlot::DataDecl { ctors, .. } => {
+                    format!("data({} ctors)", ctors.len())
+                }
+                ResolvedSlot::StructDecl { fields, .. } => {
+                    format!("struct({} fields)", fields.len())
+                }
+            },
+            MAX_DISCOVERY_FIELD_BYTES,
+        );
         records.push(DiscoveryRecord {
             project: project.to_string(),
             ref_name: ref_name.to_string(),
