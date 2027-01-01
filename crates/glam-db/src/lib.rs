@@ -6048,4 +6048,491 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r16_d_trojan_commit_canonical_envelope_extract_cap_bundle_scaling() {
+        use crate::bundle::{encode_bundle, ProofImportMode};
+        use crate::codec::{pack_commit_envelope, pack_witness_envelope, WitnessPayload};
+        use glam_hash::{
+            CasEnvelope, ContentHash, Digest, GoalHash, HashAlg, InterfaceHash, NodeKind,
+            WireWriter,
+        };
+        use glam_obj::sexpr::parse_tx_sexpr;
+        use glam_obj::{ParentEdge, SpecDelta, SpecNode};
+        use glam_verify::{Pred, VerificationCondition};
+
+        let home = temp_home("audit_r16_d");
+        let db = GlamDb::open(&home).unwrap();
+
+        // ------------------------------------------------------------------
+        // 1. R16-HC-01 (CRITICAL): Trojan / crafted `CommitNode` authentication
+        //    in `land_draft` (Fast-Forward, Tier-1, Tier-2, Tier-3).
+        // ------------------------------------------------------------------
+        {
+            // (1a) Ill-typed `root_spec` imported as a commit MUST fail Fast-Forward `land_draft`!
+            db.create_project("r16_ff_ill", None).unwrap();
+            let base_ref = db.get_ref("r16_ff_ill", "head").unwrap().unwrap();
+            let base_commit = db.get_commit(&base_ref.commit_hash).unwrap();
+            let bad_delta = parse_tx_sexpr("(:tx (:introduce bad : :U64 = :true))")
+                .unwrap()
+                .delta;
+            let mut bad_spec = SpecNode::new().with_parent(ParentEdge::static_parent(
+                glam_hash::SpecHash::from_content_hash(base_commit.root_spec.clone()),
+            ));
+            bad_spec.clauses.extend(bad_delta.clauses.clone());
+            let bad_spec_h = db.put_single_spec(&bad_spec).unwrap();
+            let bad_commit_h = db
+                .put_commit(&CommitNode {
+                    parents: vec![base_ref.commit_hash.clone()],
+                    root_spec: bad_spec_h,
+                    delta: Some(bad_delta),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("bad")],
+                    witnesses: vec![],
+                    change_id: Some("bad-ff".into()),
+                    author: "attacker".into(),
+                    message: "ill-typed imported commit".into(),
+                    timestamp_s: 1,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "r16_ff_ill".into(),
+                ref_name: "wip/bad".into(),
+                kind: RefKind::Draft,
+                commit_hash: bad_commit_h,
+                base_commit: Some(base_ref.commit_hash.clone()),
+                change_id: Some("bad-ff".into()),
+                updated_at: 1,
+            })
+            .unwrap();
+            let ff_res = db.land_draft("r16_ff_ill", "wip/bad", "head", LandPolicy::AutoRebase);
+            assert!(
+                ff_res.is_err(),
+                "R16-HC-01a: Fast-Forward land_draft MUST reject unverified ill-typed imported CommitNode, got {ff_res:?}"
+            );
+
+            // (1b) Trojan `CommitNode`: benign QTT-valid `root_spec` (adds `ok = 1`) paired with
+            //      a mismatched `delta` (overrides `auth = 0` / introduces `backdoor = 999`)!
+            db.create_project("r16_trojan", None).unwrap();
+            let base_c = db
+                .commit_delta_on_ref(
+                    "r16_trojan",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce auth : :U64 = 1) (:introduce other : :U64 = 2))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "base",
+                )
+                .unwrap();
+            let base_node = db.get_commit(&base_c).unwrap();
+            // Advance `head` on an unrelated slot so `land_draft` must replay `delta` instead of FF.
+            db.commit_delta_on_ref(
+                "r16_trojan",
+                "head",
+                parse_tx_sexpr("(:tx (:override other = 3))").unwrap().delta,
+                "t",
+                "head unrelated",
+            )
+            .unwrap();
+
+            let benign_delta = parse_tx_sexpr("(:tx (:introduce ok : :U64 = 1))")
+                .unwrap()
+                .delta;
+            let mut benign_spec = SpecNode::new().with_parent(ParentEdge::static_parent(
+                glam_hash::SpecHash::from_content_hash(base_node.root_spec.clone()),
+            ));
+            benign_spec.clauses.extend(benign_delta.clauses.clone());
+            let benign_spec_h = db.put_single_spec(&benign_spec).unwrap();
+            let trojan_delta = parse_tx_sexpr("(:tx (:introduce backdoor : :U64 = 999))")
+                .unwrap()
+                .delta;
+            let trojan_commit_h = db
+                .put_commit(&CommitNode {
+                    parents: vec![base_c.clone()],
+                    root_spec: benign_spec_h,
+                    delta: Some(trojan_delta),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("ok")],
+                    witnesses: vec![],
+                    change_id: Some("trojan".into()),
+                    author: "attacker".into(),
+                    message: "benign looking".into(),
+                    timestamp_s: 2,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "r16_trojan".into(),
+                ref_name: "wip/trojan".into(),
+                kind: RefKind::Draft,
+                commit_hash: trojan_commit_h,
+                base_commit: Some(base_c.clone()),
+                change_id: Some("trojan".into()),
+                updated_at: 2,
+            })
+            .unwrap();
+            let trojan_res =
+                db.land_draft("r16_trojan", "wip/trojan", "head", LandPolicy::AutoRebase);
+            assert!(
+                trojan_res.is_err(),
+                "R16-HC-01b: land_draft MUST reject CommitNode whose delta does not reproduce root_spec, got {trojan_res:?}"
+            );
+
+            // (1c) Crafted `CommitNode` with matching `delta`/`root_spec` (overrides `other = 77`)
+            //      but forged empty `write_set = []` MUST still trigger `Tier3WriteConflict`!
+            let override_other = parse_tx_sexpr("(:tx (:override other = 77))").unwrap().delta;
+            let mut override_spec = SpecNode::new().with_parent(ParentEdge::static_parent(
+                glam_hash::SpecHash::from_content_hash(base_node.root_spec.clone()),
+            ));
+            override_spec.clauses.extend(override_other.clauses.clone());
+            let override_spec_h = db.put_single_spec(&override_spec).unwrap();
+            let forged_w_commit_h = db
+                .put_commit(&CommitNode {
+                    parents: vec![base_c.clone()],
+                    root_spec: override_spec_h,
+                    delta: Some(override_other),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![], // Forged empty write_set!
+                    witnesses: vec![],
+                    change_id: Some("forged-w".into()),
+                    author: "attacker".into(),
+                    message: "forged write_set".into(),
+                    timestamp_s: 3,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "r16_trojan".into(),
+                ref_name: "wip/forged_w".into(),
+                kind: RefKind::Draft,
+                commit_hash: forged_w_commit_h,
+                base_commit: Some(base_c.clone()),
+                change_id: Some("forged-w".into()),
+                updated_at: 3,
+            })
+            .unwrap();
+            let forged_w_out = db
+                .land_draft("r16_trojan", "wip/forged_w", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(forged_w_out, LandOutcome::Tier3WriteConflict { .. }),
+                "R16-HC-01c: forged empty write_set MUST still trigger Tier3WriteConflict, got {forged_w_out:?}"
+            );
+
+            // (1d) Crafted `CommitNode` with matching `delta`/`root_spec` (depends on `other`,
+            //      which `head` changed from `2` to `3`!) but forged empty `read_set` MUST NOT
+            //      Tier-1 commute — it must escalate to Tier 2!
+            let use_other = parse_tx_sexpr(
+                "(:tx (:introduce check_other : (:Eq :U64 (:unfold other) 2) = (:refl :U64 2)))",
+            )
+            .unwrap()
+            .delta;
+            let mut use_other_spec = SpecNode::new().with_parent(ParentEdge::static_parent(
+                glam_hash::SpecHash::from_content_hash(base_node.root_spec.clone()),
+            ));
+            use_other_spec.clauses.extend(use_other.clauses.clone());
+            let use_other_spec_h = db.put_single_spec(&use_other_spec).unwrap();
+            let forged_r_commit_h = db
+                .put_commit(&CommitNode {
+                    parents: vec![base_c.clone()],
+                    root_spec: use_other_spec_h,
+                    delta: Some(use_other),
+                    read_set: FootprintSummary::default(), // Forged empty read_set!
+                    write_set: vec![SlotPath::single("check_other")],
+                    witnesses: vec![],
+                    change_id: Some("forged-r".into()),
+                    author: "attacker".into(),
+                    message: "forged read_set".into(),
+                    timestamp_s: 4,
+                })
+                .unwrap();
+            db.upsert_ref(&RefEntry {
+                project: "r16_trojan".into(),
+                ref_name: "wip/forged_r".into(),
+                kind: RefKind::Draft,
+                commit_hash: forged_r_commit_h,
+                base_commit: Some(base_c),
+                change_id: Some("forged-r".into()),
+                updated_at: 4,
+            })
+            .unwrap();
+            let forged_r_out = db
+                .land_draft("r16_trojan", "wip/forged_r", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(forged_r_out, LandOutcome::Tier2VerificationFailed { .. }),
+                "R16-HC-01d: forged empty read_set MUST escalate & fail QTT re-check on changed dep, got {forged_r_out:?}"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // 2. R16-HA-05 (MEDIUM): Envelope canonicality for Witness, Commit
+        //    `refs`, and `FootprintSummary` ordering.
+        // ------------------------------------------------------------------
+        {
+            let dummy_h1 = ContentHash::blake3(Digest::from_bytes([0x11; 32]));
+            let dummy_h2 = ContentHash::blake3(Digest::from_bytes([0x22; 32]));
+            let dummy_h3 = ContentHash::blake3(Digest::from_bytes([0x33; 32]));
+
+            // (2a) Witness envelope with non-empty `env.refs` must be rejected.
+            let vc = VerificationCondition::new("triv", vec![], Pred::True);
+            let wit_env = pack_witness_envelope(
+                &WitnessPayload {
+                    claimed_goal: vc.goal_hash(),
+                    vc,
+                    backend: "builtin".into(),
+                    witness_trace: "trivial".into(),
+                },
+                HashAlg::Blake3_256,
+            );
+            let bad_wit = CasEnvelope::new(
+                NodeKind::Witness,
+                HashAlg::Blake3_256,
+                vec![dummy_h1.clone()],
+                wit_env.body.clone(),
+            );
+            assert!(
+                unpack_witness_envelope(&bad_wit).is_err(),
+                "R16-HA-05a: Witness envelope with non-empty refs must be rejected"
+            );
+
+            // (2b) Commit envelope with extra phantom ref in `env.refs` must be rejected.
+            let cnode = CommitNode {
+                parents: vec![dummy_h1.clone()],
+                root_spec: dummy_h2.clone(),
+                delta: None,
+                read_set: FootprintSummary::default(),
+                write_set: vec![],
+                witnesses: vec![],
+                change_id: None,
+                author: "a".into(),
+                message: "m".into(),
+                timestamp_s: 1,
+            };
+            let good_c = pack_commit_envelope(&cnode, HashAlg::Blake3_256);
+            let phantom_c = CasEnvelope::new(
+                NodeKind::Commit,
+                HashAlg::Blake3_256,
+                vec![dummy_h1.clone(), dummy_h2.clone(), dummy_h3.clone()],
+                good_c.body.clone(),
+            );
+            assert!(
+                unpack_commit_envelope(&phantom_c).is_err(),
+                "R16-HA-05b: Commit envelope with unused phantom ref must be rejected"
+            );
+
+            // (2c) Commit envelope with permuted `env.refs` (indices swapped to match!) must be rejected.
+            let mut swapped_w = WireWriter::new();
+            swapped_w.write_u32(1); // 1 parent -> RefIdx(1) = dummy_h1
+            swapped_w.write_u32(1);
+            swapped_w.write_u32(0); // root_spec -> RefIdx(0) = dummy_h2
+            swapped_w.write_u8(0); // delta = None
+            swapped_w.write_u32(0).write_u32(0).write_u8(0); // empty footprint
+            swapped_w.write_u32(0); // write_set
+            swapped_w.write_u32(0); // witnesses
+            swapped_w.write_u8(0); // change_id
+            swapped_w.write_str("a").write_str("m").write_u64(1);
+            let permuted_c = CasEnvelope::new(
+                NodeKind::Commit,
+                HashAlg::Blake3_256,
+                vec![dummy_h2.clone(), dummy_h1.clone()],
+                swapped_w.into_bytes(),
+            );
+            assert!(
+                unpack_commit_envelope(&permuted_c).is_err(),
+                "R16-HA-05c: Commit envelope with non-canonical permuted refs must be rejected"
+            );
+
+            // (2d) Commit envelope with unsorted / duplicate `FootprintSummary` keys must be rejected.
+            let mut unsort_w = WireWriter::new();
+            unsort_w.write_u32(1).write_u32(0); // 1 parent = refs[0]
+            unsort_w.write_u32(1); // root_spec = refs[1]
+            unsort_w.write_u8(0); // delta = None
+            // interfaces: 2 entries in reverse order ("z", "a")
+            unsort_w.write_u32(2);
+            glam_obj::envelope::write_slot_path(&mut unsort_w, &SlotPath::single("z"));
+            unsort_w.write_raw(&[0xAA; 32]);
+            glam_obj::envelope::write_slot_path(&mut unsort_w, &SlotPath::single("a"));
+            unsort_w.write_raw(&[0xBB; 32]);
+            unsort_w.write_u32(0).write_u8(0); // impls, artifact_guard
+            unsort_w.write_u32(0).write_u32(0).write_u8(0);
+            unsort_w.write_str("a").write_str("m").write_u64(1);
+            let unsort_c = CasEnvelope::new(
+                NodeKind::Commit,
+                HashAlg::Blake3_256,
+                vec![dummy_h1.clone(), dummy_h2.clone()],
+                unsort_w.into_bytes(),
+            );
+            assert!(
+                unpack_commit_envelope(&unsort_c).is_err(),
+                "R16-HA-05d: Commit envelope with unsorted FootprintSummary keys must be rejected"
+            );
+            let _ = InterfaceHash::from_digest(Digest::from_bytes([0; 32]));
+            let _ = GoalHash::from_digest(Digest::from_bytes([0; 32]));
+        }
+
+        // ------------------------------------------------------------------
+        // 3. R16-HC-06 (HIGH): Cumulative materialized payload cap + shared-leaf
+        //    DAG deduplication in `extract_spec_artifacts_entry`.
+        // ------------------------------------------------------------------
+        {
+            // Build a 1 MiB shared Bytes leaf via 10 doublings of a 1 KiB literal, then share it
+            // in a 10-level binary DAG Dir (`2^10 = 1024` files * 1 MiB = 1 GiB > 512 MiB cap,
+            // using only ~1 MiB RAM!).
+            let one_kb_hex = "ab".repeat(1024);
+            let src = format!(
+                r##"(:tx
+  (:introduce b0 : :Bytes = #x"{one_kb_hex}")
+  (:introduce b1 : :Bytes = (:bytes.concat b0 b0))
+  (:introduce b2 : :Bytes = (:bytes.concat b1 b1))
+  (:introduce b3 : :Bytes = (:bytes.concat b2 b2))
+  (:introduce b4 : :Bytes = (:bytes.concat b3 b3))
+  (:introduce b5 : :Bytes = (:bytes.concat b4 b4))
+  (:introduce b6 : :Bytes = (:bytes.concat b5 b5))
+  (:introduce b7 : :Bytes = (:bytes.concat b6 b6))
+  (:introduce b8 : :Bytes = (:bytes.concat b7 b7))
+  (:introduce b9 : :Bytes = (:bytes.concat b8 b8))
+  (:introduce b10 : :Bytes = (:bytes.concat b9 b9))
+  (:introduce d0 : :Dir = (:dir-insert-blob :dir-empty "leaf.bin" b10))
+  (:introduce d1 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d0) "b" d0))
+  (:introduce d2 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d1) "b" d1))
+  (:introduce d3 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d2) "b" d2))
+  (:introduce d4 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d3) "b" d3))
+  (:introduce d5 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d4) "b" d4))
+  (:introduce d6 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d5) "b" d5))
+  (:introduce d7 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d6) "b" d6))
+  (:introduce d8 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d7) "b" d7))
+  (:introduce d9 : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d8) "b" d8))
+  (:introduce asm.result : :Dir = (:dir-insert-dir (:dir-insert-dir :dir-empty "a" d9) "b" d9))
+)"##
+            );
+
+            db.create_project("r16_bomb", None).unwrap();
+            let bomb_c = db
+                .commit_delta_on_ref(
+                    "r16_bomb",
+                    "head",
+                    parse_tx_sexpr(&src).unwrap().delta,
+                    "t",
+                    "600 MiB DAG Dir bomb",
+                )
+                .unwrap();
+            let bomb_out = home.join("bomb_out");
+            let t0 = std::time::Instant::now();
+            let bomb_res = db.extract_pure_artifacts(&bomb_c, "r16_bomb", &bomb_out);
+            assert!(
+                matches!(bomb_res, Err(DbError::LimitExceeded(_))),
+                "R16-HC-06: 600 MiB DAG Dir extract MUST fail upfront with LimitExceeded, got {bomb_res:?}"
+            );
+            assert!(
+                t0.elapsed().as_secs_f64() < 2.0,
+                "R16-HC-06: cap rejection must be fast (< 2s), took {:.2}s",
+                t0.elapsed().as_secs_f64()
+            );
+            assert!(
+                !bomb_out.exists(),
+                "R16-HC-06: ZERO files or directories may be created when cap is exceeded"
+            );
+
+            // Also verify small shared-leaf DAG Dir (`sub` with `b0` = 25 KiB) extracts cleanly!
+            let ok_delta = parse_tx_sexpr(
+                r#"(:tx
+                  (:introduce small_sub : :Dir =
+                    (:dir-insert-blob (:dir-insert-blob :dir-empty "a.bin" b0) "b.bin" b0)))"#,
+            )
+            .unwrap()
+            .delta;
+            let ok_c = db
+                .commit_delta_on_ref("r16_bomb", "head", ok_delta, "t", "small shared")
+                .unwrap();
+            let ok_out = home.join("ok_out");
+            let (_, files) = db
+                .extract_pure_artifacts_target(
+                    &ok_c,
+                    "r16_bomb",
+                    &ok_out,
+                    Some(&SlotPath::single("small_sub")),
+                )
+                .unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(std::fs::read(ok_out.join("a.bin")).unwrap().len(), 1024);
+            assert_eq!(std::fs::read(ok_out.join("b.bin")).unwrap().len(), 1024);
+        }
+
+        // ------------------------------------------------------------------
+        // 4. R16-HC-07 (MEDIUM): `O(C + S)` memoized `validate_staged_spec_closure`,
+        //    deduplicated `refs_to_refresh`, and `MAX_BUNDLE_RECORDS` / `MAX_BUNDLE_REF_HINTS`.
+        // ------------------------------------------------------------------
+        {
+            // Build a 300-deep Spec chain + 300 commits + 200 duplicate RefHints!
+            let n = 300usize;
+            let mut envelopes: Vec<CasEnvelope> = Vec::with_capacity(n * 2);
+            let mut prev_spec: Option<glam_hash::SpecHash> = None;
+            let mut prev_commit: Option<ContentHash> = None;
+            let mut last_commit_h = ContentHash::blake3(Digest::from_bytes([0; 32]));
+            for i in 0..n {
+                let mut spec = SpecNode::new();
+                if let Some(ps) = prev_spec {
+                    spec = spec.with_parent(ParentEdge::static_parent(ps));
+                }
+                let s_env = spec.to_envelope(HashAlg::Blake3_256);
+                let s_h = s_env.content_hash();
+                prev_spec = Some(glam_hash::SpecHash::from_content_hash(s_h.clone()));
+                envelopes.push(s_env);
+
+                let c_env = pack_commit_envelope(
+                    &CommitNode {
+                        parents: prev_commit.into_iter().collect(),
+                        root_spec: s_h,
+                        delta: Some(SpecDelta::default()),
+                        read_set: FootprintSummary::default(),
+                        write_set: vec![],
+                        witnesses: vec![],
+                        change_id: None,
+                        author: "bench".into(),
+                        message: format!("c{i}"),
+                        timestamp_s: i as u64,
+                    },
+                    HashAlg::Blake3_256,
+                );
+                let c_h = c_env.content_hash();
+                prev_commit = Some(c_h.clone());
+                last_commit_h = c_h;
+                envelopes.push(c_env);
+            }
+            let dup_hints: Vec<(String, String, ContentHash)> = (0..200)
+                .map(|_| ("r16_chain".into(), "head".into(), last_commit_h.clone()))
+                .collect();
+            let bundle_bytes = encode_bundle(&envelopes, &dup_hints);
+            let t0 = std::time::Instant::now();
+            let sum = db
+                .import_bundle(&bundle_bytes, None, &ProofImportMode::VerifyEager)
+                .unwrap();
+            assert_eq!(sum.envelopes_imported, n * 2);
+            assert!(
+                t0.elapsed().as_secs_f64() < 1.5,
+                "R16-HC-07: 300-commit chain + 200 duplicate RefHints must import in O(C+S) (< 1.5s), took {:.2}s",
+                t0.elapsed().as_secs_f64()
+            );
+
+            // Bundle header claiming `record_count = u32::MAX` (with valid BLAKE3 footer) must be rejected immediately!
+            let mut bogus_w = WireWriter::new();
+            bogus_w.write_raw(crate::bundle::BUNDLE_MAGIC);
+            bogus_w.write_u16(crate::bundle::BUNDLE_VERSION);
+            bogus_w.write_u16(0);
+            bogus_w.write_u32(500_000); // > MAX_BUNDLE_RECORDS
+            let d = glam_hash::blake3::hash(bogus_w.as_slice());
+            bogus_w.write_raw(&d);
+            let bogus_res = db.import_bundle(
+                bogus_w.as_slice(),
+                None,
+                &ProofImportMode::VerifyEager,
+            );
+            assert!(
+                matches!(bogus_res, Err(DbError::LimitExceeded(_)) | Err(DbError::InvalidBundle(_))),
+                "R16-HC-07: oversized bundle record_count must be rejected, got {bogus_res:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

@@ -1793,6 +1793,7 @@ impl GlamDb {
         };
 
         // 1. Evaluate pure-glam target slot (default `asm.result`, or explicit `--target <slot>`).
+        const MAX_EXTRACT_TOTAL_BYTES: usize = 512 * 1024 * 1024;
         if obj.slots.contains_key(out_slot) {
             let ev = ObjectEvaluator::new(obj.clone(), EvalConfig::default());
             let val = ev.eval_slot(out_slot).map_err(|e| {
@@ -1814,12 +1815,25 @@ impl GlamDb {
                                 out_slot.to_dotted()
                             )));
                         };
-                        let bytes = blob.to_bytes();
+                        if blob.len() > MAX_EXTRACT_TOTAL_BYTES {
+                            return Err(DbError::LimitExceeded(format!(
+                                "extracted entry '{rel}' ({} bytes) exceeds {MAX_EXTRACT_TOTAL_BYTES} byte safety cap",
+                                blob.len()
+                            )));
+                        }
                         let bh = blob.content_hash();
-                        self.backend.put_artifact_blob(bh, project, &bytes)?;
-                        let dest = safe_dest(&segs)?;
-                        fs::write(&dest, &bytes)?;
-                        written.push(dest);
+                        if let Some(slice) = blob.as_contiguous_slice() {
+                            self.backend.put_artifact_blob(bh, project, slice)?;
+                            let dest = safe_dest(&segs)?;
+                            fs::write(&dest, slice)?;
+                            written.push(dest);
+                        } else {
+                            let bytes = blob.to_bytes();
+                            self.backend.put_artifact_blob(bh, project, &bytes)?;
+                            let dest = safe_dest(&segs)?;
+                            fs::write(&dest, &bytes)?;
+                            written.push(dest);
+                        }
                         return Ok((bh, written));
                     }
                     let dir_hash = dir
@@ -1829,13 +1843,49 @@ impl GlamDb {
                     let blobs = dir.try_collect_blobs().map_err(|e| {
                         DbError::InvalidInput(format!("lazy Dir extraction failed: {e}"))
                     })?;
+                    // `R16-HC-06`: enforce cumulative materialized payload cap upfront BEFORE
+                    // creating `out_dir` or writing any files (defeats DAG shared-leaf disk bombs).
+                    let total_bytes = blobs.iter().try_fold(0usize, |acc, (_, b)| {
+                        acc.checked_add(b.len())
+                            .filter(|&n| n <= MAX_EXTRACT_TOTAL_BYTES)
+                    });
+                    if total_bytes.is_none() {
+                        return Err(DbError::LimitExceeded(format!(
+                            "extracted Dir payload exceeds {MAX_EXTRACT_TOTAL_BYTES} byte safety cap"
+                        )));
+                    }
+                    // Deduplicate hashing & cache writes for DAG-shared `Arc` leaves (`R16-HC-06`).
+                    let mut leaf_hash_cache: std::collections::HashMap<
+                        (usize, usize),
+                        ArtifactHash,
+                    > = std::collections::HashMap::new();
+                    let mut stored_hashes: HashSet<ArtifactHash> = HashSet::new();
                     for (segs, blob) in blobs {
                         let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-                        let bytes = blob.to_bytes();
-                        self.backend
-                            .put_artifact_blob(blob.content_hash(), project, &bytes)?;
+                        let bh = if let Some(key) = blob.shared_leaf_key() {
+                            if let Some(&cached) = leaf_hash_cache.get(&key) {
+                                cached
+                            } else {
+                                let computed = blob.content_hash();
+                                leaf_hash_cache.insert(key, computed);
+                                computed
+                            }
+                        } else {
+                            blob.content_hash()
+                        };
                         let dest = safe_dest(&seg_refs)?;
-                        fs::write(&dest, &bytes)?;
+                        if let Some(slice) = blob.as_contiguous_slice() {
+                            if stored_hashes.insert(bh) {
+                                self.backend.put_artifact_blob(bh, project, slice)?;
+                            }
+                            fs::write(&dest, slice)?;
+                        } else {
+                            let bytes = blob.to_bytes();
+                            if stored_hashes.insert(bh) {
+                                self.backend.put_artifact_blob(bh, project, &bytes)?;
+                            }
+                            fs::write(&dest, &bytes)?;
+                        }
                         written.push(dest);
                     }
                 }
@@ -1846,7 +1896,13 @@ impl GlamDb {
                             out_slot.to_dotted()
                         )));
                     }
-                    let blob = glam_eval::BlobRope::from_bytes(bytes.as_ref().clone());
+                    if bytes.len() > MAX_EXTRACT_TOTAL_BYTES {
+                        return Err(DbError::LimitExceeded(format!(
+                            "extracted Bytes payload ({} bytes) exceeds {MAX_EXTRACT_TOTAL_BYTES} byte safety cap",
+                            bytes.len()
+                        )));
+                    }
+                    let blob = glam_eval::BlobRope::from_arc_bytes(std::sync::Arc::clone(bytes));
                     let bh = blob.content_hash();
                     primary_hash = Some(bh);
                     self.backend.put_artifact_blob(bh, project, bytes)?;
@@ -2114,13 +2170,46 @@ impl GlamDb {
         // Collect all sequential deltas, RemoveTree prefixes, & union read/write sets along `base -> draft`.
         let DraftChain {
             deltas: draft_deltas,
-            writes: draft_writes,
+            writes: mut draft_writes,
             remove_trees: draft_remove_trees,
-            reads: draft_reads,
+            reads: mut draft_reads,
             has_parent_mut: draft_has_parent_mut,
             has_destructive_parent_mut: draft_has_destructive_parent_mut,
             has_missing_delta: draft_has_missing_delta,
         } = self.collect_draft_chain(&base_commit_h, &draft_commit_h)?;
+
+        // `R16-HC-01`: authenticate `draft_commit` before landing ANY tier (never trust unverified
+        // imported/pulled `CommitNode`s!).
+        // 1. QTT-check `draft_commit.root_spec` (O(1) cache hit for locally committed drafts;
+        //    rejects ill-typed imported/pulled commits on Fast-Forward AND Tier-1!).
+        let draft_report = self.check_spec(&draft_commit.root_spec, project, None)?;
+        let draft_resolved = draft_report.resolved;
+        let base_commit = self.get_commit(&base_commit_h)?;
+        let base_resolved = self.resolve_spec(&base_commit.root_spec)?;
+
+        // 2. Always union exact resolved diff `base -> draft` into `draft_writes` and recomputed
+        //    static read footprint into `draft_reads` so forged/empty CommitNode metadata cannot
+        //    suppress Tier-3 conflicts or Tier-2 re-verification (`R16-HC-01`)!
+        draft_writes.extend(diff_resolved_slot_paths(&base_resolved, &draft_resolved));
+        let merged_draft_delta_for_reads = merge_deltas(&draft_deltas);
+        let draft_writes_vec: Vec<SlotPath> = draft_writes.iter().cloned().collect();
+        let recomputed_draft_reads = compute_edit_read_set(
+            &base_resolved,
+            &draft_resolved,
+            &draft_writes_vec,
+            Some(&merged_draft_delta_for_reads),
+        );
+        for (p, h) in recomputed_draft_reads.interfaces {
+            draft_reads.interfaces.entry(p).or_insert(h);
+        }
+        for (p, h) in recomputed_draft_reads.impls {
+            draft_reads.impls.entry(p).or_insert(h);
+        }
+        if draft_reads.artifact_guard.is_none() {
+            draft_reads.artifact_guard = recomputed_draft_reads.artifact_guard;
+        }
+
+        let mut verified_delta_matches_root = false;
 
         for _attempt in 0..16 {
             let target_entry =
@@ -2132,7 +2221,7 @@ impl GlamDb {
                     })?;
             let target_head = target_entry.commit_hash.clone();
 
-            // 0. Fast-Forward CAS
+            // 0. Fast-Forward CAS (safe because `draft_commit.root_spec` passed `check_spec` above!)
             if target_head == base_commit_h {
                 match self.backend.cas_swap_ref(
                     Some(&target_head),
@@ -2147,12 +2236,11 @@ impl GlamDb {
                     },
                 )? {
                     CasSwapOutcome::Swapped => {
-                        if let Ok(resolved) = self.resolve_commit(&draft_commit_h) {
-                            let records = build_discovery_records(project, target_ref, &resolved);
-                            let _ = self
-                                .backend
-                                .replace_discovery_records(project, target_ref, &records);
-                        }
+                        let records =
+                            build_discovery_records(project, target_ref, &draft_resolved);
+                        let _ = self
+                            .backend
+                            .replace_discovery_records(project, target_ref, &records);
                         return Ok(LandOutcome::FastForward {
                             new_commit: draft_commit_h,
                         });
@@ -2176,6 +2264,19 @@ impl GlamDb {
                 )));
             }
 
+            // `R16-HC-01`: Before replaying `draft_deltas` onto a diverged `target_head`, verify in
+            // memory (zero DB writes) that replaying `draft_deltas` onto `base_commit.root_spec`
+            // reproduces `draft_resolved` identically! Defeats Trojan `CommitNode`s whose `delta`
+            // diverges from their reviewed `root_spec`.
+            if !verified_delta_matches_root {
+                self.verify_draft_deltas_match_resolved(
+                    &base_commit.root_spec,
+                    &draft_deltas,
+                    &draft_resolved,
+                )?;
+                verified_delta_matches_root = true;
+            }
+
             // Replaying destructive `remove_parents`/`replace_parents` onto a diverged `target_head`
             // would silently corrupt `target_head`'s lightweight parent wrapper (`R2-S5-03`)!
             if draft_has_destructive_parent_mut {
@@ -2194,12 +2295,36 @@ impl GlamDb {
 
             // Collect intervening writes, RemoveTree prefixes, reads, and history metadata on `target_ref`.
             let InterveningChanges {
-                writes: intervening_writes,
+                writes: mut intervening_writes,
                 remove_trees: intervening_remove_trees,
-                reads: intervening_reads,
+                reads: mut intervening_reads,
                 reached_base,
                 has_parent_mut: intervening_has_parent_mut,
             } = self.collect_intervening_changes(&base_commit_h, &target_head)?;
+
+            let target_resolved = self.resolve_commit(&target_head)?;
+
+            // `R16-HC-01`: also union exact resolved diff `base -> target` into `intervening_writes`
+            // and recomputed read footprint into `intervening_reads` so crafted commits on `target`
+            // cannot spoof empty `write_set` / `read_set`!
+            intervening_writes.extend(diff_resolved_slot_paths(&base_resolved, &target_resolved));
+            let intervening_writes_vec: Vec<SlotPath> =
+                intervening_writes.iter().cloned().collect();
+            let recomputed_intervening_reads = compute_edit_read_set(
+                &base_resolved,
+                &target_resolved,
+                &intervening_writes_vec,
+                None,
+            );
+            for (p, h) in recomputed_intervening_reads.interfaces {
+                intervening_reads.interfaces.entry(p).or_insert(h);
+            }
+            for (p, h) in recomputed_intervening_reads.impls {
+                intervening_reads.impls.entry(p).or_insert(h);
+            }
+            if intervening_reads.artifact_guard.is_none() {
+                intervening_reads.artifact_guard = recomputed_intervening_reads.artifact_guard;
+            }
 
             // Check Tier 3 Write-Write Conflict (exact overlap + RemoveTree ancestor/descendant overlap)!
             let mut conflict_set: BTreeSet<SlotPath> = draft_writes
@@ -2229,16 +2354,13 @@ impl GlamDb {
             }
             let conflicts: Vec<SlotPath> = conflict_set.into_iter().collect();
             if !conflicts.is_empty() {
-                let base_res = self.resolve_commit(&base_commit_h)?;
-                let ours_res = self.resolve_commit(&draft_commit_h)?;
-                let theirs_res = self.resolve_commit(&target_head)?;
                 let details = conflicts
                     .iter()
                     .map(|p| ConflictDetail {
                         path: p.clone(),
-                        base_repr: describe_slot(base_res.slots.get(p)),
-                        ours_repr: describe_slot(ours_res.slots.get(p)),
-                        theirs_repr: describe_slot(theirs_res.slots.get(p)),
+                        base_repr: describe_slot(base_resolved.slots.get(p)),
+                        ours_repr: describe_slot(draft_resolved.slots.get(p)),
+                        theirs_repr: describe_slot(target_resolved.slots.get(p)),
                     })
                     .collect();
                 return Ok(LandOutcome::Tier3WriteConflict {
@@ -2255,8 +2377,6 @@ impl GlamDb {
             //      dependency cone touches BOTH `W(draft)` and `W(target)` (`R2-S5-02`)!
             //   4. Parent graph mutations (`R2-S5-03`), diverged history (`!reached_base`), and
             //      `artifact_guard` on either side (`R2-S5-Low16`) always escalate out of Tier 1!
-            let target_resolved = self.resolve_commit(&target_head)?;
-            let draft_resolved = self.resolve_commit(&draft_commit_h)?;
             let mut changed_deps = Vec::new();
             for (dp, expected_iface) in &draft_reads.interfaces {
                 let current_iface = target_resolved
@@ -2456,6 +2576,10 @@ impl GlamDb {
 
             // Tier 1: Disjoint writes AND untouched symmetric read footprint -> instant sound commutation!
             if changed_deps.is_empty() {
+                // `R16-HC-01`: defense-in-depth cached QTT check on `rebased_spec` before
+                // committing Tier 1 (O(1) `typecheck_facts` cache hits for valid local drafts;
+                // fail-closed against any unverified imported/pulled target or draft commit!).
+                self.check_spec(&rebased_spec, project, None)?;
                 let merged_delta = merge_deltas(&draft_deltas);
                 let rebased_commit_h = self.put_commit(&CommitNode {
                     parents: vec![target_head.clone()],
@@ -2704,6 +2828,96 @@ impl GlamDb {
         self.put_single_spec(&new_spec)
     }
 
+    /// Hydrate any `ParentEdge::Static` specs referenced inside `delta` (including nested `Extend`
+    /// sub-deltas) into an in-memory `SpecStore` without mutating `durable.sqlite` (`R16-HC-01`).
+    fn hydrate_delta_static_refs(
+        &self,
+        store: &mut SpecStore,
+        delta: &SpecDelta,
+    ) -> Result<(), DbError> {
+        let mut stack: Vec<&SpecDelta> = vec![delta];
+        while let Some(d) = stack.pop() {
+            for p in d
+                .add_parents
+                .iter()
+                .chain(d.replace_parents.iter().flatten())
+            {
+                if let ParentEdge::Static { spec, .. } = p
+                    && store.get(spec).is_none()
+                {
+                    self.hydrate_spec_into(spec.as_content_hash(), store)?;
+                }
+            }
+            for c in &d.clauses {
+                if let ClauseKind::Extend(sub) = &c.kind {
+                    stack.push(sub);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify in memory (zero DB writes) that replaying `deltas` onto `base_spec_cas` reproduces
+    /// `expected_resolved` identically (`R16-HC-01`: defeats Trojan `CommitNode`s whose recorded
+    /// `delta` does not match their reviewed `root_spec`).
+    fn verify_draft_deltas_match_resolved(
+        &self,
+        base_spec_cas: &ContentHash,
+        deltas: &[SpecDelta],
+        expected_resolved: &ResolvedObject,
+    ) -> Result<(), DbError> {
+        let (mut store, mut cur_sh) = self.hydrate_spec_store(base_spec_cas)?;
+        for d in deltas {
+            self.hydrate_delta_static_refs(&mut store, d)?;
+            let new_spec = if d.remove_parents.is_empty() && d.replace_parents.is_none() {
+                let mut child = SpecNode::new().with_parent(ParentEdge::static_parent(cur_sh));
+                child.parents.extend(d.add_parents.iter().cloned());
+                child.clauses.extend(d.clauses.iter().cloned());
+                child
+            } else {
+                let mut modified = store
+                    .get(&cur_sh)
+                    .ok_or_else(|| DbError::UnknownSpecHash(cur_sh.clone()))?
+                    .clone();
+                if let Some(repl) = &d.replace_parents {
+                    modified.parents = repl.clone();
+                }
+                if !d.remove_parents.is_empty() {
+                    modified.parents.retain(|e| match e {
+                        ParentEdge::Static { spec, .. } => !d.remove_parents.contains(spec),
+                        ParentEdge::LateBound { .. } => true,
+                    });
+                }
+                modified.parents.extend(d.add_parents.iter().cloned());
+                modified.clauses.extend(d.clauses.iter().cloned());
+                modified
+            };
+            cur_sh = store.insert(new_spec);
+        }
+        let replayed = resolve_object(&mut store, cur_sh).map_err(|e| {
+            DbError::InvalidInput(format!(
+                "draft commit SpecDelta chain fails resolution when replayed on base: {e}"
+            ))
+        })?;
+        let mismatch = replayed.firewall_digest != expected_resolved.firewall_digest
+            || !diff_resolved_slot_paths(&replayed, expected_resolved).is_empty()
+            || replayed.slots.len() != expected_resolved.slots.len()
+            || replayed.slots.iter().any(|(p, rs)| {
+                expected_resolved.slots.get(p).is_none_or(|es| {
+                    slot_structurally_changed(rs, es)
+                        || replayed.slot_provenance.get(p)
+                            != expected_resolved.slot_provenance.get(p)
+                })
+            });
+        if mismatch {
+            return Err(DbError::InvalidInput(
+                "draft commit SpecDelta chain does not match draft root_spec (tampered CommitNode)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn collect_draft_chain(
         &self,
         base: &ContentHash,
@@ -2753,6 +2967,9 @@ impl GlamDb {
                 }
                 if delta_has_destructive_parent_mut(&d) {
                     has_destructive_parent_mut = true;
+                }
+                for w in collect_delta_writes(&d) {
+                    writes.insert(w);
                 }
                 for pfx in collect_delta_remove_trees(&d) {
                     remove_trees.insert(pfx);
@@ -2831,6 +3048,9 @@ impl GlamDb {
                             glam_hash::CanonicalHasher::new(b"trait_bundle_guard").finish(),
                         )
                     });
+                }
+                for w in collect_delta_writes(d) {
+                    writes.insert(w);
                 }
                 for pfx in collect_delta_remove_trees(d) {
                     remove_trees.insert(pfx);
@@ -3119,7 +3339,10 @@ impl GlamDb {
             now_unix_s(),
         )?;
 
-        let mut refs_to_refresh: Vec<(String, String, ContentHash)> = Vec::new();
+        // Deduplicate `(project, ref_name)` (last-write-wins) so duplicate RefHints in an imported
+        // bundle cannot trigger repeated full object hydration/resolution (`R16-HC-07`).
+        let mut refs_to_refresh: std::collections::BTreeMap<(String, String), ContentHash> =
+            std::collections::BTreeMap::new();
         if let Some((proj, ref_name)) = project_override {
             let commit_h = summary
                 .ref_hints
@@ -3131,14 +3354,14 @@ impl GlamDb {
                         "bundle contains no commit envelope to bind to '{proj}/{ref_name}'"
                     ))
                 })?;
-            refs_to_refresh.push((proj.to_string(), ref_name.to_string(), commit_h));
+            refs_to_refresh.insert((proj.to_string(), ref_name.to_string()), commit_h);
         } else {
             for (proj, ref_name, commit_h) in &summary.ref_hints {
-                refs_to_refresh.push((proj.clone(), ref_name.clone(), commit_h.clone()));
+                refs_to_refresh.insert((proj.clone(), ref_name.clone()), commit_h.clone());
             }
         }
 
-        for (proj, ref_name, commit_h) in refs_to_refresh {
+        for ((proj, ref_name), commit_h) in refs_to_refresh {
             self.refresh_discovery_for_ref(&proj, &ref_name, &commit_h)?;
         }
         Ok(summary)

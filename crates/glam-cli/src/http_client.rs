@@ -544,7 +544,9 @@ pub(crate) fn pull_cas_wavefront_checked(
         staged_envelopes.push(env);
     }
 
-    // Zero-parse transitive `NodeKind::Spec` closure verification BEFORE any DB writes (`R6-S5-03`, `H2`).
+    // Zero-parse transitive `NodeKind::Spec` closure verification BEFORE any DB writes
+    // with shared `verified_specs` memoization (`R6-S5-03`, `H2`, `R16-HC-07`).
+    let mut verified_specs: HashSet<ContentHash> = HashSet::new();
     for (ch, commit) in &staged_commits {
         validate_staged_spec_closure(
             db.backend(),
@@ -552,6 +554,7 @@ pub(crate) fn pull_cas_wavefront_checked(
             &staged_envelopes,
             &commit.root_spec,
             &ch.to_string(),
+            &mut verified_specs,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -570,6 +573,7 @@ pub(crate) fn pull_cas_wavefront_checked(
                 &staged_envelopes,
                 root_hash,
                 &root_hash.to_string(),
+                &mut verified_specs,
             )
             .map_err(|e| e.to_string())?;
         } else if renv.kind == NodeKind::Commit {
@@ -580,6 +584,7 @@ pub(crate) fn pull_cas_wavefront_checked(
                 &staged_envelopes,
                 &c.root_spec,
                 &root_hash.to_string(),
+                &mut verified_specs,
             )
             .map_err(|e| e.to_string())?;
             if let Some(exp_sh) = expected_commit_root_spec

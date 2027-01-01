@@ -161,6 +161,32 @@ impl BlobRope {
         self.len() == 0
     }
 
+    /// Stable address identity key when this `BlobRope` is a single `Arc`-backed leaf
+    /// (`Leaf` or `SharedLeaf`), allowing extractors to deduplicate hashing and cache writes
+    /// across DAG-shared directory entries (`R16-HC-06`).
+    #[inline]
+    pub fn shared_leaf_key(&self) -> Option<(usize, usize)> {
+        match self {
+            BlobRope::Leaf { bytes } => {
+                Some((Arc::as_ptr(bytes) as *const u8 as usize, bytes.len()))
+            }
+            BlobRope::SharedLeaf { bytes } => Some((Arc::as_ptr(bytes) as usize, bytes.len())),
+            _ => None,
+        }
+    }
+
+    /// Borrow contiguous bytes directly without cloning when this `BlobRope` is `Empty`, `Leaf`,
+    /// or `SharedLeaf` (`R16-HC-06`).
+    #[inline]
+    pub fn as_contiguous_slice(&self) -> Option<&[u8]> {
+        match self {
+            BlobRope::Empty => Some(&[]),
+            BlobRope::Leaf { bytes } => Some(bytes.as_ref()),
+            BlobRope::SharedLeaf { bytes } => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Read `[offset .. offset + count]` in `O(height + count)` time, forcing ONLY
     /// lazy leaves that actually intersect the requested byte range!
     pub fn read_slice(&self, offset: usize, count: usize) -> Vec<u8> {

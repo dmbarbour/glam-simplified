@@ -34,6 +34,10 @@ use crate::types::{CommitNode, RefEntry, RefKind, StoredProofCert, VerificationS
 pub const BUNDLE_MAGIC: &[u8; 8] = b"GLAMBND1";
 pub const BUNDLE_VERSION: u16 = 1;
 pub const CHECKER_VERSION: &str = "glam-sym-bv64-v1";
+/// Maximum total records accepted in a single `glam-bundle-v1` archive (`R16-HC-07`).
+pub const MAX_BUNDLE_RECORDS: usize = 200_000;
+/// Maximum `0x02` ref-hint records accepted in a single `glam-bundle-v1` archive (`R16-HC-07`).
+pub const MAX_BUNDLE_REF_HINTS: usize = 10_000;
 
 /// Typed wire record tag inside `glam-bundle-v1` streams (`H1`).
 #[repr(u8)]
@@ -110,18 +114,23 @@ pub fn verify_witness_envelope(
     }
 }
 
-/// Shared zero-parse transitive `NodeKind::Spec` closure check across staged + persisted envelopes (`H2`).
+/// Shared zero-parse transitive `NodeKind::Spec` closure check across staged + persisted envelopes
+/// with cross-call `verified_specs` memoization (`H2`, `R16-HC-07`: `O(C + S)` instead of `O(C * S)`).
 pub fn validate_staged_spec_closure<B: StorageBackend>(
     backend: &B,
     staged_by_hash: &HashMap<ContentHash, usize>,
     staged_envelopes: &[CasEnvelope],
     root_spec: &ContentHash,
     label: &str,
+    verified_specs: &mut HashSet<ContentHash>,
 ) -> Result<(), DbError> {
+    if verified_specs.contains(root_spec) {
+        return Ok(());
+    }
     let mut visited: HashSet<ContentHash> = HashSet::new();
     let mut work: Vec<ContentHash> = vec![root_spec.clone()];
     while let Some(sh) = work.pop() {
-        if !visited.insert(sh.clone()) {
+        if verified_specs.contains(&sh) || !visited.insert(sh.clone()) {
             continue;
         }
         if let Some(&idx) = staged_by_hash.get(&sh) {
@@ -133,7 +142,9 @@ pub fn validate_staged_spec_closure<B: StorageBackend>(
                 )));
             }
             for parent in &env.refs {
-                work.push(parent.clone());
+                if !verified_specs.contains(parent) {
+                    work.push(parent.clone());
+                }
             }
         } else if let Some(existing) = backend.get_envelope(&sh)? {
             if existing.kind != NodeKind::Spec {
@@ -143,7 +154,9 @@ pub fn validate_staged_spec_closure<B: StorageBackend>(
                 )));
             }
             for parent in existing.refs {
-                work.push(parent);
+                if !verified_specs.contains(&parent) {
+                    work.push(parent);
+                }
             }
         } else {
             return Err(DbError::InvalidBundle(format!(
@@ -151,6 +164,8 @@ pub fn validate_staged_spec_closure<B: StorageBackend>(
             )));
         }
     }
+    // Only commit verified hashes into the shared memo AFTER the entire closure succeeds!
+    verified_specs.extend(visited);
     Ok(())
 }
 
@@ -317,6 +332,11 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
     }
     let _flags = r.read_u16()?;
     let record_count = r.read_u32()? as usize;
+    if record_count > MAX_BUNDLE_RECORDS {
+        return Err(DbError::LimitExceeded(format!(
+            "bundle record_count {record_count} exceeds {MAX_BUNDLE_RECORDS} safety cap"
+        )));
+    }
 
     let mut staged_envelopes: Vec<CasEnvelope> = Vec::new();
     let mut staged_by_hash: HashMap<ContentHash, usize> = HashMap::new();
@@ -361,6 +381,11 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                 staged_envelopes.push(env);
             }
             BundleRecordTag::RefHint => {
+                if ref_hints.len() >= MAX_BUNDLE_REF_HINTS {
+                    return Err(DbError::LimitExceeded(format!(
+                        "bundle exceeds {MAX_BUNDLE_REF_HINTS} ref-hint safety cap"
+                    )));
+                }
                 let proj = r.read_str()?;
                 let ref_name = r.read_str()?;
                 let commit_hash = ContentHash::decode_wire(&mut r)?;
@@ -376,23 +401,23 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
         )));
     }
 
-    // Zero-parse transitive `NodeKind::Spec` closure verification (`R5-S5-04`).
-    let check_spec_closure = |root_spec: &ContentHash, label: &str| -> Result<(), DbError> {
+    // Zero-parse transitive `NodeKind::Spec` closure verification with shared `verified_specs`
+    // memo across all commits and ref targets (`R5-S5-04`, `R16-HC-07`).
+    let mut verified_specs: HashSet<ContentHash> = HashSet::new();
+
+    // Validate every staged `Commit`'s `root_spec` closure in Phase 1 (`R5-S5-04`).
+    for (ch, commit_node) in &staged_commits {
         validate_staged_spec_closure(
             backend,
             &staged_by_hash,
             &staged_envelopes,
-            root_spec,
-            label,
-        )
-    };
-
-    // Validate every staged `Commit`'s `root_spec` closure in Phase 1 (`R5-S5-04`).
-    for (ch, commit_node) in &staged_commits {
-        check_spec_closure(&commit_node.root_spec, &ch.to_string())?;
+            &commit_node.root_spec,
+            &ch.to_string(),
+            &mut verified_specs,
+        )?;
     }
 
-    let check_commit_hash = |commit_hash: &ContentHash, label: &str| -> Result<(), DbError> {
+    let mut check_commit_hash = |commit_hash: &ContentHash, label: &str| -> Result<(), DbError> {
         if let Some(&idx) = staged_by_hash.get(commit_hash) {
             let k = staged_envelopes[idx].kind;
             if k != NodeKind::Commit {
@@ -402,7 +427,14 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                 )));
             }
             if let Some(c) = staged_commits.get(commit_hash) {
-                check_spec_closure(&c.root_spec, label)?;
+                validate_staged_spec_closure(
+                    backend,
+                    &staged_by_hash,
+                    &staged_envelopes,
+                    &c.root_spec,
+                    label,
+                    &mut verified_specs,
+                )?;
             }
             return Ok(());
         }
@@ -418,12 +450,22 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
             )));
         }
         let c = unpack_commit_envelope(&existing)?;
-        check_spec_closure(&c.root_spec, label)?;
+        validate_staged_spec_closure(
+            backend,
+            &staged_by_hash,
+            &staged_envelopes,
+            &c.root_spec,
+            label,
+            &mut verified_specs,
+        )?;
         Ok(())
     };
 
     // Validate `--as` target OR every `0x02` ref hint in Phase 1 BEFORE persisting anything!
+    // Deduplicate staged ref entries by `(project, ref_name)` (last-write-wins) so duplicate hints
+    // cannot amplify Phase-2 SQLite writes (`R16-HC-07`).
     let mut staged_ref_entries: Vec<RefEntry> = Vec::new();
+    let mut staged_ref_idx: HashMap<(String, String), usize> = HashMap::new();
     if let Some((proj, ref_name)) = project_override {
         let commit_h = ref_hints
             .first()
@@ -456,7 +498,7 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
             }
             check_commit_hash(commit_hash, &format!("{proj}/{ref_name}"))?;
             if bind_refs {
-                staged_ref_entries.push(RefEntry {
+                let entry = RefEntry {
                     project: proj.clone(),
                     ref_name: ref_name.clone(),
                     kind: RefKind::Head,
@@ -464,7 +506,14 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                     base_commit: None,
                     change_id: None,
                     updated_at: ref_timestamp_s,
-                });
+                };
+                let key = (proj.clone(), ref_name.clone());
+                if let Some(&pos) = staged_ref_idx.get(&key) {
+                    staged_ref_entries[pos] = entry;
+                } else {
+                    staged_ref_idx.insert(key, staged_ref_entries.len());
+                    staged_ref_entries.push(entry);
+                }
             }
         }
     }
