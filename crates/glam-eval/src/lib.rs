@@ -6338,4 +6338,154 @@ mod tests {
             Value::Int(IntKind::U64, 82)
         );
     }
+
+    #[test]
+    fn audit_r18_b_dynamic_sort_match_pi_pair_global() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let run_slot = |src: &str, slot: &str| -> Result<Value, EvalError> {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep = check_object(&mut store, &mut cache, &std_eval_env(), h)
+                .unwrap_or_else(|e| panic!("check_object failed: {e:?}\n{src}"));
+            ObjectEvaluator::new(
+                rep.resolved,
+                EvalConfig {
+                    max_steps: 200_000,
+                    threads: 1,
+                    par_threshold: usize::MAX,
+                },
+            )
+            .eval_slot(&SlotPath::from_dotted(slot))
+        };
+
+        // 1. R18-HA-01a / R18-HB-02 / R18-HC-05: Dynamic `Term::Match` returning `:Type 0`
+        //    must evaluate scrutinee & matching arm to recover `Value::ErasedMeta` flags.
+        let src_match = r#"(:tx
+          (:data Flag () (IsProp) (IsU64))
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce dyn_match : (:pi (($f : (:-> :Unit Flag))) :U64) =
+            (:lam (($f : (:-> :Unit Flag)))
+              (:let ($T : (:Type 0))
+                (:match ($f ()) Flag (:Type 0)
+                  (:arm IsProp () :Prop)
+                  (:arm IsU64 () :U64))
+                (:let ($x : $T) (abs_poly $T ()) 81))))
+          (:introduce main : :U64 =
+            (dyn_match (:lam (($u : :Unit)) (:ctor Flag.IsProp)))))"#;
+        assert_eq!(
+            run_slot(src_match, "main").expect("R18-HA-01a/HB-02/HC-05: dynamic Match : Type 0"),
+            Value::Int(IntKind::U64, 81)
+        );
+
+        // 2. R18-HA-01b: Callable body `Term::If` returning `:Type 0` in `apply_callable_to_slot`
+        //    must recover dynamic `Value::ErasedMeta` flags instead of calling static `erased_slot_for_term`.
+        let src_if_body = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce choose_ty : (:pi (($f : (:-> :Unit :Bool))) (:Type 0)) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:if ($f ()) :Prop :U64)))
+          (:introduce main : :U64 =
+            (:let ($T : (:Type 0)) (choose_ty (:lam (($u : :Unit)) :true))
+              (:let ($x : $T) (abs_poly $T ()) 82))))"#;
+        assert_eq!(
+            run_slot(src_if_body, "main").expect("R18-HA-01b: apply_callable_to_slot(If) : Type 0"),
+            Value::Int(IntKind::U64, 82)
+        );
+
+        // 3. R18-HA-02 / R18-HB-03: `Pi(..., Sort)` type-returning functions passed as higher-order
+        //    `Lam` args, bound in `Let`, or selected by `If` must remain runnable `SecondClass`!
+        let src_pi_sort = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce choose_ty : (:-> :Bool (:Type 0)) =
+            (:lam (($b : :Bool)) (:if $b :Prop :U64)))
+          (:introduce ret_prop : (:-> :Unit (:Type 0)) =
+            (:lam (($u : :Unit)) :Prop))
+          (:introduce ret_u64 : (:-> :Unit (:Type 0)) =
+            (:lam (($u : :Unit)) :U64))
+          (:introduce dyn_ho : (:pi (($f : (:-> :Bool (:Type 0))) ($b : :Bool)) :U64) =
+            (:lam (($f : (:-> :Bool (:Type 0))) ($b : :Bool))
+              (:let ($T : (:Type 0)) ($f $b)
+                (:let ($x : $T) (abs_poly $T ()) 83))))
+          (:introduce main_ho : :U64 = (dyn_ho choose_ty :true))
+          (:introduce main_ho_lam : :U64 =
+            (dyn_ho (:lam (($b : :Bool)) (:if $b :Prop :U64)) :true))
+          (:introduce main_let : :U64 =
+            (:let ($f : (:-> :Bool (:Type 0))) (:lam (($b : :Bool)) (:if $b :Prop :U64))
+              (:let ($T : (:Type 0)) ($f :true)
+                (:let ($x : $T) (abs_poly $T ()) 84))))
+          (:introduce main_if_fn : :U64 =
+            (:let ($T : (:Type 0)) ((:if :true ret_prop ret_u64) ())
+              (:let ($x : $T) (abs_poly $T ()) 85))))"#;
+        assert_eq!(
+            run_slot(src_pi_sort, "main_ho").expect("R18-HA-02/HB-03a: HO global Pi -> Type 0"),
+            Value::Int(IntKind::U64, 83)
+        );
+        assert_eq!(
+            run_slot(src_pi_sort, "main_ho_lam").expect("R18-HA-02/HB-03b: HO Lam Pi -> Type 0"),
+            Value::Int(IntKind::U64, 83)
+        );
+        assert_eq!(
+            run_slot(src_pi_sort, "main_let").expect("R18-HA-02/HB-03c: Let Pi -> Type 0"),
+            Value::Int(IntKind::U64, 84)
+        );
+        assert_eq!(
+            run_slot(src_pi_sort, "main_if_fn")
+                .expect("R18-HA-02/HB-03d: If-selected Pi -> Type 0"),
+            Value::Int(IntKind::U64, 85)
+        );
+
+        // 4. R18-HA-06a: Dependent `Term::Pair` must respect `v1`'s runtime `ErasedMeta`!
+        let src_dep_pair = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce mk_dep_pair :
+            (:pi (($f : (:-> :Unit :Bool))) (:sigma ($T : (:Type 0)) $T)) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:pair
+                (:if ($f ()) :Prop :U64)
+                (abs_poly (:if ($f ()) :Prop :U64) ())
+                : (:sigma ($T : (:Type 0)) $T))))
+          (:introduce main : :U64 =
+            (:let-pair ($T $x) (mk_dep_pair (:lam (($u : :Unit)) :true)) 86)))"#;
+        assert_eq!(
+            run_slot(src_dep_pair, "main")
+                .expect("R18-HA-06a: dependent Pair respects v1 ErasedMeta"),
+            Value::Int(IntKind::U64, 86)
+        );
+
+        // 5. R18-HA-06b: Dynamic `Sort`-typed `Global` slot and `Sort::Comp` `Let` annotation!
+        let src_global_comp = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:abstract abs_fn : (:pi ((~T : (:Comp 0)) ($u : :Unit)) ~T))
+          (:introduce dyn_ty : (:Type 0) =
+            (:if (:array-get :Bool 1 (:array-tabulate :Bool 1 (:lam (($i : :U64)) :true)) 0)
+              :Prop
+              :U64))
+          (:introduce main_global : :U64 =
+            (:let ($T : (:Type 0)) dyn_ty
+              (:let ($x : $T) (abs_poly $T ()) 87)))
+          (:introduce dyn_comp : (:pi (($f : (:-> :Unit :Bool))) :U64) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:let ($C : (:Comp 0))
+                (:if ($f ()) (:-> :U64 :U64) (:-> (:& :U64) (:Eq :U64 0 0)))
+                (:let ($x : $C) (abs_fn $C ()) 88))))
+          (:introduce main_comp : :U64 =
+            (dyn_comp (:lam (($u : :Unit)) :false))))"#;
+        assert_eq!(
+            run_slot(src_global_comp, "main_global")
+                .expect("R18-HA-06b1: dynamic Sort-typed Global slot"),
+            Value::Int(IntKind::U64, 87)
+        );
+        assert_eq!(
+            run_slot(src_global_comp, "main_comp")
+                .expect("R18-HA-06b2: dynamic Sort::Comp annotation"),
+            Value::Int(IntKind::U64, 88)
+        );
+    }
 }
