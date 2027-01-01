@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use glam_db::{
@@ -1131,21 +1131,7 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         let pkg = db
             .export_spec_lean_package(&resolved.root_spec_cas, proj, ref_name)
             .map_err(|e| e.to_string())?;
-        // Normalize `<dir>` before `symlink_metadata()` so trailing `/` or `/.` cannot bypass
-        // POSIX `lstat(2)` symlink detection (`R15-S5-02`).
-        let norm_dir: PathBuf = dir.components().collect();
-        if norm_dir.as_os_str().is_empty() {
-            return Err("invalid empty --export-lean directory".into());
-        }
-        if norm_dir
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(format!(
-                "refusing to traverse symlink at '{}'",
-                dir.display()
-            ));
-        }
+        let norm_dir = reject_symlink_path(&dir, "--export-lean directory")?;
         fs::create_dir_all(&norm_dir)
             .map_err(|e| format!("create lean export dir '{}': {e}", dir.display()))?;
         let canon_dir = fs::canonicalize(&norm_dir)
@@ -1888,7 +1874,15 @@ fn cmd_export(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             with_proofs,
         )
         .map_err(|e| e.to_string())?;
-    fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+    let norm_out = reject_symlink_path(&out_path, "export output path")?;
+    if let Some(parent) = norm_out.parent()
+        && !parent.as_os_str().is_empty()
+        && parent != Path::new("/")
+        && parent != std::env::temp_dir()
+    {
+        let _ = reject_symlink_path(parent, "export output directory")?;
+    }
+    fs::write(&norm_out, &bytes).map_err(|e| e.to_string())?;
     println!(
         "Exported glam-bundle-v1 -> {} ({} bytes, {} envelopes, {} witnesses, root={})",
         out_path.display(),
@@ -1898,6 +1892,25 @@ fn cmd_export(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         sum.root_hash.short_hex()
     );
     Ok(())
+}
+
+/// Normalize `path` via `components().collect()` before checking `lstat(2)` symlink metadata
+/// so trailing `/` or `/.` cannot bypass symlink refusal (`R15-S5-02`, `R16-HB-L3`/`L4`).
+fn reject_symlink_path(path: &Path, label: &str) -> Result<PathBuf, String> {
+    let norm: PathBuf = path.components().collect();
+    if norm.as_os_str().is_empty() {
+        return Err(format!("invalid empty {label}"));
+    }
+    if norm
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!(
+            "refusing to traverse or overwrite symlink at '{}'",
+            path.display()
+        ));
+    }
+    Ok(norm)
 }
 
 fn cmd_import(ctx: &CliContext, args: &[String]) -> Result<(), String> {

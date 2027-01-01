@@ -58,15 +58,33 @@ fn write_footprint(w: &mut WireWriter, fp: &FootprintSummary) {
 fn read_footprint(r: &mut WireReader<'_>) -> Result<FootprintSummary, DbError> {
     let ilen = r.read_u32()? as usize;
     let mut interfaces = BTreeMap::new();
+    let mut prev_iface: Option<glam_obj::SlotPath> = None;
     for _ in 0..ilen {
         let p = read_slot_path(r)?;
+        if let Some(ref prev) = prev_iface
+            && &p <= prev
+        {
+            return Err(DbError::InvalidBundle(
+                "non-canonical footprint: interface keys must be strictly increasing".into(),
+            ));
+        }
+        prev_iface = Some(p.clone());
         let d = InterfaceHash::from_digest(read_digest(r)?);
         interfaces.insert(p, d);
     }
     let mlen = r.read_u32()? as usize;
     let mut impls = BTreeMap::new();
+    let mut prev_impl: Option<glam_obj::SlotPath> = None;
     for _ in 0..mlen {
         let p = read_slot_path(r)?;
+        if let Some(ref prev) = prev_impl
+            && &p <= prev
+        {
+            return Err(DbError::InvalidBundle(
+                "non-canonical footprint: impl keys must be strictly increasing".into(),
+            ));
+        }
+        prev_impl = Some(p.clone());
         let d = ImplHash::from_digest(read_digest(r)?);
         impls.insert(p, d);
     }
@@ -173,6 +191,25 @@ pub fn unpack_commit_envelope(env: &CasEnvelope) -> Result<CommitNode, DbError> 
     if !r.is_eof() {
         return Err(glam_hash::HashError::TrailingBytes(r.remaining()).into());
     }
+    // `R16-HA-05`: enforce canonical `env.refs` (exact interning order, zero unused/duplicate refs).
+    let mut expected_refs = RefTable::default();
+    for p in &parents {
+        let _ = expected_refs.intern(p.clone());
+    }
+    let _ = expected_refs.intern(root_spec.clone());
+    if let Some(d) = &delta {
+        let mut scratch = WireWriter::new();
+        write_spec_delta(&mut scratch, &mut expected_refs, d);
+    }
+    for wh in &witnesses {
+        let _ = expected_refs.intern(wh.clone());
+    }
+    if expected_refs.into_refs() != env.refs {
+        return Err(DbError::InvalidBundle(
+            "non-canonical commit envelope refs table (unused, duplicate, or out-of-order refs)"
+                .into(),
+        ));
+    }
     Ok(CommitNode {
         parents,
         root_spec,
@@ -217,6 +254,13 @@ pub fn unpack_witness_envelope(env: &CasEnvelope) -> Result<WitnessPayload, DbEr
             expected: "witness",
             found: env.kind.name(),
         });
+    }
+    // `R16-HA-05`: canonical witness envelopes carry no `refs`.
+    if !env.refs.is_empty() {
+        return Err(DbError::InvalidBundle(format!(
+            "non-canonical witness envelope carries {} unexpected refs",
+            env.refs.len()
+        )));
     }
     let mut r = WireReader::new(&env.body);
     let name = r.read_str()?;

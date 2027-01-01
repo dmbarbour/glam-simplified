@@ -1919,4 +1919,60 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_r16_d_cli_export_symlink_refusal() {
+        let home = temp_dir("audit_r16_d_export_sym");
+        let ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+        dispatch(&ctx, &["init".into()]).unwrap();
+
+        let victim_file = home.join("victim.txt");
+        std::fs::write(&victim_file, b"DO_NOT_TOUCH").unwrap();
+        let sym_file = home.join("export_sym.glam");
+        std::os::unix::fs::symlink(&victim_file, &sym_file).unwrap();
+
+        let err1 = dispatch(
+            &ctx,
+            &[
+                "export".into(),
+                "-o".into(),
+                sym_file.to_string_lossy().into_owned(),
+            ],
+        )
+        .expect_err("R16-D: glam export -o <symlink> must refuse to overwrite symlink");
+        assert!(
+            err1.contains("symlink"),
+            "unexpected error for export -o symlink: {err1}"
+        );
+        assert_eq!(std::fs::read(&victim_file).unwrap(), b"DO_NOT_TOUCH");
+
+        let victim_dir = home.join("victim_dir");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let sym_dir = home.join("sym_dir");
+        std::os::unix::fs::symlink(&victim_dir, &sym_dir).unwrap();
+        let through_sym = sym_dir.join("out.glam");
+        let err2 = dispatch(
+            &ctx,
+            &[
+                "export".into(),
+                "-o".into(),
+                through_sym.to_string_lossy().into_owned(),
+            ],
+        )
+        .expect_err("R16-D: glam export -o <symlink_dir>/out.glam must refuse to traverse symlinked dir");
+        assert!(
+            err2.contains("symlink"),
+            "unexpected error for export through symlink dir: {err2}"
+        );
+        assert!(std::fs::read_dir(&victim_dir).unwrap().next().is_none());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
