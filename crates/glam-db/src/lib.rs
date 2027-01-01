@@ -6051,8 +6051,8 @@ mod tests {
 
     #[test]
     fn audit_r16_d_trojan_commit_canonical_envelope_extract_cap_bundle_scaling() {
-        use crate::bundle::{encode_bundle, ProofImportMode};
-        use crate::codec::{pack_commit_envelope, pack_witness_envelope, WitnessPayload};
+        use crate::bundle::{ProofImportMode, encode_bundle};
+        use crate::codec::{WitnessPayload, pack_commit_envelope, pack_witness_envelope};
         use glam_hash::{
             CasEnvelope, ContentHash, Digest, GoalHash, HashAlg, InterfaceHash, NodeKind,
             WireWriter,
@@ -6118,9 +6118,11 @@ mod tests {
                 .commit_delta_on_ref(
                     "r16_trojan",
                     "head",
-                    parse_tx_sexpr("(:tx (:introduce auth : :U64 = 1) (:introduce other : :U64 = 2))")
-                        .unwrap()
-                        .delta,
+                    parse_tx_sexpr(
+                        "(:tx (:introduce auth : :U64 = 1) (:introduce other : :U64 = 2))",
+                    )
+                    .unwrap()
+                    .delta,
                     "t",
                     "base",
                 )
@@ -6180,7 +6182,9 @@ mod tests {
 
             // (1c) Crafted `CommitNode` with matching `delta`/`root_spec` (overrides `other = 77`)
             //      but forged empty `write_set = []` MUST still trigger `Tier3WriteConflict`!
-            let override_other = parse_tx_sexpr("(:tx (:override other = 77))").unwrap().delta;
+            let override_other = parse_tx_sexpr("(:tx (:override other = 77))")
+                .unwrap()
+                .delta;
             let mut override_spec = SpecNode::new().with_parent(ParentEdge::static_parent(
                 glam_hash::SpecHash::from_content_hash(base_node.root_spec.clone()),
             ));
@@ -6522,13 +6526,13 @@ mod tests {
             bogus_w.write_u32(500_000); // > MAX_BUNDLE_RECORDS
             let d = glam_hash::blake3::hash(bogus_w.as_slice());
             bogus_w.write_raw(&d);
-            let bogus_res = db.import_bundle(
-                bogus_w.as_slice(),
-                None,
-                &ProofImportMode::VerifyEager,
-            );
+            let bogus_res =
+                db.import_bundle(bogus_w.as_slice(), None, &ProofImportMode::VerifyEager);
             assert!(
-                matches!(bogus_res, Err(DbError::LimitExceeded(_)) | Err(DbError::InvalidBundle(_))),
+                matches!(
+                    bogus_res,
+                    Err(DbError::LimitExceeded(_)) | Err(DbError::InvalidBundle(_))
+                ),
                 "R16-HC-07: oversized bundle record_count must be rejected, got {bogus_res:?}"
             );
         }

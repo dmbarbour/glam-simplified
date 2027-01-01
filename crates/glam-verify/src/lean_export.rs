@@ -1291,8 +1291,7 @@ impl<'a> TermExporter<'a> {
         let tgt_ty = infer_with_locals(self.env, &self.locals, target)
             .map_err(|e| format!("cannot infer Borrow target type: {e:?}"))?;
         let tgt_arity = self.bound_prop_arity(&tgt_ty, target, depth)?;
-        let tgt_whnf =
-            whnf(self.env, &tgt_ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| tgt_ty.clone());
+        let tgt_whnf = whnf(self.env, &tgt_ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| tgt_ty.clone());
         self.push_local(Usage::Many, borrow_wrap(tgt_whnf), tgt_arity);
         let obs_ty = infer_with_locals(self.env, &self.locals, obs)
             .map_err(|e| format!("cannot infer Borrow obs type: {e:?}"));
@@ -1341,10 +1340,12 @@ impl<'a> TermExporter<'a> {
         ctor_idx: usize,
         subst_budget: &mut usize,
     ) -> Result<usize, String> {
-        let decl = self
-            .env
-            .get_inductive(&scrut.data_name)
-            .ok_or_else(|| format!("inductive '{}' not registered in export Env", scrut.data_name))?;
+        let decl = self.env.get_inductive(&scrut.data_name).ok_or_else(|| {
+            format!(
+                "inductive '{}' not registered in export Env",
+                scrut.data_name
+            )
+        })?;
         let cdecl = decl
             .ctors
             .get(ctor_idx)
@@ -1592,14 +1593,14 @@ impl<'a> TermExporter<'a> {
                     let mut all_prop = true;
                     let mut arm_err: Option<String> = None;
                     for arm in &arms_c {
-                        let n_fields = match self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut sb)
-                        {
-                            Ok(n) => n,
-                            Err(e) => {
-                                arm_err = Some(e);
-                                break;
-                            }
-                        };
+                        let n_fields =
+                            match self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut sb) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    arm_err = Some(e);
+                                    break;
+                                }
+                            };
                         let r = self.is_lean_prop_valued_type_inner(&arm.body, steps);
                         self.pop_locals(n_fields);
                         match r {
@@ -2745,7 +2746,11 @@ impl<'a> TermExporter<'a> {
                 if arms.is_empty() {
                     return Ok(format!("((nomatch {scrut_s}) : {ret_s})"));
                 }
-                let n_idx_wildcards = self.indexed_inds.get(&scrut.data_name).copied().unwrap_or(0);
+                let n_idx_wildcards = self
+                    .indexed_inds
+                    .get(&scrut.data_name)
+                    .copied()
+                    .unwrap_or(0);
                 let mut subst_budget = MAX_SUBST_NODES;
                 let mut rendered_arms = Vec::with_capacity(arms.len());
                 let mut arm_prop_arities: Vec<Option<usize>> = Vec::with_capacity(arms.len());
@@ -3770,20 +3775,19 @@ pub fn export_resolved_object_to_lean(
                     }
                 };
                 let val_res = exp.emit_term(elab, 0);
-                let eff_u_res: Result<Option<u32>, String> =
-                    if ty_res.is_ok() && val_res.is_ok() {
-                        if let Ok(Term::Sort(s)) = whnf(&env, contract, EXPORT_WHNF_FUEL) {
-                            if s.is_prop() || rewritten_prop_arity == Some(0) {
-                                Ok(Some(0))
-                            } else {
-                                exp.effective_lean_universe_of_type(elab, 0).map(Some)
-                            }
+                let eff_u_res: Result<Option<u32>, String> = if ty_res.is_ok() && val_res.is_ok() {
+                    if let Ok(Term::Sort(s)) = whnf(&env, contract, EXPORT_WHNF_FUEL) {
+                        if s.is_prop() || rewritten_prop_arity == Some(0) {
+                            Ok(Some(0))
                         } else {
-                            Ok(None)
+                            exp.effective_lean_universe_of_type(elab, 0).map(Some)
                         }
                     } else {
                         Ok(None)
-                    };
+                    }
+                } else {
+                    Ok(None)
+                };
                 match (ty_res, val_res, eff_u_res) {
                     (Ok(ty_s), Ok(val_s), Ok(eff_u)) => {
                         let lname = slot_lean_name(name);
@@ -5167,16 +5171,17 @@ mod tests {
     #[test]
     fn audit_r16_c_lean_export_unified_borrow_ctor_eq_match_dos() {
         let mut store = SpecStore::new();
-        let check_and_export = |store: &mut SpecStore, src: &str, label: &str| -> LeanObjectExport {
-            let doc = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse {label}: {e:?}"));
-            let root = store.insert(SpecNode {
-                parents: doc.delta.add_parents,
-                clauses: doc.delta.clauses,
-            });
-            let rep = check_object(store, &mut CheckCache::new(), &std_eval_env(), root)
-                .unwrap_or_else(|e| panic!("check {label}: {e:?}"));
-            export_resolved_object_to_lean(&rep.resolved, label)
-        };
+        let check_and_export =
+            |store: &mut SpecStore, src: &str, label: &str| -> LeanObjectExport {
+                let doc = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse {label}: {e:?}"));
+                let root = store.insert(SpecNode {
+                    parents: doc.delta.add_parents,
+                    clauses: doc.delta.clauses,
+                });
+                let rep = check_object(store, &mut CheckCache::new(), &std_eval_env(), root)
+                    .unwrap_or_else(|e| panic!("check {label}: {e:?}"));
+                export_resolved_object_to_lean(&rep.resolved, label)
+            };
 
         // 1. R16-HA-06 & R16-HB-09 & R16-HB-06 & R16-HB-07:
         //    Borrow of Comp/Prop, Match returning Comp/Prop (arity 0 & arity 1), Let returning
@@ -5231,9 +5236,9 @@ mod tests {
             exp_prop.lean_source
         );
         assert!(
-            exp_prop
-                .lean_source
-                .contains("def slot_match_5f_arity1 : ((v0 : slot_Flag) → ((v1 : (BitVec 64)) → Prop))"),
+            exp_prop.lean_source.contains(
+                "def slot_match_5f_arity1 : ((v0 : slot_Flag) → ((v1 : (BitVec 64)) → Prop))"
+            ),
             "R16-HB-07: match_arity1 must rewrite codomain to Prop:\n{}",
             exp_prop.lean_source
         );
@@ -5252,7 +5257,9 @@ mod tests {
             exp_prop.lean_source
         );
         assert!(
-            exp_prop.lean_source.contains("def slot_borrow_5f_lin_5f_comp : Prop"),
+            exp_prop
+                .lean_source
+                .contains("def slot_borrow_5f_lin_5f_comp : Prop"),
             "R16-HA-06/HB-09: borrow_lin_comp must rewrite to Prop:\n{}",
             exp_prop.lean_source
         );
@@ -5299,7 +5306,12 @@ mod tests {
             .iter()
             .map(|(s, _)| s.as_str())
             .collect();
-        for must_skip in ["bad_ctor_univ", "bad_ctor_prop", "bad_match_ty", "mk_nonunif"] {
+        for must_skip in [
+            "bad_ctor_univ",
+            "bad_ctor_prop",
+            "bad_match_ty",
+            "mk_nonunif",
+        ] {
             assert!(
                 skipped_clashes.contains(must_skip),
                 "R16-HB-05/08: '{must_skip}' must be cleanly skipped; exported={:?}, skipped={:?}",

@@ -2236,8 +2236,7 @@ impl GlamDb {
                     },
                 )? {
                     CasSwapOutcome::Swapped => {
-                        let records =
-                            build_discovery_records(project, target_ref, &draft_resolved);
+                        let records = build_discovery_records(project, target_ref, &draft_resolved);
                         let _ = self
                             .backend
                             .replace_discovery_records(project, target_ref, &records);

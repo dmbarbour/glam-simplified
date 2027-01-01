@@ -1966,7 +1966,9 @@ mod tests {
                 through_sym.to_string_lossy().into_owned(),
             ],
         )
-        .expect_err("R16-D: glam export -o <symlink_dir>/out.glam must refuse to traverse symlinked dir");
+        .expect_err(
+            "R16-D: glam export -o <symlink_dir>/out.glam must refuse to traverse symlinked dir",
+        );
         assert!(
             err2.contains("symlink"),
             "unexpected error for export through symlink dir: {err2}"
