@@ -5920,4 +5920,131 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r15_s5_tier2_base_commit_and_trailing_slash_symlink() {
+        use glam_eval::EvalConfig;
+        use glam_obj::{SlotPath, parse_tx_sexpr};
+
+        let home = temp_home("audit_r15_s5");
+        let db = GlamDb::open(&home).unwrap();
+
+        // R15-S5-01: Tier-2 Re-Verified `land_draft` into a draft target must preserve
+        // `target_entry.base_commit` so subsequent landing of the parent draft does not drop commits.
+        let c0_delta = parse_tx_sexpr("(:tx (:introduce a : :U64 = 1) (:introduce b : :U64 = 2))")
+            .unwrap()
+            .delta;
+        let _init = db.create_project("nested_t2", None).unwrap();
+        let c0 = db
+            .commit_delta_on_ref("nested_t2", "head", c0_delta, "t", "C0 init")
+            .unwrap();
+        let parent_entry = db.open_draft("nested_t2", "parent", "head").unwrap();
+        assert_eq!(parent_entry.base_commit, Some(c0.clone()));
+
+        let c1_delta = parse_tx_sexpr("(:tx (:override a = 10))").unwrap().delta;
+        db.commit_delta_on_ref("nested_t2", "wip/parent", c1_delta, "t", "C1 a=10")
+            .unwrap();
+        let _child_entry = db.open_draft("nested_t2", "child", "wip/parent").unwrap();
+        let c2_delta = parse_tx_sexpr("(:tx (:override b = (:unfold a)))")
+            .unwrap()
+            .delta;
+        db.commit_delta_on_ref("nested_t2", "wip/child", c2_delta, "t", "C2 b=unfold a")
+            .unwrap();
+        let c3_delta = parse_tx_sexpr("(:tx (:override a = 20))").unwrap().delta;
+        db.commit_delta_on_ref("nested_t2", "wip/parent", c3_delta, "t", "C3 a=20")
+            .unwrap();
+
+        let out_child = db
+            .land_draft(
+                "nested_t2",
+                "wip/child",
+                "wip/parent",
+                LandPolicy::AutoRebase,
+            )
+            .unwrap();
+        assert!(
+            matches!(out_child, LandOutcome::Tier2Reverified { .. }),
+            "expected Tier2Reverified for child -> parent, got {out_child:?}"
+        );
+        let parent_after = db.get_ref("nested_t2", "wip/parent").unwrap().unwrap();
+        assert_eq!(
+            parent_after.base_commit,
+            Some(c0.clone()),
+            "R15-S5-01: Tier2Reverified land into a draft target must preserve target_entry.base_commit"
+        );
+
+        let out_parent = db
+            .land_draft("nested_t2", "wip/parent", "head", LandPolicy::AutoRebase)
+            .unwrap();
+        assert!(
+            matches!(out_parent, LandOutcome::FastForward { .. }),
+            "expected FastForward for parent -> head, got {out_parent:?}"
+        );
+        let head_entry = db.get_ref("nested_t2", "head").unwrap().unwrap();
+        let head_commit = db.get_commit(&head_entry.commit_hash).unwrap();
+        let a_val = db
+            .eval_spec_slot(
+                &head_commit.root_spec,
+                &SlotPath::single("a"),
+                EvalConfig::default(),
+            )
+            .unwrap();
+        let b_val = db
+            .eval_spec_slot(
+                &head_commit.root_spec,
+                &SlotPath::single("b"),
+                EvalConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            a_val,
+            glam_eval::Value::Int(glam_kernel::IntKind::U64, 20),
+            "R15-S5-01: parent commits C1/C3 (a=20) must not be dropped"
+        );
+        assert_eq!(
+            b_val,
+            glam_eval::Value::Int(glam_kernel::IntKind::U64, 20),
+            "R15-S5-01: b must observe a=20"
+        );
+
+        // R15-S5-03: Trailing `/` or `/.` on symlink `out_dir` must NOT bypass `lstat(2)` guard.
+        #[cfg(unix)]
+        {
+            let art_delta =
+                parse_tx_sexpr(r#"(:tx (:introduce asm.result : :Bytes = #x"deadbeef"))"#)
+                    .unwrap()
+                    .delta;
+            let _art_init = db.create_project("sym_art", None).unwrap();
+            let art_c = db
+                .commit_delta_on_ref("sym_art", "head", art_delta, "t", "art")
+                .unwrap();
+            let art_commit = db.get_commit(&art_c).unwrap();
+            let victim = home.join("victim_real_dir");
+            std::fs::create_dir_all(&victim).unwrap();
+            let sym_link = home.join("sym_out");
+            std::os::unix::fs::symlink(&victim, &sym_link).unwrap();
+
+            for suffix in ["", "/", "/."] {
+                let target_path = PathBuf::from(format!("{}{}", sym_link.display(), suffix));
+                let res = db.extract_spec_artifacts_entry(
+                    &art_commit.root_spec,
+                    "sym_art",
+                    &target_path,
+                    None,
+                    None,
+                );
+                assert!(
+                    res.is_err(),
+                    "R15-S5-03: extract_spec_artifacts_entry must reject symlink out_dir '{}'",
+                    target_path.display()
+                );
+            }
+            assert!(
+                std::fs::read_dir(&victim).unwrap().next().is_none(),
+                "R15-S5-03: victim directory must remain untouched"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
