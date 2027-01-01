@@ -163,14 +163,14 @@ impl BlobRope {
 
     /// Stable address identity key when this `BlobRope` is a single `Arc`-backed leaf
     /// (`Leaf` or `SharedLeaf`), allowing extractors to deduplicate hashing and cache writes
-    /// across DAG-shared directory entries (`R16-HC-06`).
+    /// across DAG-shared directory entries (`R16-HC-06`, `R17-S3-L3`).
     #[inline]
-    pub fn shared_leaf_key(&self) -> Option<(usize, usize)> {
+    pub fn shared_leaf_key(&self) -> Option<(u8, usize, usize)> {
         match self {
             BlobRope::Leaf { bytes } => {
-                Some((Arc::as_ptr(bytes) as *const u8 as usize, bytes.len()))
+                Some((0u8, Arc::as_ptr(bytes) as *const u8 as usize, bytes.len()))
             }
-            BlobRope::SharedLeaf { bytes } => Some((Arc::as_ptr(bytes) as usize, bytes.len())),
+            BlobRope::SharedLeaf { bytes } => Some((1u8, Arc::as_ptr(bytes) as usize, bytes.len())),
             _ => None,
         }
     }
@@ -605,6 +605,16 @@ impl Dir {
                         let h = match b {
                             BlobRope::SharedLeaf { bytes } => {
                                 let blob_key = (2u8, Arc::as_ptr(bytes) as usize);
+                                if let Some(&cached) = memo.get(&blob_key) {
+                                    cached
+                                } else {
+                                    let computed = b.content_hash();
+                                    memo.insert(blob_key, computed);
+                                    computed
+                                }
+                            }
+                            BlobRope::Leaf { bytes } => {
+                                let blob_key = (3u8, Arc::as_ptr(bytes) as *const u8 as usize);
                                 if let Some(&cached) = memo.get(&blob_key) {
                                     cached
                                 } else {
