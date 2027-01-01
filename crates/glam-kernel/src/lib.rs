@@ -8442,4 +8442,200 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r19_s1_recursive_flag_lam_prop_mult_and_replace_guard() {
+        // 1. R19-S1-01a: `register_inductive_group` MUST compute `is_recursive` BEFORE the fixpoint
+        //    loop so a recursive inductive `R` is NEVER accepted as `IsFlat(R)` during group check!
+        {
+            let mut env = Env::new();
+            let r_ty = Term::DataTy {
+                name: "R".into(),
+                args: vec![],
+            };
+            let group = vec![
+                (
+                    "R".into(),
+                    vec![],
+                    vec![
+                        CtorDecl {
+                            name: "Base".into(),
+                            fields: vec![],
+                        },
+                        CtorDecl {
+                            name: "Step".into(),
+                            fields: vec![(Usage::Zero, r_ty.clone())],
+                        },
+                    ],
+                    ResourceMode::UNRESTRICTED,
+                ),
+                (
+                    "BoxFlat".into(),
+                    vec![(Usage::Zero, Term::is_flat(r_ty.clone()))],
+                    vec![CtorDecl {
+                        name: "MkBF".into(),
+                        fields: vec![],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+                (
+                    "S".into(),
+                    vec![],
+                    vec![CtorDecl {
+                        name: "MkS".into(),
+                        fields: vec![(
+                            Usage::Many,
+                            Term::DataTy {
+                                name: "BoxFlat".into(),
+                                args: vec![Term::flat_proof(r_ty)],
+                            },
+                        )],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+            ];
+            assert!(
+                env.register_inductive_group(group).is_err(),
+                "R19-S1-01a: FlatProof of recursive inductive R in same group must be rejected"
+            );
+        }
+
+        // 2. R19-S1-01b: Recursive 1-ctor inductive `R` in same group must NOT fire struct-eta!
+        {
+            let mut env = Env::new();
+            let r_ty = Term::DataTy {
+                name: "R".into(),
+                args: vec![],
+            };
+            let proj_b = Term::Match {
+                scrutinee: Term::Var(0).into(),
+                ret_ty: Term::BoolTy.into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 2,
+                    body: Term::Var(1),
+                }],
+            };
+            let proj_r = Term::Match {
+                scrutinee: Term::Var(0).into(),
+                ret_ty: r_ty.clone().into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 2,
+                    body: Term::Var(0),
+                }],
+            };
+            let reconstructed = Term::Ctor {
+                data_name: "R".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![proj_b, proj_r],
+            };
+            let bogus_eta_eq = Term::eq(
+                Term::eq(r_ty.clone(), reconstructed, Term::Var(0)),
+                Term::refl(r_ty.clone(), Term::Var(0)),
+                Term::refl(r_ty.clone(), Term::Var(0)),
+            );
+            let group = vec![
+                (
+                    "R".into(),
+                    vec![],
+                    vec![CtorDecl {
+                        name: "MkR".into(),
+                        fields: vec![(Usage::Many, Term::BoolTy), (Usage::Many, r_ty.clone())],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+                (
+                    "S".into(),
+                    vec![(Usage::Zero, r_ty)],
+                    vec![CtorDecl {
+                        name: "MkS".into(),
+                        fields: vec![(Usage::Zero, bogus_eta_eq)],
+                    }],
+                    ResourceMode::UNRESTRICTED,
+                ),
+            ];
+            assert!(
+                env.register_inductive_group(group).is_err(),
+                "R19-S1-01b: recursive 1-ctor R in same group must not satisfy struct-eta"
+            );
+        }
+
+        // 3. R19-S1-02: `Term::Lam` MUST enforce `Usage::One` on `Prop`-sorted binders (matching
+        //    `Term::Let` and `Typing.lean` for Quantitative Subject Reduction!).
+        {
+            let mut env = Env::new();
+            env.insert_opaque(GlobalKey::slot("P"), Term::prop());
+            env.insert_opaque(GlobalKey::slot("p0"), Term::slot("P"));
+            let pre_beta = Term::let_in(
+                Usage::One,
+                Term::slot("P"),
+                Term::slot("p0"),
+                Term::app(
+                    Term::lam(Usage::One, Term::slot("P"), Term::UnitVal),
+                    Term::Var(0),
+                ),
+            );
+            assert!(
+                check(&env, &pre_beta, &Term::UnitTy).is_err(),
+                "R19-S1-02: Lam(One, P : Prop, UnitVal) dropping its linear Prop param must be rejected"
+            );
+        }
+
+        // 4. R19-S1-03: `Env::replace_inductive_group` MUST enter `DepthGuard` so stale `INFER_STEPS`
+        //    from a prior `ReductionFuelExhausted` call never spuriously rejects valid replacement!
+        {
+            // Exhaust `INFER_STEPS` on this thread first via a deep open Let unwind:
+            let mut open_t = Term::refl(Term::type_u(0), Term::Var(0));
+            for _ in 0..13 {
+                open_t = Term::let_in(
+                    Usage::Zero,
+                    Term::type_u(0),
+                    Term::sigma(Usage::Many, Term::Var(0), Term::Var(1)),
+                    open_t,
+                );
+            }
+            open_t = Term::let_in(Usage::Zero, Term::type_u(0), Term::Var(2000), open_t);
+            for _ in 0..2_000 {
+                open_t = Term::let_in(Usage::Many, Term::UnitTy, Term::UnitVal, open_t);
+            }
+            let wrapped = Term::lam(Usage::Zero, Term::type_u(0), open_t);
+            assert!(matches!(
+                infer_closed(&Env::new(), &wrapped),
+                Err(KernelError::ReductionFuelExhausted)
+            ));
+
+            // Immediately call `replace_inductive_group` on an env with unrelated transparent decls:
+            let mut env = Env::new();
+            env.insert_transparent(GlobalKey::slot("g"), Term::UnitTy, Term::UnitVal);
+            env.insert_transparent(GlobalKey::slot("h"), Term::UnitTy, Term::slot("g"));
+            env.register_inductive(
+                "Foo",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkFoo".into(),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
+            env.replace_inductive_group(vec![(
+                "Foo".into(),
+                vec![],
+                vec![CtorDecl {
+                    name: "MkFoo2".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::UNRESTRICTED,
+            )])
+            .expect("R19-S1-03: replace_inductive_group must reset INFER_STEPS via DepthGuard");
+        }
+
+        // 5. R19-S1-04: `Term::PartialEq` normalizes `IntVal` payloads matching `Term::encode` & `def_eq`.
+        assert_eq!(
+            Term::IntVal(IntKind::U8, 0x101),
+            Term::IntVal(IntKind::U8, 0x01),
+            "R19-S1-04: IntVal PartialEq must normalize bit width"
+        );
+    }
 }

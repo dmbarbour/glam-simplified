@@ -908,7 +908,9 @@ impl Term {
             StrVal(a) => matches!(other, StrVal(b) if a == b),
             BoolVal(a) => matches!(other, BoolVal(b) if a == b),
             IntTy(a) => matches!(other, IntTy(b) if a == b),
-            IntVal(k1, v1) => matches!(other, IntVal(k2, v2) if k1 == k2 && v1 == v2),
+            IntVal(k1, v1) => {
+                matches!(other, IntVal(k2, v2) if k1 == k2 && k1.normalize(*v1) == k2.normalize(*v2))
+            }
             BytesVal(a) => matches!(other, BytesVal(b) if a == b),
             Pi {
                 mult: a,
