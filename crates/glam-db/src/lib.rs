@@ -7473,4 +7473,473 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r20_e_discovery_cap_multicommit_ff_witness_and_rebase_scaling() {
+        use crate::bundle::{ProofImportMode, encode_bundle};
+        use crate::codec::{WitnessPayload, pack_commit_envelope, pack_witness_envelope};
+        use glam_hash::{ContentHash, HashAlg};
+        use glam_obj::{ParentEdge, SlotPath, SpecNode, pack_spec_envelope, parse_tx_sexpr};
+        use glam_verify::{Pred, SymExpr, VerificationCondition};
+
+        let home = temp_home("r20_e");
+        let db = GlamDb::open(&home).unwrap();
+
+        let count_cas_nodes = |dir: &std::path::Path| -> i64 {
+            let conn = rusqlite::Connection::open(dir.join("durable.sqlite")).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM cas_nodes", [], |r| r.get(0))
+                .unwrap()
+        };
+        let count_discovery_rows = |dir: &std::path::Path| -> i64 {
+            let conn = rusqlite::Connection::open(dir.join("cache.sqlite")).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM discovery_index", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // ------------------------------------------------------------------
+        // 1. R20-HC-01: Multi-RefHint + large `META.doc.tags` amplification
+        //    bomb MUST evaluate discovery once per unique commit, truncate
+        //    discovery fields to <= 512 UTF-8 bytes, and cap total bulk-import
+        //    discovery rows cleanly!
+        // ------------------------------------------------------------------
+        {
+            let home_disc = temp_home("r20_e_disc");
+            let db_disc = GlamDb::open(&home_disc).unwrap();
+
+            // Build a 4 KiB string (`2^12` via 12 doublings) in a tiny expression + 20 slots.
+            let mut tx = String::from("(:tx\n");
+            tx.push_str("  (:introduce META.doc.summary : :Str = \"r20 discovery summary\")\n");
+            tx.push_str(
+                "  (:introduce META.doc.tags : :Str = \
+                 (:let ($a0 : :Str) \"a\" \
+                  (:let ($a1 : :Str) (:str.concat $a0 $a0) \
+                   (:let ($a2 : :Str) (:str.concat $a1 $a1) \
+                    (:let ($a3 : :Str) (:str.concat $a2 $a2) \
+                     (:let ($a4 : :Str) (:str.concat $a3 $a3) \
+                      (:let ($a5 : :Str) (:str.concat $a4 $a4) \
+                       (:let ($a6 : :Str) (:str.concat $a5 $a5) \
+                        (:let ($a7 : :Str) (:str.concat $a6 $a6) \
+                         (:let ($a8 : :Str) (:str.concat $a7 $a7) \
+                          (:let ($a9 : :Str) (:str.concat $a8 $a8) \
+                           (:let ($a10 : :Str) (:str.concat $a9 $a9) \
+                            (:let ($a11 : :Str) (:str.concat $a10 $a10) \
+                             (:str.concat $a11 $a11))))))))))))))\n",
+            );
+            for i in 0..20 {
+                tx.push_str(&format!("  (:introduce s{i} : :U64 = {i})\n"));
+            }
+            tx.push(')');
+            let parsed = parse_tx_sexpr(&tx).expect("parse discovery bomb tx");
+            let spec_node = SpecNode {
+                parents: vec![],
+                clauses: parsed.delta.clauses,
+            };
+            let spec_env = pack_spec_envelope(&spec_node, HashAlg::Blake3_256);
+            let spec_h = spec_env.content_hash();
+            let commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: spec_h,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "dos".into(),
+                    message: "big tags".into(),
+                    timestamp_s: 1,
+                },
+                HashAlg::Blake3_256,
+            );
+            let commit_h = commit_env.content_hash();
+            // 2,000 RefHints x 22 slots = 44,000 uncapped rows!
+            let hints: Vec<(String, String, ContentHash)> = (0..2_000)
+                .map(|i| ("r20_disc".into(), format!("r{i:04}"), commit_h.clone()))
+                .collect();
+            let bundle = encode_bundle(&[spec_env, commit_env], &hints);
+
+            let t0 = std::time::Instant::now();
+            db_disc
+                .import_bundle(&bundle, None, &ProofImportMode::VerifyEager)
+                .expect("R20-HC-01: bundle import must succeed");
+            let elapsed_ms = t0.elapsed().as_millis();
+            assert!(
+                elapsed_ms < 2_500,
+                "R20-HC-01: multi-RefHint import must evaluate discovery once per commit (took {elapsed_ms} ms)"
+            );
+
+            let hits = db_disc
+                .search_discovery("r20 discovery summary", Some("r20_disc"))
+                .expect("search discovery");
+            assert!(
+                !hits.is_empty(),
+                "R20-HC-01: indexed discovery records must remain searchable"
+            );
+            for rec in &hits {
+                assert!(
+                    rec.doc_tags.len() <= 512,
+                    "R20-HC-01: doc_tags must be truncated to <= 512 bytes, got {}",
+                    rec.doc_tags.len()
+                );
+                assert!(
+                    rec.doc_summary.len() <= 512,
+                    "R20-HC-01: doc_summary must be truncated to <= 512 bytes, got {}",
+                    rec.doc_summary.len()
+                );
+            }
+            let total_rows = count_discovery_rows(&home_disc);
+            assert!(
+                total_rows <= 25_000,
+                "R20-HC-01: bulk-import discovery rows must be capped (got {total_rows} rows)"
+            );
+            let _ = std::fs::remove_dir_all(&home_disc);
+        }
+
+        // ------------------------------------------------------------------
+        // 2. R20-HB-02: Multi-commit draft Fast-Forward MUST authenticate
+        //    witnesses across EVERY commit in `base..tip`, not only the tip!
+        // ------------------------------------------------------------------
+        {
+            db.create_project("r20_hb02", None).unwrap();
+            let c0 = db
+                .commit_delta_on_ref(
+                    "r20_hb02",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "c0",
+                )
+                .unwrap();
+            let c0_spec = db.get_commit(&c0).unwrap().root_spec;
+
+            // Seed a forged witness via `ProofImportMode::Lazy`.
+            let false_vc = VerificationCondition::new(
+                "forged_r20_hb02",
+                vec![],
+                Pred::Eq(SymExpr::Const(1), SymExpr::Const(2)),
+            );
+            let forged_wit_env = pack_witness_envelope(
+                &WitnessPayload {
+                    claimed_goal: false_vc.goal_hash(),
+                    vc: false_vc,
+                    backend: "external".into(),
+                    witness_trace: "lrat-v1:\n999 0 0\n".into(),
+                },
+                HashAlg::Blake3_256,
+            );
+            let forged_wit_h = forged_wit_env.content_hash();
+
+            let d1 = parse_tx_sexpr("(:tx (:introduce b : :U64 = 2))")
+                .unwrap()
+                .delta;
+            let c1_spec_node = SpecNode {
+                parents: vec![ParentEdge::static_parent(
+                    glam_hash::SpecHash::from_content_hash(c0_spec),
+                )],
+                clauses: d1.clauses.clone(),
+            };
+            let c1_spec_env = pack_spec_envelope(&c1_spec_node, HashAlg::Blake3_256);
+            let c1_spec_h = c1_spec_env.content_hash();
+            let c1_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![c0.clone()],
+                    root_spec: c1_spec_h,
+                    delta: Some(d1),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("b")],
+                    witnesses: vec![forged_wit_h.clone()],
+                    change_id: Some("r20-hb02".into()),
+                    author: "attacker".into(),
+                    message: "c1 forged wit".into(),
+                    timestamp_s: 10,
+                },
+                HashAlg::Blake3_256,
+            );
+            let c1_h = c1_env.content_hash();
+            let lazy_b = encode_bundle(&[forged_wit_env, c1_spec_env, c1_env], &[]);
+            db.import_bundle(&lazy_b, None, &ProofImportMode::Lazy)
+                .expect("lazy import c1 with forged witness");
+
+            db.upsert_ref(&RefEntry {
+                project: "r20_hb02".into(),
+                ref_name: "wip/multi_forged".into(),
+                kind: RefKind::Draft,
+                commit_hash: c1_h,
+                base_commit: Some(c0),
+                change_id: Some("r20-hb02".into()),
+                updated_at: 10,
+            })
+            .unwrap();
+
+            // Commit a clean follow-up `C2` (`witnesses = []`) on top of `C1`!
+            db.commit_delta_on_ref(
+                "r20_hb02",
+                "wip/multi_forged",
+                parse_tx_sexpr("(:tx (:introduce c : :U64 = 3))")
+                    .unwrap()
+                    .delta,
+                "attacker",
+                "c2 clean tip",
+            )
+            .unwrap();
+
+            // Fast-Forward MUST reject because intermediate commit `C1` carries `forged_wit_h`!
+            let ff_res = db.land_draft(
+                "r20_hb02",
+                "wip/multi_forged",
+                "head",
+                LandPolicy::AutoRebase,
+            );
+            assert!(
+                ff_res.is_err(),
+                "R20-HB-02a: multi-commit Fast-Forward MUST reject forged witness on intermediate commit C1, got {ff_res:?}"
+            );
+
+            // Advance `head` disjointly; Tier-1 rebase MUST succeed and strip `forged_wit_h`!
+            let head2 = db
+                .commit_delta_on_ref(
+                    "r20_hb02",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce d : :U64 = 4))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "advance head",
+                )
+                .unwrap();
+            let landed = db
+                .land_draft(
+                    "r20_hb02",
+                    "wip/multi_forged",
+                    "head",
+                    LandPolicy::AutoRebase,
+                )
+                .expect("R20-HB-02b: Tier-1 rebase should succeed after stripping forged witness");
+            let LandOutcome::Tier1Commuted { new_commit, .. } = landed else {
+                panic!("expected Tier1Commuted, got {landed:?}");
+            };
+            let mut cur = new_commit;
+            while cur != head2 {
+                let c = db.get_commit(&cur).unwrap();
+                assert!(
+                    !c.witnesses.contains(&forged_wit_h),
+                    "R20-HB-02b: rebased commit chain must not contain forged witness"
+                );
+                cur = c.parents[0].clone();
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 3. R20-HC-05: Zero orphan `SpecNode` writes on failed Tier-2 land
+        //    AND `O(D)` rebase latency on a deep multi-commit draft chain!
+        // ------------------------------------------------------------------
+        {
+            // (a) Failed Tier-2 QTT + Failed Tier-2 Hoare must leave ZERO orphan SpecNodes!
+            db.create_project("r20_hc05_qtt", None).unwrap();
+            db.commit_delta_on_ref(
+                "r20_hc05_qtt",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce x : :U64 = 1))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "base x=1",
+            )
+            .unwrap();
+            db.open_draft("r20_hc05_qtt", "bad_t2", "head").unwrap();
+            for step in 1..=3 {
+                db.commit_delta_on_ref(
+                    "r20_hc05_qtt",
+                    "wip/bad_t2",
+                    parse_tx_sexpr(&format!("(:tx (:introduce a{step} : :U64 = {step}))"))
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "step",
+                )
+                .unwrap();
+            }
+            db.commit_delta_on_ref(
+                "r20_hc05_qtt",
+                "wip/bad_t2",
+                parse_tx_sexpr(
+                    "(:tx (:introduce eq_x : (:Eq :U64 (:unfold x) 1) = (:refl :U64 1)))",
+                )
+                .unwrap()
+                .delta,
+                "t",
+                "assert x=1",
+            )
+            .unwrap();
+            // Advance head to `x = 2` so `eq_x` fails QTT at Tier-2!
+            db.commit_delta_on_ref(
+                "r20_hc05_qtt",
+                "head",
+                parse_tx_sexpr("(:tx (:override x = 2))").unwrap().delta,
+                "t",
+                "head x=2",
+            )
+            .unwrap();
+
+            let before_qtt = count_cas_nodes(&home);
+            let t2_qtt = db
+                .land_draft("r20_hc05_qtt", "wip/bad_t2", "head", LandPolicy::AutoRebase)
+                .expect("Tier2VerificationFailed outcome");
+            assert!(
+                matches!(t2_qtt, LandOutcome::Tier2VerificationFailed { .. }),
+                "expected Tier2VerificationFailed (QTT), got {t2_qtt:?}"
+            );
+            let after_qtt = count_cas_nodes(&home);
+            assert_eq!(
+                before_qtt, after_qtt,
+                "R20-HC-05a: failed Tier-2 QTT land MUST persist 0 orphan SpecNodes (grew from {before_qtt} to {after_qtt})"
+            );
+
+            // (b) Failed Tier-2 Hoare (`abi.stack_align = 12` fails RV64I ABI alignment check)!
+            db.create_project("r20_hc05_hoare", None).unwrap();
+            db.commit_delta_on_ref(
+                "r20_hc05_hoare",
+                "head",
+                parse_tx_sexpr(
+                    "(:tx (:introduce abi.stack_align : :U64 = 16) (:introduce fn_log_add : :U64 = abi.stack_align))",
+                )
+                .unwrap()
+                .delta,
+                "t",
+                "base align=16",
+            )
+            .unwrap();
+            db.open_draft("r20_hc05_hoare", "h2", "head").unwrap();
+            for step in 1..=3 {
+                db.commit_delta_on_ref(
+                    "r20_hc05_hoare",
+                    "wip/h2",
+                    parse_tx_sexpr(&format!(
+                        "(:tx (:introduce h{step} : :U64 = (:u64.add.wrap abi.stack_align {step})))"
+                    ))
+                    .unwrap()
+                    .delta,
+                    "t",
+                    "h step",
+                )
+                .unwrap();
+            }
+            db.commit_delta_on_ref(
+                "r20_hc05_hoare",
+                "head",
+                parse_tx_sexpr("(:tx (:override abi.stack_align = 12))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "head align=12",
+            )
+            .unwrap();
+            let before_hoare = count_cas_nodes(&home);
+            let t2_hoare = db
+                .land_draft("r20_hc05_hoare", "wip/h2", "head", LandPolicy::AutoRebase)
+                .expect("Tier2VerificationFailed Hoare outcome");
+            assert!(
+                matches!(t2_hoare, LandOutcome::Tier2VerificationFailed { .. }),
+                "expected Tier2VerificationFailed (Hoare), got {t2_hoare:?}"
+            );
+            let after_hoare = count_cas_nodes(&home);
+            assert_eq!(
+                before_hoare, after_hoare,
+                "R20-HC-05b: failed Tier-2 Hoare land MUST persist 0 orphan SpecNodes (grew from {before_hoare} to {after_hoare})"
+            );
+
+            // (c) Scaling: 200-commit draft chain landed onto diverged head must run in O(D)
+            //     (batched in-memory rebase + single atomic persist, not O(D^2) SQLite hydrations)!
+            db.create_project("r20_hc05_scale", None).unwrap();
+            let base_c = db
+                .commit_delta_on_ref(
+                    "r20_hc05_scale",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce base_slot : :U64 = 0))")
+                        .unwrap()
+                        .delta,
+                    "t",
+                    "base",
+                )
+                .unwrap();
+            let mut cur_spec = db.get_commit(&base_c).unwrap().root_spec;
+            let mut cur_commit = base_c.clone();
+            let mut setup_envs = Vec::with_capacity(400);
+            for i in 0..200 {
+                let d = parse_tx_sexpr(&format!("(:tx (:introduce s{i} : :U64 = {i}))"))
+                    .unwrap()
+                    .delta;
+                let snode = SpecNode {
+                    parents: vec![ParentEdge::static_parent(
+                        glam_hash::SpecHash::from_content_hash(cur_spec),
+                    )],
+                    clauses: d.clauses.clone(),
+                };
+                let senv = pack_spec_envelope(&snode, HashAlg::Blake3_256);
+                let sh = senv.content_hash();
+                let cenv = pack_commit_envelope(
+                    &CommitNode {
+                        parents: vec![cur_commit],
+                        root_spec: sh.clone(),
+                        delta: Some(d),
+                        read_set: FootprintSummary::default(),
+                        write_set: vec![SlotPath::single(format!("s{i}"))],
+                        witnesses: vec![],
+                        change_id: Some("deep-scale".into()),
+                        author: "t".into(),
+                        message: format!("step {i}"),
+                        timestamp_s: 100 + i as u64,
+                    },
+                    HashAlg::Blake3_256,
+                );
+                let ch = cenv.content_hash();
+                setup_envs.push(senv);
+                setup_envs.push(cenv);
+                cur_spec = sh;
+                cur_commit = ch;
+            }
+            db.backend()
+                .put_envelopes_and_refs_atomic(
+                    &setup_envs,
+                    &[RefEntry {
+                        project: "r20_hc05_scale".into(),
+                        ref_name: "wip/deep".into(),
+                        kind: RefKind::Draft,
+                        commit_hash: cur_commit,
+                        base_commit: Some(base_c),
+                        change_id: Some("deep-scale".into()),
+                        updated_at: 400,
+                    }],
+                )
+                .unwrap();
+            db.commit_delta_on_ref(
+                "r20_hc05_scale",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce other : :U64 = 999))")
+                    .unwrap()
+                    .delta,
+                "t",
+                "disjoint head",
+            )
+            .unwrap();
+
+            let t0 = std::time::Instant::now();
+            let scaled = db
+                .land_draft("r20_hc05_scale", "wip/deep", "head", LandPolicy::AutoRebase)
+                .expect("R20-HC-05c: deep draft rebase must succeed");
+            let elapsed_ms = t0.elapsed().as_millis();
+            assert!(
+                matches!(scaled, LandOutcome::Tier1Commuted { .. }),
+                "expected Tier1Commuted, got {scaled:?}"
+            );
+            assert!(
+                elapsed_ms < 2_500,
+                "R20-HC-05c: 200-commit draft rebase must stay O(D) fast (took {elapsed_ms} ms)"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

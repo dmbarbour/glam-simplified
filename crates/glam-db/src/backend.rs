@@ -121,10 +121,10 @@ pub trait StorageBackend {
     ) -> Result<(), DbError>;
     /// Batch-replace discovery index rows for multiple `(project, ref_name)` targets in ONE
     /// atomic SQLite transaction (prevents `O(R)` fsync amplification on multi-RefHint bundle
-    /// imports, `R19-S5-04`).
+    /// imports, `R19-S5-04`, and shares record slices across refs without cloning, `R20-HC-01`).
     fn replace_discovery_records_batch(
         &self,
-        batches: &[(&str, &str, Vec<DiscoveryRecord>)],
+        batches: &[(&str, &str, &[DiscoveryRecord])],
     ) -> Result<(), DbError> {
         for (project, ref_name, records) in batches {
             self.replace_discovery_records(project, ref_name, records)?;
@@ -997,12 +997,12 @@ impl StorageBackend for SqliteBackend {
         ref_name: &str,
         records: &[DiscoveryRecord],
     ) -> Result<(), DbError> {
-        self.replace_discovery_records_batch(&[(project, ref_name, records.to_vec())])
+        self.replace_discovery_records_batch(&[(project, ref_name, records)])
     }
 
     fn replace_discovery_records_batch(
         &self,
-        batches: &[(&str, &str, Vec<DiscoveryRecord>)],
+        batches: &[(&str, &str, &[DiscoveryRecord])],
     ) -> Result<(), DbError> {
         if batches.is_empty() {
             return Ok(());
@@ -1019,15 +1019,15 @@ impl StorageBackend for SqliteBackend {
             )?;
             for (project, ref_name, records) in batches {
                 del_stmt.execute(params![project, ref_name])?;
-                for rec in records {
+                for rec in *records {
                     let byte_len = (rec.slot_path.len()
                         + rec.doc_summary.len()
                         + rec.doc_tags.len()
                         + rec.contract_repr.len()
                         + 32) as i64;
                     ins_stmt.execute(params![
-                        &rec.project,
-                        &rec.ref_name,
+                        project,
+                        ref_name,
                         &rec.slot_path,
                         &rec.doc_summary,
                         &rec.doc_tags,
