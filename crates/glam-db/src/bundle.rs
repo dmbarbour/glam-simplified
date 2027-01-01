@@ -169,6 +169,80 @@ pub fn validate_staged_spec_closure<B: StorageBackend>(
     Ok(())
 }
 
+/// Shared Phase-1 `CommitNode` referential-integrity validator (`R17-S5-02`):
+/// validates `root_spec`'s full `NodeKind::Spec` closure, checks `NodeKind::Witness` on any
+/// locally present/staged `witnesses`, checks `NodeKind::Commit` on any locally present/staged
+/// `parents`, and validates transitive `NodeKind::Spec` closures for all `ParentEdge::Static`
+/// refs inside `commit.delta`!
+pub fn validate_staged_commit_refs<B: StorageBackend>(
+    backend: &B,
+    staged_by_hash: &HashMap<ContentHash, usize>,
+    staged_envelopes: &[CasEnvelope],
+    commit: &CommitNode,
+    label: &str,
+    verified_specs: &mut HashSet<ContentHash>,
+) -> Result<(), DbError> {
+    validate_staged_spec_closure(
+        backend,
+        staged_by_hash,
+        staged_envelopes,
+        &commit.root_spec,
+        label,
+        verified_specs,
+    )?;
+    for wh in &commit.witnesses {
+        if let Some(&idx) = staged_by_hash.get(wh) {
+            let k = staged_envelopes[idx].kind;
+            if k != NodeKind::Witness {
+                return Err(DbError::InvalidBundle(format!(
+                    "commit '{label}' witness ref {wh} is {}, expected witness",
+                    k.name()
+                )));
+            }
+        } else if let Some(existing) = backend.get_envelope(wh)?
+            && existing.kind != NodeKind::Witness
+        {
+            return Err(DbError::InvalidBundle(format!(
+                "commit '{label}' witness ref {wh} is {}, expected witness",
+                existing.kind.name()
+            )));
+        }
+    }
+    for ph in &commit.parents {
+        if let Some(&idx) = staged_by_hash.get(ph) {
+            let k = staged_envelopes[idx].kind;
+            if k != NodeKind::Commit {
+                return Err(DbError::InvalidBundle(format!(
+                    "commit '{label}' parent ref {ph} is {}, expected commit",
+                    k.name()
+                )));
+            }
+        } else if let Some(existing) = backend.get_envelope(ph)?
+            && existing.kind != NodeKind::Commit
+        {
+            return Err(DbError::InvalidBundle(format!(
+                "commit '{label}' parent ref {ph} is {}, expected commit",
+                existing.kind.name()
+            )));
+        }
+    }
+    if let Some(ref delta) = commit.delta {
+        let mut delta_specs = Vec::new();
+        crate::vcs::collect_delta_static_spec_refs(delta, &mut delta_specs);
+        for sh in delta_specs {
+            validate_staged_spec_closure(
+                backend,
+                staged_by_hash,
+                staged_envelopes,
+                sh.as_content_hash(),
+                label,
+                verified_specs,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Controls how imported `WitnessNode` proofs are validated into `cache.sqlite`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofImportMode {
@@ -341,7 +415,8 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
     let mut staged_envelopes: Vec<CasEnvelope> = Vec::new();
     let mut staged_by_hash: HashMap<ContentHash, usize> = HashMap::new();
     let mut staged_commits: HashMap<ContentHash, CommitNode> = HashMap::new();
-    let mut staged_certs = Vec::new();
+    let mut staged_certs: Vec<StoredProofCert> = Vec::new();
+    let mut staged_cert_idx: HashMap<glam_hash::GoalHash, usize> = HashMap::new();
     let mut proofs_verified_locally = 0usize;
     let mut proofs_marked_unverified = 0usize;
     let mut proofs_trusted_externally = 0usize;
@@ -359,6 +434,14 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                 let wire = r.read_bytes()?;
                 let env = CasEnvelope::decode_wire(wire)?;
                 let env_hash = env.content_hash();
+                // Deduplicate repeated envelopes BEFORE unpacking, verifying witnesses, or staging
+                // so hostile bundles cannot amplify CPU or SQLite writes (`R17-S5-01`).
+                if staged_by_hash.contains_key(&env_hash) {
+                    if env.kind == NodeKind::Commit {
+                        last_commit = Some(env_hash);
+                    }
+                    continue;
+                }
                 if env.kind == NodeKind::Commit {
                     // Reject corrupt Commit bodies in Phase 1 before writing anything (`R2-S5-06`).
                     let commit_node = unpack_commit_envelope(&env)?;
@@ -374,7 +457,16 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                         VerificationStatus::UnverifiedCandidate => proofs_marked_unverified += 1,
                         VerificationStatus::TrustedExternally => proofs_trusted_externally += 1,
                     }
-                    staged_certs.push(cert);
+                    if let Some(&pos) = staged_cert_idx.get(&cert.goal_hash) {
+                        if cert.status == VerificationStatus::VerifiedLocally
+                            || staged_certs[pos].status != VerificationStatus::VerifiedLocally
+                        {
+                            staged_certs[pos] = cert;
+                        }
+                    } else {
+                        staged_cert_idx.insert(cert.goal_hash, staged_certs.len());
+                        staged_certs.push(cert);
+                    }
                 }
                 let idx = staged_envelopes.len();
                 staged_by_hash.insert(env_hash, idx);
@@ -405,13 +497,14 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
     // memo across all commits and ref targets (`R5-S5-04`, `R16-HC-07`).
     let mut verified_specs: HashSet<ContentHash> = HashSet::new();
 
-    // Validate every staged `Commit`'s `root_spec` closure in Phase 1 (`R5-S5-04`).
+    // Validate every staged `Commit`'s `root_spec` closure, `witnesses`/`parents` kinds, and
+    // `delta` static parent closures in Phase 1 (`R5-S5-04`, `R17-S5-02`).
     for (ch, commit_node) in &staged_commits {
-        validate_staged_spec_closure(
+        validate_staged_commit_refs(
             backend,
             &staged_by_hash,
             &staged_envelopes,
-            &commit_node.root_spec,
+            commit_node,
             &ch.to_string(),
             &mut verified_specs,
         )?;
@@ -427,11 +520,11 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
                 )));
             }
             if let Some(c) = staged_commits.get(commit_hash) {
-                validate_staged_spec_closure(
+                validate_staged_commit_refs(
                     backend,
                     &staged_by_hash,
                     &staged_envelopes,
-                    &c.root_spec,
+                    c,
                     label,
                     &mut verified_specs,
                 )?;
@@ -450,11 +543,11 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
             )));
         }
         let c = unpack_commit_envelope(&existing)?;
-        validate_staged_spec_closure(
+        validate_staged_commit_refs(
             backend,
             &staged_by_hash,
             &staged_envelopes,
-            &c.root_spec,
+            &c,
             label,
             &mut verified_specs,
         )?;
@@ -521,9 +614,7 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
     // Phase 2: All records, commits, Spec closures, proofs, and ref targets validated — persist atomically!
     let envelopes_imported = staged_envelopes.len();
     backend.put_envelopes_and_refs_atomic(&staged_envelopes, &staged_ref_entries)?;
-    for cert in &staged_certs {
-        backend.put_proof_cert(cert)?;
-    }
+    backend.put_proof_certs_atomic(&staged_certs)?;
 
     Ok(ImportSummary {
         envelopes_imported,

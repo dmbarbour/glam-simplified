@@ -1505,38 +1505,54 @@ impl GlamDb {
                             return MutantOutcome::Survived;
                         }
                         let solver = (make_solver_clone)(per_mutant_timeout);
+                        let mut first_timed_out = false;
+                        let mut first_inconclusive: Option<String> = None;
                         for (gh, vc) in vcs.iter() {
                             if vc.name != *vc_name {
                                 continue;
                             }
                             if vcache_seed.get_cert(gh).is_some() {
-                                return MutantOutcome::Survived;
+                                continue;
                             }
-                            return match solver.solve(vc) {
-                                VerifyOutcome::Refuted { reason, .. } => MutantOutcome::Killed {
-                                    reason: format!(
-                                        "killed by exact target VC {}::{}: {reason}",
-                                        proof_slot.to_dotted(),
-                                        vc_name
-                                    ),
-                                },
+                            match solver.solve(vc) {
+                                VerifyOutcome::Refuted { reason, .. } => {
+                                    return MutantOutcome::Killed {
+                                        reason: format!(
+                                            "killed by exact target VC {}::{}: {reason}",
+                                            proof_slot.to_dotted(),
+                                            vc_name
+                                        ),
+                                    };
+                                }
                                 VerifyOutcome::Inconclusive {
                                     timed_out: true, ..
-                                } => MutantOutcome::TimedOut {
-                                    limit_ms: timeout_ms,
-                                },
+                                } => {
+                                    first_timed_out = true;
+                                }
                                 VerifyOutcome::Inconclusive {
                                     reason,
                                     timed_out: false,
                                     ..
-                                } => MutantOutcome::Inconclusive {
-                                    reason: format!(
-                                        "inconclusive target VC {}::{}: {reason}",
-                                        proof_slot.to_dotted(),
-                                        vc_name
-                                    ),
-                                },
-                                VerifyOutcome::Valid(_) => MutantOutcome::Survived,
+                                } => {
+                                    if first_inconclusive.is_none() {
+                                        first_inconclusive = Some(reason);
+                                    }
+                                }
+                                VerifyOutcome::Valid(_) => {}
+                            }
+                        }
+                        if first_timed_out {
+                            return MutantOutcome::TimedOut {
+                                limit_ms: timeout_ms,
+                            };
+                        }
+                        if let Some(reason) = first_inconclusive {
+                            return MutantOutcome::Inconclusive {
+                                reason: format!(
+                                    "inconclusive target VC {}::{}: {reason}",
+                                    proof_slot.to_dotted(),
+                                    vc_name
+                                ),
                             };
                         }
                         MutantOutcome::Survived
@@ -2200,14 +2216,19 @@ impl GlamDb {
             Some(&merged_draft_delta_for_reads),
         );
         for (p, h) in recomputed_draft_reads.interfaces {
-            draft_reads.interfaces.entry(p).or_insert(h);
+            draft_reads.interfaces.insert(p, h);
         }
         for (p, h) in recomputed_draft_reads.impls {
-            draft_reads.impls.entry(p).or_insert(h);
+            draft_reads.impls.insert(p, h);
         }
         if draft_reads.artifact_guard.is_none() {
             draft_reads.artifact_guard = recomputed_draft_reads.artifact_guard;
         }
+
+        // `R17-S5-02`: authenticate `draft_commit.witnesses` locally so unverified, missing, or
+        // non-Witness refs can NEVER be fast-forwarded onto `target_ref` or copied into Tier-1/2!
+        let (verified_draft_witnesses, all_draft_witnesses_verified) =
+            self.filter_verified_witnesses(&draft_commit.witnesses)?;
 
         let mut verified_delta_matches_root = false;
 
@@ -2221,8 +2242,26 @@ impl GlamDb {
                     })?;
             let target_head = target_entry.commit_hash.clone();
 
-            // 0. Fast-Forward CAS (safe because `draft_commit.root_spec` passed `check_spec` above!)
+            // 0. Fast-Forward CAS (safe only when `draft_commit.root_spec` passed `check_spec`,
+            //    all recorded witnesses are locally verified, AND any recorded deltas reproduce
+            //    `draft_resolved` cleanly, `R16-HC-01`, `R17-S5-02`, `R17-S5-L2`!)
             if target_head == base_commit_h {
+                if !all_draft_witnesses_verified {
+                    return Err(DbError::InvalidInput(format!(
+                        "cannot fast-forward draft '{full_draft}': commit contains unverified, missing, or non-witness refs"
+                    )));
+                }
+                if !verified_delta_matches_root
+                    && !draft_has_missing_delta
+                    && !draft_deltas.is_empty()
+                {
+                    self.verify_draft_deltas_match_resolved(
+                        &base_commit.root_spec,
+                        &draft_deltas,
+                        &draft_resolved,
+                    )?;
+                    verified_delta_matches_root = true;
+                }
                 match self.backend.cas_swap_ref(
                     Some(&target_head),
                     &RefEntry {
@@ -2316,10 +2355,10 @@ impl GlamDb {
                 None,
             );
             for (p, h) in recomputed_intervening_reads.interfaces {
-                intervening_reads.interfaces.entry(p).or_insert(h);
+                intervening_reads.interfaces.insert(p, h);
             }
             for (p, h) in recomputed_intervening_reads.impls {
-                intervening_reads.impls.entry(p).or_insert(h);
+                intervening_reads.impls.insert(p, h);
             }
             if intervening_reads.artifact_guard.is_none() {
                 intervening_reads.artifact_guard = recomputed_intervening_reads.artifact_guard;
@@ -2586,7 +2625,7 @@ impl GlamDb {
                     delta: Some(merged_delta),
                     read_set: draft_reads.clone(),
                     write_set: draft_writes.iter().cloned().collect(),
-                    witnesses: draft_commit.witnesses.clone(),
+                    witnesses: verified_draft_witnesses.clone(),
                     change_id: draft_entry.change_id.clone(),
                     author: draft_commit.author.clone(),
                     message: format!(
@@ -2734,7 +2773,7 @@ impl GlamDb {
                     }
                 }
             } else {
-                draft_commit.witnesses.clone()
+                verified_draft_witnesses.clone()
             };
 
             let rebased_commit_h = self.put_commit(&CommitNode {
@@ -2787,6 +2826,45 @@ impl GlamDb {
             project: project.to_string(),
             ref_name: target_ref.to_string(),
         })
+    }
+
+    /// Retain ONLY witness hashes that exist locally as `NodeKind::Witness` envelopes whose
+    /// `vc.goal_hash() == claimed_goal` AND whose `cache.sqlite` `proof_certs` row is
+    /// `VerifiedLocally` at `CHECKER_VERSION` (`R17-S5-02`).
+    fn filter_verified_witnesses(
+        &self,
+        witnesses: &[ContentHash],
+    ) -> Result<(Vec<ContentHash>, bool), DbError> {
+        let mut out = Vec::with_capacity(witnesses.len());
+        let mut all_ok = true;
+        for wh in witnesses {
+            let Some(env) = self.backend.get_envelope(wh)? else {
+                all_ok = false;
+                continue;
+            };
+            if env.kind != NodeKind::Witness {
+                all_ok = false;
+                continue;
+            }
+            let Ok(wit) = crate::codec::unpack_witness_envelope(&env) else {
+                all_ok = false;
+                continue;
+            };
+            let actual_goal = wit.vc.goal_hash();
+            if actual_goal != wit.claimed_goal {
+                all_ok = false;
+                continue;
+            }
+            let verified = self.backend.get_proof_cert(actual_goal)?.is_some_and(|c| {
+                c.status == VerificationStatus::VerifiedLocally && c.checker_ver == CHECKER_VERSION
+            });
+            if verified {
+                out.push(wh.clone());
+            } else {
+                all_ok = false;
+            }
+        }
+        Ok((out, all_ok))
     }
 
     fn apply_delta_to_spec(
@@ -3237,7 +3315,24 @@ impl GlamDb {
                         "CAS closure exceeds {max_bytes} byte limit"
                     )));
                 }
-                let children = env.refs.clone();
+                let children: Vec<ContentHash> =
+                    if !include_witnesses && env.kind == NodeKind::Commit {
+                        // Skip `commit.witnesses` refs when `include_witnesses == false` so
+                        // witness-stripped commits re-export cleanly without `UnknownCasNode` (`R17-S5-02`)!
+                        let commit = unpack_commit_envelope(&env)?;
+                        if commit.witnesses.is_empty() {
+                            env.refs.clone()
+                        } else {
+                            let wit_set: HashSet<&ContentHash> = commit.witnesses.iter().collect();
+                            env.refs
+                                .iter()
+                                .filter(|r| !wit_set.contains(r))
+                                .cloned()
+                                .collect()
+                        }
+                    } else {
+                        env.refs.clone()
+                    };
                 stack.push((hash, Some(env)));
                 for child in children.into_iter().rev() {
                     if !visited.contains(&child) {

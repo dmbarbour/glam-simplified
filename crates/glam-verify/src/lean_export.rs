@@ -1333,6 +1333,8 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Push all field locals for one `Match` arm, honoring `BUG-X1` + `R15-S4-05` borrow wrapping.
+    /// Stages all substituted/shifted field locals before pushing so any budget error leaks ZERO
+    /// partial locals onto `self.locals` (`R17-S4-L2`).
     /// Returns the number of pushed field locals to pass to `pop_locals`.
     fn push_match_arm_locals(
         &mut self,
@@ -1350,20 +1352,33 @@ impl<'a> TermExporter<'a> {
             .ctors
             .get(ctor_idx)
             .ok_or_else(|| format!("missing CtorDecl {ctor_idx}"))?;
+        let mut staged: Vec<(Usage, Term)> = Vec::with_capacity(cdecl.fields.len());
+        let mut check_locals = if scrut.is_borrowed {
+            self.locals.clone()
+        } else {
+            Vec::new()
+        };
         for (fi, (fm, ft)) in cdecl.fields.iter().enumerate() {
             let inst = try_subst_params(ft, &scrut.type_args, subst_budget)?;
             let shifted = inst.shift(fi as isize, 0);
             let field_local = if scrut.is_borrowed
                 && *fm != Usage::Zero
-                && !is_copyable_type_with_locals(self.env, &self.locals, &shifted)
+                && !is_copyable_type_with_locals(self.env, &check_locals, &shifted)
             {
                 (Usage::Many, borrow_wrap(shifted))
             } else {
                 (*fm, shifted)
             };
-            self.push_local(field_local.0, field_local.1, None);
+            if scrut.is_borrowed {
+                check_locals.push(field_local.clone());
+            }
+            staged.push(field_local);
         }
-        Ok(cdecl.fields.len())
+        let n = staged.len();
+        for (u, ty) in staged {
+            self.push_local(u, ty, None);
+        }
+        Ok(n)
     }
 
     fn is_prop_type(&self, ty: &Term) -> bool {
@@ -1620,12 +1635,20 @@ impl<'a> TermExporter<'a> {
                     }
                     break Ok(all_prop);
                 }
-                Term::App { .. } => {
+                Term::App { fun, .. } => {
                     if let Some(0) = self.head_prop_arity_fast(&cur) {
                         break Ok(true);
                     }
                     if self.is_prop_type(&cur) {
                         break Ok(true);
+                    }
+                    // Blocked `App` whose head lowers to `k=1` Lean `Prop` (e.g. `((:if $b f1 f2) $x)`,
+                    // `R17-S4-01`) lowers to `Prop` in Lean 4 even when `whnf` stays blocked!
+                    let fun_c = (**fun).clone();
+                    match self.term_emitted_prop_arity(&fun_c, steps) {
+                        Ok(Some(1)) => break Ok(true),
+                        Ok(_) => {}
+                        Err(e) => break Err(e),
                     }
                     let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
                     if w == cur {
@@ -2059,17 +2082,22 @@ impl<'a> TermExporter<'a> {
                 }
                 Ok(0)
             }
-            Term::App { .. } => {
+            Term::App { fun, .. } => {
                 let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
                 if w != *ty {
                     return self.effective_lean_universe_of_type(&w, depth + 1);
                 }
-                if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
+                // Blocked `App` (e.g. `((:if $b lam1 lam2) arg)`): peel `applied = 1` through the
+                // blocked head so promoted Lean universes in branches are never hidden (`R17-S4-02`)!
+                let u_head = self.effective_lean_universe_after_apps(fun, 1, depth + 1)?;
+                let u_inf = if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
                     && let Ok(Term::Sort(s)) = whnf(self.env, &s_ty, EXPORT_WHNF_FUEL)
                 {
-                    return Ok(if s.is_prop() { 0 } else { s.level() });
-                }
-                Ok(0)
+                    if s.is_prop() { 0 } else { s.level() }
+                } else {
+                    0
+                };
+                Ok(u_head.max(u_inf))
             }
             Term::UnitTy
             | Term::BoolTy
@@ -2095,9 +2123,139 @@ impl<'a> TermExporter<'a> {
         }
     }
 
+    /// Effective Lean 4 universe level of `term` after applying `applied` leading arguments,
+    /// peeling through `App`, `Lam`, `If`, `Match`, `Let`, `LetPair`, `Borrow`, `LazyVal`,
+    /// `Force`, and `whnf` (`R17-S4-02`, `R17-S4-03`).
+    fn effective_lean_universe_after_apps(
+        &mut self,
+        term: &Term,
+        applied: usize,
+        depth: usize,
+    ) -> Result<u32, String> {
+        if applied == 0 {
+            return self.effective_lean_universe_of_type(term, depth);
+        }
+        self.charge_work(1)?;
+        if depth >= MAX_TERM_EXPORT_DEPTH {
+            return Err("exceeded Lean export nesting depth limit".into());
+        }
+        match term {
+            Term::App { fun, .. } => {
+                self.effective_lean_universe_after_apps(fun, applied + 1, depth + 1)
+            }
+            Term::Lam {
+                mult,
+                param_ty,
+                body,
+            } => {
+                self.push_local(*mult, (**param_ty).clone(), None);
+                let r = self.effective_lean_universe_after_apps(body, applied - 1, depth + 1);
+                self.pop_local();
+                r
+            }
+            Term::If {
+                then_br, else_br, ..
+            } => {
+                let u1 = self.effective_lean_universe_after_apps(then_br, applied, depth + 1)?;
+                let u2 = self.effective_lean_universe_after_apps(else_br, applied, depth + 1)?;
+                Ok(u1.max(u2))
+            }
+            Term::LazyVal(inner) | Term::Force(inner) => {
+                self.effective_lean_universe_after_apps(inner, applied, depth + 1)
+            }
+            Term::Let { .. } => {
+                let mut pushed = 0usize;
+                let mut cur = term;
+                let mut loop_err: Option<String> = None;
+                while let Term::Let {
+                    mult,
+                    ty: lty,
+                    val,
+                    body,
+                } = cur
+                {
+                    if let Err(e) = self.charge_work(1) {
+                        loop_err = Some(e);
+                        break;
+                    }
+                    let bound_arity = match self.bound_prop_arity(lty, val, depth + 1) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            loop_err = Some(e);
+                            break;
+                        }
+                    };
+                    self.push_local(*mult, (**lty).clone(), bound_arity);
+                    pushed += 1;
+                    cur = body;
+                }
+                let res = if let Some(e) = loop_err {
+                    Err(e)
+                } else {
+                    self.effective_lean_universe_after_apps(cur, applied, depth + 1)
+                };
+                self.pop_locals(pushed);
+                res
+            }
+            Term::LetPair { pair, body } => {
+                let (fst_mult, fst_ty, snd_ty) = self.resolve_let_pair_sigma(pair)?;
+                self.push_local(fst_mult, fst_ty, None);
+                self.push_local(Usage::Many, snd_ty, None);
+                let res = self.effective_lean_universe_after_apps(body, applied, depth + 1);
+                self.pop_locals(2);
+                res
+            }
+            Term::Borrow { target, obs, cont } => {
+                self.push_borrow_cont_locals(target, obs, depth + 1)?;
+                let res = self.effective_lean_universe_after_apps(cont, applied, depth + 1);
+                self.pop_locals(2);
+                res
+            }
+            Term::Match {
+                scrutinee, arms, ..
+            } => {
+                if arms.is_empty() {
+                    return Ok(0);
+                }
+                let scrut = self.resolve_match_scrutinee(scrutinee)?;
+                let mut sb = MAX_SUBST_NODES;
+                let mut u_max = 0u32;
+                for arm in arms {
+                    let n_fields = self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut sb)?;
+                    let r = self.effective_lean_universe_after_apps(&arm.body, applied, depth + 1);
+                    self.pop_locals(n_fields);
+                    u_max = u_max.max(r?);
+                }
+                Ok(u_max)
+            }
+            _ => {
+                let w = whnf(self.env, term, EXPORT_WHNF_FUEL).unwrap_or_else(|_| term.clone());
+                if w != *term {
+                    return self.effective_lean_universe_after_apps(&w, applied, depth + 1);
+                }
+                if let Ok(mut ty) = infer_with_locals(self.env, &self.locals, term) {
+                    let mut rem = applied;
+                    while rem > 0 {
+                        let tw = whnf(self.env, &ty, EXPORT_WHNF_FUEL).unwrap_or(ty);
+                        if let Term::Pi { ref body_ty, .. } = tw {
+                            ty = (**body_ty).clone();
+                            rem -= 1;
+                        } else {
+                            return Ok(0);
+                        }
+                    }
+                    if let Ok(Term::Sort(s)) = whnf(self.env, &ty, EXPORT_WHNF_FUEL) {
+                        return Ok(if s.is_prop() { 0 } else { s.level() });
+                    }
+                }
+                Ok(0)
+            }
+        }
+    }
+
     /// Reject passing or annotating a promoted higher-universe inductive where Lean 4 pins a lower
-    /// fixed `Type u` (`R15-S4-01`, `R16-HB-08`). Zero-cost fast path when `self.promoted_levels`
-    /// is empty.
+    /// fixed `Type u` (`R15-S4-01`, `R16-HB-08`, `R17-S4-02`). Zero-cost fast path when
+    /// `self.promoted_levels` is empty.
     fn check_no_promoted_universe_clash(
         &mut self,
         expected_ty: &Term,
@@ -2223,6 +2381,32 @@ impl<'a> TermExporter<'a> {
                     let w = whnf(self.env, expr, EXPORT_WHNF_FUEL).unwrap_or_else(|_| expr.clone());
                     if w != *expr {
                         self.check_no_promoted_universe_clash(&exp_w, &w, depth + 1)?;
+                    } else {
+                        // Blocked `App` expected to have a `Pi(..., Type u)` type (`R17-S4-02`):
+                        // peel `exp_w`'s `Pi` arity and check effective Lean codomain universe!
+                        let mut arity = 0usize;
+                        let mut cur_e = exp_w.clone();
+                        while let Ok(Term::Pi { ref body_ty, .. }) =
+                            whnf(self.env, &cur_e, EXPORT_WHNF_FUEL)
+                        {
+                            arity += 1;
+                            cur_e = (**body_ty).clone();
+                            if arity >= MAX_TERM_EXPORT_DEPTH {
+                                break;
+                            }
+                        }
+                        if let Ok(Term::Sort(s)) = whnf(self.env, &cur_e, EXPORT_WHNF_FUEL)
+                            && !s.is_prop()
+                        {
+                            let u_act =
+                                self.effective_lean_universe_after_apps(expr, arity, depth + 1)?;
+                            if u_act > s.level() {
+                                return Err(format!(
+                                    "promoted inductive universe Type {u_act} exceeds fixed Type {} in Lean 4",
+                                    s.level()
+                                ));
+                            }
+                        }
                     }
                 }
                 Term::Sort(_)
@@ -2580,15 +2764,33 @@ impl<'a> TermExporter<'a> {
                 }
                 if !self.promoted_levels.is_empty()
                     && let Ok(t_sort) = infer_with_locals(self.env, &self.locals, then_br)
-                    && let Ok(Term::Sort(s)) = whnf(self.env, &t_sort, EXPORT_WHNF_FUEL)
-                    && !s.is_prop()
                 {
-                    let u1 = self.effective_lean_universe_of_type(then_br, depth + 1)?;
-                    let u2 = self.effective_lean_universe_of_type(else_br, depth + 1)?;
-                    if u1 != u2 {
-                        return Err(format!(
-                            "If branches mix promoted Lean universes Type {u1} and Type {u2}"
-                        ));
+                    // Strip leading `Pi` binders from `t_sort` so `If` returning `Pi(..., Type u)`
+                    // (e.g. `(:if $b (:lam (~T) NonUnif) (:lam (~T) :U64))`) also detects mixed
+                    // promoted Lean universes (`R17-S4-03`)!
+                    let mut arity = 0usize;
+                    let mut cur_s = t_sort;
+                    while let Ok(Term::Pi { ref body_ty, .. }) =
+                        whnf(self.env, &cur_s, EXPORT_WHNF_FUEL)
+                    {
+                        arity += 1;
+                        cur_s = (**body_ty).clone();
+                        if arity >= MAX_TERM_EXPORT_DEPTH {
+                            break;
+                        }
+                    }
+                    if let Ok(Term::Sort(s)) = whnf(self.env, &cur_s, EXPORT_WHNF_FUEL)
+                        && !s.is_prop()
+                    {
+                        let u1 =
+                            self.effective_lean_universe_after_apps(then_br, arity, depth + 1)?;
+                        let u2 =
+                            self.effective_lean_universe_after_apps(else_br, arity, depth + 1)?;
+                        if u1 != u2 {
+                            return Err(format!(
+                                "If branches mix promoted Lean universes Type {u1} and Type {u2}"
+                            ));
+                        }
                     }
                 }
                 let c = self.emit_term(cond, depth + 1)?;
@@ -5371,5 +5573,86 @@ mod tests {
             "R16-HC-03b: G01 passing Prop to id_comp must be skipped"
         );
         maybe_dump_lean("audit_r16_c_dag_b.lean", &exp_dag_b.lean_source);
+    }
+
+    #[test]
+    fn audit_r17_s4_blocked_app_prop_promoted_if_pi() {
+        let mut store = SpecStore::new();
+        let check_and_export =
+            |store: &mut SpecStore, src: &str, label: &str| -> LeanObjectExport {
+                let doc = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse {label}: {e:?}"));
+                let root = store.insert(SpecNode {
+                    parents: doc.delta.add_parents,
+                    clauses: doc.delta.clauses,
+                });
+                let rep = check_object(store, &mut CheckCache::new(), &std_eval_env(), root)
+                    .unwrap_or_else(|e| panic!("check {label}: {e:?}"));
+                export_resolved_object_to_lean(&rep.resolved, label)
+            };
+        let src = r#"(:tx
+          (:data Pair2 ((~A : (:Type 0)) (~B : (:Type 0)))
+            (MkPair2 ($ ~A) ($ ~B)))
+          (:data NonUnif ((~T : (:Type 0)))
+            (leaf ($ ~T))
+            (nest ($ (:Data ^NonUnif (:Data ^Pair2 ~T ~T)))))
+          (:introduce id_comp : (:pi (($T : (:Comp 0))) (:Comp 0)) =
+            (:lam (($T : (:Comp 0))) $T))
+          (:introduce f1 : (:pi (($n : :U64)) (:Comp 0)) =
+            (:lam (($n : :U64)) (:pi (($r : (:& :U64))) (:Eq :U64 $n $n))))
+          (:introduce f2 : (:pi (($n : :U64)) (:Comp 0)) =
+            (:lam (($n : :U64)) (:pi (($r : (:& :U64))) (:Eq :U64 0 0))))
+          (:introduce use_blocked_app : (:pi (($b : :Bool) ($x : :U64)) (:Comp 0)) =
+            (:lam (($b : :Bool) ($x : :U64)) ((:if $b f1 f2) $x)))
+          (:introduce bad_app_to_comp : (:pi (($b : :Bool)) (:Comp 0)) =
+            (:lam (($b : :Bool)) (id_comp ((:if $b f1 f2) 0))))
+          (:introduce bad_blocked_app_univ : (:pi (($b : :Bool)) (:Type 0)) =
+            (:lam (($b : :Bool))
+              ((:if $b
+                (:lam ((~T : (:Type 0))) (:Data NonUnif ~T))
+                (:lam ((~T : (:Type 0))) :U64))
+               :U64)))
+          (:introduce bad_blocked_app_pi : (:pi (($b : :Bool)) (:pi ((~T : (:Type 0))) (:Type 0))) =
+            (:lam (($b : :Bool))
+              ((:if $b
+                (:lam (($u : :Unit) (~T : (:Type 0))) (:Data NonUnif ~T))
+                (:lam (($u : :Unit) (~T : (:Type 0))) :U64))
+               ())))
+          (:introduce bad_if_pi_univ : (:pi (($b : :Bool)) (:pi ((~T : (:Type 0))) (:Type 0))) =
+            (:lam (($b : :Bool))
+              (:if $b
+                (:lam ((~T : (:Type 0))) (:Data NonUnif ~T))
+                (:lam ((~T : (:Type 0))) :U64))))
+          (:introduce bad_if_pi_inside : (:pi (($b : :Bool)) :U64) =
+            (:lam (($b : :Bool))
+              (:let ($g : (:pi ((~T : (:Type 0))) (:Type 0)))
+                (:if $b
+                  (:lam ((~T : (:Type 0))) (:Data NonUnif ~T))
+                  (:lam ((~T : (:Type 0))) :U64))
+                0)))
+        )"#;
+        let exp = check_and_export(&mut store, src, "audit/r17_s4");
+        maybe_dump_lean("audit_r17_s4.lean", &exp.lean_source);
+        assert!(
+            exp.lean_source.contains(
+                "def slot_use_5f_blocked_5f_app : ((v0 : Bool) → ((v1 : (BitVec 64)) → Prop))"
+            ),
+            "R17-S4-01a: use_blocked_app must rewrite return sort to Prop:\n{}",
+            exp.lean_source
+        );
+        let skipped: BTreeSet<&str> = exp.skipped_slots.iter().map(|(s, _)| s.as_str()).collect();
+        for must_skip in [
+            "bad_app_to_comp",
+            "bad_blocked_app_univ",
+            "bad_blocked_app_pi",
+            "bad_if_pi_univ",
+            "bad_if_pi_inside",
+        ] {
+            assert!(
+                skipped.contains(must_skip),
+                "R17-S4-01/02/03: '{must_skip}' must be cleanly skipped; exported={:?}, skipped={:?}",
+                exp.exported_terms,
+                exp.skipped_slots
+            );
+        }
     }
 }
