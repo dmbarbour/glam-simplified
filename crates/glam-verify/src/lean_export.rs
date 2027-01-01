@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use glam_hash::GoalHash;
+use glam_hash::{CanonicalHasher, Digest, GoalHash};
 #[cfg(test)]
 use glam_kernel::IntKind;
 use glam_kernel::{
@@ -823,7 +823,7 @@ fn sort_to_lean(s: Sort) -> String {
     match s {
         Sort::Prop => "Prop".into(),
         Sort::Val(0, _) | Sort::Comp(0, _) | Sort::Borrow(0) => "Type".into(),
-        Sort::Val(u, _) | Sort::Comp(u, _) | Sort::Borrow(u) => format!("Type {u}"),
+        Sort::Val(u, _) | Sort::Comp(u, _) | Sort::Borrow(u) => format!("(Type {u})"),
     }
 }
 
@@ -1125,6 +1125,9 @@ struct TermExporter<'a> {
     /// Per-slot on-demand memo & cycle guard for `effective_lean_universe_after_apps` (`R18-HC-02`).
     after_apps_memo: BTreeMap<(String, usize), u32>,
     after_apps_active: BTreeSet<(String, usize)>,
+    /// Per-slot on-demand memo for polymorphic `Term::App` nodes in `is_lean_prop_valued_type_inner`
+    /// keyed by exact `(term, locals, local_prop_arity)` digest (`R20-HC-03`).
+    prop_valued_app_memo: HashMap<Digest, bool>,
     /// Inductives promoted to a higher Lean universe `u_lean > d.level` (`R15-S4-01`).
     promoted_levels: &'a BTreeMap<String, u32>,
     locals: Vec<(Usage, Term)>,
@@ -1189,19 +1192,45 @@ fn native_prop_codomain_arity(env: &Env, ty: &Term) -> Option<usize> {
     None
 }
 
-/// Returns true iff the uncurried head of `t` is a universe-polymorphic Lean prelude builtin
-/// (`Glam.eqSubst.{u, v}` or `Glam.eqSubstProp.{u}`).
-fn is_universe_poly_builtin_app(mut t: &Term) -> bool {
+/// Returns true iff applying one more argument to `fun` supplies a universe-polymorphic
+/// type/motive parameter of `Glam.eqSubst.{u, v}` (arg 0 `A` or arg 1 `P`) or
+/// `Glam.eqSubstProp.{u}` (arg 0 `A`) — NEVER skipping value/proof arguments (`x`, `y`, `h`, `v`)
+/// (`R20-HA-06`)!
+fn is_universe_poly_builtin_arg(mut fun: &Term) -> bool {
+    let mut arg_idx = 0usize;
     for _ in 0..MAX_TERM_EXPORT_DEPTH {
-        match t {
-            Term::App { fun, .. } => t = fun,
-            Term::Global(GlobalKey::Builtin(BuiltinId::EqSubst | BuiltinId::EqSubstProp)) => {
-                return true;
+        match fun {
+            Term::App { fun: inner, .. } => {
+                arg_idx += 1;
+                fun = inner;
             }
+            Term::Global(GlobalKey::Builtin(BuiltinId::EqSubst)) => return arg_idx <= 1,
+            Term::Global(GlobalKey::Builtin(BuiltinId::EqSubstProp)) => return arg_idx == 0,
             _ => return false,
         }
     }
     false
+}
+
+/// If `term` is an `App` spine headed by `BuiltinId::EqSubst` with `>= 6` arguments
+/// (`A, P, x, y, h, v, ...extra`), return `Some((v, extra.len()))` so stuck `EqSubst`
+/// expressions propagate the effective Lean universe of the transported value `v` (`R20-HA-06`).
+fn eq_subst_transported_val_arg(mut term: &Term) -> Option<(&Term, usize)> {
+    let mut rev_args: Vec<&Term> = Vec::new();
+    for _ in 0..MAX_TERM_EXPORT_DEPTH {
+        match term {
+            Term::App { fun, arg } => {
+                rev_args.push(arg);
+                term = fun;
+            }
+            Term::Global(GlobalKey::Builtin(BuiltinId::EqSubst)) if rev_args.len() >= 6 => {
+                let n = rev_args.len();
+                return Some((rev_args[n - 6], n - 6));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1235,6 +1264,7 @@ impl<'a> TermExporter<'a> {
             slot_effective_universe,
             after_apps_memo: BTreeMap::new(),
             after_apps_active: BTreeSet::new(),
+            prop_valued_app_memo: HashMap::new(),
             promoted_levels,
             locals: Vec::new(),
             local_prop_arity: Vec::new(),
@@ -1423,18 +1453,26 @@ impl<'a> TermExporter<'a> {
     }
 
     /// True iff `term` syntactically contains any inductive in `self.promoted_levels` or any
-    /// non-trivial `App`/`Global` that could supply a promoted universe argument (`R18-HC-02`, `R19-S4-01`).
+    /// non-trivial `App`/`Global` that could supply a promoted universe argument
+    /// (`R18-HC-02`, `R19-S4-01`, `R20-HC-03`).
     fn term_may_supply_promoted_type(&self, term: &Term) -> bool {
         if self.promoted_levels.is_empty() {
             return false;
         }
-        // Pure scalar ground types (`Bool`, `Int`, `Unit`, `Str`, `Bytes`) can never carry or
-        // supply a promoted higher-universe type (`R19-S4-01`).
-        if let Ok(ity) = infer_with_locals(self.env, &self.locals, term)
-            && let Ok(Term::BoolTy | Term::IntTy(_) | Term::UnitTy | Term::StrTy | Term::BytesTy) =
-                whnf(self.env, &ity, EXPORT_WHNF_FUEL)
-        {
-            return false;
+        // Any first-order level-0 value or `Prop` proof (`ity` is not a `Sort`, and `ity`'s own
+        // sort is `Prop` or `Val(0, _)`) can never carry or supply a promoted higher-universe type
+        // (covers scalars AND level-0 inductives like `Box`, `Nat`, etc., `R19-S4-01`, `R20-HC-03`).
+        if let Ok(ity) = infer_with_locals(self.env, &self.locals, term) {
+            let w_ity = whnf(self.env, &ity, EXPORT_WHNF_FUEL).unwrap_or(ity);
+            if !matches!(w_ity, Term::Sort(_))
+                && let Ok(sort_ty) = infer_with_locals(self.env, &self.locals, &w_ity)
+                && matches!(
+                    whnf(self.env, &sort_ty, EXPORT_WHNF_FUEL),
+                    Ok(Term::Sort(Sort::Prop | Sort::Val(0, _)))
+                )
+            {
+                return false;
+            }
         }
         let mut stack = vec![term];
         let mut seen = 0usize;
@@ -1459,17 +1497,19 @@ impl<'a> TermExporter<'a> {
                             {
                                 return true;
                             }
-                        } else if matches!(
-                            whnf(self.env, &decl.ty, EXPORT_WHNF_FUEL),
-                            Ok(Term::BoolTy
-                                | Term::IntTy(_)
-                                | Term::UnitTy
-                                | Term::StrTy
-                                | Term::BytesTy)
-                        ) {
-                            // Scalar value slot cannot supply a promoted type.
                         } else {
-                            return true;
+                            let w_ty = whnf(self.env, &decl.ty, EXPORT_WHNF_FUEL)
+                                .unwrap_or_else(|_| decl.ty.clone());
+                            let is_level0_val = !matches!(w_ty, Term::Sort(_))
+                                && infer_with_locals(self.env, &[], &w_ty).is_ok_and(|st| {
+                                    matches!(
+                                        whnf(self.env, &st, EXPORT_WHNF_FUEL),
+                                        Ok(Term::Sort(Sort::Prop | Sort::Val(0, _)))
+                                    )
+                                });
+                            if !is_level0_val {
+                                return true;
+                            }
                         }
                     } else {
                         return true;
@@ -1599,6 +1639,52 @@ impl<'a> TermExporter<'a> {
         self.is_lean_prop_valued_type_inner(ty, 0)
     }
 
+    /// Bounded canonical digest for memoizing polymorphic `Term::App` checks in
+    /// `is_lean_prop_valued_type_inner` (`R20-HC-03`). Returns `None` if `cur` + `self.locals`
+    /// exceed 512 AST nodes so hashing stays O(1) bounded.
+    fn prop_valued_app_memo_key(&self, cur: &Term) -> Option<Digest> {
+        let mut nodes = 0usize;
+        let mut count_bounded = |t: &Term| -> bool {
+            let mut stack = vec![t];
+            while let Some(c) = stack.pop() {
+                nodes += 1;
+                if nodes > 512 {
+                    return false;
+                }
+                let _ = c.try_visit_children(&mut |_, ch| {
+                    stack.push(ch);
+                    Ok::<(), ()>(())
+                });
+            }
+            true
+        };
+        if !count_bounded(cur) {
+            return None;
+        }
+        for (_, lty) in &self.locals {
+            if !count_bounded(lty) {
+                return None;
+            }
+        }
+        let mut h = CanonicalHasher::new(b"glam:lean-prop-app:v1");
+        cur.encode(&mut h);
+        h.write_usize(self.locals.len());
+        for ((u, lty), lpa) in self.locals.iter().zip(&self.local_prop_arity) {
+            h.write_u8(u.tag());
+            lty.encode(&mut h);
+            match lpa {
+                Some(a) => {
+                    h.write_u8(1);
+                    h.write_usize(*a);
+                }
+                None => {
+                    h.write_u8(0);
+                }
+            }
+        }
+        Some(h.finish())
+    }
+
     fn is_lean_prop_valued_type_inner(&mut self, ty: &Term, depth: usize) -> Result<bool, String> {
         if depth >= MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
@@ -1606,6 +1692,7 @@ impl<'a> TermExporter<'a> {
         let mut pushed = 0usize;
         let mut cur = ty.clone();
         let mut steps = depth;
+        let mut pending_memo_keys: Vec<Digest> = Vec::new();
         let res = loop {
             if let Err(e) = self.charge_work(1) {
                 break Err(e);
@@ -1818,6 +1905,12 @@ impl<'a> TermExporter<'a> {
                         FastPropArity::KnownNonProp => break Ok(false),
                         _ => {}
                     }
+                    if let Some(mk) = self.prop_valued_app_memo_key(&cur) {
+                        if let Some(&cached) = self.prop_valued_app_memo.get(&mk) {
+                            break Ok(cached);
+                        }
+                        pending_memo_keys.push(mk);
+                    }
                     if self.is_prop_type(&cur) {
                         break Ok(true);
                     }
@@ -1838,6 +1931,11 @@ impl<'a> TermExporter<'a> {
             }
         };
         self.pop_locals(pushed);
+        if let Ok(b) = res {
+            for mk in pending_memo_keys {
+                self.prop_valued_app_memo.insert(mk, b);
+            }
+        }
         res
     }
 
@@ -2262,22 +2360,28 @@ impl<'a> TermExporter<'a> {
                 Ok(0)
             }
             Term::App { fun, .. } => {
+                let infer_u = |env: &Env, locals: &[(Usage, Term)]| -> u32 {
+                    if let Ok(s_ty) = infer_with_locals(env, locals, ty)
+                        && let Ok(Term::Sort(s)) = whnf(env, &s_ty, EXPORT_WHNF_FUEL)
+                    {
+                        if s.is_prop() { 0 } else { s.level() }
+                    } else {
+                        0
+                    }
+                };
+                if let Some((v_arg, extra)) = eq_subst_transported_val_arg(ty) {
+                    let u_v = self.effective_lean_universe_after_apps(v_arg, extra, depth + 1)?;
+                    return Ok(u_v.max(infer_u(self.env, &self.locals)));
+                }
                 if let Some(u) = self.head_effective_universe_fast(ty, 0) {
-                    return Ok(u);
+                    return Ok(u.max(infer_u(self.env, &self.locals)));
                 }
                 // For safe slot-headed `App` spines (no promoted args), delegate through
                 // `effective_lean_universe_after_apps` BEFORE eager `whnf` so `after_apps_memo`
                 // caches polymorphic/unmemoized slot DAGs in O(N) (`R19-S4-01`).
                 if self.app_spine_has_safe_slot_head(ty) {
                     let u_head = self.effective_lean_universe_after_apps(fun, 1, depth + 1)?;
-                    let u_inf = if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
-                        && let Ok(Term::Sort(s)) = whnf(self.env, &s_ty, EXPORT_WHNF_FUEL)
-                    {
-                        if s.is_prop() { 0 } else { s.level() }
-                    } else {
-                        0
-                    };
-                    return Ok(u_head.max(u_inf));
+                    return Ok(u_head.max(infer_u(self.env, &self.locals)));
                 }
                 let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
                 if w != *ty {
@@ -2286,14 +2390,7 @@ impl<'a> TermExporter<'a> {
                 // Blocked `App` (e.g. `((:if $b lam1 lam2) arg)`): peel `applied = 1` through the
                 // blocked head so promoted Lean universes in branches are never hidden (`R17-S4-02`)!
                 let u_head = self.effective_lean_universe_after_apps(fun, 1, depth + 1)?;
-                let u_inf = if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
-                    && let Ok(Term::Sort(s)) = whnf(self.env, &s_ty, EXPORT_WHNF_FUEL)
-                {
-                    if s.is_prop() { 0 } else { s.level() }
-                } else {
-                    0
-                };
-                Ok(u_head.max(u_inf))
+                Ok(u_head.max(infer_u(self.env, &self.locals)))
             }
             Term::UnitTy
             | Term::BoolTy
@@ -2337,6 +2434,13 @@ impl<'a> TermExporter<'a> {
         }
         match term {
             Term::App { .. } => {
+                if let Some((v_arg, extra)) = eq_subst_transported_val_arg(term) {
+                    return self.effective_lean_universe_after_apps(
+                        v_arg,
+                        extra.saturating_add(applied),
+                        depth + 1,
+                    );
+                }
                 let mut cur = term;
                 let mut total_applied = applied;
                 while let Term::App { fun, arg } = cur {
@@ -2915,7 +3019,7 @@ impl<'a> TermExporter<'a> {
                                 .into(),
                         );
                     }
-                    if !self.promoted_levels.is_empty() && !is_universe_poly_builtin_app(fun) {
+                    if !self.promoted_levels.is_empty() && !is_universe_poly_builtin_arg(fun) {
                         self.check_no_promoted_universe_clash(param_ty, arg, depth + 1)?;
                     }
                 }
@@ -6087,5 +6191,176 @@ mod tests {
             exp.skipped_slots
         );
         maybe_dump_lean("audit_r19_s4.lean", &exp.lean_source);
+    }
+
+    #[test]
+    fn audit_r20_d_eqsubst_poly_prop_box_and_same_if() {
+        let mut store = SpecStore::new();
+        let mut src = String::from(
+            "(:tx\n\
+               (:data APair2 ((~A : (:Type 0)) (~B : (:Type 0))) (MkPair2 ($ ~A) ($ ~B)))\n\
+               (:data ANonUnif ((~T : (:Type 0))) (leaf ($ ~T)) (nest ($ (:Data ^ANonUnif (:Data ^APair2 ~T ~T)))))\n\
+               (:data Box () (BMk ($ :U64)))\n\
+               (:abstract B0 : Box)\n\
+               (:abstract eq_u : (:Eq :U64 1 1))\n\
+               (:introduce GoodEqSubst : (:Data ANonUnif :U64) =\n\
+                 (:eq-subst :U64 (:lam ((~n : :U64)) (:Data ANonUnif :U64)) 1 1 eq_u (:ctor ANonUnif.leaf (:type-args :U64) 7)))\n\
+               (:introduce G00 : (:pi (($x : :U64)) (:Type 0)) = (:lam (($x : :U64)) :U64))\n\
+               (:introduce G01 : (:pi (($b : Box) ($x : :U64)) (:Type 0)) = (:lam (($b : Box)) G00))\n",
+        );
+        // R20-HC-03(2): Level-0 non-promoted `Box` value slot `B0 : Box` across G02..G18 + H00..H19
+        for k in 2..=18 {
+            let _ = writeln!(
+                src,
+                "  (:introduce G{k:02} : (:pi (($b : Box) ($x : :U64)) (:Type 0)) = (:lam (($b : Box)) (:match $b Box (:pi (($x : :U64)) (:Type 0)) (:arm BMk ($n) (:if (:u64.eq $n 0) (G{:02} B0) (G{:02} B0))))))",
+                k - 1,
+                k - 1
+            );
+        }
+        for h in 0..20 {
+            let _ = writeln!(
+                src,
+                "  (:introduce H{h:02} : (:pi (($b : :Bool) ($x : :U64)) (:Type 0)) = (:lam (($b : :Bool)) (:if $b (G18 B0) (G18 B0))))"
+            );
+        }
+        // R20-HC-03(1): Polymorphic `Comp 0` Prop-valued DAG P00..P18 + UseP18
+        src.push_str(
+            "  (:introduce P00 : (:pi ((~A : (:Comp 1)) ($x : ~A)) ~A) = (:lam ((~A : (:Comp 1)) ($x : ~A)) $x))\n\
+               (:introduce P01 : (:pi ((~A : (:Comp 1)) ($b : :Bool) ($x : ~A)) ~A) = (:lam ((~A : (:Comp 1)) ($b : :Bool) ($x : ~A)) (:if $b (P00 ~A $x) (P00 ~A $x))))\n",
+        );
+        for k in 2..=18 {
+            let _ = writeln!(
+                src,
+                "  (:introduce P{k:02} : (:pi ((~A : (:Comp 1)) ($b : :Bool) ($x : ~A)) ~A) = (:lam ((~A : (:Comp 1)) ($b : :Bool) ($x : ~A)) (:if $b (P{:02} ~A $b $x) (P{:02} ~A $b $x))))",
+                k - 1,
+                k - 1
+            );
+        }
+        src.push_str(
+            "  (:introduce UseP18Good : (:pi (($b : :Bool)) (:Comp 0)) =\n\
+                 (:lam (($b : :Bool)) (P18 (:Comp 0) $b (:pi (($u : :U64)) :U64))))\n\
+               (:introduce UseP18Bad : (:pi (($b : :Bool)) (:Comp 0)) =\n\
+                 (:lam (($b : :Bool)) (P18 (:Comp 0) $b (:pi (($u : (:& :U64))) (:Eq :U64 1 1)))))\n\
+               (:introduce Poly2 : (:pi ((~A : (:Type 2)) ($x : ~A)) ~A) = (:lam ((~A : (:Type 2)) ($x : ~A)) $x))\n\
+               (:introduce SameIf : (:pi (($b : :Bool)) (:Type 1)) =\n\
+                 (:lam (($b : :Bool)) (:if $b (Poly2 (:Type 1) (:Type 0)) (Poly2 (:Type 1) (:Type 0)))))\n\
+               )",
+        );
+        let doc = parse_tx_sexpr(&src).expect("parse R20-D test");
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R20-D test");
+        let t0 = std::time::Instant::now();
+        let exp = export_resolved_object_to_lean(&rep.resolved, "audit/r20_d");
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "R20-D: export took {:.2}s (expected << 2.0s)",
+            t0.elapsed().as_secs_f64()
+        );
+        assert_eq!(
+            exp.skipped_slots.len(),
+            1,
+            "R20-D: ONLY UseP18Bad may be skipped (GoodEqSubst, G00..G18, H00..H19, P00..P18, UseP18Good, Poly2, SameIf must all export cleanly); skipped={:?}",
+            exp.skipped_slots
+        );
+        assert_eq!(exp.skipped_slots[0].0, "UseP18Bad");
+        assert!(
+            exp.skipped_slots[0].1.contains("erased Borrow/Prop"),
+            "R20-HC-03: UseP18Bad must skip for erased Borrow/Prop (NOT work budget); got {:?}",
+            exp.skipped_slots[0]
+        );
+        maybe_dump_lean("audit_r20_d.lean", &exp.lean_source);
+
+        // Direct unit verification for `R20-HA-06`: `is_universe_poly_builtin_arg` only exempts
+        // arg 0 (`A`) & arg 1 (`P`) of `EqSubst` and arg 0 (`A`) of `EqSubstProp`, NEVER args 2..=5,
+        // and stuck `EqSubst` propagates arg 5 (`v`)'s promoted Lean universe!
+        let mut u1_env = std_eval_env();
+        let u1 = Term::type_u(1);
+        let p_ty_u1 = Term::pi(Usage::Zero, Term::Var(0), u1.clone());
+        let eq_subst_u1_ty = Term::pi(
+            Usage::Zero,
+            u1,
+            Term::pi(
+                Usage::Zero,
+                p_ty_u1,
+                Term::pi(
+                    Usage::Zero,
+                    Term::Var(1),
+                    Term::pi(
+                        Usage::Zero,
+                        Term::Var(2),
+                        Term::pi(
+                            Usage::Zero,
+                            Term::eq(Term::Var(3), Term::Var(1), Term::Var(0)),
+                            Term::pi(
+                                Usage::One,
+                                Term::app(Term::Var(3), Term::Var(2)),
+                                Term::app(Term::Var(4), Term::Var(2)),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        );
+        u1_env.insert_opaque(BuiltinId::EqSubst, eq_subst_u1_ty);
+        u1_env.insert_opaque(
+            GlobalKey::slot("pf00"),
+            Term::eq(Term::u64_ty(), Term::u64_val(0), Term::u64_val(0)),
+        );
+        let mut promoted = BTreeMap::new();
+        promoted.insert("ANonUnif".to_string(), 1u32);
+        let empty_set = BTreeSet::new();
+        let empty_idx = BTreeMap::new();
+        let empty_prop = BTreeMap::new();
+        let empty_u = BTreeMap::new();
+        let mut exporter = TermExporter::new(
+            &u1_env,
+            None,
+            None,
+            &empty_set,
+            &empty_idx,
+            &empty_prop,
+            &empty_prop,
+            &empty_u,
+            &promoted,
+        );
+        let eq_subst_bad = Term::app(
+            Term::app(
+                Term::app(
+                    Term::app(
+                        Term::app(
+                            Term::app(Term::builtin(BuiltinId::EqSubst), Term::u64_ty()),
+                            Term::lam(Usage::Zero, Term::u64_ty(), Term::type_u(0)),
+                        ),
+                        Term::u64_val(0),
+                    ),
+                    Term::u64_val(0),
+                ),
+                Term::Global(GlobalKey::slot("pf00")),
+            ),
+            Term::DataTy {
+                name: "ANonUnif".into(),
+                args: vec![Term::u64_ty()],
+            },
+        );
+        assert_eq!(
+            exporter
+                .effective_lean_universe_of_type(&eq_subst_bad, 0)
+                .expect("effective universe of stuck EqSubst"),
+            1,
+            "R20-HA-06: stuck EqSubst transporting promoted ANonUnif must report Lean universe 1"
+        );
+        assert!(
+            exporter.emit_term(&eq_subst_bad, 0).is_err(),
+            "R20-HA-06: EqSubst arg 5 transporting promoted ANonUnif into Type 0 MUST be rejected"
+        );
+        // Verify arg index discrimination for EqSubstProp too.
+        let esp_a0 = Term::builtin(BuiltinId::EqSubstProp);
+        let esp_a1 = Term::app(esp_a0.clone(), Term::u64_ty());
+        assert!(is_universe_poly_builtin_arg(&esp_a0));
+        assert!(!is_universe_poly_builtin_arg(&esp_a1));
     }
 }
