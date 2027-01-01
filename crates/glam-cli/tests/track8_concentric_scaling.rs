@@ -1,8 +1,8 @@
 //! Track 8 — Concentric Algorithmic Scaling (`1x -> 2x -> 4x -> 8x`), Multi-Core Speedup,
 //! and Mandatory `O(n^2)` Negative Control.
 //!
-//! Run in release mode for clean, noise-free algorithmic signal:
-//! `cargo test --release -p glam-cli --test track8_concentric_scaling -- --ignored --nocapture`
+//! Run under the optimized stress profile for clean, noise-free algorithmic signal:
+//! `cargo test --profile stress -p glam-cli --test track8_concentric_scaling -- --nocapture`
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -47,8 +47,7 @@ fn check_ring(name: &str, ns_1x: f64, ns_2x: f64, ns_4x: f64, ns_8x: f64) -> f64
 }
 
 #[test]
-#[ignore]
-fn track8_concentric_rings_multicore_and_quadratic_negative_control() {
+fn stress_test_track8_concentric_rings_and_quadratic_negative_control() {
     println!(
         "\n=== Track 8: Concentric Rings 0-4 (1x -> 2x -> 4x -> 8x, cap <= {MAX_8X_RATIO}x) ==="
     );

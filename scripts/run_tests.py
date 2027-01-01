@@ -42,9 +42,14 @@ def workspace_packages() -> list[dict]:
 
 
 def build_test_binaries(
-    cargo_args: list[str], manifest_to_pkg: dict[str, str]
+    cargo_args: list[str],
+    manifest_to_pkg: dict[str, str],
+    profile: str | None = None,
 ) -> tuple[float, list[dict]]:
-    cmd = ["cargo", "test", *cargo_args, "--no-run", "--message-format=json-render-diagnostics"]
+    cmd = ["cargo", "test"]
+    if profile:
+        cmd.extend(["--profile", profile])
+    cmd.extend([*cargo_args, "--no-run", "--message-format=json-render-diagnostics"])
     t0 = time.monotonic()
     proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE)
     build_s = time.monotonic() - t0
@@ -218,29 +223,47 @@ def cmd_stress(args: argparse.Namespace) -> int:
         cargo_args.extend(["--test", t])
 
     manifest_to_pkg = {p["manifest_path"]: p["name"] for p in workspace_packages()}
-    build_s, bins = build_test_binaries(cargo_args, manifest_to_pkg)
+    build_s, bins = build_test_binaries(cargo_args, manifest_to_pkg, profile="stress")
     by_key = {(b["pkg"], b["target"]): b for b in bins}
-    print(f"  compile due stress targets ({len(groups)} binaries): {build_s:.2f}s")
+    print(f"  compile due stress targets ({len(groups)} binaries, profile=stress): {build_s:.2f}s")
 
     for (pkg, target), items in sorted(groups.items()):
         names = ", ".join(i["name"] for i in items)
         print(f"  [run ] {pkg}/{target}: {names} ({items[0]['reason']})")
 
-    workers = max(1, min(len(groups), os.cpu_count() or 4))
+    parallel_groups = {
+        k: v for k, v in groups.items() if not any(i.get("exclusive") for i in v)
+    }
+    exclusive_groups = {
+        k: v for k, v in groups.items() if any(i.get("exclusive") for i in v)
+    }
+
     results = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {}
-        for key, items in groups.items():
-            entry = by_key.get(key)
-            if entry is None:
-                print(f"  [FAIL] missing compiled stress binary for {key}", file=sys.stderr)
-                return 1
-            test_names = [i["name"] for i in items]
-            fut = pool.submit(run_one_binary, entry, ["--exact", *test_names], args.timeout)
-            futs[fut] = (key, items)
-        for fut in as_completed(futs):
-            key, items = futs[fut]
-            results.append((key, items, fut.result()))
+    if parallel_groups:
+        workers = max(1, min(len(parallel_groups), os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {}
+            for key, items in parallel_groups.items():
+                entry = by_key.get(key)
+                if entry is None:
+                    print(f"  [FAIL] missing compiled stress binary for {key}", file=sys.stderr)
+                    return 1
+                test_names = [i["name"] for i in items]
+                fut = pool.submit(run_one_binary, entry, ["--exact", *test_names], args.timeout)
+                futs[fut] = (key, items)
+            for fut in as_completed(futs):
+                key, items = futs[fut]
+                results.append((key, items, fut.result()))
+
+    # Run `exclusive = true` timing/multi-core scaling benchmarks uncontended so OS CPU
+    # contention from sibling stress targets cannot distort scaling ratios.
+    for key, items in sorted(exclusive_groups.items()):
+        entry = by_key.get(key)
+        if entry is None:
+            print(f"  [FAIL] missing compiled stress binary for {key}", file=sys.stderr)
+            return 1
+        test_names = [i["name"] for i in items]
+        results.append((key, items, run_one_binary(entry, ["--exact", *test_names], args.timeout)))
 
     failed = 0
     for (pkg, target), items, r in sorted(results, key=lambda x: -x[2]["dur"]):
