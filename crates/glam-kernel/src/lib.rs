@@ -7309,16 +7309,22 @@ mod tests {
             tok_ty.clone(),
             Term::refl(Term::BoolTy, Term::BoolVal(true)),
         );
-        // `g` is a Prop-sorted proof function (checked in mode=Zero).
-        check(&env, &g_body, &g_ty).expect("Prop-sorted g checks in mode=Zero");
-        env.insert_transparent(GlobalKey::slot("g"), g_ty, g_body);
-
-        // `h : (1 t : Tok) -> (&Unit) -> Eq Bool true true` has sort `Comp(0)` (because `&Unit -> Prop : Comp(0)`).
-        // Calling `g t` inside the `Prop`-typed body MUST be rejected at runtime mode (`BUG-K1`)!
+        // Under `R17-S1-02`, Prop-sorted `Pi(One, Tok, Prop)` is itself rejected!
+        assert!(
+            check(&env, &g_body, &g_ty).is_err(),
+            "R17-S1-02: Prop-sorted Pi with Usage::One param must be rejected"
+        );
+        // Even with a valid runtime consumer `discharge_tok : (1 t : Tok) -> Unit`,
+        // `h : (1 t : Tok) -> (&Unit) -> Eq Bool true true` (sort `Comp(0)`) MUST still reject
+        // capturing & dropping linear `Tok` inside its `Prop`-typed body (`BUG-K1`)!
+        env.insert_opaque(
+            GlobalKey::slot("discharge_tok"),
+            Term::arrow(Usage::One, tok_ty.clone(), Term::UnitTy),
+        );
         let h_ty = Term::pi(
             Usage::One,
             tok_ty.clone(),
-            Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), eq_true),
+            Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), eq_true.clone()),
         );
         let h_body = Term::lam(
             Usage::One,
@@ -7326,19 +7332,34 @@ mod tests {
             Term::lam(
                 Usage::Many,
                 Term::borrow_ty(Term::UnitTy),
-                Term::app(Term::slot("g"), Term::Var(1)),
+                Term::let_in(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::slot("discharge_tok"), Term::Var(1)),
+                    Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                ),
             ),
         );
         assert!(
             check(&env, &h_body, &h_ty).is_err(),
-            "BUG-K1: Comp(0) lambda returning Prop must NOT capture & drop linear Tok via transparent Prop fn g"
+            "BUG-K1: Comp(0) lambda returning Prop must NOT capture & drop linear Tok"
         );
 
-        // Direct `infer_closed` on `Lam(One, Tok, App(g, Var(0)))` must also reject linear param capture in Prop body!
-        let direct_lam = Term::lam(Usage::One, tok_ty, Term::app(Term::slot("g"), Term::Var(0)));
+        // Direct `infer_closed` on `Lam(One, Tok, Let(Many, Unit, discharge_tok(Var(0)), Refl))`
+        // must also reject linear param capture in Prop body!
+        let direct_lam = Term::lam(
+            Usage::One,
+            tok_ty,
+            Term::let_in(
+                Usage::Many,
+                Term::UnitTy,
+                Term::app(Term::slot("discharge_tok"), Term::Var(0)),
+                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            ),
+        );
         assert!(
             infer_closed(&env, &direct_lam).is_err(),
-            "BUG-K1: infer_closed on Lam(One, Tok, App(g, Var(0))) must reject linear capture in Prop body"
+            "BUG-K1: infer_closed on Lam(One, Tok, ... -> Prop) must reject linear capture in Prop body"
         );
     }
 
@@ -7920,6 +7941,324 @@ mod tests {
                 t1.elapsed().as_millis() < 2_000,
                 "R15-S1-06b took too long: {:?}",
                 t1.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn audit_r17_s1_replace_ind_prop_app_subty_rigid_global() {
+        // ------------------------------------------------------------------
+        // R17-S1-01 (CRITICAL): `Env::replace_inductive_group` MUST NOT corrupt
+        // existing dependent inductives (proving `False` or aliasing `:unique`).
+        // ------------------------------------------------------------------
+        {
+            // Trigger A: replacing B with `MkB(A -> False)` while A depends on B.
+            let mut env = Env::new();
+            let b_ty = Term::DataTy {
+                name: "B".into(),
+                args: vec![],
+            };
+            let a_ty = Term::DataTy {
+                name: "A".into(),
+                args: vec![],
+            };
+            let false_ty = Term::pi(Usage::Zero, Term::prop(), Term::Var(0));
+            env.register_inductive(
+                "B",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkB".into(),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
+            env.register_inductive(
+                "A",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkA".into(),
+                    fields: vec![(Usage::Many, b_ty.clone())],
+                }],
+            )
+            .unwrap();
+            let r_a = env.replace_inductive_group(vec![(
+                "B".into(),
+                vec![],
+                vec![CtorDecl {
+                    name: "MkB".into(),
+                    fields: vec![(Usage::Many, Term::arrow(Usage::Many, a_ty, false_ty))],
+                }],
+                ResourceMode::UNRESTRICTED,
+            )]);
+            assert!(
+                r_a.is_err(),
+                "R17-S1-01a: replace_inductive_group must reject replacing B when A depends on B"
+            );
+
+            // Trigger B: replacing Inner from UNRESTRICTED to UNIQUE while Outer depends on Inner.
+            let mut env2 = Env::new();
+            let inner_ty = Term::DataTy {
+                name: "Inner".into(),
+                args: vec![],
+            };
+            env2.register_inductive(
+                "Inner",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkI".into(),
+                    fields: vec![(Usage::Many, Term::u64_ty())],
+                }],
+            )
+            .unwrap();
+            env2.register_inductive(
+                "Outer",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkO".into(),
+                    fields: vec![(Usage::Many, inner_ty)],
+                }],
+            )
+            .unwrap();
+            let r_b = env2.replace_inductive_group(vec![(
+                "Inner".into(),
+                vec![],
+                vec![CtorDecl {
+                    name: "MkI".into(),
+                    fields: vec![(Usage::Many, Term::u64_ty())],
+                }],
+                ResourceMode::UNIQUE,
+            )]);
+            assert!(
+                r_b.is_err(),
+                "R17-S1-01b: replace_inductive_group must reject upgrading Inner while Outer depends on it"
+            );
+
+            // Trigger C: indirect dependency through transparent alias `AliasB = B`.
+            let mut env3 = Env::new();
+            env3.register_inductive(
+                "B",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkB".into(),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
+            env3.insert_transparent(GlobalKey::slot("AliasB"), Term::type_u(0), b_ty);
+            env3.register_inductive(
+                "A",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkA".into(),
+                    fields: vec![(Usage::Many, Term::slot("AliasB"))],
+                }],
+            )
+            .unwrap();
+            let r_c = env3.replace_inductive_group(vec![(
+                "B".into(),
+                vec![],
+                vec![CtorDecl {
+                    name: "MkB".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::UNIQUE,
+            )]);
+            assert!(
+                r_c.is_err(),
+                "R17-S1-01c: replace_inductive_group must reject replacing B when A references B via transparent alias"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R17-S1-02 (CRITICAL) & R17-S1-03 (HIGH):
+        // - Prop-sorted `Pi` cannot take `Usage::One` params (or drop fresh linear resources).
+        // - `Prop`-sorted `Pi` cannot subtype or join with `Comp(_, LINEAR)`-sorted `Pi`.
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "Tok",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkTok".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let tok_ty = Term::DataTy {
+                name: "Tok".into(),
+                args: vec![],
+            };
+            let mk_tok = Term::Ctor {
+                data_name: "Tok".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            };
+            let eq_true = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            let g_ty = Term::pi(Usage::One, tok_ty.clone(), eq_true.clone());
+            let g_body = Term::lam(
+                Usage::One,
+                tok_ty.clone(),
+                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            );
+            assert!(
+                check(&env, &g_body, &g_ty).is_err(),
+                "R17-S1-02a: Prop-sorted Pi with Usage::One param must be rejected"
+            );
+
+            // Even if injected via unchecked `insert_transparent`, calling `g` must fail!
+            env.insert_transparent(GlobalKey::slot("g"), g_ty.clone(), g_body);
+            let drop_fresh = Term::let_in(
+                Usage::Many,
+                eq_true.clone(),
+                Term::app(Term::slot("g"), mk_tok),
+                Term::UnitVal,
+            );
+            assert!(
+                check(&env, &drop_fresh, &Term::UnitTy).is_err(),
+                "R17-S1-02b: calling unchecked Prop-sorted Pi(One, Tok, Prop) on fresh MkTok must be rejected"
+            );
+
+            // R17-S1-03: `Prop`-sorted `Pi(Many, UNR, Unit, eq_true)` must NOT subtype or join
+            // with `Comp(0, LINEAR)`-sorted `Pi(Many, LINEAR, Unit, eq_true)`.
+            let t1 = Term::pi_mode(
+                Usage::Many,
+                ResourceMode::UNRESTRICTED,
+                Term::UnitTy,
+                eq_true.clone(),
+            );
+            let t2 = Term::pi_mode(
+                Usage::Many,
+                ResourceMode::LINEAR,
+                Term::UnitTy,
+                eq_true.clone(),
+            );
+            assert!(
+                infer_closed(&env, &t2).is_err(),
+                "R17-S1-03a: Prop-codomain Pi with substructural fn_mode must be rejected"
+            );
+            let lam_t1 = Term::lam(
+                Usage::Many,
+                Term::UnitTy,
+                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            );
+            check(&env, &lam_t1, &t1).expect("lam_t1 has Prop-sorted type t1");
+            assert!(
+                check(&env, &lam_t1, &t2).is_err(),
+                "R17-S1-03b: Prop-sorted Pi must NOT subtype Comp(0, LINEAR)-sorted Pi"
+            );
+            // Unchecked opaque `g_lin : T2` in `If` with `lam_t1 : T1` must NOT join!
+            env.insert_opaque(GlobalKey::slot("g_lin"), t2.clone());
+            let bad_if = Term::If {
+                cond: Term::BoolVal(true).into(),
+                then_br: lam_t1.into(),
+                else_br: Term::slot("g_lin").into(),
+            };
+            assert!(
+                infer_closed(&env, &bad_if).is_err(),
+                "R17-S1-03c: join_types must NOT join Prop-sorted Pi with Comp(0, LINEAR)-sorted Pi"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R17-S1-04 (HIGH): `rigid_substructural_status` must NOT treat opaque
+        // `Val(0, UNRESTRICTED)` globals as `NonCopyable` (preserves beta SR).
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.insert_opaque(GlobalKey::slot("CopyG"), Term::type_u(0));
+            env.register_inductive_with_mode(
+                "LinTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkTok".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let lin_tok = Term::DataTy {
+                name: "LinTok".into(),
+                args: vec![],
+            };
+            let dep_field = Term::If {
+                cond: Term::Var(0).into(),
+                then_br: Term::slot("CopyG").into(),
+                else_br: lin_tok.into(),
+            };
+            env.register_inductive_with_mode(
+                "BoxT",
+                vec![(Usage::Zero, Term::BoolTy)],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::One, dep_field.clone())],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            env.insert_opaque(
+                GlobalKey::slot("obs_fn"),
+                Term::pi(
+                    Usage::Zero,
+                    Term::BoolTy,
+                    Term::arrow(
+                        Usage::Many,
+                        Term::borrow_ty(dep_field.clone()),
+                        Term::UnitTy,
+                    ),
+                ),
+            );
+            let box_v0 = Term::DataTy {
+                name: "BoxT".into(),
+                args: vec![Term::Var(0)],
+            };
+            env.insert_opaque(
+                GlobalKey::slot("drop_box"),
+                Term::pi(
+                    Usage::Zero,
+                    Term::BoolTy,
+                    Term::arrow(Usage::One, box_v0.clone(), Term::UnitTy),
+                ),
+            );
+            let f_ty = Term::pi(
+                Usage::Zero,
+                Term::BoolTy,
+                Term::arrow(Usage::One, box_v0.clone(), Term::UnitTy),
+            );
+            let f_body = Term::lam(
+                Usage::Zero,
+                Term::BoolTy,
+                Term::lam(
+                    Usage::One,
+                    box_v0,
+                    Term::borrow(
+                        Term::Var(0),
+                        Term::Match {
+                            scrutinee: Term::Var(0).into(),
+                            ret_ty: Term::UnitTy.into(),
+                            arms: vec![MatchArm {
+                                ctor_idx: 0,
+                                field_count: 1,
+                                body: Term::app(
+                                    Term::app(Term::slot("obs_fn"), Term::Var(3)),
+                                    Term::Var(0),
+                                ),
+                            }],
+                        },
+                        Term::app(
+                            Term::app(Term::slot("drop_box"), Term::Var(3)),
+                            Term::Var(1),
+                        ),
+                    ),
+                ),
+            );
+            // Must reject neutral `If(b, CopyG, LinTok)` borrow field (unknown copyability)
+            // rather than falsely treating `CopyG` as NonCopyable and failing after beta reduction!
+            assert!(
+                check(&env, &f_body, &f_ty).is_err(),
+                "R17-S1-04: neutral If(b, CopyG:Val(0,UNR), LinTok) must have Unknown copy_status (not NonCopyable)"
             );
         }
     }

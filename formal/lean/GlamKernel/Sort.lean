@@ -283,6 +283,41 @@ theorem piSort_nonprop_not_firstOrder {fnMode : ResourceMode} {s1 s2 : GlamSort}
   rcases piSort_nonprop_is_comp (fnMode := fnMode) (s1 := s1) h with ⟨u, hu⟩
   rw [hu]; rfl
 
+/-- **Prop Sort-Isolation for `Pi` Subtyping (`R17-S1-03`):**
+    under the well-formedness rule that `Prop`-codomain `Pi` types carry unrestricted `fnMode`
+    (`s2.isProp = true → fnMode.isSubstructural = false`), `piSort` is strictly monotonic
+    with respect to `SubTy` (contravariant in domain sort `s1`, covariant in codomain sort `s2`
+    and closure mode `fnMode`), and a `Prop`-sorted `Pi` can NEVER subtype a `Comp`-sorted `Pi`. -/
+theorem piSort_sub_of_well_formed {fm1 fm2 : ResourceMode} {s1a s1b s2a s2b : GlamSort}
+    (hfm : fm1.sub fm2 = true)
+    (h1 : s1b.sub s1a = true)
+    (h2 : s2a.sub s2b = true)
+    (hwf2 : s2b.isProp = true → fm2.isSubstructural = false) :
+    (piSort fm1 s1a s2a).sub (piSort fm2 s1b s2b) = true := by
+  have h1_lvl : s1b.level = s1a.level := by
+    cases s1b <;> cases s1a <;> simp [sub, level] at h1 ⊢ <;> omega
+  have h2_lvl : s2a.level = s2b.level := by
+    cases s2a <;> cases s2b <;> simp [sub, level] at h2 ⊢ <;> omega
+  have h1_bor : s1b.isBorrow = s1a.isBorrow := by
+    cases s1b <;> cases s1a <;> simp [sub, isBorrow] at h1 ⊢
+  have h2_prop : s2a.isProp = s2b.isProp := by
+    cases s2a <;> cases s2b <;> simp [sub, isProp] at h2 ⊢
+  unfold piSort
+  cases hp : s2b.isProp with
+  | true =>
+    have hfm2 : fm2.isSubstructural = false := hwf2 hp
+    have hfm1 : fm1.isSubstructural = false := by
+      cases h : fm1.isSubstructural with
+      | false => rfl
+      | true =>
+        have hc := ResourceMode.isSubstructural_mono hfm h
+        rw [hfm2] at hc; cases hc
+    simp only [h2_prop, hp, h1_bor, hfm1, hfm2, Bool.not_false, Bool.and_true, Bool.true_and]
+    cases s1a.isBorrow <;> simp [sub, h1_lvl, h2_lvl, hfm]
+  | false =>
+    simp only [h2_prop, hp, Bool.false_and, Bool.false_eq_true, ↓reduceIte, sub,
+      h1_lvl, h2_lvl, decide_true, Bool.true_and, hfm]
+
 theorem sigmaSort_isFirstOrder (m : Usage) (s1 s2 : GlamSort) :
     (sigmaSort m s1 s2).isFirstOrder = true := by
   unfold sigmaSort; split <;> rfl

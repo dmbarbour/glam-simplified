@@ -8,6 +8,7 @@ import GlamKernel.Metatheory
 -- Verify zero `sorryAx` and zero custom axioms on every flagship metatheory theorem.
 #print axioms GlamKernel.GlamSort.mode_mono
 #print axioms GlamKernel.GlamSort.substructural_val_not_sub_unr_comp
+#print axioms GlamKernel.GlamSort.piSort_sub_of_well_formed
 #print axioms GlamKernel.steps_confluent
 #print axioms GlamKernel.SubTy.trans
 #print axioms GlamKernel.HasType.weaken

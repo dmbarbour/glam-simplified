@@ -5940,12 +5940,12 @@ mod tests {
         // 1. R16-HA-02: `strict_prop` must NOT classify `fn_mode.is_substructural()` or
         //    `Borrow`-domain `Pi` into `Prop` as `Prop` (otherwise `Sigma`/`Array` gets erased!).
         let src_ha02 = r#"(:tx
-          (:alias PLin : (:Comp 0 :linear) = (:pi :linear (($x : :U64)) (:Eq :U64 0 0)))
+          (:alias PLin : (:Comp 0 :linear) = (:pi :linear (($x : :U64)) (:pi (($r : (:& :U64))) (:Eq :U64 0 0))))
           (:alias TLin = (:sigma (~f : PLin) (:Eq :U64 0 0)))
           (:introduce arr_lin : (:Array 3 TLin) =
             (:array_tabulate TLin 3
               (:lam (($i : :U64))
-                (:pair (~ (:lam (($x : :U64)) (:refl :U64 0))) (:refl :U64 0) : TLin))))
+                (:pair (~ (:lam (($x : :U64)) (:lam (($r : (:& :U64))) (:refl :U64 0)))) (:refl :U64 0) : TLin))))
           (:introduce out_lin : :U64 =
             (:array_get :U64 3 (:array_map TLin :U64 3 (:lam (($x : TLin)) 42) arr_lin) 0))
           (:alias PBor : (:Comp 0) = (:pi (($r : (:& :U64))) (:Eq :U64 0 0)))
