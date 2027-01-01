@@ -1,7 +1,7 @@
 # Pre-Phase-5 Comprehensive Audit Plan
 
 - **Date:** 2026-12-30
-- **Status:** Rounds 1–14 (`452/452` C/H/M closed), Core Simplification & Lean 4 B1–B2 (`e7a43ae`..`75b853a`), and **Horizontal Cross-Cutting Audits `H1`–`H4` + 29-Item Deferred Lows Sweep (`2e9fea9`, `fb4562c`) DONE** — `182/182` fast (`19.37s`), `11/11` stress, `9/9` guardrails, and Lean 4.37.1 (`17/17` core theorems + `7/7` live exported `.lean` files) GREEN. Only final vertical convergence check / `llvm-cov` refresh remains before opening Phase 5.
+- **Status:** Rounds 1–15 (`481/481` C/H/M closed: R1–R14 `452/452`, R15 `29/29` via `27e24df`, `266ddd1`, `a279a61`), Core Simplification & Lean 4 B1–B2 (`e7a43ae`..`75b853a`), and Horizontal Audits `H1`–`H4` + 29-Item Lows Sweep (`2e9fea9`, `fb4562c`) DONE — `188/188` fast (`20.8s`–`27.8s <= 30.0s`), `11/11` stress, `9/9` guardrails, and Lean 4.37.1 (`17/17` Lake jobs / 21 flagship theorems + `12/12` live exported `.lean` files) GREEN. **Round 16 Horizontal Audit (`HA`/`HB`/`HC`) IN PROGRESS.**
 - **Baseline Commit:** `f1063a6` (`main`, post-Phase 4.5e + `rustc 1.101.0` clippy cleanup; `glam-kernel` at `2,496 / 2,500` non-test LOC; warm gate `4.72 s`, 67/67 fast + 11/11 stress green)
 - **Scope:** All 8 workspace crates (`glam-hash`, `glam-kernel`, `glam-obj`, `glam-eval`, `glam-verify`, `glam-solver`, `glam-db`, `glam-cli`), all **15** `stdlib/*.glam` modules, build/test scripts (`scripts/check.sh`, `scripts/run_tests.py`, `scripts/metrics.py`), and `docs/*.md`.
 - **Methodology Source:** Adapted for `glam` from [`ZedPL/language-debugging-checklist/SKILL.md`](https://github.com/ZedPL/language-debugging-checklist/blob/main/SKILL.md) (two-track top-down + bottom-up verification).
@@ -749,6 +749,42 @@ Every one of the **29** unfixed Low findings logged across Rounds 1–14 was re-
 | **R12-S4-L2** | R12 / S4 | `glam-verify` | `crates/glam-verify/src/hoare.rs` (`emit_ld`) | Guards `rd != reg::ZERO` before `bind_fresh_load_param`. | **SUPERSEDED** | Fixed inline in `db0f267` |
 | **R12-S4-L4** | R12 / S4 | `glam-verify` | `crates/glam-verify/src/hoare.rs` | Enforced `assert_reg(r)` (`r < 32`) before `self.buf.emit_*` across all 8 emit methods (including `!self.reachable` paths). | **FIXED** | `fb4562c` (`be4916a`, `audit_h1_h2_h4_verify_regressions`) |
 | **R12-S5-L1..L3,L5** | R12 / S5 | `glam-db` | `crates/glam-db/src/vcs.rs` | **(L1)** Set `overflow = true` on 32-iter `LateBound` non-convergence; **(L2)** `cas_swap_ref(None, ...)` in `create_project`; **(L3)** preserve `target_entry.base_commit` in `land_draft`; **(L5)** `replace_discovery_records` in derived `cache.sqlite` remains intentionally deferred (self-heals on `glam check`). | **L1–L3 FIXED** *(L5 deferred)* | `fb4562c` (`be4916a`, `audit_h1_h2_h4_db_regressions`) |
+
+---
+
+### Round 15 Vertical Audit Ledger (`d21e8d8` — 29 Actionable: 3 Critical, 12 High, 14 Medium — ALL 29/29 FIXED)
+
+| ID | Slice | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R15-S1-01** | S1 | **Critical** | `glam-kernel/src/{usage,check}.rs`, `formal/lean/GlamKernel/` | `Val(u, LINEAR/UNIQUE) <: Comp(u)` dropped resource mode, breaking linearity, uniqueness, `TryAlt` isolation, and Lean metatheory -> stratified `Sort::Comp(u32, ResourceMode)` | **FIXED** | `27e24df` (`bb507b5`) |
+| **R15-S1-02** | S1 | **Critical** | `glam-kernel/src/{term,usage,check}.rs`, `formal/lean/GlamKernel/` | Closures capturing `:linear`/`:unique` values could bind at `Usage::Many` -> added `Term::Pi { fn_mode }` and `Lam` closure-capture discipline | **FIXED** | `27e24df` (`bb507b5`) |
+| **R15-S1-03** | S1 | **High** | `glam-kernel/src/check.rs` | `def_eq_struct_eta` violated transitivity / Subject Reduction on 1-ctor structs with `Prop`/0-field fields -> added `is_def_subsingleton` and type-directed `def_eq_at` | **FIXED** | `27e24df` (`bb507b5`) |
+| **R15-S1-04** | S1 | **High** | `glam-kernel/src/check.rs` | `Prop` proof irrelevance and lambda-eta in `def_eq` violated Subject Reduction under stratified `Pi` subtyping -> type-directed `def_eq_at`/`def_eq_pi_eta` | **FIXED** | `27e24df` (`bb507b5`) |
+| **R15-S1-05** | S1 | **Medium** | `glam-kernel/src/check.rs` | `Term::Rec` omitted `BUG-K1` (`forbid_prop_runtime_capture`) before popping its own parameter | **FIXED** | `27e24df` (`bb507b5`) |
+| **R15-S1-06** | S1 | **Medium** | `glam-kernel/src/check.rs` | Unmetered `O(P * F)` / `O(G^3)` CPU DoS in `Env::register_inductive_group` (`PosCheck`/`mentions_target`/`check_params`) | **FIXED** | `27e24df` (`bb507b5`) |
+| **R15-S2-01** | S2 | **High** | `glam-obj/src/{abelian,infer}.rs` | Unmetered OOM / CPU DoS in propositional Abelian synthesizer -> weighted `*_budgeted` wired to `SynthCtx::subst_budget` | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S2-02** | S2 | **High** | `glam-obj/src/{ast,envelope,sexpr,resolve}.rs` | `EdgeMap.refs()` firewall & virtualization bypass via second-class traits (`UsingPi`/`UsingLam`/`BundleVar`/`Bundle.trait_ref`) -> internal `guard_id`/`trait_guard_id` + `on_guarded_dir` | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S2-03** | S2 | **High** | `glam-obj/src/cache.rs` | Missing proof builtins in `cache.rs` opacity checks, `PriorImpl`, and non-nominal `StructDecl` | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S2-04** | S2 | **Medium** | `glam-obj/src/path.rs` | User `SlotPath` `"{}"` collided with canonical empty record name `"{}"` -> reject `{`, `}`, `,` in segments | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S2-05** | S2 | **Medium** | `glam-obj/src/abelian.rs` | Wrong eliminator / universe (`EqSubst` on `Prop`, `eq_trans` on `Val(u >= 1)`) -> WHNF sort check + direct `IntTy(k)` `eq_subst_prop` transport | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S2-06** | S2 | **Medium** | `glam-obj/src/infer.rs` | Phase 5.5 Pass 1 ordering broke alphabetically-later `:Record` contracts & `:alias` chains -> unified Kahn topo order with pass-through nodes | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S2-07** | S2 | **Medium** | `glam-obj/src/infer.rs` | Stage 2 hardcoded 3-round cap & fallback stub mode -> bound by `data + struct + 2` and join substructural field modes | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S2-08** | S2 | **Medium** | `glam-obj/src/sexpr.rs` | `print_resolved_object` broke S-expr roundtrip on `:proj`/`:match` with proof builtins or non-alias `PriorImpl` | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S3-01** | S3 | **Critical** | `glam-eval/src/eval.rs` | `eval_to_slot` set `erased_type_val = true` on runtime type builtins (`Dir`/`Blob`/`Cursor`/`Obligation`), erasing live `Value::Dir` values | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S3-02** | S3 | **High** | `glam-eval/src/eval.rs` | `Prop`-returning builtins (`EqSubst`, `ArrayGet`, `ForRange`, `ForRangeLin`, `ArrayReduce`, `IterateUntil`) missed by `app_head_returns_prop` / `EqSubst` motive hint | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S3-03** | S3 | **High** | `glam-eval/src/eval.rs` | `Term::LazyVal` over proof/Prop-returning builtins failed to erase to `Value::Erased` | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S3-04** | S3 | **High** | `glam-eval/src/eval.rs` | `project_small_closed_ty_hint` dropped open `Sigma`, nested `DataTy`, and `ArrayTy` hints -> recursive depth/node-capped projection | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S3-05** | S3 | **Medium** | `glam-eval/src/eval.rs` | Out-of-order eager `Usage::One` pre-eval on uninstantiated dependent params + `eval_env_val` missing multi-arm `Term::Match`/`If` | **FIXED** | `266ddd1` (`0add87e`) |
+| **R15-S4-01** | S4 | **High** | `glam-verify/src/lean_export.rs` | Universe mismatch in `mutual` inductives & promoted non-uniform inductives (`BUG-X5`) -> unified `scc_level`, universe-poly canonical records, `promoted_levels` propagation & clean skipping | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S4-02** | S4 | **High** | `glam-verify/src/lean_export.rs` | Incomplete `BUG-X4` `Comp`/`Borrow` -> `Prop` erasure -> generalized across `Pi`/`Lam`/WHNF `Let` + clash detection in `App`/`If`/`Match`/`Pair`/`Ctor`/`Eq` | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S4-03** | S4 | **High** | `glam-verify/src/lean_export.rs` | Unbounded recursion & `O(N^2)` work in `is_lean_prop_valued_type` and `tarjan_sccs` -> iterative bounded algorithms + per-slot `slot_prop_arity` memo | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S4-04** | S4 | **Medium** | `glam-verify/src/lean_export.rs` | `Glam.bytesPushLe` used `termination_by` well-founded recursion, breaking definitional `@Eq.refl` parity -> structural `Nat` recursion | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S4-05** | S4 | **Medium** | `glam-verify/src/lean_export.rs` | Borrowed `Match` wrapped erased (`Usage::Zero`) non-copyable fields in `BorrowTy` -> added `&& *fm != Usage::Zero` | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S4-06** | S4 | **Medium** | `glam-verify/src/lean_export.rs` | Public `vc_to_lean_theorem` spliced `theorem_name` unsanitized -> added `sanitize_lean_theorem_name` | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S4-07** | S4 | **Medium** | `glam-verify/src/lean_export.rs` | Public `export_erased_term_to_lean(_, Some(obj))` omitted `structure_inds`/`indexed_inds` -> shared `classify_object_inductives` helper | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S5-01** | S5 | **High** | `glam-db/src/vcs.rs:2635` | `land_draft` Tier-2 CAS swap wiped `target_entry.base_commit` to `None`, dropping commits on nested draft landing | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S5-02** | S5 | **Medium** | `glam-cli/src/commands.rs:1132-1155` | `glam verify --export-lean <dir>` lacked symlink traversal & canonicalization guards | **FIXED** | `a279a61` (`6d60f6b`) |
+| **R15-S5-03** | S5 | **Medium** | `glam-db/src/vcs.rs:1751-1760` | Trailing `/` or `/.` bypassed `out_dir.symlink_metadata()` `lstat(2)` check in `extract_spec_artifacts_entry` | **FIXED** | `a279a61` (`6d60f6b`) |
 
 ---
 
