@@ -5,7 +5,45 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use glam_eval::{CommutativeMonoid, JoinSemilattice, Monoid};
-use glam_hash::{CanonicalHasher, GoalHash};
+use glam_hash::{CanonicalHasher, GoalHash, HashError, WireReader, WireWriter};
+
+/// Maximum symbolic VC/Pred/Expr/Mem AST nesting depth across `vc_sexpr`, `vc_value`, and wire codecs (`H2`).
+pub const MAX_VC_AST_DEPTH: usize = 256;
+
+macro_rules! define_vc_tags {
+    ($vis:vis enum $tag_ty:ident for $ty:ident { $($v:ident $(($($p:tt)*))? = $id:literal),+ $(,)? }) => {
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $tag_ty { $($v = $id),+ }
+        impl $tag_ty {
+            pub const ALL: &'static [Self] = &[$(Self::$v),+];
+            pub const fn from_u8(b: u8) -> Option<Self> {
+                match b { $($id => Some(Self::$v),)+ _ => None }
+            }
+        }
+        impl $ty {
+            pub const fn tag(&self) -> $tag_ty {
+                match self { $(Self::$v $(($($p)*))? => $tag_ty::$v),+ }
+            }
+        }
+        const _: () = {
+            let mut i = 0;
+            while i < $tag_ty::ALL.len() {
+                let t = $tag_ty::ALL[i];
+                let Some(rt) = $tag_ty::from_u8(t as u8) else {
+                    panic!("VC tag bijection broken");
+                };
+                assert!(rt as u8 == t as u8);
+                let mut j = i + 1;
+                while j < $tag_ty::ALL.len() {
+                    assert!($tag_ty::ALL[j] as u8 != t as u8);
+                    j += 1;
+                }
+                i += 1;
+            }
+        };
+    };
+}
 
 /// Symbolic 64-bit byte/word-addressed memory array (SMT-LIB2 `(Array (_ BitVec 64) (_ BitVec 64))`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,17 +103,55 @@ impl SymMem {
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
+        h.write_u8(self.tag() as u8);
         match self {
             SymMem::Init(s) => {
-                h.write_u8(0).write_str(s);
+                h.write_str(s);
             }
             SymMem::Store(m, a, v) => {
-                h.write_u8(1);
                 m.encode(h);
                 a.encode(h);
                 v.encode(h);
             }
         }
+    }
+
+    pub fn encode_wire(&self, w: &mut WireWriter) {
+        w.write_u8(self.tag() as u8);
+        match self {
+            SymMem::Init(s) => {
+                w.write_str(s);
+            }
+            SymMem::Store(inner, a, v) => {
+                inner.encode_wire(w);
+                a.encode_wire(w);
+                v.encode_wire(w);
+            }
+        }
+    }
+
+    pub fn decode_wire(r: &mut WireReader<'_>) -> Result<Self, HashError> {
+        Self::decode_wire_depth(r, 0)
+    }
+
+    pub(crate) fn decode_wire_depth(
+        r: &mut WireReader<'_>,
+        depth: usize,
+    ) -> Result<Self, HashError> {
+        if depth >= MAX_VC_AST_DEPTH {
+            return Err(HashError::MaxDepthExceeded(MAX_VC_AST_DEPTH));
+        }
+        let next = depth + 1;
+        let raw = r.read_u8()?;
+        let tag = SymMemTag::from_u8(raw).ok_or(HashError::InvalidWireTag("SymMem", raw))?;
+        Ok(match tag {
+            SymMemTag::Init => SymMem::Init(r.read_str()?),
+            SymMemTag::Store => SymMem::Store(
+                Box::new(SymMem::decode_wire_depth(r, next)?),
+                Box::new(SymExpr::decode_wire_depth(r, next)?),
+                Box::new(SymExpr::decode_wire_depth(r, next)?),
+            ),
+        })
     }
 
     pub fn to_smt2(&self) -> String {
@@ -218,9 +294,40 @@ impl Drop for SymExpr {
                     SymExpr::Const(0),
                 )));
             }
-            _ => return,
+            SymExpr::Const(_)
+            | SymExpr::InitReg(_)
+            | SymExpr::Param(_)
+            | SymExpr::PoolAddr(_)
+            | SymExpr::Sym(_) => return,
         }
         drain_sym_drop_queue(stack);
+    }
+}
+
+define_vc_tags! {
+    pub enum SymMemTag for SymMem {
+        Init(_) = 0,
+        Store(_, _, _) = 1,
+    }
+}
+
+define_vc_tags! {
+    pub enum SymExprTag for SymExpr {
+        Const(_) = 0,
+        InitReg(_) = 1,
+        Param(_) = 2,
+        PoolAddr(_) = 3,
+        Add(_, _) = 4,
+        Sub(_, _) = 5,
+        Sym(_) = 6,
+        And(_, _) = 7,
+        Or(_, _) = 8,
+        Xor(_, _) = 9,
+        Shl(_, _) = 10,
+        LShr(_, _) = 11,
+        AShr(_, _) = 12,
+        Mul(_, _) = 13,
+        Select(_, _) = 14,
     }
 }
 
@@ -240,6 +347,13 @@ impl Drop for SymMem {
     }
 }
 
+/// Immediate child of a `SymExpr` node (`H1` zero-wildcard traversal).
+#[derive(Clone, Copy)]
+pub enum SymChild<'a> {
+    Expr(&'a SymExpr),
+    Mem(&'a SymMem),
+}
+
 impl SymExpr {
     pub fn bv_add(a: SymExpr, b: SymExpr) -> SymExpr {
         SymExpr::Add(Box::new(a), Box::new(b)).simplify()
@@ -251,6 +365,36 @@ impl SymExpr {
 
     pub fn select(mem: SymMem, addr: SymExpr) -> SymExpr {
         SymExpr::Select(Box::new(mem), Box::new(addr)).simplify()
+    }
+
+    /// Single exhaustive immediate-child visitor over `SymExpr` (zero wildcards, `H1`).
+    pub fn try_visit_children<'a, E>(
+        &'a self,
+        f: &mut impl FnMut(SymChild<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            SymExpr::Add(a, b)
+            | SymExpr::Sub(a, b)
+            | SymExpr::And(a, b)
+            | SymExpr::Or(a, b)
+            | SymExpr::Xor(a, b)
+            | SymExpr::Shl(a, b)
+            | SymExpr::LShr(a, b)
+            | SymExpr::AShr(a, b)
+            | SymExpr::Mul(a, b) => {
+                f(SymChild::Expr(a))?;
+                f(SymChild::Expr(b))
+            }
+            SymExpr::Select(m, a) => {
+                f(SymChild::Mem(m))?;
+                f(SymChild::Expr(a))
+            }
+            SymExpr::Const(_)
+            | SymExpr::InitReg(_)
+            | SymExpr::Param(_)
+            | SymExpr::PoolAddr(_)
+            | SymExpr::Sym(_) => Ok(()),
+        }
     }
 
     /// Instantiate symbolic parameters (used during out-of-order Hoare splicing!).
@@ -300,7 +444,9 @@ impl SymExpr {
             SymExpr::Select(m, a) => {
                 SymExpr::select(m.instantiate(bindings), a.instantiate(bindings))
             }
-            other => other.clone(),
+            SymExpr::Const(_) | SymExpr::InitReg(_) | SymExpr::PoolAddr(_) | SymExpr::Sym(_) => {
+                self.clone()
+            }
         }
     }
 
@@ -354,7 +500,11 @@ impl SymExpr {
                 m.subst_sym(target, replacement),
                 a.subst_sym(target, replacement),
             ),
-            other => other.clone(),
+            SymExpr::Const(_)
+            | SymExpr::InitReg(_)
+            | SymExpr::Param(_)
+            | SymExpr::PoolAddr(_)
+            | SymExpr::Sym(_) => self.clone(),
         }
     }
 
@@ -474,73 +624,134 @@ impl SymExpr {
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
+        h.write_u8(self.tag() as u8);
         match self {
-            SymExpr::Const(v) => {
-                h.write_u8(0).write_u64(*v);
+            SymExpr::Const(v) | SymExpr::PoolAddr(v) => {
+                h.write_u64(*v);
             }
             SymExpr::InitReg(r) => {
-                h.write_u8(1).write_u8(*r);
+                h.write_u8(*r);
             }
-            SymExpr::Param(s) => {
-                h.write_u8(2).write_str(s);
+            SymExpr::Param(s) | SymExpr::Sym(s) => {
+                h.write_str(s);
             }
-            SymExpr::PoolAddr(k) => {
-                h.write_u8(3).write_u64(*k);
-            }
-            SymExpr::Add(a, b) => {
-                h.write_u8(4);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::Sub(a, b) => {
-                h.write_u8(5);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::Sym(s) => {
-                h.write_u8(6).write_str(s);
-            }
-            SymExpr::And(a, b) => {
-                h.write_u8(7);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::Or(a, b) => {
-                h.write_u8(8);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::Xor(a, b) => {
-                h.write_u8(9);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::Shl(a, b) => {
-                h.write_u8(10);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::LShr(a, b) => {
-                h.write_u8(11);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::AShr(a, b) => {
-                h.write_u8(12);
-                a.encode(h);
-                b.encode(h);
-            }
-            SymExpr::Mul(a, b) => {
-                h.write_u8(13);
+            SymExpr::Add(a, b)
+            | SymExpr::Sub(a, b)
+            | SymExpr::And(a, b)
+            | SymExpr::Or(a, b)
+            | SymExpr::Xor(a, b)
+            | SymExpr::Shl(a, b)
+            | SymExpr::LShr(a, b)
+            | SymExpr::AShr(a, b)
+            | SymExpr::Mul(a, b) => {
                 a.encode(h);
                 b.encode(h);
             }
             SymExpr::Select(m, a) => {
-                h.write_u8(14);
                 m.encode(h);
                 a.encode(h);
             }
         }
+    }
+
+    pub fn encode_wire(&self, w: &mut WireWriter) {
+        w.write_u8(self.tag() as u8);
+        match self {
+            SymExpr::Const(v) | SymExpr::PoolAddr(v) => {
+                w.write_u64(*v);
+            }
+            SymExpr::InitReg(r) => {
+                w.write_u8(*r);
+            }
+            SymExpr::Param(s) | SymExpr::Sym(s) => {
+                w.write_str(s);
+            }
+            SymExpr::Add(a, b)
+            | SymExpr::Sub(a, b)
+            | SymExpr::And(a, b)
+            | SymExpr::Or(a, b)
+            | SymExpr::Xor(a, b)
+            | SymExpr::Shl(a, b)
+            | SymExpr::LShr(a, b)
+            | SymExpr::AShr(a, b)
+            | SymExpr::Mul(a, b) => {
+                a.encode_wire(w);
+                b.encode_wire(w);
+            }
+            SymExpr::Select(m, a) => {
+                m.encode_wire(w);
+                a.encode_wire(w);
+            }
+        }
+    }
+
+    pub fn decode_wire(r: &mut WireReader<'_>) -> Result<Self, HashError> {
+        Self::decode_wire_depth(r, 0)
+    }
+
+    pub(crate) fn decode_wire_depth(
+        r: &mut WireReader<'_>,
+        depth: usize,
+    ) -> Result<Self, HashError> {
+        if depth >= MAX_VC_AST_DEPTH {
+            return Err(HashError::MaxDepthExceeded(MAX_VC_AST_DEPTH));
+        }
+        let next = depth + 1;
+        let raw = r.read_u8()?;
+        let tag = SymExprTag::from_u8(raw).ok_or(HashError::InvalidWireTag("SymExpr", raw))?;
+        let mut pair = || -> Result<(Box<SymExpr>, Box<SymExpr>), HashError> {
+            Ok((
+                Box::new(SymExpr::decode_wire_depth(r, next)?),
+                Box::new(SymExpr::decode_wire_depth(r, next)?),
+            ))
+        };
+        Ok(match tag {
+            SymExprTag::Const => SymExpr::Const(r.read_u64()?),
+            SymExprTag::InitReg => SymExpr::InitReg(r.read_u8()?),
+            SymExprTag::Param => SymExpr::Param(r.read_str()?),
+            SymExprTag::PoolAddr => SymExpr::PoolAddr(r.read_u64()?),
+            SymExprTag::Add => {
+                let (a, b) = pair()?;
+                SymExpr::Add(a, b)
+            }
+            SymExprTag::Sub => {
+                let (a, b) = pair()?;
+                SymExpr::Sub(a, b)
+            }
+            SymExprTag::Sym => SymExpr::Sym(r.read_str()?),
+            SymExprTag::And => {
+                let (a, b) = pair()?;
+                SymExpr::And(a, b)
+            }
+            SymExprTag::Or => {
+                let (a, b) = pair()?;
+                SymExpr::Or(a, b)
+            }
+            SymExprTag::Xor => {
+                let (a, b) = pair()?;
+                SymExpr::Xor(a, b)
+            }
+            SymExprTag::Shl => {
+                let (a, b) = pair()?;
+                SymExpr::Shl(a, b)
+            }
+            SymExprTag::LShr => {
+                let (a, b) = pair()?;
+                SymExpr::LShr(a, b)
+            }
+            SymExprTag::AShr => {
+                let (a, b) = pair()?;
+                SymExpr::AShr(a, b)
+            }
+            SymExprTag::Mul => {
+                let (a, b) = pair()?;
+                SymExpr::Mul(a, b)
+            }
+            SymExprTag::Select => SymExpr::Select(
+                Box::new(SymMem::decode_wire_depth(r, next)?),
+                Box::new(SymExpr::decode_wire_depth(r, next)?),
+            ),
+        })
     }
 
     /// Render to standard SMT-LIB2 `(_ BitVec 64)` syntax.
@@ -703,25 +914,15 @@ pub(crate) fn expr_node_count_capped(root: &SymExpr, cap: usize) -> usize {
             return cap;
         }
         match it {
-            Item::E(e) => match e {
-                SymExpr::Add(a, b)
-                | SymExpr::Sub(a, b)
-                | SymExpr::And(a, b)
-                | SymExpr::Or(a, b)
-                | SymExpr::Xor(a, b)
-                | SymExpr::Shl(a, b)
-                | SymExpr::LShr(a, b)
-                | SymExpr::AShr(a, b)
-                | SymExpr::Mul(a, b) => {
-                    stack.push(Item::E(a));
-                    stack.push(Item::E(b));
-                }
-                SymExpr::Select(m, a) => {
-                    stack.push(Item::M(m));
-                    stack.push(Item::E(a));
-                }
-                _ => {}
-            },
+            Item::E(e) => {
+                let _ = e.try_visit_children(&mut |child| {
+                    match child {
+                        SymChild::Expr(sub) => stack.push(Item::E(sub)),
+                        SymChild::Mem(mem) => stack.push(Item::M(mem)),
+                    }
+                    Ok::<(), ()>(())
+                });
+            }
             Item::M(m) => {
                 if let SymMem::Store(inner, a, v) = m {
                     stack.push(Item::M(inner));
@@ -1006,6 +1207,24 @@ pub enum Pred {
     Implies(Box<Pred>, Box<Pred>),
 }
 
+define_vc_tags! {
+    pub enum PredTag for Pred {
+        True = 0,
+        False = 1,
+        Eq(_, _) = 2,
+        Ne(_, _) = 3,
+        Aligned(_, _) = 4,
+        And(_) = 5,
+        ULt(_, _) = 6,
+        ULe(_, _) = 7,
+        SLt(_, _) = 8,
+        SLe(_, _) = 9,
+        Not(_) = 10,
+        Or(_) = 11,
+        Implies(_, _) = 12,
+    }
+}
+
 impl Pred {
     pub fn eq(a: SymExpr, b: SymExpr) -> Pred {
         Pred::Eq(a.simplify(), b.simplify())
@@ -1105,69 +1324,135 @@ impl Pred {
     }
 
     pub fn encode(&self, h: &mut CanonicalHasher) {
+        h.write_u8(self.tag() as u8);
         match self {
-            Pred::True => {
-                h.write_u8(0);
-            }
-            Pred::False => {
-                h.write_u8(1);
-            }
-            Pred::Eq(a, b) => {
-                h.write_u8(2);
-                a.encode(h);
-                b.encode(h);
-            }
-            Pred::Ne(a, b) => {
-                h.write_u8(3);
+            Pred::True | Pred::False => {}
+            Pred::Eq(a, b)
+            | Pred::Ne(a, b)
+            | Pred::ULt(a, b)
+            | Pred::ULe(a, b)
+            | Pred::SLt(a, b)
+            | Pred::SLe(a, b) => {
                 a.encode(h);
                 b.encode(h);
             }
             Pred::Aligned(e, a) => {
-                h.write_u8(4).write_u64(*a);
+                h.write_u64(*a);
                 e.encode(h);
             }
-            Pred::And(ps) => {
-                h.write_u8(5).write_usize(ps.len());
+            Pred::And(ps) | Pred::Or(ps) => {
+                h.write_usize(ps.len());
                 for p in ps {
                     p.encode(h);
                 }
-            }
-            Pred::ULt(a, b) => {
-                h.write_u8(6);
-                a.encode(h);
-                b.encode(h);
-            }
-            Pred::ULe(a, b) => {
-                h.write_u8(7);
-                a.encode(h);
-                b.encode(h);
-            }
-            Pred::SLt(a, b) => {
-                h.write_u8(8);
-                a.encode(h);
-                b.encode(h);
-            }
-            Pred::SLe(a, b) => {
-                h.write_u8(9);
-                a.encode(h);
-                b.encode(h);
             }
             Pred::Not(p) => {
-                h.write_u8(10);
                 p.encode(h);
             }
-            Pred::Or(ps) => {
-                h.write_u8(11).write_usize(ps.len());
-                for p in ps {
-                    p.encode(h);
-                }
-            }
             Pred::Implies(a, b) => {
-                h.write_u8(12);
                 a.encode(h);
                 b.encode(h);
             }
         }
+    }
+
+    pub fn encode_wire(&self, w: &mut WireWriter) {
+        w.write_u8(self.tag() as u8);
+        match self {
+            Pred::True | Pred::False => {}
+            Pred::Eq(a, b)
+            | Pred::Ne(a, b)
+            | Pred::ULt(a, b)
+            | Pred::ULe(a, b)
+            | Pred::SLt(a, b)
+            | Pred::SLe(a, b) => {
+                a.encode_wire(w);
+                b.encode_wire(w);
+            }
+            Pred::Aligned(e, a) => {
+                w.write_u64(*a);
+                e.encode_wire(w);
+            }
+            Pred::And(ps) | Pred::Or(ps) => {
+                w.write_u32(ps.len() as u32);
+                for sub in ps {
+                    sub.encode_wire(w);
+                }
+            }
+            Pred::Not(sub) => {
+                sub.encode_wire(w);
+            }
+            Pred::Implies(a, b) => {
+                a.encode_wire(w);
+                b.encode_wire(w);
+            }
+        }
+    }
+
+    pub fn decode_wire(r: &mut WireReader<'_>) -> Result<Self, HashError> {
+        Self::decode_wire_depth(r, 0)
+    }
+
+    fn decode_wire_depth(r: &mut WireReader<'_>, depth: usize) -> Result<Self, HashError> {
+        if depth >= MAX_VC_AST_DEPTH {
+            return Err(HashError::MaxDepthExceeded(MAX_VC_AST_DEPTH));
+        }
+        let next = depth + 1;
+        let raw = r.read_u8()?;
+        let tag = PredTag::from_u8(raw).ok_or(HashError::InvalidWireTag("Pred", raw))?;
+        Ok(match tag {
+            PredTag::True => Pred::True,
+            PredTag::False => Pred::False,
+            PredTag::Eq => Pred::Eq(
+                SymExpr::decode_wire_depth(r, next)?,
+                SymExpr::decode_wire_depth(r, next)?,
+            ),
+            PredTag::Ne => Pred::Ne(
+                SymExpr::decode_wire_depth(r, next)?,
+                SymExpr::decode_wire_depth(r, next)?,
+            ),
+            PredTag::Aligned => {
+                let align = r.read_u64()?;
+                Pred::Aligned(SymExpr::decode_wire_depth(r, next)?, align)
+            }
+            PredTag::And => {
+                let len = r.read_u32()? as usize;
+                let mut ps = Vec::with_capacity(len.min(128));
+                for _ in 0..len {
+                    ps.push(Pred::decode_wire_depth(r, next)?);
+                }
+                Pred::And(ps)
+            }
+            PredTag::ULt => Pred::ULt(
+                SymExpr::decode_wire_depth(r, next)?,
+                SymExpr::decode_wire_depth(r, next)?,
+            ),
+            PredTag::ULe => Pred::ULe(
+                SymExpr::decode_wire_depth(r, next)?,
+                SymExpr::decode_wire_depth(r, next)?,
+            ),
+            PredTag::SLt => Pred::SLt(
+                SymExpr::decode_wire_depth(r, next)?,
+                SymExpr::decode_wire_depth(r, next)?,
+            ),
+            PredTag::SLe => Pred::SLe(
+                SymExpr::decode_wire_depth(r, next)?,
+                SymExpr::decode_wire_depth(r, next)?,
+            ),
+            PredTag::Not => Pred::Not(Box::new(Pred::decode_wire_depth(r, next)?)),
+            PredTag::Or => {
+                let len = r.read_u32()? as usize;
+                let mut ps = Vec::with_capacity(len.min(128));
+                for _ in 0..len {
+                    ps.push(Pred::decode_wire_depth(r, next)?);
+                }
+                Pred::Or(ps)
+            }
+            PredTag::Implies => Pred::Implies(
+                Box::new(Pred::decode_wire_depth(r, next)?),
+                Box::new(Pred::decode_wire_depth(r, next)?),
+            ),
+        })
     }
 
     pub fn to_smt2(&self) -> String {
@@ -2164,23 +2449,15 @@ fn discharge_goal_indexed(
 }
 
 fn expr_node_count(e: &SymExpr) -> usize {
-    match e {
-        SymExpr::Add(a, b)
-        | SymExpr::Sub(a, b)
-        | SymExpr::And(a, b)
-        | SymExpr::Or(a, b)
-        | SymExpr::Xor(a, b)
-        | SymExpr::Shl(a, b)
-        | SymExpr::LShr(a, b)
-        | SymExpr::AShr(a, b)
-        | SymExpr::Mul(a, b) => 1usize
-            .saturating_add(expr_node_count(a))
-            .saturating_add(expr_node_count(b)),
-        SymExpr::Select(m, a) => 1usize
-            .saturating_add(mem_node_count(m))
-            .saturating_add(expr_node_count(a)),
-        _ => 1,
-    }
+    let mut total = 1usize;
+    let _ = e.try_visit_children(&mut |child| {
+        total = total.saturating_add(match child {
+            SymChild::Expr(sub) => expr_node_count(sub),
+            SymChild::Mem(mem) => mem_node_count(mem),
+        });
+        Ok::<(), ()>(())
+    });
+    total
 }
 
 fn mem_node_count(m: &SymMem) -> usize {
@@ -2216,20 +2493,15 @@ fn pred_node_count(p: &Pred) -> usize {
 }
 
 fn count_sym_expr(e: &SymExpr, target: &str) -> usize {
-    match e {
-        SymExpr::Sym(s) => usize::from(s == target),
-        SymExpr::Add(a, b)
-        | SymExpr::Sub(a, b)
-        | SymExpr::And(a, b)
-        | SymExpr::Or(a, b)
-        | SymExpr::Xor(a, b)
-        | SymExpr::Shl(a, b)
-        | SymExpr::LShr(a, b)
-        | SymExpr::AShr(a, b)
-        | SymExpr::Mul(a, b) => count_sym_expr(a, target).saturating_add(count_sym_expr(b, target)),
-        SymExpr::Select(m, a) => count_sym_mem(m, target).saturating_add(count_sym_expr(a, target)),
-        _ => 0,
-    }
+    let mut total = usize::from(matches!(e, SymExpr::Sym(s) if s == target));
+    let _ = e.try_visit_children(&mut |child| {
+        total = total.saturating_add(match child {
+            SymChild::Expr(sub) => count_sym_expr(sub, target),
+            SymChild::Mem(mem) => count_sym_mem(mem, target),
+        });
+        Ok::<(), ()>(())
+    });
+    total
 }
 
 fn count_sym_mem(m: &SymMem, target: &str) -> usize {
@@ -2260,20 +2532,17 @@ fn count_sym_pred(p: &Pred, target: &str) -> usize {
 }
 
 fn mentions_sym(e: &SymExpr, target: &str) -> bool {
-    match e {
-        SymExpr::Sym(s) => s == target,
-        SymExpr::Add(a, b)
-        | SymExpr::Sub(a, b)
-        | SymExpr::And(a, b)
-        | SymExpr::Or(a, b)
-        | SymExpr::Xor(a, b)
-        | SymExpr::Shl(a, b)
-        | SymExpr::LShr(a, b)
-        | SymExpr::AShr(a, b)
-        | SymExpr::Mul(a, b) => mentions_sym(a, target) || mentions_sym(b, target),
-        SymExpr::Select(m, a) => mentions_sym_mem(m, target) || mentions_sym(a, target),
-        _ => false,
+    if matches!(e, SymExpr::Sym(s) if s == target) {
+        return true;
     }
+    e.try_visit_children(&mut |child| {
+        let hit = match child {
+            SymChild::Expr(sub) => mentions_sym(sub, target),
+            SymChild::Mem(mem) => mentions_sym_mem(mem, target),
+        };
+        if hit { Err(()) } else { Ok(()) }
+    })
+    .is_err()
 }
 
 fn mentions_sym_mem(m: &SymMem, target: &str) -> bool {

@@ -10,11 +10,10 @@ use std::thread;
 use std::time::Duration;
 
 use glam_db::{
-    CHECKER_VERSION, GlamDb, ProofImportMode, StorageBackend, StoredProofCert, VerificationStatus,
-    unpack_witness_envelope,
+    CHECKER_VERSION, GlamDb, ProofImportMode, StorageBackend, VerificationStatus,
+    unpack_witness_envelope, validate_staged_spec_closure, verify_witness_envelope,
 };
 use glam_hash::{CasEnvelope, ContentHash, NodeKind};
-use glam_verify::{VerifyOutcome, verify_witness_locally};
 
 const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_CLIENT_TOTAL_DEADLINE: Duration = Duration::from_secs(30);
@@ -517,120 +516,47 @@ pub(crate) fn pull_cas_wavefront_checked(
     let ordered: Vec<(ContentHash, CasEnvelope)> = fetched_order.into_iter().rev().collect();
     let mut staged_by_hash: std::collections::HashMap<ContentHash, usize> =
         std::collections::HashMap::with_capacity(ordered.len());
+    let mut staged_envelopes: Vec<CasEnvelope> = Vec::with_capacity(ordered.len());
     let mut staged_commits: Vec<(ContentHash, glam_db::CommitNode)> = Vec::new();
     let mut staged_certs = Vec::new();
     let mut proofs_verified = 0usize;
-    for (idx, (expected_h, env)) in ordered.iter().enumerate() {
+    for (expected_h, env) in ordered {
         let actual_h = env.content_hash();
-        if &actual_h != expected_h {
+        if actual_h != expected_h {
             return Err(format!(
                 "pulled envelope hash mismatch: expected {expected_h}, got {actual_h}"
             ));
         }
+        let idx = staged_envelopes.len();
         staged_by_hash.insert(actual_h.clone(), idx);
         if env.kind == NodeKind::Commit {
-            let commit = glam_db::unpack_commit_envelope(env).map_err(|e| e.to_string())?;
+            let commit = glam_db::unpack_commit_envelope(&env).map_err(|e| e.to_string())?;
             staged_commits.push((actual_h, commit));
         }
         if env.kind == NodeKind::Witness {
-            let wit = unpack_witness_envelope(env).map_err(|e| e.to_string())?;
-            let actual_goal = wit.vc.goal_hash();
-            if actual_goal != wit.claimed_goal {
-                return Err(format!("forged witness goal mismatch for {}", wit.vc.name));
+            let cert = verify_witness_envelope(&env, project_hint, proof_mode)
+                .map_err(|e| e.to_string())?;
+            if cert.status == VerificationStatus::VerifiedLocally {
+                proofs_verified += 1;
             }
-            match proof_mode {
-                ProofImportMode::VerifyEager => {
-                    match verify_witness_locally(&wit.vc, &wit.witness_trace) {
-                        VerifyOutcome::Valid(cert) => {
-                            staged_certs.push(StoredProofCert {
-                                goal_hash: cert.goal_hash,
-                                checker_ver: CHECKER_VERSION.into(),
-                                status: VerificationStatus::VerifiedLocally,
-                                trust_source: None,
-                                backend: cert.backend,
-                                witness_trace: cert.witness_trace,
-                                project: project_hint.to_string(),
-                            });
-                            proofs_verified += 1;
-                        }
-                        VerifyOutcome::Refuted { vc_name, reason }
-                        | VerifyOutcome::Inconclusive {
-                            vc_name, reason, ..
-                        } => {
-                            return Err(format!("pulled witness {vc_name} refuted: {reason}"));
-                        }
-                    }
-                }
-                ProofImportMode::Lazy => {
-                    staged_certs.push(StoredProofCert {
-                        goal_hash: actual_goal,
-                        checker_ver: CHECKER_VERSION.into(),
-                        status: VerificationStatus::UnverifiedCandidate,
-                        trust_source: None,
-                        backend: wit.backend,
-                        witness_trace: wit.witness_trace,
-                        project: project_hint.to_string(),
-                    });
-                }
-                ProofImportMode::TrustExternal(src) => {
-                    staged_certs.push(StoredProofCert {
-                        goal_hash: actual_goal,
-                        checker_ver: CHECKER_VERSION.into(),
-                        status: VerificationStatus::TrustedExternally,
-                        trust_source: Some(src.clone()),
-                        backend: wit.backend,
-                        witness_trace: wit.witness_trace,
-                        project: project_hint.to_string(),
-                    });
-                }
-            }
+            staged_certs.push(cert);
         }
+        staged_envelopes.push(env);
     }
 
-    // Zero-parse transitive `NodeKind::Spec` closure verification BEFORE any DB writes (`R6-S5-03`).
-    let check_spec_closure = |root_spec: &ContentHash, label: &str| -> Result<(), String> {
-        let mut visited: HashSet<ContentHash> = HashSet::new();
-        let mut work: Vec<ContentHash> = vec![root_spec.clone()];
-        while let Some(sh) = work.pop() {
-            if !visited.insert(sh.clone()) {
-                continue;
-            }
-            if let Some(&idx) = staged_by_hash.get(&sh) {
-                let env = &ordered[idx].1;
-                if env.kind != NodeKind::Spec {
-                    return Err(format!(
-                        "pulled commit/spec '{label}' references {} envelope {sh} where Spec was required",
-                        env.kind.name()
-                    ));
-                }
-                for parent in &env.refs {
-                    work.push(parent.clone());
-                }
-            } else if let Some(existing) =
-                db.backend().get_envelope(&sh).map_err(|e| e.to_string())?
-            {
-                if existing.kind != NodeKind::Spec {
-                    return Err(format!(
-                        "pulled commit/spec '{label}' references {} envelope {sh} where Spec was required",
-                        existing.kind.name()
-                    ));
-                }
-                for parent in existing.refs {
-                    work.push(parent);
-                }
-            } else {
-                return Err(format!(
-                    "pulled commit/spec '{label}' references missing Spec envelope {sh}"
-                ));
-            }
-        }
-        Ok(())
-    };
+    // Zero-parse transitive `NodeKind::Spec` closure verification BEFORE any DB writes (`R6-S5-03`, `H2`).
     for (ch, commit) in &staged_commits {
-        check_spec_closure(&commit.root_spec, &ch.to_string())?;
+        validate_staged_spec_closure(
+            db.backend(),
+            &staged_by_hash,
+            &staged_envelopes,
+            &commit.root_spec,
+            &ch.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
     }
     let root_env_ref: Option<CasEnvelope> = if let Some(&idx) = staged_by_hash.get(root_hash) {
-        Some(ordered[idx].1.clone())
+        Some(staged_envelopes[idx].clone())
     } else {
         db.backend()
             .get_envelope(root_hash)
@@ -638,10 +564,24 @@ pub(crate) fn pull_cas_wavefront_checked(
     };
     if let Some(ref renv) = root_env_ref {
         if renv.kind == NodeKind::Spec {
-            check_spec_closure(root_hash, &root_hash.to_string())?;
+            validate_staged_spec_closure(
+                db.backend(),
+                &staged_by_hash,
+                &staged_envelopes,
+                root_hash,
+                &root_hash.to_string(),
+            )
+            .map_err(|e| e.to_string())?;
         } else if renv.kind == NodeKind::Commit {
             let c = glam_db::unpack_commit_envelope(renv).map_err(|e| e.to_string())?;
-            check_spec_closure(&c.root_spec, &root_hash.to_string())?;
+            validate_staged_spec_closure(
+                db.backend(),
+                &staged_by_hash,
+                &staged_envelopes,
+                &c.root_spec,
+                &root_hash.to_string(),
+            )
+            .map_err(|e| e.to_string())?;
             if let Some(exp_sh) = expected_commit_root_spec
                 && &c.root_spec != exp_sh
             {
@@ -670,30 +610,13 @@ pub(crate) fn pull_cas_wavefront_checked(
         if locally_verified_goals.contains(&actual_goal) {
             continue;
         }
-        match verify_witness_locally(&wit.vc, &wit.witness_trace) {
-            VerifyOutcome::Valid(cert) => {
-                staged_certs.push(StoredProofCert {
-                    goal_hash: cert.goal_hash,
-                    checker_ver: CHECKER_VERSION.into(),
-                    status: VerificationStatus::VerifiedLocally,
-                    trust_source: None,
-                    backend: cert.backend,
-                    witness_trace: cert.witness_trace,
-                    project: project_hint.to_string(),
-                });
-                proofs_verified += 1;
-            }
-            VerifyOutcome::Refuted { vc_name, reason }
-            | VerifyOutcome::Inconclusive {
-                vc_name, reason, ..
-            } => {
-                return Err(format!("local witness {vc_name} refuted: {reason}"));
-            }
-        }
+        let cert = verify_witness_envelope(env, project_hint, &ProofImportMode::VerifyEager)
+            .map_err(|e| e.to_string())?;
+        staged_certs.push(cert);
+        proofs_verified += 1;
     }
 
     // Phase 2: All envelopes, Spec closures, expected root_spec, & proofs validated — persist atomically!
-    let staged_envelopes: Vec<CasEnvelope> = ordered.into_iter().map(|(_, env)| env).collect();
     db.backend()
         .put_envelopes_and_refs_atomic(&staged_envelopes, &[])
         .map_err(|e| e.to_string())?;

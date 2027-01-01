@@ -62,6 +62,9 @@ pub fn resolve_home_dir(cli_override: Option<&Path>) -> PathBuf {
 /// Hard step budget for untrusted `META.doc.*` / `META.view.*` evaluation.
 pub const VIEW_EVAL_MAX_STEPS: usize = 200_000;
 
+/// Hard step budget for `META.proof.*` / law-mutation evaluator invocations (`H2`).
+pub const PROOF_EVAL_MAX_STEPS: usize = 2_000_000;
+
 /// Standard QTT kernel environment including Phase 1 erased runtime primitives.
 pub fn default_kernel_env() -> Env {
     std_eval_env()
@@ -260,7 +263,7 @@ pub fn collect_object_vcs(
     let ev = ObjectEvaluator::new(
         obj.clone(),
         EvalConfig {
-            max_steps: 2_000_000,
+            max_steps: PROOF_EVAL_MAX_STEPS,
             threads: 1,
             par_threshold: usize::MAX,
         },
@@ -288,6 +291,25 @@ pub enum LandPolicy {
     Tier1Only,
     /// Full 3-tier OCC: Fast-Forward -> Tier 1 Commutation -> Tier 2 Incremental Re-Verify -> Tier 3 Conflict.
     AutoRebase,
+}
+
+impl LandPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LandPolicy::StrictCas => "strict-cas",
+            LandPolicy::Tier1Only => "tier1",
+            LandPolicy::AutoRebase => "auto-rebase",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "strict-cas" => Some(LandPolicy::StrictCas),
+            "tier1" => Some(LandPolicy::Tier1Only),
+            "auto-rebase" => Some(LandPolicy::AutoRebase),
+            _ => None,
+        }
+    }
 }
 
 /// Structured 3-way conflict detail returned on a Tier 3 write-write collision.
@@ -739,16 +761,25 @@ impl GlamDb {
                 timestamp_s: now_unix_s(),
             })?
         };
-        self.backend.upsert_ref(&RefEntry {
-            project: name.to_string(),
-            ref_name: "head".into(),
-            kind: RefKind::Head,
-            commit_hash: commit_h.clone(),
-            base_commit: None,
-            change_id: None,
-            updated_at: now_unix_s(),
-        })?;
-        Ok(commit_h)
+        // `R12-S5-L2`: atomically claim `(name, "head")` with `cas_swap_ref(None, ...)` so concurrent
+        // `create_project` processes cannot silently overwrite an already-created project head!
+        match self.backend.cas_swap_ref(
+            None,
+            &RefEntry {
+                project: name.to_string(),
+                ref_name: "head".into(),
+                kind: RefKind::Head,
+                commit_hash: commit_h.clone(),
+                base_commit: None,
+                change_id: None,
+                updated_at: now_unix_s(),
+            },
+        )? {
+            CasSwapOutcome::Swapped => Ok(commit_h),
+            CasSwapOutcome::Mismatch { .. } => Err(DbError::InvalidInput(format!(
+                "project '{name}' already exists"
+            ))),
+        }
     }
 
     pub fn open_draft(
@@ -1417,7 +1448,7 @@ impl GlamDb {
                         let mev = ObjectEvaluator::new(
                             rep.resolved.clone(),
                             EvalConfig {
-                                max_steps: 2_000_000,
+                                max_steps: PROOF_EVAL_MAX_STEPS,
                                 threads: 1,
                                 par_threshold: usize::MAX,
                             },
@@ -1455,7 +1486,7 @@ impl GlamDb {
                         let mev = ObjectEvaluator::new(
                             rep.resolved.clone(),
                             EvalConfig {
-                                max_steps: 2_000_000,
+                                max_steps: PROOF_EVAL_MAX_STEPS,
                                 threads: 1,
                                 par_threshold: usize::MAX,
                             },
@@ -1530,7 +1561,7 @@ impl GlamDb {
                         let mev = ObjectEvaluator::new(
                             rep.resolved.clone(),
                             EvalConfig {
-                                max_steps: 2_000_000,
+                                max_steps: PROOF_EVAL_MAX_STEPS,
                                 threads: 1,
                                 par_threshold: usize::MAX,
                             },
@@ -2104,7 +2135,7 @@ impl GlamDb {
                         ref_name: target_ref.to_string(),
                         kind: target_entry.kind,
                         commit_hash: draft_commit_h.clone(),
-                        base_commit: None,
+                        base_commit: target_entry.base_commit.clone(),
                         change_id: draft_entry.change_id.clone(),
                         updated_at: now_unix_s(),
                     },
@@ -2443,7 +2474,7 @@ impl GlamDb {
                         ref_name: target_ref.to_string(),
                         kind: target_entry.kind,
                         commit_hash: rebased_commit_h.clone(),
-                        base_commit: None,
+                        base_commit: target_entry.base_commit.clone(),
                         change_id: draft_entry.change_id.clone(),
                         updated_at: now_unix_s(),
                     },
@@ -3383,7 +3414,16 @@ fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
                 ..
             },
         ) => f1 != f2 || o1 != o2 || m1 != m2 || d1 != d2,
-        _ => true,
+        (
+            ResolvedSlot::Abstract { .. }
+            | ResolvedSlot::Term { .. }
+            | ResolvedSlot::DataDecl { .. }
+            | ResolvedSlot::StructDecl { .. },
+            ResolvedSlot::Abstract { .. }
+            | ResolvedSlot::Term { .. }
+            | ResolvedSlot::DataDecl { .. }
+            | ResolvedSlot::StructDecl { .. },
+        ) => true,
     }
 }
 
@@ -3459,55 +3499,8 @@ fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotP
     let mut term_refs: BTreeSet<SlotPath> = BTreeSet::new();
     while let Some(cur) = stack.pop() {
         if let Some(slot) = obj.slots.get(&cur) {
-            for dep in slot.all_deps() {
-                let dp = dep.path().clone();
-                if visited.insert(dp.clone()) {
-                    stack.push(dp);
-                }
-            }
             term_refs.clear();
-            match slot {
-                ResolvedSlot::DataDecl {
-                    params,
-                    ctors,
-                    impl_deps,
-                    ..
-                } => {
-                    term_refs.extend(impl_deps.iter().cloned());
-                    for (_, pty) in params {
-                        collect_term_slot_refs(pty, &mut term_refs);
-                    }
-                    for ctor in ctors {
-                        for (_, fty) in &ctor.fields {
-                            collect_term_slot_refs(fty, &mut term_refs);
-                        }
-                    }
-                }
-                ResolvedSlot::StructDecl {
-                    fields, impl_deps, ..
-                } => {
-                    term_refs.extend(impl_deps.iter().cloned());
-                    for (_, fty) in fields {
-                        collect_term_slot_refs(fty, &mut term_refs);
-                    }
-                }
-                ResolvedSlot::Abstract {
-                    contract,
-                    impl_deps,
-                    ..
-                } => {
-                    term_refs.extend(impl_deps.iter().cloned());
-                    collect_term_slot_refs(contract, &mut term_refs);
-                }
-                ResolvedSlot::Term {
-                    contract, layers, ..
-                } => {
-                    collect_term_slot_refs(contract, &mut term_refs);
-                    for layer in layers {
-                        collect_term_slot_refs(&layer.term, &mut term_refs);
-                    }
-                }
-            }
+            collect_slot_raw_refs(slot, &mut term_refs);
             for dp in &term_refs {
                 if obj.slots.contains_key(dp) && visited.insert(dp.clone()) {
                     stack.push(dp.clone());
@@ -3525,7 +3518,7 @@ fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotP
     visited
 }
 
-fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
+pub fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
     for p in &spec.parents {
         if let ParentEdge::Static { spec: sh, .. } = p {
             out.push(sh.clone());
@@ -3534,22 +3527,26 @@ fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
     collect_clause_static_spec_refs(&spec.clauses, out);
 }
 
+pub fn collect_delta_static_spec_refs(delta: &SpecDelta, out: &mut Vec<SpecHash>) {
+    for p in &delta.add_parents {
+        if let ParentEdge::Static { spec: sh, .. } = p {
+            out.push(sh.clone());
+        }
+    }
+    if let Some(ps) = &delta.replace_parents {
+        for p in ps {
+            if let ParentEdge::Static { spec: sh, .. } = p {
+                out.push(sh.clone());
+            }
+        }
+    }
+    collect_clause_static_spec_refs(&delta.clauses, out);
+}
+
 fn collect_clause_static_spec_refs(clauses: &[SlotClause], out: &mut Vec<SpecHash>) {
     for c in clauses {
         if let ClauseKind::Extend(delta) = &c.kind {
-            for p in &delta.add_parents {
-                if let ParentEdge::Static { spec: sh, .. } = p {
-                    out.push(sh.clone());
-                }
-            }
-            if let Some(ps) = &delta.replace_parents {
-                for p in ps {
-                    if let ParentEdge::Static { spec: sh, .. } = p {
-                        out.push(sh.clone());
-                    }
-                }
-            }
-            collect_clause_static_spec_refs(&delta.clauses, out);
+            collect_delta_static_spec_refs(delta, out);
         }
     }
 }
@@ -4245,6 +4242,7 @@ fn collect_store_late_bound_and_trait_deps(
     // through EVERY outer late-bound edge's exact `EdgeMap` (`R7-S5-01`, `R8-S5-01`).
     const MAX_PROJECTED_ENTRIES: usize = 8_192;
     let mut total_edges: usize = late_rev.values().map(BTreeSet::len).sum();
+    let mut converged = false;
     for _ in 0..32 {
         let mut changed = false;
         let edges_snap: Vec<(SlotPath, Vec<(SlotPath, EdgeMap)>)> = late_rev
@@ -4307,9 +4305,17 @@ fn collect_store_late_bound_and_trait_deps(
                 }
             }
         }
-        if !changed || overflow {
+        if !changed {
+            converged = true;
             break;
         }
+        if overflow {
+            break;
+        }
+    }
+    // `R12-S5-L1`: fail closed (`overflow = true`) if 32-iteration fixed point did not converge!
+    if !converged {
+        overflow = true;
     }
 
     (late_rev, trait_pfxs, overflow)

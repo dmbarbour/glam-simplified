@@ -23,8 +23,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::DbError;
 use crate::types::{
-    CacheStats, CategoryStats, DiscoveryRecord, ProjectCacheStats, RefEntry, RefKind, RemoteEntry,
-    RemoteRefEntry, StoredProofCert, VerificationStatus,
+    CacheCategory, CacheStats, CategoryStats, DiscoveryRecord, ProjectCacheStats, RefEntry,
+    RefKind, RemoteEntry, RemoteRefEntry, StoredProofCert, VerificationStatus,
 };
 
 /// Inline threshold for artifact chunks stored in `cache.sqlite` vs. loose `blobs/` files.
@@ -769,10 +769,17 @@ impl StorageBackend for SqliteBackend {
         let mut stmt = self.cache.prepare(
             "SELECT goal_hash, checker_ver, status, trust_source, backend, witness_trace, project
              FROM proof_certs
-             WHERE status IN ('verified_locally', 'trusted_externally')
-               AND checker_ver = ?1",
+             WHERE status IN (?1, ?2)
+               AND checker_ver = ?3",
         )?;
-        let rows = stmt.query_map(params![crate::CHECKER_VERSION], map_proof_row)?;
+        let rows = stmt.query_map(
+            params![
+                VerificationStatus::VerifiedLocally.as_str(),
+                VerificationStatus::TrustedExternally.as_str(),
+                crate::CHECKER_VERSION,
+            ],
+            map_proof_row,
+        )?;
         let mut out = Vec::new();
         for r in rows {
             out.push(build_proof_cert(r?)?);
@@ -812,8 +819,8 @@ impl StorageBackend for SqliteBackend {
                backend=excluded.backend,
                witness_trace=excluded.witness_trace,
                byte_len=excluded.byte_len
-             WHERE proof_certs.status != 'verified_locally'
-                OR excluded.status = 'verified_locally'",
+             WHERE proof_certs.status != ?10
+                OR excluded.status = ?10",
             params![
                 cert.goal_hash.as_bytes().as_slice(),
                 &cert.checker_ver,
@@ -824,6 +831,7 @@ impl StorageBackend for SqliteBackend {
                 &cert.project,
                 byte_len,
                 now_unix_s() as i64,
+                VerificationStatus::VerifiedLocally.as_str(),
             ],
         )?;
         Ok(())
@@ -1105,18 +1113,12 @@ impl StorageBackend for SqliteBackend {
             &self.cache,
             "SELECT COUNT(*), COALESCE(SUM(byte_len),0), COALESCE(SUM(hits),0) FROM typecheck_facts",
         )?;
-        let proof_certs_verified = query_cat(
-            &self.cache,
-            "SELECT COUNT(*), COALESCE(SUM(byte_len),0), COALESCE(SUM(hits),0) FROM proof_certs WHERE status = 'verified_locally'",
-        )?;
-        let proof_certs_unverified = query_cat(
-            &self.cache,
-            "SELECT COUNT(*), COALESCE(SUM(byte_len),0), COALESCE(SUM(hits),0) FROM proof_certs WHERE status = 'unverified_candidate'",
-        )?;
-        let proof_certs_trusted = query_cat(
-            &self.cache,
-            "SELECT COUNT(*), COALESCE(SUM(byte_len),0), COALESCE(SUM(hits),0) FROM proof_certs WHERE status = 'trusted_externally'",
-        )?;
+        let proof_certs_verified =
+            query_proof_status_cat(&self.cache, VerificationStatus::VerifiedLocally)?;
+        let proof_certs_unverified =
+            query_proof_status_cat(&self.cache, VerificationStatus::UnverifiedCandidate)?;
+        let proof_certs_trusted =
+            query_proof_status_cat(&self.cache, VerificationStatus::TrustedExternally)?;
         let law_mutations = query_cat(
             &self.cache,
             "SELECT COUNT(*), COALESCE(SUM(byte_len),0), 0 FROM law_mutations",
@@ -1196,42 +1198,70 @@ impl StorageBackend for SqliteBackend {
     }
 
     fn clear_cache(&self, category: Option<&str>, keep_proofs: bool) -> Result<u64, DbError> {
-        if let Some(cat) = category
-            && !matches!(cat, "facts" | "proofs" | "mutations" | "index" | "blobs")
-        {
-            return Err(DbError::InvalidInput(format!(
-                "unknown cache category '{cat}' (expected: facts, proofs, mutations, index, blobs)"
-            )));
-        }
+        let parsed = match category {
+            None => None,
+            Some(s) => Some(CacheCategory::parse(s).ok_or_else(|| {
+                let valid = CacheCategory::ALL
+                    .iter()
+                    .map(|c| c.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                DbError::InvalidInput(format!("unknown cache category '{s}' (expected: {valid})"))
+            })?),
+        };
         let mut deleted = 0u64;
-        let run_all = category.is_none();
-        let cat = category.unwrap_or("");
-        if run_all || cat == "facts" {
-            deleted += self.cache.execute("DELETE FROM typecheck_facts", [])? as u64;
-            deleted += self.cache.execute("DELETE FROM resolved_cache", [])? as u64;
-        }
-        if (run_all && !keep_proofs) || cat == "proofs" {
-            deleted += self.cache.execute("DELETE FROM proof_certs", [])? as u64;
-        }
-        if run_all || cat == "mutations" {
-            deleted += self.cache.execute("DELETE FROM law_mutations", [])? as u64;
-        }
-        if run_all || cat == "index" {
-            deleted += self.cache.execute("DELETE FROM discovery_index", [])? as u64;
-        }
-        if run_all || cat == "blobs" {
-            let mut stmt = self
-                .cache
-                .prepare("SELECT blob_path FROM artifact_index WHERE blob_path IS NOT NULL")?;
-            let paths = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for p in paths {
-                let rel = p?;
-                let _ = fs::remove_file(self.blobs_dir.join(rel));
+        let cats: &[CacheCategory] = match parsed {
+            Some(ref c) => std::slice::from_ref(c),
+            None => CacheCategory::ALL,
+        };
+        for &cat in cats {
+            match cat {
+                CacheCategory::Facts => {
+                    deleted += self.cache.execute("DELETE FROM typecheck_facts", [])? as u64;
+                    deleted += self.cache.execute("DELETE FROM resolved_cache", [])? as u64;
+                }
+                CacheCategory::Proofs => {
+                    if parsed.is_some() || !keep_proofs {
+                        deleted += self.cache.execute("DELETE FROM proof_certs", [])? as u64;
+                    }
+                }
+                CacheCategory::Mutations => {
+                    deleted += self.cache.execute("DELETE FROM law_mutations", [])? as u64;
+                }
+                CacheCategory::Index => {
+                    deleted += self.cache.execute("DELETE FROM discovery_index", [])? as u64;
+                }
+                CacheCategory::Blobs => {
+                    let mut stmt = self.cache.prepare(
+                        "SELECT blob_path FROM artifact_index WHERE blob_path IS NOT NULL",
+                    )?;
+                    let paths = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                    for p in paths {
+                        let rel = p?;
+                        let _ = fs::remove_file(self.blobs_dir.join(rel));
+                    }
+                    deleted += self.cache.execute("DELETE FROM artifact_index", [])? as u64;
+                }
             }
-            deleted += self.cache.execute("DELETE FROM artifact_index", [])? as u64;
         }
         Ok(deleted)
     }
+}
+
+fn query_proof_status_cat(
+    conn: &Connection,
+    status: VerificationStatus,
+) -> Result<CategoryStats, DbError> {
+    let (entries, bytes, hits): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(byte_len),0), COALESCE(SUM(hits),0) FROM proof_certs WHERE status = ?1",
+        params![status.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(CategoryStats {
+        entries: entries as u64,
+        bytes: bytes as u64,
+        hits: hits as u64,
+    })
 }
 
 fn query_cat(conn: &Connection, sql: &str) -> Result<CategoryStats, DbError> {

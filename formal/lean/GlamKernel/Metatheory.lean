@@ -182,13 +182,14 @@ theorem HasType.ren_zero {Γ Δ e T u} {ρ : Nat → Nat}
       simpa [UsageVec.add_zeros_zeros] using
         HasType.borrow (Or.inl rfl) (iht rfl hρ) (ihTgt rfl hρ) ho' (ihObs rfl hρ) hfo
           hc' rfl rfl (ihRes rfl hρ)
-    | tryAlt _ _ _ _ _ _ ih1 ih2 _ =>
+    | tryAlt _ _ _ _ _ _ _ _ ih1 ih2 _ _ =>
       intro hm Δ ρ hρ; subst hm
       have hjb := UsageVec.joinBranch_zeros Δ.mults
       rw [Ctx.length_mults] at hjb
-      exact .tryAlt (sorts := fun _ => .type0) (Or.inl rfl) (ih1 rfl hρ) (ih2 rfl hρ) hjb
+      exact .tryAlt (sorts := fun _ => .type0) (sFail := .type0) (Or.inl rfl) (ih1 rfl hρ) (ih2 rfl hρ) hjb
         (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
         (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
+        (fun h => nomatch h) (fun h => nomatch h)
     | eqTy _ _ hnb _ _ ihT ihl ihr =>
       intro _ Δ ρ hρ; exact .eqTy (Or.inl rfl) (ihT rfl hρ) hnb (ihl rfl hρ) (ihr rfl hρ)
     | refl _ _ hnb _ ihT ihv =>
@@ -255,12 +256,13 @@ theorem HasType.to_zero {Γ mode e T u} (h : HasType Γ mode e T u) :
         hObs hfo
         (zero_change_mults ihc (SameTypes.cons rfl (SameTypes.cons rfl (SameTypes.refl _))))
         rfl rfl hRes
-  | @tryAlt Γ' _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih1 ih2 _ =>
+  | @tryAlt Γ' _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ih1 ih2 _ _ =>
     have hjb := UsageVec.joinBranch_zeros Γ'.mults
     rw [Ctx.length_mults] at hjb
-    exact .tryAlt (sorts := fun _ => .type0) (Or.inl rfl) ih1 ih2 hjb
+    exact .tryAlt (sorts := fun _ => .type0) (sFail := .type0) (Or.inl rfl) ih1 ih2 hjb
       (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
       (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
+      (fun h => nomatch h) (fun h => nomatch h)
   | eqTy _ hT hnb hl hr => exact .eqTy (Or.inl rfl) hT hnb hl hr
   | refl _ hT hnb hv => exact .refl (Or.inl rfl) hT hnb hv
   | sub _ hsub hT2 ih => exact .sub ih hsub hT2
@@ -690,7 +692,7 @@ theorem HasType.weaken_at {Δ Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVe
       rw [hsh2, hsh1] at hc'
       exact .borrow hm (iht Δ Γ rfl) (HasType.ren_zero hTgt hρ) ho'
         (HasType.ren_zero hObs hρ) hfo hc' hall1 hall2 (HasType.ren_zero hRes hρ)
-    | @tryAlt _ _ _ _ _ u1 u2 u_br sorts hm h1 h2 hjb hsorts hspec ih1 ih2 _ =>
+    | @tryAlt _ _ _ _ _ u1 u2 u_br sorts sFail hm h1 h2 hjb hsorts hspec hFailTy hFailCopy ih1 ih2 _ _ =>
       intro Δ Γ hEq; subst hEq
       have hρ := renOk_ins Δ e0 Γ
       have hlen1 : u1.length = (Δ ++ Γ).length := h1.usage_len
@@ -704,7 +706,7 @@ theorem HasType.weaken_at {Δ Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVe
         simpa [Ctx.length_mults] using joinBranch_insZero Δ.mults Γ.mults e0.mult hjb
       let sorts' : Nat → GlamSort := fun i =>
         if i < Δ.length then sorts i else if i = Δ.length then .type0 else sorts (i - 1)
-      refine .tryAlt (sorts := sorts') hm (ih1 Δ Γ rfl) (ih2 Δ Γ rfl) hjb' ?_ ?_
+      refine .tryAlt (sorts := sorts') (sFail := sFail) hm (ih1 Δ Γ rfl) (ih2 Δ Γ rfl) hjb' ?_ ?_ ?_ ?_
       · intro i hi hor
         by_cases hlt : i < Δ.length
         · rw [getU_insZero_lt hlt hk1, getU_insZero_lt hlt hk2] at hor
@@ -760,6 +762,9 @@ theorem HasType.weaken_at {Δ Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVe
                 rw [length_weakenCtxPrefix]; omega
               simp only [hidx, List.getElem_cons_succ]
               simpa [List.getElem_append_right hle] using hspec j hj0 hor
+      · intro hm1
+        simpa [Term.ren_subst0, Term.ren] using HasType.ren_zero (hFailTy hm1) hρ
+      · exact hFailCopy
     | eqTy hm hT hnb hl hr =>
       intro Δ Γ hEq; subst hEq
       have hρ := renOk_ins Δ e0 Γ
@@ -945,13 +950,14 @@ theorem HasType.subst_zero {Γ Δ e T u} {σ : Nat → Term}
       simpa [UsageVec.add_zeros_zeros] using
         HasType.borrow (Or.inl rfl) (iht rfl hσ) (ihTgt rfl hσ) ho' (ihObs rfl hσ) hfo
           hc' rfl rfl (ihRes rfl hσ)
-    | tryAlt _ _ _ _ _ _ ih1 ih2 _ =>
+    | tryAlt _ _ _ _ _ _ _ _ ih1 ih2 _ _ =>
       intro hm Δ σ hσ; subst hm
       have hjb := UsageVec.joinBranch_zeros Δ.mults
       rw [Ctx.length_mults] at hjb
-      exact .tryAlt (sorts := fun _ => .type0) (Or.inl rfl) (ih1 rfl hσ) (ih2 rfl hσ) hjb
+      exact .tryAlt (sorts := fun _ => .type0) (sFail := .type0) (Or.inl rfl) (ih1 rfl hσ) (ih2 rfl hσ) hjb
         (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
         (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
+        (fun h => nomatch h) (fun h => nomatch h)
     | eqTy _ _ hnb _ _ ihT ihl ihr =>
       intro _ Δ σ hσ; exact .eqTy (Or.inl rfl) (ihT rfl hσ) hnb (ihl rfl hσ) (ihr rfl hσ)
     | refl _ _ hnb _ ihT ihv =>
@@ -1087,7 +1093,7 @@ theorem type_regularity {Γ : Ctx} {mode : Usage} {e T : Term} {u : UsageVec}
     exact ⟨s, hA⟩
   | borrowTy _ _ => exact ⟨_, .sort (Or.inl rfl)⟩
   | borrow _ _ _ _ _ _ _ _ _ hRes => exact ⟨_, hRes⟩
-  | tryAlt _ _ _ _ _ _ ih1 _ _ => exact ih1 hwf
+  | tryAlt _ _ _ _ _ _ _ _ ih1 _ _ _ => exact ih1 hwf
   | eqTy _ _ _ _ _ => exact ⟨_, .sort (Or.inl rfl)⟩
   | refl _ hT hnb hv => exact ⟨_, .eqTy (Or.inl rfl) hT hnb hv hv⟩
   | sub _ _ hT2 => exact ⟨_, hT2⟩
@@ -1193,7 +1199,7 @@ theorem speculation_unique_isolation {Γ mode primary fallback T u}
         (Γ[i].mult = .one → si.isComp = false) := by
   generalize he : Term.tryAlt primary fallback = e at h
   induction h with
-  | @tryAlt Γ' _ _ _ _ u1 u2 u_br sorts _ _ _ hjb hsorts hspec =>
+  | @tryAlt Γ' _ _ _ _ u1 u2 u_br sorts _ _ _ _ hjb hsorts hspec _ _ =>
     cases he
     intro i hi hne
     have hmax := UsageVec.joinBranch_getU hjb i
@@ -1204,6 +1210,29 @@ theorem speculation_unique_isolation {Γ mode primary fallback T u}
     rcases hspec i hi hor with ⟨hnu, hnc⟩
     exact ⟨sorts i, hsorts i hi hor, hnu, hnc⟩
   | sub _ _ _ ih => exact ih he
+  | sort | unitTy | unitVal | boolTy | boolVal | var | pi | lam | app | letE | sigma | pair
+  | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | eqTy | refl =>
+    cases he
+
+/-- **Speculation Failure-Payload Discardability (`H3/BUG-L-TRYALT`, `R7-S1-05`):**
+    in any runtime (`mode = .one`) well-typed `TryAlt primary fallback : T`,
+    there exists `sndTy` (with `Sigma Many Bool sndTy <: T`) whose discarded failure payload type
+    `sndTy[false]` has a copyable/erased sort (`Prop` or non-substructural). -/
+theorem speculation_failure_payload_discardable {Γ primary fallback T u}
+    (h : HasType Γ .one (.tryAlt primary fallback) T u) :
+    ∃ sndTy sFail,
+      HasType Γ .zero (Term.subst0 (.boolVal false) sndTy) (.sort sFail) (UsageVec.zeros Γ.length) ∧
+      (sFail.isProp = true ∨ sFail.mode.isSubstructural = false) ∧
+      SubTy (.sigma .many .boolTy sndTy) T := by
+  generalize he : Term.tryAlt primary fallback = e at h
+  generalize hm : Usage.one = mode at h
+  induction h with
+  | @tryAlt Γ' _ _ _ sndTy' _ _ _ _ sFail _ _ _ _ _ _ hFailTy hFailCopy =>
+    cases he; subst hm
+    exact ⟨sndTy', sFail, hFailTy rfl, hFailCopy rfl, SubTy.refl _⟩
+  | sub _ hsub _ ih =>
+    rcases ih he hm with ⟨sndTy', sFail, hFailTy, hFailCopy, hs⟩
+    exact ⟨sndTy', sFail, hFailTy, hFailCopy, SubTy.trans hs hsub⟩
   | sort | unitTy | unitVal | boolTy | boolVal | var | pi | lam | app | letE | sigma | pair
   | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | eqTy | refl =>
     cases he
@@ -1447,7 +1476,7 @@ theorem subject_reduction_zero {Γ : Ctx} {e e' T : Term} {u : UsageVec}
       | borrowCont hsc =>
         simpa [UsageVec.add_zeros_zeros] using
           HasType.borrow (Or.inl rfl) ht.to_zero hTgt ho.to_zero hObs hfo (ihc rfl hwfC2 hsc) rfl rfl hRes
-    | @tryAlt Γ' _ _ _ _ _ _ _ _ _ h1 h2 _ _ _ ih1 ih2 _ =>
+    | @tryAlt Γ' _ _ _ _ _ _ _ _ _ _ h1 h2 _ _ _ _ _ ih1 ih2 _ _ =>
       intro hm hwf _ hstep; subst hm
       have hjb0 := UsageVec.joinBranch_zeros Γ'.mults
       rw [Ctx.length_mults] at hjb0
@@ -1455,13 +1484,15 @@ theorem subject_reduction_zero {Γ : Ctx} {e e' T : Term} {u : UsageVec}
       | tryAltTrue _ _ _ _ => exact h1.to_zero
       | tryAltFalse _ _ _ _ => exact h2.to_zero
       | tryAltPrimary hsp =>
-        exact .tryAlt (sorts := fun _ => .type0) (Or.inl rfl) (ih1 rfl hwf hsp) h2.to_zero hjb0
+        exact .tryAlt (sorts := fun _ => .type0) (sFail := .type0) (Or.inl rfl) (ih1 rfl hwf hsp) h2.to_zero hjb0
           (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
           (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
+          (fun h => nomatch h) (fun h => nomatch h)
       | tryAltFallback hsfb =>
-        exact .tryAlt (sorts := fun _ => .type0) (Or.inl rfl) h1.to_zero (ih2 rfl hwf hsfb) hjb0
+        exact .tryAlt (sorts := fun _ => .type0) (sFail := .type0) (Or.inl rfl) h1.to_zero (ih2 rfl hwf hsfb) hjb0
           (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
           (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
+          (fun h => nomatch h) (fun h => nomatch h)
     | @eqTy ΓE _ TE lE rE _ _ hT hnb hl hr ihT ihl ihr =>
       intro _ hwf _ hstep
       cases hstep with
@@ -2239,7 +2270,7 @@ theorem HasType.subst_at_pure {Δ Γ : Ctx} {mode q : Usage} {A v e T : Term} {u
       rw [hsh2, hsh1] at hc'
       exact .borrow hm (iht Δ Γ rfl hv0' hv1_t) (HasType.subst_zero hTgt hσ) ho'
         (HasType.subst_zero hObs hσ) hfo hc' hall1 hall2 (HasType.subst_zero hRes hσ)
-    | @tryAlt _ modeT _ _ _ u1 u2 u_br sorts hm h1 h2 hjb hsorts hspec ih1 ih2 _ =>
+    | @tryAlt _ modeT _ _ _ u1 u2 u_br sorts sFail hm h1 h2 hjb hsorts hspec hFailTy hFailCopy ih1 ih2 _ _ =>
       intro Δ Γ hEq hv0' hv1'; subst hEq
       have hσ := substOkZero_at Δ q A v Γ hv0'
       have hv1_1 : UsageVec.getU u1 Δ.length ≠ .zero → HasType Γ modeT v A (UsageVec.zeros Γ.length) := by
@@ -2254,7 +2285,7 @@ theorem HasType.subst_at_pure {Δ Γ : Ctx} {mode q : Usage} {A v e T : Term} {u
         rw [Ctx.mults_append, mults_substCtxPrefix]
         simpa [Ctx.length_mults] using joinBranch_dropAt Δ.mults Γ.mults q hjb
       let sorts' : Nat → GlamSort := fun i => if i < Δ.length then sorts i else sorts (i + 1)
-      refine .tryAlt (sorts := sorts') hm (ih1 Δ Γ rfl hv0' hv1_1) (ih2 Δ Γ rfl hv0' hv1_2) hjb' ?_ ?_
+      refine .tryAlt (sorts := sorts') (sFail := sFail) hm (ih1 Δ Γ rfl hv0' hv1_1) (ih2 Δ Γ rfl hv0' hv1_2) hjb' ?_ ?_ ?_ ?_
       · intro i hi hor
         by_cases hlt : i < Δ.length
         · rw [getU_dropAt_lt hlt, getU_dropAt_lt hlt] at hor
@@ -2306,6 +2337,9 @@ theorem HasType.subst_at_pure {Δ Γ : Ctx} {mode q : Usage} {A v e T : Term} {u
           have hsub : i + 1 - Δ.length = (i - Δ.length) + 1 := by omega
           simpa [List.getElem_append_right (by omega : Δ.length ≤ i + 1),
                  length_substCtxPrefix, hsub] using hspec (i + 1) hi0 hor
+      · intro hm1
+        simpa [Term.subst_subst0, Term.subst] using HasType.subst_zero (hFailTy hm1) hσ
+      · exact hFailCopy
     | eqTy hm hT hnb hl hr =>
       intro Δ Γ hEq hv0' _; subst hEq
       have hσ := substOkZero_at Δ q A v Γ hv0'
@@ -2491,7 +2525,7 @@ theorem subject_reduction_quant {Γ : Ctx} {e e' T : Term} {u : UsageVec}
         rcases type_regularity hwf he with ⟨_, hLsort⟩
         rcases HasType.lazyTy_inv hLsort with ⟨_, hAsort, _, _⟩
         exact ⟨_, .sub he' (SubTy.of_conv hConvA) hAsort, UsageCompat.refl he'.usage_len⟩
-    | @tryAlt Γ' _ _ _ _ u1 u2 u_br _ _ h1 h2 hjb =>
+    | @tryAlt Γ' _ _ _ _ u1 u2 u_br _ _ _ h1 h2 hjb _ _ _ _ =>
       intro hm hwf _ hstep; subst hm
       have hbr_len : u_br.length = Γ'.length := by
         have := UsageVec.joinBranch_length hjb; rwa [Ctx.length_mults] at this

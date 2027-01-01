@@ -15,7 +15,7 @@ use glam_kernel::{GlobalKey, IntKind, Term};
 use glam_obj::envelope::{
     RefTable, read_ref_idx, read_slot_path, read_spec_delta, write_slot_path, write_spec_delta,
 };
-use glam_verify::{Pred, SymExpr, SymMem, VerificationCondition};
+use glam_verify::{Pred, VerificationCondition};
 
 pub use glam_obj::envelope::{pack_spec_envelope, read_term, unpack_spec_envelope, write_term};
 
@@ -187,278 +187,6 @@ pub fn unpack_commit_envelope(env: &CasEnvelope) -> Result<CommitNode, DbError> 
     })
 }
 
-fn write_sym_mem(w: &mut WireWriter, m: &SymMem) {
-    match m {
-        SymMem::Init(s) => {
-            w.write_u8(0).write_str(s);
-        }
-        SymMem::Store(inner, a, v) => {
-            w.write_u8(1);
-            write_sym_mem(w, inner);
-            write_sym_expr(w, a);
-            write_sym_expr(w, v);
-        }
-    }
-}
-
-fn read_sym_mem_depth(r: &mut WireReader<'_>, depth: usize) -> Result<SymMem, DbError> {
-    const MAX_SYM_DEPTH: usize = 128;
-    if depth >= MAX_SYM_DEPTH {
-        return Err(glam_hash::HashError::MaxDepthExceeded(MAX_SYM_DEPTH).into());
-    }
-    let next = depth + 1;
-    Ok(match r.read_u8()? {
-        0 => SymMem::Init(r.read_str()?),
-        1 => SymMem::Store(
-            Box::new(read_sym_mem_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        b => return Err(glam_hash::HashError::InvalidWireTag("SymMem", b).into()),
-    })
-}
-
-/// Encode a `SymExpr` canonically for bundle proof re-verification.
-fn write_sym_expr(w: &mut WireWriter, e: &SymExpr) {
-    match e {
-        SymExpr::Const(v) => {
-            w.write_u8(0).write_u64(*v);
-        }
-        SymExpr::InitReg(r) => {
-            w.write_u8(1).write_u8(*r);
-        }
-        SymExpr::Param(s) => {
-            w.write_u8(2).write_str(s);
-        }
-        SymExpr::PoolAddr(k) => {
-            w.write_u8(3).write_u64(*k);
-        }
-        SymExpr::Add(a, b) => {
-            w.write_u8(4);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::Sub(a, b) => {
-            w.write_u8(5);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::Sym(s) => {
-            w.write_u8(6).write_str(s);
-        }
-        SymExpr::And(a, b) => {
-            w.write_u8(7);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::Or(a, b) => {
-            w.write_u8(8);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::Xor(a, b) => {
-            w.write_u8(9);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::Shl(a, b) => {
-            w.write_u8(10);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::LShr(a, b) => {
-            w.write_u8(11);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::AShr(a, b) => {
-            w.write_u8(12);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::Mul(a, b) => {
-            w.write_u8(13);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        SymExpr::Select(m, a) => {
-            w.write_u8(14);
-            write_sym_mem(w, m);
-            write_sym_expr(w, a);
-        }
-    }
-}
-
-fn read_sym_expr_depth(r: &mut WireReader<'_>, depth: usize) -> Result<SymExpr, DbError> {
-    const MAX_SYM_DEPTH: usize = 128;
-    if depth >= MAX_SYM_DEPTH {
-        return Err(glam_hash::HashError::MaxDepthExceeded(MAX_SYM_DEPTH).into());
-    }
-    let next = depth + 1;
-    Ok(match r.read_u8()? {
-        0 => SymExpr::Const(r.read_u64()?),
-        1 => SymExpr::InitReg(r.read_u8()?),
-        2 => SymExpr::Param(r.read_str()?),
-        3 => SymExpr::PoolAddr(r.read_u64()?),
-        4 => SymExpr::Add(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        5 => SymExpr::Sub(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        6 => SymExpr::Sym(r.read_str()?),
-        7 => SymExpr::And(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        8 => SymExpr::Or(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        9 => SymExpr::Xor(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        10 => SymExpr::Shl(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        11 => SymExpr::LShr(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        12 => SymExpr::AShr(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        13 => SymExpr::Mul(
-            Box::new(read_sym_expr_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        14 => SymExpr::Select(
-            Box::new(read_sym_mem_depth(r, next)?),
-            Box::new(read_sym_expr_depth(r, next)?),
-        ),
-        b => return Err(glam_hash::HashError::InvalidWireTag("SymExpr", b).into()),
-    })
-}
-
-fn write_pred(w: &mut WireWriter, p: &Pred) {
-    match p {
-        Pred::True => {
-            w.write_u8(0);
-        }
-        Pred::False => {
-            w.write_u8(1);
-        }
-        Pred::Eq(a, b) => {
-            w.write_u8(2);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        Pred::Ne(a, b) => {
-            w.write_u8(3);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        Pred::Aligned(e, a) => {
-            w.write_u8(4).write_u64(*a);
-            write_sym_expr(w, e);
-        }
-        Pred::And(ps) => {
-            w.write_u8(5).write_u32(ps.len() as u32);
-            for sub in ps {
-                write_pred(w, sub);
-            }
-        }
-        Pred::ULt(a, b) => {
-            w.write_u8(6);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        Pred::ULe(a, b) => {
-            w.write_u8(7);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        Pred::SLt(a, b) => {
-            w.write_u8(8);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        Pred::SLe(a, b) => {
-            w.write_u8(9);
-            write_sym_expr(w, a);
-            write_sym_expr(w, b);
-        }
-        Pred::Not(sub) => {
-            w.write_u8(10);
-            write_pred(w, sub);
-        }
-        Pred::Or(ps) => {
-            w.write_u8(11).write_u32(ps.len() as u32);
-            for sub in ps {
-                write_pred(w, sub);
-            }
-        }
-        Pred::Implies(a, b) => {
-            w.write_u8(12);
-            write_pred(w, a);
-            write_pred(w, b);
-        }
-    }
-}
-
-fn read_pred(r: &mut WireReader<'_>) -> Result<Pred, DbError> {
-    read_pred_depth(r, 0)
-}
-
-fn read_pred_depth(r: &mut WireReader<'_>, depth: usize) -> Result<Pred, DbError> {
-    const MAX_PRED_DEPTH: usize = 128;
-    if depth >= MAX_PRED_DEPTH {
-        return Err(glam_hash::HashError::MaxDepthExceeded(MAX_PRED_DEPTH).into());
-    }
-    let next = depth + 1;
-    Ok(match r.read_u8()? {
-        0 => Pred::True,
-        1 => Pred::False,
-        2 => Pred::Eq(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
-        3 => Pred::Ne(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
-        4 => {
-            let align = r.read_u64()?;
-            Pred::Aligned(read_sym_expr_depth(r, next)?, align)
-        }
-        5 => {
-            let len = r.read_u32()? as usize;
-            let mut ps = Vec::with_capacity(len.min(128));
-            for _ in 0..len {
-                ps.push(read_pred_depth(r, next)?);
-            }
-            Pred::And(ps)
-        }
-        6 => Pred::ULt(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
-        7 => Pred::ULe(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
-        8 => Pred::SLt(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
-        9 => Pred::SLe(read_sym_expr_depth(r, next)?, read_sym_expr_depth(r, next)?),
-        10 => Pred::Not(Box::new(read_pred_depth(r, next)?)),
-        11 => {
-            let len = r.read_u32()? as usize;
-            let mut ps = Vec::with_capacity(len.min(128));
-            for _ in 0..len {
-                ps.push(read_pred_depth(r, next)?);
-            }
-            Pred::Or(ps)
-        }
-        12 => Pred::Implies(
-            Box::new(read_pred_depth(r, next)?),
-            Box::new(read_pred_depth(r, next)?),
-        ),
-        b => return Err(glam_hash::HashError::InvalidWireTag("Pred", b).into()),
-    })
-}
-
 /// Self-contained witness payload carried in `NodeKind::Witness` envelopes and `glam-bundle-v1`
 /// so importers can re-verify every certificate independently without trusting the exporter!
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,9 +202,9 @@ pub fn pack_witness_envelope(payload: &WitnessPayload, alg: HashAlg) -> CasEnvel
     w.write_str(&payload.vc.name);
     w.write_u32(payload.vc.assumptions.len() as u32);
     for a in &payload.vc.assumptions {
-        write_pred(&mut w, a);
+        a.encode_wire(&mut w);
     }
-    write_pred(&mut w, &payload.vc.goal);
+    payload.vc.goal.encode_wire(&mut w);
     write_digest(&mut w, payload.claimed_goal.digest());
     w.write_str(&payload.backend);
     w.write_str(&payload.witness_trace);
@@ -495,9 +223,9 @@ pub fn unpack_witness_envelope(env: &CasEnvelope) -> Result<WitnessPayload, DbEr
     let alen = r.read_u32()? as usize;
     let mut assumptions = Vec::with_capacity(alen.min(128));
     for _ in 0..alen {
-        assumptions.push(read_pred(&mut r)?);
+        assumptions.push(Pred::decode_wire(&mut r)?);
     }
-    let goal = read_pred(&mut r)?;
+    let goal = Pred::decode_wire(&mut r)?;
     let claimed_goal = GoalHash::from_digest(read_digest(&mut r)?);
     let backend = r.read_str()?;
     let witness_trace = r.read_str()?;

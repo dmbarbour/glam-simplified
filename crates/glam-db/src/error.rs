@@ -17,7 +17,6 @@ pub enum DbError {
         project: String,
         ref_name: String,
     },
-    UnknownRemote(String),
     CorruptEnvelope {
         expected: ContentHash,
         actual: ContentHash,
@@ -51,7 +50,6 @@ impl fmt::Display for DbError {
             DbError::UnknownRef { project, ref_name } => {
                 write!(f, "unknown ref: {project}/{ref_name}")
             }
-            DbError::UnknownRemote(name) => write!(f, "unknown remote: {name}"),
             DbError::CorruptEnvelope { expected, actual } => {
                 write!(f, "corrupt CAS envelope: expected {expected}, got {actual}")
             }

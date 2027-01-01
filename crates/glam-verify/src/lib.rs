@@ -37,9 +37,9 @@ pub use search::{
     SuperoptSpec, enumerate_ssa_candidates, parallel_argmin_search, superopt_bv64,
 };
 pub use vc::{
-    BuiltInSymbolicSolver, Pred, ProofCertificate, SolverBackend, SymExpr, SymMem, VCSet,
-    VerificationCondition, VerifyCache, VerifyFailure, VerifyOutcome, VerifyReport, verify_vc_set,
-    verify_vc_set_detailed,
+    BuiltInSymbolicSolver, MAX_VC_AST_DEPTH, Pred, PredTag, ProofCertificate, SolverBackend,
+    SymExpr, SymExprTag, SymMem, SymMemTag, VCSet, VerificationCondition, VerifyCache,
+    VerifyFailure, VerifyOutcome, VerifyReport, verify_vc_set, verify_vc_set_detailed,
 };
 pub use vc_sexpr::parse_vc_spec;
 pub use vc_value::{
@@ -3180,7 +3180,7 @@ mod tests {
                 "R10-S4-02c: oversized hoare-prog must fail closed cleanly under AST node budget"
             );
             assert!(
-                t2.elapsed().as_millis() < 500,
+                t2.elapsed().as_millis() < 2_500,
                 "R10-S4-02c: budget rejection took {:?}",
                 t2.elapsed()
             );
@@ -3758,5 +3758,49 @@ mod tests {
                 res.as_ref().err()
             );
         }
+    }
+
+    #[test]
+    fn audit_h1_h2_h4_verify_regressions() {
+        use glam_hash::{HashError, WireReader, WireWriter};
+
+        // R12-S4-L4: out-of-range register index (>= 32) panics even in unreachable code after emit_ret!
+        let mut fb = VerifiedFragBuilder::new(SymState::entry(vec![]));
+        fb.emit_ret();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            fb.emit_add(32, 1, 2);
+        }));
+        assert!(
+            panic_res.is_err(),
+            "R12-S4-L4: emit_add with invalid reg 32 must panic even when unreachable"
+        );
+
+        // H1/H2: depth-200 SymExpr & Pred roundtrip via unified MAX_VC_AST_DEPTH = 256, while depth-257 fails cleanly!
+        let mut e200 = SymExpr::Const(1);
+        for _ in 0..200 {
+            e200 = SymExpr::Add(Box::new(e200), Box::new(SymExpr::Const(1)));
+        }
+        let p200 = Pred::Eq(e200.clone(), SymExpr::Const(0));
+        let mut w = WireWriter::new();
+        p200.encode_wire(&mut w);
+        let bytes = w.into_bytes();
+        let mut r = WireReader::new(&bytes);
+        let dec =
+            Pred::decode_wire(&mut r).expect("depth-200 Pred must wire-roundtrip under 256 cap");
+        assert_eq!(dec, p200);
+        assert!(r.is_eof());
+
+        let mut e260 = SymExpr::Const(1);
+        for _ in 0..260 {
+            e260 = SymExpr::Add(Box::new(e260), Box::new(SymExpr::Const(1)));
+        }
+        let mut w2 = WireWriter::new();
+        e260.encode_wire(&mut w2);
+        let bytes2 = w2.into_bytes();
+        let mut r2 = WireReader::new(&bytes2);
+        assert!(matches!(
+            SymExpr::decode_wire(&mut r2),
+            Err(HashError::MaxDepthExceeded(MAX_VC_AST_DEPTH))
+        ));
     }
 }

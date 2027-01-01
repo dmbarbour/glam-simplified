@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use glam_db::{
-    GlamDb, LandOutcome, LandPolicy, ProofImportMode, RefEntry, RefKind, RemoteRefEntry,
-    eval_str_slot, format_term_brief, now_unix_s, seed_demo_projects_with_force,
+    CacheCategory, GlamDb, LandOutcome, LandPolicy, ProofImportMode, RefEntry, RefKind,
+    RemoteRefEntry, eval_str_slot, format_term_brief, now_unix_s, seed_demo_projects_with_force,
     validate_ref_target,
 };
 use glam_eval::EvalConfig;
@@ -79,6 +79,116 @@ pub fn take_json_emitted() -> bool {
     JSON_ERROR_EMITTED.with(|c| c.replace(false))
 }
 
+/// Single-source command registry (`H1`): drives `dispatch`, `shell_target_spec`, and
+/// `print_help` from one table with a compile-time uniqueness invariant.
+macro_rules! define_cli_commands {
+    ($($variant:ident => ($name:literal, $project_scoped:literal, $help:literal)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum CliCommand {
+            $($variant),+
+        }
+
+        impl CliCommand {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub(crate) const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+
+            pub(crate) const fn is_shell_project_scoped(self) -> bool {
+                match self {
+                    $(Self::$variant => $project_scoped),+
+                }
+            }
+
+            pub(crate) const fn help_line(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $help),+
+                }
+            }
+
+            pub(crate) const fn from_name(s: &str) -> Option<Self> {
+                let sb = s.as_bytes();
+                let mut i = 0;
+                while i < Self::ALL.len() {
+                    let cmd = Self::ALL[i];
+                    let nb = cmd.name().as_bytes();
+                    if nb.len() == sb.len() {
+                        let mut k = 0;
+                        let mut eq = true;
+                        while k < nb.len() {
+                            if nb[k] != sb[k] {
+                                eq = false;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if eq {
+                            return Some(cmd);
+                        }
+                    }
+                    i += 1;
+                }
+                None
+            }
+        }
+
+        const _: () = {
+            let mut i = 0;
+            while i < CliCommand::ALL.len() {
+                let a = CliCommand::ALL[i].name().as_bytes();
+                assert!(!a.is_empty(), "empty CLI command name");
+                assert!(!CliCommand::ALL[i].help_line().is_empty(), "empty CLI help line");
+                let mut j = i + 1;
+                while j < CliCommand::ALL.len() {
+                    let b = CliCommand::ALL[j].name().as_bytes();
+                    if a.len() == b.len() {
+                        let mut k = 0;
+                        let mut eq = true;
+                        while k < a.len() {
+                            if a[k] != b[k] {
+                                eq = false;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        assert!(!eq, "duplicate CLI command name");
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        };
+    };
+}
+
+define_cli_commands! {
+    Init     => ("init",      true,  "  init                                   Initialize $GLAM_HOME (main/head + user/head)"),
+    SeedDemo => ("seed-demo", true,  "  seed-demo [--force]                    Seed RV64I Scenario A+B demo projects"),
+    Project  => ("project",   true,  "  project list|new|refs ...              Manage projects and refs"),
+    Draft    => ("draft",     true,  "  draft open|list|drop ...               Manage named multi-agent draft workspaces"),
+    Edit     => ("edit",      true,  "  edit <ref> --set-u64|--override-u64|--replace-u64|--set-str|--override-str <slot> <val> [-m <msg>] [--author <name>]"),
+    Tx       => ("tx",        true,  "  tx [<file>|-|-e <sexpr>] [--into <ref>] [--expect-base <hash>] [-m <msg>] [--author <name>] [--json]"),
+    Land     => ("land",      true,  "  land <draft> [--into <ref>] [--policy auto-rebase|tier1|strict-cas] [--json]"),
+    Check    => ("check",     false, "  check [<ref>] [--json]                 Incremental QTT check (persistent cache.sqlite)"),
+    Eval     => ("eval",      false, "  eval [<ref>] <slot> [--threads N] [--json]"),
+    Verify   => ("verify",    false, "  verify [<ref>] [--export-lean <dir>] [--json]  Verify *.META.proof.* + Hoare VCs (optional Lean 4 export)"),
+    Mutate   => ("mutate",    false, "  mutate [<ref>] [--timeout-ms N] [--json]"),
+    View     => ("view",      false, "  view [<ref>] [<slot>] [--html|--src]   Inspect docs/views/slots or canonical S-expr"),
+    Query    => ("query",     false, "  query spec-hash|slots|mro|footprint|blast|search ... [--json]"),
+    Diff     => ("diff",      true,  "  diff <spec-a> <spec-b> [--json]        Semantic diff (doc/view vs impl vs interface)"),
+    Extract  => ("extract",   false, "  extract [<ref>] [--target <slot>] [--entry <path>] -o <dir>  Pure reproducible extraction (default: asm.result)"),
+    Export   => ("export",    false, "  export [<ref>] -o <file> [--with-proofs]"),
+    Import   => ("import",    true,  "  import <file> [--as <p/r>] [--lazy-proofs|--trust-proofs]"),
+    Remote   => ("remote",    true,  "  remote add|list|status                 Manage remote mirrors & staleness checks"),
+    Pull     => ("pull",      true,  "  pull <remote|url> <proj/ref|hash> [--as <p/r>] [--lazy-proofs|--trust-proofs]  BFS wavefront GET /v1/cas pull"),
+    Cache    => ("cache",     true,  "  cache stats|clear|gc [--only facts|proofs|mutations|index|blobs] [--keep-proofs]  Inspect and prune evictable cache spend"),
+    Shell    => ("shell",     true,  "  shell                                  Warm interactive REPL"),
+    Serve    => ("serve",     true,  "  serve [--bind 127.0.0.1:7420]          Concurrent WAL web browser + /v1/... API"),
+}
+
 pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     JSON_ERROR_EMITTED.with(|c| c.set(false));
     if args.is_empty() || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
@@ -96,30 +206,32 @@ pub fn dispatch(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         return cmd_user_macro(ctx, macro_name);
     }
 
-    match cmd {
-        "init" => cmd_init(ctx, rest),
-        "seed-demo" => cmd_seed_demo(ctx, rest),
-        "project" => cmd_project(ctx, rest),
-        "draft" => cmd_draft(ctx, rest),
-        "edit" => cmd_edit(ctx, rest),
-        "tx" => cmd_tx(ctx, rest),
-        "land" => cmd_land(ctx, rest),
-        "check" => cmd_check(ctx, rest),
-        "eval" => cmd_eval(ctx, rest),
-        "verify" => cmd_verify(ctx, rest),
-        "mutate" => cmd_mutate(ctx, rest),
-        "view" => cmd_view(ctx, rest),
-        "query" => cmd_query(ctx, rest),
-        "diff" => cmd_diff(ctx, rest),
-        "extract" => cmd_extract(ctx, rest),
-        "export" => cmd_export(ctx, rest),
-        "import" => cmd_import(ctx, rest),
-        "remote" => cmd_remote(ctx, rest),
-        "pull" => cmd_pull(ctx, rest),
-        "cache" => cmd_cache(ctx, rest),
-        "shell" => cmd_shell(ctx, rest),
-        "serve" => cmd_serve(ctx, rest),
-        other => Err(format!("unknown command '{other}' (run `glam help`)")),
+    let Some(parsed) = CliCommand::from_name(cmd) else {
+        return Err(format!("unknown command '{cmd}' (run `glam help`)"));
+    };
+    match parsed {
+        CliCommand::Init => cmd_init(ctx, rest),
+        CliCommand::SeedDemo => cmd_seed_demo(ctx, rest),
+        CliCommand::Project => cmd_project(ctx, rest),
+        CliCommand::Draft => cmd_draft(ctx, rest),
+        CliCommand::Edit => cmd_edit(ctx, rest),
+        CliCommand::Tx => cmd_tx(ctx, rest),
+        CliCommand::Land => cmd_land(ctx, rest),
+        CliCommand::Check => cmd_check(ctx, rest),
+        CliCommand::Eval => cmd_eval(ctx, rest),
+        CliCommand::Verify => cmd_verify(ctx, rest),
+        CliCommand::Mutate => cmd_mutate(ctx, rest),
+        CliCommand::View => cmd_view(ctx, rest),
+        CliCommand::Query => cmd_query(ctx, rest),
+        CliCommand::Diff => cmd_diff(ctx, rest),
+        CliCommand::Extract => cmd_extract(ctx, rest),
+        CliCommand::Export => cmd_export(ctx, rest),
+        CliCommand::Import => cmd_import(ctx, rest),
+        CliCommand::Remote => cmd_remote(ctx, rest),
+        CliCommand::Pull => cmd_pull(ctx, rest),
+        CliCommand::Cache => cmd_cache(ctx, rest),
+        CliCommand::Shell => cmd_shell(ctx, rest),
+        CliCommand::Serve => cmd_serve(ctx, rest),
     }
 }
 
@@ -169,6 +281,9 @@ fn cmd_project(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     match args.first().map(String::as_str) {
         None | Some("list") => {
+            if let Some(extra) = args.get(1) {
+                return Err(format!("unexpected project list argument '{extra}'"));
+            }
             let projects = db.list_projects().map_err(|e| e.to_string())?;
             if projects.is_empty() {
                 println!("(no projects — run `glam init` or `glam seed-demo`)");
@@ -229,7 +344,15 @@ fn cmd_project(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("refs") => {
+            if let Some(extra) = args.get(2) {
+                return Err(format!("unexpected project refs argument '{extra}'"));
+            }
             let proj = args.get(1).map(String::as_str);
+            if let Some(p) = proj
+                && p.starts_with('-')
+            {
+                return Err(format!("unknown project refs flag '{p}'"));
+            }
             let refs = db.list_refs(proj).map_err(|e| e.to_string())?;
             for r in refs {
                 let base_s = r
@@ -296,6 +419,9 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         None | Some("list") => {
+            if let Some(extra) = args.get(1) {
+                return Err(format!("unexpected draft list argument '{extra}'"));
+            }
             let refs = db.list_refs(Some(proj)).map_err(|e| e.to_string())?;
             let mut found = 0;
             for r in refs.into_iter().filter(|r| r.kind == RefKind::Draft) {
@@ -317,9 +443,15 @@ fn cmd_draft(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("drop") => {
+            if let Some(extra) = args.get(2) {
+                return Err(format!("unexpected draft drop argument '{extra}'"));
+            }
             let name = args
                 .get(1)
                 .ok_or_else(|| "usage: glam draft drop <name>".to_string())?;
+            if name.starts_with('-') {
+                return Err(format!("unknown draft drop flag '{name}'"));
+            }
             if db.drop_draft(proj, name).map_err(|e| e.to_string())? {
                 println!("Dropped draft {name} in project {proj}");
             } else {
@@ -635,12 +767,7 @@ fn cmd_land(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                     .get(i + 1)
                     .ok_or("--policy requires auto-rebase|tier1|strict-cas")?
                     .as_str();
-                policy = match p {
-                    "auto-rebase" => LandPolicy::AutoRebase,
-                    "tier1" => LandPolicy::Tier1Only,
-                    "strict-cas" => LandPolicy::StrictCas,
-                    other => return Err(format!("unknown policy '{other}'")),
-                };
+                policy = LandPolicy::parse(p).ok_or_else(|| format!("unknown policy '{p}'"))?;
                 i += 2;
             }
             other if other.starts_with('-') => {
@@ -1220,8 +1347,14 @@ fn cmd_view(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         }
     }
     let (target_ref, slot_arg) = if ctx.is_composite_project() {
+        if let Some(extra) = pos.get(1) {
+            return Err(format!("unexpected view argument '{extra}'"));
+        }
         (None, pos.first().map(|s| s.as_str()))
     } else {
+        if let Some(extra) = pos.get(2) {
+            return Err(format!("unexpected view argument '{extra}'"));
+        }
         (
             pos.first().map(|s| s.as_str()),
             pos.get(1).map(|s| s.as_str()),
@@ -1326,6 +1459,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     }
     match pos.first().copied() {
         Some("spec-hash") => {
+            if let Some(extra) = pos.get(2) {
+                return Err(format!("unexpected query spec-hash argument '{extra}'"));
+            }
             let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(1).copied())?;
             let proj = &resolved.project_label;
             let ref_name = &resolved.ref_label;
@@ -1348,6 +1484,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("slots") => {
+            if let Some(extra) = pos.get(2) {
+                return Err(format!("unexpected query slots argument '{extra}'"));
+            }
             let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(1).copied())?;
             let proj = &resolved.project_label;
             let ref_name = &resolved.ref_label;
@@ -1385,6 +1524,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("mro") => {
+            if let Some(extra) = pos.get(2) {
+                return Err(format!("unexpected query mro argument '{extra}'"));
+            }
             let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(1).copied())?;
             let proj = &resolved.project_label;
             let ref_name = &resolved.ref_label;
@@ -1422,6 +1564,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("footprint") => {
+            if let Some(extra) = pos.get(3) {
+                return Err(format!("unexpected query footprint argument '{extra}'"));
+            }
             let slot_str = pos
                 .get(1)
                 .copied()
@@ -1459,6 +1604,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("blast") => {
+            if let Some(extra) = pos.get(3) {
+                return Err(format!("unexpected query blast argument '{extra}'"));
+            }
             let slot_str = pos
                 .get(1)
                 .copied()
@@ -1486,6 +1634,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("search") => {
+            if let Some(extra) = pos.get(2) {
+                return Err(format!("unexpected query search argument '{extra}'"));
+            }
             let q = pos
                 .get(1)
                 .copied()
@@ -1549,6 +1700,9 @@ fn cmd_diff(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         .get(1)
         .copied()
         .ok_or("usage: glam diff <ref-a> <ref-b> [--json]")?;
+    if let Some(extra) = pos.get(2) {
+        return Err(format!("unexpected diff argument '{extra}'"));
+    }
     let default_proj = ctx
         .projects
         .first()
@@ -1784,13 +1938,22 @@ fn cmd_remote(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     match args.first().map(String::as_str) {
         Some("add") => {
+            if let Some(extra) = args.get(3) {
+                return Err(format!("unexpected remote add argument '{extra}'"));
+            }
             let name = args.get(1).ok_or("usage: glam remote add <name> <url>")?;
             let url = args.get(2).ok_or("usage: glam remote add <name> <url>")?;
+            if name.starts_with('-') || url.starts_with('-') {
+                return Err("usage: glam remote add <name> <url>".into());
+            }
             db.upsert_remote(name, url).map_err(|e| e.to_string())?;
             println!("Configured remote '{name}' -> {url}");
             Ok(())
         }
         None | Some("list") => {
+            if let Some(extra) = args.get(1) {
+                return Err(format!("unexpected remote list argument '{extra}'"));
+            }
             let remotes = db.list_remotes().map_err(|e| e.to_string())?;
             if remotes.is_empty() {
                 println!("(no configured remotes)");
@@ -1802,6 +1965,9 @@ fn cmd_remote(ctx: &CliContext, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("status") => {
+            if let Some(extra) = args.get(1) {
+                return Err(format!("unexpected remote status argument '{extra}'"));
+            }
             let tracked = db.list_remote_refs(None).map_err(|e| e.to_string())?;
             if tracked.is_empty() {
                 println!("(no tracked remote refs)");
@@ -2094,6 +2260,9 @@ fn cmd_cache(ctx: &CliContext, args: &[String]) -> Result<(), String> {
     let db = open_db(ctx)?;
     match args.first().map(String::as_str) {
         None | Some("stats") => {
+            if let Some(extra) = args.get(1) {
+                return Err(format!("unexpected cache stats argument '{extra}'"));
+            }
             let s = db.cache_stats().map_err(|e| e.to_string())?;
             println!(
                 "=== glam Storage & Cache Spend ({}) ===",
@@ -2170,7 +2339,7 @@ fn cmd_cache(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         }
         Some("clear") | Some("gc") => {
             let mut keep_proofs = false;
-            let mut only: Option<&str> = None;
+            let mut only: Option<CacheCategory> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -2186,26 +2355,27 @@ fn cmd_cache(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                                 "--only requires a category: facts|proofs|mutations|index|blobs",
                             )?
                             .as_str();
-                        if !matches!(cat, "facts" | "proofs" | "mutations" | "index" | "blobs") {
-                            return Err(format!(
+                        let parsed = CacheCategory::parse(cat).ok_or_else(|| {
+                            format!(
                                 "unknown cache category '{cat}' (expected: facts, proofs, mutations, index, blobs)"
-                            ));
-                        }
-                        only = Some(cat);
+                            )
+                        })?;
+                        only = Some(parsed);
                         i += 2;
                     }
                     other => return Err(format!("unknown cache clear argument '{other}'")),
                 }
             }
-            if only == Some("proofs") && keep_proofs {
+            if only == Some(CacheCategory::Proofs) && keep_proofs {
                 return Err(
                     "conflicting flags: --only proofs cannot be combined with --keep-proofs".into(),
                 );
             }
+            let only_str = only.map(CacheCategory::as_str);
             let n = db
-                .clear_cache(only, keep_proofs)
+                .clear_cache(only_str, keep_proofs)
                 .map_err(|e| e.to_string())?;
-            println!("Cleared {n} cache entries (keep_proofs={keep_proofs}, only={only:?})");
+            println!("Cleared {n} cache entries (keep_proofs={keep_proofs}, only={only_str:?})");
             Ok(())
         }
         Some(other) => Err(format!("unknown cache subcommand '{other}'")),
@@ -2406,22 +2576,8 @@ pub(crate) fn shell_target_spec(
     tokens: &[String],
 ) -> String {
     let sub_cmd = tokens.first().map(String::as_str).unwrap_or("");
-    let is_project_scoped = matches!(
-        sub_cmd,
-        "init"
-            | "project"
-            | "draft"
-            | "edit"
-            | "tx"
-            | "land"
-            | "diff"
-            | "import"
-            | "remote"
-            | "pull"
-            | "cache"
-            | "serve"
-    );
-    if is_project_scoped {
+    let parsed_cmd = CliCommand::from_name(sub_cmd);
+    if parsed_cmd.is_some_and(CliCommand::is_shell_project_scoped) {
         return cur_proj.to_string();
     }
     // Collect positional (non-flag) arguments after `sub_cmd` so an explicit `<ref>`
@@ -2438,10 +2594,8 @@ pub(crate) fn shell_target_spec(
                 | "--target"
                 | "-o"
                 | "--out"
-                | "--output"
                 | "-e"
                 | "--entry"
-                | "--as"
                 | "--export-lean"
         ) {
             i += 2;
@@ -2454,18 +2608,41 @@ pub(crate) fn shell_target_spec(
         pos.push(tok);
         i += 1;
     }
-    let has_explicit_ref = match sub_cmd {
-        "check" | "verify" | "mutate" | "extract" | "export" => !pos.is_empty(),
-        "eval" => pos.len() >= 2,
-        "view" => {
+    let has_explicit_ref = match parsed_cmd {
+        Some(
+            CliCommand::Check
+            | CliCommand::Verify
+            | CliCommand::Mutate
+            | CliCommand::Extract
+            | CliCommand::Export,
+        ) => !pos.is_empty(),
+        Some(CliCommand::Eval) => pos.len() >= 2,
+        Some(CliCommand::View) => {
             pos.len() >= 2 || (pos.len() == 1 && db.resolve_target(cur_proj, Some(pos[0])).is_ok())
         }
-        "query" => match pos.first().copied() {
+        Some(CliCommand::Query) => match pos.first().copied() {
             Some("spec-hash" | "slots" | "mro") => pos.len() >= 2,
             Some("footprint" | "blast") => pos.len() >= 3,
+            Some("search") => true,
             _ => false,
         },
-        _ => false,
+        Some(
+            CliCommand::Init
+            | CliCommand::SeedDemo
+            | CliCommand::Project
+            | CliCommand::Draft
+            | CliCommand::Edit
+            | CliCommand::Tx
+            | CliCommand::Land
+            | CliCommand::Diff
+            | CliCommand::Import
+            | CliCommand::Remote
+            | CliCommand::Pull
+            | CliCommand::Cache
+            | CliCommand::Shell
+            | CliCommand::Serve,
+        ) => true,
+        None => false,
     };
     if has_explicit_ref || cur_ref == "head" || !crate::layers::is_plain_project_name(cur_proj) {
         cur_proj.to_string()
@@ -2662,8 +2839,8 @@ fn print_slot_detail(path: &SlotPath, slot: &ResolvedSlot) {
     }
 }
 
-fn print_help() {
-    println!(
+pub(crate) fn format_help_text() -> String {
+    let mut out = String::from(
         "glam — General Language Assembly CLI & AI-Native Code Database\n\
          \n\
          Global options:\n\
@@ -2672,29 +2849,16 @@ fn print_help() {
            -u, --user <SPEC>     Config layer (repeatable; same uniform specifier grammar; default: 'user')\n\
            --pure, --no-user     Disable user config composition\n\
          \n\
-         Commands:\n\
-           init                                   Initialize $GLAM_HOME (main/head + user/head)\n\
-           seed-demo                              Seed RV64I Scenario A+B demo projects\n\
-           project list|new|refs ...              Manage projects and refs\n\
-           draft open|list|drop ...               Manage named multi-agent draft workspaces\n\
-           edit <ref> --set-u64|--override-u64|--replace-u64|--set-str|--override-str <slot> <val>\n\
-           tx [<file>|-|-e <sexpr>] [--into <ref>] [--expect-base <hash>] [--json]\n\
-           land <draft> [--into <ref>] [--policy auto-rebase|tier1|strict-cas] [--json]\n\
-           check [<ref>] [--json]                 Incremental QTT check (persistent cache.sqlite)\n\
-           eval [<ref>] <slot> [--threads N] [--json]\n\
-           verify [<ref>] [--export-lean <dir>] [--json]  Verify *.META.proof.* + Hoare VCs (optional Lean 4 export)\n\
-           mutate [<ref>] [--timeout-ms N] [--json]\n\
-           view [<ref>] [<slot>] [--html|--src]   Inspect docs/views/slots or canonical S-expr\n\
-           query spec-hash|slots|mro|footprint|blast|search ... [--json]\n\
-           diff <spec-a> <spec-b> [--json]        Semantic diff (doc/view vs impl vs interface)\n\
-           extract [<ref>] [--target <slot>] -o <dir>  Pure reproducible extraction (default: asm.result)\n\
-           export [<ref>] -o <file> [--with-proofs]\n\
-           import <file> [--as <p/r>] [--lazy-proofs|--trust-proofs]\n\
-           remote add|list|status                 Manage remote mirrors & staleness checks\n\
-           pull <remote|url> <proj/ref|hash>      BFS wavefront GET /v1/cas pull\n\
-           cache stats|clear|gc [--keep-proofs]   Inspect and prune evictable cache spend\n\
-           :<macro>                               Execute conf.cli.<macro> from composed -u profile\n\
-           shell                                  Warm interactive REPL\n\
-           serve [--bind 127.0.0.1:7420]          Concurrent WAL web browser + /v1/... API"
+         Commands:\n",
     );
+    for cmd in CliCommand::ALL {
+        out.push_str(cmd.help_line());
+        out.push('\n');
+    }
+    out.push_str("  :<macro>                               Execute conf.cli.<macro> from composed -u profile\n");
+    out
+}
+
+fn print_help() {
+    print!("{}", format_help_text());
 }
