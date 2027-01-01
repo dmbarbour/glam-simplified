@@ -108,6 +108,71 @@ fn is_small_term(term: &Term) -> bool {
     term_within_nodes(term, 64, false)
 }
 
+fn project_closed_ty_inner(ty: &Term, depth: usize, interesting: &mut bool) -> Option<Term> {
+    if depth == 0 {
+        return None;
+    }
+    if is_small_closed_term(ty) {
+        if !matches!(
+            ty,
+            Term::UnitTy
+                | Term::BoolTy
+                | Term::IntTy(_)
+                | Term::StrTy
+                | Term::BytesTy
+                | Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_))
+        ) {
+            *interesting = true;
+        }
+        return Some(ty.clone());
+    }
+    match ty {
+        Term::Eq { .. } | Term::IsFlat(_) => {
+            *interesting = true;
+            Some(Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal))
+        }
+        Term::DataTy { name, args } if args.len() <= 64 => {
+            let projected = args
+                .iter()
+                .map(|a| project_closed_ty_inner(a, depth - 1, interesting).unwrap_or(Term::UnitTy))
+                .collect();
+            Some(Term::DataTy {
+                name: name.clone(),
+                args: projected,
+            })
+        }
+        Term::Sigma {
+            fst_mult,
+            fst_ty,
+            snd_ty,
+        } => {
+            let pf =
+                project_closed_ty_inner(fst_ty, depth - 1, interesting).unwrap_or(Term::UnitTy);
+            let ps =
+                project_closed_ty_inner(snd_ty, depth - 1, interesting).unwrap_or(Term::UnitTy);
+            Some(Term::sigma(*fst_mult, pf, ps))
+        }
+        Term::ArrayTy { len, elem_ty } => {
+            let pe = project_closed_ty_inner(elem_ty, depth - 1, interesting)?;
+            let pl = if is_small_closed_term(len) {
+                (**len).clone()
+            } else {
+                Term::u64_val(0)
+            };
+            Some(Term::array_ty(pl, pe))
+        }
+        Term::BorrowTy(inner) => {
+            let pi = project_closed_ty_inner(inner, depth - 1, interesting)?;
+            Some(Term::borrow_ty(pi))
+        }
+        Term::LazyTy(inner) => {
+            let pi = project_closed_ty_inner(inner, depth - 1, interesting)?;
+            Some(Term::lazy_ty(pi))
+        }
+        _ => None,
+    }
+}
+
 fn project_small_closed_ty_hint(ty: &Term) -> Option<Arc<Term>> {
     if is_ground_non_dep_ty(ty) {
         return None;
@@ -115,54 +180,12 @@ fn project_small_closed_ty_hint(ty: &Term) -> Option<Arc<Term>> {
     if is_small_closed_term(ty) {
         return Some(Arc::new(ty.clone()));
     }
-    // For dependent `DataTy`s (including canonical records `{...}` or `BorrowTy`/`LazyTy` wrapping one)
-    // that mix closed `Prop`/proof params with open sibling params (e.g. `{ P : Prop, pf : Eq U64 ~n ~n }`),
-    // project a strictly closed hint retaining closed params & `Prop` params (`R14-S3-03`).
-    match ty {
-        Term::DataTy { name, args } if args.len() <= 64 => {
-            let mut projected = Vec::with_capacity(args.len());
-            let mut has_interesting = false;
-            for fty in args {
-                let pty = if is_small_closed_term(fty) {
-                    if !matches!(
-                        fty,
-                        Term::UnitTy
-                            | Term::BoolTy
-                            | Term::IntTy(_)
-                            | Term::StrTy
-                            | Term::BytesTy
-                            | Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_))
-                    ) {
-                        has_interesting = true;
-                    }
-                    fty.clone()
-                } else if matches!(fty, Term::Eq { .. } | Term::IsFlat(_)) {
-                    has_interesting = true;
-                    Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal)
-                } else {
-                    Term::UnitTy
-                };
-                projected.push(pty);
-            }
-            if !has_interesting {
-                return None;
-            }
-            let dt = Term::DataTy {
-                name: name.clone(),
-                args: projected,
-            };
-            is_small_closed_term(&dt).then(|| Arc::new(dt))
-        }
-        Term::BorrowTy(inner) => {
-            let p = project_small_closed_ty_hint(inner)?;
-            Some(Arc::new(Term::borrow_ty((*p).clone())))
-        }
-        Term::LazyTy(inner) => {
-            let p = project_small_closed_ty_hint(inner)?;
-            Some(Arc::new(Term::lazy_ty((*p).clone())))
-        }
-        _ => None,
-    }
+    // Recursively project nested dependent `DataTy`/`Sigma`/`ArrayTy`/`BorrowTy`/`LazyTy`
+    // terms into strictly closed `<= 64`-node hints preserving closed & `Prop` structure
+    // (`R14-S3-03`, `R15-S3-04`).
+    let mut interesting = false;
+    let res = project_closed_ty_inner(ty, 8, &mut interesting)?;
+    (interesting && is_small_closed_term(&res)).then(|| Arc::new(res))
 }
 
 use glam_kernel::{
@@ -1651,6 +1674,12 @@ impl ObjectEvaluator {
         if let Term::Var(idx) = h {
             return is_prop_var_in_scope(*idx, &scope.prop_vars, env);
         }
+        if let Term::Global(GlobalKey::Builtin(b)) = h {
+            return builtin_spec(*b).is_some()
+                && self
+                    .infer_erasure_type_hint(app_term, env, scope, 6)
+                    .is_some_and(|ty| self.is_prop_sort_result(ty.as_ref(), 8));
+        }
         let head_ty: UnfoldTerm<'_> = if let Term::Global(name) = h
             && let Some(contract) = self.lookup_slot_contract(name)
         {
@@ -1983,13 +2012,25 @@ impl ObjectEvaluator {
             .collect()
     }
 
-    /// Bounded, step-metered evaluator for known `env`/`scope` values, ground literals, `Proj`,
-    /// and `PrimOp` conditions inside dependent type `If`/`Match`/`LetPair` (`R14-S3-04`, `R14-S3-05`).
+    /// Bounded, step-metered evaluator for known `env`/`scope` values, ground literals, `If`,
+    /// multi-arm `Match`, and `PrimOp` conditions inside dependent types (`R14-S3-04`, `R14-S3-05`, `R15-S3-05`).
     fn eval_env_val(
         &self,
         term: &Term,
         env: &[EnvSlot],
         scope: &ErasureScope<'_>,
+        depth: usize,
+    ) -> Option<Value> {
+        let mut extra = Vec::new();
+        self.eval_env_val_inner(term, env, scope, &mut extra, depth)
+    }
+
+    fn eval_env_val_inner(
+        &self,
+        term: &Term,
+        env: &[EnvSlot],
+        scope: &ErasureScope<'_>,
+        extra: &mut Vec<Value>,
         depth: usize,
     ) -> Option<Value> {
         const MAX_FOLD_BYTES: usize = 1_048_576;
@@ -1998,19 +2039,24 @@ impl ObjectEvaluator {
         }
         match term {
             Term::Var(idx) => {
-                if *idx < scope.len() {
-                    scope.vals[scope.len() - 1 - *idx].clone()
+                if *idx < extra.len() {
+                    Some(extra[extra.len() - 1 - *idx].clone())
                 } else {
-                    let pos = db_pos(env.len(), *idx - scope.len()).ok()?;
-                    match &env[pos] {
-                        EnvSlot::Val { val, linear, .. } => {
-                            if *linear && matches!(val, Value::Erased) {
-                                None
-                            } else {
-                                Some(val.clone())
+                    let idx2 = *idx - extra.len();
+                    if idx2 < scope.len() {
+                        scope.vals[scope.len() - 1 - idx2].clone()
+                    } else {
+                        let pos = db_pos(env.len(), idx2 - scope.len()).ok()?;
+                        match &env[pos] {
+                            EnvSlot::Val { val, linear, .. } => {
+                                if *linear && matches!(val, Value::Erased) {
+                                    None
+                                } else {
+                                    Some(val.clone())
+                                }
                             }
+                            _ => None,
                         }
-                        _ => None,
                     }
                 }
             }
@@ -2029,13 +2075,26 @@ impl ObjectEvaluator {
                 }
                 Some(Value::Bytes(Arc::new(b.clone())))
             }
+            Term::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let cv = self.eval_env_val_inner(cond, env, scope, extra, depth - 1)?;
+                match cv {
+                    Value::Bool(true) => {
+                        self.eval_env_val_inner(then_br, env, scope, extra, depth - 1)
+                    }
+                    Value::Bool(false) => {
+                        self.eval_env_val_inner(else_br, env, scope, extra, depth - 1)
+                    }
+                    _ => None,
+                }
+            }
             Term::Match {
                 scrutinee, arms, ..
-            } if arms.len() == 1
-                && let Term::Var(v) = arms[0].body
-                && v < arms[0].field_count =>
-            {
-                let inner = self.eval_env_val(scrutinee, env, scope, depth - 1)?;
+            } => {
+                let inner = self.eval_env_val_inner(scrutinee, env, scope, extra, depth - 1)?;
                 if matches!(inner, Value::Erased) {
                     return Some(inner);
                 }
@@ -2047,10 +2106,22 @@ impl ObjectEvaluator {
                 else {
                     return None;
                 };
-                if ctor_idx != arms[0].ctor_idx || fields.len() != arms[0].field_count {
+                let arm = arms
+                    .iter()
+                    .find(|a| a.ctor_idx == ctor_idx && a.field_count == fields.len())?;
+                if let Term::Var(v) = arm.body
+                    && v < arm.field_count
+                {
+                    return fields.get(arm.field_count - 1 - v).cloned();
+                }
+                if fields.len() > 64 {
                     return None;
                 }
-                fields.get(arms[0].field_count - 1 - v).cloned()
+                let saved = extra.len();
+                extra.extend(fields.iter().cloned());
+                let res = self.eval_env_val_inner(&arm.body, env, scope, extra, depth - 1);
+                extra.truncate(saved);
+                res
             }
             Term::PrimOp { op, args } => {
                 // Skip erased proof arg[2] on `IntExact` (`H3/BUG-E3`).
@@ -2062,7 +2133,7 @@ impl ObjectEvaluator {
                 let mut vals = Vec::with_capacity(eval_len);
                 let mut arg_bytes = 0usize;
                 for a in &args[..eval_len] {
-                    let v = self.eval_env_val(a, env, scope, depth - 1)?;
+                    let v = self.eval_env_val_inner(a, env, scope, extra, depth - 1)?;
                     match &v {
                         Value::Str(s) => arg_bytes = arg_bytes.saturating_add(s.len()),
                         Value::Bytes(b) => arg_bytes = arg_bytes.saturating_add(b.len()),
@@ -2409,9 +2480,9 @@ impl ObjectEvaluator {
                     }
                 }
             }
-            Term::Global(GlobalKey::Builtin(b)) if is_erased_proof_builtin(*b) => {
-                Some(UnfoldTerm::Owned(Term::prop()))
-            }
+            Term::Global(GlobalKey::Builtin(b)) if is_erased_proof_builtin(*b) => Some(
+                UnfoldTerm::Owned(Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal)),
+            ),
             Term::Global(name) => self.lookup_slot_contract(name).map(UnfoldTerm::Borrowed),
             Term::UnitVal => Some(UnfoldTerm::Owned(Term::UnitTy)),
             Term::BoolVal(_) => Some(UnfoldTerm::Owned(Term::BoolTy)),
@@ -2694,7 +2765,14 @@ impl ObjectEvaluator {
                         (BuiltinId::ArrayU32ToBytesLe, [_, _]) => {
                             return Some(UnfoldTerm::Owned(Term::BytesTy));
                         }
-                        (BuiltinId::EqSubst, [_, _, _, _, _, v]) => {
+                        (BuiltinId::EqSubst, [_, motive, _, y, _, v]) => {
+                            let wm = self.unfold_type_head(motive, 8);
+                            if let Term::Lam { body, .. } = wm.as_ref()
+                                && let Some(inst) = self.subst_top_bounded_eval(body, y, 0)
+                                && (!small_only || is_small_term(&inst))
+                            {
+                                return Some(UnfoldTerm::Owned(inst));
+                            }
                             return self.infer_erasure_type_hint_ref(
                                 v,
                                 env,
@@ -2704,7 +2782,11 @@ impl ObjectEvaluator {
                             );
                         }
                         (b, _) if is_erased_proof_builtin(b) => {
-                            return Some(UnfoldTerm::Owned(Term::prop()));
+                            return Some(UnfoldTerm::Owned(Term::eq(
+                                Term::UnitTy,
+                                Term::UnitVal,
+                                Term::UnitVal,
+                            )));
                         }
                         _ => {}
                     }
@@ -2904,7 +2986,18 @@ impl ObjectEvaluator {
                         head = fun.as_ref();
                     }
                     args.reverse();
-                    if let Term::Global(name) = head
+                    if let Term::Global(GlobalKey::Builtin(b)) = head {
+                        if is_erased_proof_builtin(*b) {
+                            true
+                        } else if builtin_spec(*b).is_some() {
+                            self.infer_erasure_type_hint(inner, env, scope, 6)
+                                .is_some_and(|ty| {
+                                    self.is_prop_type_in_scope(ty.as_ref(), 8, scope, env)
+                                })
+                        } else {
+                            false
+                        }
+                    } else if let Term::Global(name) = head
                         && let Some(c) = self.lookup_slot_contract(name)
                     {
                         self.app_ret_type_is_erased_ex(
@@ -3880,7 +3973,9 @@ impl ObjectEvaluator {
                             args: Vec::new(),
                         });
                     }
-                    return Ok(EnvSlot::erased_full(false, true));
+                    // Remaining builtins (`Dir`, `Blob`, `Cursor`, `Obligation`) are runtime type
+                    // constructors (NOT erased `Prop`/type-of-erased-values, `R15-S3-01`)!
+                    return Ok(EnvSlot::erased_full(false, false));
                 }
                 let erased = self.is_erased_proof_term(term, env, 8);
                 self.check_step_budget()?;
@@ -4301,6 +4396,7 @@ impl ObjectEvaluator {
                     let eff = if param_erased {
                         Usage::Zero
                     } else if *mult == Usage::One
+                        && (!may_be_dep || inst_param_ty.is_some())
                         && self.check_linear_single_use(param_ty, body, 0, rem_lams)?
                     {
                         Usage::One

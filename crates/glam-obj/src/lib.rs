@@ -8225,11 +8225,13 @@ mod tests {
                             ObjTerm::UsingLam {
                                 trait_ref: empty_schema.clone(),
                                 body: Box::new(ObjTerm::proj(ObjTerm::Var(0), "secret")),
+                                guard_id: None,
                             },
                             ObjTerm::Bundle {
                                 trait_ref: empty_schema.clone(),
                                 inst_ref: empty_schema,
                                 guard_id: None,
+                                trait_guard_id: None,
                             },
                         ),
                         vec![],
@@ -8242,11 +8244,13 @@ mod tests {
                 ObjTerm::UsingLam {
                     trait_ref: SchemaRef::RootAnchored(SlotPath::single("T")),
                     body: Box::new(ObjTerm::u64_val(0)),
+                    guard_id: None,
                 },
                 ObjTerm::Bundle {
                     trait_ref: bad_seg_schema.clone(),
                     inst_ref: SchemaRef::single("I"),
                     guard_id: None,
+                    trait_guard_id: None,
                 },
                 ObjTerm::MatchData {
                     data: bad_seg_schema.clone(),
@@ -9049,6 +9053,7 @@ mod tests {
             let fwd = ObjTerm::BundleVar {
                 trait_ref: SchemaRef::single("T"),
                 var_idx: 0,
+                guard_id: None,
             };
             let single_call = ObjTerm::app(ObjTerm::u64_val(0), fwd);
             let fields: Vec<(String, ObjTerm)> = (0..1_000usize)
@@ -9061,11 +9066,13 @@ mod tests {
                     contract: ObjTerm::UsingPi {
                         trait_ref: SchemaRef::single("T"),
                         body_ty: Box::new(ObjTerm::u64_ty()),
+                        guard_id: None,
                     },
                     body: SlotBody::term(
                         ObjTerm::UsingLam {
                             trait_ref: SchemaRef::single("T"),
                             body: Box::new(body),
+                            guard_id: None,
                         },
                         vec![],
                     ),
@@ -9186,6 +9193,7 @@ mod tests {
                             trait_ref: SchemaRef::single("T"),
                             inst_ref: SchemaRef::single("I"),
                             guard_id: Some("forged".into()),
+                            trait_guard_id: Some("forged_trait".into()),
                         },
                         vec![],
                     ),
@@ -9197,7 +9205,11 @@ mod tests {
                 &dec_b.clauses[0].kind,
                 ClauseKind::Introduce {
                     body: SlotBody::Term {
-                        term: ObjTerm::Bundle { guard_id: None, .. },
+                        term: ObjTerm::Bundle {
+                            guard_id: None,
+                            trait_guard_id: None,
+                            ..
+                        },
                         ..
                     },
                     ..
@@ -9656,10 +9668,12 @@ mod tests {
                 nested = ObjTerm::UsingLam {
                     trait_ref: SchemaRef::single("T"),
                     body: Box::new(nested),
+                    guard_id: None,
                 };
                 ct = ObjTerm::UsingPi {
                     trait_ref: SchemaRef::single("T"),
                     body_ty: Box::new(ct),
+                    guard_id: None,
                 };
             }
             let sh2 = store2.insert(
@@ -10297,5 +10311,379 @@ mod tests {
                 .get(&GlobalKey::Builtin(BuiltinId::ParPair))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn audit_r15_s2_abelian_guards_cache_path_pass1_stage2_printer() {
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let doc = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            })
+        };
+
+        // ------------------------------------------------------------------
+        // R15-S2-01 (HIGH): Weighted Abelian proof synthesis budget MUST cap
+        // proof volume for large-atom permutations (no OOM / CPU blowup)!
+        // ------------------------------------------------------------------
+        {
+            use glam_kernel::{Env, IntKind, PrimOp, Term, Usage};
+            let mut env = Env::new();
+            let u64_ty = Term::u64_ty();
+            // Build 24 distinct ~120-node opaque-ish integer atoms `a_0..a_23`
+            // (using `IntMulWrap` chains so they remain opaque to the additive Abelian prover).
+            let mut atoms = Vec::new();
+            for i in 0..24u64 {
+                let mut t = Term::Var(0);
+                for j in 0..40u64 {
+                    t = Term::prim(
+                        PrimOp::IntMulWrap(IntKind::U64),
+                        vec![t, Term::IntVal(IntKind::U64, (i + 1) * 100 + j + 1)],
+                    );
+                }
+                atoms.push(t);
+            }
+            let sum_of = |xs: &[Term]| -> Term {
+                xs.iter()
+                    .cloned()
+                    .reduce(|acc, x| Term::prim(PrimOp::IntAddWrap(IntKind::U64), vec![acc, x]))
+                    .unwrap()
+            };
+            let lhs = sum_of(&atoms);
+            let mut rev = atoms.clone();
+            rev.reverse();
+            let rhs = sum_of(&rev);
+            let locals = vec![(Usage::Many, u64_ty)];
+            let t0 = std::time::Instant::now();
+            let mut budget = 16_384usize;
+            let pf = crate::abelian::prove_int_abelian_eq_budgeted(
+                &env,
+                &locals,
+                IntKind::U64,
+                &lhs,
+                &rhs,
+                &mut budget,
+            );
+            assert!(
+                pf.is_none(),
+                "R15-S2-01: huge-atom 24-element reversed permutation must hit weighted budget"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 1_000,
+                "R15-S2-01: weighted budget rejection took too long: {:?}",
+                t0.elapsed()
+            );
+            // Also ensure a tiny caller budget rejects even a small swap cleanly.
+            let small_lhs = Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::Var(0), Term::IntVal(IntKind::U64, 1)],
+            );
+            let small_rhs = Term::prim(
+                PrimOp::IntAddWrap(IntKind::U64),
+                vec![Term::IntVal(IntKind::U64, 1), Term::Var(0)],
+            );
+            let mut tiny_budget = 2usize;
+            assert!(
+                crate::abelian::try_prove_eq_budgeted(
+                    &env,
+                    &locals,
+                    &Term::u64_ty(),
+                    &small_lhs,
+                    &small_rhs,
+                    &mut tiny_budget,
+                )
+                .is_none(),
+                "R15-S2-01: caller budget must cap try_prove_eq_budgeted"
+            );
+            let _ = &mut env;
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S2-02 (HIGH): `EdgeMap` firewalls MUST protect trait members on
+        // `UsingPi`, `UsingLam`, `BundleVar`, and `Bundle.trait_ref` (1-hop & 2-hop LateBound)!
+        // ------------------------------------------------------------------
+        {
+            let host = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract T.pub : :U64)
+                  (:abstract T.secret : :U64)
+                  (:introduce I.pub : :U64 = 1)
+                  (:introduce I.secret : :U64 = 99)
+                  (:introduce sink : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) $t.pub)))"#,
+            );
+            let bad_using = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce leak : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) $t.pub)))"#,
+            );
+            let bad_fwd = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce fwd : (:pi ((:using $t : T)) :U64) =
+                    (:lam ((:using $t : T)) (sink (:bundle T $t)))))"#,
+            );
+            let bad_bundle = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce call : :U64 = (sink (:bundle T I))))"#,
+            );
+            let forbid_secret = PathMap::identity().forbid_prefix(["T", "secret"]);
+            for (label, child_spec) in [
+                ("UsingPi/UsingLam", bad_using.clone()),
+                ("BundleVar", bad_fwd),
+                ("Bundle.trait_ref", bad_bundle),
+            ] {
+                let root = store.insert(
+                    SpecNode::new()
+                        .with_parent(ParentEdge::static_parent(host.clone()))
+                        .with_parent(ParentEdge::mapped(
+                            child_spec,
+                            EdgeMap::Unified(forbid_secret.clone()),
+                        )),
+                );
+                let res = resolve_object(&mut store, root);
+                assert!(
+                    matches!(res, Err(ObjError::ForbiddenPath { .. })),
+                    "R15-S2-02 ({label}): forbidding T.secret via EdgeMap must reject trait access (got {res:?})"
+                );
+            }
+            // Verify split/remap of trait member `T.secret -> Alt.secret` is also rejected!
+            let redirect_secret =
+                PathMap::identity().with_prefix_rule(["T", "secret"], Some(["Alt", "secret"]));
+            let root_redir = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::static_parent(host))
+                    .with_parent(ParentEdge::mapped(
+                        bad_using,
+                        EdgeMap::Unified(redirect_secret),
+                    )),
+            );
+            let res_redir = resolve_object(&mut store, root_redir);
+            assert!(
+                matches!(res_redir, Err(ObjError::ForbiddenPath { .. })),
+                "R15-S2-02: redirecting T.secret away from T must reject UsingPi/UsingLam (got {res_redir:?})"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S2-03 (HIGH): `cache.rs` MUST register proof builtins BEFORE
+        // `verify_match_opacity`, on transparent `Prior`, and on `StructDecl` fields!
+        // ------------------------------------------------------------------
+        {
+            let sh_s203 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data :opaque Box ((~n : :U64)) (Mk ($ :U64)))
+                  (:struct S (p : (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1))))
+                  (:introduce Box.unbox : (:pi ((~a : :U64) (~b : :U64) ($x : (Box (:u64.add.wrap ~a ~b)))) :U64) =
+                    (:lam ((~a : :U64) (~b : :U64) ($x : (Box (:u64.add.wrap ~a ~b))))
+                      (:match
+                        (:eq-subst :U64 (:lam ((~k : :U64)) (Box ~k))
+                          (:u64.add.wrap ~a ~b) (:u64.add.wrap ~b ~a)
+                          (:u64.add.comm ~a ~b) $x)
+                        Box
+                        :U64
+                        (:arm Mk ($v) $v))))
+                  (:introduce base_pf : (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1)) =
+                    (:u64.add.comm 1 2)))"#,
+            );
+            // First check populates cache; second check hits `verify_match_opacity` cache-hit path!
+            check_object(
+                &mut store,
+                &mut cache,
+                &builtin_runtime_env(),
+                sh_s203.clone(),
+            )
+            .expect(
+                "R15-S2-03a: cold check with opaque Match over EqSubst + StructDecl proof builtin",
+            );
+            check_object(
+                &mut store,
+                &mut cache,
+                &builtin_runtime_env(),
+                sh_s203.clone(),
+            )
+            .expect("R15-S2-03b: warm cache-hit opacity check with EqSubst scrutinee");
+
+            // Cooperative override unfolding `_base_pf` (`ReadDep::PriorImpl`) where layer 0 uses `:u64.add.comm`!
+            let sh_ov = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{sh_s203})
+                      (:override base_pf : (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1)) =
+                        (:let ($eq : (:Eq (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1)) (:unfold _base_pf) (:u64.add.comm 1 2)))
+                          (:refl (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1)) (:unfold _base_pf))
+                          (:unfold _base_pf))))"#
+                ),
+            );
+            check_object(&mut store, &mut cache, &builtin_runtime_env(), sh_ov)
+                .expect("R15-S2-03c: cooperative PriorImpl unfolding layer using proof builtins");
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S2-04 (MEDIUM): `is_valid_slot_segment` MUST reject `{`, `}`, `,`
+        // so user slots cannot collide with canonical synthetic record inductives!
+        // ------------------------------------------------------------------
+        {
+            assert!(!crate::path::is_valid_slot_segment("{}"));
+            assert!(!crate::path::is_valid_slot_segment("{a,b}"));
+            assert!(!crate::path::is_valid_slot_segment("a,b"));
+            assert!(!crate::path::is_valid_slot_segment("foo{bar}"));
+            let bad_node = SpecNode::new().with_clause(SlotClause::new(
+                SlotPath::single("{}"),
+                ClauseKind::Introduce {
+                    contract: ObjTerm::u64_ty(),
+                    body: SlotBody::term(ObjTerm::u64_val(0), vec![]),
+                },
+            ));
+            let env_bytes = pack_spec_envelope(&bad_node, glam_hash::HashAlg::Blake3_256);
+            assert!(
+                unpack_spec_envelope(&env_bytes).is_err(),
+                "R15-S2-04: canonical wire decoder must reject `{{}}` slot segment"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S2-05 (MEDIUM): `try_coerce_via_eq_subst` picks `EqSubstProp` for
+        // `Prop` types and `try_prove_eq` handles `>= 2` rewrites at `Val(u >= 1)`!
+        // ------------------------------------------------------------------
+        {
+            let sh_s205 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:introduce id_pf : (:pi ((~k : :U64) ($q : (:Eq :U64 0 ~k))) (:Eq :U64 0 ~k)) =
+                    (:lam ((~k : :U64) ($q : (:Eq :U64 0 ~k))) $q))
+                  (:introduce prop_coerce : (:pi ((~a : :U64) (~b : :U64) ($p : (:Eq :U64 0 (:u64.add.wrap ~a ~b))))
+                    (:Eq :U64 0 (:u64.add.wrap ~b ~a))) =
+                    (:lam ((~a : :U64) (~b : :U64) ($p : (:Eq :U64 0 (:u64.add.wrap ~a ~b))))
+                      (:auto id_pf $p)))
+                  (:introduce multi_rw_type0 : (:pi ((~a : :U64) (~b : :U64) (~c : :U64) (~d : :U64))
+                    (:Eq (:Type 0)
+                      (:sigma ($x : (:Array (:u64.add.wrap ~a ~b) :U64)) (:Array (:u64.add.wrap ~c ~d) :U64))
+                      (:sigma ($x : (:Array (:u64.add.wrap ~b ~a) :U64)) (:Array (:u64.add.wrap ~d ~c) :U64)))) =
+                    (:lam ((~a : :U64) (~b : :U64) (~c : :U64) (~d : :U64)) :_)))"#,
+            );
+            check_object(&mut store, &mut cache, &builtin_runtime_env(), sh_s205).expect(
+                "R15-S2-05: Prop coercion via EqSubstProp & 2-rewrite Type0 Eq proof must check",
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S2-06 (MEDIUM): Unified Pass 1 Kahn topological order resolves
+        // cross-category `Abstract -> TermContract/Alias` & `TermContract -> later TermContract/Alias`!
+        // ------------------------------------------------------------------
+        {
+            let sh_s206 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract a_abs : (:Eq :U64 (:proj z_rec x) (:proj z_rec x)))
+                  (:introduce b_term : (:Eq :U64 (:proj (:unfold z_rec) x) 42) =
+                    (:let ($r : z_alias) z_rec (:refl :U64 42)))
+                  (:alias z_alias = (:Record (x :U64)))
+                  (:introduce z_rec : z_alias = (:record (x 42))))"#,
+            );
+            check_object(&mut store, &mut cache, &builtin_runtime_env(), sh_s206)
+                .expect("R15-S2-06: cross-category reverse-alphabetical Abstract/TermContract/Alias deps must resolve");
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S2-07 (MEDIUM): Stage 2 converges beyond 3 rounds on a 5-deep
+        // substructural schema chain (`D5 -> D4 -> D3 -> D2 -> D1 -> U0 :unique`)!
+        // ------------------------------------------------------------------
+        {
+            let sh_s207 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data :unique U0 () (Mk))
+                  (:data :linear D1 () (Mk (! ^U0)))
+                  (:data :linear D2 () (Mk (! ^D1)))
+                  (:data :linear D3 () (Mk (! ^D2)))
+                  (:data :linear D4 () (Mk (! ^D3)))
+                  (:data :linear D5 () (Mk (! ^D4)))
+                  (:struct :linear S1 (x : ^U0))
+                  (:struct :linear S2 (x : ^S1))
+                  (:struct :linear S3 (x : ^S2))
+                  (:struct :linear S4 (x : ^S3))
+                  (:struct :linear S5 (x : ^S4))
+                  (:introduce use_d5 : (:pi ((!x : D5)) D5) = (:lam ((!x : D5)) !x))
+                  (:introduce use_s5 : (:pi ((!x : S5)) S5) = (:lam ((!x : S5)) !x)))"#,
+            );
+            let rep = check_object(
+                &mut store,
+                &mut cache,
+                &builtin_runtime_env(),
+                sh_s207.clone(),
+            )
+            .expect("R15-S2-07a: 5-deep linear/unique schema chain must converge cleanly");
+            // Verify D5 and S5 both converged to LINEAR_UNIQUE (cannot be duplicated or captured in :try-alt).
+            let sh_dup = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{sh_s207})
+                      (:introduce bad_dup : (:pi (($x : S5)) :U64) = (:lam (($x : S5)) 0)))"#
+                ),
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &builtin_runtime_env(), sh_dup).is_err(),
+                "R15-S2-07b: S5 must have converged to LINEAR_UNIQUE and forbid Many binding"
+            );
+            let _ = rep;
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S2-08 (MEDIUM): `print_resolved_object` inserts proof builtins AND
+        // binds per-layer `@prior` accurately across multi-layer cooperative slots!
+        // ------------------------------------------------------------------
+        {
+            let layer0 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Box () (Mk ($ :U64)))
+                  (:introduce step : Box = (:ctor Box.Mk 1))
+                  (:introduce pf_match : :U64 =
+                    (:match
+                      (:eq-subst :U64 (:lam ((~n : :U64)) Box)
+                        (:u64.add.wrap 1 2) (:u64.add.wrap 2 1)
+                        (:u64.add.comm 1 2) (:ctor Box.Mk 7))
+                      Box
+                      :U64
+                      (:arm Mk ($v) $v))))"#,
+            );
+            let layer1 = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{layer0})
+                      (:override step : Box =
+                        (:match (:unfold _step) Box Box
+                          (:arm Mk ($v) (:ctor Box.Mk (:u64.add.wrap $v 10))))))"#
+                ),
+            );
+            let layer2 = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{layer1})
+                      (:override step : Box =
+                        (:match (:unfold _step) Box Box
+                          (:arm Mk ($v) (:ctor Box.Mk (:u64.add.wrap $v 100))))))"#
+                ),
+            );
+            let rep = check_object(&mut store, &mut cache, &builtin_runtime_env(), layer2)
+                .expect("R15-S2-08a: 3-layer cooperative PriorImpl + EqSubst match checks");
+            let printed = print_resolved_object(&rep.resolved);
+            let reparsed_src = format!("(:tx\n{printed}\n)");
+            let sh_rt = insert_tx(&mut store, &reparsed_src);
+            check_object(&mut store, &mut cache, &builtin_runtime_env(), sh_rt)
+                .expect("R15-S2-08b: printed S-expr with EqSubst + 3-layer PriorImpl must round-trip cleanly");
+        }
     }
 }

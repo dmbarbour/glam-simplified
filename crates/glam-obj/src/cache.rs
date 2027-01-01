@@ -159,6 +159,7 @@ fn check_resolved(
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
                 crate::infer::register_used_synthetic_records(&mut schema_env, contract);
+                crate::abelian::insert_used_proof_builtins(&mut schema_env, contract);
                 // Always override shadowed `base_env` decls with this object's slot (`R3-S2-01`).
                 schema_env.insert_opaque(GlobalKey::slot(path.env_symbol()), contract.clone());
             }
@@ -166,9 +167,12 @@ fn check_resolved(
                 contract, layers, ..
             } => {
                 crate::infer::register_used_synthetic_records(&mut schema_env, contract);
+                crate::abelian::insert_used_proof_builtins(&mut schema_env, contract);
                 for l in layers {
                     crate::infer::register_used_synthetic_records(&mut schema_env, &l.contract);
                     crate::infer::register_used_synthetic_records(&mut schema_env, &l.term);
+                    crate::abelian::insert_used_proof_builtins(&mut schema_env, &l.contract);
+                    crate::abelian::insert_used_proof_builtins(&mut schema_env, &l.term);
                 }
                 let name = path.env_symbol();
                 if crate::infer::is_type_alias_contract(contract) {
@@ -184,16 +188,19 @@ fn check_resolved(
             ResolvedSlot::DataDecl { params, ctors, .. } => {
                 for (_, pty) in params {
                     crate::infer::register_used_synthetic_records(&mut schema_env, pty);
+                    crate::abelian::insert_used_proof_builtins(&mut schema_env, pty);
                 }
                 for c in ctors {
                     for (_, fty) in &c.fields {
                         crate::infer::register_used_synthetic_records(&mut schema_env, fty);
+                        crate::abelian::insert_used_proof_builtins(&mut schema_env, fty);
                     }
                 }
             }
             ResolvedSlot::StructDecl { fields, .. } => {
                 for (_, fty) in fields {
                     crate::infer::register_used_synthetic_records(&mut schema_env, fty);
+                    crate::abelian::insert_used_proof_builtins(&mut schema_env, fty);
                 }
             }
         }
@@ -556,6 +563,10 @@ fn check_resolved(
                                                 | ResolvedSlot::Term { contract: ct, .. },
                                             ) = obj.slots.get(dp)
                                         {
+                                            crate::abelian::insert_used_proof_builtins(
+                                                &mut local_env,
+                                                ct,
+                                            );
                                             local_env.insert_opaque(
                                                 GlobalKey::slot(dp.env_symbol()),
                                                 ct.clone(),
@@ -578,12 +589,15 @@ fn check_resolved(
                             }
                         }
                         let prev_term = elaborate_layers(path, &layers[..idx]);
+                        crate::abelian::insert_used_proof_builtins(&mut local_env, &prev.contract);
+                        crate::abelian::insert_used_proof_builtins(&mut local_env, &prev_term);
                         local_env.insert_transparent(
                             GlobalKey::Prior(path.env_symbol()),
                             prev.contract.clone(),
                             prev_term,
                         );
                     } else {
+                        crate::abelian::insert_used_proof_builtins(&mut local_env, &prev.contract);
                         local_env.insert_opaque(
                             GlobalKey::Prior(path.env_symbol()),
                             prev.contract.clone(),
@@ -630,6 +644,9 @@ fn check_resolved(
                     }
                 }
 
+                crate::abelian::insert_used_proof_builtins(&mut local_env, &layer.contract);
+                crate::abelian::insert_used_proof_builtins(&mut local_env, &layer.term);
+
                 if needs_opacity_check {
                     let impl_deps: BTreeSet<SlotPath> = layer
                         .deps
@@ -647,9 +664,6 @@ fn check_resolved(
                         continue;
                     }
                 }
-
-                crate::abelian::insert_used_proof_builtins(&mut local_env, &layer.contract);
-                crate::abelian::insert_used_proof_builtins(&mut local_env, &layer.term);
 
                 // For cooperative overrides on `:linear`/`:unique` slots, check `@prior.<path>`
                 // through a `Usage::One` `Let` binding so duplicating/dropping `@prior` fails
