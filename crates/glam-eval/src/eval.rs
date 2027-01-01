@@ -12,6 +12,7 @@
 //! - **Linear `1` in-place array updates**: `array_set` mutates unboxed `ArrayBuf` in `O(1)`.
 //! - **Lazy memoized object slots & first-order `Lazy A` handles** powering lazy Merkle `Dir`s.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +22,20 @@ use std::thread;
 /// Hard call-depth ceiling preventing uncatchable Rust stack overflow on cyclic slots or deep Rec
 /// even on default 2 MiB debug test stacks (`R2-S3-10`, matches `MAX_ELAB_DEPTH`/`MAX_CHECK_DEPTH`).
 const MAX_EVAL_DEPTH: usize = 128;
+
+#[inline]
+fn is_closed_simple_ty(t: &Term) -> bool {
+    match t {
+        Term::UnitTy
+        | Term::BoolTy
+        | Term::IntTy(_)
+        | Term::StrTy
+        | Term::BytesTy
+        | Term::Sort(_) => true,
+        Term::LazyTy(inner) | Term::BorrowTy(inner) => is_closed_simple_ty(inner),
+        _ => false,
+    }
+}
 
 #[inline]
 fn term_node_weight(cur: &Term) -> usize {
@@ -1513,6 +1528,21 @@ impl ObjectEvaluator {
             | Term::StrTy
             | Term::BytesTy
             | Term::DataTy { .. } => return false,
+            Term::Sigma { fst_ty, .. }
+                if matches!(
+                    fst_ty.as_ref(),
+                    Term::UnitTy
+                        | Term::BoolTy
+                        | Term::IntTy(_)
+                        | Term::StrTy
+                        | Term::BytesTy
+                        | Term::DataTy { .. }
+                        | Term::Sort(_)
+                        | Term::BorrowTy(_)
+                ) =>
+            {
+                return false;
+            }
             // Wrapper types (`Array`, `Lazy`) inherit `elem_ty`'s sort (`Prop` iff `elem_ty : Prop`,
             // `R9-S3-01`); `BorrowTy` ALWAYS has sort `Sort::Borrow(_)` in `glam-kernel`, NEVER
             // `Sort::Prop`, so `strict_prop == true` MUST return `false` (`R17-S3-02` B1)!
@@ -2058,6 +2088,36 @@ impl ObjectEvaluator {
     ) -> bool {
         if depth == 0 {
             return false;
+        }
+        // Zero-cost fast path avoiding `unfold_type_head` step charges on ground non-borrow types.
+        match ty {
+            Term::BorrowTy(_) | Term::Sort(Sort::Borrow(_)) => return true,
+            Term::UnitTy
+            | Term::BoolTy
+            | Term::IntTy(_)
+            | Term::StrTy
+            | Term::BytesTy
+            | Term::UnitVal
+            | Term::BoolVal(_)
+            | Term::IntVal(_, _)
+            | Term::StrVal(_)
+            | Term::BytesVal(_)
+            | Term::DataTy { .. }
+            | Term::ArrayTy { .. }
+            | Term::LazyTy(_)
+            | Term::Pi { .. }
+            | Term::Sigma { .. }
+            | Term::Eq { .. }
+            | Term::IsFlat(_)
+            | Term::Refl { .. }
+            | Term::FlatProof(_)
+            | Term::Ctor { .. }
+            | Term::Pair { .. }
+            | Term::Lam { .. }
+            | Term::Rec { .. }
+            | Term::PrimOp { .. }
+            | Term::Sort(Sort::Prop | Sort::Val(_, _) | Sort::Comp(_, _)) => return false,
+            _ => {}
         }
         let u = self.unfold_type_head(ty, 8);
         match u.as_ref() {
@@ -2746,9 +2806,16 @@ impl ObjectEvaluator {
                     let mut peel = 0usize;
                     while peel < 64 {
                         match target {
-                            Term::ArrayTy { elem_ty, .. }
-                            | Term::LazyTy(elem_ty)
-                            | Term::BorrowTy(elem_ty) => {
+                            Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) => {
+                                check_prop_only = true;
+                                target = elem_ty.as_ref();
+                                peel += 1;
+                            }
+                            Term::BorrowTy(elem_ty) => {
+                                // `BorrowTy` always has sort `Sort::Borrow(_)`, never `Sort::Prop`.
+                                if check_prop_only {
+                                    return false;
+                                }
                                 check_prop_only = true;
                                 target = elem_ty.as_ref();
                                 peel += 1;
@@ -3964,18 +4031,23 @@ impl ObjectEvaluator {
                 } else {
                     self.eval_inner(fst, env, depth + 1, task_live)?
                 };
-                let snd_ty_inst = match unfolded_sig.as_ref() {
-                    Term::Sigma { snd_ty, .. } => self.subst_top_bounded_eval(snd_ty, fst, 0),
+                let snd_ty_inst: Option<Cow<'_, Term>> = match unfolded_sig.as_ref() {
+                    Term::Sigma { snd_ty, .. } if is_closed_simple_ty(snd_ty) => {
+                        Some(Cow::Borrowed(snd_ty.as_ref()))
+                    }
+                    Term::Sigma { snd_ty, .. } => {
+                        self.subst_top_bounded_eval(snd_ty, fst, 0).map(Cow::Owned)
+                    }
                     _ => None,
                 };
                 let snd_erased = snd_ty_inst
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|st| self.is_erased_type_in_env(st, 16, env))
                     || self.is_erased_proof_term(snd, env, 8);
                 self.check_step_budget()?;
                 let v2 = if snd_erased {
                     let (pf, etv, btv) = self.eval_dynamic_type_flags(
-                        snd_ty_inst.as_ref(),
+                        snd_ty_inst.as_deref(),
                         snd,
                         env,
                         depth,
@@ -5111,19 +5183,30 @@ impl ObjectEvaluator {
                     self.check_step_budget()?;
                     let (is_pf, is_etv, is_btv) = if param_erased && *mult != Usage::Zero {
                         self.eval_dynamic_type_flags(Some(eff_param_ty), a, env, depth, task_live)?
-                    } else {
+                    } else if param_erased {
                         let pf = self.is_prop_family_binder(eff_param_ty, 8)
-                            || (param_erased && self.is_prop_family_term(a, env));
-                        let etv = pf || (param_erased && self.is_erased_type_in_env(a, 8, env));
-                        let btv = matches!(
-                            self.unfold_type_head(eff_param_ty, 8).as_ref(),
-                            Term::Sort(Sort::Borrow(_))
-                        ) || (param_erased && self.is_borrow_sort_type_in_env(a, env));
+                            || self.is_prop_family_term(a, env);
+                        let etv = pf || self.is_erased_type_in_env(a, 8, env);
+                        let btv = matches!(eff_param_ty, Term::Sort(Sort::Borrow(_)))
+                            || (!is_ground_non_dep_ty(eff_param_ty)
+                                && matches!(
+                                    self.unfold_type_head(eff_param_ty, 8).as_ref(),
+                                    Term::Sort(Sort::Borrow(_))
+                                ))
+                            || self.is_borrow_sort_type_in_env(a, env);
                         self.check_step_budget()?;
                         (pf, etv, btv)
+                    } else {
+                        let pf = self.is_prop_family_binder(eff_param_ty, 8);
+                        self.check_step_budget()?;
+                        (pf, pf, false)
                     };
                     let p_hint = self.local_ty_shared(param_ty);
-                    let th_opt = project_small_closed_ty_hint(eff_param_ty);
+                    let th_opt = if param_erased {
+                        project_small_closed_ty_hint(eff_param_ty)
+                    } else {
+                        None
+                    };
                     lam_scope.push_full(param_erased, p_hint, is_pf, is_etv, is_btv, None);
                     let eff = if param_erased {
                         Usage::Zero

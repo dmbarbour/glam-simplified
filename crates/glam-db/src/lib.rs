@@ -14,7 +14,7 @@ pub use backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s};
 pub use bundle::{
     BUNDLE_MAGIC, BUNDLE_VERSION, BundleRecordTag, CHECKER_VERSION, ExportSummary, ImportSummary,
     ProofImportMode, decode_and_import_bundle, encode_bundle, validate_ref_target,
-    validate_staged_spec_closure, verify_witness_envelope,
+    validate_staged_commit_refs, validate_staged_spec_closure, verify_witness_envelope,
 };
 pub use codec::{
     WitnessPayload, format_term_brief, pack_witness_envelope, unpack_commit_envelope,
@@ -6535,6 +6535,343 @@ mod tests {
                 ),
                 "R16-HC-07: oversized bundle record_count must be rejected, got {bogus_res:?}"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audit_r17_s5_bundle_dedup_witness_auth_reexport() {
+        use crate::bundle::{ProofImportMode, encode_bundle};
+        use crate::codec::{WitnessPayload, pack_commit_envelope, pack_witness_envelope};
+        use glam_hash::{ContentHash, Digest, HashAlg};
+        use glam_obj::sexpr::parse_tx_sexpr;
+        use glam_obj::{ParentEdge, SpecDelta};
+        use glam_verify::{Pred, VerificationCondition};
+
+        let home = temp_home("r17_s5_main");
+        let db = GlamDb::open(&home).unwrap();
+
+        // 1. R17-S5-01: Duplicate bundle envelopes must be deduplicated BEFORE verification &
+        //    staging, and proof certs persisted atomically!
+        let (base_commit_h, base_spec_h, valid_wit_h, valid_wit_env) = {
+            db.create_project("r17_s5", None).unwrap();
+            let ch = db
+                .commit_delta_on_ref(
+                    "r17_s5",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                        .unwrap()
+                        .delta,
+                    "test",
+                    "init",
+                )
+                .unwrap();
+            let c = db.get_commit(&ch).unwrap();
+            let vc = VerificationCondition::new("r17_triv", vec![Pred::True], Pred::True);
+            let wnode = WitnessPayload {
+                vc: vc.clone(),
+                claimed_goal: vc.goal_hash(),
+                backend: "builtin-bitblast".into(),
+                witness_trace: String::new(),
+            };
+            let wenv = pack_witness_envelope(&wnode, HashAlg::Blake3_256);
+            let wh = wenv.content_hash();
+            db.backend().put_envelope(&wenv).unwrap();
+            (ch, c.root_spec, wh, wenv)
+        };
+
+        {
+            let home_dup = temp_home("r17_s5_dup");
+            let db_dup = GlamDb::open(&home_dup).unwrap();
+            let spec_env = db.backend().get_envelope(&base_spec_h).unwrap().unwrap();
+            let commit_env = db.backend().get_envelope(&base_commit_h).unwrap().unwrap();
+            // Include the empty base parent spec too so `base_spec_h`'s closure is self-contained!
+            let closure = db
+                .collect_closure_topo_bounded(
+                    std::slice::from_ref(&base_commit_h),
+                    false,
+                    64,
+                    1 << 20,
+                )
+                .unwrap();
+            let mut dup_envs = closure.clone();
+            for _ in 0..100 {
+                dup_envs.push(spec_env.clone());
+                dup_envs.push(valid_wit_env.clone());
+                dup_envs.push(commit_env.clone());
+            }
+            let expected_unique = closure.len() + 1;
+            let bytes = encode_bundle(&dup_envs, &[]);
+            let sum = db_dup
+                .import_bundle(&bytes, None, &ProofImportMode::VerifyEager)
+                .expect("R17-S5-01: duplicate envelopes must import cleanly");
+            assert_eq!(
+                sum.envelopes_imported, expected_unique,
+                "R17-S5-01: duplicate records must deduplicate to {expected_unique} unique envelopes"
+            );
+            assert_eq!(
+                sum.proofs_verified_locally, 1,
+                "R17-S5-01: duplicate witness must only be verified once"
+            );
+            let _ = std::fs::remove_dir_all(&home_dup);
+        }
+
+        // 2. R17-S5-02a & L2: `land_draft` must reject Fast-Forward when `draft_commit.witnesses`
+        //    has an unverified/missing/non-Witness ref (or Trojan delta!), and strip unverified
+        //    witnesses on Tier-1!
+        {
+            let home_w = temp_home("r17_s5_wit");
+            let db_w = GlamDb::open(&home_w).unwrap();
+            db_w.create_project("proj", None).unwrap();
+            let base_c = db_w
+                .commit_delta_on_ref(
+                    "proj",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce x : :U64 = 10) (:introduce y : :U64 = 20))")
+                        .unwrap()
+                        .delta,
+                    "test",
+                    "base",
+                )
+                .unwrap();
+            db_w.upsert_ref(&RefEntry {
+                project: "proj".into(),
+                ref_name: "wip/good".into(),
+                kind: RefKind::Draft,
+                commit_hash: base_c.clone(),
+                base_commit: Some(base_c.clone()),
+                change_id: None,
+                updated_at: 1,
+            })
+            .unwrap();
+            let good_draft_c = db_w
+                .commit_delta_on_ref(
+                    "proj",
+                    "wip/good",
+                    parse_tx_sexpr("(:tx (:override x = 11))").unwrap().delta,
+                    "test",
+                    "edit x",
+                )
+                .unwrap();
+            let good_draft = db_w.get_commit(&good_draft_c).unwrap();
+            // Import `valid_wit_env` in Lazy mode (`UnverifiedCandidate`!).
+            let lazy_bundle = encode_bundle(std::slice::from_ref(&valid_wit_env), &[]);
+            db_w.import_bundle(&lazy_bundle, None, &ProofImportMode::Lazy)
+                .unwrap();
+            // Craft commit identical to `good_draft` but carrying the unverified witness!
+            let unver_c = db_w
+                .put_commit(&CommitNode {
+                    parents: vec![base_c.clone()],
+                    root_spec: good_draft.root_spec.clone(),
+                    delta: good_draft.delta.clone(),
+                    read_set: good_draft.read_set.clone(),
+                    write_set: good_draft.write_set.clone(),
+                    witnesses: vec![valid_wit_h.clone()],
+                    change_id: None,
+                    author: "attacker".into(),
+                    message: "unverified witness".into(),
+                    timestamp_s: 1,
+                })
+                .unwrap();
+            db_w.upsert_ref(&RefEntry {
+                project: "proj".into(),
+                ref_name: "wip/unver".into(),
+                kind: RefKind::Draft,
+                commit_hash: unver_c.clone(),
+                base_commit: Some(base_c.clone()),
+                change_id: None,
+                updated_at: 1,
+            })
+            .unwrap();
+            let ff_res = db_w.land_draft("proj", "wip/unver", "head", LandPolicy::AutoRebase);
+            assert!(
+                ff_res.is_err(),
+                "R17-S5-02a: Fast-Forward land_draft must reject commit with unverified witness, got {ff_res:?}"
+            );
+
+            // Also test L2: Fast-Forward land_draft must reject a Trojan delta that doesn't reproduce root_spec!
+            let trojan_delta = parse_tx_sexpr("(:tx (:override x = 999))").unwrap().delta;
+            let trojan_c = db_w
+                .put_commit(&CommitNode {
+                    parents: vec![base_c.clone()],
+                    root_spec: good_draft.root_spec.clone(),
+                    delta: Some(trojan_delta),
+                    read_set: good_draft.read_set.clone(),
+                    write_set: good_draft.write_set.clone(),
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "attacker".into(),
+                    message: "trojan ff".into(),
+                    timestamp_s: 2,
+                })
+                .unwrap();
+            db_w.upsert_ref(&RefEntry {
+                project: "proj".into(),
+                ref_name: "wip/trojan_ff".into(),
+                kind: RefKind::Draft,
+                commit_hash: trojan_c,
+                base_commit: Some(base_c.clone()),
+                change_id: None,
+                updated_at: 2,
+            })
+            .unwrap();
+            let trojan_ff =
+                db_w.land_draft("proj", "wip/trojan_ff", "head", LandPolicy::AutoRebase);
+            assert!(
+                trojan_ff.is_err(),
+                "R17-S5-L2: Fast-Forward land_draft must reject Trojan delta mismatch, got {trojan_ff:?}"
+            );
+
+            // Advance `head` on unrelated slot `y = 21` so `wip/unver` lands via Tier-1 commutation,
+            // and verify the unverified witness is STRIPPED from the newly landed commit!
+            db_w.commit_delta_on_ref(
+                "proj",
+                "head",
+                parse_tx_sexpr("(:tx (:override y = 21))").unwrap().delta,
+                "test",
+                "edit y",
+            )
+            .unwrap();
+            let t1_res = db_w
+                .land_draft("proj", "wip/unver", "head", LandPolicy::AutoRebase)
+                .expect("Tier-1 should commute cleanly after stripping unverified witness");
+            let LandOutcome::Tier1Commuted { new_commit, .. } = t1_res else {
+                panic!("expected Tier1Commuted, got {t1_res:?}");
+            };
+            let landed = db_w.get_commit(&new_commit).unwrap();
+            assert!(
+                landed.witnesses.is_empty(),
+                "R17-S5-02a: Tier-1 land_draft must strip unverified witnesses, got {:?}",
+                landed.witnesses
+            );
+            let _ = std::fs::remove_dir_all(&home_w);
+        }
+
+        // 3. R17-S5-02b: Bundle importer must reject commits whose `witnesses`/`parents` have
+        //    wrong NodeKind OR whose `delta` references missing/non-Spec static parents!
+        {
+            let home_b = temp_home("r17_s5_bad_refs");
+            let db_b = GlamDb::open(&home_b).unwrap();
+            let spec_closure = db
+                .collect_closure_topo_bounded(
+                    std::slice::from_ref(&base_spec_h),
+                    false,
+                    64,
+                    1 << 20,
+                )
+                .unwrap();
+            // (a) Commit whose `witnesses` points to a Spec envelope!
+            let bad_wit_commit = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: base_spec_h.clone(),
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![base_spec_h.clone()],
+                    change_id: None,
+                    author: "a".into(),
+                    message: "bad wit kind".into(),
+                    timestamp_s: 1,
+                },
+                HashAlg::Blake3_256,
+            );
+            let mut envs1 = spec_closure.clone();
+            envs1.push(bad_wit_commit);
+            let b1 = encode_bundle(&envs1, &[]);
+            assert!(
+                db_b.import_bundle(&b1, None, &ProofImportMode::VerifyEager)
+                    .is_err(),
+                "R17-S5-02b: commit referencing Spec as witness must be rejected"
+            );
+            // (b) Commit whose `parents` points to a Spec envelope!
+            let bad_par_commit = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![base_spec_h.clone()],
+                    root_spec: base_spec_h.clone(),
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "a".into(),
+                    message: "bad parent kind".into(),
+                    timestamp_s: 2,
+                },
+                HashAlg::Blake3_256,
+            );
+            let mut envs2 = spec_closure.clone();
+            envs2.push(bad_par_commit);
+            let b2 = encode_bundle(&envs2, &[]);
+            assert!(
+                db_b.import_bundle(&b2, None, &ProofImportMode::VerifyEager)
+                    .is_err(),
+                "R17-S5-02b: commit referencing Spec as parent must be rejected"
+            );
+            // (c) Commit whose `delta.add_parents` references a missing static SpecHash!
+            let missing_sh = glam_hash::SpecHash::from_content_hash(ContentHash::blake3(
+                Digest::from_bytes([0xAB; 32]),
+            ));
+            let bad_delta_commit = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: base_spec_h.clone(),
+                    delta: Some(SpecDelta {
+                        add_parents: vec![ParentEdge::static_parent(missing_sh)],
+                        ..SpecDelta::default()
+                    }),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "a".into(),
+                    message: "bad delta ref".into(),
+                    timestamp_s: 3,
+                },
+                HashAlg::Blake3_256,
+            );
+            let mut envs3 = spec_closure;
+            envs3.push(bad_delta_commit);
+            let b3 = encode_bundle(&envs3, &[]);
+            assert!(
+                db_b.import_bundle(&b3, None, &ProofImportMode::VerifyEager)
+                    .is_err(),
+                "R17-S5-02b: commit whose delta references missing static parent must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&home_b);
+        }
+
+        // 4. R17-S5-02c: Witness-stripped commit (`include_witnesses: false`) must re-export
+        //    cleanly with `include_witnesses: false` without failing `UnknownCasNode`!
+        {
+            let home_re = temp_home("r17_s5_reexport");
+            let db_re = GlamDb::open(&home_re).unwrap();
+            let c_with_wit = db
+                .put_commit(&CommitNode {
+                    parents: vec![base_commit_h.clone()],
+                    root_spec: base_spec_h.clone(),
+                    delta: Some(SpecDelta::default()),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![valid_wit_h],
+                    change_id: None,
+                    author: "test".into(),
+                    message: "with wit".into(),
+                    timestamp_s: 10,
+                })
+                .unwrap();
+            let (stripped_bundle, _) = db
+                .export_bundle("r17_s5", "head", &c_with_wit, false)
+                .expect("initial stripped export");
+            db_re
+                .import_bundle(&stripped_bundle, None, &ProofImportMode::VerifyEager)
+                .expect("import stripped bundle into fresh db");
+            let (reexported, sum) = db_re
+                .export_bundle("r17_s5", "head", &c_with_wit, false)
+                .expect("R17-S5-02c: witness-stripped commit must re-export cleanly with include_witnesses=false");
+            assert!(!reexported.is_empty() && sum.envelopes >= 2);
+            let _ = std::fs::remove_dir_all(&home_re);
         }
 
         let _ = std::fs::remove_dir_all(&home);

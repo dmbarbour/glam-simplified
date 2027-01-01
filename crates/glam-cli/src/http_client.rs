@@ -10,8 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use glam_db::{
-    CHECKER_VERSION, GlamDb, ProofImportMode, StorageBackend, VerificationStatus,
-    unpack_witness_envelope, validate_staged_spec_closure, verify_witness_envelope,
+    CHECKER_VERSION, GlamDb, ProofImportMode, StorageBackend, StoredProofCert, VerificationStatus,
+    unpack_witness_envelope, validate_staged_commit_refs, validate_staged_spec_closure,
+    verify_witness_envelope,
 };
 use glam_hash::{CasEnvelope, ContentHash, NodeKind};
 
@@ -518,7 +519,9 @@ pub(crate) fn pull_cas_wavefront_checked(
         std::collections::HashMap::with_capacity(ordered.len());
     let mut staged_envelopes: Vec<CasEnvelope> = Vec::with_capacity(ordered.len());
     let mut staged_commits: Vec<(ContentHash, glam_db::CommitNode)> = Vec::new();
-    let mut staged_certs = Vec::new();
+    let mut staged_certs: Vec<StoredProofCert> = Vec::new();
+    let mut staged_cert_idx: std::collections::HashMap<glam_hash::GoalHash, usize> =
+        std::collections::HashMap::new();
     let mut proofs_verified = 0usize;
     for (expected_h, env) in ordered {
         let actual_h = env.content_hash();
@@ -526,6 +529,9 @@ pub(crate) fn pull_cas_wavefront_checked(
             return Err(format!(
                 "pulled envelope hash mismatch: expected {expected_h}, got {actual_h}"
             ));
+        }
+        if staged_by_hash.contains_key(&actual_h) {
+            continue;
         }
         let idx = staged_envelopes.len();
         staged_by_hash.insert(actual_h.clone(), idx);
@@ -539,20 +545,29 @@ pub(crate) fn pull_cas_wavefront_checked(
             if cert.status == VerificationStatus::VerifiedLocally {
                 proofs_verified += 1;
             }
-            staged_certs.push(cert);
+            if let Some(&pos) = staged_cert_idx.get(&cert.goal_hash) {
+                if cert.status == VerificationStatus::VerifiedLocally
+                    || staged_certs[pos].status != VerificationStatus::VerifiedLocally
+                {
+                    staged_certs[pos] = cert;
+                }
+            } else {
+                staged_cert_idx.insert(cert.goal_hash, staged_certs.len());
+                staged_certs.push(cert);
+            }
         }
         staged_envelopes.push(env);
     }
 
-    // Zero-parse transitive `NodeKind::Spec` closure verification BEFORE any DB writes
-    // with shared `verified_specs` memoization (`R6-S5-03`, `H2`, `R16-HC-07`).
+    // Zero-parse transitive `NodeKind::Spec` closure & commit-ref verification BEFORE any DB writes
+    // with shared `verified_specs` memoization (`R6-S5-03`, `H2`, `R16-HC-07`, `R17-S5-02`).
     let mut verified_specs: HashSet<ContentHash> = HashSet::new();
     for (ch, commit) in &staged_commits {
-        validate_staged_spec_closure(
+        validate_staged_commit_refs(
             db.backend(),
             &staged_by_hash,
             &staged_envelopes,
-            &commit.root_spec,
+            commit,
             &ch.to_string(),
             &mut verified_specs,
         )
@@ -578,11 +593,11 @@ pub(crate) fn pull_cas_wavefront_checked(
             .map_err(|e| e.to_string())?;
         } else if renv.kind == NodeKind::Commit {
             let c = glam_db::unpack_commit_envelope(renv).map_err(|e| e.to_string())?;
-            validate_staged_spec_closure(
+            validate_staged_commit_refs(
                 db.backend(),
                 &staged_by_hash,
                 &staged_envelopes,
-                &c.root_spec,
+                &c,
                 &root_hash.to_string(),
                 &mut verified_specs,
             )
@@ -617,7 +632,12 @@ pub(crate) fn pull_cas_wavefront_checked(
         }
         let cert = verify_witness_envelope(env, project_hint, &ProofImportMode::VerifyEager)
             .map_err(|e| e.to_string())?;
-        staged_certs.push(cert);
+        if let Some(&pos) = staged_cert_idx.get(&cert.goal_hash) {
+            staged_certs[pos] = cert;
+        } else {
+            staged_cert_idx.insert(cert.goal_hash, staged_certs.len());
+            staged_certs.push(cert);
+        }
         proofs_verified += 1;
     }
 
@@ -625,11 +645,9 @@ pub(crate) fn pull_cas_wavefront_checked(
     db.backend()
         .put_envelopes_and_refs_atomic(&staged_envelopes, &[])
         .map_err(|e| e.to_string())?;
-    for cert in &staged_certs {
-        db.backend()
-            .put_proof_cert(cert)
-            .map_err(|e| e.to_string())?;
-    }
+    db.backend()
+        .put_proof_certs_atomic(&staged_certs)
+        .map_err(|e| e.to_string())?;
 
     Ok(PullSummary {
         root_hash: root_hash.clone(),

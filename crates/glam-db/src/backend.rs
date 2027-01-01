@@ -95,6 +95,12 @@ pub trait StorageBackend {
     fn load_verified_proof_certs(&self) -> Result<Vec<StoredProofCert>, DbError>;
     fn get_proof_cert(&self, goal: GoalHash) -> Result<Option<StoredProofCert>, DbError>;
     fn put_proof_cert(&self, cert: &StoredProofCert) -> Result<(), DbError>;
+    fn put_proof_certs_atomic(&self, certs: &[StoredProofCert]) -> Result<(), DbError> {
+        for cert in certs {
+            self.put_proof_cert(cert)?;
+        }
+        Ok(())
+    }
     fn record_proof_cert_hit(&self, goal: GoalHash) -> Result<(), DbError>;
     fn list_all_proof_certs(&self) -> Result<Vec<StoredProofCert>, DbError>;
 
@@ -835,6 +841,61 @@ impl StorageBackend for SqliteBackend {
             ],
         )?;
         Ok(())
+    }
+
+    fn put_proof_certs_atomic(&self, certs: &[StoredProofCert]) -> Result<(), DbError> {
+        if certs.is_empty() {
+            return Ok(());
+        }
+        let ts = now_unix_s() as i64;
+        let verified_str = VerificationStatus::VerifiedLocally.as_str();
+        self.cache.execute_batch("BEGIN IMMEDIATE")?;
+        let res: Result<(), DbError> = (|| {
+            let mut stmt = self.cache.prepare(
+                "INSERT INTO proof_certs(goal_hash, checker_ver, status, trust_source, backend, witness_trace, project, byte_len, created_at, hits)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+                 ON CONFLICT(goal_hash) DO UPDATE SET
+                   checker_ver=excluded.checker_ver,
+                   status=excluded.status,
+                   trust_source=excluded.trust_source,
+                   backend=excluded.backend,
+                   witness_trace=excluded.witness_trace,
+                   byte_len=excluded.byte_len
+                 WHERE proof_certs.status != ?10
+                    OR excluded.status = ?10",
+            )?;
+            for cert in certs {
+                let byte_len = (32
+                    + cert.checker_ver.len()
+                    + cert.backend.len()
+                    + cert.witness_trace.len()
+                    + cert.trust_source.as_deref().map_or(0, str::len))
+                    as i64;
+                stmt.execute(params![
+                    cert.goal_hash.as_bytes().as_slice(),
+                    &cert.checker_ver,
+                    cert.status.as_str(),
+                    cert.trust_source.as_deref(),
+                    &cert.backend,
+                    &cert.witness_trace,
+                    &cert.project,
+                    byte_len,
+                    ts,
+                    verified_str,
+                ])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.cache.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.cache.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     fn record_proof_cert_hit(&self, goal: GoalHash) -> Result<(), DbError> {
