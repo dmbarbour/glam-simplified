@@ -535,9 +535,6 @@ impl Clone for Term {
 }
 
 impl Term {
-    pub const fn sort(s: Sort) -> Term {
-        Term::Sort(s)
-    }
     pub const fn prop() -> Term {
         Term::Sort(Sort::Prop)
     }
@@ -561,12 +558,6 @@ impl Term {
     }
     pub const fn builtin(b: BuiltinId) -> Term {
         Term::Global(GlobalKey::Builtin(b))
-    }
-    pub fn layer(idx: u32, s: impl Into<String>) -> Term {
-        Term::Global(GlobalKey::Layer {
-            idx,
-            slot: s.into(),
-        })
     }
     pub const fn u64_ty() -> Term {
         Term::IntTy(IntKind::U64)

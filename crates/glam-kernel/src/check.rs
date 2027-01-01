@@ -105,12 +105,38 @@ impl Env {
     }
 
     /// Atomically replace an already-registered inductive SCC (`R16-HC-05`); rejects if any
-    /// outside inductive references a member of `group` (`R17-S1-01`) and rolls back on error.
+    /// outside inductive or existing declaration references a member of `group`
+    /// (`R17-S1-01`, `R18-HB-01`, `R18-HA-04`) and rolls back on error.
     pub fn replace_inductive_group(
         &mut self,
         group: Vec<InductiveSpec>,
     ) -> Result<(), (String, KernelError)> {
         let gnames: BTreeSet<&str> = group.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        let term_mentions_group = |t: &Term| -> bool {
+            term_any(
+                t,
+                0,
+                &mut |_, x| matches!(x, Term::DataTy { name, .. } | Term::Ctor { data_name: name, .. } if gnames.contains(name.as_str())),
+            ) || (term_any(
+                t,
+                0,
+                &mut |_, x| matches!(x, Term::Global(g) if self.decls.get(g).is_some_and(|dl| dl.body.is_some())),
+            ) && gnames
+                .iter()
+                .any(|gn| mentions_target(self, PosTarget::Data(gn), t, 32).unwrap_or(true)))
+        };
+        for (k, dl) in &self.decls {
+            if term_mentions_group(&dl.ty) || dl.body.as_ref().is_some_and(term_mentions_group) {
+                let name = format!("{k:?}");
+                return Err((
+                    name.clone(),
+                    KernelError::NonPositiveInductive(
+                        name,
+                        "inductive has existing declaration dependents".into(),
+                    ),
+                ));
+            }
+        }
         for (other, d) in &self.inductives {
             if gnames.contains(other.as_str()) {
                 continue;
@@ -121,18 +147,7 @@ impl Env {
                 .map(|(_, p)| p)
                 .chain(d.ctors.iter().flat_map(|c| c.fields.iter().map(|(_, f)| f)));
             for t in terms {
-                let hit = term_any(
-                    t,
-                    0,
-                    &mut |_, x| matches!(x, Term::DataTy { name, .. } | Term::Ctor { data_name: name, .. } if gnames.contains(name.as_str())),
-                ) || (term_any(
-                    t,
-                    0,
-                    &mut |_, x| matches!(x, Term::Global(g) if self.decls.get(g).is_some_and(|dl| dl.body.is_some())),
-                ) && gnames
-                    .iter()
-                    .any(|gn| mentions_target(self, PosTarget::Data(gn), t, 32).unwrap_or(true)));
-                if hit {
+                if term_mentions_group(t) {
                     return Err((
                         other.clone(),
                         KernelError::NonPositiveInductive(
@@ -985,6 +1000,26 @@ fn mentions_var(target: usize, term: &Term) -> bool {
     )
 }
 
+fn for_used_ctx_entries(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    mut pred: impl FnMut(usize) -> bool,
+    mut f: impl FnMut(usize, &LocalEntry, Sort) -> Result<(), KernelError>,
+) -> Result<(), KernelError> {
+    for i in 0..ctx.len() {
+        if pred(i) {
+            let tail = ctx.split_off(i);
+            let res = (|| {
+                let es = ensure_sort(env, ctx, &tail[0].ty)?;
+                f(i, &tail[0], es)
+            })();
+            ctx.extend(tail);
+            res?;
+        }
+    }
+    Ok(())
+}
+
 fn check_captured_ctx_entries(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -992,27 +1027,41 @@ fn check_captured_ctx_entries(
     forbid_sub: bool,
     label: &str,
 ) -> Result<(), KernelError> {
-    for (i, &ui) in u.0.iter().enumerate().take(ctx.len()) {
-        if ui != Usage::Zero {
-            let tail = ctx.split_off(i);
-            let res = (|| {
-                let e = &tail[0];
-                let es = ensure_sort(env, ctx, &e.ty)?;
-                ensure_first_order(es, label, &e.ty)?;
-                if forbid_sub {
-                    if !es.is_prop() && (e.mult == Usage::One || es.mode().is_substructural()) {
-                        return check_mult(i, Usage::One, Usage::Zero);
-                    }
-                } else {
-                    check_mult(i, e.mult, Usage::Many)?;
+    for_used_ctx_entries(
+        env,
+        ctx,
+        |i| u.0[i] != Usage::Zero,
+        |i, e, es| {
+            ensure_first_order(es, label, &e.ty)?;
+            if forbid_sub {
+                if !es.is_prop() && (e.mult == Usage::One || es.mode().is_substructural()) {
+                    return check_mult(i, Usage::One, Usage::Zero);
                 }
-                Ok(())
-            })();
-            ctx.extend(tail);
-            res?;
-        }
+            } else {
+                check_mult(i, e.mult, Usage::Many)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// `R17-S1-02`/`R18-HB-05`: `Prop`-sorted functions are erased and cannot declare `Usage::One` non-Prop params.
+fn ensure_pi_prop_mult(
+    n: usize,
+    mult: Usage,
+    fn_mode: ResourceMode,
+    s1: Sort,
+    s2: Sort,
+) -> Result<Sort, KernelError> {
+    let ps = pi_sort(fn_mode, s1, s2);
+    if ps.is_prop() && mult == Usage::One && !s1.is_prop() {
+        return Err(KernelError::MultiplicityViolation {
+            binder_depth: n,
+            declared: Usage::One,
+            consumed: Usage::Zero,
+        });
     }
-    Ok(())
+    Ok(ps)
 }
 
 fn forbid_prop_runtime_capture(
@@ -1085,7 +1134,13 @@ fn mentions_target(
         Err(_) => return Ok(true),
     };
     match (&*w, target) {
-        (Term::DataTy { name, .. }, PosTarget::Data(t)) if name == t => Ok(true),
+        (
+            Term::DataTy { name, .. }
+            | Term::Ctor {
+                data_name: name, ..
+            },
+            PosTarget::Data(t),
+        ) if name == t => Ok(true),
         (Term::Var(i), PosTarget::Param(p)) if *i == p => Ok(true),
         _ => {
             enum Hit {
@@ -1566,15 +1621,7 @@ fn infer(
                     body_ty.clone(),
                 ));
             }
-            let ps = pi_sort(*fn_mode, s1, s2);
-            // `R17-S1-02`: `Prop`-sorted functions are erased and cannot declare `Usage::One` non-Prop params.
-            if ps.is_prop() && *mult == Usage::One && !s1.is_prop() {
-                return Err(KernelError::MultiplicityViolation {
-                    binder_depth: n,
-                    declared: Usage::One,
-                    consumed: Usage::Zero,
-                });
-            }
+            let ps = ensure_pi_prop_mult(n, *mult, *fn_mode, s1, s2)?;
             Ok((Term::Sort(ps), z()))
         }
 
@@ -1586,14 +1633,14 @@ fn infer(
             let s1 = ensure_sort(env, ctx, param_ty)?;
             ensure_binding_mult(*mult, param_ty, s1)?;
             let exp = mode * *mult;
-            let (body_ty, mut body_u) = with_local(ctx, exp, (**param_ty).clone(), |ctx| {
+            let (body_ty, s2, mut body_u) = with_local(ctx, exp, (**param_ty).clone(), |ctx| {
                 let (bt, bu) = infer(env, ctx, body, mode)?;
                 let s2 = ensure_sort(env, ctx, &bt)?;
                 ensure_no_borrow(s2, "Lam.return", &bt)?;
                 // `BUG-K1`: forbid runtime capture of non-Prop linear/unique vars (both outer vars
                 // under `Borrow -> Prop` `Comp(0)` lambdas and the param itself) inside a `Prop` body.
                 forbid_prop_runtime_capture(env, ctx, mode, s2, &bu, "Prop.Lam")?;
-                Ok((bt, bu))
+                Ok((bt, s2, bu))
             })?;
             let param_used = body_u.pop_last();
             if !(s1.is_prop() && exp == Usage::One) {
@@ -1602,24 +1649,19 @@ fn infer(
             // `R15-S1-02`: encode one-shot/unique closure capture discipline in `Pi.fn_mode`.
             let mut cap_mode = ResourceMode::UNRESTRICTED;
             if mode != Usage::Zero {
-                for (i, &used) in body_u.0.iter().enumerate().take(ctx.len()) {
-                    if used != Usage::Zero {
-                        let tail = ctx.split_off(i);
-                        let m = (|| -> Result<ResourceMode, KernelError> {
-                            let es = ensure_sort(env, ctx, &tail[0].ty)?;
-                            if !es.is_prop()
-                                && (tail[0].mult == Usage::One || es.mode().is_substructural())
-                            {
-                                Ok(ResourceMode::LINEAR.join(es.mode()))
-                            } else {
-                                Ok(ResourceMode::UNRESTRICTED)
-                            }
-                        })();
-                        ctx.extend(tail);
-                        cap_mode = cap_mode.join(m?);
-                    }
-                }
+                for_used_ctx_entries(
+                    env,
+                    ctx,
+                    |i| body_u.0[i] != Usage::Zero,
+                    |_, e, es| {
+                        if !es.is_prop() && (e.mult == Usage::One || es.mode().is_substructural()) {
+                            cap_mode = cap_mode.join(ResourceMode::LINEAR.join(es.mode()));
+                        }
+                        Ok(())
+                    },
+                )?;
             }
+            ensure_pi_prop_mult(n, *mult, cap_mode, s1, s2)?;
             let fn_ty = Term::pi_mode(*mult, cap_mode, (**param_ty).clone(), body_ty);
             Ok((fn_ty, body_u))
         }
@@ -1639,22 +1681,11 @@ fn infer(
             let s_param = ensure_sort(env, ctx, param_ty)?;
             ensure_binding_mult(*mult, param_ty, s_param)?;
             // `R17-S1-02`: defense-in-depth against unchecked `Prop`-sorted `Pi(One, non-Prop, Prop)` globals.
-            if *mult == Usage::One
-                && !s_param.is_prop()
-                && pi_sort(
-                    *fn_mode,
-                    s_param,
-                    with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
-                        ensure_sort(env, ctx, body_ty)
-                    })?,
-                )
-                .is_prop()
-            {
-                return Err(KernelError::MultiplicityViolation {
-                    binder_depth: n,
-                    declared: Usage::One,
-                    consumed: Usage::Zero,
-                });
+            if *mult == Usage::One && !s_param.is_prop() {
+                let s_body = with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
+                    ensure_sort(env, ctx, body_ty)
+                })?;
+                ensure_pi_prop_mult(n, *mult, *fn_mode, s_param, s_body)?;
             }
             let arg_u = check_expr_cbv(env, ctx, arg, param_ty, mode, *mult, "App.Prop")?;
             Ok((subst_top_bounded(body_ty, arg)?, fun_u.add(&arg_u)))
@@ -2128,19 +2159,18 @@ fn infer_data_and_effects(
                 }
             }
             let u2 = check_expr(env, ctx, fallback, &t1, mode)?;
-            for i in 0..ctx.len() {
-                if u1.0[i] != Usage::Zero || u2.0[i] != Usage::Zero {
-                    let tail = ctx.split_off(i);
-                    let bad = (|| -> Result<bool, KernelError> {
-                        let es = ensure_sort(env, ctx, &tail[0].ty)?;
-                        Ok(es.mode().is_unique() || (tail[0].mult == Usage::One && es.is_comp()))
-                    })();
-                    ctx.extend(tail);
-                    if bad? {
-                        return Err(KernelError::UniqueCapturedInSpeculation(i));
+            for_used_ctx_entries(
+                env,
+                ctx,
+                |i| u1.0[i] != Usage::Zero || u2.0[i] != Usage::Zero,
+                |i, e, es| {
+                    if es.mode().is_unique() || (e.mult == Usage::One && es.is_comp()) {
+                        Err(KernelError::UniqueCapturedInSpeculation(i))
+                    } else {
+                        Ok(())
                     }
-                }
-            }
+                },
+            )?;
             Ok((t1, join_branch_usages(ctx, &u1, &u2)?))
         }
 
@@ -2762,6 +2792,27 @@ fn def_eq_inner(
     def_eq_after_whnf(env, ctx, &wa, &wb, fuel, depth - 1)
 }
 
+fn def_eq_eta_by_type(
+    env: &Env,
+    ctx: &mut Vec<LocalEntry>,
+    wt: &Term,
+    wa: &Term,
+    wb: &Term,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    match wt {
+        Term::Pi {
+            mult,
+            param_ty,
+            body_ty,
+            ..
+        } => def_eq_pi_eta(env, ctx, *mult, param_ty, body_ty, wa, wb, fuel, depth),
+        Term::DataTy { name, args } => def_eq_struct_eta(env, ctx, wa, wb, name, args, fuel, depth),
+        _ => Ok(false),
+    }
+}
+
 /// Type-directed definitional equality `a ≡ b : ty` (`R15-S1-03`, `R15-S1-04`),
 /// invariant under stratified `Pi` subtyping (`Prop` irrelevance, `Pi` eta, subsingleton & struct eta).
 fn def_eq_at(
@@ -2783,49 +2834,25 @@ fn def_eq_at(
     *fuel -= 1;
     charge_infer_step()?;
     let wt = whnf_cow(env, ty, fuel, MAX_WHNF_DEPTH)?;
-    if is_prop(env, ctx, &wt)? {
+    if is_prop(env, ctx, &wt)?
+        || (matches!(&*wt, Term::DataTy { .. })
+            && is_def_subsingleton(env, ctx, &wt, fuel, depth - 1)?)
+    {
         return Ok(true);
     }
     match &*wt {
-        Term::Pi {
-            mult,
-            param_ty,
-            body_ty,
-            ..
-        } => {
-            let (wa, wb) = (
-                whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?,
-                whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?,
-            );
-            if term_eq_metered(&wa, &wb, fuel)? {
-                return Ok(true);
-            }
-            def_eq_pi_eta(
-                env,
-                ctx,
-                *mult,
-                param_ty,
-                body_ty,
-                &wa,
-                &wb,
-                fuel,
-                depth - 1,
-            )
-        }
-        Term::DataTy { name, args } => {
-            if is_def_subsingleton(env, ctx, &wt, fuel, depth - 1)? {
-                return Ok(true);
-            }
+        Term::Pi { .. } | Term::DataTy { .. } => {
             let (wa, wb) = (
                 whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?,
                 whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?,
             );
             if term_eq_metered(&wa, &wb, fuel)?
-                || def_eq_structural(env, ctx, &wa, &wb, fuel, depth - 1)?
+                || (matches!(&*wt, Term::DataTy { .. })
+                    && def_eq_structural(env, ctx, &wa, &wb, fuel, depth - 1)?)
             {
                 return Ok(true);
             }
-            def_eq_struct_eta(env, ctx, &wa, &wb, name, args, fuel, depth - 1)
+            def_eq_eta_by_type(env, ctx, &wt, &wa, &wb, fuel, depth - 1)
         }
         _ => def_eq_inner(env, ctx, a, b, fuel, depth - 1),
     }
@@ -2886,26 +2913,13 @@ fn def_eq_after_whnf(
         };
         if let Some(ty) = ty_lub {
             let wt = whnf_cow(env, &ty, fuel, MAX_WHNF_DEPTH)?;
-            if is_prop(env, ctx, &wt)? {
+            if is_prop(env, ctx, &wt)?
+                || (matches!(&*wt, Term::DataTy { .. })
+                    && is_def_subsingleton(env, ctx, &wt, fuel, depth)?)
+            {
                 return Ok(true);
             }
-            match &*wt {
-                Term::DataTy { name, args } => {
-                    if is_def_subsingleton(env, ctx, &wt, fuel, depth)? {
-                        return Ok(true);
-                    }
-                    return def_eq_struct_eta(env, ctx, wa, wb, name, args, fuel, depth);
-                }
-                Term::Pi {
-                    mult,
-                    param_ty,
-                    body_ty,
-                    ..
-                } => {
-                    return def_eq_pi_eta(env, ctx, *mult, param_ty, body_ty, wa, wb, fuel, depth);
-                }
-                _ => {}
-            }
+            return def_eq_eta_by_type(env, ctx, &wt, wa, wb, fuel, depth);
         }
     }
     Ok(false)
@@ -3129,45 +3143,6 @@ fn def_eq_structural(
             }
             Ok(def_eq_inner(env, ctx, a1, a2, fuel, depth)?
                 && def_eq_inner(env, ctx, b1, b2, fuel, depth)?)
-        }
-        (
-            Term::Lam {
-                mult,
-                param_ty,
-                body,
-            },
-            other,
-        )
-        | (
-            other,
-            Term::Lam {
-                mult,
-                param_ty,
-                body,
-            },
-        ) => {
-            if let Some(oty) = try_infer_zero(env, ctx, other)?
-                && let Term::Pi {
-                    mult: om,
-                    param_ty: op,
-                    ..
-                } = &*whnf_cow(env, &oty, fuel, MAX_WHNF_DEPTH)?
-                && om == mult
-                && def_eq_inner(env, ctx, param_ty, op, fuel, depth)?
-            {
-                with_local(ctx, *mult, (**param_ty).clone(), |ctx| {
-                    def_eq_inner(
-                        env,
-                        ctx,
-                        body,
-                        &Term::app(shift_bounded(other, 1, 0)?, Term::Var(0)),
-                        fuel,
-                        depth,
-                    )
-                })
-            } else {
-                Ok(false)
-            }
         }
         (Term::LetPair { pair: p1, body: b1 }, Term::LetPair { pair: p2, body: b2 }) => {
             if !def_eq_inner(env, ctx, p1, p2, fuel, depth)? {

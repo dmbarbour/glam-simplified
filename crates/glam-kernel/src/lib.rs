@@ -8262,4 +8262,184 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r18_a_replace_inductive_decls_ctor_lam_prop_regularity() {
+        // 1. R18-HB-01a: `Env::replace_inductive_group` MUST reject replacing an inductive
+        //    referenced by an existing declaration in `self.decls` (prevents deriving `true = false`).
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "G",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkG".into(),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
+            let g_ty = Term::DataTy {
+                name: "G".into(),
+                args: vec![],
+            };
+            let mk = Term::Ctor {
+                data_name: "G".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![],
+            };
+            check(&env, &mk, &g_ty).unwrap();
+            env.insert_transparent(GlobalKey::slot("mk_g"), g_ty, mk);
+            assert!(
+                env.replace_inductive_group(vec![(
+                    "G".into(),
+                    vec![],
+                    vec![],
+                    ResourceMode::UNRESTRICTED
+                )])
+                .is_err(),
+                "R18-HB-01a: replace_inductive_group must reject when self.decls references G"
+            );
+        }
+
+        // 2. R18-HB-01b: `mentions_target` MUST detect `Term::Ctor` reached via a transparent
+        //    global (even when `self.decls` does not mention `G` in `dl.ty` — e.g. `dl.body`
+        //    contains `Ctor("G", ...)` and an outside inductive references it).
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "G",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkG".into(),
+                    fields: vec![],
+                }],
+            )
+            .unwrap();
+            let g_ty = Term::DataTy {
+                name: "G".into(),
+                args: vec![],
+            };
+            env.insert_opaque(
+                GlobalKey::slot("consume_g"),
+                Term::arrow(Usage::Many, g_ty.clone(), Term::UnitTy),
+            );
+            let call_g = Term::app(
+                Term::slot("consume_g"),
+                Term::Ctor {
+                    data_name: "G".into(),
+                    ctor_idx: 0,
+                    type_args: vec![],
+                    fields: vec![],
+                },
+            );
+            check(&env, &call_g, &Term::UnitTy).unwrap();
+            env.insert_transparent(GlobalKey::slot("unit_via_g"), Term::UnitTy, call_g);
+            env.register_inductive(
+                "Outer",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkOuter".into(),
+                    fields: vec![(
+                        Usage::Zero,
+                        Term::eq(Term::UnitTy, Term::slot("unit_via_g"), Term::UnitVal),
+                    )],
+                }],
+            )
+            .unwrap();
+            assert!(
+                env.replace_inductive_group(vec![(
+                    "G".into(),
+                    vec![],
+                    vec![],
+                    ResourceMode::UNRESTRICTED
+                )])
+                .is_err(),
+                "R18-HB-01b: replace_inductive_group must reject replacing G referenced via transparent Ctor"
+            );
+        }
+
+        // 3. R18-HA-04: `Env::replace_inductive_group` MUST reject replacing `GroupInd`
+        //    when an outside inductive `Other` references an opaque global `x : GroupInd` in `Match`.
+        {
+            let mut env = Env::new();
+            env.register_inductive(
+                "GroupInd",
+                vec![],
+                vec![
+                    CtorDecl {
+                        name: "A".into(),
+                        fields: vec![],
+                    },
+                    CtorDecl {
+                        name: "B".into(),
+                        fields: vec![],
+                    },
+                ],
+            )
+            .unwrap();
+            env.insert_opaque(
+                GlobalKey::slot("x"),
+                Term::DataTy {
+                    name: "GroupInd".into(),
+                    args: vec![],
+                },
+            );
+            env.register_inductive(
+                "Other",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkOther".into(),
+                    fields: vec![(
+                        Usage::Many,
+                        Term::Match {
+                            scrutinee: Term::slot("x").into(),
+                            ret_ty: Term::type_u(0).into(),
+                            arms: vec![
+                                MatchArm {
+                                    ctor_idx: 0,
+                                    field_count: 0,
+                                    body: Term::u64_ty(),
+                                },
+                                MatchArm {
+                                    ctor_idx: 1,
+                                    field_count: 0,
+                                    body: Term::BoolTy,
+                                },
+                            ],
+                        },
+                    )],
+                }],
+            )
+            .unwrap();
+            assert!(
+                env.replace_inductive_group(vec![(
+                    "GroupInd".into(),
+                    vec![],
+                    vec![CtorDecl {
+                        name: "Only".into(),
+                        fields: vec![(Usage::Many, Term::type_u(0))],
+                    }],
+                    ResourceMode::UNRESTRICTED
+                )])
+                .is_err(),
+                "R18-HA-04: replace_inductive_group must reject replacing GroupInd referenced via opaque Global in Match"
+            );
+        }
+
+        // 4. R18-HB-05 / R18-HA-05: `Term::Lam` in `Zero` mode (`infer_with_locals`) MUST enforce
+        //    the `R17-S1-02` `Prop`-sorted `Pi(One, non-Prop, Prop)` check (Type Regularity & Lean parity).
+        {
+            let env = Env::new();
+            let bad_lam = Term::lam(
+                Usage::One,
+                Term::BoolTy,
+                Term::refl(Term::BoolTy, Term::Var(0)),
+            );
+            assert!(
+                infer_with_locals(&env, &[], &bad_lam).is_err(),
+                "R18-HB-05: infer_with_locals(Lam(One, Bool, Refl)) must reject ill-sorted Prop Pi"
+            );
+        }
+    }
 }
