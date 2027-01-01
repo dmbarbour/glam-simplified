@@ -213,10 +213,6 @@ impl Sort {
     pub const fn is_comp(self) -> bool {
         matches!(self, Self::Comp(_, _))
     }
-    /// `true` iff types of this sort are first-order and borrow-free (`Prop` or `Val`).
-    pub const fn is_first_order(self) -> bool {
-        matches!(self, Self::Prop | Self::Val(_, _))
-    }
     /// Resource mode of inhabitants of a type `T : self`.
     pub const fn mode(self) -> ResourceMode {
         match self {

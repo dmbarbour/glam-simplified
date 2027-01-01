@@ -279,10 +279,11 @@ pub enum ObjTerm {
         ret_ty: Box<ObjTerm>,
         arms: Vec<ObjNamedMatchArm>,
     },
-    /// Second-class trait bundle `Pi` binder (`(:pi ((:using $m : T)) body_ty)`).
+    /// Second-class trait bundle `Pi` binder (`(:pi [:linear] [:unique] ((:using $m : T)) body_ty)`).
     /// `guard_id` is populated internally during Phase 1/2 `EdgeMap` resolution and is never wire-encoded.
     UsingPi {
         trait_ref: SchemaRef,
+        fn_mode: ResourceMode,
         body_ty: Box<ObjTerm>,
         guard_id: Option<String>,
     },
@@ -497,7 +498,15 @@ impl core::fmt::Debug for ObjTerm {
                                 NewStruct { schema, .. } => write!(f, "NewStruct({schema:?}, ")?,
                                 WithStruct { schema, .. } => write!(f, "WithStruct({schema:?}, ")?,
                                 MatchData { data, .. } => write!(f, "MatchData({data:?}, ")?,
-                                UsingPi { trait_ref, .. } => write!(f, "UsingPi({trait_ref:?}, ")?,
+                                UsingPi {
+                                    trait_ref, fn_mode, ..
+                                } => {
+                                    if fn_mode.is_substructural() {
+                                        write!(f, "UsingPi({trait_ref:?}, {fn_mode:?}, ")?
+                                    } else {
+                                        write!(f, "UsingPi({trait_ref:?}, ")?
+                                    }
+                                }
                                 UsingLam { trait_ref, .. } => {
                                     write!(f, "UsingLam({trait_ref:?}, ")?
                                 }
@@ -520,15 +529,22 @@ impl core::fmt::Debug for ObjTerm {
     }
 }
 
-impl PartialEq for ObjTerm {
-    fn eq(&self, other: &Self) -> bool {
+impl ObjTerm {
+    /// Iterative structural equality ignoring internal Phase 1/2 `EdgeMap` provenance
+    /// (`guard_id` / `trait_guard_id`) so Phase 3 contract comparisons across mounted parents
+    /// and child clauses compare surface contracts cleanly (`R16-HA-03`).
+    pub fn eq_ignoring_guards(&self, other: &Self) -> bool {
+        self.eq_inner(other, false)
+    }
+
+    fn eq_inner(&self, other: &Self, check_guards: bool) -> bool {
         let mut stack = vec![(self, other)];
         let (mut ca, mut cb) = (Vec::new(), Vec::new());
         while let Some((a, b)) = stack.pop() {
             if core::ptr::eq(a, b) {
                 continue;
             }
-            if !a.same_shallow(b) {
+            if !a.same_shallow(b, check_guards) {
                 return false;
             }
             if a.is_leaf() {
@@ -539,6 +555,12 @@ impl PartialEq for ObjTerm {
             stack.extend(ca.iter().copied().zip(cb.iter().copied()));
         }
         true
+    }
+}
+
+impl PartialEq for ObjTerm {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_inner(other, true)
     }
 }
 
@@ -950,10 +972,12 @@ impl ObjTerm {
             },
             UsingPi {
                 trait_ref,
+                fn_mode,
                 body_ty,
                 guard_id,
             } => UsingPi {
                 trait_ref: trait_ref.clone(),
+                fn_mode: *fn_mode,
                 body_ty: f(1, body_ty).into(),
                 guard_id: guard_id.clone(),
             },
@@ -1099,7 +1123,7 @@ impl ObjTerm {
         }
     }
 
-    fn same_shallow(&self, other: &Self) -> bool {
+    fn same_shallow(&self, other: &Self, check_guards: bool) -> bool {
         use ObjTerm::*;
         if core::mem::discriminant(self) != core::mem::discriminant(other) {
             return false;
@@ -1210,16 +1234,18 @@ impl ObjTerm {
             (
                 UsingPi {
                     trait_ref: a,
+                    fn_mode: fa,
                     guard_id: ga,
                     ..
                 },
                 UsingPi {
                     trait_ref: b,
+                    fn_mode: fb,
                     guard_id: gb,
                     ..
                 },
-            )
-            | (
+            ) => a == b && fa == fb && (!check_guards || ga == gb),
+            (
                 UsingLam {
                     trait_ref: a,
                     guard_id: ga,
@@ -1230,7 +1256,7 @@ impl ObjTerm {
                     guard_id: gb,
                     ..
                 },
-            ) => a == b && ga == gb,
+            ) => a == b && (!check_guards || ga == gb),
             (
                 Bundle {
                     trait_ref: t1,
@@ -1244,7 +1270,7 @@ impl ObjTerm {
                     guard_id: g2,
                     trait_guard_id: tg2,
                 },
-            ) => t1 == t2 && i1 == i2 && g1 == g2 && tg1 == tg2,
+            ) => t1 == t2 && i1 == i2 && (!check_guards || (g1 == g2 && tg1 == tg2)),
             (
                 BundleVar {
                     trait_ref: t1,
@@ -1256,7 +1282,7 @@ impl ObjTerm {
                     var_idx: v2,
                     guard_id: g2,
                 },
-            ) => t1 == t2 && v1 == v2 && g1 == g2,
+            ) => t1 == t2 && v1 == v2 && (!check_guards || g1 == g2),
             _ => true,
         }
     }
@@ -1625,13 +1651,19 @@ impl ObjTerm {
                     }
                     UsingPi {
                         trait_ref,
+                        fn_mode,
                         body_ty,
                         guard_id,
                     } => {
-                        h.write_u8(47);
+                        if fn_mode.is_substructural() {
+                            h.write_u8(56).write_u8(fn_mode.tag());
+                        } else {
+                            h.write_u8(47);
+                        }
                         trait_ref.encode(h);
-                        if let Some(g) = guard_id {
-                            h.write_u8(1).write_str(g);
+                        match guard_id {
+                            None => _ = h.write_u8(0),
+                            Some(g) => _ = h.write_u8(1).write_str(g),
                         }
                         stack.push(Enc::T(body_ty));
                     }
@@ -1642,8 +1674,9 @@ impl ObjTerm {
                     } => {
                         h.write_u8(48);
                         trait_ref.encode(h);
-                        if let Some(g) = guard_id {
-                            h.write_u8(1).write_str(g);
+                        match guard_id {
+                            None => _ = h.write_u8(0),
+                            Some(g) => _ = h.write_u8(1).write_str(g),
                         }
                         stack.push(Enc::T(body));
                     }
@@ -1660,8 +1693,9 @@ impl ObjTerm {
                             None => _ = h.write_u8(0),
                             Some(g) => _ = h.write_u8(1).write_str(g),
                         }
-                        if let Some(tg) = trait_guard_id {
-                            h.write_u8(1).write_str(tg);
+                        match trait_guard_id {
+                            None => _ = h.write_u8(0),
+                            Some(tg) => _ = h.write_u8(1).write_str(tg),
                         }
                     }
                     BundleVar {
@@ -1672,8 +1706,9 @@ impl ObjTerm {
                         h.write_u8(50);
                         trait_ref.encode(h);
                         h.write_usize(*var_idx);
-                        if let Some(g) = guard_id {
-                            h.write_u8(1).write_str(g);
+                        match guard_id {
+                            None => _ = h.write_u8(0),
+                            Some(g) => _ = h.write_u8(1).write_str(g),
                         }
                     }
                     Pi {

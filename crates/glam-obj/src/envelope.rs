@@ -770,10 +770,15 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                 }
                 ObjTerm::UsingPi {
                     trait_ref,
+                    fn_mode,
                     body_ty,
                     guard_id: _,
                 } => {
-                    w.write_u8(47);
+                    if fn_mode.is_substructural() {
+                        w.write_u8(56).write_u8(fn_mode.tag());
+                    } else {
+                        w.write_u8(47);
+                    }
                     write_schema_ref(w, trait_ref);
                     stack.push(WriteItem::Term(body_ty));
                 }
@@ -847,6 +852,7 @@ enum TermFrame {
     Unary(UnaryOp),
     UsingBinder {
         is_lam: bool,
+        fn_mode: ResourceMode,
         trait_ref: SchemaRef,
     },
     Proj,
@@ -1084,6 +1090,25 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 let trait_ref = read_schema_ref(r)?;
                 frames.push(TermFrame::UsingBinder {
                     is_lam: false,
+                    fn_mode: ResourceMode::UNRESTRICTED,
+                    trait_ref,
+                });
+                continue 'decode;
+            }
+            56 => {
+                let mtag = r.read_u8().map_err(ObjError::WireDecode)?;
+                let fn_mode = ResourceMode::from_tag(mtag).ok_or_else(|| {
+                    ObjError::EnvelopeDecode(format!("invalid UsingPi fn_mode tag {mtag}"))
+                })?;
+                if !fn_mode.is_substructural() {
+                    return Err(ObjError::EnvelopeDecode(format!(
+                        "non-canonical UsingPi(UNRESTRICTED) tag {mtag}"
+                    )));
+                }
+                let trait_ref = read_schema_ref(r)?;
+                frames.push(TermFrame::UsingBinder {
+                    is_lam: false,
+                    fn_mode,
                     trait_ref,
                 });
                 continue 'decode;
@@ -1092,6 +1117,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 let trait_ref = read_schema_ref(r)?;
                 frames.push(TermFrame::UsingBinder {
                     is_lam: true,
+                    fn_mode: ResourceMode::UNRESTRICTED,
                     trait_ref,
                 });
                 continue 'decode;
@@ -1325,7 +1351,11 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 TermFrame::Unary(UnaryOp::IsFlat) => ObjTerm::IsFlat(Box::new(completed)),
                 TermFrame::Unary(UnaryOp::FlatProof) => ObjTerm::FlatProof(Box::new(completed)),
                 TermFrame::Unary(UnaryOp::BorrowTy) => ObjTerm::BorrowTy(Box::new(completed)),
-                TermFrame::UsingBinder { is_lam, trait_ref } => {
+                TermFrame::UsingBinder {
+                    is_lam,
+                    fn_mode,
+                    trait_ref,
+                } => {
                     if is_lam {
                         ObjTerm::UsingLam {
                             trait_ref,
@@ -1335,6 +1365,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     } else {
                         ObjTerm::UsingPi {
                             trait_ref,
+                            fn_mode,
                             body_ty: Box::new(completed),
                             guard_id: None,
                         }

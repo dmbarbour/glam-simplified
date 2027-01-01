@@ -920,7 +920,7 @@ fn verify_match_opacity_with_locals(
                 ctx.subst_budget.set(budget);
                 let inst = inst_raw.shift(fi as isize, 0);
                 let (u, ty) = if is_b && *fm != Usage::Zero {
-                    let bt = if is_copyable_type_with_locals(ctx.env, &locals[..n0], &inst) {
+                    let bt = if is_copyable_type_with_locals(ctx.env, &locals[..n0], &inst_raw) {
                         inst
                     } else {
                         Term::borrow_ty(inst)

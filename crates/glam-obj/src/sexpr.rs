@@ -599,11 +599,39 @@ struct ElabCtx {
     /// Current non-`Let` core `Term` AST depth (tracks flat binder/app spines separately from
     /// S-expr nesting depth so 64+ flat binders round-trip cleanly within `MAX_ELAB_DEPTH = 64`, `R13-S2-09`).
     ast_depth: usize,
+    /// Cumulative elaborated `ObjTerm` node counter (prevents exponential `:seq` AST duplication OOM, `R16-HC-02`).
+    elab_nodes: usize,
 }
 
 const MAX_NON_LET_DEPTH: usize = 128;
+const MAX_ELAB_NODES: usize = 500_000;
+
+fn count_obj_nodes_capped(root: &ObjTerm, cap: usize) -> usize {
+    let mut stack: Vec<&ObjTerm> = vec![root];
+    let mut count = 0usize;
+    while let Some(cur) = stack.pop() {
+        count += 1;
+        if count >= cap {
+            return cap;
+        }
+        let _ = cur.try_visit_children(&mut |_, c| -> Result<(), ()> {
+            stack.push(c);
+            Ok(())
+        });
+    }
+    count
+}
 
 impl ElabCtx {
+    fn charge_nodes(&mut self, n: usize) -> Result<(), SexprError> {
+        self.elab_nodes = self.elab_nodes.saturating_add(n);
+        if self.elab_nodes > MAX_ELAB_NODES {
+            return Err(SexprError::elab(format!(
+                "elaborated term exceeds maximum node budget ({MAX_ELAB_NODES})"
+            )));
+        }
+        Ok(())
+    }
     fn push_local(&mut self, mult: Usage, name: String) -> Result<(), SexprError> {
         self.push_local_inner(mult, name, false)
     }
@@ -734,6 +762,7 @@ impl ElabCtx {
                 "term AST depth exceeds max non-Let AST depth ({MAX_NON_LET_DEPTH})"
             )));
         }
+        self.charge_nodes(1)?;
         self.elab_depth += 1;
         self.ast_depth += 1;
         let res = match s {
@@ -990,6 +1019,7 @@ impl ElabCtx {
                         }
                         BinderSpec::Using(trait_ref) => ObjTerm::UsingPi {
                             trait_ref,
+                            fn_mode,
                             body_ty: Box::new(body_ty),
                             guard_id: None,
                         },
@@ -1139,6 +1169,8 @@ impl ElabCtx {
                     self.push_local(Usage::One, var_name.clone())?;
                     step_vals.push(expanded);
                 }
+                let ty_nodes = count_obj_nodes_capped(&var_ty, MAX_ELAB_NODES + 1);
+                self.charge_nodes(ty_nodes.saturating_mul(step_vals.len()))?;
                 let mut body = ObjTerm::Var(0);
                 for (step_idx, val) in step_vals.into_iter().enumerate().rev() {
                     self.pop_local();
@@ -2634,9 +2666,21 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                 let body_res = ret_sort_res.and_then(|rs| Ok((rs, ctx.elab_term(body_sexpr)?)));
                 ctx.ast_depth -= extra;
                 let (mut contract, mut body) = body_res?;
-                for (mult, pty) in binders.into_iter().rev() {
+                let mut modes = Vec::with_capacity(binders.len());
+                let mut seen_one = false;
+                for (mult, _) in &binders {
+                    modes.push(if seen_one {
+                        ResourceMode::LINEAR_UNIQUE
+                    } else {
+                        ResourceMode::UNRESTRICTED
+                    });
+                    if *mult == Usage::One {
+                        seen_one = true;
+                    }
+                }
+                for ((mult, pty), fn_mode) in binders.into_iter().zip(modes).rev() {
                     ctx.pop_local();
-                    contract = ObjTerm::pi(mult, pty.clone(), contract);
+                    contract = ObjTerm::pi_mode(mult, fn_mode, pty.clone(), contract);
                     body = ObjTerm::lam(mult, pty, body);
                 }
                 return Ok(SlotClause::new(

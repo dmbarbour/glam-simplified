@@ -738,186 +738,492 @@ pub(crate) fn synthesize_object_implicits(
         }
     }
 
-    // Stage 2: Finalize all `:data` and `:struct` schemas until fixed point (capped at
-    // `N_data + N_structs + 2` so deep schema chains propagate `(level, mode)` upgrades completely,
-    // `R15-S2-07`).
+    // Stage 2: Finalize all `:data` and `:struct` schemas in topological SCC order with
+    // incremental `base_env` registration, dirty-worklist propagation, and direct `&mut base_env`
+    // borrowing when `impl_deps` is empty (`R15-S2-07`, `R16-HC-05`: reduces `O(N^3)` -> `O(N)`
+    // on deep schema chains!).
     if has_pending_schemas {
-        let max_rounds = lowered_obj_data
-            .len()
-            .saturating_add(lowered_obj_structs.len())
-            .saturating_add(2);
-        let mut prev_meta: BTreeMap<String, (u32, ResourceMode)> = BTreeMap::new();
-        for round in 0..max_rounds {
-            let mut next_data = done_data.clone();
-            let mut next_structs = done_structs.clone();
-            for (dp, info) in lowered_obj_data {
-                if round == 0 && done_data.contains_key(dp) {
-                    continue;
+        // Pre-insert all proof builtins referenced by any schema into `base_env` once so
+        // schemas with empty `impl_deps` never need to clone `base_env`.
+        for info in lowered_obj_data.values() {
+            for (_, pty) in &info.params {
+                crate::abelian::insert_used_obj_proof_builtins(&mut base_env, pty);
+            }
+            for (_, cfields) in &info.ctors {
+                for (_, fty) in cfields {
+                    crate::abelian::insert_used_obj_proof_builtins(&mut base_env, fty);
                 }
-                if round > 0 && !raw_data_needs_synthesis(info, lowered_obj_data) {
-                    continue;
+            }
+        }
+        for info in lowered_obj_structs.values() {
+            for (_, fty) in &info.fields {
+                crate::abelian::insert_used_obj_proof_builtins(&mut base_env, fty);
+            }
+        }
+
+        // Collect all schema nodes (`Data` ∪ `Struct`) and build their direct dependency graph
+        // (expanding 1-hop through `acyclic_aliases` so alias-mediated schema chains stay ordered).
+        let mut schema_nodes: Vec<SlotPath> =
+            Vec::with_capacity(lowered_obj_data.len() + lowered_obj_structs.len());
+        let mut schema_set: BTreeSet<SlotPath> = BTreeSet::new();
+        for p in lowered_obj_data.keys().chain(lowered_obj_structs.keys()) {
+            if schema_set.insert(p.clone()) {
+                schema_nodes.push(p.clone());
+            }
+        }
+
+        let collect_obj_schema_refs = |root: &ObjTerm, out: &mut BTreeSet<SlotPath>| {
+            let mut stack: Vec<&ObjTerm> = vec![root];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    ObjTerm::Slot(crate::ast::SlotRef::Final { depth: 0, path }) => {
+                        out.insert(path.clone());
+                    }
+                    ObjTerm::DataTy { data, .. }
+                    | ObjTerm::Ctor { data, .. }
+                    | ObjTerm::MatchData { data, .. } => {
+                        if let crate::ast::SchemaRef::Final { depth: 0, path } = data {
+                            out.insert(path.clone());
+                        }
+                    }
+                    ObjTerm::NewStruct { schema, .. } | ObjTerm::WithStruct { schema, .. } => {
+                        if let crate::ast::SchemaRef::Final { depth: 0, path } = schema {
+                            out.insert(path.clone());
+                        }
+                    }
+                    _ => {}
                 }
-                let mut env = base_env.clone();
-                if !info.impl_deps.is_empty() {
-                    insert_pending_impl_paths(
-                        &mut env,
-                        &info.impl_deps,
-                        &lowered_obj_terms,
-                        &done_terms,
-                        &done_abstracts,
-                    );
+                let _ = cur.try_visit_children(&mut |_, c| -> Result<(), ()> {
+                    stack.push(c);
+                    Ok(())
+                });
+            }
+        };
+
+        // Precompute schema refs per early alias so schema -> alias -> schema edges are captured.
+        let mut alias_schema_refs: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
+        for ap in &acyclic_aliases {
+            if let Some(pt) = lowered_obj_terms.get(ap) {
+                let mut refs = BTreeSet::new();
+                collect_obj_schema_refs(&pt.contract, &mut refs);
+                for l in &pt.layers {
+                    collect_obj_schema_refs(&l.term, &mut refs);
                 }
+                refs.retain(|r| schema_set.contains(r));
+                if !refs.is_empty() {
+                    alias_schema_refs.insert(ap.clone(), refs);
+                }
+            }
+        }
+
+        let mut schema_deps: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
+        let mut rev_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
+        let mut early_alias_schema_users: BTreeSet<SlotPath> = BTreeSet::new();
+        let early_alias_set: BTreeSet<SlotPath> = early_alias_paths.iter().cloned().collect();
+        for p in &schema_nodes {
+            let mut raw_refs = BTreeSet::new();
+            if let Some(info) = lowered_obj_data.get(p) {
                 for (_, pty) in &info.params {
-                    crate::abelian::insert_used_obj_proof_builtins(&mut env, pty);
+                    collect_obj_schema_refs(pty, &mut raw_refs);
                 }
                 for (_, cfields) in &info.ctors {
                     for (_, fty) in cfields {
-                        crate::abelian::insert_used_obj_proof_builtins(&mut env, fty);
+                        collect_obj_schema_refs(fty, &mut raw_refs);
                     }
                 }
-                let mut locals = Vec::new();
-                let mut k_params = Vec::with_capacity(info.params.len());
-                let mut k_ctors = Vec::with_capacity(info.ctors.len());
-                let mut synth = SynthCtx {
-                    env: &mut env,
-                    data: &done_data,
-                    structs: &done_structs,
-                    impl_deps: &info.impl_deps,
-                    slot: dp,
-                    next_meta: 0,
-                    subst_budget: MAX_SYNTH_SUBST_NODES,
-                };
-                for (u, pty) in &info.params {
-                    let sp = synth.synth_term(&mut locals, pty, None)?;
-                    locals.push((*u, sp.clone()));
-                    k_params.push((*u, sp));
-                }
-                for (cname, cfields) in &info.ctors {
-                    let mut kf = Vec::with_capacity(cfields.len());
-                    for (u, fty) in cfields {
-                        let sf = synth.synth_term(&mut locals, fty, None)?;
-                        kf.push((*u, sf));
-                    }
-                    k_ctors.push(CtorDecl {
-                        name: cname.clone(),
-                        fields: kf,
-                    });
-                }
-                data_params_ready.insert(dp.clone(), k_params.clone());
-                next_data.insert(
-                    dp.clone(),
-                    ResolvedDataInfo {
-                        params: k_params,
-                        ctors: k_ctors,
-                        is_opaque: info.is_opaque,
-                        mode: info.mode,
-                        impl_deps: info.impl_deps.clone(),
-                    },
-                );
-            }
-            for (sp, info) in lowered_obj_structs {
-                if round == 0 && done_structs.contains_key(sp) {
-                    continue;
-                }
-                if round > 0 && !raw_struct_needs_synthesis(info, lowered_obj_data) {
-                    continue;
-                }
-                let mut env = base_env.clone();
-                if !info.impl_deps.is_empty() {
-                    insert_pending_impl_paths(
-                        &mut env,
-                        &info.impl_deps,
-                        &lowered_obj_terms,
-                        &done_terms,
-                        &done_abstracts,
-                    );
-                }
+                raw_refs.extend(info.impl_deps.iter().cloned());
+            } else if let Some(info) = lowered_obj_structs.get(p) {
                 for (_, fty) in &info.fields {
-                    crate::abelian::insert_used_obj_proof_builtins(&mut env, fty);
+                    collect_obj_schema_refs(fty, &mut raw_refs);
                 }
-                let mut locals = Vec::new();
-                let mut k_fields = Vec::with_capacity(info.fields.len());
-                let mut synth = SynthCtx {
-                    env: &mut env,
-                    data: &done_data,
-                    structs: &done_structs,
-                    impl_deps: &info.impl_deps,
-                    slot: sp,
-                    next_meta: 0,
-                    subst_budget: MAX_SYNTH_SUBST_NODES,
-                };
-                for (fname, fty) in &info.fields {
-                    k_fields.push((fname.clone(), synth.synth_term(&mut locals, fty, None)?));
-                }
-                next_structs.insert(
-                    sp.clone(),
-                    ResolvedStructInfo {
-                        fields: k_fields,
-                        is_opaque: info.is_opaque,
-                        mode: info.mode,
-                        impl_deps: info.impl_deps.clone(),
-                    },
-                );
+                raw_refs.extend(info.impl_deps.iter().cloned());
             }
-            done_data = next_data;
-            done_structs = next_structs;
-            base_env = build_synth_env(
-                &lowered_obj_terms,
-                &done_terms,
-                &done_abstracts,
-                lowered_obj_data,
-                lowered_obj_structs,
-                &done_data,
-                &done_structs,
-                &data_params_ready,
-                &acyclic_aliases,
-                &elaborate_partial_layers,
-            );
-            let cur_meta: BTreeMap<String, (u32, ResourceMode)> = lowered_obj_data
-                .keys()
-                .chain(
-                    lowered_obj_structs
-                        .iter()
-                        .filter(|(_, s)| s.is_nominal())
-                        .map(|(p, _)| p),
-                )
-                .filter_map(|p| {
-                    let sym = p.env_symbol();
-                    base_env
-                        .get_inductive(&sym)
-                        .map(|ind| (sym, (ind.level, ind.mode)))
-                })
-                .collect();
-            let any_upgraded = if round == 0 {
-                cur_meta.iter().any(|(sym, &(lvl, m))| {
-                    let sp = SlotPath::from_dotted(sym);
-                    let decl_m = lowered_obj_data
-                        .get(&sp)
-                        .map(|d| d.mode)
-                        .or_else(|| lowered_obj_structs.get(&sp).map(|s| s.mode))
-                        .unwrap_or(ResourceMode::UNRESTRICTED);
-                    lvl > 0 || m != decl_m
-                })
-            } else {
-                cur_meta != prev_meta
-            };
-            prev_meta = cur_meta;
-            if !any_upgraded {
+            let mut deps = BTreeSet::new();
+            for r in &raw_refs {
+                if early_alias_set.contains(r) {
+                    early_alias_schema_users.insert(p.clone());
+                }
+                if schema_set.contains(r) {
+                    deps.insert(r.clone());
+                } else if let Some(arefs) = alias_schema_refs.get(r) {
+                    deps.extend(arefs.iter().cloned());
+                }
+            }
+            for d in &deps {
+                rev_schema_deps
+                    .entry(d.clone())
+                    .or_default()
+                    .push(p.clone());
+            }
+            schema_deps.insert(p.clone(), deps);
+        }
+
+        // Iterative Tarjan SCC over `schema_nodes` -> reverse topological order (deps first!).
+        let schema_sccs: Vec<Vec<SlotPath>> = {
+            struct Frame<'a> {
+                v: &'a SlotPath,
+                neighbors: Vec<&'a SlotPath>,
+                next_idx: usize,
+            }
+            let mut index = 0usize;
+            let mut indices: BTreeMap<&SlotPath, usize> = BTreeMap::new();
+            let mut lowlink: BTreeMap<&SlotPath, usize> = BTreeMap::new();
+            let mut on_stack: BTreeSet<&SlotPath> = BTreeSet::new();
+            let mut tstack: Vec<&SlotPath> = Vec::new();
+            let mut call_stack: Vec<Frame<'_>> = Vec::new();
+            let mut out_sccs: Vec<Vec<SlotPath>> = Vec::new();
+            for root in &schema_nodes {
+                if indices.contains_key(root) {
+                    continue;
+                }
+                indices.insert(root, index);
+                lowlink.insert(root, index);
+                index += 1;
+                tstack.push(root);
+                on_stack.insert(root);
+                let neighbors = schema_deps
+                    .get(root)
+                    .map(|ds| ds.iter().collect())
+                    .unwrap_or_default();
+                call_stack.push(Frame {
+                    v: root,
+                    neighbors,
+                    next_idx: 0,
+                });
+                while let Some(fr) = call_stack.last_mut() {
+                    if fr.next_idx < fr.neighbors.len() {
+                        let w = fr.neighbors[fr.next_idx];
+                        fr.next_idx += 1;
+                        if !indices.contains_key(w) {
+                            indices.insert(w, index);
+                            lowlink.insert(w, index);
+                            index += 1;
+                            tstack.push(w);
+                            on_stack.insert(w);
+                            let wn = schema_deps
+                                .get(w)
+                                .map(|ds| ds.iter().collect())
+                                .unwrap_or_default();
+                            call_stack.push(Frame {
+                                v: w,
+                                neighbors: wn,
+                                next_idx: 0,
+                            });
+                        } else if on_stack.contains(w) {
+                            let iw = indices[w];
+                            let lv = lowlink.get_mut(fr.v).unwrap();
+                            if iw < *lv {
+                                *lv = iw;
+                            }
+                        }
+                    } else {
+                        let v = fr.v;
+                        call_stack.pop();
+                        if lowlink[v] == indices[v] {
+                            let mut scc = Vec::new();
+                            while let Some(w) = tstack.pop() {
+                                on_stack.remove(w);
+                                scc.push(w.clone());
+                                if w == v {
+                                    break;
+                                }
+                            }
+                            scc.sort();
+                            out_sccs.push(scc);
+                        }
+                        if let Some(parent) = call_stack.last() {
+                            let lv = lowlink[v];
+                            let lp = lowlink.get_mut(parent.v).unwrap();
+                            if lv < *lp {
+                                *lp = lv;
+                            }
+                        }
+                    }
+                }
+            }
+            out_sccs
+        };
+
+        let mut scc_idx_of: BTreeMap<SlotPath, usize> = BTreeMap::new();
+        for (si, scc) in schema_sccs.iter().enumerate() {
+            for p in scc {
+                scc_idx_of.insert(p.clone(), si);
+            }
+        }
+
+        let mut registered_meta: BTreeMap<String, (u32, ResourceMode)> = schema_nodes
+            .iter()
+            .filter_map(|p| {
+                let sym = p.env_symbol();
+                base_env
+                    .get_inductive(&sym)
+                    .map(|ind| (sym, (ind.level, ind.mode)))
+            })
+            .collect();
+
+        let max_rounds = schema_nodes.len().saturating_add(2);
+        let max_stage2_ops = schema_nodes.len().saturating_mul(16).clamp(1_024, 200_000);
+        let mut stage2_ops = 0usize;
+        let mut dirty: BTreeSet<SlotPath> = BTreeSet::new();
+
+        for round in 0..max_rounds {
+            let mut next_dirty: BTreeSet<SlotPath> = BTreeSet::new();
+            let mut round_upgraded_any = false;
+
+            for (cur_si, scc) in schema_sccs.iter().enumerate() {
+                let mut scc_changed_ast = false;
+                for p in scc {
+                    let is_data = lowered_obj_data.contains_key(p);
+                    if is_data {
+                        let info = &lowered_obj_data[p];
+                        let should_synth = if round == 0 {
+                            !done_data.contains_key(p)
+                        } else {
+                            dirty.contains(p) && raw_data_needs_synthesis(info, lowered_obj_data)
+                        };
+                        if !should_synth {
+                            continue;
+                        }
+                        stage2_ops += 1;
+                        if stage2_ops > max_stage2_ops {
+                            return Err(ObjError::KernelCheckFailed {
+                                slot: p.clone(),
+                                err: KernelError::ReductionFuelExhausted,
+                            });
+                        }
+                        let mut cloned_env;
+                        let env_ref: &mut Env = if info.impl_deps.is_empty() {
+                            &mut base_env
+                        } else {
+                            cloned_env = base_env.clone();
+                            insert_pending_impl_paths(
+                                &mut cloned_env,
+                                &info.impl_deps,
+                                &lowered_obj_terms,
+                                &done_terms,
+                                &done_abstracts,
+                            );
+                            &mut cloned_env
+                        };
+                        let mut locals = Vec::new();
+                        let mut k_params = Vec::with_capacity(info.params.len());
+                        let mut k_ctors = Vec::with_capacity(info.ctors.len());
+                        let mut synth = SynthCtx {
+                            env: env_ref,
+                            data: &done_data,
+                            structs: &done_structs,
+                            impl_deps: &info.impl_deps,
+                            slot: p,
+                            next_meta: 0,
+                            subst_budget: MAX_SYNTH_SUBST_NODES,
+                        };
+                        for (u, pty) in &info.params {
+                            let sp = synth.synth_term(&mut locals, pty, None)?;
+                            locals.push((*u, sp.clone()));
+                            k_params.push((*u, sp));
+                        }
+                        for (cname, cfields) in &info.ctors {
+                            let mut kf = Vec::with_capacity(cfields.len());
+                            for (u, fty) in cfields {
+                                let sf = synth.synth_term(&mut locals, fty, None)?;
+                                kf.push((*u, sf));
+                            }
+                            k_ctors.push(CtorDecl {
+                                name: cname.clone(),
+                                fields: kf,
+                            });
+                        }
+                        if !info.impl_deps.is_empty() {
+                            for (_, pty) in &k_params {
+                                register_used_synthetic_records(&mut base_env, pty);
+                            }
+                            for c in &k_ctors {
+                                for (_, fty) in &c.fields {
+                                    register_used_synthetic_records(&mut base_env, fty);
+                                }
+                            }
+                        }
+                        data_params_ready.insert(p.clone(), k_params.clone());
+                        done_data.insert(
+                            p.clone(),
+                            ResolvedDataInfo {
+                                params: k_params,
+                                ctors: k_ctors,
+                                is_opaque: info.is_opaque,
+                                mode: info.mode,
+                                impl_deps: info.impl_deps.clone(),
+                            },
+                        );
+                        scc_changed_ast = true;
+                    } else if let Some(info) = lowered_obj_structs.get(p) {
+                        let should_synth = if round == 0 {
+                            !done_structs.contains_key(p)
+                        } else {
+                            dirty.contains(p) && raw_struct_needs_synthesis(info, lowered_obj_data)
+                        };
+                        if !should_synth {
+                            continue;
+                        }
+                        stage2_ops += 1;
+                        if stage2_ops > max_stage2_ops {
+                            return Err(ObjError::KernelCheckFailed {
+                                slot: p.clone(),
+                                err: KernelError::ReductionFuelExhausted,
+                            });
+                        }
+                        let mut cloned_env;
+                        let env_ref: &mut Env = if info.impl_deps.is_empty() {
+                            &mut base_env
+                        } else {
+                            cloned_env = base_env.clone();
+                            insert_pending_impl_paths(
+                                &mut cloned_env,
+                                &info.impl_deps,
+                                &lowered_obj_terms,
+                                &done_terms,
+                                &done_abstracts,
+                            );
+                            &mut cloned_env
+                        };
+                        let mut locals = Vec::new();
+                        let mut k_fields = Vec::with_capacity(info.fields.len());
+                        let mut synth = SynthCtx {
+                            env: env_ref,
+                            data: &done_data,
+                            structs: &done_structs,
+                            impl_deps: &info.impl_deps,
+                            slot: p,
+                            next_meta: 0,
+                            subst_budget: MAX_SYNTH_SUBST_NODES,
+                        };
+                        for (fname, fty) in &info.fields {
+                            k_fields
+                                .push((fname.clone(), synth.synth_term(&mut locals, fty, None)?));
+                        }
+                        if !info.impl_deps.is_empty() {
+                            for (_, fty) in &k_fields {
+                                register_used_synthetic_records(&mut base_env, fty);
+                            }
+                        }
+                        done_structs.insert(
+                            p.clone(),
+                            ResolvedStructInfo {
+                                fields: k_fields,
+                                is_opaque: info.is_opaque,
+                                mode: info.mode,
+                                impl_deps: info.impl_deps.clone(),
+                            },
+                        );
+                        scc_changed_ast = true;
+                    }
+                }
+
+                // Re-register this SCC's inductive group in `base_env` whenever any member
+                // synthesized or was marked dirty (e.g., upstream `(level, mode)` upgraded!).
+                let scc_dirty = round > 0 && scc.iter().any(|p| dirty.contains(p));
+                if scc_changed_ast || scc_dirty {
+                    let mut group: Vec<IndGroupItem> = Vec::new();
+                    for p in scc {
+                        if let Some(d) = done_data.get(p) {
+                            group.push((p.env_symbol(), d.params.clone(), d.ctors.clone(), d.mode));
+                        } else if let Some(s) = done_structs.get(p)
+                            && s.is_nominal()
+                        {
+                            let ctor_fields: Vec<(Usage, Term)> = s
+                                .fields
+                                .iter()
+                                .map(|(_, fty)| {
+                                    let u = if s.mode.is_substructural() {
+                                        Usage::One
+                                    } else {
+                                        Usage::Many
+                                    };
+                                    (u, fty.clone())
+                                })
+                                .collect();
+                            group.push((
+                                p.env_symbol(),
+                                Vec::new(),
+                                vec![CtorDecl {
+                                    name: "Mk".into(),
+                                    fields: ctor_fields,
+                                }],
+                                s.mode,
+                            ));
+                        }
+                    }
+                    if !group.is_empty() {
+                        let _ = base_env.replace_inductive_group(group);
+                    }
+                    for p in scc {
+                        let sym = p.env_symbol();
+                        if let Some(ind) = base_env.get_inductive(&sym) {
+                            let new_m = (ind.level, ind.mode);
+                            let old_m = registered_meta.get(&sym).copied();
+                            if old_m != Some(new_m) {
+                                registered_meta.insert(sym, new_m);
+                                round_upgraded_any = true;
+                                if let Some(deps) = rev_schema_deps.get(p) {
+                                    for dep in deps {
+                                        let dep_si = scc_idx_of[dep];
+                                        // If `dep` is in a later SCC that will still be
+                                        // synthesized in this round, it already sees the
+                                        // updated `base_env`; otherwise queue for next round.
+                                        let will_run_later_this_round = dep_si > cur_si
+                                            && if round == 0 {
+                                                !done_data.contains_key(dep)
+                                                    && !done_structs.contains_key(dep)
+                                            } else {
+                                                dirty.contains(dep)
+                                            };
+                                        if !will_run_later_this_round {
+                                            next_dirty.insert(dep.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If an inductive's `(level, mode)` upgraded, re-queue early-synthesized aliases so
+            // Pass 2 (and any schema referencing those aliases) sees converged levels/modes!
+            if round_upgraded_any && !early_alias_paths.is_empty() {
+                for ap in &early_alias_paths {
+                    let pt = &lowered_obj_terms[ap];
+                    let dt = done_terms.get_mut(ap).unwrap();
+                    for (i, l) in pt.layers.iter().enumerate() {
+                        if needs_synthesis(&l.term, lowered_obj_data) {
+                            dt.layer_terms[i] = None;
+                        }
+                    }
+                }
+                for u in &early_alias_schema_users {
+                    next_dirty.insert(u.clone());
+                }
+                early_alias_paths.clear();
+            }
+
+            if next_dirty.is_empty() {
                 break;
             }
-            // If an inductive's `(level, mode)` upgraded, re-queue early-synthesized aliases so
-            // Pass 2 re-synthesizes them with the converged schema levels/modes!
-            for ap in &early_alias_paths {
-                let pt = &lowered_obj_terms[ap];
-                let dt = done_terms.get_mut(ap).unwrap();
-                for (i, l) in pt.layers.iter().enumerate() {
-                    if needs_synthesis(&l.term, lowered_obj_data) {
-                        dt.layer_terms[i] = None;
-                    }
-                }
-            }
-            early_alias_paths.clear();
+            dirty = next_dirty;
         }
+
+        // Canonical single rebuild of `base_env` after Stage 2 convergence.
+        base_env = build_synth_env(
+            &lowered_obj_terms,
+            &done_terms,
+            &done_abstracts,
+            lowered_obj_data,
+            lowered_obj_structs,
+            &done_data,
+            &done_structs,
+            &data_params_ready,
+            &acyclic_aliases,
+            &elaborate_partial_layers,
+        );
     }
 
     // Unified Pass 1 (`R15-S2-06`): synthesize `Abstract` contracts, `Term` layer contracts, and
