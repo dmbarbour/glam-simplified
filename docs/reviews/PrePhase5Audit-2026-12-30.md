@@ -853,18 +853,39 @@ Vertical slices `S1`–`S5` were audited against `e7275e5`. Three `>= 3` root-ca
 
 ---
 
+### Round 18 Horizontal Audit Ledger (`91d4702` — 11 Unique Actionable: 0 Critical, 8 High, 3 Medium — ALL 11/11 FIXED)
+
+Horizontal passes (`HA`: AST & Representation Boundaries, `HB`: Invariant Duplication & TCB Minimization, `HC`: End-to-End Threat & Cost Flows) audited commit `91d4702` and achieved **0 Critical findings** across all 8 crates + Lean 4 formalization (`29 -> 22 -> 22 -> 11`). Two `>= 3` root-cause clusters (`glam-eval` dynamic `Sort`-returning erasure and `glam-obj` Stage-2/guards/Env reuse) received structural fixes, plus `R18-HB-06` reclaimed 38 non-test LOC inside `glam-kernel` (`4,988 -> 4,950 <= 4,990`).
+
+| ID | Pass | Severity | Location | Summary | Status | Fix Commit |
+|---|---|---|---|---|---|---|
+| **R18-HB-01 / HA-04** | HB, HA | **High** | `glam-kernel/src/check.rs` | `Env::replace_inductive_group` missed `self.decls` dependents (deriving `true = false`) and opaque-global refs; `mentions_target` missed `Term::Ctor` -> scan `self.decls` & match `Term::Ctor` | **FIXED** | `f37f986` (`de943af`) |
+| **R18-HB-05 / HA-05** | HB, HA | **Medium** | `glam-kernel/src/check.rs` | `Term::Lam` omitted `R17-S1-02` `Prop`-sorted `Pi(One, non-Prop, Prop)` check in `Zero` mode (`infer_with_locals`), diverging from `Typing.lean` -> unified `ensure_pi_prop_mult` | **FIXED** | `f37f986` (`de943af`) |
+| **R18-HB-06** | HB *(Low)* | **Low** | `glam-kernel/src/{check,term}.rs` | TCB minimization: factored `for_used_ctx_entries`, `def_eq_eta_by_type`, `ensure_pi_prop_mult`; deleted redundant `(Lam, other)` eta arm & unused `Term::sort`/`Term::layer` (`kernel_loc` `4,988 -> 4,950`) | **FIXED** | `f37f986` (`de943af`) |
+| **R18-HA-01 / HB-02 / HC-05** | HA, HB, HC | **High** | `glam-eval/src/eval.rs` | `eval_inner(Term::Match)` short-circuited `Sort`-returning `Match` to flagless `Value::Erased`, and `apply_callable_to_slot(Term::If)` used static `erased_slot_for_term` -> strict-`Prop` short-circuit & dynamic `eval_dynamic_type_flags` | **FIXED** | `c61a7cb` (`83a3772`) |
+| **R18-HA-02 / HB-03** | HA, HB | **High** | `glam-eval/src/eval.rs` | `Pi(..., Sort)` type-returning functions (`A -> Type u`) were erased in `Let`/`Lam`/HO `App`/`Global`/`If`-callable/`is_function_global` -> preserve `EnvSlot::SecondClass` via `is_runnable_type_fn_ty`/`is_runnable_type_fn_term` | **FIXED** | `c61a7cb` (`83a3772`) |
+| **R18-HA-06** | HA | **Medium** | `glam-eval/src/eval.rs` | Dependent `Term::Pair` ignored `v1`'s runtime `ErasedMeta`; `eval_dynamic_type_flags`/`eval_slot_depth`/`eval_inner(Global)` skipped `Sort::Comp` and dynamic `Sort`-typed globals -> `pair_snd_erased_by_v1` & concrete `Sort`-slot execution | **FIXED** | `c61a7cb` (`83a3772`) |
+| **R18-HC-01** | HC | **High** | `glam-obj/src/infer.rs` | `O(N^3)` Stage-2 schema fixpoint DoS (per-SCC `build_synth_env` rebuilds, `stage2_ops` bypass, unmemoized `O(M * K)` `partition_inductives_by_scc`) -> batched per-round rebuild with full `registered_meta` sync, metered `stage2_ops`, and `O(M + K)` Tarjan memoization | **FIXED** | `f1dfec7` (`7ccbf33`) |
+| **R18-HA-03** | HA | **High** | `glam-obj/src/resolve.rs` | Asymmetric `extra_guarded_contracts` retention across `Abstract`/`Default`/`Introduce`/`Override` caused C3 order-dependence & silent guarded contract changes -> symmetric `!cl.bundle_guards.is_empty() \|\| !contract_bundle_guards.is_empty()` | **FIXED** | `f1dfec7` (`7ccbf33`) |
+| **R18-HC-04** | HC | **Medium** | `glam-obj/src/{cache,infer}.rs` | Unconditional full-`Env` cloning in `check_resolved` (`Abstract`) and `synthesize_object_implicits` Stage 0/1 & Pass 1/2 -> borrow `&schema_env` / `&mut base_env` when `impl_deps.is_empty() && !uses_prior` | **FIXED** | `f1dfec7` (`7ccbf33`) |
+| **R18-HC-02** | HC | **High** | `glam-verify/src/lean_export.rs` | `O(2^N)` slot-DAG blowup & false skipping in `effective_lean_universe_after_apps` / `check_no_promoted_universe_clash` -> cross-slot `slot_effective_universe[(slot, applied)]` + intra-slot `after_apps_memo` + promoted-arg-safe `head_effective_universe_fast` | **FIXED** | `49ddfa0` (`8c49e28`) |
+| **R18-HC-03** | HC | **High** | `glam-db/src/vcs.rs`, `glam-cli/src/http_client.rs` | Witness-auth bypass via `GoalHash`-only cache lookup in `filter_verified_witnesses` and `glam pull` -> verify exact `(backend, witness_trace)` match against `VerifiedLocally` cert or run live local verifier | **FIXED** | `49ddfa0` (`8c49e28`) |
+| **R18-HB-04** | HB | **High** | `glam-obj/src/{envelope,lib}.rs`, `glam-db/src/vcs.rs` | Duplicated `collect_delta_static_spec_refs` omitted `delta.remove_parents` (bundle/pull bypass + `put_spec_tree` CAS corruption) -> single-source `glam_obj::{collect_spec_refs, collect_delta_refs}` | **FIXED** | `49ddfa0` (`8c49e28`) |
+
+---
+
 ## 12. Pre-Phase-5 Certification Scorecard
 
 Before retiring this review and opening Phase 5 implementation branches, every row below records concrete, reproducible evidence:
 
-| Gate | Pass Criterion | Measured Result (`7f3c10c`) | Status |
+| Gate | Pass Criterion | Measured Result (`49ddfa0`) | Status |
 |---|---|---|---|
 | **G1. Reachability & CLI/HTTP Honesty** | Zero unexamined dead passes; 100% CLI flags & HTTP routes verified with error paths | All 8 crates audited; single-source `CliCommand` table + `R3-S5-L5`/`R3-S5-L6` fixed (`fb4562c`) | `[x]` |
-| **G2. Multi-Pass Line-by-Line & Horizontal Review** | Alternating Vertical + Horizontal passes converged at 0 open `Critical`/`High`/`Medium` confirmed bugs | R1–R14 (`452/452`), H1–H4 (`27/27`), R15 (`29/29`), R16 (`22/22`), R17 (`22/22`) ALL closed; entering R18 Horizontal | `[~]` |
-| **G3. Lexer/Parser/Roundtrip & Cache Torture** | 100% AST roundtrip parity; 0 cache-poisoning or false-invalidation bugs | Track 3 + Typed `GlobalKey`/`ObjTerm` + R1–R17 cache/hash/guard hardening (`7f3c10c`) 100% green | `[x]` |
-| **G4. Adversarial `glam-kernel` Soundness & Lean 4 Metatheory** | All 7 adversarial attack classes rejected; kernel simplified & formalized | A1–A3a + R15–R17 soundness fixes (`4,988 <= 4,990` LOC); Lean 4.37.1 `GlamKernel` (`17/17` Lake jobs, `22/22` theorems, 0 `sorryAx`, 0 custom axioms) + live `lean_export` (`17/17` `.lean` files) GREEN | `[x]` |
-| **G5. 3-Way Numerics & LRAT/SMT Integrity** | `whnf == eval == bitblast` across all 8 int widths; 0 forged LRAT accepted; `z3`/`cvc5` 100% agreement | Track 5 + R1–R17 `S4` + live `z3`/`cvc5` differential (`stress_test_external_smt_differential_z3_and_cvc5`) 100% green | `[x]` |
-| **G6. Fuzzing & Structured Differential** | 0 crashes/hangs across 5 wire/parser fuzzers; 0 differential mismatches | Track 6 fuzzers green (`7f3c10c`) | `[x]` |
+| **G2. Multi-Pass Line-by-Line & Horizontal Review** | Alternating Vertical + Horizontal passes converged at 0 open `Critical`/`High`/`Medium` confirmed bugs | R1–R14 (`452/452`), H1–H4 (`27/27`), R15 (`29/29`), R16 (`22/22`), R17 (`22/22`), R18 (`11/11`, `0C`) ALL closed; entering R19 Vertical | `[~]` |
+| **G3. Lexer/Parser/Roundtrip & Cache Torture** | 100% AST roundtrip parity; 0 cache-poisoning or false-invalidation bugs | Track 3 + Typed `GlobalKey`/`ObjTerm` + R1–R18 cache/hash/guard hardening (`49ddfa0`) 100% green | `[x]` |
+| **G4. Adversarial `glam-kernel` Soundness & Lean 4 Metatheory** | All 7 adversarial attack classes rejected; kernel simplified & formalized | A1–A3a + R15–R18 soundness & TCB trim (`4,950 <= 4,990` LOC); Lean 4.37.1 `GlamKernel` (`17/17` Lake jobs, `22/22` theorems, 0 `sorryAx`, 0 custom axioms) + live `lean_export` (`18/18` `.lean` files) GREEN | `[x]` |
+| **G5. 3-Way Numerics & LRAT/SMT Integrity** | `whnf == eval == bitblast` across all 8 int widths; 0 forged LRAT accepted; `z3`/`cvc5` 100% agreement | Track 5 + R1–R18 `S4` + live `z3`/`cvc5` differential (`stress_test_external_smt_differential_z3_and_cvc5`) 100% green | `[x]` |
+| **G6. Fuzzing & Structured Differential** | 0 crashes/hangs across 5 wire/parser fuzzers; 0 differential mismatches | Track 6 fuzzers green (`49ddfa0`) | `[x]` |
 | **G7. Bottom-Up Binary & Disasm Audit** | `readelf` + independent disasm + real execution clean on `x86-64` & `RV64I` (`1T == 4T`) | Track 7 suite green (`qemu-riscv64` + `objdump` + `readelf` verified) + `R6-S3-L4` reach check | `[x]` |
 | **G8. Concentric Scaling & Profiling** | Rings 0–4 `1x->8x <= 9.5x` (+ working `O(n^2)` negative control); `1T == 4T` determinism | Track 8 + doubling ratios (`2.238x`, `2.202x`, `1.956x <= 2.6x`) + `1T == 4T` determinism green | `[x]` |
-| **G9. Stdlib, Hygiene & Full Gate** | All 15 `stdlib/*.glam` audited; `#![forbid(unsafe_code)]`; `./scripts/check.sh --all-stress` green | `198/198` fast (`18.74s <= 30.0s`), `11/11` stress, `9/9` guardrails GREEN (`7f3c10c`) | `[~]` |
+| **G9. Stdlib, Hygiene & Full Gate** | All 15 `stdlib/*.glam` audited; `#![forbid(unsafe_code)]`; `./scripts/check.sh --all-stress` green | `203/203` fast (`29.30s` cold `<= 30.0s`), `11/11` stress, `9/9` guardrails GREEN (`49ddfa0`) | `[~]` |
