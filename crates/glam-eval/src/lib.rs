@@ -483,13 +483,10 @@ mod tests {
             "U64List",
             vec![],
             vec![
-                CtorDecl {
-                    name: "Nil".into(),
-                    fields: vec![],
-                },
-                CtorDecl {
-                    name: "Cons".into(),
-                    fields: vec![
+                CtorDecl::new("Nil", vec![]),
+                CtorDecl::new(
+                    "Cons",
+                    vec![
                         (Usage::Many, u64_ty.clone()),
                         (
                             Usage::Many,
@@ -499,7 +496,7 @@ mod tests {
                             },
                         ),
                     ],
-                },
+                ),
             ],
         )
         .expect("register U64List");
@@ -531,10 +528,12 @@ mod tests {
         // Inside `Cons(h, t)` arm (2 fields): `Var(0) = t`, `Var(1) = h`, `Var(2) = xs`, `Var(3) = self_rec`.
         let sum_rec = Term::Rec {
             mult: Usage::Many,
+            index_params: vec![],
             arg_ty: Box::new(list_ty.clone()),
             ret_ty: Box::new(u64_ty.clone()),
             body: Box::new(Term::Match {
                 scrutinee: Box::new(Term::Var(0)),
+                motive_arity: 0,
                 ret_ty: Box::new(u64_ty.clone()),
                 arms: vec![
                     MatchArm {
@@ -3605,6 +3604,7 @@ mod tests {
                                                             },
                                                             ObjTerm::Match {
                                                                 scrutinee: ObjTerm::Var(0).into(),
+                                                                motive_arity: 0,
                                                                 ret_ty: eq_o.clone().into(),
                                                                 arms: vec![ObjMatchArm {
                                                                     ctor_idx: 0,
@@ -3626,6 +3626,7 @@ mod tests {
                                                             },
                                                             ObjTerm::Match {
                                                                 scrutinee: ObjTerm::Var(0).into(),
+                                                                motive_arity: 0,
                                                                 ret_ty: eq_o.clone().into(),
                                                                 arms: vec![],
                                                             },
@@ -6739,5 +6740,160 @@ mod tests {
                 .expect("R20-HA-L2: eval_env_val_inner must normalize IntVal(U8, 257) to 1"),
             Value::Int(IntKind::U64, 71)
         );
+    }
+
+    #[test]
+    fn phase_t1_indexed_gadt_rec_partial_and_erased_prop_acc_eval() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+        let src = r#"(:tx
+          (:data Ty () (TU64) (TBool))
+          (:introduce interp : (:pi (($t : Ty)) (:Type 0)) =
+            (:lam (($t : Ty))
+              (:match $t Ty (:Type 0)
+                (:arm TU64 () :U64)
+                (:arm TBool () :Bool))))
+          (:data Expr () : ((~t : ^Ty))
+            (LitU64 ($n : :U64) : ((:ctor ^Ty.TU64)))
+            (LitBool ($b : :Bool) : ((:ctor ^Ty.TBool)))
+            (Add ($a : (. (:ctor ^Ty.TU64))) ($b : (. (:ctor ^Ty.TU64))) : ((:ctor ^Ty.TU64)))
+            (IfE (~t : ^Ty)
+                 ($c : (. (:ctor ^Ty.TBool)))
+                 ($th : (. ~t))
+                 ($el : (. ~t))
+                 : (~t)))
+          (:introduce eval :
+            (:pi ((~t : Ty) ($e : (:Data Expr ~t))) (interp ~t)) =
+            (:rec ($self (~t : Ty) ($e : (:Data Expr ~t))) -> (interp ~t)
+              (:match $e Expr (:motive (~ti ~s) (interp ~ti))
+                (:arm LitU64 ($n) $n)
+                (:arm LitBool ($b) $b)
+                (:arm Add ($a $b)
+                  (:u64.add.wrap ($self (:ctor Ty.TU64) $a) ($self (:ctor Ty.TU64) $b)))
+                (:arm IfE (~u $c $th $el)
+                  (:if ($self (:ctor Ty.TBool) $c) ($self ~u $th) ($self ~u $el))))))
+          (:introduce sample_val : :U64 =
+            (eval (:ctor Ty.TU64)
+              (:ctor Expr.IfE (:ctor Ty.TU64)
+                (:ctor Expr.LitBool :true)
+                (:ctor Expr.Add (:ctor Expr.LitU64 19) (:ctor Expr.LitU64 23))
+                (:ctor Expr.LitU64 0))))
+          (:introduce partial_eval_u64 : :U64 =
+            (:let ($f : (:pi (($e : (:Data Expr (:ctor Ty.TU64)))) :U64))
+              (eval (:ctor Ty.TU64))
+              ($f (:ctor Expr.Add (:ctor Expr.LitU64 100) (:ctor Expr.LitU64 23)))))
+          (:data :prop Acc ((~A : (:Type 0)) (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))) : ((~x : ~A))
+            (AccIntro (~x : ~A) (~h : (:pi ((~y : ~A) (~p : (~r ~y ~x))) (. ~A ~r ~y))) : (~x)))
+          (:data Nat () (Z) (S ($ .)))
+          (:data :prop StepNat () : ((~y : ^Nat) (~x : ^Nat))
+            (MkStep (~n : ^Nat) : (~n (:ctor ^Nat.S ~n))))
+          (:introduce step_rel : (:pi ((~y : Nat) (~x : Nat)) :Prop) =
+            (:lam ((~y : Nat) (~x : Nat)) (:Data StepNat ~y ~x)))
+          (:introduce acc0 : (:Data Acc Nat step_rel (:ctor Nat.Z)) =
+            (:ctor Acc.AccIntro (:type-args Nat step_rel) (:ctor Nat.Z)
+              (:lam ((~y : Nat) (~p : (:Data StepNat ~y (:ctor Nat.Z))))
+                (:match ~p StepNat (:Data Acc Nat step_rel ~y)))))
+          (:introduce acc_s :
+            (:pi ((~n : Nat) (~an : (:Data Acc Nat step_rel ~n)))
+              (:Data Acc Nat step_rel (:ctor Nat.S ~n))) =
+            (:lam ((~n : Nat) (~an : (:Data Acc Nat step_rel ~n)))
+              (:ctor Acc.AccIntro (:type-args Nat step_rel) (:ctor Nat.S ~n)
+                (:lam ((~y : Nat) (~p : (:Data StepNat ~y (:ctor Nat.S ~n))))
+                  ((:match ~p StepNat
+                     (:motive (~yi ~xi ~s)
+                       (:pi ((~a : (:Data Acc Nat step_rel
+                                     (:match ~xi Nat Nat (:arm Z () ~yi) (:arm S ($k) $k)))))
+                         (:Data Acc Nat step_rel ~yi)))
+                     (:arm MkStep (~m)
+                       (:lam ((~a : (:Data Acc Nat step_rel ~m))) ~a)))
+                   ~an)))))
+          (:introduce acc2 : (:Data Acc Nat step_rel (:ctor Nat.S (:ctor Nat.S (:ctor Nat.Z)))) =
+            (acc_s (:ctor Nat.S (:ctor Nat.Z)) (acc_s (:ctor Nat.Z) acc0)))
+          (:introduce acc_countdown :
+            (:pi (($n : Nat) (~a : (:Data Acc Nat step_rel $n))) :U64) =
+            (:rec ($go ($m : Nat) (~acc : (:Data Acc Nat step_rel $m))) -> :U64
+              ((:match ~acc Acc
+                 (:motive (~mi ~s) (:pi (($mv : Nat) (~eq : (:Eq Nat $mv ~mi))) :U64))
+                 (:arm AccIntro (~mm ~h)
+                   (:lam (($mv : Nat) (~eq : (:Eq Nat $mv ~mm)))
+                     ((:match $mv Nat
+                        (:motive ($k) (:pi ((~ek : (:Eq Nat $k ~mm))) :U64))
+                        (:arm Z () (:lam ((~ek : (:Eq Nat (:ctor Nat.Z) ~mm))) 10))
+                        (:arm S ($prev)
+                          (:lam ((~ek : (:Eq Nat (:ctor Nat.S $prev) ~mm)))
+                            (:u64.add.wrap 1
+                              ($go $prev
+                                (~h $prev
+                                  (:eq-subst-prop Nat
+                                    (:lam ((~z : Nat)) (:Data StepNat $prev ~z))
+                                    (:ctor Nat.S $prev) ~mm ~ek
+                                    (:ctor StepNat.MkStep $prev))))))))
+                      ~eq))))
+               $m (:refl Nat $m))))
+          (:introduce wf_sample : :U64 =
+            (acc_countdown (:ctor Nat.S (:ctor Nat.S (:ctor Nat.Z))) acc2)))"#;
+        let tx = parse_tx_sexpr(src).expect("parse T1 eval test");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let mut cache = CheckCache::new();
+        let rep = check_object(&mut store, &mut cache, &std_eval_env(), root)
+            .expect("check T1 eval test");
+        let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("sample_val"))
+                .expect("eval GADT sample_val"),
+            Value::Int(IntKind::U64, 42)
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("partial_eval_u64"))
+                .expect("eval partially-applied indexed Rec"),
+            Value::Int(IntKind::U64, 123)
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("acc0"))
+                .expect("Prop Acc ctor erases to Value::Erased"),
+            Value::Erased
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("wf_sample"))
+                .expect("eval well-founded Acc Rec over erased Prop"),
+            Value::Int(IntKind::U64, 12)
+        );
+    }
+
+    #[test]
+    fn phase_t2_stdlib_wf_checks_and_evaluates_log2_nat() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/wf.glam");
+        let src = std::fs::read_to_string(&path).expect("read stdlib/wf.glam");
+        let tx = parse_tx_sexpr(&src).expect("parse stdlib/wf.glam");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let mut cache = CheckCache::new();
+        let rep = check_object(&mut store, &mut cache, &std_eval_env(), root)
+            .expect("check stdlib/wf.glam");
+        let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+        for (slot, expected) in [
+            ("sample.log2_1", 0u64),
+            ("sample.log2_2", 1u64),
+            ("sample.log2_4", 2u64),
+            ("sample.log2_7", 2u64),
+            ("sample.log2_8", 3u64),
+            ("sample.log2_16", 4u64),
+        ] {
+            assert_eq!(
+                ev.eval_slot(&SlotPath::from_dotted(slot))
+                    .unwrap_or_else(|e| panic!("eval {slot}: {e:?}")),
+                Value::Int(IntKind::U64, expected),
+                "stdlib/wf.glam {slot} mismatch"
+            );
+        }
     }
 }

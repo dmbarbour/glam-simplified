@@ -1639,15 +1639,17 @@ fn collect_int_rewrites(
         (
             Term::Match {
                 scrutinee: s1,
+                motive_arity: m1,
                 ret_ty: r1,
                 arms: a1,
             },
             Term::Match {
                 scrutinee: s2,
+                motive_arity: m2,
                 ret_ty: r2,
                 arms: a2,
             },
-        ) if r1 == r2 && a1 == a2 => {
+        ) if m1 == m2 && r1 == r2 && a1 == a2 => {
             path.push(Step::MatchScrut);
             let ns = collect_int_rewrites(
                 env,
@@ -1664,6 +1666,7 @@ fn collect_int_rewrites(
             path.pop();
             Some(Term::Match {
                 scrutinee: Box::new(ns?),
+                motive_arity: *m1,
                 ret_ty: r1.clone(),
                 arms: a1.clone(),
             })

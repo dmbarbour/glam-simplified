@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use glam_hash::{CanonicalHasher, Digest, FactHash, SpecHash};
 use glam_kernel::{
-    CtorDecl, Env, GlobalKey, Term, Usage, check, infer_closed, infer_with_locals,
+    CtorDecl, Env, GlobalKey, InductiveSpec, Term, Usage, check, infer_closed, infer_with_locals,
     is_copyable_type_with_locals, type_resource_mode, whnf,
 };
 
@@ -43,7 +43,8 @@ fn hash_base_env(env: &Env) -> Digest {
         h.write_str(name)
             .write_u8(ind.mode.tag())
             .write_u32(ind.level)
-            .write_bool(ind.is_recursive);
+            .write_bool(ind.is_recursive)
+            .write_bool(ind.is_prop);
         h.write_usize(ind.param_strictly_positive.len());
         for &sp in &ind.param_strictly_positive {
             h.write_bool(sp);
@@ -53,12 +54,21 @@ fn hash_base_env(env: &Env) -> Digest {
             h.write_u8(u.tag());
             pty.encode(&mut h);
         }
+        h.write_usize(ind.indices.len());
+        for (u, ity) in &ind.indices {
+            h.write_u8(u.tag());
+            ity.encode(&mut h);
+        }
         h.write_usize(ind.ctors.len());
         for ctor in &ind.ctors {
             h.write_str(&ctor.name).write_usize(ctor.fields.len());
             for (u, fty) in &ctor.fields {
                 h.write_u8(u.tag());
                 fty.encode(&mut h);
+            }
+            h.write_usize(ctor.ret_indices.len());
+            for r in &ctor.ret_indices {
+                r.encode(&mut h);
             }
         }
     }
@@ -185,8 +195,13 @@ fn check_resolved(
                     schema_env.insert_opaque(GlobalKey::slot(name), contract.clone());
                 }
             }
-            ResolvedSlot::DataDecl { params, ctors, .. } => {
-                for (_, pty) in params {
+            ResolvedSlot::DataDecl {
+                params,
+                indices,
+                ctors,
+                ..
+            } => {
+                for (_, pty) in params.iter().chain(indices.iter()) {
                     crate::infer::register_used_synthetic_records(&mut schema_env, pty);
                     crate::abelian::insert_used_proof_builtins(&mut schema_env, pty);
                 }
@@ -194,6 +209,10 @@ fn check_resolved(
                     for (_, fty) in &c.fields {
                         crate::infer::register_used_synthetic_records(&mut schema_env, fty);
                         crate::abelian::insert_used_proof_builtins(&mut schema_env, fty);
+                    }
+                    for r in &c.ret_indices {
+                        crate::infer::register_used_synthetic_records(&mut schema_env, r);
+                        crate::abelian::insert_used_proof_builtins(&mut schema_env, r);
                     }
                 }
             }
@@ -217,6 +236,7 @@ fn check_resolved(
         match slot {
             ResolvedSlot::DataDecl {
                 params,
+                indices,
                 ctors,
                 impl_deps,
                 ..
@@ -226,12 +246,15 @@ fn check_resolved(
                     schema_explicit_impls.push((path.clone(), dp.clone()));
                 }
                 let mut refs = BTreeSet::new();
-                for (_, pty) in params {
+                for (_, pty) in params.iter().chain(indices.iter()) {
                     crate::infer::collect_term_globals(pty, &mut refs);
                 }
                 for c in ctors {
                     for (_, fty) in &c.fields {
                         crate::infer::collect_term_globals(fty, &mut refs);
+                    }
+                    for r in &c.ret_indices {
+                        crate::infer::collect_term_globals(r, &mut refs);
                     }
                 }
                 schema_worklist.extend(refs);
@@ -321,11 +344,17 @@ fn check_resolved(
             match slot {
                 ResolvedSlot::DataDecl {
                     params,
+                    indices,
                     ctors,
+                    is_prop,
                     mode,
                     ..
                 } => {
-                    data_items.push((path.env_symbol(), params.clone(), ctors.clone(), *mode));
+                    data_items.push(
+                        InductiveSpec::new(path.env_symbol(), params.clone(), ctors.clone(), *mode)
+                            .with_indices(indices.clone())
+                            .with_prop(*is_prop),
+                    );
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
@@ -349,7 +378,9 @@ fn check_resolved(
         match slot {
             ResolvedSlot::DataDecl {
                 params,
+                indices,
                 ctors,
+                is_prop,
                 mode,
                 interface_hash,
                 ..
@@ -357,7 +388,11 @@ fn check_resolved(
                 data_digest_h
                     .write_path(&path.0)
                     .write_digest(interface_hash.digest());
-                ind_group.push((path.env_symbol(), params.clone(), ctors.clone(), *mode));
+                ind_group.push(
+                    InductiveSpec::new(path.env_symbol(), params.clone(), ctors.clone(), *mode)
+                        .with_indices(indices.clone())
+                        .with_prop(*is_prop),
+                );
             }
             ResolvedSlot::StructDecl {
                 fields,
@@ -381,13 +416,10 @@ fn check_resolved(
                         (u, fty.clone())
                     })
                     .collect();
-                ind_group.push((
+                ind_group.push(InductiveSpec::new(
                     path.env_symbol(),
                     Vec::new(),
-                    vec![CtorDecl {
-                        name: "Mk".to_string(),
-                        fields: ctor_fields,
-                    }],
+                    vec![CtorDecl::new("Mk", ctor_fields)],
                     *mode,
                 ));
             }
@@ -413,14 +445,17 @@ fn check_resolved(
             }
         }
     }
-    let ind_names: Vec<String> = ind_group.iter().map(|(n, _, _, _)| n.clone()).collect();
-    for (_, ps, ctors, _) in &ind_group {
-        for (_, pty) in ps {
+    let ind_names: Vec<String> = ind_group.iter().map(|it| it.name.clone()).collect();
+    for item in &ind_group {
+        for (_, pty) in item.params.iter().chain(item.indices.iter()) {
             crate::abelian::insert_used_proof_builtins(reg_env, pty);
         }
-        for c in ctors {
+        for c in &item.ctors {
             for (_, fty) in &c.fields {
                 crate::abelian::insert_used_proof_builtins(reg_env, fty);
+            }
+            for r in &c.ret_indices {
+                crate::abelian::insert_used_proof_builtins(reg_env, r);
             }
         }
     }
@@ -442,6 +477,8 @@ fn check_resolved(
                 .write_u32(ind.level)
                 .write_u8(ind.mode.tag())
                 .write_bool(ind.is_recursive)
+                .write_bool(ind.is_prop)
+                .write_usize(ind.indices.len())
                 .write_usize(ind.param_strictly_positive.len());
             for &sp in &ind.param_strictly_positive {
                 data_digest_h.write_bool(sp);
@@ -529,6 +566,7 @@ fn check_resolved(
             }
             ResolvedSlot::DataDecl {
                 params,
+                indices,
                 ctors,
                 impl_deps,
                 ..
@@ -560,10 +598,24 @@ fn check_resolved(
                         }
                         locals.push((*pm, pty.clone()));
                     }
+                    let p_len = locals.len();
+                    for (im, ity) in indices {
+                        if term_has_match(ity) {
+                            verify_match_opacity_with_locals(
+                                obj,
+                                path,
+                                d_env,
+                                &mut locals,
+                                ity,
+                                impl_deps,
+                            )?;
+                        }
+                        locals.push((*im, ity.clone()));
+                    }
+                    locals.truncate(p_len);
                     for c in ctors {
-                        // All constructor fields are checked strictly in the `params`-only context
-                        // (matching `glam-kernel`, never pushing earlier fields onto `locals`, `R5-S2-01`).
-                        for (_, fty) in &c.fields {
+                        // Dependent CIC field telescope matching `glam-kernel` (`[params..., fields[0..fi]...]`).
+                        for (fm, fty) in &c.fields {
                             if term_has_match(fty) {
                                 verify_match_opacity_with_locals(
                                     obj,
@@ -574,7 +626,21 @@ fn check_resolved(
                                     impl_deps,
                                 )?;
                             }
+                            locals.push((*fm, fty.clone()));
                         }
+                        for ridx in &c.ret_indices {
+                            if term_has_match(ridx) {
+                                verify_match_opacity_with_locals(
+                                    obj,
+                                    path,
+                                    d_env,
+                                    &mut locals,
+                                    ridx,
+                                    impl_deps,
+                                )?;
+                            }
+                        }
+                        locals.truncate(p_len);
                     }
                 }
             }
@@ -950,11 +1016,11 @@ fn verify_match_opacity_with_locals(
         ctx: &OpacityCtx<'_>,
         locals: &mut Vec<(Usage, Term)>,
         scrutinee: &Term,
+        motive_arity: usize,
         ret_ty: &Term,
         arms: &[glam_kernel::MatchArm],
     ) -> Result<(), ObjError> {
         walk(ctx, locals, scrutinee)?;
-        walk(ctx, locals, ret_ty)?;
         // Fail closed: a well-typed `Term::Match` must always infer an inductive scrutinee (`R4-S2-03`).
         let sty = infer_with_locals(ctx.env, locals, scrutinee).map_err(|err| {
             ObjError::KernelCheckFailed {
@@ -990,15 +1056,63 @@ fn verify_match_opacity_with_locals(
                 opaque_type: dpath,
             });
         }
+        let decl = ctx
+            .env
+            .get_inductive(&name)
+            .ok_or_else(|| ObjError::KernelCheckFailed {
+                slot: ctx.caller.clone(),
+                err: glam_kernel::KernelError::UnknownInductive(name.clone()),
+            })?;
+        let p = decl.params.len();
+        let q = decl.indices.len();
+        if args.len() != p + q {
+            return Err(ObjError::KernelCheckFailed {
+                slot: ctx.caller.clone(),
+                err: glam_kernel::KernelError::ArityMismatch(
+                    format!("DataTy::{name}"),
+                    p + q,
+                    args.len(),
+                ),
+            });
+        }
+        let type_args = &args[..p];
+        if motive_arity == 0 {
+            walk(ctx, locals, ret_ty)?;
+        } else {
+            let n0 = locals.len();
+            let res = (|| -> Result<(), ObjError> {
+                let mut budget = ctx.subst_budget.get();
+                for (j, (_, ity)) in decl.indices.iter().enumerate() {
+                    let inst = crate::infer::try_subst_params_under_binders(
+                        ity,
+                        type_args,
+                        j,
+                        &mut budget,
+                    )
+                    .map_err(|_| ObjError::KernelCheckFailed {
+                        slot: ctx.caller.clone(),
+                        err: glam_kernel::KernelError::ReductionFuelExhausted,
+                    })?;
+                    locals.push((Usage::Zero, inst));
+                }
+                ctx.subst_budget.set(budget);
+                let mut margs: Vec<Term> =
+                    type_args.iter().map(|a| a.shift(q as isize, 0)).collect();
+                for j in (0..q).rev() {
+                    margs.push(Term::Var(j));
+                }
+                let dt = Term::DataTy {
+                    name: name.clone(),
+                    args: margs,
+                };
+                locals.push((Usage::Zero, if is_b { Term::borrow_ty(dt) } else { dt }));
+                walk(ctx, locals, ret_ty)
+            })();
+            locals.truncate(n0);
+            res?;
+        }
         for arm in arms {
             let n0 = locals.len();
-            let decl = ctx
-                .env
-                .get_inductive(&name)
-                .ok_or_else(|| ObjError::KernelCheckFailed {
-                    slot: ctx.caller.clone(),
-                    err: glam_kernel::KernelError::UnknownInductive(name.clone()),
-                })?;
             let c = decl
                 .ctors
                 .get(arm.ctor_idx)
@@ -1008,17 +1122,15 @@ fn verify_match_opacity_with_locals(
                 })?;
             for (fi, (fm, ft)) in c.fields.iter().enumerate() {
                 let mut budget = ctx.subst_budget.get();
-                let inst_raw =
-                    crate::infer::try_subst_params(ft, &args, &mut budget).map_err(|_| {
-                        ObjError::KernelCheckFailed {
+                let inst =
+                    crate::infer::try_subst_params_under_binders(ft, type_args, fi, &mut budget)
+                        .map_err(|_| ObjError::KernelCheckFailed {
                             slot: ctx.caller.clone(),
                             err: glam_kernel::KernelError::ReductionFuelExhausted,
-                        }
-                    })?;
+                        })?;
                 ctx.subst_budget.set(budget);
-                let inst = inst_raw.shift(fi as isize, 0);
                 let (u, ty) = if is_b && *fm != Usage::Zero {
-                    let bt = if is_copyable_type_with_locals(ctx.env, &locals[..n0], &inst_raw) {
+                    let bt = if is_copyable_type_with_locals(ctx.env, locals, &inst) {
                         inst
                     } else {
                         Term::borrow_ty(inst)
@@ -1085,20 +1197,35 @@ fn verify_match_opacity_with_locals(
         ctx: &OpacityCtx<'_>,
         locals: &mut Vec<(Usage, Term)>,
         mult: Usage,
+        index_params: &[(Usage, Term)],
         arg_ty: &Term,
         ret_ty: &Term,
         body: &Term,
     ) -> Result<(), ObjError> {
-        walk(ctx, locals, arg_ty)?;
-        locals.push((mult, arg_ty.clone()));
-        let r1 = walk(ctx, locals, ret_ty);
-        locals.pop();
+        let n0 = locals.len();
+        let q = index_params.len();
+        let r1 = (|| -> Result<(), ObjError> {
+            for (im, ity) in index_params {
+                walk(ctx, locals, ity)?;
+                locals.push((*im, ity.clone()));
+            }
+            walk(ctx, locals, arg_ty)?;
+            locals.push((mult, arg_ty.clone()));
+            walk(ctx, locals, ret_ty)
+        })();
+        locals.truncate(n0);
         r1?;
-        locals.push((Usage::Many, Term::pi(mult, arg_ty.clone(), ret_ty.clone())));
-        locals.push((mult, arg_ty.shift(1, 0)));
+        let mut fn_ty = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
+        for (im, ity) in index_params.iter().rev() {
+            fn_ty = Term::pi(*im, ity.clone(), fn_ty);
+        }
+        locals.push((Usage::Many, fn_ty));
+        for (j, (im, ity)) in index_params.iter().enumerate() {
+            locals.push((*im, ity.shift(1, j)));
+        }
+        locals.push((mult, arg_ty.shift(1, q)));
         let r2 = walk(ctx, locals, body);
-        locals.pop();
-        locals.pop();
+        locals.truncate(n0);
         r2
     }
 
@@ -1185,9 +1312,10 @@ fn verify_match_opacity_with_locals(
         match term {
             Term::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
-            } => walk_match(ctx, locals, scrutinee, ret_ty, arms),
+            } => walk_match(ctx, locals, scrutinee, *motive_arity, ret_ty, arms),
             Term::Pi {
                 mult,
                 param_ty,
@@ -1240,10 +1368,11 @@ fn verify_match_opacity_with_locals(
             Term::LetPair { pair, body } => walk_let_pair(ctx, locals, pair, body),
             Term::Rec {
                 mult,
+                index_params,
                 arg_ty,
                 ret_ty,
                 body,
-            } => walk_rec(ctx, locals, *mult, arg_ty, ret_ty, body),
+            } => walk_rec(ctx, locals, *mult, index_params, arg_ty, ret_ty, body),
             Term::Borrow { target, obs, cont } => walk_borrow(ctx, locals, target, obs, cont),
             other => other.try_visit_children(&mut |_, c| walk(ctx, locals, c)),
         }

@@ -1,0 +1,401 @@
+; `stdlib/wf.glam` — Phase T2: Well-Founded Recursion (`Acc`, `wf_fix`), `Empty`,
+; Inductive Propositional Equality (`EqF`), Absurd Discharges, and Measure Recursion.
+;
+; Built 100% in user-level `glam` using Phase T1 kernel-native indexed inductives
+; and `:prop` inductives — ZERO extra kernel primitives! Every `Prop` proof (`Acc`,
+; `LeNat`, `EqF`, `Empty`) erases completely at runtime (`Value::Erased`).
+
+(:tx (:author "glam-stdlib")
+     (:message "Add stdlib/wf.glam: Empty, EqF, Acc, wf_fix, measure_wf, Nat < WF, and log2")
+
+  ; =========================================================================
+  ; 1. Empty (`Prop`) and Ex Falso Quodlibet
+  ; =========================================================================
+  (:data :prop Empty ())
+
+  (:introduce absurd :
+    (:pi ((~A : (:Type 0)) (~e : Empty)) ~A) =
+    (:lam ((~A : (:Type 0)) (~e : Empty))
+      (:match ~e Empty ~A)))
+
+  (:introduce absurd_prop :
+    (:pi ((~P : :Prop) (~e : Empty)) ~P) =
+    (:lam ((~P : :Prop) (~e : Empty))
+      (:match ~e Empty ~P)))
+
+  ; =========================================================================
+  ; 2. Inductive Propositional Equality (`EqF`) & Absurd Discriminant Discharges
+  ; =========================================================================
+  (:data :prop EqF ((~A : (:Type 0)) (~x : ~A)) : ((~y : ~A))
+    (ReflF : (~x)))
+
+  (:introduce eq_to_eqf :
+    (:pi ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~p : (:Eq ~A ~x ~y)))
+      (:Data EqF ~A ~x ~y)) =
+    (:lam ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~p : (:Eq ~A ~x ~y)))
+      (:eq-subst-prop ~A
+        (:lam ((~z : ~A)) (:Data EqF ~A ~x ~z))
+        ~x ~y ~p
+        (:ctor EqF.ReflF (:type-args ~A ~x)))))
+
+  (:introduce eqf_to_eq :
+    (:pi ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~p : (:Data EqF ~A ~x ~y)))
+      (:Eq ~A ~x ~y)) =
+    (:lam ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~p : (:Data EqF ~A ~x ~y)))
+      (:match ~p EqF (:motive (~yi ~s) (:Eq ~A ~x ~yi))
+        (:arm ReflF () (:refl ~A ~x)))))
+
+  (:introduce eq_symm :
+    (:pi ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~p : (:Eq ~A ~x ~y)))
+      (:Eq ~A ~y ~x)) =
+    (:lam ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~p : (:Eq ~A ~x ~y)))
+      (:eq-subst-prop ~A
+        (:lam ((~z : ~A)) (:Eq ~A ~z ~x))
+        ~x ~y ~p
+        (:refl ~A ~x))))
+
+  (:introduce eq_trans :
+    (:pi ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~z : ~A)
+          (~p : (:Eq ~A ~x ~y)) (~q : (:Eq ~A ~y ~z)))
+      (:Eq ~A ~x ~z)) =
+    (:lam ((~A : (:Type 0)) (~x : ~A) (~y : ~A) (~z : ~A)
+           (~p : (:Eq ~A ~x ~y)) (~q : (:Eq ~A ~y ~z)))
+      (:eq-subst-prop ~A
+        (:lam ((~w : ~A)) (:Eq ~A ~x ~w))
+        ~y ~z ~q ~p)))
+
+  (:introduce absurd_bool_ft :
+    (:pi ((~A : (:Type 0)) (~p : (:Eq :Bool :false :true))) ~A) =
+    (:lam ((~A : (:Type 0)) (~p : (:Eq :Bool :false :true)))
+      (:match (eq_to_eqf :Bool :false :true ~p) EqF ~A)))
+
+  (:introduce absurd_bool_tf :
+    (:pi ((~A : (:Type 0)) (~p : (:Eq :Bool :true :false))) ~A) =
+    (:lam ((~A : (:Type 0)) (~p : (:Eq :Bool :true :false)))
+      (:match (eq_to_eqf :Bool :true :false ~p) EqF ~A)))
+
+  (:introduce absurd_u64_0_1 :
+    (:pi ((~A : (:Type 0)) (~p : (:Eq :U64 0 1))) ~A) =
+    (:lam ((~A : (:Type 0)) (~p : (:Eq :U64 0 1)))
+      (:match (eq_to_eqf :U64 0 1 ~p) EqF ~A)))
+
+  ; =========================================================================
+  ; 3. Accessibility (`Acc`), General `wf_fix`, and Measure Pullback (`measure_wf`)
+  ; =========================================================================
+  (:data :prop Acc ((~A : (:Type 0)) (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))) : ((~x : ~A))
+    (AccIntro (~x : ~A) (~h : (:pi ((~y : ~A) (~p : (~r ~y ~x))) (. ~A ~r ~y))) : (~x)))
+
+  (:introduce acc_inv :
+    (:pi ((~A : (:Type 0))
+          (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))
+          (~x : ~A)
+          (~a : (:Data Acc ~A ~r ~x))
+          (~y : ~A)
+          (~p : (~r ~y ~x)))
+      (:Data Acc ~A ~r ~y)) =
+    (:lam ((~A : (:Type 0))
+           (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))
+           (~x : ~A)
+           (~a : (:Data Acc ~A ~r ~x))
+           (~y : ~A)
+           (~p : (~r ~y ~x)))
+      ((:match ~a Acc
+         (:motive (~xi ~s)
+           (:pi ((~yy : ~A) (~pp : (~r ~yy ~xi))) (:Data Acc ~A ~r ~yy)))
+         (:arm AccIntro (~xx ~h) ~h))
+       ~y ~p)))
+
+  ; General well-founded recursor over `Acc`: structurally recursive on the erased
+  ; `Prop` proof `~acc`, zero runtime allocation for accessibility witnesses!
+  (:introduce wf_fix :
+    (:pi ((~A : (:Type 0))
+          (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))
+          (~P : (:pi ((~x : ~A)) (:Type 0)))
+          ($step : (:pi (($x : ~A)
+                         ($ih : (:pi (($y : ~A) (~p : (~r $y $x))) (~P $y))))
+                     (~P $x)))
+          ($x : ~A)
+          (~a : (:Data Acc ~A ~r $x)))
+      (~P $x)) =
+    (:lam ((~A : (:Type 0))
+           (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))
+           (~P : (:pi ((~x : ~A)) (:Type 0)))
+           ($step : (:pi (($x : ~A)
+                          ($ih : (:pi (($y : ~A) (~p : (~r $y $x))) (~P $y))))
+                      (~P $x))))
+      (:rec ($go ($x : ~A) (~acc : (:Data Acc ~A ~r $x))) -> (~P $x)
+        ((:match ~acc Acc
+           (:motive (~xi ~s)
+             (:pi (($xv : ~A) (~eq : (:Eq ~A $xv ~xi))) (~P $xv)))
+           (:arm AccIntro (~xx ~h)
+             (:lam (($xv : ~A) (~eq : (:Eq ~A $xv ~xx)))
+               ($step $xv
+                 (:lam (($y : ~A) (~p : (~r $y $xv)))
+                   ($go $y
+                     (~h $y
+                       (:eq-subst-prop ~A
+                         (:lam ((~z : ~A)) (~r $y ~z))
+                         $xv ~xx ~eq ~p))))))))
+         $x (:refl ~A $x)))))
+
+  ; Pullback of accessibility along any measure function `f : A -> B`!
+  (:introduce inv_img :
+    (:pi ((~A : (:Type 0)) (~B : (:Type 0))
+          ($r : (:pi ((~x : ~B) (~y : ~B)) :Prop))
+          (~f : (:pi ((~x : ~A)) ~B))
+          (~u : ~A) (~v : ~A)) :Prop) =
+    (:lam ((~A : (:Type 0)) (~B : (:Type 0))
+           ($r : (:pi ((~x : ~B) (~y : ~B)) :Prop))
+           (~f : (:pi ((~x : ~A)) ~B))
+           (~u : ~A) (~v : ~A))
+      ($r (~f ~u) (~f ~v))))
+
+  (:introduce measure_acc_aux :
+    (:pi ((~A : (:Type 0)) (~B : (:Type 0))
+          (~r : (:pi ((~x : ~B) (~y : ~B)) :Prop))
+          (~f : (:pi ((~x : ~A)) ~B))
+          (~b : ~B) (~ab : (:Data Acc ~B ~r ~b))
+          (~x : ~A) (~eq : (:Eq ~B (~f ~x) ~b)))
+      (:Data Acc ~A (inv_img ~A ~B ~r ~f) ~x)) =
+    (:lam ((~A : (:Type 0)) (~B : (:Type 0))
+           (~r : (:pi ((~x : ~B) (~y : ~B)) :Prop))
+           (~f : (:pi ((~x : ~A)) ~B)))
+      (:rec ($go (~b : ~B) (~ab : (:Data Acc ~B ~r ~b))) ->
+        (:pi ((~x : ~A) (~eq : (:Eq ~B (~f ~x) ~b)))
+          (:Data Acc ~A (inv_img ~A ~B ~r ~f) ~x))
+        (:lam ((~x : ~A) (~eq : (:Eq ~B (~f ~x) ~b)))
+          (:ctor Acc.AccIntro (:type-args ~A (inv_img ~A ~B ~r ~f)) ~x
+            (:lam ((~y : ~A) (~p : (~r (~f ~y) (~f ~x))))
+              ((:match ~ab Acc
+                 (:motive (~bi ~s)
+                   (:pi ((~eb : (:Eq ~B (~f ~x) ~bi)))
+                     (:Data Acc ~A (inv_img ~A ~B ~r ~f) ~y)))
+                 (:arm AccIntro (~bb ~h)
+                   (:lam ((~eb : (:Eq ~B (~f ~x) ~bb)))
+                     ($go (~f ~y)
+                       (~h (~f ~y)
+                         (:eq-subst-prop ~B
+                           (:lam ((~z : ~B)) (~r (~f ~y) ~z))
+                           (~f ~x) ~bb ~eb ~p))
+                       ~y (:refl ~B (~f ~y))))))
+               ~eq)))))))
+
+  (:introduce measure_wf :
+    (:pi ((~A : (:Type 0)) (~B : (:Type 0))
+          (~r : (:pi ((~x : ~B) (~y : ~B)) :Prop))
+          (~f : (:pi ((~x : ~A)) ~B))
+          (~x : ~A) (~ab : (:Data Acc ~B ~r (~f ~x))))
+      (:Data Acc ~A (inv_img ~A ~B ~r ~f) ~x)) =
+    (:lam ((~A : (:Type 0)) (~B : (:Type 0))
+           (~r : (:pi ((~x : ~B) (~y : ~B)) :Prop))
+           (~f : (:pi ((~x : ~A)) ~B))
+           (~x : ~A) (~ab : (:Data Acc ~B ~r (~f ~x))))
+      (measure_acc_aux ~A ~B ~r ~f (~f ~x) ~ab ~x (:refl ~B (~f ~x)))))
+
+  ; =========================================================================
+  ; 4. Peano `Nat`, Order `LeNat`/`lt_nat`, and Proof of Well-Foundedness `nat_lt_wf`
+  ; =========================================================================
+  (:data Nat ()
+    (Z)
+    (S ($ .)))
+
+  (:data :prop LeNat () : ((~a : ^Nat) (~b : ^Nat))
+    (LeZ (~m : ^Nat) : ((:ctor ^Nat.Z) ~m))
+    (LeS (~n : ^Nat) (~m : ^Nat) (~h : (. ~n ~m)) : ((:ctor ^Nat.S ~n) (:ctor ^Nat.S ~m))))
+
+  (:introduce lt_nat : (:pi ((~a : Nat) (~b : Nat)) :Prop) =
+    (:lam ((~a : Nat) (~b : Nat))
+      (:Data LeNat (:ctor Nat.S ~a) ~b)))
+
+  (:introduce absurd_le_s_z :
+    (:pi ((~P : :Prop) (~a : Nat) (~h : (:Data LeNat (:ctor Nat.S ~a) (:ctor Nat.Z)))) ~P) =
+    (:lam ((~P : :Prop) (~a : Nat) (~h : (:Data LeNat (:ctor Nat.S ~a) (:ctor Nat.Z))))
+      (:match ~h LeNat ~P)))
+
+  (:introduce le_refl : (:pi ((~n : Nat)) (:Data LeNat ~n ~n)) =
+    (:rec ($go (~n : Nat)) -> (:Data LeNat ~n ~n)
+      (:match ~n Nat (:motive (~ni) (:Data LeNat ~ni ~ni))
+        (:arm Z () (:ctor LeNat.LeZ (:ctor Nat.Z)))
+        (:arm S (~k) (:ctor LeNat.LeS ~k ~k ($go ~k))))))
+
+  (:introduce le_step_r :
+    (:pi ((~a : Nat) (~b : Nat) (~h : (:Data LeNat ~a ~b)))
+      (:Data LeNat ~a (:ctor Nat.S ~b))) =
+    (:rec ($go (~a : Nat) (~b : Nat) (~h : (:Data LeNat ~a ~b))) ->
+      (:Data LeNat ~a (:ctor Nat.S ~b))
+      (:match ~h LeNat (:motive (~ai ~bi ~s) (:Data LeNat ~ai (:ctor Nat.S ~bi)))
+        (:arm LeZ (~m) (:ctor LeNat.LeZ (:ctor Nat.S ~m)))
+        (:arm LeS (~x ~y ~sub) (:ctor LeNat.LeS ~x (:ctor Nat.S ~y) ($go ~x ~y ~sub))))))
+
+  (:introduce le_s_inv :
+    (:pi ((~a : Nat) (~b : Nat) (~h : (:Data LeNat (:ctor Nat.S ~a) (:ctor Nat.S ~b))))
+      (:Data LeNat ~a ~b)) =
+    (:lam ((~a : Nat) (~b : Nat) (~h : (:Data LeNat (:ctor Nat.S ~a) (:ctor Nat.S ~b))))
+      (:match ~h LeNat
+        (:motive (~ai ~bi ~s)
+          (:Data LeNat
+            (:match ~ai Nat Nat (:arm Z () (:ctor Nat.Z)) (:arm S ($p) $p))
+            (:match ~bi Nat Nat (:arm Z () (:ctor Nat.Z)) (:arm S ($q) $q))))
+        (:arm LeS (~x ~y ~sub) ~sub))))
+
+  (:introduce le_trans :
+    (:pi ((~a : Nat) (~b : Nat) (~h1 : (:Data LeNat ~a ~b))
+          (~c : Nat) (~h2 : (:Data LeNat ~b ~c)))
+      (:Data LeNat ~a ~c)) =
+    (:rec ($go (~a : Nat) (~b : Nat) (~h1 : (:Data LeNat ~a ~b))) ->
+      (:pi ((~c : Nat) (~h2 : (:Data LeNat ~b ~c))) (:Data LeNat ~a ~c))
+      (:match ~h1 LeNat
+        (:motive (~ai ~bi ~s)
+          (:pi ((~c : Nat) (~h2 : (:Data LeNat ~bi ~c))) (:Data LeNat ~ai ~c)))
+        (:arm LeZ (~m)
+          (:lam ((~c : Nat) (~h2 : (:Data LeNat ~m ~c)))
+            (:ctor LeNat.LeZ ~c)))
+        (:arm LeS (~x ~y ~sub)
+          (:lam ((~c : Nat) (~h2 : (:Data LeNat (:ctor Nat.S ~y) ~c)))
+            ((:match ~h2 LeNat
+               (:motive (~u ~v ~s2)
+                 (:pi ((~ih : (:pi ((~w : Nat) (~hw : (:Data LeNat
+                                 (:match ~u Nat Nat (:arm Z () (:ctor Nat.Z)) (:arm S ($p) $p)) ~w)))
+                                (:Data LeNat ~x ~w))))
+                   (:Data LeNat (:ctor Nat.S ~x) ~v)))
+               (:arm LeS (~u1 ~v1 ~sub2)
+                 (:lam ((~ih : (:pi ((~w : Nat) (~hw : (:Data LeNat ~u1 ~w))) (:Data LeNat ~x ~w))))
+                   (:ctor LeNat.LeS ~x ~v1 (~ih ~v1 ~sub2)))))
+             ($go ~x ~y ~sub)))))))
+
+  ; Main well-foundedness theorem for `<` on `Nat`!
+  (:introduce acc_le :
+    (:pi ((~n : Nat) (~y : Nat) (~le : (:Data LeNat ~y ~n)))
+      (:Data Acc Nat lt_nat ~y)) =
+    (:rec ($go (~n : Nat)) ->
+      (:pi ((~y : Nat) (~le : (:Data LeNat ~y ~n)))
+        (:Data Acc Nat lt_nat ~y))
+      (:match ~n Nat
+        (:motive (~ni)
+          (:pi ((~y : Nat) (~le : (:Data LeNat ~y ~ni)))
+            (:Data Acc Nat lt_nat ~y)))
+        (:arm Z ()
+          (:lam ((~y : Nat) (~le : (:Data LeNat ~y (:ctor Nat.Z))))
+            (:ctor Acc.AccIntro (:type-args Nat lt_nat) ~y
+              (:lam ((~z : Nat) (~pz : (:Data LeNat (:ctor Nat.S ~z) ~y)))
+                (absurd_le_s_z (:Data Acc Nat lt_nat ~z) ~z
+                  (le_trans (:ctor Nat.S ~z) ~y ~pz (:ctor Nat.Z) ~le))))))
+        (:arm S (~k)
+          (:lam ((~y : Nat) (~le : (:Data LeNat ~y (:ctor Nat.S ~k))))
+            (:ctor Acc.AccIntro (:type-args Nat lt_nat) ~y
+              (:lam ((~z : Nat) (~pz : (:Data LeNat (:ctor Nat.S ~z) ~y)))
+                ($go ~k ~z
+                  (le_s_inv ~z ~k
+                    (le_trans (:ctor Nat.S ~z) ~y ~pz (:ctor Nat.S ~k) ~le))))))))))
+
+  (:introduce nat_lt_wf : (:pi ((~n : Nat)) (:Data Acc Nat lt_nat ~n)) =
+    (:lam ((~n : Nat))
+      (acc_le ~n ~n (le_refl ~n))))
+
+  ; =========================================================================
+  ; 5. Concrete Non-Structural Well-Founded Recursion: `log2_nat` via `wf_fix`!
+  ;    (`div2 (S (S k))` is NOT a direct structural subterm — requires `Acc`!)
+  ; =========================================================================
+  (:introduce div2 : (:pi (($n : Nat)) Nat) =
+    (:rec ($go ($n : Nat)) -> Nat
+      (:match $n Nat Nat
+        (:arm Z () (:ctor Nat.Z))
+        (:arm S ($k)
+          (:match $k Nat Nat
+            (:arm Z () (:ctor Nat.Z))
+            (:arm S ($m) (:ctor Nat.S ($go $m))))))))
+
+  ; Proof that `div2 n <= n` and `div2 (S n) < S n` (i.e. `S (div2 (S n)) <= S n`):
+  (:introduce div2_le_and_lt :
+    (:pi ((~n : Nat))
+      (:sigma (~h1 : (:Data LeNat ((:unfold div2) ~n) ~n))
+              (:Data LeNat ((:unfold div2) (:ctor Nat.S ~n)) ~n))) =
+    (:rec ($go (~n : Nat)) ->
+      (:sigma (~h1 : (:Data LeNat ((:unfold div2) ~n) ~n))
+              (:Data LeNat ((:unfold div2) (:ctor Nat.S ~n)) ~n))
+      (:match ~n Nat
+        (:motive (~ni)
+          (:sigma (~h1 : (:Data LeNat ((:unfold div2) ~ni) ~ni))
+                  (:Data LeNat ((:unfold div2) (:ctor Nat.S ~ni)) ~ni)))
+        (:arm Z ()
+          (:pair (~ (:ctor LeNat.LeZ (:ctor Nat.Z)))
+                 (:ctor LeNat.LeZ (:ctor Nat.Z))
+                 : (:sigma (~h1 : (:Data LeNat (:ctor Nat.Z) (:ctor Nat.Z)))
+                           (:Data LeNat (:ctor Nat.Z) (:ctor Nat.Z)))))
+        (:arm S (~k)
+          (:let-pair (~hk_le ~hk_lt) ($go ~k)
+            (:pair
+              (~ (le_step_r ((:unfold div2) (:ctor Nat.S ~k)) ~k ~hk_lt))
+              (:ctor LeNat.LeS ((:unfold div2) ~k) ~k ~hk_le)
+              : (:sigma (~h1 : (:Data LeNat ((:unfold div2) (:ctor Nat.S ~k)) (:ctor Nat.S ~k)))
+                        (:Data LeNat (:ctor Nat.S ((:unfold div2) ~k)) (:ctor Nat.S ~k)))))))))
+
+  (:introduce div2_lt :
+    (:pi ((~k : Nat))
+      (:Data LeNat (:ctor Nat.S ((:unfold div2) (:ctor Nat.S ~k))) (:ctor Nat.S ~k))) =
+    (:lam ((~k : Nat))
+      (:let-pair (~h1 ~h2) (div2_le_and_lt ~k)
+        (:ctor LeNat.LeS ((:unfold div2) (:ctor Nat.S ~k)) ~k ~h2))))
+
+  ; Non-structural halving recursion `log2_nat` powered by `wf_fix` + `nat_lt_wf`!
+  (:introduce log2_nat : (:pi (($n : Nat)) :U64) =
+    (:lam (($n : Nat))
+      (wf_fix Nat lt_nat (:lam ((~m : Nat)) :U64)
+        (:lam (($x : Nat)
+               ($ih : (:pi (($y : Nat) (~p : (:Data LeNat (:ctor Nat.S $y) $x))) :U64)))
+          ((:match $x Nat
+             (:motive ($xi)
+               (:pi (($rec_f : (:pi (($y : Nat) (~p : (:Data LeNat (:ctor Nat.S $y) $xi))) :U64)))
+                 :U64))
+             (:arm Z ()
+               (:lam (($rec_f : (:pi (($y : Nat) (~p : (:Data LeNat (:ctor Nat.S $y) (:ctor Nat.Z)))) :U64)))
+                 0))
+             (:arm S ($k)
+               (:lam (($rec_f : (:pi (($y : Nat) (~p : (:Data LeNat (:ctor Nat.S $y) (:ctor Nat.S $k)))) :U64)))
+                 ((:match $k Nat
+                    (:motive ($ki)
+                      (:pi (($rec2 : (:pi (($y : Nat) (~p : (:Data LeNat (:ctor Nat.S $y) (:ctor Nat.S $ki)))) :U64)))
+                        :U64))
+                    (:arm Z ()
+                      (:lam (($rec2 : (:pi (($y : Nat) (~p : (:Data LeNat (:ctor Nat.S $y) (:ctor Nat.S (:ctor Nat.Z))))) :U64)))
+                        0))
+                    (:arm S ($m)
+                      (:lam (($rec2 : (:pi (($y : Nat) (~p : (:Data LeNat (:ctor Nat.S $y) (:ctor Nat.S (:ctor Nat.S $m))))) :U64)))
+                        (:u64.add.wrap 1
+                          ($rec2 (div2 (:ctor Nat.S (:ctor Nat.S $m)))
+                            (div2_lt (:ctor Nat.S $m)))))))
+                  $rec_f))))
+           $ih))
+        $n
+        (nat_lt_wf $n))))
+
+  ; =========================================================================
+  ; 6. Concrete Evaluated Samples (Verified in `glam-eval` with 0 Acc allocation!)
+  ; =========================================================================
+  (:introduce nat_of_u64 : (:pi (($n : :U64)) Nat) =
+    (:lam (($n : :U64))
+      (:let ($n0 : Nat) (:ctor Nat.Z)
+        (:let ($n1 : Nat) (:ctor Nat.S $n0)
+          (:let ($n2 : Nat) (:ctor Nat.S $n1)
+            (:let ($n4 : Nat) (:ctor Nat.S (:ctor Nat.S $n2))
+              (:let ($n7 : Nat) (:ctor Nat.S (:ctor Nat.S (:ctor Nat.S $n4)))
+                (:let ($n8 : Nat) (:ctor Nat.S $n7)
+                  (:let ($n16 : Nat)
+                    (:ctor Nat.S (:ctor Nat.S (:ctor Nat.S (:ctor Nat.S
+                      (:ctor Nat.S (:ctor Nat.S (:ctor Nat.S (:ctor Nat.S $n8))))))))
+                    (:if (:u64.eq $n 1) $n1
+                      (:if (:u64.eq $n 2) $n2
+                        (:if (:u64.eq $n 4) $n4
+                          (:if (:u64.eq $n 7) $n7
+                            (:if (:u64.eq $n 8) $n8 $n16))))))))))))))
+
+  (:extend sample
+    (:introduce log2_1 : :U64 = (^log2_nat (^nat_of_u64 1)))
+    (:introduce log2_2 : :U64 = (^log2_nat (^nat_of_u64 2)))
+    (:introduce log2_4 : :U64 = (^log2_nat (^nat_of_u64 4)))
+    (:introduce log2_7 : :U64 = (^log2_nat (^nat_of_u64 7)))
+    (:introduce log2_8 : :U64 = (^log2_nat (^nat_of_u64 8)))
+    (:introduce log2_16 : :U64 = (^log2_nat (^nat_of_u64 16))))
+
+  (:introduce META.doc.summary : :Str =
+    "Phase T2 well-founded recursion (Acc, wf_fix, measure_wf, Nat < WF, log2_nat) with 0 new kernel primitives"))

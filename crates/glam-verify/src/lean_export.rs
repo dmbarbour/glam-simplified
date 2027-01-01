@@ -27,7 +27,7 @@ use glam_kernel::{
 use glam_obj::abelian::proof_builtin_decl;
 use glam_obj::infer::{
     IndGroupItem, canonical_record_inductive_spec, parse_canonical_record_data_name,
-    partition_inductives_by_scc, try_subst_params,
+    partition_inductives_by_scc, try_subst_params, try_subst_params_under_binders,
 };
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
 
@@ -1060,11 +1060,17 @@ fn build_export_env(
         match slot {
             ResolvedSlot::DataDecl {
                 params,
+                indices,
                 ctors,
+                is_prop,
                 mode,
                 ..
             } => {
-                items.push((sym, params.clone(), ctors.clone(), *mode));
+                items.push(
+                    glam_kernel::InductiveSpec::new(sym, params.clone(), ctors.clone(), *mode)
+                        .with_indices(indices.clone())
+                        .with_prop(*is_prop),
+                );
             }
             ResolvedSlot::StructDecl { fields, mode, .. } => {
                 let ctor_fields: Vec<(Usage, Term)> = fields
@@ -1078,13 +1084,10 @@ fn build_export_env(
                         (u, fty.clone())
                     })
                     .collect();
-                items.push((
+                items.push(glam_kernel::InductiveSpec::new(
                     sym,
                     Vec::new(),
-                    vec![CtorDecl {
-                        name: "Mk".into(),
-                        fields: ctor_fields,
-                    }],
+                    vec![CtorDecl::new("Mk", ctor_fields)],
                     *mode,
                 ));
             }
@@ -1419,9 +1422,10 @@ impl<'a> TermExporter<'a> {
         } else {
             Vec::new()
         };
+        let p_len = decl.params.len().min(scrut.type_args.len());
+        let param_args = &scrut.type_args[..p_len];
         for (fi, (fm, ft)) in cdecl.fields.iter().enumerate() {
-            let inst = try_subst_params(ft, &scrut.type_args, subst_budget)?;
-            let shifted = inst.shift(fi as isize, 0);
+            let shifted = try_subst_params_under_binders(ft, param_args, fi, subst_budget)?;
             let field_local = if scrut.is_borrowed
                 && *fm != Usage::Zero
                 && !is_copyable_type_with_locals(self.env, &check_locals, &shifted)
@@ -1703,13 +1707,15 @@ impl<'a> TermExporter<'a> {
             steps += 1;
             match &cur {
                 Term::Eq { .. } | Term::IsFlat(_) => break Ok(true),
+                Term::DataTy { name, .. } => {
+                    break Ok(self.env.get_inductive(name).is_some_and(|d| d.is_prop));
+                }
                 Term::Sort(_)
                 | Term::UnitTy
                 | Term::BoolTy
                 | Term::IntTy(_)
                 | Term::StrTy
                 | Term::BytesTy
-                | Term::DataTy { .. }
                 | Term::ArrayTy { .. }
                 | Term::Lam { .. }
                 | Term::Pair { .. }
@@ -3295,9 +3301,9 @@ impl<'a> TermExporter<'a> {
                     && let Some(cdecl) = decl.ctors.get(*ctor_idx)
                 {
                     let mut sb = MAX_SUBST_NODES;
-                    // `R16-HB-05`: constructor field types only depend on `type_args` (never prior fields).
+                    let mut env_vals = type_args.to_vec();
                     for ((_, fty), fval) in cdecl.fields.iter().zip(fields.iter()) {
-                        if let Ok(inst_fty) = try_subst_params(fty, type_args, &mut sb) {
+                        if let Ok(inst_fty) = try_subst_params(fty, &env_vals, &mut sb) {
                             if let Some(p_arity) = comp_borrow_codomain_arity(self.env, &inst_fty)
                                 && self.term_emitted_prop_arity(fval, depth + 1)? == Some(p_arity)
                             {
@@ -3308,6 +3314,7 @@ impl<'a> TermExporter<'a> {
                             }
                             self.check_no_promoted_universe_clash(&inst_fty, fval, depth + 1)?;
                         }
+                        env_vals.push(fval.clone());
                     }
                 }
                 let mut parts = vec![format!("@{ind_name}.{cname}")];
@@ -3321,13 +3328,279 @@ impl<'a> TermExporter<'a> {
             }
             Term::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
                 let scrut_s = self.emit_term(scrutinee, depth + 1)?;
+                let scrut = self.resolve_match_scrutinee(scrutinee)?;
+                if *motive_arity > 0 {
+                    let decl = self
+                        .env
+                        .get_inductive(&scrut.data_name)
+                        .ok_or_else(|| format!("unknown inductive '{}' in Match", scrut.data_name))?
+                        .clone();
+                    let p = decl.params.len();
+                    let m = decl.indices.len();
+                    if *motive_arity != m + 1 || scrut.type_args.len() != p + m {
+                        return Err(format!(
+                            "dependent Match motive arity {} mismatch on '{}'",
+                            motive_arity, scrut.data_name
+                        ));
+                    }
+                    let param_args = &scrut.type_args[..p];
+                    let index_args = &scrut.type_args[p..];
+                    let mut subst_budget = MAX_SUBST_NODES;
+                    if arms.is_empty() {
+                        let mut vals = index_args.to_vec();
+                        vals.push((**scrutinee).clone());
+                        let inst_ret = try_subst_params(ret_ty, &vals, &mut subst_budget)?;
+                        let inst_ret_s = self.emit_term(&inst_ret, depth + 1)?;
+                        return Ok(format!("((nomatch {scrut_s}) : {inst_ret_s})"));
+                    }
+                    let (ind_name, ctor_names) =
+                        self.lookup_inductive_and_ctors(&scrut.data_name)?;
+                    let n_idx_wildcards = self
+                        .indexed_inds
+                        .get(&scrut.data_name)
+                        .copied()
+                        .unwrap_or(0);
+                    let has_omitted = arms.len() < decl.ctors.len() && m > 0;
+                    let mut idx_ty_s = Vec::with_capacity(m);
+                    let mut discrs = Vec::with_capacity(m + 1 + if has_omitted { m } else { 0 });
+                    let mut idx_expr_s = Vec::with_capacity(m);
+                    for idx_a in index_args {
+                        let s = self.emit_term(idx_a, depth + 1)?;
+                        idx_expr_s.push(s.clone());
+                        discrs.push(s);
+                    }
+                    discrs.push(scrut_s);
+                    let mbase = self.locals.len();
+                    let mut motive_binders =
+                        Vec::with_capacity(m + 1 + if has_omitted { m } else { 0 });
+                    for (j, (im, ity_decl)) in decl.indices.iter().enumerate() {
+                        let mut env_vals = Vec::with_capacity(p + j);
+                        for pa in param_args {
+                            env_vals.push(if j == 0 {
+                                pa.clone()
+                            } else {
+                                pa.shift(j as isize, 0)
+                            });
+                        }
+                        for k in 0..j {
+                            env_vals.push(Term::Var(j - 1 - k));
+                        }
+                        let inst_ity = try_subst_params(ity_decl, &env_vals, &mut subst_budget)?;
+                        let ity_s = self.emit_term(&inst_ity, depth + 1);
+                        let ity_s = match ity_s {
+                            Ok(s) => s,
+                            Err(e) => {
+                                self.pop_locals(j);
+                                return Err(e);
+                            }
+                        };
+                        idx_ty_s.push(ity_s.clone());
+                        motive_binders.push(format!("(v{} : {ity_s})", mbase + j));
+                        self.push_local(*im, inst_ity, None);
+                    }
+                    let mut s_args = Vec::with_capacity(p + m);
+                    for pa in param_args {
+                        s_args.push(if m == 0 {
+                            pa.clone()
+                        } else {
+                            pa.shift(m as isize, 0)
+                        });
+                    }
+                    for j in 0..m {
+                        s_args.push(Term::Var(m - 1 - j));
+                    }
+                    let raw_scrut_ty = Term::DataTy {
+                        name: scrut.data_name.clone(),
+                        args: s_args,
+                    };
+                    let scrut_binder_ty = if scrut.is_borrowed {
+                        borrow_wrap(raw_scrut_ty)
+                    } else {
+                        raw_scrut_ty
+                    };
+                    let s_ty_s = match self.emit_term(&scrut_binder_ty, depth + 1) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.pop_locals(m);
+                            return Err(e);
+                        }
+                    };
+                    motive_binders.push(format!("(v{} : {s_ty_s})", mbase + m));
+                    self.push_local(Usage::Many, scrut_binder_ty, None);
+                    let motive_body_s = self.emit_term(ret_ty, depth + 1);
+                    self.pop_locals(m + 1);
+                    let motive_body_s = motive_body_s?;
+                    if has_omitted {
+                        for j in 0..m {
+                            discrs.push(format!("(@Eq.refl {} {})", idx_ty_s[j], idx_expr_s[j]));
+                            motive_binders.push(format!(
+                                "(h{}_{j} : (@Eq {} {} v{}))",
+                                mbase,
+                                idx_ty_s[j],
+                                idx_expr_s[j],
+                                mbase + j
+                            ));
+                        }
+                    }
+                    let mut rendered_arms = Vec::with_capacity(decl.ctors.len());
+                    let mut present_ctors: BTreeSet<usize> = BTreeSet::new();
+                    for arm in arms {
+                        present_ctors.insert(arm.ctor_idx);
+                        let cname = ctor_names.get(arm.ctor_idx).ok_or_else(|| {
+                            format!("invalid Match arm ctor_idx {}", arm.ctor_idx)
+                        })?;
+                        let base = self.locals.len();
+                        let n_fields =
+                            self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut subst_budget)?;
+                        let mut pat_vars = Vec::with_capacity(n_idx_wildcards + n_fields);
+                        for _ in 0..n_idx_wildcards {
+                            pat_vars.push("_".to_string());
+                        }
+                        for fi in 0..n_fields {
+                            pat_vars.push(format!("v{}", base + fi));
+                        }
+                        let arm_clash = if self.promoted_levels.is_empty() {
+                            Ok(())
+                        } else {
+                            let cdecl = &decl.ctors[arm.ctor_idx];
+                            let mut field_env = Vec::with_capacity(p + n_fields);
+                            for pa in param_args {
+                                field_env.push(if n_fields == 0 {
+                                    pa.clone()
+                                } else {
+                                    pa.shift(n_fields as isize, 0)
+                                });
+                            }
+                            for fi in 0..n_fields {
+                                field_env.push(Term::Var(n_fields - 1 - fi));
+                            }
+                            let mut mvals = Vec::with_capacity(m + 1);
+                            for ridx in &cdecl.ret_indices {
+                                mvals.push(try_subst_params(ridx, &field_env, &mut subst_budget)?);
+                            }
+                            mvals.push(Term::Ctor {
+                                data_name: scrut.data_name.clone(),
+                                ctor_idx: arm.ctor_idx,
+                                type_args: field_env[..p].to_vec(),
+                                fields: (0..n_fields)
+                                    .map(|fi| Term::Var(n_fields - 1 - fi))
+                                    .collect(),
+                            });
+                            let shifted_ret = if n_fields == 0 {
+                                ret_ty.as_ref().clone()
+                            } else {
+                                ret_ty.shift(n_fields as isize, m + 1)
+                            };
+                            let arm_ret_ty =
+                                try_subst_params(&shifted_ret, &mvals, &mut subst_budget)?;
+                            self.check_no_promoted_universe_clash(&arm_ret_ty, &arm.body, depth + 1)
+                        };
+                        let arm_body = self.emit_term(&arm.body, depth + 1);
+                        self.pop_locals(n_fields);
+                        arm_clash?;
+                        let arm_body = arm_body?;
+                        let ctor_pat = if pat_vars.is_empty() {
+                            format!("{ind_name}.{cname}")
+                        } else {
+                            format!("{ind_name}.{cname} {}", pat_vars.join(" "))
+                        };
+                        let mut pats = vec!["_".to_string(); m];
+                        pats.push(ctor_pat);
+                        if has_omitted {
+                            pats.extend(std::iter::repeat_n("_".to_string(), m));
+                        }
+                        rendered_arms.push(format!("| {} => {arm_body}", pats.join(", ")));
+                    }
+                    if has_omitted {
+                        for (ci, cdecl) in decl.ctors.iter().enumerate() {
+                            if present_ctors.contains(&ci) {
+                                continue;
+                            }
+                            let cname = ctor_names.get(ci).ok_or_else(|| {
+                                format!("invalid omitted Match arm ctor_idx {ci}")
+                            })?;
+                            let n_pat = n_idx_wildcards + cdecl.fields.len();
+                            let ctor_pat = if n_pat == 0 {
+                                format!("{ind_name}.{cname}")
+                            } else {
+                                format!("{ind_name}.{cname} {}", vec!["_"; n_pat].join(" "))
+                            };
+                            // Pick the first index position where `index_args[j]` and
+                            // `cdecl.ret_indices[j]` have disjoint heads.
+                            let mut witness_j = 0usize;
+                            let mut use_decide = false;
+                            for (j, idx_arg) in index_args.iter().enumerate() {
+                                let ia = whnf(self.env, idx_arg, EXPORT_WHNF_FUEL)
+                                    .unwrap_or_else(|_| idx_arg.clone());
+                                let ra = cdecl.ret_indices.get(j).cloned().unwrap_or(Term::UnitVal);
+                                match (&ia, &ra) {
+                                    (
+                                        Term::Ctor {
+                                            data_name: d1,
+                                            ctor_idx: c1,
+                                            ..
+                                        },
+                                        Term::Ctor {
+                                            data_name: d2,
+                                            ctor_idx: c2,
+                                            ..
+                                        },
+                                    ) if d1 == d2 && c1 != c2 => {
+                                        witness_j = j;
+                                        use_decide = false;
+                                        break;
+                                    }
+                                    (Term::BoolVal(b1), Term::BoolVal(b2)) if b1 != b2 => {
+                                        witness_j = j;
+                                        use_decide = false;
+                                        break;
+                                    }
+                                    (Term::IntVal(k1, v1), Term::IntVal(k2, v2))
+                                        if k1 == k2 && k1.normalize(*v1) != k2.normalize(*v2) =>
+                                    {
+                                        witness_j = j;
+                                        use_decide = true;
+                                        break;
+                                    }
+                                    (Term::StrVal(s1), Term::StrVal(s2)) if s1 != s2 => {
+                                        witness_j = j;
+                                        use_decide = true;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let mut pats = vec!["_".to_string(); m];
+                            pats.push(ctor_pat);
+                            for j in 0..m {
+                                if j == witness_j {
+                                    pats.push("h_absurd".to_string());
+                                } else {
+                                    pats.push("_".to_string());
+                                }
+                            }
+                            let discharge = if use_decide {
+                                "(False.elim (absurd h_absurd (by decide)))"
+                            } else {
+                                "(nomatch h_absurd)"
+                            };
+                            rendered_arms.push(format!("| {} => {discharge}", pats.join(", ")));
+                        }
+                    }
+                    return Ok(format!(
+                        "(match (motive := {} → {motive_body_s}) {} with {})",
+                        motive_binders.join(" → "),
+                        discrs.join(", "),
+                        rendered_arms.join(" ")
+                    ));
+                }
                 let mut ret_s = self.emit_term(ret_ty, depth + 1)?;
                 let ret_comp_arity = comp_borrow_codomain_arity(self.env, ret_ty);
-                let scrut = self.resolve_match_scrutinee(scrutinee)?;
                 // `BUG-X3`: emit Lean 4 structure projection `((scrut).f{idx} : ret)` for single-arm
                 // variable projections on emitted `structure`s so kernel structure-eta `Refl` proofs hold!
                 if self.structure_inds.contains(&scrut.data_name)
@@ -3481,7 +3754,12 @@ impl<'a> TermExporter<'a> {
         if let Some(decl) = self.env.get_inductive(data_name) {
             let mut sb = MAX_SUBST_NODES;
             for (i, a) in args.iter().enumerate() {
-                if let Some((_, pty)) = decl.params.get(i) {
+                let pty_opt = if i < decl.params.len() {
+                    Some(&decl.params[i].1)
+                } else {
+                    decl.indices.get(i - decl.params.len()).map(|(_, t)| t)
+                };
+                if let Some(pty) = pty_opt {
                     let inst_pty = try_subst_params(pty, &args[..i], &mut sb)?;
                     if let Some(p_arity) = comp_borrow_codomain_arity(self.env, &inst_pty)
                         && self.term_emitted_prop_arity(a, depth)? == Some(p_arity)
@@ -3696,10 +3974,14 @@ fn mutual_data_scc_uses_indices(obj: &ResolvedObject, scc: &[String]) -> bool {
             _ => None,
         });
     for name in scc {
-        if let Some(ResolvedSlot::DataDecl { params, ctors, .. }) =
-            obj.slots.get(&SlotPath::from_dotted(name))
+        if let Some(ResolvedSlot::DataDecl {
+            params,
+            indices,
+            ctors,
+            ..
+        }) = obj.slots.get(&SlotPath::from_dotted(name))
             && (first_params != Some(params)
-                || data_decl_has_nonuniform_recursion(&scc_set, params, ctors))
+                || data_decl_has_nonuniform_recursion(&scc_set, params, indices, ctors))
         {
             return true;
         }
@@ -3707,18 +3989,45 @@ fn mutual_data_scc_uses_indices(obj: &ResolvedObject, scc: &[String]) -> bool {
     false
 }
 
+fn ctor_has_dependent_fields(c: &CtorDecl) -> bool {
+    c.fields.iter().enumerate().any(|(fi, (_, fty))| {
+        if fi == 0 {
+            return false;
+        }
+        let mut stack = vec![(fty, 0usize)];
+        while let Some((t, d)) = stack.pop() {
+            if let Term::Var(v) = t
+                && v.checked_sub(d).is_some_and(|r| r < fi)
+            {
+                return true;
+            }
+            let _ = t.try_visit_children(&mut |delta, ch| {
+                stack.push((ch, d + delta));
+                Ok::<(), ()>(())
+            });
+        }
+        false
+    })
+}
+
 /// Shared classification of a single `DataDecl`: returns `(emit_as_struct, use_indices)`.
 fn single_data_classification(
     name: &str,
     params: &[(Usage, Term)],
+    indices: &[(Usage, Term)],
     ctors: &[CtorDecl],
+    is_prop: bool,
     is_self_rec: bool,
 ) -> (bool, bool) {
-    let emit_as_struct = !is_self_rec && ctors.len() == 1;
+    let emit_as_struct = !is_self_rec
+        && !is_prop
+        && indices.is_empty()
+        && ctors.len() == 1
+        && !ctor_has_dependent_fields(&ctors[0]);
     let scc_set: BTreeSet<String> = std::iter::once(name.to_string()).collect();
     let use_indices = is_self_rec
         && !params.is_empty()
-        && data_decl_has_nonuniform_recursion(&scc_set, params, ctors);
+        && data_decl_has_nonuniform_recursion(&scc_set, params, indices, ctors);
     (emit_as_struct, use_indices)
 }
 
@@ -3741,14 +4050,22 @@ fn classify_object_inductives(
             ResolvedSlot::StructDecl { .. } => {
                 structure_inds.insert(sym);
             }
-            ResolvedSlot::DataDecl { params, ctors, .. } => {
+            ResolvedSlot::DataDecl {
+                params,
+                indices,
+                ctors,
+                ..
+            } => {
                 let mut deps = BTreeSet::new();
-                for (_, pty) in params {
+                for (_, pty) in params.iter().chain(indices.iter()) {
                     let _ = scan_term_for_lean_export(pty, &mut deps, &mut scratch_recs);
                 }
                 for c in ctors {
                     for (_, fty) in &c.fields {
                         let _ = scan_term_for_lean_export(fty, &mut deps, &mut scratch_recs);
+                    }
+                    for r in &c.ret_indices {
+                        let _ = scan_term_for_lean_export(r, &mut deps, &mut scratch_recs);
                     }
                 }
                 data_nodes.push(sym.clone());
@@ -3771,12 +4088,17 @@ fn classify_object_inductives(
                 }
             }
         } else if let Some(name) = scc.first()
-            && let Some(ResolvedSlot::DataDecl { params, ctors, .. }) =
-                obj.slots.get(&SlotPath::from_dotted(name))
+            && let Some(ResolvedSlot::DataDecl {
+                params,
+                indices,
+                ctors,
+                is_prop,
+                ..
+            }) = obj.slots.get(&SlotPath::from_dotted(name))
         {
             let is_self_rec = data_deps.get(name).is_some_and(|ds| ds.contains(name));
             let (emit_as_struct, use_indices) =
-                single_data_classification(name, params, ctors, is_self_rec);
+                single_data_classification(name, params, indices, ctors, *is_prop, is_self_rec);
             if emit_as_struct {
                 structure_inds.insert(name.clone());
             } else if use_indices {
@@ -3863,9 +4185,14 @@ pub fn export_resolved_object_to_lean(
                 }
                 r
             }
-            ResolvedSlot::DataDecl { params, ctors, .. } => {
+            ResolvedSlot::DataDecl {
+                params,
+                indices,
+                ctors,
+                ..
+            } => {
                 let mut r = Ok(());
-                for (_, pty) in params {
+                for (_, pty) in params.iter().chain(indices.iter()) {
                     if r.is_ok() {
                         r = scan_term_for_lean_export(pty, &mut deps, &mut canonical_records);
                     }
@@ -3874,6 +4201,11 @@ pub fn export_resolved_object_to_lean(
                     for (_, fty) in &c.fields {
                         if r.is_ok() {
                             r = scan_term_for_lean_export(fty, &mut deps, &mut canonical_records);
+                        }
+                    }
+                    for ridx in &c.ret_indices {
+                        if r.is_ok() {
+                            r = scan_term_for_lean_export(ridx, &mut deps, &mut canonical_records);
                         }
                     }
                 }
@@ -4091,8 +4423,13 @@ pub fn export_resolved_object_to_lean(
             let mut scc_level = 0u32;
             let mut level_err: Option<String> = None;
             for name in &scc {
-                if let Some(ResolvedSlot::DataDecl { params, ctors, .. }) =
-                    obj.slots.get(&SlotPath::from_dotted(name))
+                if let Some(ResolvedSlot::DataDecl {
+                    params,
+                    indices,
+                    ctors,
+                    is_prop,
+                    ..
+                }) = obj.slots.get(&SlotPath::from_dotted(name))
                 {
                     match compute_data_lean_level(
                         &env,
@@ -4106,7 +4443,9 @@ pub fn export_resolved_object_to_lean(
                         &promoted_levels,
                         name,
                         params,
+                        indices,
                         ctors,
+                        *is_prop,
                         use_indices,
                     ) {
                         Ok(l) => scc_level = scc_level.max(l),
@@ -4137,7 +4476,14 @@ pub fn export_resolved_object_to_lean(
             let mut ok = true;
             for name in &scc {
                 let sp = SlotPath::from_dotted(name);
-                if let Some(ResolvedSlot::DataDecl { params, ctors, .. }) = obj.slots.get(&sp) {
+                if let Some(ResolvedSlot::DataDecl {
+                    params,
+                    indices,
+                    ctors,
+                    is_prop,
+                    ..
+                }) = obj.slots.get(&sp)
+                {
                     match emit_data_decl_lean(
                         &env,
                         obj,
@@ -4150,7 +4496,9 @@ pub fn export_resolved_object_to_lean(
                         &scc_promoted,
                         name,
                         params,
+                        indices,
                         ctors,
+                        *is_prop,
                         false,
                         use_indices,
                         scc_level,
@@ -4199,10 +4547,16 @@ pub fn export_resolved_object_to_lean(
             continue;
         };
         match slot {
-            ResolvedSlot::DataDecl { params, ctors, .. } => {
+            ResolvedSlot::DataDecl {
+                params,
+                indices,
+                ctors,
+                is_prop,
+                ..
+            } => {
                 let is_self_rec = slot_deps.get(name).is_some_and(|ds| ds.contains(name));
                 let (emit_as_struct, use_indices) =
-                    single_data_classification(name, params, ctors, is_self_rec);
+                    single_data_classification(name, params, indices, ctors, *is_prop, is_self_rec);
                 let decl_level = match compute_data_lean_level(
                     &env,
                     obj,
@@ -4215,7 +4569,9 @@ pub fn export_resolved_object_to_lean(
                     &promoted_levels,
                     name,
                     params,
+                    indices,
                     ctors,
+                    *is_prop,
                     use_indices,
                 ) {
                     Ok(l) => l,
@@ -4242,7 +4598,9 @@ pub fn export_resolved_object_to_lean(
                     &decl_promoted,
                     name,
                     params,
+                    indices,
                     ctors,
+                    *is_prop,
                     emit_as_struct,
                     use_indices,
                     decl_level,
@@ -4526,6 +4884,7 @@ fn collect_match_ind_deps(
         match term {
             Term::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
@@ -4537,7 +4896,6 @@ fn collect_match_ind_deps(
                     out_deps,
                     canonical_records,
                 )?;
-                walk(env, locals, ret_ty, depth + 1, out_deps, canonical_records)?;
                 let scrut_ty = infer_with_locals(env, locals, scrutinee)
                     .map_err(|e| format!("cannot infer Match scrutinee type: {e:?}"))?;
                 let mut inner_ty = whnf(env, &scrut_ty, EXPORT_WHNF_FUEL)
@@ -4549,7 +4907,7 @@ fn collect_match_ind_deps(
                 }
                 let Term::DataTy {
                     name: ref data_name,
-                    args: ref type_args,
+                    args: ref all_args,
                 } = inner_ty
                 else {
                     return Err("Match scrutinee did not reduce to DataTy".into());
@@ -4562,15 +4920,41 @@ fn collect_match_ind_deps(
                 let decl = env
                     .get_inductive(data_name)
                     .ok_or_else(|| format!("inductive '{data_name}' not found"))?;
+                let p_len = decl.params.len().min(all_args.len());
+                let type_args = &all_args[..p_len];
                 let mut subst_budget = MAX_SUBST_NODES;
+                if *motive_arity == 0 {
+                    walk(env, locals, ret_ty, depth + 1, out_deps, canonical_records)?;
+                } else {
+                    let base = locals.len();
+                    for (j, (_, ity)) in decl.indices.iter().enumerate() {
+                        let inst =
+                            try_subst_params_under_binders(ity, type_args, j, &mut subst_budget)?;
+                        locals.push((Usage::Zero, inst));
+                    }
+                    let q = decl.indices.len();
+                    let mut margs: Vec<Term> =
+                        type_args.iter().map(|a| a.shift(q as isize, 0)).collect();
+                    for j in (0..q).rev() {
+                        margs.push(Term::Var(j));
+                    }
+                    let dt = Term::DataTy {
+                        name: decl.name.clone(),
+                        args: margs,
+                    };
+                    locals.push((Usage::Zero, if is_borrowed { borrow_wrap(dt) } else { dt }));
+                    let r = walk(env, locals, ret_ty, depth + 1, out_deps, canonical_records);
+                    locals.truncate(base);
+                    r?;
+                }
                 for arm in arms {
                     let cdecl = decl
                         .ctors
                         .get(arm.ctor_idx)
                         .ok_or_else(|| format!("missing CtorDecl {}", arm.ctor_idx))?;
                     for (fi, (fm, ft)) in cdecl.fields.iter().enumerate() {
-                        let inst = try_subst_params(ft, type_args, &mut subst_budget)?;
-                        let shifted = inst.shift(fi as isize, 0);
+                        let shifted =
+                            try_subst_params_under_binders(ft, type_args, fi, &mut subst_budget)?;
                         let field_local = if is_borrowed
                             && *fm != Usage::Zero
                             && !is_copyable_type_with_locals(env, locals, &shifted)
@@ -4695,25 +5079,27 @@ fn collect_match_ind_deps(
 }
 
 /// Detect whether any constructor of `DataDecl` recursively invokes any member of `scc_names`
-/// with non-uniform parameter arguments (`args != [Var(k-1), ..., Var(0)]`) (`BUG-X5`).
+/// with non-uniform parameter arguments (`args[..k] != [Var(d+fi+k-1), ..., Var(d+fi)]`) (`BUG-X5`).
 fn data_decl_has_nonuniform_recursion(
     scc_names: &BTreeSet<String>,
     params: &[(Usage, Term)],
+    indices: &[(Usage, Term)],
     ctors: &[CtorDecl],
 ) -> bool {
     let k = params.len();
+    let total = k + indices.len();
     for c in ctors {
-        for (_, fty) in &c.fields {
+        for (fi, (_, fty)) in c.fields.iter().enumerate() {
             let mut stack: Vec<(&Term, usize)> = vec![(fty, 0)];
             while let Some((t, d)) = stack.pop() {
                 if let Term::DataTy { name, args } = t
                     && scc_names.contains(name)
                 {
-                    if args.len() != k {
+                    if args.len() != total {
                         return true;
                     }
-                    for (i, a) in args.iter().enumerate() {
-                        let expected = Term::Var(d + (k - 1 - i));
+                    for (i, a) in args[..k].iter().enumerate() {
+                        let expected = Term::Var(d + fi + (k - 1 - i));
                         if a != &expected {
                             return true;
                         }
@@ -4744,9 +5130,14 @@ fn compute_data_lean_level(
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     params: &[(Usage, Term)],
+    indices: &[(Usage, Term)],
     ctors: &[CtorDecl],
+    is_prop: bool,
     use_indices: bool,
 ) -> Result<u32, String> {
+    if is_prop {
+        return Ok(0);
+    }
     let mut level = env.get_inductive(name).map_or(0, |d| d.level);
     let mut exp = TermExporter::new(
         env,
@@ -4772,13 +5163,28 @@ fn compute_data_lean_level(
         }
         exp.push_local(*pm, pty.clone(), None);
     }
+    let p_len = exp.locals.len();
+    for (im, ity) in indices {
+        if let Ok(isort) = infer_with_locals(env, &exp.locals, ity)
+            && let Ok(Term::Sort(s)) = whnf(env, &isort, EXPORT_WHNF_FUEL)
+        {
+            level = level.max(s.level());
+        }
+        if !promoted_levels.is_empty() && !exp.is_lean_prop_valued_type(ity)? {
+            level = level.max(exp.effective_lean_universe_of_type(ity, 0)?);
+        }
+        exp.push_local(*im, ity.clone(), None);
+    }
+    exp.pop_locals(exp.locals.len() - p_len);
     if !promoted_levels.is_empty() {
         for c in ctors {
-            for (_, fty) in &c.fields {
+            for (fm, fty) in &c.fields {
                 if !exp.is_lean_prop_valued_type(fty)? {
                     level = level.max(exp.effective_lean_universe_of_type(fty, 0)?);
                 }
+                exp.push_local(*fm, fty.clone(), None);
             }
+            exp.pop_locals(c.fields.len());
         }
     }
     Ok(level)
@@ -4797,7 +5203,9 @@ fn emit_data_decl_lean(
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     params: &[(Usage, Term)],
+    indices: &[(Usage, Term)],
     ctors: &[CtorDecl],
+    is_prop: bool,
     emit_as_struct: bool,
     use_indices: bool,
     level: u32,
@@ -4824,8 +5232,19 @@ fn emit_data_decl_lean(
         param_vars.push(v);
         exp.push_local(*pm, pty.clone(), None);
     }
+    let p_len = exp.locals.len();
+    let mut index_binders = Vec::with_capacity(indices.len());
+    for (j, (im, ity)) in indices.iter().enumerate() {
+        let it = exp.emit_term(ity, 0)?;
+        let v = format!("v{}", p_len + j);
+        index_binders.push(format!("({v} : {it})"));
+        exp.push_local(*im, ity.clone(), None);
+    }
+    exp.pop_locals(indices.len());
 
-    let target_ty = if level == 0 {
+    let target_ty = if is_prop {
+        "Prop".to_string()
+    } else if level == 0 {
         "Type".to_string()
     } else {
         format!("Type {level}")
@@ -4856,10 +5275,12 @@ fn emit_data_decl_lean(
             );
         }
         let _ = writeln!(out, "  {cname} ::");
-        for (fi, (_, fty)) in c.fields.iter().enumerate() {
+        for (fi, (fm, fty)) in c.fields.iter().enumerate() {
             let ft = exp.emit_term(fty, 0)?;
             let _ = writeln!(out, "  f{fi} : {ft}");
+            exp.push_local(*fm, fty.clone(), None);
         }
+        exp.pop_locals(c.fields.len());
         return Ok(out);
     }
 
@@ -4868,50 +5289,54 @@ fn emit_data_decl_lean(
         "-- Inductive `:data` `{}`",
         sanitize_lean_comment(name)
     );
-    if use_indices && !param_binders.is_empty() {
+    let mut right_arrows = Vec::new();
+    if use_indices {
+        right_arrows.extend(param_binders.iter().cloned());
+    }
+    right_arrows.extend(index_binders.iter().cloned());
+    let header_rhs = if right_arrows.is_empty() {
+        target_ty.clone()
+    } else {
+        format!("{} → {target_ty}", right_arrows.join(" → "))
+    };
+    if use_indices || param_binders.is_empty() {
+        let _ = writeln!(out, "inductive {ind_name} : {header_rhs} where");
+    } else {
         let _ = writeln!(
             out,
-            "inductive {ind_name} : {} → {target_ty} where",
-            param_binders.join(" → ")
+            "inductive {ind_name} {} : {header_rhs} where",
+            param_binders.join(" ")
         );
-        let binders_prefix = param_binders.join(" ");
-        for c in ctors {
-            let cname = ctor_lean_name(&c.name);
-            if c.fields.is_empty() {
-                let _ = writeln!(out, "  | {cname} {binders_prefix} : {app_head}");
-            } else {
-                let mut ftys = Vec::with_capacity(c.fields.len());
-                for (_, fty) in &c.fields {
-                    ftys.push(exp.emit_term(fty, 0)?);
-                }
-                let _ = writeln!(
-                    out,
-                    "  | {cname} {binders_prefix} : {} → {app_head}",
-                    ftys.join(" → ")
-                );
-            }
-        }
+    }
+    let binders_prefix = if use_indices && !param_binders.is_empty() {
+        format!(" {}", param_binders.join(" "))
     } else {
-        if param_binders.is_empty() {
-            let _ = writeln!(out, "inductive {ind_name} : {target_ty} where");
+        String::new()
+    };
+    for c in ctors {
+        let cname = ctor_lean_name(&c.name);
+        let mut field_binders = Vec::with_capacity(c.fields.len());
+        for (fi, (fm, fty)) in c.fields.iter().enumerate() {
+            let ft = exp.emit_term(fty, 0)?;
+            let fv = format!("v{}", p_len + fi);
+            field_binders.push(format!("({fv} : {ft})"));
+            exp.push_local(*fm, fty.clone(), None);
+        }
+        let mut ret_parts = Vec::with_capacity(1 + c.ret_indices.len());
+        ret_parts.push(app_head.clone());
+        for ridx in &c.ret_indices {
+            ret_parts.push(exp.emit_term(ridx, 0)?);
+        }
+        exp.pop_locals(c.fields.len());
+        let ret_ty_s = ret_parts.join(" ");
+        if field_binders.is_empty() {
+            let _ = writeln!(out, "  | {cname}{binders_prefix} : {ret_ty_s}");
         } else {
             let _ = writeln!(
                 out,
-                "inductive {ind_name} {} : {target_ty} where",
-                param_binders.join(" ")
+                "  | {cname}{binders_prefix} {} : {ret_ty_s}",
+                field_binders.join(" ")
             );
-        }
-        for c in ctors {
-            let cname = ctor_lean_name(&c.name);
-            if c.fields.is_empty() {
-                let _ = writeln!(out, "  | {cname} : {app_head}");
-            } else {
-                let mut ftys = Vec::with_capacity(c.fields.len());
-                for (_, fty) in &c.fields {
-                    ftys.push(exp.emit_term(fty, 0)?);
-                }
-                let _ = writeln!(out, "  | {cname} : {} → {app_head}", ftys.join(" → "));
-            }
         }
     }
     Ok(out)
@@ -6362,5 +6787,122 @@ mod tests {
         let esp_a1 = Term::app(esp_a0.clone(), Term::u64_ty());
         assert!(is_universe_poly_builtin_arg(&esp_a0));
         assert!(!is_universe_poly_builtin_arg(&esp_a1));
+    }
+
+    #[test]
+    fn phase_t1_indexed_gadts_prop_and_dependent_match_export_to_lean() {
+        let src = r#"(:tx
+          (:data Ty () (TU64) (TBool))
+          (:introduce interp : (:pi (($t : Ty)) (:Type 0)) =
+            (:lam (($t : Ty))
+              (:match $t Ty (:Type 0)
+                (:arm TU64 () :U64)
+                (:arm TBool () :Bool))))
+          (:data Expr () : ((~t : ^Ty))
+            (LitU64 ($n : :U64) : ((:ctor ^Ty.TU64)))
+            (LitBool ($b : :Bool) : ((:ctor ^Ty.TBool))))
+          (:introduce eval_leaf :
+            (:pi ((~t : Ty) ($e : (:Data Expr ~t))) (interp ~t)) =
+            (:lam ((~t : Ty) ($e : (:Data Expr ~t)))
+              (:match $e Expr (:motive (~ti ~s) (interp ~ti))
+                (:arm LitU64 ($n) $n)
+                (:arm LitBool ($b) $b))))
+          (:introduce extract_u64 :
+            (:pi (($e : (:Data Expr (:ctor Ty.TU64)))) :U64) =
+            (:lam (($e : (:Data Expr (:ctor Ty.TU64))))
+              (:match $e Expr :U64
+                (:arm LitU64 ($n) $n))))
+          (:data :prop Empty ())
+          (:introduce absurd : (:pi ((~A : (:Type 0)) (~e : Empty)) ~A) =
+            (:lam ((~A : (:Type 0)) (~e : Empty))
+              (:match ~e Empty ~A)))
+          (:data :prop EqF ((~A : (:Type 0)) (~x : ~A)) : ((~y : ~A))
+            (ReflF : (~x)))
+          (:introduce absurd_0_1 :
+            (:pi ((~A : (:Type 0)) (~e : (:Data EqF :U64 0 1))) ~A) =
+            (:lam ((~A : (:Type 0)) (~e : (:Data EqF :U64 0 1)))
+              (:match ~e EqF ~A)))
+          (:data :prop Acc ((~A : (:Type 0)) (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))) : ((~x : ~A))
+            (AccIntro (~x : ~A) (~h : (:pi ((~y : ~A) (~p : (~r ~y ~x))) (. ~A ~r ~y))) : (~x)))
+          (:introduce acc_inv :
+            (:pi ((~A : (:Type 0))
+                  (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))
+                  (~x : ~A)
+                  (~a : (:Data Acc ~A ~r ~x))
+                  (~y : ~A)
+                  (~p : (~r ~y ~x)))
+              (:Data Acc ~A ~r ~y)) =
+            (:lam ((~A : (:Type 0))
+                   (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))
+                   (~x : ~A)
+                   (~a : (:Data Acc ~A ~r ~x))
+                   (~y : ~A)
+                   (~p : (~r ~y ~x)))
+              ((:match ~a Acc
+                (:motive (~xi ~s)
+                  (:pi ((~yy : ~A) (~pp : (~r ~yy ~xi))) (:Data Acc ~A ~r ~yy)))
+                (:arm AccIntro (~xx ~h) ~h))
+                ~y ~p)))
+          (:introduce sample_u64 : :U64 =
+            (eval_leaf (:ctor Ty.TU64) (:ctor Expr.LitU64 42)))
+          (:introduce thm_sample :
+            (:Eq :U64
+              (:match (:ctor Expr.LitU64 42) Expr (:motive (~ti ~s) (interp ~ti))
+                (:arm LitU64 ($n) $n)
+                (:arm LitBool ($b) $b))
+              42) =
+            (:refl :U64 42)))"#;
+        let doc = parse_tx_sexpr(src).expect("parse T1 Lean export test");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check T1 Lean export test");
+        let exp = export_resolved_object_to_lean(&rep.resolved, "phase_t1/gadts_prop");
+        assert!(
+            exp.skipped_slots.is_empty(),
+            "Phase T1 Lean export must export EVERY GADT / Prop / dependent-match slot with 0 skips; skipped={:?}",
+            exp.skipped_slots
+        );
+        assert!(exp.lean_source.contains("inductive slot_Expr :"));
+        assert!(
+            exp.lean_source
+                .contains("inductive slot_Empty : Prop where")
+        );
+        assert!(exp.lean_source.contains("inductive slot_EqF"));
+        assert!(exp.lean_source.contains("inductive slot_Acc"));
+        assert!(exp.lean_source.contains("match (motive := (v"));
+        maybe_dump_lean("phase_t1_gadts_prop.lean", &exp.lean_source);
+
+        // Also export `stdlib/wf.glam` (Phase T2: Empty, EqF, Acc, LeNat, absurd discharges,
+        // eq_to_eqf, eqf_to_eq, eq_symm, eq_trans, acc_inv, le_s_inv, absurd_le_s_z)!
+        let wf = load_and_check_stdlib("stdlib/wf.glam");
+        let wf_exp = export_resolved_object_to_lean(&wf, "stdlib/wf");
+        assert!(wf_exp.exported_data.contains(&"Empty".to_string()));
+        assert!(wf_exp.exported_data.contains(&"EqF".to_string()));
+        assert!(wf_exp.exported_data.contains(&"Acc".to_string()));
+        assert!(wf_exp.exported_data.contains(&"LeNat".to_string()));
+        for must_export in [
+            "absurd",
+            "absurd_prop",
+            "eq_to_eqf",
+            "eqf_to_eq",
+            "eq_symm",
+            "eq_trans",
+            "absurd_bool_ft",
+            "absurd_u64_0_1",
+            "acc_inv",
+            "le_s_inv",
+            "absurd_le_s_z",
+        ] {
+            assert!(
+                wf_exp.exported_terms.contains(&must_export.to_string()),
+                "stdlib/wf.glam slot '{must_export}' must export to Lean; skipped={:?}",
+                wf_exp.skipped_slots
+            );
+        }
+        maybe_dump_lean("stdlib_wf.lean", &wf_exp.lean_source);
     }
 }

@@ -684,10 +684,15 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                 }
                 ObjTerm::Match {
                     scrutinee,
+                    motive_arity,
                     ret_ty,
                     arms,
                 } => {
-                    w.write_u8(36);
+                    if *motive_arity == 0 {
+                        w.write_u8(36);
+                    } else {
+                        w.write_u8(57).write_u32(*motive_arity as u32);
+                    }
                     for arm in arms.iter().rev() {
                         stack.push(WriteItem::MatchArm(arm));
                     }
@@ -697,15 +702,31 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                 }
                 ObjTerm::Rec {
                     mult,
+                    index_params,
                     arg_ty,
                     ret_ty,
                     body,
                 } => {
-                    w.write_u8(37);
-                    write_usage(w, *mult);
-                    stack.push(WriteItem::Term(body));
-                    stack.push(WriteItem::Term(ret_ty));
-                    stack.push(WriteItem::Term(arg_ty));
+                    if index_params.is_empty() {
+                        w.write_u8(37);
+                        write_usage(w, *mult);
+                        stack.push(WriteItem::Term(body));
+                        stack.push(WriteItem::Term(ret_ty));
+                        stack.push(WriteItem::Term(arg_ty));
+                    } else {
+                        w.write_u8(59);
+                        write_usage(w, *mult);
+                        w.write_u32(index_params.len() as u32);
+                        for (im, _) in index_params {
+                            write_usage(w, *im);
+                        }
+                        stack.push(WriteItem::Term(body));
+                        stack.push(WriteItem::Term(ret_ty));
+                        stack.push(WriteItem::Term(arg_ty));
+                        for (_, ity) in index_params.iter().rev() {
+                            stack.push(WriteItem::Term(ity));
+                        }
+                    }
                 }
                 ObjTerm::BorrowTy(inner) => {
                     w.write_u8(38);
@@ -758,10 +779,15 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                 ObjTerm::MatchData {
                     data,
                     scrutinee,
+                    motive_arity,
                     ret_ty,
                     arms,
                 } => {
-                    w.write_u8(46);
+                    if *motive_arity == 0 {
+                        w.write_u8(46);
+                    } else {
+                        w.write_u8(58).write_u32(*motive_arity as u32);
+                    }
                     write_schema_ref(w, data);
                     for arm in arms.iter().rev() {
                         stack.push(WriteItem::NamedArm(arm));
@@ -911,6 +937,7 @@ enum TermFrame {
         fields: Vec<ObjTerm>,
     },
     Match {
+        motive_arity: usize,
         scrutinee: Option<ObjTerm>,
         ret_ty: Option<ObjTerm>,
         total_arms: usize,
@@ -919,11 +946,17 @@ enum TermFrame {
     },
     MatchData {
         data: SchemaRef,
+        motive_arity: usize,
         scrutinee: Option<ObjTerm>,
         ret_ty: Option<ObjTerm>,
         total_arms: usize,
         cur_arm: Option<(String, Vec<Usage>)>,
         arms: Vec<ObjNamedMatchArm>,
+    },
+    RecIndexed {
+        mult: Usage,
+        usages: Vec<Usage>,
+        terms: Vec<ObjTerm>,
     },
 }
 
@@ -1076,15 +1109,46 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 });
                 continue 'decode;
             }
-            46 => {
+            46 | 58 => {
+                let motive_arity = if tag == 58 {
+                    let m = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                    if m == 0 || m > MAX_MATCH_ARM_FIELDS + 1 {
+                        return Err(ObjError::EnvelopeDecode(format!(
+                            "invalid MatchData motive_arity {m}"
+                        )));
+                    }
+                    m
+                } else {
+                    0
+                };
                 let data = read_schema_ref(r)?;
                 frames.push(TermFrame::MatchData {
                     data,
+                    motive_arity,
                     scrutinee: None,
                     ret_ty: None,
                     total_arms: 0,
                     cur_arm: None,
                     arms: Vec::new(),
+                });
+                continue 'decode;
+            }
+            59 => {
+                let mult = read_usage(r)?;
+                let q = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                if q == 0 || q > MAX_MATCH_ARM_FIELDS {
+                    return Err(ObjError::EnvelopeDecode(format!(
+                        "invalid indexed Rec index_params len {q}"
+                    )));
+                }
+                let mut usages = Vec::with_capacity(q);
+                for _ in 0..q {
+                    usages.push(read_usage(r)?);
+                }
+                frames.push(TermFrame::RecIndexed {
+                    mult,
+                    usages,
+                    terms: Vec::with_capacity(q + 3),
                 });
                 continue 'decode;
             }
@@ -1327,8 +1391,20 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     continue 'decode;
                 }
             }
-            36 => {
+            36 | 57 => {
+                let motive_arity = if tag == 57 {
+                    let m = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                    if m == 0 || m > MAX_MATCH_ARM_FIELDS + 1 {
+                        return Err(ObjError::EnvelopeDecode(format!(
+                            "invalid Match motive_arity {m}"
+                        )));
+                    }
+                    m
+                } else {
+                    0
+                };
                 frames.push(TermFrame::Match {
+                    motive_arity,
                     scrutinee: None,
                     ret_ty: None,
                     total_arms: 0,
@@ -1480,6 +1556,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                         },
                         TernaryOp::Rec => ObjTerm::Rec {
                             mult: usage,
+                            index_params: Vec::new(),
                             arg_ty: Box::new(a),
                             ret_ty: Box::new(b),
                             body: Box::new(c),
@@ -1706,6 +1783,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     }
                 }
                 TermFrame::Match {
+                    motive_arity,
                     scrutinee,
                     ret_ty,
                     total_arms,
@@ -1714,6 +1792,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 } => match (scrutinee, ret_ty) {
                     (None, _) => {
                         frames.push(TermFrame::Match {
+                            motive_arity,
                             scrutinee: Some(completed),
                             ret_ty: None,
                             total_arms,
@@ -1727,6 +1806,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                         if total_arms == 0 {
                             ObjTerm::Match {
                                 scrutinee: Box::new(scrut),
+                                motive_arity,
                                 ret_ty: Box::new(completed),
                                 arms,
                             }
@@ -1740,6 +1820,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                                 )));
                             }
                             frames.push(TermFrame::Match {
+                                motive_arity,
                                 scrutinee: Some(scrut),
                                 ret_ty: Some(completed),
                                 total_arms,
@@ -1765,6 +1846,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                                 )));
                             }
                             frames.push(TermFrame::Match {
+                                motive_arity,
                                 scrutinee: Some(scrut),
                                 ret_ty: Some(rty),
                                 total_arms,
@@ -1775,6 +1857,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                         }
                         ObjTerm::Match {
                             scrutinee: Box::new(scrut),
+                            motive_arity,
                             ret_ty: Box::new(rty),
                             arms,
                         }
@@ -1782,6 +1865,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 },
                 TermFrame::MatchData {
                     data,
+                    motive_arity,
                     scrutinee,
                     ret_ty,
                     total_arms,
@@ -1791,6 +1875,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     (None, _) => {
                         frames.push(TermFrame::MatchData {
                             data,
+                            motive_arity,
                             scrutinee: Some(completed),
                             ret_ty: None,
                             total_arms,
@@ -1805,6 +1890,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                             ObjTerm::MatchData {
                                 data,
                                 scrutinee: Box::new(scrut),
+                                motive_arity,
                                 ret_ty: Box::new(completed),
                                 arms,
                             }
@@ -1813,6 +1899,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                             let hdr = read_named_arm_header(r)?;
                             frames.push(TermFrame::MatchData {
                                 data,
+                                motive_arity,
                                 scrutinee: Some(scrut),
                                 ret_ty: Some(completed),
                                 total_arms,
@@ -1833,6 +1920,7 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                             let hdr = read_named_arm_header(r)?;
                             frames.push(TermFrame::MatchData {
                                 data,
+                                motive_arity,
                                 scrutinee: Some(scrut),
                                 ret_ty: Some(rty),
                                 total_arms,
@@ -1844,11 +1932,40 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                         ObjTerm::MatchData {
                             data,
                             scrutinee: Box::new(scrut),
+                            motive_arity,
                             ret_ty: Box::new(rty),
                             arms,
                         }
                     }
                 },
+                TermFrame::RecIndexed {
+                    mult,
+                    usages,
+                    mut terms,
+                } => {
+                    terms.push(completed);
+                    let total = usages.len() + 3;
+                    if terms.len() < total {
+                        frames.push(TermFrame::RecIndexed {
+                            mult,
+                            usages,
+                            terms,
+                        });
+                        continue 'decode;
+                    }
+                    let mut it = terms.into_iter();
+                    let index_params = usages
+                        .into_iter()
+                        .map(|u| (u, it.next().unwrap()))
+                        .collect();
+                    ObjTerm::Rec {
+                        mult,
+                        index_params,
+                        arg_ty: Box::new(it.next().unwrap()),
+                        ret_ty: Box::new(it.next().unwrap()),
+                        body: Box::new(it.next().unwrap()),
+                    }
+                }
             };
         }
         return Ok(completed);
@@ -2013,24 +2130,58 @@ fn write_slot_body(w: &mut WireWriter, body: &SlotBody) {
         }
         SlotBody::DataSchema {
             params,
+            indices,
+            is_prop,
             is_opaque,
             mode,
             deps,
         } => {
-            w.write_u8(1)
-                .write_u8((*is_opaque as u8) | (mode.tag() << 1))
-                .write_u32(params.len() as u32);
-            for (u, ty) in params {
-                write_usage(w, *u);
-                write_term(w, ty);
+            if indices.is_empty() && !*is_prop {
+                w.write_u8(1)
+                    .write_u8((*is_opaque as u8) | (mode.tag() << 1))
+                    .write_u32(params.len() as u32);
+                for (u, ty) in params {
+                    write_usage(w, *u);
+                    write_term(w, ty);
+                }
+            } else {
+                w.write_u8(5)
+                    .write_u8((*is_opaque as u8) | (mode.tag() << 1))
+                    .write_u8(u8::from(*is_prop))
+                    .write_u32(params.len() as u32);
+                for (u, ty) in params {
+                    write_usage(w, *u);
+                    write_term(w, ty);
+                }
+                w.write_u32(indices.len() as u32);
+                for (u, ty) in indices {
+                    write_usage(w, *u);
+                    write_term(w, ty);
+                }
             }
             write_read_deps(w, deps);
         }
-        SlotBody::CtorField { fields, deps } => {
-            w.write_u8(2).write_u32(fields.len() as u32);
-            for (u, ty) in fields {
-                write_usage(w, *u);
-                write_term(w, ty);
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps,
+        } => {
+            if ret_indices.is_empty() {
+                w.write_u8(2).write_u32(fields.len() as u32);
+                for (u, ty) in fields {
+                    write_usage(w, *u);
+                    write_term(w, ty);
+                }
+            } else {
+                w.write_u8(6).write_u32(fields.len() as u32);
+                for (u, ty) in fields {
+                    write_usage(w, *u);
+                    write_term(w, ty);
+                }
+                w.write_u32(ret_indices.len() as u32);
+                for r in ret_indices {
+                    write_term(w, r);
+                }
             }
             write_read_deps(w, deps);
         }
@@ -2047,35 +2198,86 @@ fn write_slot_body(w: &mut WireWriter, body: &SlotBody) {
 }
 
 fn read_slot_body(r: &mut WireReader<'_>) -> Result<SlotBody, ObjError> {
-    match r.read_u8().map_err(ObjError::WireDecode)? {
+    let tag = r.read_u8().map_err(ObjError::WireDecode)?;
+    match tag {
         0 => {
             let term = read_term(r)?;
             let deps = read_read_deps(r)?;
             Ok(SlotBody::Term { term, deps })
         }
-        1 => {
+        1 | 5 => {
             let (is_opaque, mode) = read_schema_flags(r)?;
+            let is_prop = if tag == 5 {
+                match r.read_u8().map_err(ObjError::WireDecode)? {
+                    0 => false,
+                    1 => true,
+                    b => {
+                        return Err(ObjError::WireDecode(HashError::InvalidWireTag(
+                            "DataSchema.is_prop",
+                            b,
+                        )));
+                    }
+                }
+            } else {
+                false
+            };
             let plen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
             let mut params = Vec::with_capacity(plen.min(32));
             for _ in 0..plen {
                 params.push((read_usage(r)?, read_term(r)?));
             }
+            let indices = if tag == 5 {
+                let ilen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                let mut idxs = Vec::with_capacity(ilen.min(32));
+                for _ in 0..ilen {
+                    idxs.push((read_usage(r)?, read_term(r)?));
+                }
+                if !is_prop && idxs.is_empty() {
+                    return Err(ObjError::EnvelopeDecode(
+                        "non-canonical DataSchema tag 5 with empty indices and !is_prop".into(),
+                    ));
+                }
+                idxs
+            } else {
+                Vec::new()
+            };
             let deps = read_read_deps(r)?;
             Ok(SlotBody::DataSchema {
                 params,
+                indices,
+                is_prop,
                 is_opaque,
                 mode,
                 deps,
             })
         }
-        2 => {
+        2 | 6 => {
             let flen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
             let mut fields = Vec::with_capacity(flen.min(64));
             for _ in 0..flen {
                 fields.push((read_usage(r)?, read_term(r)?));
             }
+            let ret_indices = if tag == 6 {
+                let rlen = r.read_u32().map_err(ObjError::WireDecode)? as usize;
+                if rlen == 0 {
+                    return Err(ObjError::EnvelopeDecode(
+                        "non-canonical CtorField tag 6 with empty ret_indices".into(),
+                    ));
+                }
+                let mut ridxs = Vec::with_capacity(rlen.min(32));
+                for _ in 0..rlen {
+                    ridxs.push(read_term(r)?);
+                }
+                ridxs
+            } else {
+                Vec::new()
+            };
             let deps = read_read_deps(r)?;
-            Ok(SlotBody::CtorField { fields, deps })
+            Ok(SlotBody::CtorField {
+                fields,
+                ret_indices,
+                deps,
+            })
         }
         3 => {
             let (is_opaque, mode) = read_schema_flags(r)?;

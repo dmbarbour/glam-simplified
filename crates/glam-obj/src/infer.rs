@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam_kernel::{
-    BuiltinId, CtorDecl, Env, GlobalKey, KernelError, MatchArm, PrimOp, ResourceMode, Sort, Term,
-    Usage, def_eq_with_locals, infer_with_locals, is_copyable_type_with_locals, is_flat_type,
-    type_resource_mode, whnf,
+    BuiltinId, CtorDecl, Env, GlobalKey, InductiveDecl, InductiveSpec, KernelError, MatchArm,
+    PrimOp, ResourceMode, Sort, Term, Usage, def_eq_with_locals, infer_with_locals,
+    is_copyable_type_with_locals, is_flat_type, type_resource_mode, whnf,
 };
 
 use crate::ObjError;
@@ -90,23 +90,21 @@ pub fn canonical_record_inductive_spec(name: &str, fields: &[(String, Sort)]) ->
     let mut params = Vec::with_capacity(k);
     let mut ctor_fields = Vec::with_capacity(k);
     let mut mode = ResourceMode::UNRESTRICTED;
-    for (i, (_, sort)) in fields.iter().enumerate() {
+    for (_, sort) in fields {
         params.push((Usage::Zero, Term::Sort(*sort)));
         let u = if sort.mode().is_substructural() {
             Usage::One
         } else {
             Usage::Many
         };
-        ctor_fields.push((u, Term::Var(k - 1 - i)));
+        // Dependent CIC field telescope: at field `i`, `param_i` is at index `(k + i - 1) - i = k - 1`.
+        ctor_fields.push((u, Term::Var(k - 1)));
         mode = mode.join(sort.mode());
     }
-    (
+    InductiveSpec::new(
         name.to_string(),
         params,
-        vec![CtorDecl {
-            name: "Mk".to_string(),
-            fields: ctor_fields,
-        }],
+        vec![CtorDecl::new("Mk", ctor_fields)],
         mode,
     )
 }
@@ -158,9 +156,10 @@ pub fn register_used_synthetic_records(env: &mut Env, term: &Term) {
 }
 
 /// True iff `contract` is a type-level synonym (`Sort(non-Prop)` or `Pi(..., Sort(non-Prop))`).
+/// True iff `contract` is a type- or predicate-level synonym (`Sort` or `Pi(..., Sort)`).
 pub(crate) fn is_type_alias_contract(contract: &Term) -> bool {
     match contract {
-        Term::Sort(s) => !s.is_prop(),
+        Term::Sort(_) => true,
         Term::Pi { body_ty, .. } => is_type_alias_contract(body_ty),
         _ => false,
     }
@@ -178,11 +177,12 @@ pub(crate) type SynthesizedObjectSlots = (
 fn raw_data_needs_synthesis(info: &RawDataInfo, data: &BTreeMap<SlotPath, RawDataInfo>) -> bool {
     info.params
         .iter()
+        .chain(info.indices.iter())
         .any(|(_, pty)| needs_synthesis(pty, data))
-        || info
-            .ctors
-            .iter()
-            .any(|(_, fs)| fs.iter().any(|(_, fty)| needs_synthesis(fty, data)))
+        || info.ctors.iter().any(|(_, fs, ridxs)| {
+            fs.iter().any(|(_, fty)| needs_synthesis(fty, data))
+                || ridxs.iter().any(|r| needs_synthesis(r, data))
+        })
 }
 
 fn raw_struct_needs_synthesis(
@@ -202,20 +202,31 @@ fn raw_data_to_resolved_direct(
     for (u, pty) in &info.params {
         k_params.push((*u, obj_term_to_kernel(pty, dp)?));
     }
+    let mut k_indices = Vec::with_capacity(info.indices.len());
+    for (u, ity) in &info.indices {
+        k_indices.push((*u, obj_term_to_kernel(ity, dp)?));
+    }
     let mut k_ctors = Vec::with_capacity(info.ctors.len());
-    for (cname, cfields) in &info.ctors {
+    for (cname, cfields, ret_indices) in &info.ctors {
         let mut kf = Vec::with_capacity(cfields.len());
         for (u, fty) in cfields {
             kf.push((*u, obj_term_to_kernel(fty, dp)?));
         }
+        let mut kr = Vec::with_capacity(ret_indices.len());
+        for r in ret_indices {
+            kr.push(obj_term_to_kernel(r, dp)?);
+        }
         k_ctors.push(CtorDecl {
             name: cname.clone(),
             fields: kf,
+            ret_indices: kr,
         });
     }
     Ok(ResolvedDataInfo {
         params: k_params,
+        indices: k_indices,
         ctors: k_ctors,
+        is_prop: info.is_prop,
         is_opaque: info.is_opaque,
         mode: info.mode,
         impl_deps: info.impl_deps.clone(),
@@ -432,22 +443,30 @@ pub(crate) fn synthesize_object_implicits(
 
     // Pre-convert all schemas, terms, and contracts that do NOT need synthesis directly into `Term`s.
     let mut done_data: BTreeMap<SlotPath, ResolvedDataInfo> = BTreeMap::new();
-    let mut data_params_ready: BTreeMap<SlotPath, Vec<(Usage, Term)>> = BTreeMap::new();
+    let mut data_params_ready: BTreeMap<SlotPath, DataParamIndexTelescope> = BTreeMap::new();
     for (dp, info) in lowered_obj_data {
         if !raw_data_needs_synthesis(info, lowered_obj_data) {
             let resolved = raw_data_to_resolved_direct(dp, info)?;
-            data_params_ready.insert(dp.clone(), resolved.params.clone());
+            data_params_ready.insert(
+                dp.clone(),
+                (resolved.params.clone(), resolved.indices.clone()),
+            );
             done_data.insert(dp.clone(), resolved);
         } else if info
             .params
             .iter()
+            .chain(info.indices.iter())
             .all(|(_, pty)| !needs_synthesis(pty, lowered_obj_data))
         {
             let mut k_params = Vec::with_capacity(info.params.len());
             for (u, pty) in &info.params {
                 k_params.push((*u, obj_term_to_kernel(pty, dp)?));
             }
-            data_params_ready.insert(dp.clone(), k_params);
+            let mut k_indices = Vec::with_capacity(info.indices.len());
+            for (u, ity) in &info.indices {
+                k_indices.push((*u, obj_term_to_kernel(ity, dp)?));
+            }
+            data_params_ready.insert(dp.clone(), (k_params, k_indices));
         }
     }
     let mut done_structs: BTreeMap<SlotPath, ResolvedStructInfo> = BTreeMap::new();
@@ -660,7 +679,7 @@ pub(crate) fn synthesize_object_implicits(
         }
         let mut cloned_env;
         let env_ref: &mut Env = if info.impl_deps.is_empty() {
-            for (_, pty) in &info.params {
+            for (_, pty) in info.params.iter().chain(info.indices.iter()) {
                 crate::abelian::insert_used_obj_proof_builtins(&mut base_env, pty);
             }
             &mut base_env
@@ -673,13 +692,14 @@ pub(crate) fn synthesize_object_implicits(
                 &done_terms,
                 &done_abstracts,
             );
-            for (_, pty) in &info.params {
+            for (_, pty) in info.params.iter().chain(info.indices.iter()) {
                 crate::abelian::insert_used_obj_proof_builtins(&mut cloned_env, pty);
             }
             &mut cloned_env
         };
         let mut locals = Vec::new();
         let mut k_params = Vec::with_capacity(info.params.len());
+        let mut k_indices = Vec::with_capacity(info.indices.len());
         let mut synth = SynthCtx {
             env: env_ref,
             data: &done_data,
@@ -695,13 +715,18 @@ pub(crate) fn synthesize_object_implicits(
             locals.push((*u, sp.clone()));
             k_params.push((*u, sp));
         }
+        for (u, ity) in &info.indices {
+            let si = synth.synth_term(&mut locals, ity, None)?;
+            locals.push((*u, si.clone()));
+            k_indices.push((*u, si));
+        }
         if !info.impl_deps.is_empty() {
-            for (_, sp) in &k_params {
+            for (_, sp) in k_params.iter().chain(k_indices.iter()) {
                 register_used_synthetic_records(&mut base_env, sp);
                 crate::abelian::insert_used_proof_builtins(&mut base_env, sp);
             }
         }
-        data_params_ready.insert(dp.clone(), k_params);
+        data_params_ready.insert(dp.clone(), (k_params, k_indices));
         synthesized_any_data_params = true;
     }
     if synthesized_any_data_params {
@@ -1037,12 +1062,15 @@ pub(crate) fn synthesize_object_implicits(
             let mut iface_refs = BTreeSet::new();
             let mut impl_refs = BTreeSet::new();
             if let Some(info) = lowered_obj_data.get(p) {
-                for (_, pty) in &info.params {
+                for (_, pty) in info.params.iter().chain(info.indices.iter()) {
                     collect_obj_schema_refs(pty, &mut iface_refs);
                 }
-                for (_, cfields) in &info.ctors {
+                for (_, cfields, ret_indices) in &info.ctors {
                     for (_, fty) in cfields {
                         collect_obj_schema_refs(fty, &mut iface_refs);
+                    }
+                    for r in ret_indices {
+                        collect_obj_schema_refs(r, &mut iface_refs);
                     }
                 }
                 impl_refs.extend(info.impl_deps.iter().cloned());
@@ -1231,12 +1259,15 @@ pub(crate) fn synthesize_object_implicits(
         // Seed proof builtins referenced by raw schemas into any rebuilt Stage-2 env.
         let seed_stage2_proof_builtins = |env: &mut Env| {
             for info in lowered_obj_data.values() {
-                for (_, pty) in &info.params {
+                for (_, pty) in info.params.iter().chain(info.indices.iter()) {
                     crate::abelian::insert_used_obj_proof_builtins(env, pty);
                 }
-                for (_, cfields) in &info.ctors {
+                for (_, cfields, ret_indices) in &info.ctors {
                     for (_, fty) in cfields {
                         crate::abelian::insert_used_obj_proof_builtins(env, fty);
+                    }
+                    for r in ret_indices {
+                        crate::abelian::insert_used_obj_proof_builtins(env, r);
                     }
                 }
             }
@@ -1673,6 +1704,7 @@ pub(crate) fn synthesize_object_implicits(
                         };
                         let mut locals = Vec::new();
                         let mut k_params = Vec::with_capacity(info.params.len());
+                        let mut k_indices = Vec::with_capacity(info.indices.len());
                         let mut k_ctors = Vec::with_capacity(info.ctors.len());
                         let mut synth = SynthCtx {
                             env: env_ref,
@@ -1689,19 +1721,38 @@ pub(crate) fn synthesize_object_implicits(
                             locals.push((*u, sp.clone()));
                             k_params.push((*u, sp));
                         }
-                        for (cname, cfields) in &info.ctors {
+                        let p_len = locals.len();
+                        for (u, ity) in &info.indices {
+                            let si = synth.synth_term(&mut locals, ity, None)?;
+                            locals.push((*u, si.clone()));
+                            k_indices.push((*u, si));
+                        }
+                        locals.truncate(p_len);
+                        for (cname, cfields, ret_indices) in &info.ctors {
                             let mut kf = Vec::with_capacity(cfields.len());
                             for (u, fty) in cfields {
                                 let sf = synth.synth_term(&mut locals, fty, None)?;
+                                locals.push((*u, sf.clone()));
                                 kf.push((*u, sf));
                             }
+                            let k = kf.len();
+                            let mut kr = Vec::with_capacity(ret_indices.len());
+                            for (j, ridx) in ret_indices.iter().enumerate() {
+                                let exp_ity = k_indices.get(j).and_then(|(_, ity)| {
+                                    let sh = ity.shift(k as isize, j);
+                                    synth.subst_params_bounded(&sh, &kr[..j]).ok()
+                                });
+                                kr.push(synth.synth_term(&mut locals, ridx, exp_ity.as_ref())?);
+                            }
+                            locals.truncate(p_len);
                             k_ctors.push(CtorDecl {
                                 name: cname.clone(),
                                 fields: kf,
+                                ret_indices: kr,
                             });
                         }
                         if !eff_impl_deps.is_empty() {
-                            for (_, pty) in &k_params {
+                            for (_, pty) in k_params.iter().chain(k_indices.iter()) {
                                 register_used_synthetic_records(&mut base_env, pty);
                                 crate::abelian::insert_used_proof_builtins(&mut base_env, pty);
                             }
@@ -1710,14 +1761,20 @@ pub(crate) fn synthesize_object_implicits(
                                     register_used_synthetic_records(&mut base_env, fty);
                                     crate::abelian::insert_used_proof_builtins(&mut base_env, fty);
                                 }
+                                for r in &c.ret_indices {
+                                    register_used_synthetic_records(&mut base_env, r);
+                                    crate::abelian::insert_used_proof_builtins(&mut base_env, r);
+                                }
                             }
                         }
-                        data_params_ready.insert(p.clone(), k_params.clone());
+                        data_params_ready.insert(p.clone(), (k_params.clone(), k_indices.clone()));
                         done_data.insert(
                             p.clone(),
                             ResolvedDataInfo {
                                 params: k_params,
+                                indices: k_indices,
                                 ctors: k_ctors,
+                                is_prop: info.is_prop,
                                 is_opaque: info.is_opaque,
                                 mode: info.mode,
                                 impl_deps: info.impl_deps.clone(),
@@ -1824,7 +1881,16 @@ pub(crate) fn synthesize_object_implicits(
                     let mut group: Vec<IndGroupItem> = Vec::new();
                     for p in scc {
                         if let Some(d) = done_data.get(p) {
-                            group.push((p.env_symbol(), d.params.clone(), d.ctors.clone(), d.mode));
+                            group.push(
+                                InductiveSpec::new(
+                                    p.env_symbol(),
+                                    d.params.clone(),
+                                    d.ctors.clone(),
+                                    d.mode,
+                                )
+                                .with_indices(d.indices.clone())
+                                .with_prop(d.is_prop),
+                            );
                         } else if let Some(s) = done_structs.get(p)
                             && s.is_nominal()
                         {
@@ -1841,13 +1907,10 @@ pub(crate) fn synthesize_object_implicits(
                                     (u, fty.clone())
                                 })
                                 .collect();
-                            group.push((
+                            group.push(InductiveSpec::new(
                                 p.env_symbol(),
                                 Vec::new(),
-                                vec![CtorDecl {
-                                    name: "Mk".into(),
-                                    fields: ctor_fields,
-                                }],
+                                vec![CtorDecl::new("Mk", ctor_fields)],
                                 s.mode,
                             ));
                         }
@@ -2645,13 +2708,8 @@ pub(crate) fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer])
 /// Build a kernel `Env` for computing `type_resource_mode` of nominal struct fields without
 /// atomic group-registration rollback when an indexed `DataDecl` references another `DataDecl`'s
 /// constructor OR when a `DataDecl` references a nominal struct's `.Mk` (`R10-S2-10`, `R12-S2-08`).
-/// One inductive schema item `(name, params, ctors, mode)` registered into a kernel `Env`.
-pub type IndGroupItem = (
-    String,
-    Vec<(Usage, Term)>,
-    Vec<CtorDecl>,
-    glam_kernel::ResourceMode,
-);
+/// One inductive schema item registered into a kernel `Env`.
+pub type IndGroupItem = InductiveSpec;
 
 /// Partition inductive declarations into strongly connected components (SCCs) in reverse
 /// topological order (dependencies FIRST!) via iterative Tarjan's algorithm (`O(V + E)`,
@@ -2665,7 +2723,7 @@ pub fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> Vec<Vec
     let name_to_idx: BTreeMap<&str, usize> = items
         .iter()
         .enumerate()
-        .map(|(i, (name, _, _, _))| (name.as_str(), i))
+        .map(|(i, item)| (item.name.as_str(), i))
         .collect();
     let mut item_raw_refs: Vec<BTreeSet<String>> = Vec::with_capacity(n);
     let mut g_idx: BTreeMap<String, usize> = BTreeMap::new();
@@ -2673,14 +2731,17 @@ pub fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> Vec<Vec
     let mut g_edges: Vec<Vec<usize>> = Vec::new();
     let mut bfs_queue: Vec<usize> = Vec::new();
 
-    for (_, params, ctors, _) in items {
+    for item in items {
         let mut raw_refs = BTreeSet::new();
-        for (_, pty) in params {
+        for (_, pty) in item.params.iter().chain(item.indices.iter()) {
             collect_term_globals(pty, &mut raw_refs);
         }
-        for ctor in ctors {
+        for ctor in &item.ctors {
             for (_, fty) in &ctor.fields {
                 collect_term_globals(fty, &mut raw_refs);
+            }
+            for ridx in &ctor.ret_indices {
+                collect_term_globals(ridx, &mut raw_refs);
             }
         }
         for name in &raw_refs {
@@ -2909,22 +2970,27 @@ pub(crate) fn build_pre_mode_env(
         // Fallback when an SCC mentions a nominal struct's `.Mk` (not yet populated) or is malformed:
         // preserve every member's exact `ResourceMode` via empty-ctor registration without rolling back
         // earlier SCCs!
-        let empty_group: Vec<_> = scc
+        let empty_group: Vec<IndGroupItem> = scc
             .iter()
             .map(|&i| {
-                let (n, ps, _, m) = &data_items[i];
-                (n.clone(), ps.clone(), Vec::new(), *m)
+                let it = &data_items[i];
+                InductiveSpec::new(it.name.clone(), it.params.clone(), Vec::new(), it.mode)
+                    .with_indices(it.indices.clone())
+                    .with_prop(it.is_prop)
             })
             .collect();
         if pe.register_inductive_group(empty_group).is_err() {
             for &i in &scc {
-                let (n, ps, _, m) = &data_items[i];
-                if pe
-                    .register_inductive_group(vec![(n.clone(), ps.clone(), Vec::new(), *m)])
-                    .is_err()
-                {
-                    let _ =
-                        pe.register_inductive_group(vec![(n.clone(), Vec::new(), Vec::new(), *m)]);
+                let it = &data_items[i];
+                let stub =
+                    InductiveSpec::new(it.name.clone(), it.params.clone(), Vec::new(), it.mode)
+                        .with_indices(it.indices.clone())
+                        .with_prop(it.is_prop);
+                if pe.register_inductive_group(vec![stub]).is_err() {
+                    let _ = pe.register_inductive_group(vec![
+                        InductiveSpec::new(it.name.clone(), Vec::new(), Vec::new(), it.mode)
+                            .with_prop(it.is_prop),
+                    ]);
                 }
             }
         }
@@ -2938,6 +3004,8 @@ struct PartialTermSlot {
     layer_terms: Vec<Option<Term>>,
 }
 
+type DataParamIndexTelescope = (Vec<(Usage, Term)>, Vec<(Usage, Term)>);
+
 #[allow(clippy::too_many_arguments)]
 fn build_synth_env<F>(
     lowered_obj_terms: &BTreeMap<SlotPath, PendingObjTermSlot>,
@@ -2947,7 +3015,7 @@ fn build_synth_env<F>(
     raw_structs: &BTreeMap<SlotPath, RawStructInfo>,
     done_data: &BTreeMap<SlotPath, ResolvedDataInfo>,
     done_structs: &BTreeMap<SlotPath, ResolvedStructInfo>,
-    data_params_ready: &BTreeMap<SlotPath, Vec<(Usage, Term)>>,
+    data_params_ready: &BTreeMap<SlotPath, DataParamIndexTelescope>,
     type_aliases: &BTreeSet<SlotPath>,
     elaborate_partial_layers: &F,
     decl_filter: Option<&BTreeSet<SlotPath>>,
@@ -2989,7 +3057,7 @@ where
         }
     }
     for info in done_data.values() {
-        for (_, pty) in &info.params {
+        for (_, pty) in info.params.iter().chain(info.indices.iter()) {
             register_used_synthetic_records(&mut env, pty);
             crate::abelian::insert_used_proof_builtins(&mut env, pty);
         }
@@ -2998,10 +3066,14 @@ where
                 register_used_synthetic_records(&mut env, fty);
                 crate::abelian::insert_used_proof_builtins(&mut env, fty);
             }
+            for r in &c.ret_indices {
+                register_used_synthetic_records(&mut env, r);
+                crate::abelian::insert_used_proof_builtins(&mut env, r);
+            }
         }
     }
-    for params in data_params_ready.values() {
-        for (_, pty) in params {
+    for (params, indices) in data_params_ready.values() {
+        for (_, pty) in params.iter().chain(indices.iter()) {
             register_used_synthetic_records(&mut env, pty);
             crate::abelian::insert_used_proof_builtins(&mut env, pty);
         }
@@ -3019,15 +3091,19 @@ where
         .map(|(p, raw)| {
             let skip = skip_inductive_bodies.is_some_and(|s| s.contains(p));
             if !skip && let Some(info) = done_data.get(p) {
-                (
+                InductiveSpec::new(
                     p.env_symbol(),
                     info.params.clone(),
                     info.ctors.clone(),
                     info.mode,
                 )
+                .with_indices(info.indices.clone())
+                .with_prop(info.is_prop)
             } else {
-                let ps = data_params_ready.get(p).cloned().unwrap_or_default();
-                (p.env_symbol(), ps, Vec::new(), raw.mode)
+                let (ps, idxs) = data_params_ready.get(p).cloned().unwrap_or_default();
+                InductiveSpec::new(p.env_symbol(), ps, Vec::new(), raw.mode)
+                    .with_indices(idxs)
+                    .with_prop(raw.is_prop)
             }
         })
         .collect();
@@ -3060,17 +3136,19 @@ where
                         (u, fty.clone())
                     })
                     .collect();
-                group.push((
+                group.push(InductiveSpec::new(
                     p.env_symbol(),
                     Vec::new(),
-                    vec![CtorDecl {
-                        name: "Mk".to_string(),
-                        fields: cfields,
-                    }],
+                    vec![CtorDecl::new("Mk", cfields)],
                     info.mode,
                 ));
             } else {
-                group.push((p.env_symbol(), Vec::new(), Vec::new(), raw.mode));
+                group.push(InductiveSpec::new(
+                    p.env_symbol(),
+                    Vec::new(),
+                    Vec::new(),
+                    raw.mode,
+                ));
             }
         }
     }
@@ -3085,9 +3163,9 @@ where
             // inductive or struct to `UNRESTRICTED` (`R15-S2-07`).
             let mut scc_mode = ResourceMode::UNRESTRICTED;
             for &i in &scc {
-                let (_, _, ctors, m) = &group[i];
-                scc_mode = scc_mode.join(*m);
-                for c in ctors {
+                let item = &group[i];
+                scc_mode = scc_mode.join(item.mode);
+                for c in &item.ctors {
                     for (fu, fty) in &c.fields {
                         if *fu != Usage::Zero {
                             scc_mode = scc_mode.join(type_resource_mode(&env, fty));
@@ -3096,18 +3174,21 @@ where
                 }
             }
             for &i in &scc {
-                let (n, ps, _, m) = &group[i];
-                let eff_m = m.join(scc_mode);
-                if env
-                    .register_inductive_group(vec![(n.clone(), ps.clone(), Vec::new(), eff_m)])
-                    .is_err()
-                {
-                    let _ = env.register_inductive_group(vec![(
-                        n.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        eff_m,
-                    )]);
+                let item = &group[i];
+                let eff_m = if item.is_prop {
+                    ResourceMode::UNRESTRICTED
+                } else {
+                    item.mode.join(scc_mode)
+                };
+                let stub =
+                    InductiveSpec::new(item.name.clone(), item.params.clone(), Vec::new(), eff_m)
+                        .with_indices(item.indices.clone())
+                        .with_prop(item.is_prop);
+                if env.register_inductive_group(vec![stub]).is_err() {
+                    let _ = env.register_inductive_group(vec![
+                        InductiveSpec::new(item.name.clone(), Vec::new(), Vec::new(), eff_m)
+                            .with_prop(item.is_prop),
+                    ]);
                 }
             }
         }
@@ -3547,15 +3628,17 @@ impl<'a> SynthCtx<'a> {
             } => self.synth_ctor(locals, data, ctor, type_args, fields, expected),
             ObjTerm::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
-            } => self.synth_match(locals, scrutinee, ret_ty, arms),
+            } => self.synth_match(locals, scrutinee, *motive_arity, ret_ty, arms),
             ObjTerm::Rec {
                 mult,
+                index_params,
                 arg_ty,
                 ret_ty,
                 body,
-            } => self.synth_rec(locals, *mult, arg_ty, ret_ty, body),
+            } => self.synth_rec(locals, *mult, index_params, arg_ty, ret_ty, body),
             ObjTerm::Sigma {
                 fst_mult,
                 fst_ty,
@@ -4196,6 +4279,7 @@ impl<'a> SynthCtx<'a> {
                 ensure_canonical_record_registered(self.env, name);
                 return Ok(Term::Match {
                     scrutinee: Box::new(s_expr),
+                    motive_arity: 0,
                     ret_ty: Box::new(ret_ty),
                     arms: vec![MatchArm {
                         ctor_idx: 0,
@@ -4230,6 +4314,7 @@ impl<'a> SynthCtx<'a> {
                 let m = sinfo.fields.len();
                 return Ok(Term::Match {
                     scrutinee: Box::new(s_expr),
+                    motive_arity: 0,
                     ret_ty: Box::new(ret_ty),
                     arms: vec![MatchArm {
                         ctor_idx: 0,
@@ -4285,24 +4370,46 @@ impl<'a> SynthCtx<'a> {
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
         mult: Usage,
+        index_params: &[(Usage, ObjTerm)],
         arg_ty: &ObjTerm,
         ret_ty: &ObjTerm,
         body: &ObjTerm,
     ) -> Result<Term, ObjError> {
-        let sa = self.synth_term(locals, arg_ty, None)?;
+        let q = index_params.len();
+        let base_n = locals.len();
+        let mut s_ip = Vec::with_capacity(q);
+        for (im, ity) in index_params {
+            let si = self.synth_term(locals, ity, None)?;
+            locals.push((*im, si.clone()));
+            s_ip.push((*im, si));
+        }
+        let sa_res = self.synth_term(locals, arg_ty, None);
+        let sa = match sa_res {
+            Ok(v) => v,
+            Err(e) => {
+                locals.truncate(base_n);
+                return Err(e);
+            }
+        };
         locals.push((mult, sa.clone()));
-        let sr = self.synth_term(locals, ret_ty, None);
-        locals.pop();
-        let sr = sr?;
-        let fn_ty = Term::pi(mult, sa.clone(), sr.clone());
+        let sr_res = self.synth_term(locals, ret_ty, None);
+        locals.truncate(base_n);
+        let sr = sr_res?;
+        let mut fn_ty = Term::pi(mult, sa.clone(), sr.clone());
+        for (im, ity) in s_ip.iter().rev() {
+            fn_ty = Term::pi(*im, ity.clone(), fn_ty);
+        }
         locals.push((Usage::Many, fn_ty));
-        locals.push((mult, sa.shift(1, 0)));
-        let exp_b = sr.shift(1, 1);
+        for (j, (im, ity)) in s_ip.iter().enumerate() {
+            locals.push((*im, ity.shift(1, j)));
+        }
+        locals.push((mult, sa.shift(1, q)));
+        let exp_b = sr.shift(1, q + 1);
         let sb = self.synth_term(locals, body, Some(&exp_b));
-        locals.pop();
-        locals.pop();
+        locals.truncate(base_n);
         Ok(Term::Rec {
             mult,
+            index_params: s_ip,
             arg_ty: Box::new(sa),
             ret_ty: Box::new(sr),
             body: Box::new(sb?),
@@ -4314,7 +4421,7 @@ impl<'a> SynthCtx<'a> {
         &self,
         locals: &[(Usage, Term)],
         s_scrut: &Term,
-    ) -> Option<(bool, Vec<CtorDecl>, Vec<Term>)> {
+    ) -> Option<(bool, InductiveDecl, Vec<Term>)> {
         let t = infer_with_locals(self.env, locals, s_scrut).ok()?;
         let w = whnf(self.env, &t, WHNF_FUEL).ok()?;
         let (is_borrowed, inner) = match &w {
@@ -4324,7 +4431,7 @@ impl<'a> SynthCtx<'a> {
         match &inner {
             Term::DataTy { name, args } => {
                 let decl = self.env.get_inductive(name)?.clone();
-                Some((is_borrowed, decl.ctors, args.clone()))
+                Some((is_borrowed, decl, args.clone()))
             }
             _ => None,
         }
@@ -4335,55 +4442,113 @@ impl<'a> SynthCtx<'a> {
         &mut self,
         locals: &mut Vec<(Usage, Term)>,
         scrutinee: &ObjTerm,
+        motive_arity: usize,
         ret_ty: &ObjTerm,
         arms: &[ObjMatchArm],
     ) -> Result<Term, ObjError> {
         let s_scrut = self.synth_term(locals, scrutinee, None)?;
-        let s_ret_ty = self.synth_term(locals, ret_ty, None)?;
         let scrut_info = self.synth_match_scrut_info(locals, &s_scrut);
+        let s_ret_ty = if motive_arity == 0 {
+            self.synth_term(locals, ret_ty, None)?
+        } else {
+            let base_n = locals.len();
+            if let Some((is_borrowed, ref decl, ref all_args)) = scrut_info
+                && all_args.len() == decl.params.len() + decl.indices.len()
+                && motive_arity == decl.indices.len() + 1
+            {
+                let type_args = &all_args[..decl.params.len()];
+                let q = decl.indices.len();
+                for (j, (_, ity)) in decl.indices.iter().enumerate() {
+                    let inst =
+                        try_subst_params_under_binders(ity, type_args, j, &mut self.subst_budget)
+                            .map_err(ObjError::ResourceLimitExceeded)?;
+                    locals.push((Usage::Zero, inst));
+                }
+                let mut margs: Vec<Term> =
+                    type_args.iter().map(|a| a.shift(q as isize, 0)).collect();
+                for j in (0..q).rev() {
+                    margs.push(Term::Var(j));
+                }
+                let dt = Term::DataTy {
+                    name: decl.name.clone(),
+                    args: margs,
+                };
+                locals.push((
+                    Usage::Zero,
+                    if is_borrowed { Term::borrow_ty(dt) } else { dt },
+                ));
+            } else {
+                for _ in 0..motive_arity {
+                    locals.push((Usage::Zero, Term::UnitTy));
+                }
+            }
+            let r = self.synth_term(locals, ret_ty, None);
+            locals.truncate(base_n);
+            r?
+        };
         let mut s_arms = Vec::with_capacity(arms.len());
         for arm in arms {
-            let exp_body = s_ret_ty.shift(arm.field_count as isize, 0);
-            let pushed = if let Some((is_borrowed, ref ctors, ref type_args)) = scrut_info
-                && let Some(ctor) = ctors.get(arm.ctor_idx)
+            let base_n = locals.len();
+            let (pushed, exp_body) = if let Some((is_borrowed, ref decl, ref all_args)) = scrut_info
+                && all_args.len() == decl.params.len() + decl.indices.len()
+                && let Some(ctor) = decl.ctors.get(arm.ctor_idx)
                 && ctor.fields.len() == arm.field_count
             {
-                // Each constructor field `fi` lives under `0..fi` earlier fields (shift by `fi`)
-                // and borrowed match binds substructural fields as `&FieldTy` at `Usage::Many` (AUD-046).
-                let base_n = locals.len();
+                let type_args = &all_args[..decl.params.len()];
                 for (fi, (fm, fty)) in ctor.fields.iter().enumerate() {
-                    let inst = self.subst_params_bounded(fty, type_args)?;
-                    let shifted = inst.shift(fi as isize, 0);
+                    let inst =
+                        try_subst_params_under_binders(fty, type_args, fi, &mut self.subst_budget)
+                            .map_err(ObjError::ResourceLimitExceeded)?;
                     let (bind_u, bind_ty) = if is_borrowed && *fm != Usage::Zero {
-                        if !is_copyable_type_with_locals(self.env, &locals[..base_n], &inst) {
-                            (Usage::Many, Term::borrow_ty(shifted))
+                        if !is_copyable_type_with_locals(self.env, locals, &inst) {
+                            (Usage::Many, Term::borrow_ty(inst))
                         } else {
-                            (Usage::Many, shifted)
+                            (Usage::Many, inst)
                         }
                     } else {
-                        (*fm, shifted)
+                        (*fm, inst)
                     };
                     locals.push((bind_u, bind_ty));
                 }
-                ctor.fields.len()
+                let fk = arm.field_count as isize;
+                let exp_b = if motive_arity == 0 {
+                    s_ret_ty.shift(fk, 0)
+                } else {
+                    let mut mvals = Vec::with_capacity(decl.indices.len() + 1);
+                    for ridx in &ctor.ret_indices {
+                        mvals.push(
+                            try_subst_params_under_binders(
+                                ridx,
+                                type_args,
+                                arm.field_count,
+                                &mut self.subst_budget,
+                            )
+                            .map_err(ObjError::ResourceLimitExceeded)?,
+                        );
+                    }
+                    let ctor_val = Term::Ctor {
+                        data_name: decl.name.clone(),
+                        ctor_idx: arm.ctor_idx,
+                        type_args: type_args.iter().map(|a| a.shift(fk, 0)).collect(),
+                        fields: (0..arm.field_count).rev().map(Term::Var).collect(),
+                    };
+                    mvals.push(ctor_val);
+                    let ret_sh = s_ret_ty.shift(fk, decl.indices.len() + 1);
+                    self.subst_params_bounded(&ret_sh, &mvals)?
+                };
+                (ctor.fields.len(), Some(exp_b))
             } else {
-                0
+                (0, None)
             };
             let sb = if pushed == arm.field_count {
-                self.synth_term(locals, &arm.body, Some(&exp_body))
+                self.synth_term(locals, &arm.body, exp_body.as_ref())
             } else {
                 for _ in 0..arm.field_count {
                     locals.push((Usage::Many, Term::UnitTy));
                 }
-                let r = self.synth_term(locals, &arm.body, None);
-                for _ in 0..arm.field_count {
-                    locals.pop();
-                }
-                r
+                self.synth_term(locals, &arm.body, None)
             };
-            for _ in 0..pushed {
-                locals.pop();
-            }
+            locals.truncate(base_n);
             s_arms.push(MatchArm {
                 ctor_idx: arm.ctor_idx,
                 field_count: arm.field_count,
@@ -4392,6 +4557,7 @@ impl<'a> SynthCtx<'a> {
         }
         Ok(Term::Match {
             scrutinee: Box::new(s_scrut),
+            motive_arity,
             ret_ty: Box::new(s_ret_ty),
             arms: s_arms,
         })
@@ -4444,13 +4610,16 @@ impl<'a> SynthCtx<'a> {
             s_ta.push(self.synth_term(locals, ta, exp_pta.as_ref())?);
         }
         let mut s_fields = Vec::with_capacity(fields.len());
+        let mut env_vals = s_ta.clone();
         let ctor: Option<&CtorDecl> = info.ctors.get(ctor_idx);
         for (i, f) in fields.iter().enumerate() {
             let exp_f = match ctor.and_then(|c| c.fields.get(i)) {
-                Some((_, fty)) => Some(self.subst_params_bounded(fty, &s_ta)?),
+                Some((_, fty)) => Some(self.subst_params_bounded(fty, &env_vals)?),
                 None => None,
             };
-            s_fields.push(self.synth_term(locals, f, exp_f.as_ref())?);
+            let sf = self.synth_term(locals, f, exp_f.as_ref())?;
+            env_vals.push(sf.clone());
+            s_fields.push(sf);
         }
         Ok(Term::Ctor {
             data_name: data_name.to_string(),
@@ -4517,19 +4686,29 @@ impl<'a> SynthCtx<'a> {
 
         let mut sols: BTreeMap<usize, Term> = BTreeMap::new();
         if let Some(exp) = expected {
-            let pat_ret = Term::DataTy {
-                name: data_name.to_string(),
-                args: pat_ta.clone(),
-            };
-            self.unify(locals, &pat_ret, exp, 0, &mut sols)?;
+            if info.indices.is_empty() {
+                let pat_ret = Term::DataTy {
+                    name: data_name.to_string(),
+                    args: pat_ta.clone(),
+                };
+                self.unify(locals, &pat_ret, exp, 0, &mut sols)?;
+            } else if let Ok(Term::DataTy { ref name, ref args }) = whnf(self.env, exp, WHNF_FUEL)
+                && name == data_name
+                && args.len() == pat_ta.len() + info.indices.len()
+            {
+                for (p_arg, e_arg) in pat_ta.iter().zip(&args[..pat_ta.len()]) {
+                    self.unify(locals, p_arg, e_arg, 0, &mut sols)?;
+                }
+            }
         }
 
         let mut s_fields = Vec::with_capacity(fields.len());
+        let mut env_vals = pat_ta.clone();
         let ctor = info.ctors.get(ctor_idx);
         for (i, f) in fields.iter().enumerate() {
             let exp_pat = match ctor.and_then(|c| c.fields.get(i)) {
                 Some((_, fty)) => {
-                    let t = self.subst_params_bounded(fty, &pat_ta)?;
+                    let t = self.subst_params_bounded(fty, &env_vals)?;
                     Some(self.subst_metas_bounded(&t, &sols)?)
                 }
                 None => None,
@@ -4541,6 +4720,7 @@ impl<'a> SynthCtx<'a> {
             {
                 self.unify(locals, ep, &got_ty, 0, &mut sols)?;
             }
+            env_vals.push(sf.clone());
             s_fields.push(sf);
         }
 
@@ -5308,6 +5488,29 @@ fn try_subst_top(body: &Term, arg: &Term, budget: &mut usize) -> Result<Term, St
     }
     *budget -= out_nodes;
     Ok(body.subst_top(arg))
+}
+
+pub fn try_subst_params_under_binders(
+    ty: &Term,
+    args: &[Term],
+    extra_binders: usize,
+    budget: &mut usize,
+) -> Result<Term, String> {
+    if args.is_empty() {
+        charge_term_nodes_bounded(ty, budget)?;
+        return Ok(ty.clone());
+    }
+    if extra_binders == 0 {
+        return try_subst_params(ty, args, budget);
+    }
+    let mut vals = Vec::with_capacity(args.len() + extra_binders);
+    for a in args {
+        vals.push(a.shift(extra_binders as isize, 0));
+    }
+    for j in (0..extra_binders).rev() {
+        vals.push(Term::Var(j));
+    }
+    try_subst_params(ty, &vals, budget)
 }
 
 pub fn try_subst_params(ty: &Term, args: &[Term], budget: &mut usize) -> Result<Term, String> {

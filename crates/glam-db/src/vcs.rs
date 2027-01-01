@@ -4164,16 +4164,28 @@ fn collect_body_reads(prefix: &SlotPath, body: &SlotBody, out: &mut Vec<SlotPath
             push_resolved_deps(prefix, deps, out);
             push_term_reads(prefix, term, out);
         }
-        SlotBody::DataSchema { params, deps, .. } => {
+        SlotBody::DataSchema {
+            params,
+            indices,
+            deps,
+            ..
+        } => {
             push_resolved_deps(prefix, deps, out);
-            for (_, ty) in params {
+            for (_, ty) in params.iter().chain(indices.iter()) {
                 push_term_reads(prefix, ty, out);
             }
         }
-        SlotBody::CtorField { fields, deps } => {
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps,
+        } => {
             push_resolved_deps(prefix, deps, out);
             for (_, ty) in fields {
                 push_term_reads(prefix, ty, out);
+            }
+            for r in ret_indices {
+                push_term_reads(prefix, r, out);
             }
         }
         SlotBody::StructField { field_ty, deps } => {

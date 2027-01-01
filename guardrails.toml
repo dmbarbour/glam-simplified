@@ -69,8 +69,12 @@ max_doubling_ratio = 2.6
 #  `PosCheck`/`mentions_target` (`R15-S1-01..06`; `4,894` actual; `check.rs` = `3,048`), then to 4990
 #  in Wave R17-A for `replace_inductive_group` dependent-inductive check, `Prop`-sorted `Pi(One, non-Prop, _)`
 #  & `Prop` sort-isolation guards in `Pi`/`Lam`/`App`/`sub_ty_inner`/`join_types`, and opaque `Global`
-#  sort-aware `rigid_substructural_status` (`R17-S1-01..04`; `~4,980` actual).)
-kernel_max_loc = 4990
+#  sort-aware `rigid_substructural_status` (`R17-S1-01..04`; `~4,980` actual), then to 5800 in Phase T1
+#  (`TypeTheoryExpressiveness`) for kernel-native indexed inductives (GADTs) + `Prop`-sorted inductives,
+#  dependent `Term::Match { motive_arity }` + sound `indices_disjoint` absurd-branch refutation & 0-arm
+#  linear discharge, CIC subsingleton `allows_large_elim`, and indexed higher-order `Acc` `RecGuard`
+#  (`5,755` actual; `check.rs` = `3,850`, `term.rs` = `1,241`).)
+kernel_max_loc = 5800
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

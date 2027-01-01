@@ -251,11 +251,17 @@ pub enum Term {
     },
     Match {
         scrutinee: Box<Term>,
+        /// Number of dependent motive binders wrapping `ret_ty`:
+        /// `0` = non-dependent return type in outer context;
+        /// `indices.len() + 1` = dependent motive `[idx_0..idx_{q-1}, scrut]` -> `ret_ty`.
+        motive_arity: usize,
         ret_ty: Box<Term>,
         arms: Vec<MatchArm>,
     },
     Rec {
         mult: Usage,
+        /// Optional leading index binders `[(u_0, I_0), ...]` for indexed inductive recursion.
+        index_params: Vec<(Usage, Term)>,
         arg_ty: Box<Term>,
         ret_ty: Box<Term>,
         body: Box<Term>,
@@ -763,11 +769,13 @@ impl Term {
             },
             Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => Match {
                 scrutinee: f(0, scrutinee).into(),
-                ret_ty: f(0, ret_ty).into(),
+                motive_arity: *motive_arity,
+                ret_ty: f(*motive_arity, ret_ty).into(),
                 arms: arms
                     .iter()
                     .map(|a| MatchArm {
@@ -779,15 +787,25 @@ impl Term {
             },
             Rec {
                 mult,
+                index_params,
                 arg_ty,
                 ret_ty,
                 body,
-            } => Rec {
-                mult: *mult,
-                arg_ty: f(0, arg_ty).into(),
-                ret_ty: f(1, ret_ty).into(),
-                body: f(2, body).into(),
-            },
+            } => {
+                let q = index_params.len();
+                let new_idx = index_params
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (u, ity))| (*u, f(j, ity)))
+                    .collect();
+                Rec {
+                    mult: *mult,
+                    index_params: new_idx,
+                    arg_ty: f(q, arg_ty).into(),
+                    ret_ty: f(q + 1, ret_ty).into(),
+                    body: f(q + 2, body).into(),
+                }
+            }
             Eq { ty, lhs, rhs } => Self::eq(f(0, ty), f(0, lhs), f(0, rhs)),
             Refl { ty, val } => Self::refl(f(0, ty), f(0, val)),
             BorrowTy(t) => Self::borrow_ty(f(0, t)),
@@ -872,20 +890,30 @@ impl Term {
             } => type_args.iter().chain(fields).try_for_each(|a| f(0, a)),
             Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
                 f(0, scrutinee)?;
-                f(0, ret_ty)?;
+                f(*motive_arity, ret_ty)?;
                 arms.iter().try_for_each(|a| f(a.field_count, &a.body))
             }
             Rec {
+                index_params,
                 arg_ty: a,
                 ret_ty: b,
                 body: c,
                 ..
+            } => {
+                let q = index_params.len();
+                for (j, (_, ity)) in index_params.iter().enumerate() {
+                    f(j, ity)?;
+                }
+                f(q, a)?;
+                f(q + 1, b)?;
+                f(q + 2, c)
             }
-            | Borrow {
+            Borrow {
                 target: a,
                 obs: b,
                 cont: c,
@@ -921,7 +949,17 @@ impl Term {
             Let { mult: a, .. } => matches!(other, Let { mult: b, .. } if a == b),
             Sigma { fst_mult: a, .. } => matches!(other, Sigma { fst_mult: b, .. } if a == b),
             Pair { fst_mult: a, .. } => matches!(other, Pair { fst_mult: b, .. } if a == b),
-            Rec { mult: a, .. } => matches!(other, Rec { mult: b, .. } if a == b),
+            Rec {
+                mult: a,
+                index_params: ia,
+                ..
+            } => matches!(
+                other,
+                Rec { mult: b, index_params: ib, .. }
+                    if a == b
+                        && ia.len() == ib.len()
+                        && ia.iter().zip(ib).all(|((u1, _), (u2, _))| u1 == u2)
+            ),
             PrimOp { op: o1, args: a1 } => {
                 matches!(other, PrimOp { op: o2, args: a2 } if o1 == o2 && a1.len() == a2.len())
             }
@@ -938,10 +976,15 @@ impl Term {
                 Ctor { data_name: n2, ctor_idx: c2, type_args: t2, fields: f2 }
                     if n1 == n2 && c1 == c2 && t1.len() == t2.len() && f1.len() == f2.len()
             ),
-            Match { arms: a, .. } => matches!(
+            Match {
+                motive_arity: ma,
+                arms: a,
+                ..
+            } => matches!(
                 other,
-                Match { arms: b, .. }
-                    if a.len() == b.len()
+                Match { motive_arity: mb, arms: b, .. }
+                    if ma == mb
+                        && a.len() == b.len()
                         && a.iter().zip(b).all(|(x, y)| x.ctor_idx == y.ctor_idx && x.field_count == y.field_count)
             ),
             UnitTy
@@ -1018,12 +1061,6 @@ impl Term {
                 lhs: b,
                 rhs: c,
             }
-            | Rec {
-                arg_ty: a,
-                ret_ty: b,
-                body: c,
-                ..
-            }
             | Borrow {
                 target: a,
                 obs: b,
@@ -1032,6 +1069,18 @@ impl Term {
                 take(a);
                 take(b);
                 take(c);
+            }
+            Rec {
+                index_params,
+                arg_ty: a,
+                ret_ty: b,
+                body: c,
+                ..
+            } => {
+                take(a);
+                take(b);
+                take(c);
+                out.extend(index_params.drain(..).map(|(_, t)| t));
             }
             LazyTy(a) | LazyVal(a) | Force(a) | IsFlat(a) | FlatProof(a) | BorrowTy(a) => take(a),
             PrimOp { args, .. } | DataTy { args, .. } => out.append(args),
@@ -1045,6 +1094,7 @@ impl Term {
                 scrutinee,
                 ret_ty,
                 arms,
+                ..
             } => {
                 take(scrutinee);
                 take(ret_ty);
@@ -1176,10 +1226,15 @@ impl Term {
                     }
                     Match {
                         scrutinee,
+                        motive_arity,
                         ret_ty,
                         arms,
                     } => {
-                        h.write_u8(36);
+                        if *motive_arity == 0 {
+                            h.write_u8(36);
+                        } else {
+                            h.write_u8(46).write_usize(*motive_arity);
+                        }
                         for arm in arms.iter().rev() {
                             stack.extend([
                                 Enc::T(&arm.body),
@@ -1219,7 +1274,24 @@ impl Term {
                     Force(_) => enc_node(h, &mut stack, &mut tmp, cur, 31, None),
                     IsFlat(_) => enc_node(h, &mut stack, &mut tmp, cur, 32, None),
                     FlatProof(_) => enc_node(h, &mut stack, &mut tmp, cur, 33, None),
-                    Rec { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 37, Some(*m)),
+                    Rec {
+                        mult: m,
+                        index_params,
+                        ..
+                    } => {
+                        if index_params.is_empty() {
+                            enc_node(h, &mut stack, &mut tmp, cur, 37, Some(*m));
+                        } else {
+                            h.write_u8(47)
+                                .write_u8(m.tag())
+                                .write_usize(index_params.len());
+                            for (u, _) in index_params {
+                                h.write_u8(u.tag());
+                            }
+                            push_children(cur, &mut tmp);
+                            stack.extend(tmp.drain(..).rev().map(Enc::T));
+                        }
+                    }
                     BorrowTy(_) => enc_node(h, &mut stack, &mut tmp, cur, 38, None),
                     Borrow { .. } => enc_node(h, &mut stack, &mut tmp, cur, 39, None),
                     TryAlt { .. } => enc_node(h, &mut stack, &mut tmp, cur, 40, None),

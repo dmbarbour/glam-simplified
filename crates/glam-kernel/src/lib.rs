@@ -13,9 +13,10 @@ pub mod term;
 pub mod usage;
 
 pub use check::{
-    CtorDecl, DEFAULT_WHNF_FUEL, Decl, Env, InductiveDecl, KernelError, MAX_SUBST_NODES,
-    MAX_WHNF_CONCAT_BYTES, check, def_eq_with_locals, infer_closed, infer_with_locals,
-    is_copyable_type, is_copyable_type_with_locals, is_flat_type, type_resource_mode, whnf,
+    CtorDecl, DEFAULT_WHNF_FUEL, Decl, Env, InductiveDecl, InductiveSpec, KernelError,
+    MAX_SUBST_NODES, MAX_WHNF_CONCAT_BYTES, check, def_eq_with_locals, infer_closed,
+    infer_with_locals, is_copyable_type, is_copyable_type_with_locals, is_flat_type,
+    type_resource_mode, whnf,
 };
 pub use prim::{
     ArithOp, IntKind, PrimOp, PrimOpTag, WrapArithOp, eval_add_carry, eval_arith_checked,
@@ -41,14 +42,13 @@ mod tests {
             .collect();
         let fields: Vec<(Usage, Term)> = sorts
             .iter()
-            .enumerate()
-            .map(|(i, &s)| {
+            .map(|&s| {
                 let u = if s.mode().is_substructural() {
                     Usage::One
                 } else {
                     Usage::Many
                 };
-                (u, Term::Var(k - 1 - i))
+                (u, Term::Var(k - 1))
             })
             .collect();
         let mode = sorts
@@ -60,6 +60,7 @@ mod tests {
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields,
+                ret_indices: vec![],
             }],
             mode,
         )
@@ -84,6 +85,7 @@ mod tests {
 
     fn rec_proj(scrutinee: Term, field_count: usize, idx: usize, ret_ty: Term) -> Term {
         Term::Match {
+            motive_arity: 0,
             scrutinee: Box::new(scrutinee),
             ret_ty: Box::new(ret_ty),
             arms: vec![MatchArm {
@@ -471,6 +473,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::Many, fn_ty)],
+                    ret_indices: vec![]
                 }],
             ),
             Err(KernelError::FirstClassFunctionForbidden(_, _))
@@ -499,6 +502,7 @@ mod tests {
                 CtorDecl {
                     name: "Nil".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 },
                 CtorDecl {
                     name: "Cons".into(),
@@ -506,6 +510,7 @@ mod tests {
                         (Usage::Many, Term::u64_ty()),
                         (Usage::Many, list_u64.clone()),
                     ],
+                    ret_indices: vec![],
                 },
             ],
         )
@@ -519,10 +524,12 @@ mod tests {
         // Inside `Rec.body`: Var(0) = xs, Var(1) = sum.
         // Inside `Cons` arm (2 fields: h=Var(1), t=Var(0)): sum = Var(3).
         let sum_rec = Term::Rec {
+            index_params: vec![],
             mult: Usage::Many,
             arg_ty: Box::new(list_u64.clone()),
             ret_ty: Box::new(Term::u64_ty()),
             body: Box::new(Term::Match {
+                motive_arity: 0,
                 scrutinee: Box::new(Term::Var(0)),
                 ret_ty: Box::new(Term::u64_ty()),
                 arms: vec![
@@ -566,6 +573,7 @@ mod tests {
 
         // Non-structural infinite recursion `rec loop(xs) = loop(xs)` MUST be rejected!
         let bad_rec = Term::Rec {
+            index_params: vec![],
             mult: Usage::Many,
             arg_ty: Box::new(list_u64.clone()),
             ret_ty: Box::new(Term::u64_ty()),
@@ -794,6 +802,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkOb".into(),
                 fields: vec![(Usage::Many, Term::u64_ty())],
+                ret_indices: vec![],
             }],
             ResourceMode::LINEAR,
         )
@@ -804,6 +813,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkBuf".into(),
                 fields: vec![(Usage::Many, Term::u64_ty())],
+                ret_indices: vec![],
             }],
             ResourceMode::UNIQUE,
         )
@@ -836,6 +846,7 @@ mod tests {
             Usage::Many,
             borrow_uniq.clone(),
             Term::Match {
+                motive_arity: 0,
                 scrutinee: Box::new(Term::Var(0)),
                 ret_ty: Box::new(Term::u64_ty()),
                 arms: vec![MatchArm {
@@ -1057,6 +1068,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::Many, u64_ty.clone())],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -1071,10 +1083,12 @@ mod tests {
             fields: vec![v],
         };
         let rec_ret_u64 = Term::Rec {
+            index_params: vec![],
             mult: Usage::Many,
             arg_ty: ubox_ty.clone().into(),
             ret_ty: u64_ty.clone().into(),
             body: Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Var(0).into(),
                 ret_ty: u64_ty.clone().into(),
                 arms: vec![MatchArm {
@@ -1146,10 +1160,12 @@ mod tests {
         assert!(infer_closed(&env, &Term::type_u(u32::MAX)).is_err());
         assert!(infer_closed(&env, &Term::Var(usize::MAX)).is_err());
         let bad_match_rec = Term::Rec {
+            index_params: vec![],
             mult: Usage::Many,
             arg_ty: ubox_ty.clone().into(),
             ret_ty: u64_ty.clone().into(),
             body: Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Var(0).into(),
                 ret_ty: u64_ty.clone().into(),
                 arms: vec![MatchArm {
@@ -1177,6 +1193,7 @@ mod tests {
                     Usage::Zero,
                     Term::arrow(Usage::Many, Term::Var(0), eq_false.clone()),
                 )],
+                ret_indices: vec![],
             }],
         )
         .unwrap();
@@ -1195,6 +1212,7 @@ mod tests {
                         }],
                     },
                 )],
+                ret_indices: vec![],
             }],
         );
         assert!(
@@ -1228,6 +1246,7 @@ mod tests {
                         },
                     ),
                 )],
+                ret_indices: vec![],
             }],
         );
         assert!(
@@ -1244,6 +1263,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBoxU".into(),
                     fields: vec![(Usage::Many, Term::type_u(0))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -1275,6 +1295,7 @@ mod tests {
                         args: vec![],
                     },
                 )],
+                ret_indices: vec![],
             }],
         );
         assert!(
@@ -1292,6 +1313,7 @@ mod tests {
                     CtorDecl {
                         name: "Nil".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "Cons".into(),
@@ -1301,10 +1323,11 @@ mod tests {
                                 Usage::Many,
                                 Term::DataTy {
                                     name: "List".into(),
-                                    args: vec![Term::Var(0)],
+                                    args: vec![Term::Var(1)],
                                 },
                             ),
                         ],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -1328,6 +1351,7 @@ mod tests {
                             },
                         ),
                     ],
+                    ret_indices: vec![],
                 }],
             )
             .expect("strictly positive RoseTree over List must pass");
@@ -1341,6 +1365,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -1388,6 +1413,7 @@ mod tests {
                             eq_false2,
                         ),
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNRESTRICTED,
             ),
@@ -1403,6 +1429,7 @@ mod tests {
                             args: vec![],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNRESTRICTED,
             ),
@@ -1426,6 +1453,7 @@ mod tests {
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![],
+                ret_indices: vec![],
             }],
             ResourceMode::LINEAR,
         )
@@ -1436,6 +1464,7 @@ mod tests {
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![(Usage::Many, u64_ty.clone())],
+                ret_indices: vec![],
             }],
             ResourceMode::UNIQUE,
         )
@@ -1446,6 +1475,7 @@ mod tests {
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![(Usage::One, Term::Var(0))],
+                ret_indices: vec![],
             }],
             ResourceMode::LINEAR,
         )
@@ -1457,6 +1487,7 @@ mod tests {
                 CtorDecl {
                     name: "Nil".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 },
                 CtorDecl {
                     name: "Cons".into(),
@@ -1470,6 +1501,7 @@ mod tests {
                             },
                         ),
                     ],
+                    ret_indices: vec![],
                 },
             ],
         )
@@ -1530,10 +1562,12 @@ mod tests {
             cursor_ty.clone(),
             Term::app(
                 Term::Rec {
+                    index_params: vec![],
                     mult: Usage::Many,
                     arg_ty: ulist_ty.clone().into(),
                     ret_ty: cursor_ty.clone().into(),
                     body: Term::Match {
+                        motive_arity: 0,
                         scrutinee: Term::Var(0).into(),
                         ret_ty: cursor_ty.clone().into(),
                         arms: vec![
@@ -1753,6 +1787,7 @@ mod tests {
             Usage::One,
             linbox_uniq.clone(),
             Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Var(0).into(),
                 ret_ty: prod_bool_u64.clone().into(),
                 arms: vec![MatchArm {
@@ -1802,6 +1837,7 @@ mod tests {
                     CtorDecl {
                         name: "Base".into(),
                         fields: vec![(Usage::One, Term::Var(0))],
+                        ret_indices: vec![]
                     },
                     CtorDecl {
                         name: "Wrap".into(),
@@ -1812,6 +1848,7 @@ mod tests {
                                 args: vec![cursor_ty.clone()],
                             },
                         )],
+                        ret_indices: vec![]
                     },
                 ],
             )
@@ -1827,6 +1864,7 @@ mod tests {
                 CtorDecl {
                     name: "Base".into(),
                     fields: vec![(Usage::One, Term::Var(0))],
+                    ret_indices: vec![],
                 },
                 CtorDecl {
                     name: "Wrap".into(),
@@ -1837,6 +1875,7 @@ mod tests {
                             args: vec![cursor_ty.clone()],
                         },
                     )],
+                    ret_indices: vec![],
                 },
             ],
             ResourceMode::LINEAR,
@@ -1885,6 +1924,7 @@ mod tests {
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![(Usage::Many, Term::Var(0))],
+                ret_indices: vec![],
             }],
         )
         .unwrap();
@@ -1894,6 +1934,7 @@ mod tests {
             vec![CtorDecl {
                 name: "Mk".into(),
                 fields: vec![],
+                ret_indices: vec![],
             }],
             ResourceMode::UNIQUE,
         )
@@ -1977,6 +2018,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
+                    ret_indices: vec![]
                 }],
             )
             .is_err(),
@@ -2165,9 +2207,10 @@ mod tests {
                 name: "MkTriple".into(),
                 fields: vec![
                     (Usage::Many, Term::Var(2)), // A
-                    (Usage::Many, Term::Var(1)), // B
-                    (Usage::Many, Term::Var(0)), // C
+                    (Usage::Many, Term::Var(2)), // B (shifted +1 past field 0)
+                    (Usage::Many, Term::Var(2)), // C (shifted +2 past fields 0..1)
                 ],
+                ret_indices: vec![],
             }],
         )
         .expect("register Triple");
@@ -2188,6 +2231,7 @@ mod tests {
         };
         // Match extracting 3rd field (Var(0) : U8) and checking against U8, AND rejecting wrong index Var(2) as U8!
         let good_match = Term::Match {
+            motive_arity: 0,
             scrutinee: mk_triple.clone().into(),
             ret_ty: u8_ty.clone().into(),
             arms: vec![MatchArm {
@@ -2201,6 +2245,7 @@ mod tests {
             "Track 4.7: 3-param Match extracting 3rd field (Var(0) : U8) must check"
         );
         let bad_match = Term::Match {
+            motive_arity: 0,
             scrutinee: mk_triple.into(),
             ret_ty: u8_ty.clone().into(),
             arms: vec![MatchArm {
@@ -2269,6 +2314,7 @@ mod tests {
                             Usage::Zero,
                             Term::arrow(Usage::Many, Term::Var(3), false_prop.clone()),
                         )],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "C1".into(),
@@ -2282,15 +2328,16 @@ mod tests {
                                     Term::DataTy {
                                         name: "Swap".into(),
                                         args: vec![
+                                            Term::Var(4),
                                             Term::Var(3),
                                             Term::Var(2),
-                                            Term::Var(1),
                                             Term::Var(0),
                                         ],
                                     },
                                 ),
                             ),
                         ],
+                        ret_indices: vec![],
                     },
                 ],
                 ResourceMode::LINEAR,
@@ -2319,6 +2366,7 @@ mod tests {
                             ],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             );
@@ -2366,9 +2414,11 @@ mod tests {
                             ],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNRESTRICTED,
-            );
+            )
+                .into();
             let b_spec: crate::check::InductiveSpec = (
                 "B".into(),
                 ten_params,
@@ -2379,6 +2429,7 @@ mod tests {
                             Usage::Zero,
                             Term::arrow(Usage::Many, Term::Var(9), false_prop.clone()),
                         )],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "BStep".into(),
@@ -2388,14 +2439,16 @@ mod tests {
                                 Usage::Many,
                                 Term::DataTy {
                                     name: "A".into(),
-                                    args: (0..10).rev().map(Term::Var).collect(),
+                                    args: (1..11).rev().map(Term::Var).collect(),
                                 },
                             ),
                         ],
+                        ret_indices: vec![],
                     },
                 ],
                 ResourceMode::UNRESTRICTED,
-            );
+            )
+                .into();
             env.register_inductive_group(vec![a_spec, b_spec]).unwrap();
             assert!(
                 !env.get_inductive("B").unwrap().param_strictly_positive[4],
@@ -2410,6 +2463,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -2430,6 +2484,7 @@ mod tests {
                                 }],
                             },
                         )],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -2439,6 +2494,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "MkB".into(),
                         fields: vec![(Usage::Many, Term::Var(0))],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -2460,6 +2516,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkA".into(),
                     fields: vec![(Usage::Many, Term::UnitTy)],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -2479,6 +2536,7 @@ mod tests {
                             false_prop.clone(),
                         ),
                     )],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -2494,6 +2552,7 @@ mod tests {
                             args: vec![],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
             );
             assert!(
@@ -2515,6 +2574,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -2715,10 +2775,12 @@ mod tests {
                     CtorDecl {
                         name: "None".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "Some".into(),
                         fields: vec![(Usage::Many, Term::Var(0))],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -2730,6 +2792,7 @@ mod tests {
                     CtorDecl {
                         name: "Empty".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "Wrap".into(),
@@ -2740,6 +2803,7 @@ mod tests {
                                 args: vec![Term::Var(0)],
                             },
                         )],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -2751,6 +2815,7 @@ mod tests {
                     CtorDecl {
                         name: "Empty".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "Wrap".into(),
@@ -2761,6 +2826,7 @@ mod tests {
                                 args: vec![Term::Var(0)],
                             },
                         )],
+                        ret_indices: vec![],
                     },
                 ],
                 ResourceMode::LINEAR.join(ResourceMode::UNIQUE),
@@ -2848,6 +2914,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -2862,6 +2929,7 @@ mod tests {
                 args: vec![Term::slot("P")],
             };
             let m1 = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Var(0).into(),
                 ret_ty: Term::type_u(0).into(),
                 arms: vec![MatchArm {
@@ -2871,6 +2939,7 @@ mod tests {
                 }],
             };
             let m2 = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Var(0).into(),
                 ret_ty: Term::type_u(0).into(),
                 arms: vec![MatchArm {
@@ -2885,6 +2954,7 @@ mod tests {
             );
             // Bogus huge field_count must return Ok(false) immediately, never OOM!
             let bogus_m = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::UnitVal.into(),
                 ret_ty: Term::UnitTy.into(),
                 arms: vec![MatchArm {
@@ -2899,6 +2969,7 @@ mod tests {
                     &[],
                     &bogus_m,
                     &Term::Match {
+                        motive_arity: 0,
                         scrutinee: Term::UnitVal.into(),
                         ret_ty: Term::UnitTy.into(),
                         arms: vec![MatchArm {
@@ -2916,6 +2987,7 @@ mod tests {
                 Usage::Many,
                 pbox_p,
                 Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: Term::UnitTy.into(),
                     arms: vec![
@@ -2957,14 +3029,16 @@ mod tests {
                     CtorDecl {
                         name: "Mk0".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "MkEvil".into(),
                         fields: vec![
                             (Usage::Zero, Term::Var(1)),
                             (Usage::Many, Term::UnitTy),
-                            (Usage::One, Term::Var(0)),
+                            (Usage::One, Term::Var(2)),
                         ],
+                        ret_indices: vec![],
                     },
                 ],
                 ResourceMode::LINEAR,
@@ -3007,6 +3081,7 @@ mod tests {
                 }
                 .into(),
                 obs: Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: Term::UnitTy.into(),
                     arms: vec![
@@ -3072,6 +3147,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "Mk".into(),
                         fields: vec![(Usage::Zero, fty)],
+                        ret_indices: vec![]
                     }],
                 )
                 .is_err(),
@@ -3085,6 +3161,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Zero, Term::type_u(0))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -3100,6 +3177,7 @@ mod tests {
                     fields: vec![(
                         Usage::Zero,
                         Term::Match {
+                            motive_arity: 0,
                             scrutinee: Term::Var(0).into(),
                             ret_ty: Term::prop().into(),
                             arms: vec![MatchArm {
@@ -3109,6 +3187,7 @@ mod tests {
                             }],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -3129,6 +3208,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkUniq".into(),
                     fields: vec![(Usage::Many, u64_ty.clone())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -3195,6 +3275,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkHold".into(),
                     fields: vec![(Usage::One, Term::let_pair(Term::Var(0), Term::Var(0)))],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -3237,6 +3318,7 @@ mod tests {
                 Usage::One,
                 uniq_ty.clone(),
                 Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: Term::UnitTy.into(),
                     arms: vec![MatchArm {
@@ -3250,6 +3332,7 @@ mod tests {
                 Usage::Many,
                 Term::borrow_ty(uniq_ty.clone()),
                 Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: u64_ty.clone().into(),
                     arms: vec![MatchArm {
@@ -3270,6 +3353,7 @@ mod tests {
                         Term::UnitTy,
                         Term::app(drop_u, Term::Var(1)),
                         Term::Match {
+                            motive_arity: 0,
                             scrutinee: Term::Var(1).into(),
                             ret_ty: u64_ty.clone().into(),
                             arms: vec![MatchArm {
@@ -3298,6 +3382,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkUniq".into(),
                     fields: vec![(Usage::Many, u64_ty.clone())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -3308,6 +3393,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Zero, Term::type_u(0))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -3316,6 +3402,7 @@ mod tests {
                 args: vec![],
             };
             let sigma_ty = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Ctor {
                     data_name: "BoxT".into(),
                     ctor_idx: 0,
@@ -3357,6 +3444,7 @@ mod tests {
                         Usage::One,
                         Term::sigma(Usage::Many, Term::Var(0), Term::UnitTy),
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -3368,6 +3456,7 @@ mod tests {
                     args: vec![uniq_ty],
                 },
                 Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: Term::UnitTy.into(),
                     arms: vec![MatchArm {
@@ -3405,6 +3494,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "MkA".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -3414,6 +3504,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "MkB".into(),
                         fields: vec![(Usage::Zero, Term::type_u(0))],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -3436,6 +3527,7 @@ mod tests {
                     CtorDecl {
                         name: "Z".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "S".into(),
@@ -3446,6 +3538,7 @@ mod tests {
                                 args: vec![],
                             },
                         )],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -3469,10 +3562,12 @@ mod tests {
                 };
             }
             let blowup = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: nat_ty.into(),
                 ret_ty: Term::BoolTy.into(),
                 body: Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: Term::BoolTy.into(),
                     arms: vec![
@@ -3554,6 +3649,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "MkFunBox".into(),
                         fields: vec![(Usage::One, field_ty.clone())],
+                        ret_indices: vec![]
                     }],
                     ResourceMode::LINEAR,
                 )
@@ -3580,6 +3676,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkUniq".into(),
                     fields: vec![(Usage::Many, u64_ty.clone())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -3591,6 +3688,7 @@ mod tests {
                     CtorDecl {
                         name: "Z".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "S".into(),
@@ -3601,6 +3699,7 @@ mod tests {
                                 args: vec![],
                             },
                         )],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -3627,10 +3726,12 @@ mod tests {
             };
             let nat_to_nat = Term::arrow(Usage::Many, nat_ty.clone(), nat_ty.clone());
             let double_into = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: nat_ty.clone().into(),
                 ret_ty: nat_to_nat.clone().into(),
                 body: Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: nat_to_nat.into(),
                     arms: vec![
@@ -3659,10 +3760,12 @@ mod tests {
             let n9 = (0..9).fold(z_val.clone(), |acc, _| s_val(acc));
             let n144 = dbl(dbl(dbl(dbl(n9))));
             let wrap = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: nat_ty.clone().into(),
                 ret_ty: Term::type_u(0).into(),
                 body: Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: Term::type_u(0).into(),
                     arms: vec![
@@ -3781,6 +3884,7 @@ mod tests {
                             args: vec![rec16],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
             )
             .expect("R4-S1-04a: strictly-positive nested Grow16 checks in O(1) without OOM");
@@ -3803,6 +3907,7 @@ mod tests {
                             args: vec![Term::arrow(Usage::Many, Term::Var(0), Term::u64_ty())],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
             );
             assert!(
@@ -3864,6 +3969,7 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let inner = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::UnitVal.into(),
                 ret_ty: Term::UnitTy.into(),
                 arms: vec![MatchArm {
@@ -3873,6 +3979,7 @@ mod tests {
                 }],
             };
             let outer = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::UnitVal.into(),
                 ret_ty: Term::UnitTy.into(),
                 arms: vec![MatchArm {
@@ -3905,10 +4012,12 @@ mod tests {
                     CtorDecl {
                         name: "Zero".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "Succ".into(),
                         fields: vec![(Usage::Many, nat_ty.clone())],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -3917,10 +4026,12 @@ mod tests {
             // and returns `NonStructuralRecursion` (and OOMs on `u32::MAX`); AFTER fix `infer`
             // runs first and returns `ArityMismatch` in O(1) time without touching `subs`!
             let rec_bad_arity = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: Box::new(nat_ty),
                 ret_ty: Box::new(Term::UnitTy),
                 body: Box::new(Term::Match {
+                    motive_arity: 0,
                     scrutinee: Box::new(Term::Var(0)),
                     ret_ty: Box::new(Term::UnitTy),
                     arms: vec![MatchArm {
@@ -3937,6 +4048,7 @@ mod tests {
             );
             // Also verify `u32::MAX as usize` (wire-valid u32!) fails in O(1) without OOM:
             let rec_u32_max = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: Box::new(Term::DataTy {
                     name: "Nat".into(),
@@ -3944,6 +4056,7 @@ mod tests {
                 }),
                 ret_ty: Box::new(Term::UnitTy),
                 body: Box::new(Term::Match {
+                    motive_arity: 0,
                     scrutinee: Box::new(Term::Var(0)),
                     ret_ty: Box::new(Term::UnitTy),
                     arms: vec![MatchArm {
@@ -4075,6 +4188,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBuf".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -4085,6 +4199,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkOb".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -4387,6 +4502,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkBuf".into(),
                 fields: vec![],
+                ret_indices: vec![],
             }],
             ResourceMode::UNIQUE,
         )
@@ -4397,6 +4513,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkOb".into(),
                 fields: vec![],
+                ret_indices: vec![],
             }],
             ResourceMode::LINEAR,
         )
@@ -4634,10 +4751,12 @@ mod tests {
                     CtorDecl {
                         name: "Z".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "S".into(),
                         fields: vec![(Usage::Many, nat.clone())],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -4655,10 +4774,12 @@ mod tests {
                 fields: vec![x],
             };
             let double_body = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: nat.clone().into(),
                 ret_ty: nat.clone().into(),
                 body: Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: nat.clone().into(),
                     arms: vec![
@@ -4682,10 +4803,12 @@ mod tests {
                 double_body,
             );
             let add_body = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: nat.clone().into(),
                 ret_ty: Term::arrow(Usage::Many, nat.clone(), nat.clone()).into(),
                 body: Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: Term::arrow(Usage::Many, nat.clone(), nat.clone()).into(),
                     arms: vec![
@@ -4958,6 +5081,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::Many, Term::array_ty(Term::slot("N0"), Term::UnitTy))],
+                    ret_indices: vec![],
                 }],
             );
             assert!(
@@ -5027,6 +5151,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkUniq".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -5037,6 +5162,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Zero, Term::type_u(0))],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -5051,6 +5177,7 @@ mod tests {
                 &[Sort::Val(1, ResourceMode::UNRESTRICTED)],
             );
             let term = Term::Match {
+                motive_arity: 0,
                 scrutinee: Box::new(Term::Ctor {
                     data_name: "LinBox".into(),
                     ctor_idx: 0,
@@ -5179,6 +5306,7 @@ mod tests {
                     CtorDecl {
                         name: "Z".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "S".into(),
@@ -5189,6 +5317,7 @@ mod tests {
                                 args: vec![],
                             },
                         )],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -5205,6 +5334,7 @@ mod tests {
             };
             let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
             let bad_rec = Term::Rec {
+                index_params: vec![],
                 mult: Usage::Many,
                 arg_ty: nat_ty.clone().into(),
                 ret_ty: Term::prop().into(),
@@ -5252,6 +5382,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::One, Term::UnitTy)],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -5275,6 +5406,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "Mk".into(),
                         fields: vec![(Usage::One, sig)],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::LINEAR,
                 )
@@ -5456,6 +5588,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -5677,6 +5810,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::One, Term::Var(0))],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -5713,6 +5847,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkTok".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -5723,6 +5858,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -5742,6 +5878,7 @@ mod tests {
                             },
                         ),
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -5942,6 +6079,7 @@ mod tests {
                     CtorDecl {
                         name: "Z".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "S".into(),
@@ -5952,6 +6090,7 @@ mod tests {
                                 args: vec![],
                             },
                         )],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -6027,6 +6166,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -6062,6 +6202,7 @@ mod tests {
                         args: vec![Term::Var(0)],
                     }),
                     Term::Match {
+                        motive_arity: 0,
                         scrutinee: Term::Var(0).into(),
                         ret_ty: Term::UnitTy.into(),
                         arms: vec![MatchArm {
@@ -6124,6 +6265,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkTok".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6134,6 +6276,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBox".into(),
                     fields: vec![(Usage::Many, Term::Var(0))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -6158,6 +6301,7 @@ mod tests {
                             },
                         ),
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6201,6 +6345,7 @@ mod tests {
                             Term::UnitTy,
                         ),
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6230,6 +6375,7 @@ mod tests {
                             args: vec![Term::Var(0)],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6551,6 +6697,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkTok".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6561,6 +6708,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkP".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNRESTRICTED,
             )
@@ -6573,6 +6721,7 @@ mod tests {
                     CtorDecl {
                         name: "MkEmpty".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "MkHas".into(),
@@ -6586,6 +6735,7 @@ mod tests {
                                 }],
                             ),
                         )],
+                        ret_indices: vec![],
                     },
                 ],
                 ResourceMode::LINEAR,
@@ -6839,6 +6989,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkTok".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6849,6 +7000,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkS".into(),
                     fields: vec![(Usage::One, Term::app(Term::slot("UnrBox"), Term::Var(0)))],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6866,6 +7018,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkS".into(),
                     fields: vec![(Usage::Zero, Term::eq(rec_ty_t, rec_a.clone(), rec_a))],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -6908,6 +7061,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkL".into(),
                 fields: vec![],
+                ret_indices: vec![],
             }],
             ResourceMode::LINEAR,
         )
@@ -6918,6 +7072,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkU".into(),
                 fields: vec![],
+                ret_indices: vec![],
             }],
             ResourceMode::UNIQUE,
         )
@@ -7184,6 +7339,7 @@ mod tests {
             vec![CtorDecl {
                 name: "MkTok".into(),
                 fields: vec![],
+                ret_indices: vec![],
             }],
             ResourceMode::LINEAR,
         )
@@ -7268,6 +7424,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBuf".into(),
                     fields: vec![(Usage::Many, Term::u64_ty())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -7278,6 +7435,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkTok".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -7391,6 +7549,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkOb".into(),
                     fields: vec![(Usage::Many, Term::u64_ty())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -7401,6 +7560,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkBuf".into(),
                     fields: vec![(Usage::Many, Term::u64_ty())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )
@@ -7584,6 +7744,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::Zero, eq_tt)],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -7712,6 +7873,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -7722,10 +7884,12 @@ mod tests {
             };
             let eq_true = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
             let direct_rec = Term::Rec {
+                index_params: vec![],
                 mult: Usage::One,
                 arg_ty: tok_ty.clone().into(),
                 ret_ty: eq_true.clone().into(),
                 body: Term::Match {
+                    motive_arity: 0,
                     scrutinee: Term::Var(0).into(),
                     ret_ty: eq_true.clone().into(),
                     arms: vec![MatchArm {
@@ -7766,6 +7930,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             );
             assert!(
@@ -7787,6 +7952,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::Many, Term::UnitTy); 600],
+                    ret_indices: vec![],
                 }],
             );
             assert!(
@@ -7817,6 +7983,7 @@ mod tests {
                                     args: vec![],
                                 },
                             )],
+                            ret_indices: vec![],
                         }],
                         ResourceMode::UNRESTRICTED,
                     )
@@ -7859,6 +8026,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkB".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -7868,6 +8036,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkA".into(),
                     fields: vec![(Usage::Many, b_ty.clone())],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -7877,6 +8046,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkB".into(),
                     fields: vec![(Usage::Many, Term::arrow(Usage::Many, a_ty, false_ty))],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNRESTRICTED,
             )]);
@@ -7897,6 +8067,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkI".into(),
                     fields: vec![(Usage::Many, Term::u64_ty())],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -7906,6 +8077,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkO".into(),
                     fields: vec![(Usage::Many, inner_ty)],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -7915,6 +8087,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkI".into(),
                     fields: vec![(Usage::Many, Term::u64_ty())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )]);
@@ -7931,6 +8104,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkB".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -7941,6 +8115,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkA".into(),
                     fields: vec![(Usage::Many, Term::slot("AliasB"))],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -7950,6 +8125,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkB".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNIQUE,
             )]);
@@ -7972,6 +8148,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkTok".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -8065,6 +8242,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkTok".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -8084,6 +8262,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "Mk".into(),
                     fields: vec![(Usage::One, dep_field.clone())],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::LINEAR,
             )
@@ -8126,6 +8305,7 @@ mod tests {
                     Term::borrow(
                         Term::Var(0),
                         Term::Match {
+                            motive_arity: 0,
                             scrutinee: Term::Var(0).into(),
                             ret_ty: Term::UnitTy.into(),
                             arms: vec![MatchArm {
@@ -8165,6 +8345,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkG".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -8203,6 +8384,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkG".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -8234,6 +8416,7 @@ mod tests {
                         Usage::Zero,
                         Term::eq(Term::UnitTy, Term::slot("unit_via_g"), Term::UnitVal),
                     )],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -8260,10 +8443,12 @@ mod tests {
                     CtorDecl {
                         name: "A".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                     CtorDecl {
                         name: "B".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     },
                 ],
             )
@@ -8283,6 +8468,7 @@ mod tests {
                     fields: vec![(
                         Usage::Many,
                         Term::Match {
+                            motive_arity: 0,
                             scrutinee: Term::slot("x").into(),
                             ret_ty: Term::type_u(0).into(),
                             arms: vec![
@@ -8299,6 +8485,7 @@ mod tests {
                             ],
                         },
                     )],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -8309,6 +8496,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "Only".into(),
                         fields: vec![(Usage::Many, Term::type_u(0))],
+                        ret_indices: vec![]
                     }],
                     ResourceMode::UNRESTRICTED
                 )])
@@ -8351,10 +8539,12 @@ mod tests {
                         CtorDecl {
                             name: "Base".into(),
                             fields: vec![],
+                            ret_indices: vec![],
                         },
                         CtorDecl {
                             name: "Step".into(),
                             fields: vec![(Usage::Zero, r_ty.clone())],
+                            ret_indices: vec![],
                         },
                     ],
                     ResourceMode::UNRESTRICTED,
@@ -8365,6 +8555,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "MkBF".into(),
                         fields: vec![],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -8380,6 +8571,7 @@ mod tests {
                                 args: vec![Term::flat_proof(r_ty)],
                             },
                         )],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -8398,6 +8590,7 @@ mod tests {
                 args: vec![],
             };
             let proj_b = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Var(0).into(),
                 ret_ty: Term::BoolTy.into(),
                 arms: vec![MatchArm {
@@ -8407,6 +8600,7 @@ mod tests {
                 }],
             };
             let proj_r = Term::Match {
+                motive_arity: 0,
                 scrutinee: Term::Var(0).into(),
                 ret_ty: r_ty.clone().into(),
                 arms: vec![MatchArm {
@@ -8433,6 +8627,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "MkR".into(),
                         fields: vec![(Usage::Many, Term::BoolTy), (Usage::Many, r_ty.clone())],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -8442,6 +8637,7 @@ mod tests {
                     vec![CtorDecl {
                         name: "MkS".into(),
                         fields: vec![(Usage::Zero, bogus_eta_eq)],
+                        ret_indices: vec![],
                     }],
                     ResourceMode::UNRESTRICTED,
                 ),
@@ -8511,6 +8707,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkFoo".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
             )
             .unwrap();
@@ -8520,6 +8717,7 @@ mod tests {
                 vec![CtorDecl {
                     name: "MkFoo2".into(),
                     fields: vec![],
+                    ret_indices: vec![],
                 }],
                 ResourceMode::UNRESTRICTED,
             )])
@@ -8532,5 +8730,1020 @@ mod tests {
             Term::IntVal(IntKind::U8, 0x01),
             "R19-S1-04: IntVal PartialEq must normalize bit width"
         );
+    }
+
+    #[test]
+    fn phase_t1_indexed_inductives_gadts_prop_acc_and_soundness() {
+        let mut env = Env::new();
+        let u64_ty = Term::u64_ty();
+
+        // 1. GADT `Expr : (0 t : Ty) -> Type 0` with dependent `Match`, indexed `Rec`, and absurd omission.
+        env.register_inductive(
+            "Ty",
+            vec![],
+            vec![
+                CtorDecl::new("TU64", vec![]),
+                CtorDecl::new("TBool", vec![]),
+            ],
+        )
+        .unwrap();
+        let ty_t = Term::DataTy {
+            name: "Ty".into(),
+            args: vec![],
+        };
+        let t_u64 = Term::Ctor {
+            data_name: "Ty".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![],
+        };
+        let t_bool = Term::Ctor {
+            data_name: "Ty".into(),
+            ctor_idx: 1,
+            type_args: vec![],
+            fields: vec![],
+        };
+        let interp_body = Term::lam(
+            Usage::Many,
+            ty_t.clone(),
+            Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: Term::type_u(0).into(),
+                arms: vec![
+                    MatchArm {
+                        ctor_idx: 0,
+                        field_count: 0,
+                        body: u64_ty.clone(),
+                    },
+                    MatchArm {
+                        ctor_idx: 1,
+                        field_count: 0,
+                        body: Term::BoolTy,
+                    },
+                ],
+            },
+        );
+        let interp_ty = Term::arrow(Usage::Many, ty_t.clone(), Term::type_u(0));
+        check(&env, &interp_body, &interp_ty).expect("interp checks");
+        env.insert_transparent(GlobalKey::slot("interp"), interp_ty, interp_body);
+
+        let expr_of = |t: Term| Term::DataTy {
+            name: "Expr".into(),
+            args: vec![t],
+        };
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "Expr",
+                vec![],
+                vec![
+                    // 0: LitU64 (n : U64) : (TU64)
+                    CtorDecl::indexed(
+                        "LitU64",
+                        vec![(Usage::Many, u64_ty.clone())],
+                        vec![t_u64.clone()],
+                    ),
+                    // 1: LitBool (b : Bool) : (TBool)
+                    CtorDecl::indexed(
+                        "LitBool",
+                        vec![(Usage::Many, Term::BoolTy)],
+                        vec![t_bool.clone()],
+                    ),
+                    // 2: Add (a : Expr TU64) (b : Expr TU64) : (TU64)
+                    CtorDecl::indexed(
+                        "Add",
+                        vec![
+                            (Usage::Many, expr_of(t_u64.clone())),
+                            (Usage::Many, expr_of(t_u64.clone())),
+                        ],
+                        vec![t_u64.clone()],
+                    ),
+                    // 3: EqU64 (a : Expr TU64) (b : Expr TU64) : (TBool)
+                    CtorDecl::indexed(
+                        "EqU64",
+                        vec![
+                            (Usage::Many, expr_of(t_u64.clone())),
+                            (Usage::Many, expr_of(t_u64.clone())),
+                        ],
+                        vec![t_bool.clone()],
+                    ),
+                    // 4: If (~t : Ty) (c : Expr TBool) (a : Expr ~t) (b : Expr ~t) : (~t)
+                    // Under dependent field telescope:
+                    // fi=0: Ty; fi=1: Expr TBool; fi=2: Expr Var(1); fi=3: Expr Var(2); ret: Var(3)
+                    CtorDecl::indexed(
+                        "If",
+                        vec![
+                            (Usage::Zero, ty_t.clone()),
+                            (Usage::Many, expr_of(t_bool.clone())),
+                            (Usage::Many, expr_of(Term::Var(1))),
+                            (Usage::Many, expr_of(Term::Var(2))),
+                        ],
+                        vec![Term::Var(3)],
+                    ),
+                ],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_indices(vec![(Usage::Zero, ty_t.clone())]),
+        )
+        .expect("register GADT Expr");
+
+        // eval : (~t : Ty) -> Expr ~t -> interp ~t
+        // Inside Rec body: self=Var(2), ~t=Var(1), e=Var(0).
+        // Dependent motive (motive_arity=2): [~t_m=Var(1), ~e_m=Var(0)] => interp Var(1).
+        let eval_rec = Term::Rec {
+            mult: Usage::Many,
+            index_params: vec![(Usage::Zero, ty_t.clone())],
+            arg_ty: expr_of(Term::Var(0)).into(),
+            ret_ty: Term::app(Term::slot("interp"), Term::Var(1)).into(),
+            body: Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 2,
+                ret_ty: Term::app(Term::slot("interp"), Term::Var(1)).into(),
+                arms: vec![
+                    // LitU64(n): n = Var(0)
+                    MatchArm {
+                        ctor_idx: 0,
+                        field_count: 1,
+                        body: Term::Var(0),
+                    },
+                    // LitBool(b): b = Var(0)
+                    MatchArm {
+                        ctor_idx: 1,
+                        field_count: 1,
+                        body: Term::Var(0),
+                    },
+                    // Add(a, b): self=Var(4), a=Var(1), b=Var(0)
+                    MatchArm {
+                        ctor_idx: 2,
+                        field_count: 2,
+                        body: Term::prim(
+                            PrimOp::IntAddWrap(IntKind::U64),
+                            vec![
+                                Term::app(Term::app(Term::Var(4), t_u64.clone()), Term::Var(1)),
+                                Term::app(Term::app(Term::Var(4), t_u64.clone()), Term::Var(0)),
+                            ],
+                        ),
+                    },
+                    // EqU64(a, b): self=Var(4), a=Var(1), b=Var(0)
+                    MatchArm {
+                        ctor_idx: 3,
+                        field_count: 2,
+                        body: Term::prim(
+                            PrimOp::IntEq(IntKind::U64),
+                            vec![
+                                Term::app(Term::app(Term::Var(4), t_u64.clone()), Term::Var(1)),
+                                Term::app(Term::app(Term::Var(4), t_u64.clone()), Term::Var(0)),
+                            ],
+                        ),
+                    },
+                    // If(~t2, c, a, b): self=Var(6), ~t2=Var(3), c=Var(2), a=Var(1), b=Var(0)
+                    MatchArm {
+                        ctor_idx: 4,
+                        field_count: 4,
+                        body: Term::If {
+                            cond: Term::app(Term::app(Term::Var(6), t_bool.clone()), Term::Var(2))
+                                .into(),
+                            then_br: Term::app(Term::app(Term::Var(6), Term::Var(3)), Term::Var(1))
+                                .into(),
+                            else_br: Term::app(Term::app(Term::Var(6), Term::Var(3)), Term::Var(0))
+                                .into(),
+                        },
+                    },
+                ],
+            }
+            .into(),
+        };
+        let eval_ty = Term::pi(
+            Usage::Zero,
+            ty_t.clone(),
+            Term::pi(
+                Usage::Many,
+                expr_of(Term::Var(0)),
+                Term::app(Term::slot("interp"), Term::Var(1)),
+            ),
+        );
+        check(&env, &eval_rec, &eval_ty).expect("GADT eval Rec checks");
+        env.insert_transparent(GlobalKey::slot("eval"), eval_ty, eval_rec);
+
+        let lit_u = |n: u64| Term::Ctor {
+            data_name: "Expr".into(),
+            ctor_idx: 0,
+            type_args: vec![],
+            fields: vec![Term::u64_val(n)],
+        };
+        let sample_expr = Term::Ctor {
+            data_name: "Expr".into(),
+            ctor_idx: 4,
+            type_args: vec![],
+            fields: vec![
+                t_u64.clone(),
+                Term::Ctor {
+                    data_name: "Expr".into(),
+                    ctor_idx: 3,
+                    type_args: vec![],
+                    fields: vec![lit_u(3), lit_u(3)],
+                },
+                Term::Ctor {
+                    data_name: "Expr".into(),
+                    ctor_idx: 2,
+                    type_args: vec![],
+                    fields: vec![lit_u(10), lit_u(32)],
+                },
+                lit_u(0),
+            ],
+        };
+        let eval_call = Term::app(Term::app(Term::slot("eval"), t_u64.clone()), sample_expr);
+        check(&env, &eval_call, &u64_ty).expect("eval call checks");
+        assert_eq!(
+            whnf(&env, &eval_call, DEFAULT_WHNF_FUEL).unwrap(),
+            Term::u64_val(42),
+            "GADT eval must reduce to 42 in whnf"
+        );
+
+        // Absurd-branch omission: match on `Expr TU64` omitting `LitBool` (1) & `EqU64` (3).
+        let unwrap_u64 = Term::lam(
+            Usage::Many,
+            expr_of(t_u64.clone()),
+            Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![
+                    MatchArm {
+                        ctor_idx: 0,
+                        field_count: 1,
+                        body: Term::Var(0),
+                    },
+                    MatchArm {
+                        ctor_idx: 2,
+                        field_count: 2,
+                        body: Term::u64_val(1),
+                    },
+                    MatchArm {
+                        ctor_idx: 4,
+                        field_count: 4,
+                        body: Term::u64_val(2),
+                    },
+                ],
+            },
+        );
+        check(
+            &env,
+            &unwrap_u64,
+            &Term::arrow(Usage::Many, expr_of(t_u64.clone()), u64_ty.clone()),
+        )
+        .expect("absurd GADT arms (LitBool, EqU64) may be omitted for Expr TU64");
+
+        // Omitting a reachable arm (`Add` = 2) MUST fail with NonExhaustiveMatch!
+        let missing_add = Term::lam(
+            Usage::Many,
+            expr_of(t_u64.clone()),
+            Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![
+                    MatchArm {
+                        ctor_idx: 0,
+                        field_count: 1,
+                        body: Term::Var(0),
+                    },
+                    MatchArm {
+                        ctor_idx: 4,
+                        field_count: 4,
+                        body: Term::u64_val(2),
+                    },
+                ],
+            },
+        );
+        assert!(matches!(
+            check(
+                &env,
+                &missing_add,
+                &Term::arrow(Usage::Many, expr_of(t_u64.clone()), u64_ty.clone()),
+            ),
+            Err(KernelError::NonExhaustiveMatch(ref n, 2)) if n == "Expr"
+        ));
+
+        // 2. Indexed `Prop` `EqF` + zero-arm absurd discharge with linear token!
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "EqF",
+                vec![(Usage::Zero, Term::type_u(0)), (Usage::Zero, Term::Var(0))],
+                vec![CtorDecl::indexed("ReflF", vec![], vec![Term::Var(0)])],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_indices(vec![(Usage::Zero, Term::Var(1))])
+            .with_prop(true),
+        )
+        .expect("register Prop EqF");
+        env.register_inductive_with_mode("LinTok", vec![], vec![], ResourceMode::LINEAR)
+            .unwrap();
+        let lin_tok = Term::DataTy {
+            name: "LinTok".into(),
+            args: vec![],
+        };
+        let eqf = |a: Term, x: Term, y: Term| Term::DataTy {
+            name: "EqF".into(),
+            args: vec![a, x, y],
+        };
+        // (b : Bool) -> (1 k : LinTok) -> (0 p : EqF U64 0 1) -> LinTok
+        let absurd_lin = Term::lam(
+            Usage::Many,
+            Term::BoolTy,
+            Term::lam(
+                Usage::One,
+                lin_tok.clone(),
+                Term::lam(
+                    Usage::Zero,
+                    eqf(u64_ty.clone(), Term::u64_val(0), Term::u64_val(1)),
+                    Term::If {
+                        cond: Term::Var(2).into(),
+                        then_br: Term::Var(1).into(),
+                        else_br: Term::Match {
+                            scrutinee: Term::Var(0).into(),
+                            motive_arity: 0,
+                            ret_ty: lin_tok.clone().into(),
+                            arms: vec![],
+                        }
+                        .into(),
+                    },
+                ),
+            ),
+        );
+        check(
+            &env,
+            &absurd_lin,
+            &Term::arrow(
+                Usage::Many,
+                Term::BoolTy,
+                Term::arrow(
+                    Usage::One,
+                    lin_tok.clone(),
+                    Term::pi_mode(
+                        Usage::Zero,
+                        ResourceMode::LINEAR,
+                        eqf(u64_ty.clone(), Term::u64_val(0), Term::u64_val(1)),
+                        lin_tok.clone(),
+                    ),
+                ),
+            ),
+        )
+        .expect("0-arm match on EqF U64 0 1 discharges linear obligation in unreachable branch");
+
+        // 0-arm match on SATISFIABLE `EqF U64 0 0` MUST be rejected!
+        let bad_absurd = Term::lam(
+            Usage::Zero,
+            eqf(u64_ty.clone(), Term::u64_val(0), Term::u64_val(0)),
+            Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![],
+            },
+        );
+        assert!(matches!(
+            infer_closed(&env, &bad_absurd),
+            Err(KernelError::NonExhaustiveMatch(ref n, 0)) if n == "EqF"
+        ));
+
+        // 3. `Prop`-sorted `Acc` + well-founded recursion reducing in `whnf`!
+        // Acc (0 A : Type 0) (0 r : A -> A -> Prop) : (0 x : A) -> Prop
+        //   AccIntro (0 x : A) (0 h : (0 y : A) -> (0 p : r y x) -> Acc A r y) : (x)
+        let rel_ty = Term::pi(
+            Usage::Zero,
+            Term::Var(0),
+            Term::pi(Usage::Zero, Term::Var(1), Term::prop()),
+        );
+        let acc_h_ty = Term::pi(
+            Usage::Zero,
+            Term::Var(2), // A (params: A=2, r=1, field0 x=0)
+            Term::pi(
+                Usage::Zero,
+                Term::app(Term::app(Term::Var(2), Term::Var(0)), Term::Var(1)), // r y x
+                Term::DataTy {
+                    name: "Acc".into(),
+                    args: vec![Term::Var(4), Term::Var(3), Term::Var(1)], // Acc A r y
+                },
+            ),
+        );
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "Acc",
+                vec![(Usage::Zero, Term::type_u(0)), (Usage::Zero, rel_ty)],
+                vec![CtorDecl::indexed(
+                    "AccIntro",
+                    vec![(Usage::Zero, Term::Var(1)), (Usage::Zero, acc_h_ty)],
+                    vec![Term::Var(1)],
+                )],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_indices(vec![(Usage::Zero, Term::Var(1))])
+            .with_prop(true),
+        )
+        .expect("register Prop Acc");
+        assert!(env.get_inductive("Acc").unwrap().allows_large_elim(&env));
+
+        // Concrete relation `lt_u64 (0 y x : U64) : Prop := Eq Bool (y < x) true`
+        let lt_body = Term::lam(
+            Usage::Zero,
+            u64_ty.clone(),
+            Term::lam(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::eq(
+                    Term::BoolTy,
+                    Term::prim(
+                        PrimOp::IntLt(IntKind::U64),
+                        vec![Term::Var(1), Term::Var(0)],
+                    ),
+                    Term::BoolVal(true),
+                ),
+            ),
+        );
+        let lt_ty = Term::arrow(
+            Usage::Zero,
+            u64_ty.clone(),
+            Term::arrow(Usage::Zero, u64_ty.clone(), Term::prop()),
+        );
+        env.insert_transparent(GlobalKey::slot("lt"), lt_ty, lt_body);
+        let acc_lt = |x: Term| Term::DataTy {
+            name: "Acc".into(),
+            args: vec![u64_ty.clone(), Term::slot("lt"), x],
+        };
+        // wf_sum : (n : U64) -> (0 a : Acc U64 lt n) -> U64
+        // Inside Rec: self=Var(2), n=Var(1), a=Var(0).
+        // Inside Match arm AccIntro(0 x, 0 h): self=Var(4), n=Var(3), a=Var(2), x=Var(1), h=Var(0).
+        //Wait: inside arm, `h` has type `(0 y) -> (0 p : lt y x) -> Acc U64 lt y`,
+        // so with dependent motive `(:motive (~ix ~a) U64)`? Even simpler: pass `x` = `n` via `lt (n-1) x`!
+        // With `motive_arity = 2`: motive `(~ix ~a) => (n : U64) -> Eq U64 n ix -> U64`!
+        // Let's test direct `wf_count` with `n` passed as index param AND a concrete `Acc` proof for 1 -> 0!
+        let acc0 = Term::Ctor {
+            data_name: "Acc".into(),
+            ctor_idx: 0,
+            type_args: vec![u64_ty.clone(), Term::slot("lt")],
+            fields: vec![
+                Term::u64_val(0),
+                Term::lam(
+                    Usage::Zero,
+                    u64_ty.clone(),
+                    Term::lam(
+                        Usage::Zero,
+                        Term::app(Term::app(Term::slot("lt"), Term::Var(0)), Term::u64_val(0)),
+                        // unreachable in concrete test; use axiom `absurd_lt0` for 0-case
+                        Term::app(
+                            Term::app(Term::slot("lt0_absurd"), Term::Var(1)),
+                            Term::Var(0),
+                        ),
+                    ),
+                ),
+            ],
+        };
+        env.insert_opaque(
+            GlobalKey::slot("lt0_absurd"),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::pi(
+                    Usage::Zero,
+                    Term::app(Term::app(Term::slot("lt"), Term::Var(0)), Term::u64_val(0)),
+                    acc_lt(Term::Var(1)),
+                ),
+            ),
+        );
+        check(&env, &acc0, &acc_lt(Term::u64_val(0))).expect("acc0 checks");
+        // Build `acc1 : Acc U64 lt 1` (for any y < 1, `y == 0` -> returns acc0 via axiom `lt1_eq0`)
+        env.insert_transparent(GlobalKey::slot("acc0"), acc_lt(Term::u64_val(0)), acc0);
+        let acc1 = Term::Ctor {
+            data_name: "Acc".into(),
+            ctor_idx: 0,
+            type_args: vec![u64_ty.clone(), Term::slot("lt")],
+            fields: vec![
+                Term::u64_val(1),
+                Term::lam(
+                    Usage::Zero,
+                    u64_ty.clone(),
+                    Term::lam(
+                        Usage::Zero,
+                        Term::app(Term::app(Term::slot("lt"), Term::Var(0)), Term::u64_val(1)),
+                        Term::slot("acc0"), // only checked for y=0 via helper below
+                    ),
+                ),
+            ],
+        };
+        // Even cleaner: define `step_rel (0 y x : U64) : Prop := Eq U64 (y + 1) x` — ZERO axioms needed for acc1!
+        let _ = acc1;
+        let step_rel = Term::lam(
+            Usage::Zero,
+            u64_ty.clone(),
+            Term::lam(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::eq(
+                    u64_ty.clone(),
+                    Term::prim(
+                        PrimOp::IntAddWrap(IntKind::U64),
+                        vec![Term::Var(1), Term::u64_val(1)],
+                    ),
+                    Term::Var(0),
+                ),
+            ),
+        );
+        env.insert_transparent(
+            GlobalKey::slot("step_rel"),
+            Term::arrow(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::arrow(Usage::Zero, u64_ty.clone(), Term::prop()),
+            ),
+            step_rel,
+        );
+        let acc_s = |x: Term| Term::DataTy {
+            name: "Acc".into(),
+            args: vec![u64_ty.clone(), Term::slot("step_rel"), x],
+        };
+        // wf_down : (n : U64) -> (0 a : Acc U64 step_rel n) -> U64
+        // Use dependent motive `(~ix ~a) => (0 eq : Eq U64 n ix) -> U64`?
+        // Even simpler: use `Rec` with `index_params: [(Many, U64)]`, `arg_ty: Acc U64 step_rel Var(0)`,
+        // and inside arm `AccIntro(0 x, 0 h)` use `eq_subst` or test `wf_down` directly with `motive_arity: 2`
+        // where motive is `(~ix ~a) => (m : U64) -> (0 eq : Eq U64 m ix) -> U64`? No, just use `step_rel` directly
+        // on `motive_arity: 2`, motive `(~ix ~a) => (0 eq : Eq U64 ix n) -> U64`!
+        // Actually, if `Rec` has `index_params: [(Many, U64)]`, `arg_ty: Acc U64 step_rel Var(0)`,
+        // and we have a transparent `dec_ok : (n : U64) -> (0 p : Eq Bool (0 < n) true) -> step_rel (n - 1) n`,
+        // we can pass `motive_arity = 2` (`motive = (~ix ~a) => (n2 : U64) -> (0 _ : Eq U64 n2 ix) -> U64`)!
+        // Wait: in `Acc`, `ix` is ONLY constrained inside the arm to `x`! So in the arm `ix` IS `x`,
+        // and we only need `n : U64` with `Eq U64 n x` — or simpler, define `Acc1 (0 A) (0 r) : (0 x : A) -> Prop`
+        // with `AccIntro (0 x) (0 h : ...)` and test `wf_const` where `motive = (~ix ~a) => U64` and we have a
+        // concrete `pred_acc : (0 x : U64) -> (0 h : (0 y : U64) -> (0 _ : step_rel y x) -> Acc U64 step_rel y) -> ...`!
+        // Let's test `wf_rec` with `step_rel` where `n == 0 => 100` else `1 + self (n-1) (h (n-1) pf)`!
+        // For `pf : step_rel (n - 1) x` when `motive = (~ix ~a) => (k : U64) -> (0 _ : Eq U64 k ix) -> U64`:
+        // we have `eq : Eq U64 k x`, and `Eq.subst` transports `step_rel (k - 1) k` to `step_rel (k - 1) x`!
+        // Even cleaner for a focused kernel unit test: `r_any (0 y x : U64) : Prop := Eq Bool (y == 0) true`
+        // doesn't even depend on `x` so `h 0 (Refl true)` has type `Acc U64 r_any 0` immediately!
+        let r_zero = Term::lam(
+            Usage::Zero,
+            u64_ty.clone(),
+            Term::lam(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::eq(
+                    Term::BoolTy,
+                    Term::prim(
+                        PrimOp::IntEq(IntKind::U64),
+                        vec![Term::Var(1), Term::u64_val(0)],
+                    ),
+                    Term::BoolVal(true),
+                ),
+            ),
+        );
+        env.insert_transparent(
+            GlobalKey::slot("r_zero"),
+            Term::arrow(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::arrow(Usage::Zero, u64_ty.clone(), Term::prop()),
+            ),
+            r_zero,
+        );
+        let acc_rz = |x: Term| Term::DataTy {
+            name: "Acc".into(),
+            args: vec![u64_ty.clone(), Term::slot("r_zero"), x],
+        };
+        let wf_demo = Term::Rec {
+            mult: Usage::Zero,
+            index_params: vec![(Usage::Many, u64_ty.clone())],
+            arg_ty: acc_rz(Term::Var(0)).into(),
+            ret_ty: u64_ty.clone().into(),
+            body: Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 2, // self=4, n=3, a=2, ~x=1, ~h=0
+                    body: Term::If {
+                        cond: Term::prim(
+                            PrimOp::IntEq(IntKind::U64),
+                            vec![Term::Var(3), Term::u64_val(0)],
+                        )
+                        .into(),
+                        then_br: Term::u64_val(7).into(),
+                        else_br: Term::prim(
+                            PrimOp::IntAddWrap(IntKind::U64),
+                            vec![
+                                Term::Var(3),
+                                Term::app(
+                                    Term::app(Term::Var(4), Term::u64_val(0)),
+                                    Term::app(
+                                        Term::app(Term::Var(0), Term::u64_val(0)),
+                                        Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                                    ),
+                                ),
+                            ],
+                        )
+                        .into(),
+                    },
+                }],
+            }
+            .into(),
+        };
+        let wf_demo_ty = Term::pi(
+            Usage::Many,
+            u64_ty.clone(),
+            Term::arrow(Usage::Zero, acc_rz(Term::Var(0)), u64_ty.clone()),
+        );
+        check(&env, &wf_demo, &wf_demo_ty).expect("Acc well-founded Rec checks");
+        let _ = acc_s;
+        env.insert_transparent(GlobalKey::slot("wf_demo"), wf_demo_ty, wf_demo);
+        env.insert_opaque(
+            GlobalKey::slot("rz_base"),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::pi(
+                    Usage::Zero,
+                    Term::app(
+                        Term::app(Term::slot("r_zero"), Term::Var(0)),
+                        Term::u64_val(0),
+                    ),
+                    acc_rz(Term::Var(1)),
+                ),
+            ),
+        );
+        let acc_rz0 = Term::Ctor {
+            data_name: "Acc".into(),
+            ctor_idx: 0,
+            type_args: vec![u64_ty.clone(), Term::slot("r_zero")],
+            fields: vec![Term::u64_val(0), Term::slot("rz_base")],
+        };
+        let acc_rz5 = Term::Ctor {
+            data_name: "Acc".into(),
+            ctor_idx: 0,
+            type_args: vec![u64_ty.clone(), Term::slot("r_zero")],
+            fields: vec![
+                Term::u64_val(5),
+                Term::lam(
+                    Usage::Zero,
+                    u64_ty.clone(),
+                    Term::lam(
+                        Usage::Zero,
+                        Term::app(
+                            Term::app(Term::slot("r_zero"), Term::Var(0)),
+                            Term::u64_val(5),
+                        ),
+                        Term::app(
+                            Term::app(Term::app(Term::slot("rz_step"), Term::Var(1)), Term::Var(0)),
+                            acc_rz0.clone(),
+                        ),
+                    ),
+                ),
+            ],
+        };
+        // Avoid extra axiom by matching `y == 0` via simple transparent `rz_step`:
+        env.insert_opaque(
+            GlobalKey::slot("rz_step"),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::pi(
+                    Usage::Zero,
+                    Term::app(
+                        Term::app(Term::slot("r_zero"), Term::Var(0)),
+                        Term::u64_val(5),
+                    ),
+                    Term::pi(Usage::Zero, acc_rz(Term::u64_val(0)), acc_rz(Term::Var(2))),
+                ),
+            ),
+        );
+        let _ = acc_rz5;
+        // Concrete reduction: `wf_demo 5 (AccIntro 5 (λ y _ => AccIntro y ...))` using `r_triv := Eq Bool true true`:
+        let r_triv = Term::lam(
+            Usage::Zero,
+            u64_ty.clone(),
+            Term::lam(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true)),
+            ),
+        );
+        env.insert_transparent(
+            GlobalKey::slot("r_triv"),
+            Term::arrow(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::arrow(Usage::Zero, u64_ty.clone(), Term::prop()),
+            ),
+            r_triv,
+        );
+        let acc_t = |x: Term| Term::DataTy {
+            name: "Acc".into(),
+            args: vec![u64_ty.clone(), Term::slot("r_triv"), x],
+        };
+        let wf_triv = Term::Rec {
+            mult: Usage::Zero,
+            index_params: vec![(Usage::Many, u64_ty.clone())],
+            arg_ty: acc_t(Term::Var(0)).into(),
+            ret_ty: u64_ty.clone().into(),
+            body: Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 2,
+                    body: Term::If {
+                        cond: Term::prim(
+                            PrimOp::IntEq(IntKind::U64),
+                            vec![Term::Var(3), Term::u64_val(0)],
+                        )
+                        .into(),
+                        then_br: Term::u64_val(7).into(),
+                        else_br: Term::prim(
+                            PrimOp::IntAddWrap(IntKind::U64),
+                            vec![
+                                Term::Var(3),
+                                Term::app(
+                                    Term::app(Term::Var(4), Term::u64_val(0)),
+                                    Term::app(
+                                        Term::app(Term::Var(0), Term::u64_val(0)),
+                                        Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                                    ),
+                                ),
+                            ],
+                        )
+                        .into(),
+                    },
+                }],
+            }
+            .into(),
+        };
+        let acc_t1 = Term::Ctor {
+            data_name: "Acc".into(),
+            ctor_idx: 0,
+            type_args: vec![u64_ty.clone(), Term::slot("r_triv")],
+            fields: vec![
+                Term::u64_val(5),
+                Term::lam(
+                    Usage::Zero,
+                    u64_ty.clone(),
+                    Term::lam(
+                        Usage::Zero,
+                        Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true)),
+                        Term::Ctor {
+                            data_name: "Acc".into(),
+                            ctor_idx: 0,
+                            type_args: vec![u64_ty.clone(), Term::slot("r_triv")],
+                            fields: vec![Term::Var(1), Term::slot("acc_leaf")],
+                        },
+                    ),
+                ),
+            ],
+        };
+        env.insert_opaque(
+            GlobalKey::slot("acc_leaf"),
+            Term::pi(
+                Usage::Zero,
+                u64_ty.clone(),
+                Term::pi(
+                    Usage::Zero,
+                    Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true)),
+                    acc_t(Term::Var(1)),
+                ),
+            ),
+        );
+        let wf_call = Term::app(Term::app(wf_triv, Term::u64_val(5)), acc_t1);
+        check(&env, &wf_call, &u64_ty).expect("wf_triv call checks");
+        assert_eq!(
+            whnf(&env, &wf_call, DEFAULT_WHNF_FUEL).unwrap(),
+            Term::u64_val(12),
+            "wf_triv 5 acc_t1 must reduce to 5 + 7 = 12 in whnf"
+        );
+
+        // 4. Negative soundness controls!
+        // 4a. Reject `PBox` impredicative `Prop` `False` exploit via `Rec`!
+        let false_prop = Term::pi(Usage::Zero, Term::prop(), Term::Var(0));
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "PBox",
+                vec![(Usage::Zero, Term::prop())],
+                vec![CtorDecl::new("MkPBox", vec![(Usage::Zero, Term::Var(0))])],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_prop(true),
+        )
+        .unwrap();
+        let a_bad = Term::pi(
+            Usage::Zero,
+            Term::prop(),
+            Term::pi(
+                Usage::Zero,
+                Term::DataTy {
+                    name: "PBox".into(),
+                    args: vec![Term::Var(0)],
+                },
+                Term::DataTy {
+                    name: "PBox".into(),
+                    args: vec![Term::Var(1)],
+                },
+            ),
+        );
+        let pbox_bad_rec = Term::Rec {
+            mult: Usage::Zero,
+            index_params: vec![],
+            arg_ty: Term::DataTy {
+                name: "PBox".into(),
+                args: vec![a_bad.clone()],
+            }
+            .into(),
+            ret_ty: false_prop.clone().into(),
+            body: Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: false_prop.clone().into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1, // self=2, b=1, f=0
+                    body: Term::app(
+                        Term::Var(2),
+                        Term::app(Term::app(Term::Var(0), a_bad), Term::Var(1)),
+                    ),
+                }],
+            }
+            .into(),
+        };
+        assert!(
+            matches!(
+                infer_closed(&env, &pbox_bad_rec),
+                Err(KernelError::NonStructuralRecursion)
+            ),
+            "PBox impredicative-Prop False exploit must be rejected as NonStructuralRecursion"
+        );
+
+        // 4b. Reject `PropExists` proof-irrelevance large-elim exploit!
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "PropExists",
+                vec![(Usage::Zero, Term::type_u(0))],
+                vec![CtorDecl::new("MkPE", vec![(Usage::Zero, Term::Var(0))])],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_prop(true),
+        )
+        .unwrap();
+        assert!(
+            !env.get_inductive("PropExists")
+                .unwrap()
+                .allows_large_elim(&env),
+            "PropExists has non-Prop unpinned field and must forbid large elim"
+        );
+        let pe_elim = Term::lam(
+            Usage::Zero,
+            Term::DataTy {
+                name: "PropExists".into(),
+                args: vec![Term::BoolTy],
+            },
+            Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: Term::type_u(0).into(),
+                arms: vec![MatchArm {
+                    ctor_idx: 0,
+                    field_count: 1,
+                    body: Term::UnitTy,
+                }],
+            },
+        );
+        assert!(
+            matches!(
+                infer_closed(&env, &pe_elim),
+                Err(KernelError::TypeMismatch { .. })
+            ),
+            "large elim of PropExists into Type 0 must be rejected"
+        );
+
+        // 4c. Reject 2-ctor `Prop` `Or` large elim AND reject treating `Or` ctors as disjoint indices!
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "PropOr",
+                vec![(Usage::Zero, Term::prop()), (Usage::Zero, Term::prop())],
+                vec![
+                    CtorDecl::new("Inl", vec![(Usage::Zero, Term::Var(1))]),
+                    CtorDecl::new("Inr", vec![(Usage::Zero, Term::Var(0))]),
+                ],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_prop(true),
+        )
+        .unwrap();
+        assert!(!env.get_inductive("PropOr").unwrap().allows_large_elim(&env));
+        let prop_true = Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal);
+        let por_tt = Term::DataTy {
+            name: "PropOr".into(),
+            args: vec![prop_true.clone(), prop_true.clone()],
+        };
+        let inl_tt = Term::Ctor {
+            data_name: "PropOr".into(),
+            ctor_idx: 0,
+            type_args: vec![prop_true.clone(), prop_true.clone()],
+            fields: vec![Term::refl(Term::UnitTy, Term::UnitVal)],
+        };
+        let inr_tt = Term::Ctor {
+            data_name: "PropOr".into(),
+            ctor_idx: 1,
+            type_args: vec![prop_true.clone(), prop_true],
+            fields: vec![Term::refl(Term::UnitTy, Term::UnitVal)],
+        };
+        env.register_indexed_inductive(
+            InductiveSpec::new(
+                "IdxOnPropOr",
+                vec![],
+                vec![CtorDecl::indexed("MkLeft", vec![], vec![inl_tt])],
+                ResourceMode::UNRESTRICTED,
+            )
+            .with_indices(vec![(Usage::Zero, por_tt)]),
+        )
+        .unwrap();
+        // Matching `IdxOnPropOr inr_tt` with 0 arms MUST fail because `inl_tt ≡ inr_tt` in `Prop`!
+        let bad_prop_disjoint = Term::lam(
+            Usage::Many,
+            Term::DataTy {
+                name: "IdxOnPropOr".into(),
+                args: vec![inr_tt],
+            },
+            Term::Match {
+                scrutinee: Term::Var(0).into(),
+                motive_arity: 0,
+                ret_ty: u64_ty.clone().into(),
+                arms: vec![],
+            },
+        );
+        assert!(
+            matches!(
+                infer_closed(&env, &bad_prop_disjoint),
+                Err(KernelError::NonExhaustiveMatch(ref n, 0)) if n == "IdxOnPropOr"
+            ),
+            "Prop constructors Inl/Inr are equal by proof irrelevance and must NOT be treated as disjoint!"
+        );
+
+        // 4d. Reject Usage::Many index, substructural Prop inductive, and self-mention in indices/ret_indices!
+        assert!(
+            env.register_indexed_inductive(
+                InductiveSpec::new("BadIdxUsage", vec![], vec![], ResourceMode::UNRESTRICTED)
+                    .with_indices(vec![(Usage::Many, Term::BoolTy)]),
+            )
+            .is_err()
+        );
+        assert!(
+            env.register_indexed_inductive(
+                InductiveSpec::new("BadPropLin", vec![], vec![], ResourceMode::LINEAR)
+                    .with_prop(true),
+            )
+            .is_err()
+        );
+        assert!(
+            env.register_indexed_inductive(
+                InductiveSpec::new("BadSelfIdx", vec![], vec![], ResourceMode::UNRESTRICTED)
+                    .with_indices(vec![(
+                        Usage::Zero,
+                        Term::DataTy {
+                            name: "BadSelfIdx".into(),
+                            args: vec![],
+                        },
+                    )]),
+            )
+            .is_err()
+        );
+
+        // 4e. `def_eq` on `Var(0) : Type 0` vs `Type 0 : Type 1` returns `Ok(false)` (never fuel-exhausts!).
+        assert!(
+            !def_eq_with_locals(
+                &env,
+                &[(Usage::Zero, Term::type_u(0))],
+                &Term::Var(0),
+                &Term::type_u(0)
+            )
+            .unwrap()
+        );
+
+        // 4f. `Term::encode` distinguishes `motive_arity` and `index_params`.
+        let m0 = Term::Match {
+            scrutinee: Term::UnitVal.into(),
+            motive_arity: 0,
+            ret_ty: Term::UnitTy.into(),
+            arms: vec![],
+        };
+        let m2 = Term::Match {
+            scrutinee: Term::UnitVal.into(),
+            motive_arity: 2,
+            ret_ty: Term::UnitTy.into(),
+            arms: vec![],
+        };
+        let (mut e0, mut e2) = (
+            glam_hash::CanonicalHasher::new(b"test"),
+            glam_hash::CanonicalHasher::new(b"test"),
+        );
+        m0.encode(&mut e0);
+        m2.encode(&mut e2);
+        assert_ne!(e0.finish(), e2.finish());
     }
 }

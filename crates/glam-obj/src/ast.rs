@@ -224,11 +224,13 @@ pub enum ObjTerm {
     },
     Match {
         scrutinee: Box<ObjTerm>,
+        motive_arity: usize,
         ret_ty: Box<ObjTerm>,
         arms: Vec<ObjMatchArm>,
     },
     Rec {
         mult: Usage,
+        index_params: Vec<(Usage, ObjTerm)>,
         arg_ty: Box<ObjTerm>,
         ret_ty: Box<ObjTerm>,
         body: Box<ObjTerm>,
@@ -272,10 +274,11 @@ pub enum ObjTerm {
         base: Box<ObjTerm>,
         updates: Vec<(String, ObjTerm)>,
     },
-    /// Surface named pattern match (`(:match D scrut ret ((Ctor $x ...) body) ...)`).
+    /// Surface named pattern match (`(:match D scrut [(:motive (...) ret)] ((Ctor $x ...) body) ...)`).
     MatchData {
         data: SchemaRef,
         scrutinee: Box<ObjTerm>,
+        motive_arity: usize,
         ret_ty: Box<ObjTerm>,
         arms: Vec<ObjNamedMatchArm>,
     },
@@ -487,8 +490,23 @@ impl core::fmt::Debug for ObjTerm {
                                 FlatProof(_) => f.write_str("FlatProof(")?,
                                 DataTy { data, .. } => write!(f, "DataTy({data:?}, ")?,
                                 Ctor { data, ctor, .. } => write!(f, "Ctor({data:?}::{ctor:?}, ")?,
-                                Match { .. } => f.write_str("Match(")?,
-                                Rec { mult: m, .. } => write!(f, "Rec({m:?}, ")?,
+                                Match {
+                                    motive_arity: 0, ..
+                                } => f.write_str("Match(")?,
+                                Match { motive_arity, .. } => {
+                                    write!(f, "Match(m={motive_arity}, ")?
+                                }
+                                Rec {
+                                    mult: m,
+                                    index_params,
+                                    ..
+                                } => {
+                                    if index_params.is_empty() {
+                                        write!(f, "Rec({m:?}, ")?
+                                    } else {
+                                        write!(f, "Rec({m:?}, idx={}, ", index_params.len())?
+                                    }
+                                }
                                 Eq { .. } => f.write_str("Eq(")?,
                                 Refl { .. } => f.write_str("Refl(")?,
                                 BorrowTy(_) => f.write_str("BorrowTy(")?,
@@ -905,11 +923,13 @@ impl ObjTerm {
             },
             Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => Match {
                 scrutinee: f(0, scrutinee).into(),
-                ret_ty: f(0, ret_ty).into(),
+                motive_arity: *motive_arity,
+                ret_ty: f(*motive_arity, ret_ty).into(),
                 arms: arms
                     .iter()
                     .map(|a| ObjMatchArm {
@@ -921,15 +941,25 @@ impl ObjTerm {
             },
             Rec {
                 mult,
+                index_params,
                 arg_ty,
                 ret_ty,
                 body,
-            } => Rec {
-                mult: *mult,
-                arg_ty: f(0, arg_ty).into(),
-                ret_ty: f(1, ret_ty).into(),
-                body: f(2, body).into(),
-            },
+            } => {
+                let q = index_params.len();
+                let ip = index_params
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (u, t))| (*u, f(j, t)))
+                    .collect();
+                Rec {
+                    mult: *mult,
+                    index_params: ip,
+                    arg_ty: f(q, arg_ty).into(),
+                    ret_ty: f(q + 1, ret_ty).into(),
+                    body: f(q + 2, body).into(),
+                }
+            }
             Eq { ty, lhs, rhs } => Self::eq(f(0, ty), f(0, lhs), f(0, rhs)),
             Refl { ty, val } => Self::refl(f(0, ty), f(0, val)),
             BorrowTy(t) => Self::borrow_ty(f(0, t)),
@@ -955,12 +985,14 @@ impl ObjTerm {
             MatchData {
                 data,
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => MatchData {
                 data: data.clone(),
                 scrutinee: f(0, scrutinee).into(),
-                ret_ty: f(0, ret_ty).into(),
+                motive_arity: *motive_arity,
+                ret_ty: f(*motive_arity, ret_ty).into(),
                 arms: arms
                     .iter()
                     .map(|a| ObjNamedMatchArm {
@@ -1087,30 +1119,41 @@ impl ObjTerm {
             } => type_args.iter().chain(fields).try_for_each(|a| f(0, a)),
             Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
                 f(0, scrutinee)?;
-                f(0, ret_ty)?;
+                f(*motive_arity, ret_ty)?;
                 arms.iter().try_for_each(|a| f(a.field_count, &a.body))
             }
             MatchData {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
                 ..
             } => {
                 f(0, scrutinee)?;
-                f(0, ret_ty)?;
+                f(*motive_arity, ret_ty)?;
                 arms.iter().try_for_each(|a| f(a.binders.len(), &a.body))
             }
             Rec {
+                index_params,
                 arg_ty: a,
                 ret_ty: b,
                 body: c,
                 ..
+            } => {
+                let q = index_params.len();
+                for (j, (_, ity)) in index_params.iter().enumerate() {
+                    f(j, ity)?;
+                }
+                f(q, a)?;
+                f(q + 1, b)?;
+                f(q + 2, c)
             }
-            | Borrow {
+            Borrow {
                 target: a,
                 obs: b,
                 cont: c,
@@ -1149,8 +1192,23 @@ impl ObjTerm {
             (Lam { mult: a, .. }, Lam { mult: b, .. })
             | (Let { mult: a, .. }, Let { mult: b, .. })
             | (Sigma { fst_mult: a, .. }, Sigma { fst_mult: b, .. })
-            | (Pair { fst_mult: a, .. }, Pair { fst_mult: b, .. })
-            | (Rec { mult: a, .. }, Rec { mult: b, .. }) => a == b,
+            | (Pair { fst_mult: a, .. }, Pair { fst_mult: b, .. }) => a == b,
+            (
+                Rec {
+                    mult: a,
+                    index_params: ia,
+                    ..
+                },
+                Rec {
+                    mult: b,
+                    index_params: ib,
+                    ..
+                },
+            ) => {
+                a == b
+                    && ia.len() == ib.len()
+                    && ia.iter().zip(ib).all(|((u1, _), (u2, _))| u1 == u2)
+            }
             (BoolVal(a), BoolVal(b)) => a == b,
             (IntTy(a), IntTy(b)) => a == b,
             (IntVal(k1, v1), IntVal(k2, v2)) => k1 == k2 && k1.normalize(*v1) == k2.normalize(*v2),
@@ -1179,8 +1237,20 @@ impl ObjTerm {
                     fields: f2,
                 },
             ) => d1 == d2 && c1 == c2 && t1.len() == t2.len() && f1.len() == f2.len(),
-            (Match { arms: a, .. }, Match { arms: b, .. }) => {
-                a.len() == b.len()
+            (
+                Match {
+                    motive_arity: m1,
+                    arms: a,
+                    ..
+                },
+                Match {
+                    motive_arity: m2,
+                    arms: b,
+                    ..
+                },
+            ) => {
+                m1 == m2
+                    && a.len() == b.len()
                     && a.iter()
                         .zip(b)
                         .all(|(x, y)| x.ctor_idx == y.ctor_idx && x.field_count == y.field_count)
@@ -1218,13 +1288,20 @@ impl ObjTerm {
             }
             (
                 MatchData {
-                    data: d1, arms: a1, ..
+                    data: d1,
+                    motive_arity: m1,
+                    arms: a1,
+                    ..
                 },
                 MatchData {
-                    data: d2, arms: a2, ..
+                    data: d2,
+                    motive_arity: m2,
+                    arms: a2,
+                    ..
                 },
             ) => {
                 d1 == d2
+                    && m1 == m2
                     && a1.len() == a2.len()
                     && a1
                         .iter()
@@ -1339,12 +1416,6 @@ impl ObjTerm {
                 lhs: b,
                 rhs: c,
             }
-            | Rec {
-                arg_ty: a,
-                ret_ty: b,
-                body: c,
-                ..
-            }
             | Borrow {
                 target: a,
                 obs: b,
@@ -1353,6 +1424,18 @@ impl ObjTerm {
                 take(a);
                 take(b);
                 take(c);
+            }
+            Rec {
+                index_params,
+                arg_ty: a,
+                ret_ty: b,
+                body: c,
+                ..
+            } => {
+                take(a);
+                take(b);
+                take(c);
+                out.extend(index_params.drain(..).map(|(_, t)| t));
             }
             Proj { expr: a, .. }
             | LazyTy(a)
@@ -1385,6 +1468,7 @@ impl ObjTerm {
                 scrutinee,
                 ret_ty,
                 arms,
+                ..
             } => {
                 take(scrutinee);
                 take(ret_ty);
@@ -1593,10 +1677,15 @@ impl ObjTerm {
                     }
                     Match {
                         scrutinee,
+                        motive_arity,
                         ret_ty,
                         arms,
                     } => {
-                        h.write_u8(36);
+                        if *motive_arity == 0 {
+                            h.write_u8(36);
+                        } else {
+                            h.write_u8(57).write_usize(*motive_arity);
+                        }
                         for arm in arms.iter().rev() {
                             stack.extend([
                                 Enc::T(&arm.body),
@@ -1635,10 +1724,15 @@ impl ObjTerm {
                     MatchData {
                         data,
                         scrutinee,
+                        motive_arity,
                         ret_ty,
                         arms,
                     } => {
-                        h.write_u8(46);
+                        if *motive_arity == 0 {
+                            h.write_u8(46);
+                        } else {
+                            h.write_u8(58).write_usize(*motive_arity);
+                        }
                         data.encode(h);
                         for arm in arms.iter().rev() {
                             stack.extend([
@@ -1648,6 +1742,22 @@ impl ObjTerm {
                             ]);
                         }
                         stack.extend([Enc::U(arms.len()), Enc::T(ret_ty), Enc::T(scrutinee)]);
+                    }
+                    Rec {
+                        mult,
+                        index_params,
+                        arg_ty,
+                        ret_ty,
+                        body,
+                    } if !index_params.is_empty() => {
+                        h.write_u8(59)
+                            .write_u8(mult.tag())
+                            .write_usize(index_params.len());
+                        for (u, _) in index_params {
+                            h.write_u8(u.tag());
+                        }
+                        stack.extend([Enc::T(body), Enc::T(ret_ty), Enc::T(arg_ty)]);
+                        stack.extend(index_params.iter().rev().map(|(_, t)| Enc::T(t)));
                     }
                     UsingPi {
                         trait_ref,
@@ -1916,7 +2026,9 @@ pub fn obj_term_to_kernel(root: &ObjTerm, caller: &SlotPath) -> Result<Term, Obj
                                 fields: fs,
                             }
                         }
-                        ObjTerm::Match { arms, .. } => {
+                        ObjTerm::Match {
+                            motive_arity, arms, ..
+                        } => {
                             let scrutinee = it.next().unwrap().into();
                             let ret_ty = it.next().unwrap().into();
                             let k_arms = arms
@@ -1929,16 +2041,26 @@ pub fn obj_term_to_kernel(root: &ObjTerm, caller: &SlotPath) -> Result<Term, Obj
                                 .collect();
                             Term::Match {
                                 scrutinee,
+                                motive_arity: *motive_arity,
                                 ret_ty,
                                 arms: k_arms,
                             }
                         }
-                        ObjTerm::Rec { mult, .. } => Term::Rec {
-                            mult: *mult,
-                            arg_ty: it.next().unwrap().into(),
-                            ret_ty: it.next().unwrap().into(),
-                            body: it.next().unwrap().into(),
-                        },
+                        ObjTerm::Rec {
+                            mult, index_params, ..
+                        } => {
+                            let ip = index_params
+                                .iter()
+                                .map(|(u, _)| (*u, it.next().unwrap()))
+                                .collect();
+                            Term::Rec {
+                                mult: *mult,
+                                index_params: ip,
+                                arg_ty: it.next().unwrap().into(),
+                                ret_ty: it.next().unwrap().into(),
+                                body: it.next().unwrap().into(),
+                            }
+                        }
                         ObjTerm::Eq { .. } => {
                             Term::eq(it.next().unwrap(), it.next().unwrap(), it.next().unwrap())
                         }
@@ -2100,7 +2222,9 @@ pub fn kernel_term_to_obj(root: &Term) -> ObjTerm {
                                 }
                             }
                         }
-                        Term::Match { arms, .. } => {
+                        Term::Match {
+                            motive_arity, arms, ..
+                        } => {
                             let scrutinee = it.next().unwrap().into();
                             let ret_ty = it.next().unwrap().into();
                             let o_arms = arms
@@ -2113,16 +2237,26 @@ pub fn kernel_term_to_obj(root: &Term) -> ObjTerm {
                                 .collect();
                             ObjTerm::Match {
                                 scrutinee,
+                                motive_arity: *motive_arity,
                                 ret_ty,
                                 arms: o_arms,
                             }
                         }
-                        Term::Rec { mult, .. } => ObjTerm::Rec {
-                            mult: *mult,
-                            arg_ty: it.next().unwrap().into(),
-                            ret_ty: it.next().unwrap().into(),
-                            body: it.next().unwrap().into(),
-                        },
+                        Term::Rec {
+                            mult, index_params, ..
+                        } => {
+                            let ip = index_params
+                                .iter()
+                                .map(|(u, _)| (*u, it.next().unwrap()))
+                                .collect();
+                            ObjTerm::Rec {
+                                mult: *mult,
+                                index_params: ip,
+                                arg_ty: it.next().unwrap().into(),
+                                ret_ty: it.next().unwrap().into(),
+                                body: it.next().unwrap().into(),
+                            }
+                        }
                         Term::Eq { .. } => {
                             ObjTerm::eq(it.next().unwrap(), it.next().unwrap(), it.next().unwrap())
                         }
