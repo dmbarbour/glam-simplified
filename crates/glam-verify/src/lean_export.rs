@@ -1204,6 +1204,13 @@ fn is_universe_poly_builtin_app(mut t: &Term) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastPropArity {
+    KnownProp(usize),
+    KnownNonProp,
+    Unknown,
+}
+
 impl<'a> TermExporter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1416,9 +1423,17 @@ impl<'a> TermExporter<'a> {
     }
 
     /// True iff `term` syntactically contains any inductive in `self.promoted_levels` or any
-    /// non-trivial `App`/`Global` that could supply a promoted universe argument (`R18-HC-02`).
+    /// non-trivial `App`/`Global` that could supply a promoted universe argument (`R18-HC-02`, `R19-S4-01`).
     fn term_may_supply_promoted_type(&self, term: &Term) -> bool {
         if self.promoted_levels.is_empty() {
+            return false;
+        }
+        // Pure scalar ground types (`Bool`, `Int`, `Unit`, `Str`, `Bytes`) can never carry or
+        // supply a promoted higher-universe type (`R19-S4-01`).
+        if let Ok(ity) = infer_with_locals(self.env, &self.locals, term)
+            && let Ok(Term::BoolTy | Term::IntTy(_) | Term::UnitTy | Term::StrTy | Term::BytesTy) =
+                whnf(self.env, &ity, EXPORT_WHNF_FUEL)
+        {
             return false;
         }
         let mut stack = vec![term];
@@ -1433,13 +1448,30 @@ impl<'a> TermExporter<'a> {
                     return true;
                 }
                 Term::Global(GlobalKey::Slot(s)) => {
-                    if self
-                        .slot_effective_universe
-                        .get(&(s.clone(), 0))
-                        .copied()
-                        .unwrap_or(1)
-                        > 0
-                    {
+                    if let Some(decl) = self.env.get(&GlobalKey::Slot(s.clone())) {
+                        if let Some((arity, _)) = sort_codomain_arity_and_sort(self.env, &decl.ty) {
+                            if self
+                                .slot_effective_universe
+                                .get(&(s.clone(), arity))
+                                .copied()
+                                .unwrap_or(1)
+                                > 0
+                            {
+                                return true;
+                            }
+                        } else if matches!(
+                            whnf(self.env, &decl.ty, EXPORT_WHNF_FUEL),
+                            Ok(Term::BoolTy
+                                | Term::IntTy(_)
+                                | Term::UnitTy
+                                | Term::StrTy
+                                | Term::BytesTy)
+                        ) {
+                            // Scalar value slot cannot supply a promoted type.
+                        } else {
+                            return true;
+                        }
+                    } else {
                         return true;
                     }
                 }
@@ -1460,6 +1492,26 @@ impl<'a> TermExporter<'a> {
                         Ok::<(), ()>(())
                     });
                 }
+            }
+        }
+        false
+    }
+
+    /// True iff `term` is an `App` spine headed by `Global(Slot(_))` whose arguments cannot
+    /// supply any promoted higher-universe inductive (`R19-S4-01`).
+    fn app_spine_has_safe_slot_head(&self, mut term: &Term) -> bool {
+        let mut saw_app = false;
+        for _ in 0..MAX_TERM_EXPORT_DEPTH {
+            match term {
+                Term::App { fun, arg } => {
+                    if self.term_may_supply_promoted_type(arg) {
+                        return false;
+                    }
+                    saw_app = true;
+                    term = fun;
+                }
+                Term::Global(GlobalKey::Slot(_)) => return saw_app,
+                _ => return false,
             }
         }
         false
@@ -1492,8 +1544,9 @@ impl<'a> TermExporter<'a> {
         None
     }
 
-    /// Fast-path head arity lookup for uncurried `App` spines over memoized slots or locals.
-    fn head_prop_arity_fast(&self, term: &Term) -> Option<usize> {
+    /// Fast-path head arity lookup for uncurried `App` spines over memoized slots or locals,
+    /// distinguishing memoized non-`Prop` monomorphic `Sort`-codomain slots from unknown slots (`R19-S4-02`).
+    fn head_prop_arity_fast(&self, term: &Term) -> FastPropArity {
         let mut cur = term;
         let mut applied = 0usize;
         for _ in 0..MAX_TERM_EXPORT_DEPTH {
@@ -1503,21 +1556,41 @@ impl<'a> TermExporter<'a> {
                     cur = fun;
                 }
                 Term::Global(GlobalKey::Slot(s)) => {
-                    let arity = (*self.slot_lean_prop_arity.get(s)?)?;
-                    return arity.checked_sub(applied);
+                    return match self.slot_lean_prop_arity.get(s) {
+                        Some(Some(arity)) => match arity.checked_sub(applied) {
+                            Some(rem) => FastPropArity::KnownProp(rem),
+                            None => FastPropArity::Unknown,
+                        },
+                        Some(None) => {
+                            if let Some(decl) = self.env.get(&GlobalKey::Slot(s.clone()))
+                                && let Some((arity, _)) =
+                                    sort_codomain_arity_and_sort(self.env, &decl.ty)
+                                && applied <= arity
+                            {
+                                FastPropArity::KnownNonProp
+                            } else {
+                                FastPropArity::Unknown
+                            }
+                        }
+                        None => FastPropArity::Unknown,
+                    };
                 }
                 Term::Var(idx) => {
                     let n = self.locals.len();
                     if *idx >= n {
-                        return None;
+                        return FastPropArity::Unknown;
                     }
-                    let arity = self.local_prop_arity[n - 1 - *idx]?;
-                    return arity.checked_sub(applied);
+                    return match self.local_prop_arity[n - 1 - *idx]
+                        .and_then(|arity| arity.checked_sub(applied))
+                    {
+                        Some(rem) => FastPropArity::KnownProp(rem),
+                        None => FastPropArity::Unknown,
+                    };
                 }
-                _ => return None,
+                _ => return FastPropArity::Unknown,
             }
         }
-        None
+        FastPropArity::Unknown
     }
 
     /// Iterative, depth-bounded, work-budgeted, exhaustive check: true iff `ty` has Lean 4 sort
@@ -1680,11 +1753,14 @@ impl<'a> TermExporter<'a> {
                         Ok(b) => b,
                         Err(e) => break Err(e),
                     };
+                    if !t_is {
+                        break Ok(false);
+                    }
                     let e_is = match self.is_lean_prop_valued_type_inner(&eb, steps) {
                         Ok(b) => b,
                         Err(e) => break Err(e),
                     };
-                    break Ok(t_is && e_is);
+                    break Ok(e_is);
                 }
                 Term::Match {
                     scrutinee, arms, ..
@@ -1737,8 +1813,10 @@ impl<'a> TermExporter<'a> {
                     break Ok(all_prop);
                 }
                 Term::App { fun, .. } => {
-                    if let Some(0) = self.head_prop_arity_fast(&cur) {
-                        break Ok(true);
+                    match self.head_prop_arity_fast(&cur) {
+                        FastPropArity::KnownProp(0) => break Ok(true),
+                        FastPropArity::KnownNonProp => break Ok(false),
+                        _ => {}
                     }
                     if self.is_prop_type(&cur) {
                         break Ok(true);
@@ -2187,6 +2265,20 @@ impl<'a> TermExporter<'a> {
                 if let Some(u) = self.head_effective_universe_fast(ty, 0) {
                     return Ok(u);
                 }
+                // For safe slot-headed `App` spines (no promoted args), delegate through
+                // `effective_lean_universe_after_apps` BEFORE eager `whnf` so `after_apps_memo`
+                // caches polymorphic/unmemoized slot DAGs in O(N) (`R19-S4-01`).
+                if self.app_spine_has_safe_slot_head(ty) {
+                    let u_head = self.effective_lean_universe_after_apps(fun, 1, depth + 1)?;
+                    let u_inf = if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
+                        && let Ok(Term::Sort(s)) = whnf(self.env, &s_ty, EXPORT_WHNF_FUEL)
+                    {
+                        if s.is_prop() { 0 } else { s.level() }
+                    } else {
+                        0
+                    };
+                    return Ok(u_head.max(u_inf));
+                }
                 let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
                 if w != *ty {
                     return self.effective_lean_universe_of_type(&w, depth + 1);
@@ -2244,23 +2336,46 @@ impl<'a> TermExporter<'a> {
             return Err("exceeded Lean export nesting depth limit".into());
         }
         match term {
-            Term::App { fun, arg } => {
-                if self.term_may_supply_promoted_type(arg) {
-                    let w = whnf(self.env, term, EXPORT_WHNF_FUEL).unwrap_or_else(|_| term.clone());
-                    if w != *term {
-                        return self.effective_lean_universe_after_apps(&w, applied, depth + 1);
+            Term::App { .. } => {
+                let mut cur = term;
+                let mut total_applied = applied;
+                while let Term::App { fun, arg } = cur {
+                    self.charge_work(1)?;
+                    if self.term_may_supply_promoted_type(arg) {
+                        let w =
+                            whnf(self.env, cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
+                        if w != *cur {
+                            return self.effective_lean_universe_after_apps(
+                                &w,
+                                total_applied,
+                                depth + 1,
+                            );
+                        }
                     }
+                    total_applied += 1;
+                    cur = fun;
                 }
-                self.effective_lean_universe_after_apps(fun, applied + 1, depth + 1)
+                self.effective_lean_universe_after_apps(cur, total_applied, depth + 1)
             }
-            Term::Lam {
-                mult,
-                param_ty,
-                body,
-            } => {
-                self.push_local(*mult, (**param_ty).clone(), None);
-                let r = self.effective_lean_universe_after_apps(body, applied - 1, depth + 1);
-                self.pop_local();
+            Term::Lam { .. } => {
+                let mut cur = term;
+                let mut rem = applied;
+                let mut pushed = 0usize;
+                while rem > 0
+                    && let Term::Lam {
+                        mult,
+                        param_ty,
+                        body,
+                    } = cur
+                {
+                    self.charge_work(1)?;
+                    self.push_local(*mult, (**param_ty).clone(), None);
+                    pushed += 1;
+                    rem -= 1;
+                    cur = body;
+                }
+                let r = self.effective_lean_universe_after_apps(cur, rem, depth + 1);
+                self.pop_locals(pushed);
                 r
             }
             Term::If {
@@ -2532,15 +2647,27 @@ impl<'a> TermExporter<'a> {
                 Term::App { .. } => {
                     if let Some((arity, s)) = sort_codomain_arity_and_sort(self.env, &exp_w)
                         && !s.is_prop()
-                        && let Some(u_act) = self.head_effective_universe_fast(expr, arity)
                     {
-                        if u_act > s.level() {
-                            return Err(format!(
-                                "promoted inductive universe Type {u_act} exceeds fixed Type {} in Lean 4",
-                                s.level()
-                            ));
+                        if let Some(u_act) = self.head_effective_universe_fast(expr, arity) {
+                            if u_act > s.level() {
+                                return Err(format!(
+                                    "promoted inductive universe Type {u_act} exceeds fixed Type {} in Lean 4",
+                                    s.level()
+                                ));
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                        if self.app_spine_has_safe_slot_head(expr) {
+                            let u_act =
+                                self.effective_lean_universe_after_apps(expr, arity, depth + 1)?;
+                            if u_act > s.level() {
+                                return Err(format!(
+                                    "promoted inductive universe Type {u_act} exceeds fixed Type {} in Lean 4",
+                                    s.level()
+                                ));
+                            }
+                            return Ok(());
+                        }
                     }
                     let w = whnf(self.env, expr, EXPORT_WHNF_FUEL).unwrap_or_else(|_| expr.clone());
                     if w != *expr {
@@ -5869,5 +5996,96 @@ mod tests {
             exp.skipped_slots
         );
         maybe_dump_lean("audit_r18_d.lean", &exp.lean_source);
+    }
+
+    #[test]
+    fn audit_r19_s4_value_slot_poly_and_comp0_dag_memo() {
+        let mut store = SpecStore::new();
+        let mut src = String::from(
+            "(:tx\n\
+               (:data APair2 ((~A : (:Type 0)) (~B : (:Type 0))) (MkPair2 ($ ~A) ($ ~B)))\n\
+               (:data ANonUnif ((~T : (:Type 0))) (leaf ($ ~T)) (nest ($ (:Data ^ANonUnif (:Data ^APair2 ~T ~T)))))\n\
+               (:abstract B0 : :Bool)\n\
+               (:introduce G00 : (:pi (($x : :U64)) (:Type 0)) = (:lam (($x : :U64)) :U64))\n\
+               (:introduce G01 : (:pi (($b : :Bool) ($x : :U64)) (:Type 0)) = (:lam (($b : :Bool)) (:if $b G00 G00)))\n",
+        );
+        // R19-S4-01a: Value slot argument `B0 : Bool` across G02..G18 + H00..H19
+        for k in 2..=18 {
+            let _ = writeln!(
+                src,
+                "  (:introduce G{k:02} : (:pi (($b : :Bool) ($x : :U64)) (:Type 0)) = (:lam (($b : :Bool)) (:if $b (G{:02} B0) (G{:02} B0))))",
+                k - 1,
+                k - 1
+            );
+        }
+        for h in 0..20 {
+            let _ = writeln!(
+                src,
+                "  (:introduce H{h:02} : (:pi (($b : :Bool) ($x : :U64)) (:Type 0)) = (:lam (($b : :Bool)) (:if $b (G18 B0) (G18 B0))))"
+            );
+        }
+        // R19-S4-01b: Polymorphic slot DAG P00..P18 + safe UseP18 + promoted clash BadUseP18
+        src.push_str(
+            "  (:introduce P00 : (:pi ((~A : (:Type 1)) ($x : ~A)) ~A) = (:lam ((~A : (:Type 1)) ($x : ~A)) $x))\n\
+               (:introduce P01 : (:pi ((~A : (:Type 1)) ($b : :Bool) ($x : ~A)) ~A) = (:lam ((~A : (:Type 1)) ($b : :Bool) ($x : ~A)) (:if $b (P00 ~A $x) (P00 ~A $x))))\n",
+        );
+        for k in 2..=18 {
+            let _ = writeln!(
+                src,
+                "  (:introduce P{k:02} : (:pi ((~A : (:Type 1)) ($b : :Bool) ($x : ~A)) ~A) = (:lam ((~A : (:Type 1)) ($b : :Bool) ($x : ~A)) (:if $b (P{:02} ~A $b $x) (P{:02} ~A $b $x))))",
+                k - 1,
+                k - 1
+            );
+        }
+        src.push_str(
+            "  (:introduce UseP18 : (:pi (($b : :Bool)) (:Type 0)) = (:lam (($b : :Bool)) (P18 (:Type 0) $b :U64)))\n\
+               (:introduce BadUseP01 : (:pi (($b : :Bool)) (:Type 0)) = (:lam (($b : :Bool)) (P01 (:Type 0) $b (:Data ANonUnif :U64))))\n",
+        );
+        // R19-S4-02: Non-Prop Comp(0) DAG F00..F18 + FH00..FH19
+        src.push_str(
+            "  (:introduce F00 : (:pi (($b : :Bool)) (:Comp 0)) = (:lam (($b : :Bool)) (:pi (($y : :U64)) :U64)))\n",
+        );
+        for k in 1..=18 {
+            let _ = writeln!(
+                src,
+                "  (:introduce F{k:02} : (:pi (($b : :Bool)) (:Comp 0)) = (:lam (($b : :Bool)) (:if $b (F{:02} $b) (F{:02} $b))))",
+                k - 1,
+                k - 1
+            );
+        }
+        for h in 0..20 {
+            let _ = writeln!(
+                src,
+                "  (:introduce FH{h:02} : (:pi (($b : :Bool)) (:Comp 0)) = (:lam (($b : :Bool)) (:if $b (F18 $b) (F18 $b))))"
+            );
+        }
+        src.push(')');
+        let doc = parse_tx_sexpr(&src).expect("parse R19-S4 DAG");
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R19-S4 DAG");
+        let t0 = std::time::Instant::now();
+        let exp = export_resolved_object_to_lean(&rep.resolved, "audit/r19_s4");
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "R19-S4: DAG export took {:.2}s (expected << 2.0s)",
+            t0.elapsed().as_secs_f64()
+        );
+        let skipped: BTreeSet<&str> = exp.skipped_slots.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(
+            skipped.contains("BadUseP01"),
+            "R19-S4-01b negative control: BadUseP01 passing promoted ANonUnif MUST be skipped; skipped={:?}",
+            exp.skipped_slots
+        );
+        assert_eq!(
+            skipped.len(),
+            1,
+            "R19-S4: ONLY BadUseP01 may be skipped (G00..G18, H00..H19, P00..P18, UseP18, F00..F18, FH00..FH19 must all export cleanly); skipped={:?}",
+            exp.skipped_slots
+        );
+        maybe_dump_lean("audit_r19_s4.lean", &exp.lean_source);
     }
 }
