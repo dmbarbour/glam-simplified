@@ -105,8 +105,8 @@ impl Env {
     }
 
     /// Atomically replace an already-registered inductive SCC (`R16-HC-05`); rejects if any
-    /// outside inductive or existing declaration references a member of `group`
-    /// (`R17-S1-01`, `R18-HB-01`, `R18-HA-04`) and rolls back on error.
+    /// outside inductive or existing declaration syntactically references a member of `group`
+    /// (`R17-S1-01`, `R18-HB-01`, `R18-HA-04`, `R20-HB-06`) and rolls back on error.
     pub fn replace_inductive_group(
         &mut self,
         group: Vec<InductiveSpec>,
@@ -114,20 +114,13 @@ impl Env {
         if group.is_empty() {
             return Ok(());
         }
-        let _guard = DepthGuard::enter().map_err(|e| (group[0].0.clone(), e))?;
         let gnames: BTreeSet<&str> = group.iter().map(|(n, _, _, _)| n.as_str()).collect();
         let term_mentions_group = |t: &Term| -> bool {
             term_any(
                 t,
                 0,
                 &mut |_, x| matches!(x, Term::DataTy { name, .. } | Term::Ctor { data_name: name, .. } if gnames.contains(name.as_str())),
-            ) || (term_any(
-                t,
-                0,
-                &mut |_, x| matches!(x, Term::Global(g) if self.decls.get(g).is_some_and(|dl| dl.body.is_some())),
-            ) && gnames
-                .iter()
-                .any(|gn| mentions_target(self, PosTarget::Data(gn), t, 32).unwrap_or(true)))
+            )
         };
         for (k, dl) in &self.decls {
             if term_mentions_group(&dl.ty) || dl.body.as_ref().is_some_and(term_mentions_group) {
