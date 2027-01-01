@@ -2829,8 +2829,9 @@ impl GlamDb {
     }
 
     /// Retain ONLY witness hashes that exist locally as `NodeKind::Witness` envelopes whose
-    /// `vc.goal_hash() == claimed_goal` AND whose `cache.sqlite` `proof_certs` row is
-    /// `VerifiedLocally` at `CHECKER_VERSION` (`R17-S5-02`).
+    /// `vc.goal_hash() == claimed_goal` AND whose exact `(backend, witness_trace)` matches a
+    /// `VerifiedLocally` row in `cache.sqlite` at `CHECKER_VERSION` OR passes live local
+    /// verification (`R17-S5-02`, `R18-HC-03`).
     fn filter_verified_witnesses(
         &self,
         witnesses: &[ContentHash],
@@ -2855,9 +2856,19 @@ impl GlamDb {
                 all_ok = false;
                 continue;
             }
-            let verified = self.backend.get_proof_cert(actual_goal)?.is_some_and(|c| {
-                c.status == VerificationStatus::VerifiedLocally && c.checker_ver == CHECKER_VERSION
-            });
+            let verified = match self.backend.get_proof_cert(actual_goal)? {
+                Some(c)
+                    if c.status == VerificationStatus::VerifiedLocally
+                        && c.checker_ver == CHECKER_VERSION =>
+                {
+                    (c.backend == wit.backend && c.witness_trace == wit.witness_trace)
+                        || matches!(
+                            glam_verify::verify_witness_locally(&wit.vc, &wit.witness_trace),
+                            glam_verify::VerifyOutcome::Valid(_)
+                        )
+                }
+                _ => false,
+            };
             if verified {
                 out.push(wh.clone());
             } else {
@@ -3842,36 +3853,11 @@ fn slot_transitive_deps(obj: &ResolvedObject, root: &SlotPath) -> BTreeSet<SlotP
 }
 
 pub fn collect_static_spec_refs(spec: &SpecNode, out: &mut Vec<SpecHash>) {
-    for p in &spec.parents {
-        if let ParentEdge::Static { spec: sh, .. } = p {
-            out.push(sh.clone());
-        }
-    }
-    collect_clause_static_spec_refs(&spec.clauses, out);
+    out.extend(glam_obj::collect_spec_refs(spec));
 }
 
 pub fn collect_delta_static_spec_refs(delta: &SpecDelta, out: &mut Vec<SpecHash>) {
-    for p in &delta.add_parents {
-        if let ParentEdge::Static { spec: sh, .. } = p {
-            out.push(sh.clone());
-        }
-    }
-    if let Some(ps) = &delta.replace_parents {
-        for p in ps {
-            if let ParentEdge::Static { spec: sh, .. } = p {
-                out.push(sh.clone());
-            }
-        }
-    }
-    collect_clause_static_spec_refs(&delta.clauses, out);
-}
-
-fn collect_clause_static_spec_refs(clauses: &[SlotClause], out: &mut Vec<SpecHash>) {
-    for c in clauses {
-        if let ClauseKind::Extend(delta) = &c.kind {
-            collect_delta_static_spec_refs(delta, out);
-        }
-    }
+    out.extend(glam_obj::collect_delta_refs(delta));
 }
 
 /// Collect exact leaf write paths touched by a `SpecDelta` (recursing cleanly through `Extend`

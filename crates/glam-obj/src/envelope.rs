@@ -2369,3 +2369,27 @@ fn collect_spec_refs_in_order(spec: &SpecNode, refs: &mut RefTable) {
         collect_clause_refs(c, refs);
     }
 }
+
+/// Authoritative single-source collector of every `SpecHash` referenced by a `SpecNode`
+/// (static parents + nested `Extend` `add_parents`/`remove_parents`/`replace_parents`),
+/// guaranteed identical to `pack_spec_envelope`'s canonical `CasEnvelope.refs` (`R18-HB-04`).
+pub fn collect_spec_refs(spec: &SpecNode) -> Vec<SpecHash> {
+    let mut refs = RefTable::default();
+    collect_spec_refs_in_order(spec, &mut refs);
+    refs.into_refs()
+        .into_iter()
+        .map(SpecHash::from_content_hash)
+        .collect()
+}
+
+/// Authoritative single-source collector of every `SpecHash` referenced by a `SpecDelta`
+/// (`add_parents`, `remove_parents`, `replace_parents`, and nested `Extend` clauses),
+/// guaranteed identical to `write_spec_delta`'s canonical `CasEnvelope.refs` (`R18-HB-04`).
+pub fn collect_delta_refs(delta: &SpecDelta) -> Vec<SpecHash> {
+    let mut refs = RefTable::default();
+    collect_delta_refs_in_order(delta, &mut refs);
+    refs.into_refs()
+        .into_iter()
+        .map(SpecHash::from_content_hash)
+        .collect()
+}
