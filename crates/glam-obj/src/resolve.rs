@@ -4929,7 +4929,7 @@ fn resolve_single_slot_clauses(
                         });
                     }
                     if has_incomp_removed_conflict.is_none() {
-                        if !cl.bundle_guards.is_empty() {
+                        if !cl.bundle_guards.is_empty() || !contract_bundle_guards.is_empty() {
                             extra_guarded_contracts.push((c.clone(), cl.bundle_guards.clone()));
                         }
                         for d in deps {
@@ -5103,7 +5103,7 @@ fn resolve_single_slot_clauses(
                             });
                         }
                         if has_incomp_conflict.is_none() {
-                            if !cl.bundle_guards.is_empty() {
+                            if !cl.bundle_guards.is_empty() || !contract_bundle_guards.is_empty() {
                                 extra_guarded_contracts
                                     .push((ct.clone(), cl.bundle_guards.clone()));
                             }
@@ -5253,7 +5253,9 @@ fn resolve_single_slot_clauses(
                 let prev_guarded_contract = if !currently_removed {
                     contract
                         .as_ref()
-                        .filter(|_| !contract_bundle_guards.is_empty())
+                        .filter(|_| {
+                            !contract_bundle_guards.is_empty() || !cl.bundle_guards.is_empty()
+                        })
                         .map(|ec| (ec.clone(), contract_bundle_guards.clone()))
                 } else {
                     extra_guarded_contracts.clear();
@@ -5424,7 +5426,7 @@ fn resolve_single_slot_clauses(
                                 found: Box::new(new_c.clone()),
                             });
                         }
-                        if !contract_bundle_guards.is_empty() {
+                        if !contract_bundle_guards.is_empty() || !cl.bundle_guards.is_empty() {
                             extra_guarded_contracts
                                 .push((existing_c.clone(), contract_bundle_guards.clone()));
                         }
