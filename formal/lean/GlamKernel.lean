@@ -5,6 +5,7 @@ import GlamKernel.Reduction
 import GlamKernel.Typing
 import GlamKernel.Metatheory
 import GlamKernel.IndexedInductive
+import GlamKernel.Quotient
 
 -- Verify zero `sorryAx` and zero custom axioms on every flagship metatheory theorem.
 #print axioms GlamKernel.GlamSort.mode_mono
@@ -35,3 +36,8 @@ import GlamKernel.IndexedInductive
 #print axioms GlamKernel.IndexedInductive.pbox_param_not_recursive
 #print axioms GlamKernel.IndexedInductive.glam_acc_rec_beta
 #print axioms GlamKernel.IndexedInductive.zero_arm_discharge_joins_live
+#print axioms GlamKernel.Quotient.substructural_cannot_quotient
+#print axioms GlamKernel.Quotient.quotLift_rejects_substructural
+#print axioms GlamKernel.Quotient.quot_lift_beta
+#print axioms GlamKernel.Quotient.quot_erasure_adequacy
+#print axioms GlamKernel.Quotient.quotLift2_beta

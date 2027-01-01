@@ -116,6 +116,231 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<Term> {
             );
             Some(ty)
         }
+        // `Quot : Π (0 A : Type 0) (0 r : (0 _ : A) -> (0 _ : A) -> Prop) -> Type 0`
+        BuiltinId::Quot => {
+            let rel_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(0),
+                Term::pi(Usage::Zero, Term::Var(1), Term::prop()),
+            );
+            Some(Term::pi(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::pi(Usage::Zero, rel_ty, Term::type_u(0)),
+            ))
+        }
+        // `QuotMk : Π (0 A : Type 0) (0 r : A -> A -> Prop) (ω a : A) -> Quot A r`
+        BuiltinId::QuotMk => {
+            let rel_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(0),
+                Term::pi(Usage::Zero, Term::Var(1), Term::prop()),
+            );
+            let quot_ar = app_n(
+                Term::builtin(BuiltinId::Quot),
+                &[Term::Var(2), Term::Var(1)],
+            );
+            Some(Term::pi(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::pi(
+                    Usage::Zero,
+                    rel_ty,
+                    Term::pi(Usage::Many, Term::Var(1), quot_ar),
+                ),
+            ))
+        }
+        // `QuotLift : Π (0 A : Type 0) (0 r : A -> A -> Prop) (0 B : Comp 0)
+        //              (ω f : (ω _ : A) -> B)
+        //              (0 h : Π (0 a b : A) (0 p : r a b), Eq B (f a) (f b))
+        //              (ω q : Quot A r) -> B`
+        BuiltinId::QuotLift => {
+            let rel_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(0),
+                Term::pi(Usage::Zero, Term::Var(1), Term::prop()),
+            );
+            let f_ty = Term::pi(Usage::Many, Term::Var(2), Term::Var(1));
+            let h_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(3),
+                Term::pi(
+                    Usage::Zero,
+                    Term::Var(4),
+                    Term::pi(
+                        Usage::Zero,
+                        app_n(Term::Var(4), &[Term::Var(1), Term::Var(0)]),
+                        Term::eq(
+                            Term::Var(4),
+                            Term::app(Term::Var(3), Term::Var(2)),
+                            Term::app(Term::Var(3), Term::Var(1)),
+                        ),
+                    ),
+                ),
+            );
+            let quot_ar = app_n(
+                Term::builtin(BuiltinId::Quot),
+                &[Term::Var(4), Term::Var(3)],
+            );
+            Some(Term::pi(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::pi(
+                    Usage::Zero,
+                    rel_ty,
+                    Term::pi(
+                        Usage::Zero,
+                        Term::comp_sort(0),
+                        Term::pi(
+                            Usage::Many,
+                            f_ty,
+                            Term::pi(
+                                Usage::Zero,
+                                h_ty,
+                                Term::pi(Usage::Many, quot_ar, Term::Var(3)),
+                            ),
+                        ),
+                    ),
+                ),
+            ))
+        }
+        // `QuotInd : Π (0 A : Type 0) (0 r : A -> A -> Prop) (0 P : (0 _ : Quot A r) -> Prop)
+        //             (0 h : Π (0 a : A), P (QuotMk A r a)) (0 q : Quot A r) -> P q`
+        BuiltinId::QuotInd => {
+            let rel_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(0),
+                Term::pi(Usage::Zero, Term::Var(1), Term::prop()),
+            );
+            let p_ty = Term::pi(
+                Usage::Zero,
+                app_n(
+                    Term::builtin(BuiltinId::Quot),
+                    &[Term::Var(1), Term::Var(0)],
+                ),
+                Term::prop(),
+            );
+            let h_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(2),
+                Term::app(
+                    Term::Var(1),
+                    app_n(
+                        Term::builtin(BuiltinId::QuotMk),
+                        &[Term::Var(3), Term::Var(2), Term::Var(0)],
+                    ),
+                ),
+            );
+            let quot_ar = app_n(
+                Term::builtin(BuiltinId::Quot),
+                &[Term::Var(3), Term::Var(2)],
+            );
+            Some(Term::pi(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::pi(
+                    Usage::Zero,
+                    rel_ty,
+                    Term::pi(
+                        Usage::Zero,
+                        p_ty,
+                        Term::pi(
+                            Usage::Zero,
+                            h_ty,
+                            Term::pi(Usage::Zero, quot_ar, Term::app(Term::Var(2), Term::Var(0))),
+                        ),
+                    ),
+                ),
+            ))
+        }
+        // `QuotSound : Π (0 A : Type 0) (0 r : A -> A -> Prop) (0 a b : A) (0 h : r a b)
+        //               -> Eq (Quot A r) (QuotMk A r a) (QuotMk A r b)`
+        BuiltinId::QuotSound => {
+            let rel_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(0),
+                Term::pi(Usage::Zero, Term::Var(1), Term::prop()),
+            );
+            let quot_ar = app_n(
+                Term::builtin(BuiltinId::Quot),
+                &[Term::Var(4), Term::Var(3)],
+            );
+            let mk_a = app_n(
+                Term::builtin(BuiltinId::QuotMk),
+                &[Term::Var(4), Term::Var(3), Term::Var(2)],
+            );
+            let mk_b = app_n(
+                Term::builtin(BuiltinId::QuotMk),
+                &[Term::Var(4), Term::Var(3), Term::Var(1)],
+            );
+            Some(Term::pi(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::pi(
+                    Usage::Zero,
+                    rel_ty,
+                    Term::pi(
+                        Usage::Zero,
+                        Term::Var(1),
+                        Term::pi(
+                            Usage::Zero,
+                            Term::Var(2),
+                            Term::pi(
+                                Usage::Zero,
+                                app_n(Term::Var(2), &[Term::Var(1), Term::Var(0)]),
+                                Term::eq(quot_ar, mk_a, mk_b),
+                            ),
+                        ),
+                    ),
+                ),
+            ))
+        }
+        // `FunExt` (`m = Many`) / `FunExtZero` (`m = Zero`):
+        // `Π (0 A : Comp 0) (0 B : (0 _ : A) -> Comp 0)
+        //   (0 f g : Π (m x : A), B x)
+        //   (0 h : Π (0 x : A), Eq (B x) (f x) (g x))
+        //   -> Eq (Π (m x : A), B x) f g`
+        BuiltinId::FunExt | BuiltinId::FunExtZero => {
+            let fm = if b == BuiltinId::FunExt {
+                Usage::Many
+            } else {
+                Usage::Zero
+            };
+            let b_ty = Term::pi(Usage::Zero, Term::Var(0), Term::comp_sort(0));
+            let f_ty = Term::pi(fm, Term::Var(1), Term::app(Term::Var(1), Term::Var(0)));
+            let g_ty = Term::pi(fm, Term::Var(2), Term::app(Term::Var(2), Term::Var(0)));
+            let h_ty = Term::pi(
+                Usage::Zero,
+                Term::Var(3),
+                Term::eq(
+                    Term::app(Term::Var(3), Term::Var(0)),
+                    Term::app(Term::Var(2), Term::Var(0)),
+                    Term::app(Term::Var(1), Term::Var(0)),
+                ),
+            );
+            let fn_ty = Term::pi(fm, Term::Var(4), Term::app(Term::Var(4), Term::Var(0)));
+            Some(Term::pi(
+                Usage::Zero,
+                Term::comp_sort(0),
+                Term::pi(
+                    Usage::Zero,
+                    b_ty,
+                    Term::pi(
+                        Usage::Zero,
+                        f_ty,
+                        Term::pi(
+                            Usage::Zero,
+                            g_ty,
+                            Term::pi(
+                                Usage::Zero,
+                                h_ty,
+                                Term::eq(fn_ty, Term::Var(2), Term::Var(1)),
+                            ),
+                        ),
+                    ),
+                ),
+            ))
+        }
         // ∀ (0 x y : K). Eq K (x + y) (y + x)
         BuiltinId::IntAddComm(k) => {
             let kt = Term::IntTy(k);
@@ -242,17 +467,32 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<Term> {
     }
 }
 
+fn insert_proof_builtin_with_deps(env: &mut Env, b: BuiltinId) {
+    if !b.is_proof_builtin() || env.get(&GlobalKey::Builtin(b)).is_some() {
+        return;
+    }
+    match b {
+        BuiltinId::QuotMk | BuiltinId::QuotLift => {
+            insert_proof_builtin_with_deps(env, BuiltinId::Quot);
+        }
+        BuiltinId::QuotInd | BuiltinId::QuotSound => {
+            insert_proof_builtin_with_deps(env, BuiltinId::Quot);
+            insert_proof_builtin_with_deps(env, BuiltinId::QuotMk);
+        }
+        _ => {}
+    }
+    if let Some(ty) = proof_builtin_decl(b) {
+        env.insert_opaque(b, ty);
+    }
+}
+
 /// Insert declarations into `env` ONLY for proof builtins actually referenced inside `term`
 /// (iterative `O(1)` stack; zero allocation when `term` mentions no proof builtins).
 pub fn insert_used_proof_builtins(env: &mut Env, term: &Term) {
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {
-        if let Term::Global(GlobalKey::Builtin(b)) = cur
-            && b.is_proof_builtin()
-            && env.get(&GlobalKey::Builtin(*b)).is_none()
-            && let Some(ty) = proof_builtin_decl(*b)
-        {
-            env.insert_opaque(*b, ty);
+        if let Term::Global(GlobalKey::Builtin(b)) = cur {
+            insert_proof_builtin_with_deps(env, *b);
         }
         let _ = cur.try_visit_children(&mut |_, c| {
             stack.push(c);
@@ -266,12 +506,8 @@ pub fn insert_used_obj_proof_builtins(env: &mut Env, term: &crate::ast::ObjTerm)
     let mut stack = vec![term];
     let mut children = Vec::new();
     while let Some(cur) = stack.pop() {
-        if let crate::ast::ObjTerm::Builtin(b) = cur
-            && b.is_proof_builtin()
-            && env.get(&GlobalKey::Builtin(*b)).is_none()
-            && let Some(ty) = proof_builtin_decl(*b)
-        {
-            env.insert_opaque(*b, ty);
+        if let crate::ast::ObjTerm::Builtin(b) = cur {
+            insert_proof_builtin_with_deps(env, *b);
         }
         crate::ast::push_obj_children(cur, &mut children);
         stack.extend(children.iter().copied());
