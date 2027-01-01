@@ -724,8 +724,8 @@ fn ctor_lean_name(ctor_name: &str) -> String {
 fn sort_to_lean(s: Sort) -> String {
     match s {
         Sort::Prop => "Prop".into(),
-        Sort::Val(0, _) | Sort::Comp(0) | Sort::Borrow(0) => "Type".into(),
-        Sort::Val(u, _) | Sort::Comp(u) | Sort::Borrow(u) => format!("Type {u}"),
+        Sort::Val(0, _) | Sort::Comp(0, _) | Sort::Borrow(0) => "Type".into(),
+        Sort::Val(u, _) | Sort::Comp(u, _) | Sort::Borrow(u) => format!("Type {u}"),
     }
 }
 
@@ -1028,6 +1028,7 @@ impl<'a> TermExporter<'a> {
                 mult,
                 param_ty,
                 body_ty,
+                ..
             } => {
                 self.locals.push((*mult, (**param_ty).clone()));
                 let res = self.is_lean_prop_valued_type(body_ty);
@@ -1095,7 +1096,7 @@ impl<'a> TermExporter<'a> {
             } = cur
             {
                 let vname = format!("v{}", self.locals.len());
-                let ty_s = if matches!(ty.as_ref(), Term::Sort(Sort::Comp(0)))
+                let ty_s = if matches!(ty.as_ref(), Term::Sort(Sort::Comp(0, _)))
                     && self.is_lean_prop_valued_type(val)
                 {
                     "Prop".to_string()
@@ -1152,6 +1153,7 @@ impl<'a> TermExporter<'a> {
                 mult,
                 param_ty,
                 body_ty,
+                ..
             } => {
                 let vname = format!("v{}", self.locals.len());
                 let pt = self.emit_term(param_ty, depth + 1)?;
@@ -1871,7 +1873,7 @@ pub fn export_resolved_object_to_lean(
         for (i, (_, sort)) in fields.iter().enumerate() {
             let v = format!("v{i}");
             param_binders.push(format!("({v} : {})", sort_to_lean(*sort)));
-            if let Sort::Val(u, _) | Sort::Comp(u) | Sort::Borrow(u) = sort {
+            if let Sort::Val(u, _) | Sort::Comp(u, _) | Sort::Borrow(u) = sort {
                 max_u = max_u.max(*u);
             }
         }
@@ -2083,7 +2085,7 @@ pub fn export_resolved_object_to_lean(
                 );
                 let ct_whnf =
                     whnf(&env, contract, EXPORT_WHNF_FUEL).unwrap_or_else(|_| contract.clone());
-                let is_lean_prop_alias = matches!(ct_whnf, Term::Sort(Sort::Comp(0)))
+                let is_lean_prop_alias = matches!(ct_whnf, Term::Sort(Sort::Comp(0, _)))
                     && exp.is_lean_prop_valued_type(elab);
                 let is_prop = !is_lean_prop_alias && exp.is_lean_prop_valued_type(contract);
                 let ty_res = if is_lean_prop_alias {
@@ -2295,6 +2297,7 @@ fn collect_match_ind_deps(
                 mult,
                 param_ty,
                 body_ty,
+                ..
             } => {
                 walk(
                     env,

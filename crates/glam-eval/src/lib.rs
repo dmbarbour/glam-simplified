@@ -1393,6 +1393,7 @@ mod tests {
 
         // ------------------------------------------------------------------
         // R2-S3-03: Let/partial-app function producer with linear array_set prefix!
+        // Under `R15-S1-02`, a closure capturing `!a2` has one-shot type `(:pi :linear ...)`.
         // ------------------------------------------------------------------
         {
             let (ev, _) = eval_src(
@@ -1400,7 +1401,7 @@ mod tests {
                    (:introduce test_let_fn : (:Array 4 :U64) =
                      (:let (!arr : (:Array 4 :U64))
                        (:array-tabulate :U64 4 (:lam ($i : :U64) 0))
-                       (:let (!f : (:-> ($ :U64) (:Array 4 :U64)))
+                       (:let (!f : (:pi :linear (($x : :U64)) (:Array 4 :U64)))
                          (:let (!a2 : (:Array 4 :U64)) (:array-set :U64 4 !arr 0 99)
                            (:lam ($x : :U64) (:array-set :U64 4 !a2 1 $x)))
                          (!f 77)))))",

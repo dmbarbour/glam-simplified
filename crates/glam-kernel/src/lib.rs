@@ -4406,16 +4406,11 @@ mod tests {
         // ------------------------------------------------------------------
         {
             let mut env = Env::new();
-            let mut wide_sorts = vec![Sort::TYPE0; 119];
-            wide_sorts.push(Sort::Prop);
-            reg_rec(&mut env, "WideRec", &wide_sorts);
-            let p_cnt = 120usize;
-            let f_cnt = 60usize;
+            let p_cnt = 200usize;
+            let f_cnt = 170usize;
             let params: Vec<(Usage, Term)> =
-                (0..p_cnt).map(|_| (Usage::Zero, Term::UnitTy)).collect();
-            let mut rec_args: Vec<Term> = vec![Term::UnitTy; 119];
-            rec_args.push(Term::eq(Term::UnitTy, Term::Var(p_cnt - 1), Term::UnitVal));
-            let field_ty = rec_ty("WideRec", rec_args);
+                (0..p_cnt).map(|_| (Usage::Zero, Term::type_u(0))).collect();
+            let field_ty = Term::Var(p_cnt - 1);
             let fields: Vec<(Usage, Term)> = (0..f_cnt)
                 .map(|_| (Usage::Zero, field_ty.clone()))
                 .collect();
@@ -4428,16 +4423,11 @@ mod tests {
                 }],
             )
             .unwrap();
-            let mut val_args: Vec<Term> = vec![Term::UnitTy; 119];
-            val_args.push(Term::eq(Term::UnitTy, Term::UnitVal, Term::UnitVal));
-            let mut val_fields: Vec<Term> = vec![Term::UnitVal; 119];
-            val_fields.push(Term::refl(Term::UnitTy, Term::UnitVal));
-            let field_val = rec_val("WideRec", val_args, val_fields);
             let ctor_term = Term::Ctor {
                 data_name: "Wide".into(),
                 ctor_idx: 0,
-                type_args: vec![Term::UnitVal; p_cnt],
-                fields: vec![field_val; f_cnt],
+                type_args: vec![Term::UnitTy; p_cnt],
+                fields: vec![Term::UnitVal; f_cnt],
             };
             let t0 = std::time::Instant::now();
             let res = infer_closed(&env, &ctor_term);
@@ -6930,9 +6920,8 @@ mod tests {
             );
             let ty_pre = infer_closed(&env, &e_sr).expect("R14-S1-03b: infer e_sr");
             let red = whnf(&env, &e_sr, 4096).unwrap();
-            let ty_post = infer_closed(&env, &red)
+            check(&env, &red, &ty_pre)
                 .expect("R14-S1-03b: Subject Reduction MUST hold across transitive Record-eta");
-            assert!(def_eq_with_locals(&env, &[], &ty_pre, &ty_post).unwrap());
 
             // Neutral `Pi`-into-eta-record `f1 == f2 : Unit -> {}` must also be transitive!
             let unit_to_r0 = Term::arrow(Usage::Many, Term::UnitTy, r0);
@@ -7351,5 +7340,587 @@ mod tests {
             infer_closed(&env, &direct_lam).is_err(),
             "BUG-K1: infer_closed on Lam(One, Tok, App(g, Var(0))) must reject linear capture in Prop body"
         );
+    }
+
+    #[test]
+    fn audit_r15_s1_stratified_comp_closures_subsingleton_eta_rec_pos_metering() {
+        // ------------------------------------------------------------------
+        // R15-S1-01 (CRITICAL): Val(u, LINEAR/UNIQUE) </: Comp(u, UNRESTRICTED)!
+        // Must forbid polymorphic aliasing of :unique, drop of :linear, and
+        // Type Regularity / Subject Reduction violations via Comp(0).
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "MutBuf",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBuf".into(),
+                    fields: vec![(Usage::Many, Term::u64_ty())],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "LinTok",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkTok".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let mutbuf_ty = Term::DataTy {
+                name: "MutBuf".into(),
+                args: vec![],
+            };
+            let lintok_ty = Term::DataTy {
+                name: "LinTok".into(),
+                args: vec![],
+            };
+            let mk_buf = Term::Ctor {
+                data_name: "MutBuf".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![Term::u64_val(42)],
+            };
+            env.insert_opaque(
+                GlobalKey::slot("use2"),
+                Term::arrow(
+                    Usage::One,
+                    mutbuf_ty.clone(),
+                    Term::arrow_mode(
+                        Usage::One,
+                        ResourceMode::LINEAR_UNIQUE,
+                        mutbuf_ty.clone(),
+                        Term::UnitTy,
+                    ),
+                ),
+            );
+            // Subsort lattice sanity: Val(0, UNIQUE) </: Comp(0, UNR), but Val(0, UNIQUE) <: Comp(0, UNIQUE).
+            assert!(
+                !Sort::Val(0, ResourceMode::UNIQUE)
+                    .is_subsort_of(Sort::Comp(0, ResourceMode::UNRESTRICTED))
+            );
+            assert!(
+                Sort::Val(0, ResourceMode::UNIQUE)
+                    .is_subsort_of(Sort::Comp(0, ResourceMode::UNIQUE))
+            );
+            assert_eq!(
+                Sort::Comp(0, ResourceMode::UNIQUE).mode(),
+                ResourceMode::UNIQUE
+            );
+
+            // PoC 1: aliasing MutBuf via Comp(0, UNRESTRICTED) abstraction must fail!
+            let dup_poly = Term::lam(
+                Usage::Zero,
+                Term::comp_sort(0),
+                Term::lam(
+                    Usage::Many,
+                    Term::arrow(Usage::Many, Term::UnitTy, Term::Var(0)),
+                    Term::lam(
+                        Usage::Many,
+                        Term::arrow(
+                            Usage::One,
+                            Term::Var(1),
+                            Term::arrow_mode(
+                                Usage::One,
+                                ResourceMode::LINEAR_UNIQUE,
+                                Term::Var(1),
+                                Term::UnitTy,
+                            ),
+                        ),
+                        Term::let_in(
+                            Usage::Many,
+                            Term::Var(2),
+                            Term::app(Term::Var(1), Term::UnitVal),
+                            Term::app(Term::app(Term::Var(1), Term::Var(0)), Term::Var(0)),
+                        ),
+                    ),
+                ),
+            );
+            let exploit = Term::app(
+                Term::app(
+                    Term::app(dup_poly, mutbuf_ty),
+                    Term::lam(Usage::Many, Term::UnitTy, mk_buf),
+                ),
+                Term::slot("use2"),
+            );
+            assert!(
+                check(&env, &exploit, &Term::UnitTy).is_err(),
+                "R15-S1-01a: MutBuf must NOT subsume into Comp(0, UNRESTRICTED)"
+            );
+
+            // PoC 2: Type Regularity / SR attack `App(Lam(0, Comp(0), Lam(ω, Var(0), ())), LinTok)`
+            let reg_attack = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    Term::comp_sort(0),
+                    Term::lam(Usage::Many, Term::Var(0), Term::UnitVal),
+                ),
+                lintok_ty,
+            );
+            assert!(
+                infer_closed(&env, &reg_attack).is_err(),
+                "R15-S1-01b: LinTok must NOT pass as Comp(0, UNRESTRICTED) breaking Type Regularity"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S1-02 (CRITICAL): One-shot linear/unique closure escape MUST be
+        // rejected (drop of LinOb, double-consume of MutBuf, TryAlt capture,
+        // and partial application of curried linear-first functions).
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "LinOb",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkOb".into(),
+                    fields: vec![(Usage::Many, Term::u64_ty())],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            env.register_inductive_with_mode(
+                "MutBuf",
+                vec![],
+                vec![CtorDecl {
+                    name: "MkBuf".into(),
+                    fields: vec![(Usage::Many, Term::u64_ty())],
+                }],
+                ResourceMode::UNIQUE,
+            )
+            .unwrap();
+            let lin_ty = Term::DataTy {
+                name: "LinOb".into(),
+                args: vec![],
+            };
+            let uniq_ty = Term::DataTy {
+                name: "MutBuf".into(),
+                args: vec![],
+            };
+            let mk_ob = Term::Ctor {
+                data_name: "LinOb".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![Term::u64_val(1)],
+            };
+            let mk_buf = Term::Ctor {
+                data_name: "MutBuf".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![Term::u64_val(42)],
+            };
+            env.insert_opaque(
+                GlobalKey::slot("discharge"),
+                Term::arrow(Usage::One, lin_ty.clone(), Term::UnitTy),
+            );
+            env.insert_opaque(
+                GlobalKey::slot("mutate"),
+                Term::arrow(Usage::One, uniq_ty.clone(), Term::UnitTy),
+            );
+            let unit_fn = Term::arrow(Usage::Many, Term::UnitTy, Term::UnitTy);
+            let unit_fn_lin = Term::arrow_mode(
+                Usage::Many,
+                ResourceMode::LINEAR,
+                Term::UnitTy,
+                Term::UnitTy,
+            );
+            let unit_fn_lu = Term::arrow_mode(
+                Usage::Many,
+                ResourceMode::LINEAR_UNIQUE,
+                Term::UnitTy,
+                Term::UnitTy,
+            );
+
+            // (a) Silent drop of LinOb via Many-bound closure
+            let drop_ob = Term::let_in(
+                Usage::Many,
+                unit_fn.clone(),
+                Term::let_in(
+                    Usage::One,
+                    lin_ty.clone(),
+                    mk_ob.clone(),
+                    Term::lam(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::slot("discharge"), Term::Var(1)),
+                    ),
+                ),
+                Term::UnitVal,
+            );
+            assert!(
+                check(&env, &drop_ob, &Term::UnitTy).is_err(),
+                "R15-S1-02a: dropping LinOb inside ω-bound closure must be rejected"
+            );
+
+            // (b) Double-consume / aliasing of MutBuf via Many-bound closure (or annotated LINEAR_UNIQUE at Many)
+            for ann in [unit_fn.clone(), unit_fn_lu.clone()] {
+                let dup_buf = Term::let_in(
+                    Usage::Many,
+                    ann,
+                    Term::let_in(
+                        Usage::One,
+                        uniq_ty.clone(),
+                        mk_buf.clone(),
+                        Term::lam(
+                            Usage::Many,
+                            Term::UnitTy,
+                            Term::app(Term::slot("mutate"), Term::Var(1)),
+                        ),
+                    ),
+                    Term::let_in(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::Var(0), Term::UnitVal),
+                        Term::app(Term::Var(1), Term::UnitVal),
+                    ),
+                );
+                assert!(
+                    check(&env, &dup_buf, &Term::UnitTy).is_err(),
+                    "R15-S1-02b: aliasing MutBuf via ω-bound closure must be rejected"
+                );
+            }
+
+            // (c) Partial application of curried `MutBuf -o Unit -> Unit` bound at Many must fail!
+            let curried_mut = Term::lam(
+                Usage::One,
+                uniq_ty.clone(),
+                Term::lam(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::slot("mutate"), Term::Var(1)),
+                ),
+            );
+            let partial_alias = Term::let_in(
+                Usage::Many,
+                unit_fn.clone(),
+                Term::app(curried_mut.clone(), mk_buf.clone()),
+                Term::let_in(
+                    Usage::Many,
+                    Term::UnitTy,
+                    Term::app(Term::Var(0), Term::UnitVal),
+                    Term::app(Term::Var(1), Term::UnitVal),
+                ),
+            );
+            assert!(
+                check(&env, &partial_alias, &Term::UnitTy).is_err(),
+                "R15-S1-02c: partial application capturing MutBuf must not be bound at Usage::Many"
+            );
+
+            // (d) TryAlt capturing one-shot unique closure must fail!
+            let prod_bu = Term::sigma(Usage::Many, Term::BoolTy, Term::UnitTy);
+            let bad_try = Term::let_in(
+                Usage::One,
+                unit_fn_lu,
+                Term::app(curried_mut.clone(), mk_buf.clone()),
+                Term::try_alt(
+                    Term::pair(
+                        Usage::Many,
+                        Term::BoolVal(false),
+                        Term::app(Term::Var(0), Term::UnitVal),
+                        prod_bu.clone(),
+                    ),
+                    Term::pair(
+                        Usage::Many,
+                        Term::BoolVal(true),
+                        Term::app(Term::Var(0), Term::UnitVal),
+                        prod_bu.clone(),
+                    ),
+                ),
+            );
+            assert!(
+                check(&env, &bad_try, &prod_bu).is_err(),
+                "R15-S1-02d: TryAlt capturing one-shot unique closure must be rejected"
+            );
+
+            // (e) Positive companions: invoking one-shot linear closure ONCE & saturated curried call succeed!
+            let ok_once = Term::let_in(
+                Usage::One,
+                unit_fn_lin,
+                Term::let_in(
+                    Usage::One,
+                    lin_ty,
+                    mk_ob,
+                    Term::lam(
+                        Usage::Many,
+                        Term::UnitTy,
+                        Term::app(Term::slot("discharge"), Term::Var(1)),
+                    ),
+                ),
+                Term::app(Term::Var(0), Term::UnitVal),
+            );
+            check(&env, &ok_once, &Term::UnitTy)
+                .expect("R15-S1-02e: invoking one-shot linear closure exactly once must pass");
+            let ok_sat = Term::app(Term::app(curried_mut, mk_buf), Term::UnitVal);
+            check(&env, &ok_sat, &Term::UnitTy)
+                .expect("R15-S1-02e: saturated call to curried unique function must pass");
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S1-03 (HIGH): `def_eq_struct_eta` MUST be transitive on 1-ctor
+        // structs with `Prop` / 0-field struct fields (`is_def_subsingleton`).
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            env.register_inductive(
+                "PWrap",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::Zero, eq_tt)],
+                }],
+            )
+            .unwrap();
+            let pwrap = Term::DataTy {
+                name: "PWrap".into(),
+                args: vec![],
+            };
+            env.insert_opaque(GlobalKey::slot("a"), pwrap.clone());
+            env.insert_opaque(GlobalKey::slot("c"), pwrap.clone());
+            let a = Term::slot("a");
+            let c = Term::slot("c");
+            let b = Term::Ctor {
+                data_name: "PWrap".into(),
+                ctor_idx: 0,
+                type_args: vec![],
+                fields: vec![Term::refl(Term::BoolTy, Term::BoolVal(true))],
+            };
+            assert!(def_eq_with_locals(&env, &[], &a, &b).unwrap());
+            assert!(def_eq_with_locals(&env, &[], &b, &c).unwrap());
+            assert!(
+                def_eq_with_locals(&env, &[], &a, &c).unwrap(),
+                "R15-S1-03: PWrap subsingleton equality must be transitive"
+            );
+            let t = Term::app(
+                Term::lam(
+                    Usage::Zero,
+                    Term::eq(pwrap.clone(), b.clone(), b),
+                    Term::Var(0),
+                ),
+                Term::refl(pwrap.clone(), a),
+            );
+            let expected = Term::eq(pwrap, c.clone(), c);
+            check(&env, &t, &expected).expect("R15-S1-03: pre-reduction check");
+            let t_red = whnf(&env, &t, 64).unwrap();
+            check(&env, &t_red, &expected).expect("R15-S1-03: post-reduction SR must hold");
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S1-04 (HIGH): `Prop` proof irrelevance & Lambda-Eta MUST preserve
+        // Subject Reduction under stratified `Pi` subtyping.
+        // ------------------------------------------------------------------
+        {
+            let env = Env::new();
+            let eq_tt = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            let t1_p = Term::pi(
+                Usage::Zero,
+                Term::val_sort(0, ResourceMode::LINEAR),
+                eq_tt.clone(),
+            );
+            let t2_p = Term::pi(Usage::Zero, Term::type_u(0), eq_tt);
+            let p1 = Term::lam(
+                Usage::Zero,
+                Term::val_sort(0, ResourceMode::LINEAR),
+                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            );
+            let p2 = Term::lam(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::refl(Term::BoolTy, Term::BoolVal(true)),
+            );
+            let _ = t1_p;
+            let prop_sr = Term::let_in(
+                Usage::Zero,
+                t2_p.clone(),
+                p1.clone(),
+                Term::app(
+                    Term::lam(
+                        Usage::Zero,
+                        Term::eq(t2_p.clone(), Term::Var(0), p2.clone()),
+                        Term::Var(0),
+                    ),
+                    Term::refl(t2_p.clone(), Term::Var(0)),
+                ),
+            );
+            let prop_exp = Term::eq(t2_p, p1, p2);
+            check(&env, &prop_sr, &prop_exp).expect("R15-S1-04a: pre-zeta Prop check");
+            let prop_red = whnf(&env, &prop_sr, 64).unwrap();
+            check(&env, &prop_red, &prop_exp)
+                .expect("R15-S1-04a: post-zeta Prop proof irrelevance SR must hold");
+
+            // Lambda-eta SR under contravariant Pi subtyping
+            let t2_f = Term::pi(Usage::Zero, Term::type_u(0), Term::u64_ty());
+            let f1 = Term::lam(
+                Usage::Zero,
+                Term::val_sort(0, ResourceMode::LINEAR),
+                Term::u64_val(7),
+            );
+            let eta_x = Term::lam(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::app(Term::Var(1), Term::Var(0)),
+            );
+            let eta_f1 = Term::lam(
+                Usage::Zero,
+                Term::type_u(0),
+                Term::app(f1.clone(), Term::Var(0)),
+            );
+            let eta_sr = Term::let_in(
+                Usage::Zero,
+                t2_f.clone(),
+                f1.clone(),
+                Term::app(
+                    Term::lam(
+                        Usage::Zero,
+                        Term::eq(t2_f.clone(), Term::Var(0), eta_x),
+                        Term::Var(0),
+                    ),
+                    Term::refl(t2_f.clone(), Term::Var(0)),
+                ),
+            );
+            let eta_exp = Term::eq(t2_f, f1, eta_f1);
+            check(&env, &eta_sr, &eta_exp).expect("R15-S1-04b: pre-zeta lambda-eta check");
+            let eta_red = whnf(&env, &eta_sr, 64).unwrap();
+            check(&env, &eta_red, &eta_exp)
+                .expect("R15-S1-04b: post-zeta lambda-eta SR under Pi subtyping must hold");
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S1-05 (MEDIUM): `Term::Rec` MUST forbid linear param capture in Prop body.
+        // ------------------------------------------------------------------
+        {
+            let mut env = Env::new();
+            env.register_inductive_with_mode(
+                "Tok",
+                vec![],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![],
+                }],
+                ResourceMode::LINEAR,
+            )
+            .unwrap();
+            let tok_ty = Term::DataTy {
+                name: "Tok".into(),
+                args: vec![],
+            };
+            let eq_true = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+            let direct_rec = Term::Rec {
+                mult: Usage::One,
+                arg_ty: tok_ty.clone().into(),
+                ret_ty: eq_true.clone().into(),
+                body: Term::Match {
+                    scrutinee: Term::Var(0).into(),
+                    ret_ty: eq_true.clone().into(),
+                    arms: vec![MatchArm {
+                        ctor_idx: 0,
+                        field_count: 0,
+                        body: Term::refl(Term::BoolTy, Term::BoolVal(true)),
+                    }],
+                }
+                .into(),
+            };
+            assert!(
+                infer_closed(&env, &direct_rec).is_err(),
+                "R15-S1-05a: direct Rec consuming linear Tok in Prop body must fail"
+            );
+            let h2_ty = Term::pi(
+                Usage::Many,
+                Term::borrow_ty(Term::UnitTy),
+                Term::pi(Usage::One, tok_ty, eq_true),
+            );
+            let h2_body = Term::lam(Usage::Many, Term::borrow_ty(Term::UnitTy), direct_rec);
+            assert!(
+                check(&env, &h2_body, &h2_ty).is_err(),
+                "R15-S1-05b: Rec inside Borrow->Prop Comp(0) lambda must fail"
+            );
+        }
+
+        // ------------------------------------------------------------------
+        // R15-S1-06 (MEDIUM): `register_inductive_group` MUST meter check_params,
+        // positivity O(P*F), and Floyd-Warshall O(G^3) loops against DoS!
+        // ------------------------------------------------------------------
+        {
+            // (a1) O(P^2) check_params DoS trips early.
+            let mut env0 = Env::new();
+            let t0 = std::time::Instant::now();
+            let res0 = env0.register_inductive(
+                "HugeParams",
+                vec![(Usage::Zero, Term::type_u(0)); 10_000],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![],
+                }],
+            );
+            assert!(
+                matches!(res0, Err(KernelError::ReductionFuelExhausted)),
+                "R15-S1-06a1: O(P^2) check_params must hit fuel cap: {res0:?}"
+            );
+            assert!(
+                t0.elapsed().as_millis() < 2_000,
+                "R15-S1-06a1 took too long: {:?}",
+                t0.elapsed()
+            );
+
+            // (a2) O(P*F) positivity pass DoS (600 params * 600 fields = 360k > 250k).
+            let mut env = Env::new();
+            let t_pf = std::time::Instant::now();
+            let res = env.register_inductive(
+                "BigPos",
+                vec![(Usage::Zero, Term::type_u(0)); 600],
+                vec![CtorDecl {
+                    name: "Mk".into(),
+                    fields: vec![(Usage::Many, Term::UnitTy); 600],
+                }],
+            );
+            assert!(
+                matches!(res, Err(KernelError::ReductionFuelExhausted)),
+                "R15-S1-06a2: O(P*F) positivity check must hit fuel cap: {res:?}"
+            );
+            assert!(
+                t_pf.elapsed().as_millis() < 2_000,
+                "R15-S1-06a2 took too long: {:?}",
+                t_pf.elapsed()
+            );
+
+            let mut env2 = Env::new();
+            let t1 = std::time::Instant::now();
+            let g_len = 490usize;
+            let group: Vec<_> = (0..g_len)
+                .map(|i| {
+                    let next = format!("M{}", (i + 1) % g_len);
+                    (
+                        format!("M{i}"),
+                        vec![],
+                        vec![CtorDecl {
+                            name: "Next".into(),
+                            fields: vec![(
+                                Usage::Many,
+                                Term::DataTy {
+                                    name: next,
+                                    args: vec![],
+                                },
+                            )],
+                        }],
+                        ResourceMode::UNRESTRICTED,
+                    )
+                })
+                .collect();
+            let res2 = env2.register_inductive_group(group);
+            assert!(
+                matches!(res2, Err((_, KernelError::ReductionFuelExhausted))),
+                "R15-S1-06b: O(G^3) Floyd-Warshall mutual group must hit fuel cap: {res2:?}"
+            );
+            assert!(
+                t1.elapsed().as_millis() < 2_000,
+                "R15-S1-06b took too long: {:?}",
+                t1.elapsed()
+            );
+        }
     }
 }

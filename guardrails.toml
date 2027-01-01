@@ -63,8 +63,11 @@ max_doubling_ratio = 2.6
 #  in favor of canonical single-constructor `DataTy`/`Ctor`/`Match` with Lean-style structure eta (`4,391` actual),
 #  then to 4560 in Horizontal Audit H1/H3 for compile-time tag bijection (`WrapArithOp`, `PrimOpTag`,
 #  `IntKind`/`Usage` single-source macros), zero-wildcard exhaustiveness across `term.rs`/`prim.rs`/`usage.rs`,
-#  and `BUG-K1` (`4,545` actual; `check.rs` = `2,743`, +16 LOC).)
-kernel_max_loc = 4560
+#  and `BUG-K1` (`4,545` actual; `check.rs` = `2,743`, +16 LOC), then to 4910 in Wave R15-A for
+#  `Sort::Comp(u, ResourceMode)` / `Term::Pi { fn_mode }` closure-capture discipline, `is_def_subsingleton`,
+#  type-directed `def_eq_at`/`def_eq_pi_eta`, `Rec` prop-capture check, and `Result`-metered
+#  `PosCheck`/`mentions_target` (`R15-S1-01..06`; `4,894` actual; `check.rs` = `3,048`).)
+kernel_max_loc = 4910
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

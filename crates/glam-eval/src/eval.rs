@@ -131,7 +131,7 @@ fn project_small_closed_ty_hint(ty: &Term) -> Option<Arc<Term>> {
                             | Term::IntTy(_)
                             | Term::StrTy
                             | Term::BytesTy
-                            | Term::Sort(Sort::Val(_, _) | Sort::Comp(_) | Sort::Borrow(_))
+                            | Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_))
                     ) {
                         has_interesting = true;
                     }
@@ -5808,6 +5808,7 @@ impl ObjectEvaluator {
                         mult,
                         param_ty,
                         body_ty,
+                        ..
                     } => {
                         let inst_param = if pending_start < arg_idx
                             && !is_ground_non_dep_ty(param_ty)

@@ -1080,6 +1080,7 @@ fn verify_match_opacity_with_locals(
                 mult,
                 param_ty,
                 body_ty,
+                ..
             }
             | Term::Lam {
                 mult,

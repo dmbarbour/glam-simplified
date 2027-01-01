@@ -96,14 +96,14 @@ inductive HasType : Ctx → Usage → Term → Term → UsageVec → Prop where
       mode.IsMode →
       (h : i < Γ.length) →
       HasType Γ mode (.var i) (Term.shift (i + 1) Γ[i].ty) (UsageVec.single Γ.length i mode)
-  | pi {Γ mode m A B s1 s2} :
+  | pi {Γ mode fm m A B s1 s2} :
       mode.IsMode →
       HasType Γ .zero A (.sort s1) (UsageVec.zeros Γ.length) →
       BindingMultOk m s1 →
       HasType (⟨m, A⟩ :: Γ) .zero B (.sort s2) (UsageVec.zeros (Γ.length + 1)) →
       s2.isBorrow = false →
-      HasType Γ mode (.pi m A B) (.sort (GlamSort.piSort s1 s2)) (UsageVec.zeros Γ.length)
-  | lam {Γ mode m A b B s1 s2 u_x u_b} :
+      HasType Γ mode (.pi fm m A B) (.sort (GlamSort.piSort fm s1 s2)) (UsageVec.zeros Γ.length)
+  | lam {Γ mode fm m A b B s1 s2 u_x u_b} {sorts : Nat → GlamSort} :
       mode.IsMode →
       HasType Γ .zero A (.sort s1) (UsageVec.zeros Γ.length) →
       BindingMultOk m s1 →
@@ -111,10 +111,16 @@ inductive HasType : Ctx → Usage → Term → Term → UsageVec → Prop where
       Usage.allows (mode * m) u_x = true →
       HasType (⟨mode * m, A⟩ :: Γ) .zero B (.sort s2) (UsageVec.zeros (Γ.length + 1)) →
       s2.isBorrow = false →
-      HasType Γ mode (.lam m A b) (.pi m A B) u_b
-  | app {Γ mode f a m A B s1 u_f u_a} :
+      (∀ (i : Nat) (h : i < Γ.length), UsageVec.getU u_b i ≠ .zero →
+        HasType Γ .zero (Term.shift (i + 1) Γ[i].ty) (.sort (sorts i)) (UsageVec.zeros Γ.length)) →
+      (∀ (i : Nat) (h : i < Γ.length), UsageVec.getU u_b i ≠ .zero →
+        (sorts i).isProp = false →
+        (Γ[i].mult = .one ∨ (sorts i).mode.isSubstructural = true) →
+        ResourceMode.lin.sub fm = true ∧ (sorts i).mode.sub fm = true) →
+      HasType Γ mode (.lam m A b) (.pi fm m A B) u_b
+  | app {Γ mode f a fm m A B s1 u_f u_a} :
       mode.IsMode →
-      HasType Γ mode f (.pi m A B) u_f →
+      HasType Γ mode f (.pi fm m A B) u_f →
       HasType Γ .zero A (.sort s1) (UsageVec.zeros Γ.length) →
       BindingMultOk m s1 →
       HasType Γ (argMode mode m) a A u_a →
@@ -225,7 +231,7 @@ inductive HasType : Ctx → Usage → Term → Term → UsageVec → Prop where
         (sorts i).mode.isUnique = false ∧ (Γ[i].mult = .one → (sorts i).isComp = false)) →
       (mode = .one →
         HasType Γ .zero (Term.subst0 (.boolVal false) sndTy) (.sort sFail) (UsageVec.zeros Γ.length)) →
-      (mode = .one → sFail.isProp = true ∨ sFail.mode.isSubstructural = false) →
+      (mode = .one → sFail.isFirstOrder = true ∧ (sFail.isProp = true ∨ sFail.mode.isSubstructural = false)) →
       HasType Γ mode (.tryAlt primary fallback) (.sigma .many .boolTy sndTy) u_br
   | eqTy {Γ mode T l r s} :
       mode.IsMode →
@@ -262,7 +268,7 @@ theorem isMode {Γ mode e T u} (h : HasType Γ mode e T u) : mode.IsMode := by
   induction h with
   | sub _ _ _ ih => exact ih
   | sort hm | unitTy hm | unitVal hm | boolTy hm | boolVal hm | var hm _
-  | pi hm _ _ _ _ | lam hm _ _ _ _ _ _ | app hm _ _ _ _ | letE hm _ _ _ _ _
+  | pi hm _ _ _ _ | lam hm _ _ _ _ _ _ _ _ | app hm _ _ _ _ | letE hm _ _ _ _ _
   | sigma hm _ _ _ _ _ _ | pair hm _ _ _ _ _ _ _ _ _ _ | letPair hm _ _ _ _ _ _ _ _ _ _
   | ifE hm _ _ _ _ | lazyTy hm _ _ | lazyVal hm _ _ _ _ _ _ | force hm _ | borrowTy hm _
   | borrow hm _ _ _ _ _ _ _ _ _ | tryAlt hm _ _ _ _ _ _ _ | eqTy hm _ _ _ _ | refl hm _ _ _ =>
@@ -275,7 +281,7 @@ theorem usage_len {Γ mode e T u} (h : HasType Γ mode e T u) : u.length = Γ.le
   | eqTy _ _ _ _ _ | refl _ _ _ _ =>
     exact UsageVec.length_zeros _
   | var _ _ => exact UsageVec.length_single _ _ _
-  | lam _ _ _ _ _ _ _ _ ihb _ => exact Nat.succ.inj ihb
+  | lam _ _ _ _ _ _ _ _ _ _ ihb _ _ => exact Nat.succ.inj ihb
   | app _ _ _ _ _ ihf _ iha =>
     rw [UsageVec.length_add (by rw [ihf, UsageVec.length_scale, iha]), ihf]
   | letE _ _ _ _ _ _ _ ihv ihb =>
@@ -315,7 +321,7 @@ theorem zero_mode_zeros {Γ e T u} (h : HasType Γ .zero e T u) :
   | pi _ _ _ _ _ | sigma _ _ _ _ _ _ _ | lazyTy _ _ _ | borrowTy _ _
   | eqTy _ _ _ _ _ | refl _ _ _ _ => rfl
   | var _ _ => subst hm; exact UsageVec.single_zero_mode _ _
-  | lam _ _ _ _ _ _ _ _ ihb _ =>
+  | lam _ _ _ _ _ _ _ _ _ _ ihb _ _ =>
     have h0 := ihb hm
     cases h0; rfl
   | app _ _ _ _ _ ihf _ iha =>
@@ -430,12 +436,14 @@ theorem zero_change_mults {Γ1 Γ2 e T u} (h : HasType Γ1 .zero e T u)
     | pi _ _ hbm _ hnb ihA ihB =>
       intro _ Γ2 hs
       exact .pi (Or.inl rfl) (ihA rfl hs) hbm (ihB rfl (SameTypes.cons rfl hs)) hnb
-    | lam _ _ hbm _ _ _ hnb ihA ihb ihB =>
+    | lam _ _ hbm _ _ _ hnb _ _ ihA ihb ihB _ =>
       intro hm Γ2 hs
       subst hm
       have hb := ihb rfl (SameTypes.cons rfl hs)
       have hB := ihB rfl (SameTypes.cons rfl hs)
-      exact .lam (Or.inl rfl) (ihA rfl hs) hbm hb rfl hB hnb
+      exact .lam (sorts := fun _ => .type0) (Or.inl rfl) (ihA rfl hs) hbm hb rfl hB hnb
+        (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
+        (fun i _ hne => by simp [UsageVec.getU_zeros] at hne)
     | app _ _ _ hbm _ ihf ihA iha =>
       intro hm Γ2 hs
       subst hm
@@ -520,14 +528,14 @@ theorem sort_inv {Γ mode s T u} (h : HasType Γ mode (.sort s) T u) :
   | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | tryAlt | eqTy | refl =>
     cases he
 
-theorem pi_inv {Γ mode m A B T u} (h : HasType Γ mode (.pi m A B) T u) :
+theorem pi_inv {Γ mode fm m A B T u} (h : HasType Γ mode (.pi fm m A B) T u) :
     ∃ s1 s2,
       HasType Γ .zero A (.sort s1) (UsageVec.zeros Γ.length) ∧
       BindingMultOk m s1 ∧
       HasType (⟨m, A⟩ :: Γ) .zero B (.sort s2) (UsageVec.zeros (Γ.length + 1)) ∧
       s2.isBorrow = false ∧
-      SubTy (.sort (GlamSort.piSort s1 s2)) T := by
-  generalize he : Term.pi m A B = e at h
+      SubTy (.sort (GlamSort.piSort fm s1 s2)) T := by
+  generalize he : Term.pi fm m A B = e at h
   induction h with
   | pi _ hA hbm hB hnb =>
     cases he
@@ -540,22 +548,22 @@ theorem pi_inv {Γ mode m A B T u} (h : HasType Γ mode (.pi m A B) T u) :
     cases he
 
 theorem lam_inv {Γ mode m A b T u} (h : HasType Γ mode (.lam m A b) T u) :
-    ∃ s1 s2 B u_x,
+    ∃ fm s1 s2 B u_x,
       HasType Γ .zero A (.sort s1) (UsageVec.zeros Γ.length) ∧
       BindingMultOk m s1 ∧
       HasType (⟨mode * m, A⟩ :: Γ) mode b B (u_x :: u) ∧
       Usage.allows (mode * m) u_x = true ∧
       HasType (⟨mode * m, A⟩ :: Γ) .zero B (.sort s2) (UsageVec.zeros (Γ.length + 1)) ∧
       s2.isBorrow = false ∧
-      SubTy (.pi m A B) T := by
+      SubTy (.pi fm m A B) T := by
   generalize he : Term.lam m A b = e at h
   induction h with
-  | lam _ hA hbm hb hall hB hnb =>
+  | lam _ hA hbm hb hall hB hnb _ _ =>
     cases he
-    exact ⟨_, _, _, _, hA, hbm, hb, hall, hB, hnb, SubTy.refl _⟩
+    exact ⟨_, _, _, _, _, hA, hbm, hb, hall, hB, hnb, SubTy.refl _⟩
   | sub _ hsub _ ih =>
-    rcases ih he with ⟨s1, s2, B, u_x, hA, hbm, hb, hall, hB, hnb, hs⟩
-    exact ⟨s1, s2, B, u_x, hA, hbm, hb, hall, hB, hnb, SubTy.trans hs hsub⟩
+    rcases ih he with ⟨fm, s1, s2, B, u_x, hA, hbm, hb, hall, hB, hnb, hs⟩
+    exact ⟨fm, s1, s2, B, u_x, hA, hbm, hb, hall, hB, hnb, SubTy.trans hs hsub⟩
   | sort | unitTy | unitVal | boolTy | boolVal | var | pi | app | letE | sigma | pair
   | letPair | ifE | lazyTy | lazyVal | force | borrowTy | borrow | tryAlt | eqTy | refl =>
     cases he

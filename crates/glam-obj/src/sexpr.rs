@@ -918,8 +918,36 @@ impl ElabCtx {
     fn elab_kw_binders(&mut self, kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
         match kw {
             "pi" => {
-                expect_len(":pi", items, 3)?;
-                let binders = self.push_binder_telescope(&items[1])?;
+                if items.len() < 3 {
+                    return Err(SexprError::elab(
+                        "`:pi` syntax: `(:pi [:linear] [:unique] (binders) body)`",
+                    ));
+                }
+                let mut outer_fn_mode = ResourceMode::UNRESTRICTED;
+                let mut idx = 1usize;
+                while idx + 2 < items.len() {
+                    let a = expect_atom(&items[idx], ":pi mode modifier")?;
+                    match a {
+                        ":linear" if !outer_fn_mode.is_linear() => {
+                            outer_fn_mode = outer_fn_mode.join(ResourceMode::LINEAR);
+                        }
+                        ":unique" if !outer_fn_mode.is_unique() => {
+                            outer_fn_mode = outer_fn_mode.join(ResourceMode::UNIQUE);
+                        }
+                        _ => {
+                            return Err(SexprError::elab(format!(
+                                "invalid or duplicate `:pi` modifier '{a}' (expected `:linear` / `:unique`)"
+                            )));
+                        }
+                    }
+                    idx += 1;
+                }
+                if items.len() - idx != 2 {
+                    return Err(SexprError::elab(
+                        "`:pi` syntax: `(:pi [:linear] [:unique] (binders) body)`",
+                    ));
+                }
+                let binders = self.push_binder_telescope(&items[idx])?;
                 let added = binders.len();
                 if let Err(e) = self.check_flat_chain(":pi", added) {
                     for _ in 0..added {
@@ -929,7 +957,7 @@ impl ElabCtx {
                 }
                 let extra = added.saturating_sub(1);
                 self.ast_depth += extra;
-                let body_res = self.elab_term(&items[2]);
+                let body_res = self.elab_term(&items[idx + 1]);
                 self.ast_depth -= extra;
                 let mut body_ty = match body_res {
                     Ok(b) => b,
@@ -940,10 +968,26 @@ impl ElabCtx {
                         return Err(e);
                     }
                 };
-                for bspec in binders.into_iter().rev() {
+                // Multi-binder curried `(:pi ((!c : Cursor) ($x : U64)) R)` marks inner `Pi`s
+                // after any `Usage::One` binder as one-shot `LINEAR_UNIQUE` (`R15-S1-02`).
+                let mut modes = Vec::with_capacity(binders.len());
+                let mut seen_one = false;
+                for b in &binders {
+                    modes.push(if seen_one {
+                        outer_fn_mode.join(ResourceMode::LINEAR_UNIQUE)
+                    } else {
+                        outer_fn_mode
+                    });
+                    if matches!(b, BinderSpec::Typed(Usage::One, _)) {
+                        seen_one = true;
+                    }
+                }
+                for (bspec, fn_mode) in binders.into_iter().zip(modes).rev() {
                     self.pop_local();
                     body_ty = match bspec {
-                        BinderSpec::Typed(mult, param_ty) => ObjTerm::pi(mult, param_ty, body_ty),
+                        BinderSpec::Typed(mult, param_ty) => {
+                            ObjTerm::pi_mode(mult, fn_mode, param_ty, body_ty)
+                        }
                         BinderSpec::Using(trait_ref) => ObjTerm::UsingPi {
                             trait_ref,
                             body_ty: Box::new(body_ty),
@@ -961,8 +1005,8 @@ impl ElabCtx {
                 let extra = added.saturating_sub(1);
                 self.ast_depth += extra;
                 let res = (|| {
-                    let mut acc = self.elab_term(items.last().unwrap())?;
-                    for param in items[1..items.len() - 1].iter().rev() {
+                    let mut params = Vec::with_capacity(added);
+                    for param in &items[1..items.len() - 1] {
                         let (mult, pty) = match param {
                             Sexpr::List(pair) if pair.len() == 2 => {
                                 if let Ok(m) = parse_usage_marker(&pair[0]) {
@@ -973,7 +1017,23 @@ impl ElabCtx {
                             }
                             _ => (Usage::Many, self.elab_term(param)?),
                         };
-                        acc = ObjTerm::arrow(mult, pty, acc);
+                        params.push((mult, pty));
+                    }
+                    let mut seen_one = false;
+                    let mut modes = Vec::with_capacity(params.len());
+                    for (m, _) in &params {
+                        modes.push(if seen_one {
+                            ResourceMode::LINEAR_UNIQUE
+                        } else {
+                            ResourceMode::UNRESTRICTED
+                        });
+                        if *m == Usage::One {
+                            seen_one = true;
+                        }
+                    }
+                    let mut acc = self.elab_term(items.last().unwrap())?;
+                    for ((mult, pty), fn_mode) in params.into_iter().zip(modes).rev() {
+                        acc = ObjTerm::arrow_mode(mult, fn_mode, pty, acc);
                     }
                     Ok(acc)
                 })();
@@ -3129,11 +3189,28 @@ fn elab_sort_kw(kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
             Ok(ObjTerm::val_sort(u, mode))
         }
         "Comp" => {
-            expect_len(":Comp", items, 2)?;
+            if items.len() < 2 {
+                return Err(SexprError::elab(
+                    "`:Comp` syntax: `(:Comp u [:linear] [:unique])`",
+                ));
+            }
             let raw = parse_u64_expr(&items[1])?;
             let u = u32::try_from(raw)
                 .map_err(|_| SexprError::elab(format!("universe level {raw} exceeds u32::MAX")))?;
-            Ok(ObjTerm::comp_sort(u))
+            let mut mode = ResourceMode::UNRESTRICTED;
+            for m_item in &items[2..] {
+                let a = expect_atom(m_item, ":Comp mode modifier")?;
+                match a {
+                    ":linear" if !mode.is_linear() => mode = mode.join(ResourceMode::LINEAR),
+                    ":unique" if !mode.is_unique() => mode = mode.join(ResourceMode::UNIQUE),
+                    _ => {
+                        return Err(SexprError::elab(format!(
+                            "invalid or duplicate `:Comp` modifier '{a}' (expected `:linear` / `:unique`)"
+                        )));
+                    }
+                }
+            }
+            Ok(ObjTerm::comp_sort_mode(u, mode))
         }
         "Borrow" => {
             expect_len(":Borrow", items, 2)?;
@@ -3160,7 +3237,16 @@ fn fmt_sort(s: Sort, out: &mut String) {
             }
             out.push(')');
         }
-        Sort::Comp(u) => out.push_str(&format!("(:Comp {u})")),
+        Sort::Comp(u, m) => {
+            out.push_str(&format!("(:Comp {u}"));
+            if m.is_linear() {
+                out.push_str(" :linear");
+            }
+            if m.is_unique() {
+                out.push_str(" :unique");
+            }
+            out.push(')');
+        }
         Sort::Borrow(u) => out.push_str(&format!("(:Borrow {u})")),
     }
 }
@@ -3249,11 +3335,13 @@ fn fmt_term(
         },
         Term::Pi {
             mult,
+            fn_mode,
             param_ty,
             body_ty,
         } => fmt_binder(
             "pi",
             *mult,
+            *fn_mode,
             param_ty,
             body_ty,
             locals,
@@ -3270,6 +3358,7 @@ fn fmt_term(
         } => fmt_binder(
             "lam",
             *mult,
+            ResourceMode::UNRESTRICTED,
             param_ty,
             body,
             locals,
@@ -3304,6 +3393,7 @@ fn fmt_term(
         } => fmt_binder(
             "sigma",
             *fst_mult,
+            ResourceMode::UNRESTRICTED,
             fst_ty,
             snd_ty,
             locals,
@@ -3641,6 +3731,7 @@ fn fmt_term(
 fn fmt_binder(
     kw: &str,
     mult: Usage,
+    fn_mode: ResourceMode,
     param_ty: &Term,
     body: &Term,
     locals: &mut Vec<(String, Option<Term>)>,
@@ -3654,6 +3745,7 @@ fn fmt_binder(
     // so wide >=65-binder spines stay `O(1)` S-expr depth and round-trip cleanly within `MAX_ELAB_DEPTH = 64` (`R9-S2-08`).
     let mut binders: Vec<(Usage, &Term)> = vec![(mult, param_ty)];
     let mut tail = body;
+    let mut seen_one = mult == Usage::One;
     while binders.len() < 64 {
         match (kw, tail) {
             (
@@ -3671,20 +3763,42 @@ fn fmt_binder(
                 "pi",
                 Term::Pi {
                     mult: m,
+                    fn_mode: fm,
                     param_ty: pt,
                     body_ty: b,
                 },
-            ) => {
+            ) if *fm
+                == if seen_one {
+                    fn_mode.join(ResourceMode::LINEAR_UNIQUE)
+                } else {
+                    fn_mode
+                } =>
+            {
                 binders.push((*m, pt));
+                if *m == Usage::One {
+                    seen_one = true;
+                }
                 tail = b;
             }
             _ => break,
         }
     }
     let saved_len = locals.len();
+    let mode_prefix = if kw == "pi" && fn_mode.is_substructural() {
+        let mut s = String::new();
+        if fn_mode.is_linear() {
+            s.push_str(" :linear");
+        }
+        if fn_mode.is_unique() {
+            s.push_str(" :unique");
+        }
+        s
+    } else {
+        String::new()
+    };
     if binders.len() == 1 {
         let name = format!("{}x{}", sigil_for_usage(mult), locals.len());
-        out.push_str(&format!("(:{kw} ({name} : "));
+        out.push_str(&format!("(:{kw}{mode_prefix} ({name} : "));
         fmt_term(
             param_ty,
             locals,
@@ -3697,7 +3811,7 @@ fn fmt_binder(
         out.push_str(") ");
         locals.push((name, Some(param_ty.clone())));
     } else {
-        out.push_str(&format!("(:{kw} ("));
+        out.push_str(&format!("(:{kw}{mode_prefix} ("));
         for (i, (m, pt)) in binders.iter().enumerate() {
             if i > 0 {
                 out.push(' ');

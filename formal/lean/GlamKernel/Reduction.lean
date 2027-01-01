@@ -38,8 +38,8 @@ inductive Step : Term → Term → Prop where
   | tryAltFalse (m : Usage) (s T fb : Term) :
       Step (.tryAlt (.pair m (.boolVal false) s T) fb) fb
   -- Congruence rules
-  | piParam {m A A' B} : Step A A' → Step (.pi m A B) (.pi m A' B)
-  | piBody {m A B B'} : Step B B' → Step (.pi m A B) (.pi m A B')
+  | piParam {fm m A A' B} : Step A A' → Step (.pi fm m A B) (.pi fm m A' B)
+  | piBody {fm m A B B'} : Step B B' → Step (.pi fm m A B) (.pi fm m A B')
   | lamParam {m A A' b} : Step A A' → Step (.lam m A b) (.lam m A' b)
   | lamBody {m A b b'} : Step b b' → Step (.lam m A b) (.lam m A b')
   | appFun {f f' a} : Step f f' → Step (.app f a) (.app f' a)
@@ -92,13 +92,13 @@ theorem head {a b c : Term} (h1 : Step a b) (h2 : Steps b c) : Steps a c :=
 
 -- Congruence combinators for `Steps`
 
-theorem pi {m A A' B B'} (hA : Steps A A') (hB : Steps B B') :
-    Steps (.pi m A B) (.pi m A' B') := by
-  have h1 : Steps (.pi m A B) (.pi m A' B) := by
+theorem pi {fm m A A' B B'} (hA : Steps A A') (hB : Steps B B') :
+    Steps (.pi fm m A B) (.pi fm m A' B') := by
+  have h1 : Steps (.pi fm m A B) (.pi fm m A' B) := by
     induction hA with
     | refl => exact .refl _
     | tail _ hs ih => exact .tail ih (.piParam hs)
-  have h2 : Steps (.pi m A' B) (.pi m A' B') := by
+  have h2 : Steps (.pi fm m A' B) (.pi fm m A' B') := by
     induction hB with
     | refl => exact .refl _
     | tail _ hs ih => exact .tail ih (.piBody hs)
@@ -232,7 +232,7 @@ inductive ParStep : Term → Term → Prop where
   | unitVal : ParStep .unitVal .unitVal
   | boolTy : ParStep .boolTy .boolTy
   | boolVal (b) : ParStep (.boolVal b) (.boolVal b)
-  | pi {m A A' B B'} : ParStep A A' → ParStep B B' → ParStep (.pi m A B) (.pi m A' B')
+  | pi {fm m A A' B B'} : ParStep A A' → ParStep B B' → ParStep (.pi fm m A B) (.pi fm m A' B')
   | lam {m A A' b b'} : ParStep A A' → ParStep b b' → ParStep (.lam m A b) (.lam m A' b')
   | app {f f' a a'} : ParStep f f' → ParStep a a' → ParStep (.app f a) (.app f' a')
   | letE {m A A' v v' b b'} :
@@ -279,7 +279,7 @@ theorem refl : ∀ t, ParStep t t
   | .unitVal => .unitVal
   | .boolTy => .boolTy
   | .boolVal b => .boolVal b
-  | .pi _ A B => .pi (refl A) (refl B)
+  | .pi _ _ A B => .pi (refl A) (refl B)
   | .lam _ A b => .lam (refl A) (refl b)
   | .app f a => .app (refl f) (refl a)
   | .letE _ A v b => .letE (refl A) (refl v) (refl b)
@@ -484,7 +484,7 @@ def dev : Term → Term
   | .unitVal => .unitVal
   | .boolTy => .boolTy
   | .boolVal b => .boolVal b
-  | .pi m A B => .pi m (dev A) (dev B)
+  | .pi fm m A B => .pi fm m (dev A) (dev B)
   | .lam m A b => .lam m (dev A) (dev b)
   | .app (.lam _ _ b) v => subst0 (dev v) (dev b)
   | .app f a => .app (dev f) (dev a)
@@ -660,7 +660,7 @@ theorem Steps.subst_args : ∀ (t : Term) {σ σ' : Nat → Term},
   | .sort _, _, _, _ | .unitTy, _, _, _ | .unitVal, _, _, _
   | .boolTy, _, _, _ | .boolVal _, _, _, _ => .refl _
   | .var i, _, _, hσ => hσ i
-  | .pi _ A B, _, _, hσ =>
+  | .pi _ _ A B, _, _, hσ =>
     Steps.pi (Steps.subst_args A hσ)
       (Steps.subst_args B (fun i => by
         cases i with | zero => exact .refl _ | succ j => exact Steps.ren Nat.succ (hσ j)))
@@ -742,8 +742,8 @@ theorem steps_boolVal_inv {b : Bool} {w : Term} (h : Steps (.boolVal b) w) : w =
   | refl => rfl
   | tail _ hs ih => subst ih; cases hs
 
-theorem steps_pi_inv {m : Usage} {A B w : Term} (h : Steps (.pi m A B) w) :
-    ∃ A' B', w = .pi m A' B' ∧ Steps A A' ∧ Steps B B' := by
+theorem steps_pi_inv {fm : ResourceMode} {m : Usage} {A B w : Term} (h : Steps (.pi fm m A B) w) :
+    ∃ A' B', w = .pi fm m A' B' ∧ Steps A A' ∧ Steps B B' := by
   induction h with
   | refl => exact ⟨A, B, rfl, .refl A, .refl B⟩
   | tail _ hs ih =>
@@ -834,12 +834,12 @@ theorem subst {a b : Term} {σ σ' : Nat → Term}
     induction t with
     | sort _ | unitTy | unitVal | boolTy | boolVal _ => intro _ _ _; exact refl _
     | var i => intro _ _ hτ; exact hτ i
-    | pi _ A B ihA ihB =>
+    | pi _ _ A B ihA ihB =>
       intro τ τ' hτ
       rcases ihA τ τ' hτ with ⟨cA, hA1, hA2⟩
       rcases ihB (liftSubst τ) (liftSubst τ') (fun i => by
         cases i with | zero => exact refl _ | succ j => exact ren Nat.succ (hτ j)) with ⟨cB, hB1, hB2⟩
-      exact ⟨.pi _ cA cB, Steps.pi hA1 hB1, Steps.pi hA2 hB2⟩
+      exact ⟨.pi _ _ cA cB, Steps.pi hA1 hB1, Steps.pi hA2 hB2⟩
     | lam _ A b ihA ihb =>
       intro τ τ' hτ
       rcases ihA τ τ' hτ with ⟨cA, hA1, hA2⟩
@@ -942,10 +942,11 @@ theorem subst2 {a a' b b' body body' : Term}
     | zero => exact hb
     | succ j => cases j with | zero => exact ha | succ k => exact refl (.var k))
 
-theorem pi {m A A' B B'} (hA : Conv A A') (hB : Conv B B') : Conv (.pi m A B) (.pi m A' B') := by
+theorem pi {fm m A A' B B'} (hA : Conv A A') (hB : Conv B B') :
+    Conv (.pi fm m A B) (.pi fm m A' B') := by
   rcases hA with ⟨cA, hA1, hA2⟩
   rcases hB with ⟨cB, hB1, hB2⟩
-  exact ⟨.pi m cA cB, Steps.pi hA1 hB1, Steps.pi hA2 hB2⟩
+  exact ⟨.pi fm m cA cB, Steps.pi hA1 hB1, Steps.pi hA2 hB2⟩
 
 theorem sigma {m A A' B B'} (hA : Conv A A') (hB : Conv B B') :
     Conv (.sigma m A B) (.sigma m A' B') := by
@@ -975,14 +976,15 @@ theorem boolVal_inj {b1 b2 : Bool} (h : Conv (.boolVal b1) (.boolVal b2)) : b1 =
   rw [e1] at e2
   exact Term.boolVal.inj e2
 
-theorem pi_inj {m1 m2 A1 A2 B1 B2} (h : Conv (.pi m1 A1 B1) (.pi m2 A2 B2)) :
-    m1 = m2 ∧ Conv A1 A2 ∧ Conv B1 B2 := by
+theorem pi_inj {fm1 fm2 m1 m2 A1 A2 B1 B2}
+    (h : Conv (.pi fm1 m1 A1 B1) (.pi fm2 m2 A2 B2)) :
+    fm1 = fm2 ∧ m1 = m2 ∧ Conv A1 A2 ∧ Conv B1 B2 := by
   rcases h with ⟨w, h1, h2⟩
   rcases steps_pi_inv h1 with ⟨A1', B1', rfl, hA1, hB1⟩
   rcases steps_pi_inv h2 with ⟨A2', B2', heq, hA2, hB2⟩
-  injection heq with hm hA hB
-  subst hm; subst hA; subst hB
-  exact ⟨rfl, ⟨A1', hA1, hA2⟩, ⟨B1', hB1, hB2⟩⟩
+  injection heq with hfm hm hA hB
+  subst hfm; subst hm; subst hA; subst hB
+  exact ⟨rfl, rfl, ⟨A1', hA1, hA2⟩, ⟨B1', hB1, hB2⟩⟩
 
 theorem sigma_inj {m1 m2 A1 A2 B1 B2} (h : Conv (.sigma m1 A1 B1) (.sigma m2 A2 B2)) :
     m1 = m2 ∧ Conv A1 A2 ∧ Conv B1 B2 := by
@@ -1016,7 +1018,7 @@ theorem eqTy_inj {T1 T2 l1 l2 r1 r2} (h : Conv (.eqTy T1 l1 r1) (.eqTy T2 l2 r2)
   subst hT; subst hl; subst hr
   exact ⟨⟨T1', hT1, hT2⟩, ⟨l1', hl1, hl2⟩, ⟨r1', hr1, hr2⟩⟩
 
-theorem sort_ne_pi {s m A B} : ¬ Conv (.sort s) (.pi m A B) := by
+theorem sort_ne_pi {s fm m A B} : ¬ Conv (.sort s) (.pi fm m A B) := by
   rintro ⟨w, h1, h2⟩
   have e1 := steps_sort_inv h1
   rcases steps_pi_inv h2 with ⟨_, _, e2, _, _⟩
@@ -1026,13 +1028,14 @@ end Conv
 
 /-- Depth-indexed syntax-directed stratified subtyping `SubTyN n a b`
     matching `sub_ty_inner` in `check.rs`. Depth indexing yields a 100% elementary
-    transitivity proof with contravariant `Pi` domains. -/
+    transitivity proof with contravariant `Pi` domains and covariant `Pi` closure modes. -/
 inductive SubTyN : Nat → Term → Term → Prop where
   | conv {a b : Term} : Conv a b → SubTyN 0 a b
   | sort {a b : Term} {s1 s2 : GlamSort} :
       Steps a (.sort s1) → Steps b (.sort s2) → s1.sub s2 = true → SubTyN 0 a b
-  | pi {n1 n2 : Nat} {a b : Term} {m : Usage} {A1 A2 B1 B2 : Term} :
-      Steps a (.pi m A1 B1) → Steps b (.pi m A2 B2) →
+  | pi {n1 n2 : Nat} {a b : Term} {fm1 fm2 : ResourceMode} {m : Usage} {A1 A2 B1 B2 : Term} :
+      Steps a (.pi fm1 m A1 B1) → Steps b (.pi fm2 m A2 B2) →
+      fm1.sub fm2 = true →
       SubTyN n1 A2 A1 → SubTyN n2 B1 B2 →
       SubTyN (Nat.max n1 n2 + 1) a b
 
@@ -1061,20 +1064,20 @@ theorem conv_both {n : Nat} {a b : Term} (h : SubTyN n a b) :
       have he := steps_sort_inv hse
       subst he
       exact .sort ha (Steps.trans hb'w hwe) hs
-  | pi ha hb _ _ ihA ihB =>
+  | pi ha hb hfm _ _ ihA ihB =>
     refine ⟨?_, ?_⟩
     · intro a' hc
       rcases hc with ⟨w, ha'w, haw⟩
       rcases steps_confluent haw ha with ⟨e, hwe, hpe⟩
       rcases steps_pi_inv hpe with ⟨A1', B1', rfl, hA1, hB1⟩
-      exact .pi (Steps.trans ha'w hwe) hb
+      exact .pi (Steps.trans ha'w hwe) hb hfm
         (ihA.2 (Conv.of_steps hA1))
         (ihB.1 (Conv.symm (Conv.of_steps hB1)))
     · intro b' hc
       rcases hc with ⟨w, hbw, hb'w⟩
       rcases steps_confluent hbw hb with ⟨e, hwe, hpe⟩
       rcases steps_pi_inv hpe with ⟨A2', B2', rfl, hA2, hB2⟩
-      exact .pi ha (Steps.trans hb'w hwe)
+      exact .pi ha (Steps.trans hb'w hwe) hfm
         (ihA.1 (Conv.symm (Conv.of_steps hA2)))
         (ihB.2 (Conv.of_steps hB2))
 
@@ -1102,25 +1105,25 @@ theorem trans_aux : ∀ k, ∀ {n1 n2 : Nat} {a b c : Term},
         have hs := Term.sort.inj e2
         subst hs
         exact ⟨0, .sort ha hc (GlamSort.sub_trans hs1 hs2)⟩
-      | pi hb2 _ _ _ =>
+      | pi hb2 _ _ _ _ =>
         rcases steps_confluent hb1 hb2 with ⟨e, he1, he2⟩
         have e1 := steps_sort_inv he1
         rcases steps_pi_inv he2 with ⟨_, _, e2, _, _⟩
         rw [e1] at e2; cases e2
-    | @pi mA1 mB1 _ _ m1 A1 A2 B1 B2 ha hb1 hA1 hB1 =>
+    | @pi mA1 mB1 _ _ fm1 fm2 m1 A1 A2 B1 B2 ha hb1 hfm1 hA1 hB1 =>
       cases h2 with
-      | conv hbc => exact ⟨_, conv_right (.pi ha hb1 hA1 hB1) hbc⟩
+      | conv hbc => exact ⟨_, conv_right (.pi ha hb1 hfm1 hA1 hB1) hbc⟩
       | sort hb2 _ _ =>
         rcases steps_confluent hb1 hb2 with ⟨e, he1, he2⟩
         rcases steps_pi_inv he1 with ⟨_, _, e1, _, _⟩
         have e2 := steps_sort_inv he2
         rw [e2] at e1; cases e1
-      | @pi mA2 mB2 _ _ m2 A2' A3 B2' B3 hb2 hc hA2 hB2 =>
+      | @pi mA2 mB2 _ _ fm2' fm3 m2 A2' A3 B2' B3 hb2 hc hfm2 hA2 hB2 =>
         rcases steps_confluent hb1 hb2 with ⟨e, he1, he2⟩
         rcases steps_pi_inv he1 with ⟨wA1, wB1, rfl, hwA1, hwB1⟩
         rcases steps_pi_inv he2 with ⟨wA2, wB2, heq, hwA2, hwB2⟩
-        injection heq with hm hAw hBw
-        subst hm; subst hAw; subst hBw
+        injection heq with hfmEq hm hAw hBw
+        subst hfmEq; subst hm; subst hAw; subst hBw
         have hConvA : Conv A2' A2 := ⟨wA1, hwA2, hwA1⟩
         have hConvB : Conv B2 B2' := ⟨wB1, hwB1, hwB2⟩
         cases k with
@@ -1134,15 +1137,15 @@ theorem trans_aux : ∀ k, ∀ {n1 n2 : Nat} {a b c : Term},
           have hkB : mB1 + mB2 ≤ k' := by omega
           rcases trans_aux k' hkA (conv_right hA2 hConvA) hA1 with ⟨rA, hrA⟩
           rcases trans_aux k' hkB (conv_right hB1 hConvB) hB2 with ⟨rB, hrB⟩
-          exact ⟨Nat.max rA rB + 1, .pi ha hc hrA hrB⟩
+          exact ⟨Nat.max rA rB + 1, .pi ha hc (ResourceMode.sub_trans hfm1 hfm2) hrA hrB⟩
 
 theorem ren {n : Nat} {a b : Term} (ρ : Nat → Nat) (h : SubTyN n a b) :
     SubTyN n (Term.ren ρ a) (Term.ren ρ b) := by
   induction h generalizing ρ with
   | conv hc => exact .conv (Conv.ren ρ hc)
   | sort ha hb hs => exact .sort (Steps.ren ρ ha) (Steps.ren ρ hb) hs
-  | pi ha hb _ _ ihA ihB =>
-    exact .pi (Steps.ren ρ ha) (Steps.ren ρ hb) (ihA ρ) (ihB (liftRen ρ))
+  | pi ha hb hfm _ _ ihA ihB =>
+    exact .pi (Steps.ren ρ ha) (Steps.ren ρ hb) hfm (ihA ρ) (ihB (liftRen ρ))
 
 theorem subst {n : Nat} {a b : Term} {σ : Nat → Term} (h : SubTyN n a b) :
     SubTyN n (Term.subst σ a) (Term.subst σ b) := by
@@ -1151,9 +1154,9 @@ theorem subst {n : Nat} {a b : Term} {σ : Nat → Term} (h : SubTyN n a b) :
   | sort ha hb hs =>
     exact .sort (Steps.subst ha (fun i => .refl (σ i)))
       (Steps.subst hb (fun i => .refl (σ i))) hs
-  | pi ha hb _ _ ihA ihB =>
+  | pi ha hb hfm _ _ ihA ihB =>
     exact .pi (Steps.subst ha (fun i => .refl (σ i)))
-      (Steps.subst hb (fun i => .refl (σ i)))
+      (Steps.subst hb (fun i => .refl (σ i))) hfm
       (ihA (σ := σ)) (ihB (σ := liftSubst σ))
 
 end SubTyN
@@ -1171,11 +1174,12 @@ theorem of_steps {a b : Term} (h : Steps a b) : SubTy a b := of_conv (Conv.of_st
 theorem sort {s1 s2 : GlamSort} (h : s1.sub s2 = true) : SubTy (.sort s1) (.sort s2) :=
   ⟨0, .sort (.refl _) (.refl _) h⟩
 
-theorem pi {m : Usage} {A1 A2 B1 B2 : Term} (hA : SubTy A2 A1) (hB : SubTy B1 B2) :
-    SubTy (.pi m A1 B1) (.pi m A2 B2) :=
+theorem pi {fm1 fm2 : ResourceMode} {m : Usage} {A1 A2 B1 B2 : Term}
+    (hfm : fm1.sub fm2 = true) (hA : SubTy A2 A1) (hB : SubTy B1 B2) :
+    SubTy (.pi fm1 m A1 B1) (.pi fm2 m A2 B2) :=
   let ⟨n1, h1⟩ := hA
   let ⟨n2, h2⟩ := hB
-  ⟨Nat.max n1 n2 + 1, .pi (.refl _) (.refl _) h1 h2⟩
+  ⟨Nat.max n1 n2 + 1, .pi (.refl _) (.refl _) hfm h1 h2⟩
 
 theorem trans {a b c : Term} (h1 : SubTy a b) (h2 : SubTy b c) : SubTy a c :=
   let ⟨n1, d1⟩ := h1
@@ -1203,25 +1207,27 @@ theorem sort_inv {s1 s2 : GlamSort} (h : SubTy (.sort s1) (.sort s2)) : s1.sub s
     have e1 := steps_sort_inv ha
     have e2 := steps_sort_inv hb
     cases e1; cases e2; exact hs
-  | pi ha _ _ _ =>
+  | pi ha _ _ _ _ =>
     have e1 := steps_sort_inv ha; cases e1
 
-theorem pi_inv {m1 m2 A1 A2 B1 B2} (h : SubTy (.pi m1 A1 B1) (.pi m2 A2 B2)) :
-    m1 = m2 ∧ SubTy A2 A1 ∧ SubTy B1 B2 := by
+theorem pi_inv {fm1 fm2 m1 m2 A1 A2 B1 B2}
+    (h : SubTy (.pi fm1 m1 A1 B1) (.pi fm2 m2 A2 B2)) :
+    fm1.sub fm2 = true ∧ m1 = m2 ∧ SubTy A2 A1 ∧ SubTy B1 B2 := by
   rcases h with ⟨_, d⟩
   cases d with
   | conv hc =>
-    rcases Conv.pi_inj hc with ⟨rfl, hA, hB⟩
-    exact ⟨rfl, of_conv (Conv.symm hA), of_conv hB⟩
+    rcases Conv.pi_inj hc with ⟨rfl, rfl, hA, hB⟩
+    exact ⟨ResourceMode.sub_refl _, rfl, of_conv (Conv.symm hA), of_conv hB⟩
   | sort ha _ _ =>
     rcases steps_pi_inv ha with ⟨_, _, e, _, _⟩; cases e
-  | pi ha hb hA hB =>
+  | pi ha hb hfm hA hB =>
     rcases steps_pi_inv ha with ⟨A1', B1', e1, hA1, hB1⟩
     rcases steps_pi_inv hb with ⟨A2', B2', e2, hA2, hB2⟩
-    injection e1 with hm1 hA1e hB1e
-    injection e2 with hm2 hA2e hB2e
-    subst hm1; subst hm2; subst hA1e; subst hB1e; subst hA2e; subst hB2e
-    refine ⟨rfl, ?_, ?_⟩
+    injection e1 with hfm1 hm1 hA1e hB1e
+    injection e2 with hfm2 hm2 hA2e hB2e
+    subst hfm1; subst hfm2; subst hm1; subst hm2
+    subst hA1e; subst hB1e; subst hA2e; subst hB2e
+    refine ⟨hfm, rfl, ?_, ?_⟩
     · exact trans (of_steps hA2) (trans ⟨_, hA⟩ (of_conv (Conv.symm (Conv.of_steps hA1))))
     · exact trans (of_steps hB1) (trans ⟨_, hB⟩ (of_conv (Conv.symm (Conv.of_steps hB2))))
 
@@ -1231,21 +1237,21 @@ theorem sigma_inv {m1 m2 A1 A2 B1 B2} (h : SubTy (.sigma m1 A1 B1) (.sigma m2 A2
   cases d with
   | conv hc => exact Conv.sigma_inj hc
   | sort ha _ _ => rcases steps_sigma_inv ha with ⟨_, _, e, _, _⟩; cases e
-  | pi ha _ _ _ => rcases steps_sigma_inv ha with ⟨_, _, e, _, _⟩; cases e
+  | pi ha _ _ _ _ => rcases steps_sigma_inv ha with ⟨_, _, e, _, _⟩; cases e
 
 theorem lazyTy_inv {A1 A2} (h : SubTy (.lazyTy A1) (.lazyTy A2)) : Conv A1 A2 := by
   rcases h with ⟨_, d⟩
   cases d with
   | conv hc => exact Conv.lazyTy_inj hc
   | sort ha _ _ => rcases steps_lazyTy_inv ha with ⟨_, e, _⟩; cases e
-  | pi ha _ _ _ => rcases steps_lazyTy_inv ha with ⟨_, e, _⟩; cases e
+  | pi ha _ _ _ _ => rcases steps_lazyTy_inv ha with ⟨_, e, _⟩; cases e
 
 theorem borrowTy_inv {A1 A2} (h : SubTy (.borrowTy A1) (.borrowTy A2)) : Conv A1 A2 := by
   rcases h with ⟨_, d⟩
   cases d with
   | conv hc => exact Conv.borrowTy_inj hc
   | sort ha _ _ => rcases steps_borrowTy_inv ha with ⟨_, e, _⟩; cases e
-  | pi ha _ _ _ => rcases steps_borrowTy_inv ha with ⟨_, e, _⟩; cases e
+  | pi ha _ _ _ _ => rcases steps_borrowTy_inv ha with ⟨_, e, _⟩; cases e
 
 theorem eqTy_inv {T1 T2 l1 l2 r1 r2} (h : SubTy (.eqTy T1 l1 r1) (.eqTy T2 l2 r2)) :
     Conv T1 T2 ∧ Conv l1 l2 ∧ Conv r1 r2 := by
@@ -1253,23 +1259,23 @@ theorem eqTy_inv {T1 T2 l1 l2 r1 r2} (h : SubTy (.eqTy T1 l1 r1) (.eqTy T2 l2 r2
   cases d with
   | conv hc => exact Conv.eqTy_inj hc
   | sort ha _ _ => rcases steps_eqTy_inv ha with ⟨_, _, _, e, _, _, _⟩; cases e
-  | pi ha _ _ _ => rcases steps_eqTy_inv ha with ⟨_, _, _, e, _, _, _⟩; cases e
+  | pi ha _ _ _ _ => rcases steps_eqTy_inv ha with ⟨_, _, _, e, _, _, _⟩; cases e
 
-theorem sort_ne_pi {s m A B} : ¬ SubTy (.sort s) (.pi m A B) := by
+theorem sort_ne_pi {s fm m A B} : ¬ SubTy (.sort s) (.pi fm m A B) := by
   rintro ⟨_, d⟩
   cases d with
   | conv hc => exact Conv.sort_ne_pi hc
   | sort _ hb _ => rcases steps_pi_inv hb with ⟨_, _, e, _, _⟩; cases e
-  | pi ha _ _ _ => have e := steps_sort_inv ha; cases e
+  | pi ha _ _ _ _ => have e := steps_sort_inv ha; cases e
 
-theorem pi_ne_sort {m A B s} : ¬ SubTy (.pi m A B) (.sort s) := by
+theorem pi_ne_sort {fm m A B s} : ¬ SubTy (.pi fm m A B) (.sort s) := by
   rintro ⟨_, d⟩
   cases d with
   | conv hc => exact Conv.sort_ne_pi (Conv.symm hc)
   | sort ha _ _ => rcases steps_pi_inv ha with ⟨_, _, e, _, _⟩; cases e
-  | pi _ hb _ _ => have e := steps_sort_inv hb; cases e
+  | pi _ hb _ _ _ => have e := steps_sort_inv hb; cases e
 
-theorem pi_ne_sigma {m1 A1 B1 m2 A2 B2} : ¬ SubTy (.pi m1 A1 B1) (.sigma m2 A2 B2) := by
+theorem pi_ne_sigma {fm1 m1 A1 B1 m2 A2 B2} : ¬ SubTy (.pi fm1 m1 A1 B1) (.sigma m2 A2 B2) := by
   rintro ⟨_, d⟩
   cases d with
   | conv hc =>
@@ -1277,9 +1283,9 @@ theorem pi_ne_sigma {m1 A1 B1 m2 A2 B2} : ¬ SubTy (.pi m1 A1 B1) (.sigma m2 A2 
     rcases steps_pi_inv h1 with ⟨_, _, rfl, _, _⟩
     rcases steps_sigma_inv h2 with ⟨_, _, e, _, _⟩; cases e
   | sort ha _ _ => rcases steps_pi_inv ha with ⟨_, _, e, _, _⟩; cases e
-  | pi _ hb _ _ => rcases steps_sigma_inv hb with ⟨_, _, e, _, _⟩; cases e
+  | pi _ hb _ _ _ => rcases steps_sigma_inv hb with ⟨_, _, e, _, _⟩; cases e
 
-theorem sigma_ne_pi {m1 A1 B1 m2 A2 B2} : ¬ SubTy (.sigma m1 A1 B1) (.pi m2 A2 B2) := by
+theorem sigma_ne_pi {m1 A1 B1 fm2 m2 A2 B2} : ¬ SubTy (.sigma m1 A1 B1) (.pi fm2 m2 A2 B2) := by
   rintro ⟨_, d⟩
   cases d with
   | conv hc =>
@@ -1287,7 +1293,7 @@ theorem sigma_ne_pi {m1 A1 B1 m2 A2 B2} : ¬ SubTy (.sigma m1 A1 B1) (.pi m2 A2 
     rcases steps_sigma_inv h1 with ⟨_, _, rfl, _, _⟩
     rcases steps_pi_inv h2 with ⟨_, _, e, _, _⟩; cases e
   | sort ha _ _ => rcases steps_sigma_inv ha with ⟨_, _, e, _, _⟩; cases e
-  | pi ha _ _ _ => rcases steps_sigma_inv ha with ⟨_, _, e, _, _⟩; cases e
+  | pi ha _ _ _ _ => rcases steps_sigma_inv ha with ⟨_, _, e, _, _⟩; cases e
 
 end SubTy
 

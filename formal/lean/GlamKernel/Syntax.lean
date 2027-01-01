@@ -22,7 +22,7 @@ inductive Term where
   | unitVal
   | boolTy
   | boolVal  (b : Bool)
-  | pi       (mult : Usage) (paramTy : Term) (bodyTy : Term)
+  | pi       (fnMode : ResourceMode) (mult : Usage) (paramTy : Term) (bodyTy : Term)
   | lam      (mult : Usage) (paramTy : Term) (body : Term)
   | app      (fn : Term) (arg : Term)
   | letE     (mult : Usage) (ty : Term) (val : Term) (body : Term)
@@ -59,7 +59,7 @@ def ren (ρ : Nat → Nat) : Term → Term
   | .unitVal => .unitVal
   | .boolTy => .boolTy
   | .boolVal b => .boolVal b
-  | .pi m A B => .pi m (ren ρ A) (ren (liftRen ρ) B)
+  | .pi fm m A B => .pi fm m (ren ρ A) (ren (liftRen ρ) B)
   | .lam m A b => .lam m (ren ρ A) (ren (liftRen ρ) b)
   | .app f a => .app (ren ρ f) (ren ρ a)
   | .letE m A v b => .letE m (ren ρ A) (ren ρ v) (ren (liftRen ρ) b)
@@ -101,7 +101,7 @@ def subst (σ : Nat → Term) : Term → Term
   | .unitVal => .unitVal
   | .boolTy => .boolTy
   | .boolVal b => .boolVal b
-  | .pi m A B => .pi m (subst σ A) (subst (liftSubst σ) B)
+  | .pi fm m A B => .pi fm m (subst σ A) (subst (liftSubst σ) B)
   | .lam m A b => .lam m (subst σ A) (subst (liftSubst σ) b)
   | .app f a => .app (subst σ f) (subst σ a)
   | .letE m A v b => .letE m (subst σ A) (subst σ v) (subst (liftSubst σ) b)
@@ -147,7 +147,7 @@ theorem ren_ext {ρ1 ρ2 : Nat → Nat} (h : ∀ i, ρ1 i = ρ2 i) :
     ∀ t, ren ρ1 t = ren ρ2 t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ => rfl
   | .var i => congrArg Term.var (h i)
-  | .pi m A B => by simp [ren, ren_ext h A, ren_ext (liftRen_ext h) B]
+  | .pi fm m A B => by simp [ren, ren_ext h A, ren_ext (liftRen_ext h) B]
   | .lam m A b => by simp [ren, ren_ext h A, ren_ext (liftRen_ext h) b]
   | .app f a => by simp [ren, ren_ext h f, ren_ext h a]
   | .letE m A v b => by simp [ren, ren_ext h A, ren_ext h v, ren_ext (liftRen_ext h) b]
@@ -175,7 +175,7 @@ theorem liftRen2_id (i : Nat) : liftRen2 id i = id i := by
 
 theorem ren_id : ∀ t, ren id t = t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ | .var _ => rfl
-  | .pi _ A B => by simp only [ren]; rw [ren_id A, ren_ext liftRen_id B, ren_id B]
+  | .pi _ _ A B => by simp only [ren]; rw [ren_id A, ren_ext liftRen_id B, ren_id B]
   | .lam _ A b => by simp only [ren]; rw [ren_id A, ren_ext liftRen_id b, ren_id b]
   | .app f a => by simp only [ren]; rw [ren_id f, ren_id a]
   | .letE _ A v b => by simp only [ren]; rw [ren_id A, ren_id v, ren_ext liftRen_id b, ren_id b]
@@ -207,7 +207,7 @@ theorem liftRen2_comp (ρ1 ρ2 : Nat → Nat) (i : Nat) :
 theorem ren_comp (ρ1 ρ2 : Nat → Nat) :
     ∀ t, ren ρ1 (ren ρ2 t) = ren (ρ1 ∘ ρ2) t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ | .var _ => rfl
-  | .pi _ A B => by
+  | .pi _ _ A B => by
     simp only [ren]
     rw [ren_comp ρ1 ρ2 A, ren_comp (liftRen ρ1) (liftRen ρ2) B, ren_ext (liftRen_comp ρ1 ρ2) B]
   | .lam _ A b => by
@@ -256,7 +256,7 @@ theorem subst_ext {σ1 σ2 : Nat → Term} (h : ∀ i, σ1 i = σ2 i) :
     ∀ t, subst σ1 t = subst σ2 t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ => rfl
   | .var i => h i
-  | .pi _ A B => by simp only [subst]; rw [subst_ext h A, subst_ext (liftSubst_ext h) B]
+  | .pi _ _ A B => by simp only [subst]; rw [subst_ext h A, subst_ext (liftSubst_ext h) B]
   | .lam _ A b => by simp only [subst]; rw [subst_ext h A, subst_ext (liftSubst_ext h) b]
   | .app f a => by simp only [subst]; rw [subst_ext h f, subst_ext h a]
   | .letE _ A v b => by
@@ -286,7 +286,7 @@ theorem liftSubst2_var (i : Nat) : liftSubst2 Term.var i = Term.var i := by
 
 theorem subst_var : ∀ t, subst Term.var t = t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ | .var _ => rfl
-  | .pi _ A B => by simp only [subst]; rw [subst_var A, subst_ext liftSubst_var B, subst_var B]
+  | .pi _ _ A B => by simp only [subst]; rw [subst_var A, subst_ext liftSubst_var B, subst_var B]
   | .lam _ A b => by simp only [subst]; rw [subst_var A, subst_ext liftSubst_var b, subst_var b]
   | .app f a => by simp only [subst]; rw [subst_var f, subst_var a]
   | .letE _ A v b => by
@@ -321,7 +321,7 @@ theorem liftSubst2_ren (σ : Nat → Term) (ρ : Nat → Nat) (i : Nat) :
 theorem subst_ren (σ : Nat → Term) (ρ : Nat → Nat) :
     ∀ t, subst σ (ren ρ t) = subst (σ ∘ ρ) t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ | .var _ => rfl
-  | .pi _ A B => by
+  | .pi _ _ A B => by
     simp only [ren, subst]
     rw [subst_ren σ ρ A, subst_ren (liftSubst σ) (liftRen ρ) B,
         subst_ext (liftSubst_ren σ ρ) B]
@@ -375,7 +375,7 @@ theorem ren_liftSubst2 (ρ : Nat → Nat) (σ : Nat → Term) (i : Nat) :
 theorem ren_subst (ρ : Nat → Nat) (σ : Nat → Term) :
     ∀ t, ren ρ (subst σ t) = subst (fun i => ren ρ (σ i)) t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ | .var _ => rfl
-  | .pi _ A B => by
+  | .pi _ _ A B => by
     simp only [ren, subst]
     rw [ren_subst ρ σ A, ren_subst (liftRen ρ) (liftSubst σ) B,
         subst_ext (ren_liftSubst ρ σ) B]
@@ -429,7 +429,7 @@ theorem liftSubst2_comp (σ1 σ2 : Nat → Term) (i : Nat) :
 theorem subst_comp (σ1 σ2 : Nat → Term) :
     ∀ t, subst σ1 (subst σ2 t) = subst (fun i => subst σ1 (σ2 i)) t
   | .sort _ | .unitTy | .unitVal | .boolTy | .boolVal _ | .var _ => rfl
-  | .pi _ A B => by
+  | .pi _ _ A B => by
     simp only [subst]
     rw [subst_comp σ1 σ2 A, subst_comp (liftSubst σ1) (liftSubst σ2) B,
         subst_ext (liftSubst_comp σ1 σ2) B]

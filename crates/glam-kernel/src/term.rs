@@ -177,6 +177,7 @@ pub enum Term {
     Global(GlobalKey),
     Pi {
         mult: Usage,
+        fn_mode: ResourceMode,
         param_ty: Box<Term>,
         body_ty: Box<Term>,
     },
@@ -434,7 +435,17 @@ impl core::fmt::Debug for Term {
                         StrVal(s) => write!(f, "StrVal({s:?})")?,
                         BytesTy => f.write_str("BytesTy")?,
                         BytesVal(b) => write!(f, "BytesVal({}B)", b.len())?,
-                        Pi { mult: m, .. } => write!(f, "Pi({m:?}, ")?,
+                        Pi {
+                            mult: m,
+                            fn_mode: fm,
+                            ..
+                        } => {
+                            if fm.is_substructural() {
+                                write!(f, "Pi({m:?}, {fm:?}, ")?
+                            } else {
+                                write!(f, "Pi({m:?}, ")?
+                            }
+                        }
                         Lam { mult: m, .. } => write!(f, "Lam({m:?}, ")?,
                         App { .. } => f.write_str("App(")?,
                         Let { mult: m, .. } => write!(f, "Let({m:?}, ")?,
@@ -537,7 +548,10 @@ impl Term {
         Term::Sort(Sort::Val(u, mode))
     }
     pub const fn comp_sort(u: u32) -> Term {
-        Term::Sort(Sort::Comp(u))
+        Term::Sort(Sort::Comp(u, ResourceMode::UNRESTRICTED))
+    }
+    pub const fn comp_sort_mode(u: u32, mode: ResourceMode) -> Term {
+        Term::Sort(Sort::Comp(u, mode))
     }
     pub const fn borrow_sort(u: u32) -> Term {
         Term::Sort(Sort::Borrow(u))
@@ -573,14 +587,21 @@ impl Term {
         Term::IntVal(IntKind::U8, n as u64)
     }
     pub fn pi(mult: Usage, p: Term, b: Term) -> Term {
+        Self::pi_mode(mult, ResourceMode::UNRESTRICTED, p, b)
+    }
+    pub fn pi_mode(mult: Usage, fn_mode: ResourceMode, p: Term, b: Term) -> Term {
         Term::Pi {
             mult,
+            fn_mode,
             param_ty: p.into(),
             body_ty: b.into(),
         }
     }
     pub fn arrow(mult: Usage, p: Term, r: Term) -> Term {
         Term::pi(mult, p, r.shift(1, 0))
+    }
+    pub fn arrow_mode(mult: Usage, fn_mode: ResourceMode, p: Term, r: Term) -> Term {
+        Term::pi_mode(mult, fn_mode, p, r.shift(1, 0))
     }
     pub fn lam(mult: Usage, p: Term, b: Term) -> Term {
         Term::Lam {
@@ -690,9 +711,10 @@ impl Term {
         match self {
             Pi {
                 mult: m,
+                fn_mode: fm,
                 param_ty: p,
                 body_ty: b,
-            } => Self::pi(*m, f(0, p), f(1, b)),
+            } => Self::pi_mode(*m, *fm, f(0, p), f(1, b)),
             Lam {
                 mult: m,
                 param_ty: p,
@@ -897,7 +919,11 @@ impl Term {
             IntTy(a) => matches!(other, IntTy(b) if a == b),
             IntVal(k1, v1) => matches!(other, IntVal(k2, v2) if k1 == k2 && v1 == v2),
             BytesVal(a) => matches!(other, BytesVal(b) if a == b),
-            Pi { mult: a, .. } => matches!(other, Pi { mult: b, .. } if a == b),
+            Pi {
+                mult: a,
+                fn_mode: fa,
+                ..
+            } => matches!(other, Pi { mult: b, fn_mode: fb, .. } if a == b && fa == fb),
             Lam { mult: a, .. } => matches!(other, Lam { mult: b, .. } if a == b),
             Let { mult: a, .. } => matches!(other, Let { mult: b, .. } if a == b),
             Sigma { fst_mult: a, .. } => matches!(other, Sigma { fst_mult: b, .. } if a == b),
@@ -1108,7 +1134,12 @@ impl Term {
                         crate::usage::Sort::Val(u, m) => {
                             _ = h.write_u8(41).write_u32(*u).write_u8(m.tag());
                         }
-                        crate::usage::Sort::Comp(u) => _ = h.write_u8(42).write_u32(*u),
+                        crate::usage::Sort::Comp(u, m) if !m.is_substructural() => {
+                            _ = h.write_u8(42).write_u32(*u);
+                        }
+                        crate::usage::Sort::Comp(u, m) => {
+                            _ = h.write_u8(44).write_u32(*u).write_u8(m.tag());
+                        }
                         crate::usage::Sort::Borrow(u) => _ = h.write_u8(43).write_u32(*u),
                     },
                     Var(i) => _ = h.write_u8(2).write_usize(*i),
@@ -1165,7 +1196,19 @@ impl Term {
                         }
                         stack.extend([Enc::U(arms.len()), Enc::T(ret_ty), Enc::T(scrutinee)]);
                     }
-                    Pi { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 4, Some(*m)),
+                    Pi {
+                        mult: m,
+                        fn_mode: fm,
+                        ..
+                    } => {
+                        if fm.is_substructural() {
+                            h.write_u8(45).write_u8(fm.tag()).write_u8(m.tag());
+                            push_children(cur, &mut tmp);
+                            stack.extend(tmp.drain(..).rev().map(Enc::T));
+                        } else {
+                            enc_node(h, &mut stack, &mut tmp, cur, 4, Some(*m));
+                        }
+                    }
                     Lam { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 5, Some(*m)),
                     App { .. } => enc_node(h, &mut stack, &mut tmp, cur, 6, None),
                     Let { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 7, Some(*m)),

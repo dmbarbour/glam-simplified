@@ -157,8 +157,9 @@ pub enum Sort {
     /// First-order, borrow-free value types at universe level `u` with resource discipline `mode`.
     /// Default `:Type u` corresponds to `Sort::Val(u, ResourceMode::UNRESTRICTED)`.
     Val(u32, ResourceMode),
-    /// Second-class computation / function types (`Pi` returning non-`Prop`).
-    Comp(u32),
+    /// Second-class computation / function types (`Pi` returning non-`Prop`), indexed by
+    /// closure capture discipline (`UNRESTRICTED` = reusable `Fn`, `LINEAR`/`UNIQUE` = one-shot `FnOnce`).
+    Comp(u32, ResourceMode),
     /// Second-class borrowed types (`&T`). Cannot escape or be stored in first-order data.
     Borrow(u32),
 }
@@ -169,17 +170,19 @@ impl Sort {
     /// Subsorting partial order `self <: other`:
     /// - `Prop <: Prop`
     /// - `Val(u, m1) <: Val(u, m2)` iff `m1 ⊆ m2`
-    /// - `Val(u, _) <: Comp(u)` and `Comp(u) <: Comp(u)`
+    /// - `Val(u, m1) <: Comp(u, m2)` iff `m1 ⊆ m2` (`R15-S1-01`: never drops linearity/uniqueness!)
+    /// - `Comp(u, m1) <: Comp(u, m2)` iff `m1 ⊆ m2` (`R15-S1-02`: `Fn <: FnOnce`)
     /// - `Borrow(u) <: Borrow(u)`
     pub const fn is_subsort_of(self, other: Self) -> bool {
         match self {
             Self::Prop => matches!(other, Self::Prop),
             Self::Val(u1, m1) => match other {
-                Self::Val(u2, m2) => u1 == u2 && m1.is_subset_of(m2),
-                Self::Comp(u2) => u1 == u2,
+                Self::Val(u2, m2) | Self::Comp(u2, m2) => u1 == u2 && m1.is_subset_of(m2),
                 Self::Prop | Self::Borrow(_) => false,
             },
-            Self::Comp(u1) => matches!(other, Self::Comp(u2) if u1 == u2),
+            Self::Comp(u1, m1) => {
+                matches!(other, Self::Comp(u2, m2) if u1 == u2 && m1.is_subset_of(m2))
+            }
             Self::Borrow(u1) => matches!(other, Self::Borrow(u2) if u1 == u2),
         }
     }
@@ -189,15 +192,15 @@ impl Sort {
         match (self, other) {
             (Self::Prop, Self::Prop) => Some(Self::Prop),
             (Self::Val(u1, m1), Self::Val(u2, m2)) if u1 == u2 => Some(Self::Val(u1, m1.join(m2))),
-            (Self::Val(u1, _), Self::Comp(u2))
-            | (Self::Comp(u1), Self::Val(u2, _))
-            | (Self::Comp(u1), Self::Comp(u2))
+            (Self::Val(u1, m1), Self::Comp(u2, m2))
+            | (Self::Comp(u1, m1), Self::Val(u2, m2))
+            | (Self::Comp(u1, m1), Self::Comp(u2, m2))
                 if u1 == u2 =>
             {
-                Some(Self::Comp(u1))
+                Some(Self::Comp(u1, m1.join(m2)))
             }
             (Self::Borrow(u1), Self::Borrow(u2)) if u1 == u2 => Some(Self::Borrow(u1)),
-            (Self::Prop | Self::Val(_, _) | Self::Comp(_) | Self::Borrow(_), _) => None,
+            (Self::Prop | Self::Val(_, _) | Self::Comp(_, _) | Self::Borrow(_), _) => None,
         }
     }
 
@@ -208,7 +211,7 @@ impl Sort {
         matches!(self, Self::Borrow(_))
     }
     pub const fn is_comp(self) -> bool {
-        matches!(self, Self::Comp(_))
+        matches!(self, Self::Comp(_, _))
     }
     /// `true` iff types of this sort are first-order and borrow-free (`Prop` or `Val`).
     pub const fn is_first_order(self) -> bool {
@@ -217,21 +220,21 @@ impl Sort {
     /// Resource mode of inhabitants of a type `T : self`.
     pub const fn mode(self) -> ResourceMode {
         match self {
-            Self::Val(_, m) => m,
-            Self::Prop | Self::Comp(_) | Self::Borrow(_) => ResourceMode::UNRESTRICTED,
+            Self::Val(_, m) | Self::Comp(_, m) => m,
+            Self::Prop | Self::Borrow(_) => ResourceMode::UNRESTRICTED,
         }
     }
     /// Universe level (`Prop` sits at level 0 for `max` calculations).
     pub const fn level(self) -> u32 {
         match self {
             Self::Prop => 0,
-            Self::Val(u, _) | Self::Comp(u) | Self::Borrow(u) => u,
+            Self::Val(u, _) | Self::Comp(u, _) | Self::Borrow(u) => u,
         }
     }
     /// Sort of the universe term `Term::Sort(self)` itself:
     /// - `Prop : Val(0, UNRESTRICTED)`
     /// - `Val(u, _) : Val(u + 1, UNRESTRICTED)`
-    /// - `Comp(u) : Comp(u + 1)`
+    /// - `Comp(u, _) : Comp(u + 1, UNRESTRICTED)`
     /// - `Borrow(u) : Borrow(u + 1)`
     pub const fn sort_of_sort(self) -> Option<Self> {
         match self {
@@ -240,8 +243,8 @@ impl Sort {
                 Some(n) => Some(Self::Val(n, ResourceMode::UNRESTRICTED)),
                 None => None,
             },
-            Self::Comp(u) => match u.checked_add(1) {
-                Some(n) => Some(Self::Comp(n)),
+            Self::Comp(u, _) => match u.checked_add(1) {
+                Some(n) => Some(Self::Comp(n, ResourceMode::UNRESTRICTED)),
                 None => None,
             },
             Self::Borrow(u) => match u.checked_add(1) {

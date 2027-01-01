@@ -46,7 +46,7 @@ pub(crate) fn canonical_record_data_name(fields: &[(String, Sort)]) -> String {
                 out.push('.');
                 out.push_str(&m.tag().to_string());
             }
-            Sort::Comp(_) | Sort::Borrow(_) => {
+            Sort::Comp(_, _) | Sort::Borrow(_) => {
                 unreachable!("non-first-order sort rejected before canonical record naming")
             }
         }
@@ -1770,11 +1770,13 @@ pub(crate) fn builtin_synth_env() -> Env {
                 Term::arrow(
                     Usage::One,
                     Term::array_ty(Term::Var(0), Term::Var(1)),
-                    Term::arrow(
+                    Term::arrow_mode(
                         Usage::Many,
+                        ResourceMode::LINEAR_UNIQUE,
                         u64_ty.clone(),
-                        Term::arrow(
+                        Term::arrow_mode(
                             Usage::Many,
+                            ResourceMode::LINEAR_UNIQUE,
                             Term::Var(1),
                             Term::array_ty(Term::Var(0), Term::Var(1)),
                         ),
@@ -1920,8 +1922,9 @@ pub(crate) fn builtin_synth_env() -> Env {
                 Term::arrow(
                     Usage::One,
                     Term::Var(0),
-                    Term::arrow(
+                    Term::arrow_mode(
                         Usage::Many,
+                        ResourceMode::LINEAR_UNIQUE,
                         Term::arrow(
                             Usage::Many,
                             u64_ty.clone(),
@@ -2203,7 +2206,7 @@ impl<'a> SynthCtx<'a> {
             None => return Ok(Sort::Val(0, ResourceMode::UNRESTRICTED)),
         };
         match refined {
-            Sort::Comp(_) => Err(ObjError::KernelCheckFailed {
+            Sort::Comp(_, _) => Err(ObjError::KernelCheckFailed {
                 slot: self.slot.clone(),
                 err: KernelError::FirstClassFunctionForbidden(
                     format!("Record.{fname}"),
@@ -2334,18 +2337,19 @@ impl<'a> SynthCtx<'a> {
         let res = (|| -> Result<Term, ObjError> {
             while let ObjTerm::Pi {
                 mult,
+                fn_mode,
                 param_ty,
                 body_ty,
             } = cur
             {
                 let sp = self.synth_term(locals, param_ty, None)?;
                 locals.push((*mult, sp.clone()));
-                frames.push((*mult, sp));
+                frames.push((*mult, *fn_mode, sp));
                 cur = body_ty;
             }
             let mut acc = self.synth_term(locals, cur, None)?;
-            for (mult, sp) in frames.into_iter().rev() {
-                acc = Term::pi(mult, sp, acc);
+            for (mult, fn_mode, sp) in frames.into_iter().rev() {
+                acc = Term::pi_mode(mult, fn_mode, sp, acc);
             }
             Ok(acc)
         })();
@@ -3293,6 +3297,7 @@ impl<'a> SynthCtx<'a> {
             mult,
             param_ty,
             body_ty,
+            ..
         } = &w
         else {
             return Err(self.err(format!(
@@ -3575,15 +3580,17 @@ impl<'a> SynthCtx<'a> {
             (
                 Term::Pi {
                     mult: m1,
+                    fn_mode: fm1,
                     param_ty: p1,
                     body_ty: b1,
                 },
                 Term::Pi {
                     mult: m2,
+                    fn_mode: fm2,
                     param_ty: p2,
                     body_ty: b2,
                 },
-            ) if m1 == m2 => {
+            ) if m1 == m2 && fm1 == fm2 => {
                 self.unify_rec(locals, p1, p2, depth, next_rd, steps, sols)?;
                 locals.push((*m2, (**p2).clone()));
                 let r = self.unify_rec(locals, b1, b2, depth + 1, next_rd, steps, sols);
