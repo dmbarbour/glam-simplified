@@ -37,6 +37,7 @@ use crate::vc::{Pred, SymExpr, SymMem, VCSet, VerificationCondition};
 pub const LEAN_TOOLCHAIN_VERSION: &str = "leanprover/lean4:v4.37.1";
 
 const MAX_TERM_EXPORT_DEPTH: usize = 128;
+const MAX_SLOT_EXPORT_WORK: usize = 65_536;
 const EXPORT_WHNF_FUEL: usize = DEFAULT_WHNF_FUEL;
 
 #[inline]
@@ -1099,19 +1100,33 @@ fn build_export_env(
     env
 }
 
+struct ResolvedMatchScrutinee {
+    data_name: String,
+    type_args: Vec<Term>,
+    is_borrowed: bool,
+}
+
 struct TermExporter<'a> {
     env: &'a Env,
     obj: Option<&'a ResolvedObject>,
     allowed_slots: Option<&'a BTreeSet<String>>,
     structure_inds: &'a BTreeSet<String>,
     indexed_inds: &'a BTreeMap<String, usize>,
-    /// Memoized per-slot Lean `Prop`-codomain arity (`Some(0)` => `Prop`, `Some(k)` => `k`-arg fn
-    /// returning `Prop`, `None` => checked non-Prop) (`R15-S4-02`, `R15-S4-03`).
-    slot_prop_arity: &'a BTreeMap<String, Option<usize>>,
+    /// Memoized per-slot `Comp`/`Borrow` -> Lean `Prop` rewritten codomain arity (`Some(k)` iff
+    /// the slot had a `Comp`/`Borrow` codomain in `glam-kernel` rewritten to Lean `Prop` after `k`
+    /// `Pi` binders) (`R15-S4-02`, `R15-S4-03`).
+    slot_rewritten_prop_arity: &'a BTreeMap<String, Option<usize>>,
+    /// Memoized per-slot effective Lean `Prop` codomain arity (either natively `Sort::Prop` or
+    /// rewritten from `Comp`/`Borrow` -> `Prop`) (`R16-HC-03`).
+    slot_lean_prop_arity: &'a BTreeMap<String, Option<usize>>,
+    /// Memoized per-slot effective Lean 4 universe level for `Sort`-typed slots (`R16-HC-03`).
+    slot_effective_universe: &'a BTreeMap<String, u32>,
     /// Inductives promoted to a higher Lean universe `u_lean > d.level` (`R15-S4-01`).
     promoted_levels: &'a BTreeMap<String, u32>,
     locals: Vec<(Usage, Term)>,
     local_prop_arity: Vec<Option<usize>>,
+    /// Shared per-slot analysis + emission step budget preventing exponential DAG blowups (`R16-HC-03`).
+    work_budget: usize,
 }
 
 /// If `ty` reduces (through `Pi` binders) to `Sort::Comp(_, _) | Sort::Borrow(_)`, return the
@@ -1123,6 +1138,25 @@ fn comp_borrow_codomain_arity(env: &Env, ty: &Term) -> Option<usize> {
         let w = whnf(env, &cur, EXPORT_WHNF_FUEL).unwrap_or(cur);
         match &w {
             Term::Sort(Sort::Comp(_, _) | Sort::Borrow(_)) => return Some(arity),
+            Term::Pi { body_ty, .. } => {
+                arity += 1;
+                cur = (**body_ty).clone();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// If `ty` reduces (through `Pi` binders) to `Sort::Prop`, return the number of stripped `Pi`
+/// binders; otherwise `None`.
+fn native_prop_codomain_arity(env: &Env, ty: &Term) -> Option<usize> {
+    let mut cur = ty.clone();
+    let mut arity = 0usize;
+    for _ in 0..MAX_TERM_EXPORT_DEPTH {
+        let w = whnf(env, &cur, EXPORT_WHNF_FUEL).unwrap_or(cur);
+        match &w {
+            Term::Sort(Sort::Prop) => return Some(arity),
             Term::Pi { body_ty, .. } => {
                 arity += 1;
                 cur = (**body_ty).clone();
@@ -1156,7 +1190,9 @@ impl<'a> TermExporter<'a> {
         allowed_slots: Option<&'a BTreeSet<String>>,
         structure_inds: &'a BTreeSet<String>,
         indexed_inds: &'a BTreeMap<String, usize>,
-        slot_prop_arity: &'a BTreeMap<String, Option<usize>>,
+        slot_rewritten_prop_arity: &'a BTreeMap<String, Option<usize>>,
+        slot_lean_prop_arity: &'a BTreeMap<String, Option<usize>>,
+        slot_effective_universe: &'a BTreeMap<String, u32>,
         promoted_levels: &'a BTreeMap<String, u32>,
     ) -> Self {
         Self {
@@ -1165,11 +1201,23 @@ impl<'a> TermExporter<'a> {
             allowed_slots,
             structure_inds,
             indexed_inds,
-            slot_prop_arity,
+            slot_rewritten_prop_arity,
+            slot_lean_prop_arity,
+            slot_effective_universe,
             promoted_levels,
             locals: Vec::new(),
             local_prop_arity: Vec::new(),
+            work_budget: MAX_SLOT_EXPORT_WORK,
         }
+    }
+
+    #[inline]
+    fn charge_work(&mut self, cost: usize) -> Result<(), String> {
+        if self.work_budget < cost {
+            return Err("exceeded Lean export per-slot analysis work budget".into());
+        }
+        self.work_budget -= cost;
+        Ok(())
     }
 
     #[inline]
@@ -1182,6 +1230,139 @@ impl<'a> TermExporter<'a> {
     fn pop_local(&mut self) {
         self.locals.pop();
         self.local_prop_arity.pop();
+    }
+
+    #[inline]
+    fn pop_locals(&mut self, n: usize) {
+        for _ in 0..n {
+            self.pop_local();
+        }
+    }
+
+    /// Compute the rewritten Lean `Prop`-codomain arity of a bound value `val` against its
+    /// declared `expected_ty` (shared by `Let` and `Borrow` across all walkers, `R16-HA-06`/`HB-09`).
+    fn bound_prop_arity(
+        &mut self,
+        expected_ty: &Term,
+        val: &Term,
+        depth: usize,
+    ) -> Result<Option<usize>, String> {
+        let Some(k) = comp_borrow_codomain_arity(self.env, expected_ty) else {
+            return Ok(None);
+        };
+        if k == 0 {
+            if self.is_lean_prop_valued_type_inner(val, depth)? {
+                return Ok(Some(0));
+            }
+            return Ok(None);
+        }
+        if self.term_emitted_prop_arity(val, depth)? == Some(k) {
+            Ok(Some(k))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Resolve a `LetPair` scrutinee to `(fst_mult, fst_ty, snd_ty)`.
+    fn resolve_let_pair_sigma(&self, pair: &Term) -> Result<(Usage, Term, Term), String> {
+        let pair_ty = infer_with_locals(self.env, &self.locals, pair)
+            .map_err(|e| format!("cannot infer LetPair type: {e:?}"))?;
+        let pair_whnf = whnf(self.env, &pair_ty, EXPORT_WHNF_FUEL)
+            .map_err(|e| format!("cannot normalize LetPair type: {e:?}"))?;
+        let Term::Sigma {
+            fst_mult,
+            ref fst_ty,
+            ref snd_ty,
+        } = pair_whnf
+        else {
+            return Err("LetPair scrutinee did not reduce to Sigma".into());
+        };
+        Ok((fst_mult, (**fst_ty).clone(), (**snd_ty).clone()))
+    }
+
+    /// Push the two `cont` locals `(v_tgt, v_obs)` of `Term::Borrow { target, obs, cont }`,
+    /// propagating both `tgt_prop_arity` and `obs_prop_arity` (`R16-HA-06`, `R16-HB-09`).
+    fn push_borrow_cont_locals(
+        &mut self,
+        target: &Term,
+        obs: &Term,
+        depth: usize,
+    ) -> Result<(), String> {
+        let tgt_ty = infer_with_locals(self.env, &self.locals, target)
+            .map_err(|e| format!("cannot infer Borrow target type: {e:?}"))?;
+        let tgt_arity = self.bound_prop_arity(&tgt_ty, target, depth)?;
+        let tgt_whnf =
+            whnf(self.env, &tgt_ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| tgt_ty.clone());
+        self.push_local(Usage::Many, borrow_wrap(tgt_whnf), tgt_arity);
+        let obs_ty = infer_with_locals(self.env, &self.locals, obs)
+            .map_err(|e| format!("cannot infer Borrow obs type: {e:?}"));
+        let obs_arity = match &obs_ty {
+            Ok(ot) => self.bound_prop_arity(ot, obs, depth),
+            Err(_) => Ok(None),
+        };
+        self.pop_local();
+        let obs_ty = obs_ty?;
+        let obs_arity = obs_arity?;
+        self.push_local(Usage::Many, tgt_ty, tgt_arity);
+        self.push_local(Usage::Many, obs_ty, obs_arity);
+        Ok(())
+    }
+
+    /// Resolve a `Match` scrutinee to `(data_name, type_args, is_borrowed)`.
+    fn resolve_match_scrutinee(&self, scrutinee: &Term) -> Result<ResolvedMatchScrutinee, String> {
+        let scrut_ty = infer_with_locals(self.env, &self.locals, scrutinee)
+            .map_err(|e| format!("cannot infer Match scrutinee type: {e:?}"))?;
+        let mut inner_ty = whnf(self.env, &scrut_ty, EXPORT_WHNF_FUEL)
+            .map_err(|e| format!("cannot normalize Match scrutinee type: {e:?}"))?;
+        let is_borrowed = matches!(inner_ty, Term::BorrowTy(_));
+        if let Term::BorrowTy(ref inner) = inner_ty {
+            inner_ty = whnf(self.env, inner, EXPORT_WHNF_FUEL)
+                .map_err(|e| format!("cannot normalize BorrowTy scrutinee: {e:?}"))?;
+        }
+        let Term::DataTy {
+            name: ref data_name,
+            args: ref type_args,
+        } = inner_ty
+        else {
+            return Err("Match scrutinee did not reduce to DataTy".into());
+        };
+        Ok(ResolvedMatchScrutinee {
+            data_name: data_name.clone(),
+            type_args: type_args.clone(),
+            is_borrowed,
+        })
+    }
+
+    /// Push all field locals for one `Match` arm, honoring `BUG-X1` + `R15-S4-05` borrow wrapping.
+    /// Returns the number of pushed field locals to pass to `pop_locals`.
+    fn push_match_arm_locals(
+        &mut self,
+        scrut: &ResolvedMatchScrutinee,
+        ctor_idx: usize,
+        subst_budget: &mut usize,
+    ) -> Result<usize, String> {
+        let decl = self
+            .env
+            .get_inductive(&scrut.data_name)
+            .ok_or_else(|| format!("inductive '{}' not registered in export Env", scrut.data_name))?;
+        let cdecl = decl
+            .ctors
+            .get(ctor_idx)
+            .ok_or_else(|| format!("missing CtorDecl {ctor_idx}"))?;
+        for (fi, (fm, ft)) in cdecl.fields.iter().enumerate() {
+            let inst = try_subst_params(ft, &scrut.type_args, subst_budget)?;
+            let shifted = inst.shift(fi as isize, 0);
+            let field_local = if scrut.is_borrowed
+                && *fm != Usage::Zero
+                && !is_copyable_type_with_locals(self.env, &self.locals, &shifted)
+            {
+                (Usage::Many, borrow_wrap(shifted))
+            } else {
+                (*fm, shifted)
+            };
+            self.push_local(field_local.0, field_local.1, None);
+        }
+        Ok(cdecl.fields.len())
     }
 
     fn is_prop_type(&self, ty: &Term) -> bool {
@@ -1205,7 +1386,7 @@ impl<'a> TermExporter<'a> {
                     cur = fun;
                 }
                 Term::Global(GlobalKey::Slot(s)) => {
-                    let arity = (*self.slot_prop_arity.get(s)?)?;
+                    let arity = (*self.slot_lean_prop_arity.get(s)?)?;
                     return arity.checked_sub(applied);
                 }
                 Term::Var(idx) => {
@@ -1222,8 +1403,8 @@ impl<'a> TermExporter<'a> {
         None
     }
 
-    /// Iterative, depth-bounded, fast-pathed, memoized check: true iff `ty` has Lean 4 sort `Prop`
-    /// after erasing `BorrowTy`/`LazyTy` (`BUG-X4`, `R15-S4-02`, `R15-S4-03`).
+    /// Iterative, depth-bounded, work-budgeted, exhaustive check: true iff `ty` has Lean 4 sort
+    /// `Prop` after erasing `BorrowTy`/`LazyTy` (`BUG-X4`, `R15-S4-02`, `R15-S4-03`, `R16-HA-06`).
     fn is_lean_prop_valued_type(&mut self, ty: &Term) -> Result<bool, String> {
         self.is_lean_prop_valued_type_inner(ty, 0)
     }
@@ -1236,6 +1417,9 @@ impl<'a> TermExporter<'a> {
         let mut cur = ty.clone();
         let mut steps = depth;
         let res = loop {
+            if let Err(e) = self.charge_work(1) {
+                break Err(e);
+            }
             if steps >= MAX_TERM_EXPORT_DEPTH {
                 break Err("exceeded Lean export nesting depth limit".to_string());
             }
@@ -1248,8 +1432,25 @@ impl<'a> TermExporter<'a> {
                 | Term::IntTy(_)
                 | Term::StrTy
                 | Term::BytesTy
-                | Term::DataTy { .. } => break Ok(false),
-                Term::LazyTy(inner) | Term::BorrowTy(inner) => {
+                | Term::DataTy { .. }
+                | Term::ArrayTy { .. }
+                | Term::Lam { .. }
+                | Term::Pair { .. }
+                | Term::UnitVal
+                | Term::BoolVal(_)
+                | Term::IntVal(_, _)
+                | Term::StrVal(_)
+                | Term::BytesVal(_)
+                | Term::PrimOp { .. }
+                | Term::FlatProof(_)
+                | Term::Ctor { .. }
+                | Term::Refl { .. }
+                | Term::Rec { .. }
+                | Term::TryAlt { .. } => break Ok(false),
+                Term::LazyTy(inner)
+                | Term::BorrowTy(inner)
+                | Term::LazyVal(inner)
+                | Term::Force(inner) => {
                     cur = (**inner).clone();
                 }
                 Term::Sigma {
@@ -1273,15 +1474,59 @@ impl<'a> TermExporter<'a> {
                 Term::Let {
                     mult,
                     ty: lty,
+                    val,
                     body,
-                    ..
                 } => {
-                    self.push_local(*mult, (**lty).clone(), None);
+                    let lty_c = (**lty).clone();
+                    let val_c = (**val).clone();
+                    let body_c = (**body).clone();
+                    let bound_arity = match self.bound_prop_arity(&lty_c, &val_c, steps) {
+                        Ok(a) => a,
+                        Err(e) => break Err(e),
+                    };
+                    self.push_local(*mult, lty_c, bound_arity);
                     pushed += 1;
-                    cur = (**body).clone();
+                    cur = body_c;
+                }
+                Term::LetPair { pair, body } => {
+                    if self.is_prop_type(&cur) {
+                        break Ok(true);
+                    }
+                    let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
+                    if w != cur {
+                        cur = w;
+                        continue;
+                    }
+                    let body_c = (**body).clone();
+                    let (fst_mult, fst_ty, snd_ty) = match self.resolve_let_pair_sigma(pair) {
+                        Ok(s) => s,
+                        Err(e) => break Err(e),
+                    };
+                    self.push_local(fst_mult, fst_ty, None);
+                    self.push_local(Usage::Many, snd_ty, None);
+                    pushed += 2;
+                    cur = body_c;
+                }
+                Term::Borrow { target, obs, cont } => {
+                    if self.is_prop_type(&cur) {
+                        break Ok(true);
+                    }
+                    let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
+                    if w != cur {
+                        cur = w;
+                        continue;
+                    }
+                    let target_c = (**target).clone();
+                    let obs_c = (**obs).clone();
+                    let cont_c = (**cont).clone();
+                    if let Err(e) = self.push_borrow_cont_locals(&target_c, &obs_c, steps) {
+                        break Err(e);
+                    }
+                    pushed += 2;
+                    cur = cont_c;
                 }
                 Term::Global(GlobalKey::Slot(s)) => {
-                    if let Some(opt_arity) = self.slot_prop_arity.get(s) {
+                    if let Some(opt_arity) = self.slot_lean_prop_arity.get(s) {
                         break Ok(*opt_arity == Some(0));
                     }
                     if self.is_prop_type(&cur) {
@@ -1293,6 +1538,7 @@ impl<'a> TermExporter<'a> {
                     }
                     cur = w;
                 }
+                Term::Global(_) => break Ok(self.is_prop_type(&cur)),
                 Term::Var(idx) => {
                     let n = self.locals.len();
                     if *idx < n && self.local_prop_arity[n - 1 - *idx] == Some(0) {
@@ -1323,7 +1569,57 @@ impl<'a> TermExporter<'a> {
                     };
                     break Ok(t_is && e_is);
                 }
-                _ => {
+                Term::Match {
+                    scrutinee, arms, ..
+                } => {
+                    if self.is_prop_type(&cur) {
+                        break Ok(true);
+                    }
+                    let w = whnf(self.env, &cur, EXPORT_WHNF_FUEL).unwrap_or_else(|_| cur.clone());
+                    if w != cur {
+                        cur = w;
+                        continue;
+                    }
+                    if arms.is_empty() {
+                        break Ok(false);
+                    }
+                    let scrut = match self.resolve_match_scrutinee(scrutinee) {
+                        Ok(s) => s,
+                        Err(e) => break Err(e),
+                    };
+                    let arms_c = arms.clone();
+                    let mut sb = MAX_SUBST_NODES;
+                    let mut all_prop = true;
+                    let mut arm_err: Option<String> = None;
+                    for arm in &arms_c {
+                        let n_fields = match self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut sb)
+                        {
+                            Ok(n) => n,
+                            Err(e) => {
+                                arm_err = Some(e);
+                                break;
+                            }
+                        };
+                        let r = self.is_lean_prop_valued_type_inner(&arm.body, steps);
+                        self.pop_locals(n_fields);
+                        match r {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                all_prop = false;
+                                break;
+                            }
+                            Err(e) => {
+                                arm_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = arm_err {
+                        break Err(e);
+                    }
+                    break Ok(all_prop);
+                }
+                Term::App { .. } => {
                     if let Some(0) = self.head_prop_arity_fast(&cur) {
                         break Ok(true);
                     }
@@ -1338,19 +1634,18 @@ impl<'a> TermExporter<'a> {
                 }
             }
         };
-        for _ in 0..pushed {
-            self.pop_local();
-        }
+        self.pop_locals(pushed);
         res
     }
 
     /// Returns `Some(k)` iff `term` has a `Comp`/`Borrow` codomain in `glam-kernel` whose erased
-    /// Lean 4 type lowers to `Prop` after `k` `Pi` binders (`R15-S4-02`).
+    /// Lean 4 type lowers to `Prop` after `k` `Pi` binders (`R15-S4-02`, `R16-HA-06`, `R16-HB-07`).
     fn term_emitted_prop_arity(
         &mut self,
         term: &Term,
         depth: usize,
     ) -> Result<Option<usize>, String> {
+        self.charge_work(1)?;
         if depth > MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
@@ -1363,7 +1658,10 @@ impl<'a> TermExporter<'a> {
                     None
                 })
             }
-            Term::Global(GlobalKey::Slot(s)) => Ok(self.slot_prop_arity.get(s).copied().flatten()),
+            Term::Global(GlobalKey::Slot(s)) => {
+                Ok(self.slot_rewritten_prop_arity.get(s).copied().flatten())
+            }
+            Term::Global(_) => Ok(None),
             Term::Lam {
                 mult,
                 param_ty,
@@ -1388,6 +1686,54 @@ impl<'a> TermExporter<'a> {
                 }
                 Ok(None)
             }
+            Term::Let { .. } => {
+                let mut pushed = 0usize;
+                let mut cur = term;
+                let mut loop_err: Option<String> = None;
+                while let Term::Let {
+                    mult,
+                    ty,
+                    val,
+                    body,
+                } = cur
+                {
+                    if let Err(e) = self.charge_work(1) {
+                        loop_err = Some(e);
+                        break;
+                    }
+                    let bound_arity = match self.bound_prop_arity(ty, val, depth + 1) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            loop_err = Some(e);
+                            break;
+                        }
+                    };
+                    self.push_local(*mult, (**ty).clone(), bound_arity);
+                    pushed += 1;
+                    cur = body;
+                }
+                let res = if let Some(e) = loop_err {
+                    Err(e)
+                } else {
+                    self.term_emitted_prop_arity(cur, depth + 1)
+                };
+                self.pop_locals(pushed);
+                res
+            }
+            Term::LetPair { pair, body } => {
+                let (fst_mult, fst_ty, snd_ty) = self.resolve_let_pair_sigma(pair)?;
+                self.push_local(fst_mult, fst_ty, None);
+                self.push_local(Usage::Many, snd_ty, None);
+                let res = self.term_emitted_prop_arity(body, depth + 1);
+                self.pop_locals(2);
+                res
+            }
+            Term::Borrow { target, obs, cont } => {
+                self.push_borrow_cont_locals(target, obs, depth + 1)?;
+                let res = self.term_emitted_prop_arity(cont, depth + 1);
+                self.pop_locals(2);
+                res
+            }
             Term::If {
                 then_br, else_br, ..
             } => {
@@ -1395,10 +1741,40 @@ impl<'a> TermExporter<'a> {
                 let ea = self.term_emitted_prop_arity(else_br, depth + 1)?;
                 if ta == ea { Ok(ta) } else { Ok(None) }
             }
+            Term::Match {
+                scrutinee, arms, ..
+            } => {
+                if arms.is_empty() {
+                    return Ok(None);
+                }
+                let scrut = self.resolve_match_scrutinee(scrutinee)?;
+                let mut sb = MAX_SUBST_NODES;
+                let mut agreed: Option<Option<usize>> = None;
+                for arm in arms {
+                    let n_fields = self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut sb)?;
+                    let r = self.term_emitted_prop_arity(&arm.body, depth + 1);
+                    self.pop_locals(n_fields);
+                    let a = r?;
+                    match agreed {
+                        None => {
+                            if a.is_none() {
+                                return Ok(None);
+                            }
+                            agreed = Some(a);
+                        }
+                        Some(prev) => {
+                            if a != prev {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                Ok(agreed.flatten())
+            }
             Term::LazyVal(inner) | Term::Force(inner) => {
                 self.term_emitted_prop_arity(inner, depth + 1)
             }
-            _ => {
+            Term::Pi { .. } | Term::BorrowTy(_) | Term::LazyTy(_) | Term::Sigma { .. } => {
                 if let Ok(ity) = infer_with_locals(self.env, &self.locals, term)
                     && comp_borrow_codomain_arity(self.env, &ity) == Some(0)
                     && self.is_lean_prop_valued_type_inner(term, depth)?
@@ -1407,6 +1783,28 @@ impl<'a> TermExporter<'a> {
                 }
                 Ok(None)
             }
+            Term::Sort(_)
+            | Term::UnitTy
+            | Term::UnitVal
+            | Term::BoolTy
+            | Term::BoolVal(_)
+            | Term::IntTy(_)
+            | Term::IntVal(_, _)
+            | Term::StrTy
+            | Term::StrVal(_)
+            | Term::BytesTy
+            | Term::BytesVal(_)
+            | Term::PrimOp { .. }
+            | Term::ArrayTy { .. }
+            | Term::IsFlat(_)
+            | Term::FlatProof(_)
+            | Term::DataTy { .. }
+            | Term::Ctor { .. }
+            | Term::Pair { .. }
+            | Term::Eq { .. }
+            | Term::Refl { .. }
+            | Term::Rec { .. }
+            | Term::TryAlt { .. } => Ok(None),
         }
     }
 
@@ -1418,6 +1816,7 @@ impl<'a> TermExporter<'a> {
         k: usize,
         depth: usize,
     ) -> Result<Option<String>, String> {
+        self.charge_work(1)?;
         if depth > MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
@@ -1448,13 +1847,14 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Rewrite `ty`'s `Comp(u)`/`Borrow(u)` codomain (including across matching `Pi`/`Lam`
-    /// telescopes) to `Prop` when `val` is Lean-`Prop`-valued (`R15-S4-02`).
+    /// telescopes) to `Prop` when `val` is Lean-`Prop`-valued (`R15-S4-02`, `R16-HB-07`).
     fn rewrite_lean_prop_type_for_val(
         &mut self,
         ty: &Term,
         val: &Term,
         depth: usize,
     ) -> Result<Option<(String, usize)>, String> {
+        self.charge_work(1)?;
         if depth > MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
@@ -1498,8 +1898,9 @@ impl<'a> TermExporter<'a> {
     }
 
     /// Actual Lean 4 universe level `u` of a type expression `ty` accounting for inductives
-    /// promoted in `self.promoted_levels` (`R15-S4-01`).
+    /// promoted in `self.promoted_levels` (`R15-S4-01`, `R16-HB-08`, `R16-HC-03`).
     fn effective_lean_universe_of_type(&mut self, ty: &Term, depth: usize) -> Result<u32, String> {
+        self.charge_work(1)?;
         if depth >= MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
@@ -1524,9 +1925,10 @@ impl<'a> TermExporter<'a> {
                     .copied()
                     .unwrap_or_else(|| self.env.get_inductive(name).map_or(0, |d| d.level)))
             }
-            Term::LazyTy(inner) | Term::BorrowTy(inner) => {
-                self.effective_lean_universe_of_type(inner, depth + 1)
-            }
+            Term::LazyTy(inner)
+            | Term::BorrowTy(inner)
+            | Term::LazyVal(inner)
+            | Term::Force(inner) => self.effective_lean_universe_of_type(inner, depth + 1),
             Term::Pi {
                 mult,
                 param_ty,
@@ -1571,14 +1973,75 @@ impl<'a> TermExporter<'a> {
                 let u2 = self.effective_lean_universe_of_type(else_br, depth + 1)?;
                 Ok(u1.max(u2))
             }
-            Term::UnitTy
-            | Term::BoolTy
-            | Term::IntTy(_)
-            | Term::StrTy
-            | Term::BytesTy
-            | Term::Eq { .. }
-            | Term::IsFlat(_) => Ok(0),
-            _ => {
+            Term::Let { .. } => {
+                let mut pushed = 0usize;
+                let mut cur = ty;
+                let mut loop_err: Option<String> = None;
+                while let Term::Let {
+                    mult,
+                    ty: lty,
+                    val,
+                    body,
+                } = cur
+                {
+                    if let Err(e) = self.charge_work(1) {
+                        loop_err = Some(e);
+                        break;
+                    }
+                    let bound_arity = match self.bound_prop_arity(lty, val, depth + 1) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            loop_err = Some(e);
+                            break;
+                        }
+                    };
+                    self.push_local(*mult, (**lty).clone(), bound_arity);
+                    pushed += 1;
+                    cur = body;
+                }
+                let res = if let Some(e) = loop_err {
+                    Err(e)
+                } else {
+                    self.effective_lean_universe_of_type(cur, depth + 1)
+                };
+                self.pop_locals(pushed);
+                res
+            }
+            Term::LetPair { pair, body } => {
+                let (fst_mult, fst_ty, snd_ty) = self.resolve_let_pair_sigma(pair)?;
+                self.push_local(fst_mult, fst_ty, None);
+                self.push_local(Usage::Many, snd_ty, None);
+                let res = self.effective_lean_universe_of_type(body, depth + 1);
+                self.pop_locals(2);
+                res
+            }
+            Term::Borrow { target, obs, cont } => {
+                self.push_borrow_cont_locals(target, obs, depth + 1)?;
+                let res = self.effective_lean_universe_of_type(cont, depth + 1);
+                self.pop_locals(2);
+                res
+            }
+            Term::Match {
+                scrutinee, arms, ..
+            } => {
+                if arms.is_empty() {
+                    return Ok(0);
+                }
+                let scrut = self.resolve_match_scrutinee(scrutinee)?;
+                let mut sb = MAX_SUBST_NODES;
+                let mut u_max = 0u32;
+                for arm in arms {
+                    let n_fields = self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut sb)?;
+                    let r = self.effective_lean_universe_of_type(&arm.body, depth + 1);
+                    self.pop_locals(n_fields);
+                    u_max = u_max.max(r?);
+                }
+                Ok(u_max)
+            }
+            Term::Global(GlobalKey::Slot(s)) => {
+                if let Some(&u) = self.slot_effective_universe.get(s) {
+                    return Ok(u);
+                }
                 let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
                 if w == *ty {
                     Ok(0)
@@ -1586,11 +2049,54 @@ impl<'a> TermExporter<'a> {
                     self.effective_lean_universe_of_type(&w, depth + 1)
                 }
             }
+            Term::Global(_) => Ok(0),
+            Term::Var(_) => {
+                if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
+                    && let Ok(Term::Sort(s)) = whnf(self.env, &s_ty, EXPORT_WHNF_FUEL)
+                {
+                    return Ok(if s.is_prop() { 0 } else { s.level() });
+                }
+                Ok(0)
+            }
+            Term::App { .. } => {
+                let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
+                if w != *ty {
+                    return self.effective_lean_universe_of_type(&w, depth + 1);
+                }
+                if let Ok(s_ty) = infer_with_locals(self.env, &self.locals, ty)
+                    && let Ok(Term::Sort(s)) = whnf(self.env, &s_ty, EXPORT_WHNF_FUEL)
+                {
+                    return Ok(if s.is_prop() { 0 } else { s.level() });
+                }
+                Ok(0)
+            }
+            Term::UnitTy
+            | Term::BoolTy
+            | Term::IntTy(_)
+            | Term::StrTy
+            | Term::BytesTy
+            | Term::Eq { .. }
+            | Term::IsFlat(_)
+            | Term::ArrayTy { .. }
+            | Term::Lam { .. }
+            | Term::Pair { .. }
+            | Term::UnitVal
+            | Term::BoolVal(_)
+            | Term::IntVal(_, _)
+            | Term::StrVal(_)
+            | Term::BytesVal(_)
+            | Term::PrimOp { .. }
+            | Term::FlatProof(_)
+            | Term::Ctor { .. }
+            | Term::Refl { .. }
+            | Term::Rec { .. }
+            | Term::TryAlt { .. } => Ok(0),
         }
     }
 
     /// Reject passing or annotating a promoted higher-universe inductive where Lean 4 pins a lower
-    /// fixed `Type u` (`R15-S4-01`). Zero-cost fast path when `self.promoted_levels.is_empty()`.
+    /// fixed `Type u` (`R15-S4-01`, `R16-HB-08`). Zero-cost fast path when `self.promoted_levels`
+    /// is empty.
     fn check_no_promoted_universe_clash(
         &mut self,
         expected_ty: &Term,
@@ -1600,6 +2106,7 @@ impl<'a> TermExporter<'a> {
         if self.promoted_levels.is_empty() {
             return Ok(());
         }
+        self.charge_work(1)?;
         if depth >= MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
@@ -1620,14 +2127,132 @@ impl<'a> TermExporter<'a> {
                 ref param_ty,
                 ref body_ty,
                 ..
-            } => {
-                if let Term::Lam { body, .. } = expr {
+            } => match expr {
+                Term::Lam { body, .. } => {
                     self.push_local(mult, (**param_ty).clone(), None);
                     let r = self.check_no_promoted_universe_clash(body_ty, body, depth + 1);
                     self.pop_local();
                     r?;
                 }
-            }
+                Term::If {
+                    then_br, else_br, ..
+                } => {
+                    self.check_no_promoted_universe_clash(&exp_w, then_br, depth + 1)?;
+                    self.check_no_promoted_universe_clash(&exp_w, else_br, depth + 1)?;
+                }
+                Term::LazyVal(inner) | Term::Force(inner) => {
+                    self.check_no_promoted_universe_clash(&exp_w, inner, depth + 1)?;
+                }
+                Term::Let { .. } => {
+                    let mut pushed = 0usize;
+                    let mut cur = expr;
+                    let mut loop_err: Option<String> = None;
+                    while let Term::Let {
+                        mult: lmult,
+                        ty: lty,
+                        val,
+                        body,
+                    } = cur
+                    {
+                        if let Err(e) = self.charge_work(1) {
+                            loop_err = Some(e);
+                            break;
+                        }
+                        let bound_arity = match self.bound_prop_arity(lty, val, depth + 1) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                loop_err = Some(e);
+                                break;
+                            }
+                        };
+                        self.push_local(*lmult, (**lty).clone(), bound_arity);
+                        pushed += 1;
+                        cur = body;
+                    }
+                    let res = if let Some(e) = loop_err {
+                        Err(e)
+                    } else {
+                        let shifted_exp = exp_w.shift(pushed as isize, 0);
+                        self.check_no_promoted_universe_clash(&shifted_exp, cur, depth + 1)
+                    };
+                    self.pop_locals(pushed);
+                    res?;
+                }
+                Term::LetPair { pair, body } => {
+                    let (fst_mult, fst_ty, snd_ty) = self.resolve_let_pair_sigma(pair)?;
+                    self.push_local(fst_mult, fst_ty, None);
+                    self.push_local(Usage::Many, snd_ty, None);
+                    let shifted_exp = exp_w.shift(2, 0);
+                    let res = self.check_no_promoted_universe_clash(&shifted_exp, body, depth + 1);
+                    self.pop_locals(2);
+                    res?;
+                }
+                Term::Borrow { target, obs, cont } => {
+                    self.push_borrow_cont_locals(target, obs, depth + 1)?;
+                    let shifted_exp = exp_w.shift(2, 0);
+                    let res = self.check_no_promoted_universe_clash(&shifted_exp, cont, depth + 1);
+                    self.pop_locals(2);
+                    res?;
+                }
+                Term::Match {
+                    scrutinee, arms, ..
+                } => {
+                    if !arms.is_empty() {
+                        let scrut = self.resolve_match_scrutinee(scrutinee)?;
+                        let mut sb = MAX_SUBST_NODES;
+                        for arm in arms {
+                            let n_fields =
+                                self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut sb)?;
+                            let shifted_exp = if n_fields == 0 {
+                                exp_w.clone()
+                            } else {
+                                exp_w.shift(n_fields as isize, 0)
+                            };
+                            let r = self.check_no_promoted_universe_clash(
+                                &shifted_exp,
+                                &arm.body,
+                                depth + 1,
+                            );
+                            self.pop_locals(n_fields);
+                            r?;
+                        }
+                    }
+                }
+                Term::App { .. } => {
+                    let w = whnf(self.env, expr, EXPORT_WHNF_FUEL).unwrap_or_else(|_| expr.clone());
+                    if w != *expr {
+                        self.check_no_promoted_universe_clash(&exp_w, &w, depth + 1)?;
+                    }
+                }
+                Term::Sort(_)
+                | Term::Var(_)
+                | Term::Global(_)
+                | Term::Pi { .. }
+                | Term::Sigma { .. }
+                | Term::Pair { .. }
+                | Term::UnitTy
+                | Term::UnitVal
+                | Term::BoolTy
+                | Term::BoolVal(_)
+                | Term::IntTy(_)
+                | Term::IntVal(_, _)
+                | Term::StrTy
+                | Term::StrVal(_)
+                | Term::BytesTy
+                | Term::BytesVal(_)
+                | Term::PrimOp { .. }
+                | Term::ArrayTy { .. }
+                | Term::LazyTy(_)
+                | Term::IsFlat(_)
+                | Term::FlatProof(_)
+                | Term::DataTy { .. }
+                | Term::Ctor { .. }
+                | Term::Rec { .. }
+                | Term::Eq { .. }
+                | Term::Refl { .. }
+                | Term::BorrowTy(_)
+                | Term::TryAlt { .. } => {}
+            },
             _ => {}
         }
         Ok(())
@@ -1673,6 +2298,7 @@ impl<'a> TermExporter<'a> {
     }
 
     fn emit_term(&mut self, term: &Term, depth: usize) -> Result<String, String> {
+        self.charge_work(1)?;
         if depth > MAX_TERM_EXPORT_DEPTH {
             return Err("exceeded Lean export nesting depth limit".into());
         }
@@ -1690,6 +2316,10 @@ impl<'a> TermExporter<'a> {
                 body,
             } = cur
             {
+                if let Err(e) = self.charge_work(1) {
+                    loop_err = Some(e);
+                    break;
+                }
                 let vname = format!("v{}", self.locals.len());
                 let (ty_s, bound_prop_arity) =
                     match self.rewrite_lean_prop_type_for_val(ty, val, depth + 1) {
@@ -1985,28 +2615,49 @@ impl<'a> TermExporter<'a> {
                 let tgt_s = self.emit_term(target, depth + 1)?;
                 let tgt_ty = infer_with_locals(self.env, &self.locals, target)
                     .map_err(|e| format!("cannot infer Borrow target type: {e:?}"))?;
-                let tgt_ty_s = self.emit_term(&tgt_ty, depth + 1)?;
+                // `R16-HB-09`: mirror `Term::Let` — rewrite `Comp`/`Borrow` -> `Prop` codomain
+                // (or verify no promoted universe clash) and propagate `tgt_prop_arity`.
+                let (tgt_ty_s, tgt_prop_arity) =
+                    match self.rewrite_lean_prop_type_for_val(&tgt_ty, target, depth + 1)? {
+                        Some((rewritten, arity)) => (rewritten, Some(arity)),
+                        None => {
+                            self.check_no_promoted_universe_clash(&tgt_ty, target, depth + 1)?;
+                            (self.emit_term(&tgt_ty, depth + 1)?, None)
+                        }
+                    };
                 let tgt_whnf =
                     whnf(self.env, &tgt_ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| tgt_ty.clone());
                 let v_tgt = format!("v{}", self.locals.len());
-                // `BUG-X1`: `obs` sees `BorrowTy(whnf(tgt_ty))` matching `glam-kernel`.
-                self.push_local(Usage::Many, borrow_wrap(tgt_whnf), None);
+                // `BUG-X1` + `R16-HB-09`: `obs` sees `BorrowTy(whnf(tgt_ty))` and `tgt_prop_arity`.
+                self.push_local(Usage::Many, borrow_wrap(tgt_whnf), tgt_prop_arity);
                 let obs_s = self.emit_term(obs, depth + 1);
                 let obs_ty = infer_with_locals(self.env, &self.locals, obs)
                     .map_err(|e| format!("cannot infer Borrow obs type: {e:?}"));
-                let obs_ty_s = obs_ty
-                    .as_ref()
-                    .ok()
-                    .and_then(|ot| self.emit_term(ot, depth + 1).ok());
+                let obs_meta = match &obs_ty {
+                    Ok(ot) => match self.rewrite_lean_prop_type_for_val(ot, obs, depth + 1) {
+                        Ok(Some((rewritten, arity))) => Ok((Some(rewritten), Some(arity))),
+                        Ok(None) => {
+                            if let Err(e) =
+                                self.check_no_promoted_universe_clash(ot, obs, depth + 1)
+                            {
+                                Err(e)
+                            } else {
+                                Ok((self.emit_term(ot, depth + 1).ok(), None))
+                            }
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(_) => Ok((None, None)),
+                };
                 self.pop_local();
                 let obs_s = obs_s?;
                 let obs_ty = obs_ty?;
+                let (obs_ty_s, obs_prop_arity) = obs_meta?;
                 let v_obs = format!("v{}", self.locals.len() + 1);
-                self.push_local(Usage::Many, tgt_ty, None);
-                self.push_local(Usage::Many, obs_ty, None);
+                self.push_local(Usage::Many, tgt_ty, tgt_prop_arity);
+                self.push_local(Usage::Many, obs_ty, obs_prop_arity);
                 let cont_s = self.emit_term(cont, depth + 1);
-                self.pop_local();
-                self.pop_local();
+                self.pop_locals(2);
                 let cont_s = cont_s?;
                 if let Some(ots) = obs_ty_s {
                     Ok(format!(
@@ -2046,11 +2697,9 @@ impl<'a> TermExporter<'a> {
                     && let Some(cdecl) = decl.ctors.get(*ctor_idx)
                 {
                     let mut sb = MAX_SUBST_NODES;
-                    for (fi, ((_, fty), fval)) in cdecl.fields.iter().zip(fields.iter()).enumerate()
-                    {
-                        let mut subst_vals = type_args.clone();
-                        subst_vals.extend_from_slice(&fields[..fi]);
-                        if let Ok(inst_fty) = try_subst_params(fty, &subst_vals, &mut sb) {
+                    // `R16-HB-05`: constructor field types only depend on `type_args` (never prior fields).
+                    for ((_, fty), fval) in cdecl.fields.iter().zip(fields.iter()) {
+                        if let Ok(inst_fty) = try_subst_params(fty, type_args, &mut sb) {
                             if let Some(p_arity) = comp_borrow_codomain_arity(self.env, &inst_fty)
                                 && self.term_emitted_prop_arity(fval, depth + 1)? == Some(p_arity)
                             {
@@ -2080,25 +2729,10 @@ impl<'a> TermExporter<'a> {
                 let scrut_s = self.emit_term(scrutinee, depth + 1)?;
                 let mut ret_s = self.emit_term(ret_ty, depth + 1)?;
                 let ret_comp_arity = comp_borrow_codomain_arity(self.env, ret_ty);
-                let scrut_ty = infer_with_locals(self.env, &self.locals, scrutinee)
-                    .map_err(|e| format!("cannot infer Match scrutinee type: {e:?}"))?;
-                let mut inner_ty = whnf(self.env, &scrut_ty, EXPORT_WHNF_FUEL)
-                    .map_err(|e| format!("cannot normalize Match scrutinee type: {e:?}"))?;
-                let is_borrowed = matches!(inner_ty, Term::BorrowTy(_));
-                if let Term::BorrowTy(ref inner) = inner_ty {
-                    inner_ty = whnf(self.env, inner, EXPORT_WHNF_FUEL)
-                        .map_err(|e| format!("cannot normalize BorrowTy scrutinee: {e:?}"))?;
-                }
-                let Term::DataTy {
-                    name: ref data_name,
-                    args: ref type_args,
-                } = inner_ty
-                else {
-                    return Err("Match scrutinee did not reduce to DataTy".into());
-                };
+                let scrut = self.resolve_match_scrutinee(scrutinee)?;
                 // `BUG-X3`: emit Lean 4 structure projection `((scrut).f{idx} : ret)` for single-arm
                 // variable projections on emitted `structure`s so kernel structure-eta `Refl` proofs hold!
-                if self.structure_inds.contains(data_name)
+                if self.structure_inds.contains(&scrut.data_name)
                     && arms.len() == 1
                     && arms[0].ctor_idx == 0
                     && let Term::Var(v) = arms[0].body
@@ -2107,14 +2741,11 @@ impl<'a> TermExporter<'a> {
                     let field_idx = arms[0].field_count - 1 - v;
                     return Ok(format!("(({scrut_s}).f{field_idx} : {ret_s})"));
                 }
-                let (ind_name, ctor_names) = self.lookup_inductive_and_ctors(data_name)?;
-                let decl = self.env.get_inductive(data_name).ok_or_else(|| {
-                    format!("inductive '{data_name}' not registered in export Env")
-                })?;
+                let (ind_name, ctor_names) = self.lookup_inductive_and_ctors(&scrut.data_name)?;
                 if arms.is_empty() {
                     return Ok(format!("((nomatch {scrut_s}) : {ret_s})"));
                 }
-                let n_idx_wildcards = self.indexed_inds.get(data_name).copied().unwrap_or(0);
+                let n_idx_wildcards = self.indexed_inds.get(&scrut.data_name).copied().unwrap_or(0);
                 let mut subst_budget = MAX_SUBST_NODES;
                 let mut rendered_arms = Vec::with_capacity(arms.len());
                 let mut arm_prop_arities: Vec<Option<usize>> = Vec::with_capacity(arms.len());
@@ -2122,40 +2753,36 @@ impl<'a> TermExporter<'a> {
                     let cname = ctor_names
                         .get(arm.ctor_idx)
                         .ok_or_else(|| format!("invalid Match arm ctor_idx {}", arm.ctor_idx))?;
-                    let cdecl = decl
-                        .ctors
-                        .get(arm.ctor_idx)
-                        .ok_or_else(|| format!("missing CtorDecl {}", arm.ctor_idx))?;
                     let base = self.locals.len();
-                    let mut pat_vars = Vec::with_capacity(n_idx_wildcards + arm.field_count);
+                    let n_fields =
+                        self.push_match_arm_locals(&scrut, arm.ctor_idx, &mut subst_budget)?;
+                    let mut pat_vars = Vec::with_capacity(n_idx_wildcards + n_fields);
                     for _ in 0..n_idx_wildcards {
                         pat_vars.push("_".to_string());
                     }
-                    for (fi, (fm, ft)) in cdecl.fields.iter().enumerate() {
-                        let inst = try_subst_params(ft, type_args, &mut subst_budget)?;
-                        let shifted = inst.shift(fi as isize, 0);
+                    for fi in 0..n_fields {
                         pat_vars.push(format!("v{}", base + fi));
-                        // `BUG-X1` + `R15-S4-05`: under borrowed Match, only non-erased
-                        // (`*fm != Usage::Zero`) non-copyable fields are wrapped in `BorrowTy`.
-                        let field_local = if is_borrowed
-                            && *fm != Usage::Zero
-                            && !is_copyable_type_with_locals(self.env, &self.locals, &shifted)
-                        {
-                            (Usage::Many, borrow_wrap(shifted))
-                        } else {
-                            (*fm, shifted)
-                        };
-                        self.push_local(field_local.0, field_local.1, None);
                     }
                     let arm_arity = if ret_comp_arity.is_some() {
                         self.term_emitted_prop_arity(&arm.body, depth + 1)
                     } else {
                         Ok(None)
                     };
+                    // `R16-HB-08`: check each arm body against `ret_ty` (shifted for arm fields)
+                    // for promoted higher-universe clashes!
+                    let arm_clash = if self.promoted_levels.is_empty() {
+                        Ok(())
+                    } else {
+                        let ret_ty_arm = if n_fields == 0 {
+                            ret_ty.as_ref().clone()
+                        } else {
+                            ret_ty.shift(n_fields as isize, 0)
+                        };
+                        self.check_no_promoted_universe_clash(&ret_ty_arm, &arm.body, depth + 1)
+                    };
                     let arm_body = self.emit_term(&arm.body, depth + 1);
-                    for _ in 0..cdecl.fields.len() {
-                        self.pop_local();
-                    }
+                    self.pop_locals(n_fields);
+                    arm_clash?;
                     arm_prop_arities.push(arm_arity?);
                     let arm_body = arm_body?;
                     if pat_vars.is_empty() {
@@ -2186,14 +2813,17 @@ impl<'a> TermExporter<'a> {
             Term::Eq { ty, lhs, rhs } => {
                 self.check_no_promoted_universe_clash(ty, lhs, depth + 1)?;
                 self.check_no_promoted_universe_clash(ty, rhs, depth + 1)?;
-                let t = if comp_borrow_codomain_arity(self.env, ty) == Some(0) {
+                // `R16-HB-06`: rewrite `Comp`/`Borrow` -> `Prop` at ANY arity `k >= 0`.
+                let t = if let Some(k) = comp_borrow_codomain_arity(self.env, ty) {
                     let la = self.term_emitted_prop_arity(lhs, depth + 1)?;
                     let ra = self.term_emitted_prop_arity(rhs, depth + 1)?;
                     if la != ra {
                         return Err("Eq mixes erased Lean Prop and Type sorts".into());
                     }
-                    if la == Some(0) {
-                        "Prop".to_string()
+                    if la == Some(k)
+                        && let Some(rw) = self.rewrite_pi_codomain_to_prop(ty, k, depth + 1)?
+                    {
+                        rw
                     } else {
                         self.emit_term(ty, depth + 1)?
                     }
@@ -2206,10 +2836,12 @@ impl<'a> TermExporter<'a> {
             }
             Term::Refl { ty, val } => {
                 self.check_no_promoted_universe_clash(ty, val, depth + 1)?;
-                let t = if comp_borrow_codomain_arity(self.env, ty) == Some(0)
-                    && self.term_emitted_prop_arity(val, depth + 1)? == Some(0)
+                // `R16-HB-06`: rewrite `Comp`/`Borrow` -> `Prop` at ANY arity `k >= 0`.
+                let t = if let Some(k) = comp_borrow_codomain_arity(self.env, ty)
+                    && self.term_emitted_prop_arity(val, depth + 1)? == Some(k)
+                    && let Some(rw) = self.rewrite_pi_codomain_to_prop(ty, k, depth + 1)?
                 {
-                    "Prop".to_string()
+                    rw
                 } else {
                     self.emit_term(ty, depth + 1)?
                 };
@@ -2579,6 +3211,8 @@ pub fn export_erased_term_to_lean(
         )
     };
     let empty_prop_arity = BTreeMap::new();
+    let empty_lean_prop_arity = BTreeMap::new();
+    let empty_eff_univ = BTreeMap::new();
     let empty_promoted = BTreeMap::new();
     let mut exporter = TermExporter::new(
         &env,
@@ -2587,6 +3221,8 @@ pub fn export_erased_term_to_lean(
         &structure_inds,
         &indexed_inds,
         &empty_prop_arity,
+        &empty_lean_prop_arity,
+        &empty_eff_univ,
         &empty_promoted,
     );
     exporter.emit_term(term, 0)
@@ -2767,7 +3403,9 @@ pub fn export_resolved_object_to_lean(
     let mut theorem_names = Vec::new();
     let mut structure_inds: BTreeSet<String> = canonical_records.keys().cloned().collect();
     let mut indexed_inds: BTreeMap<String, usize> = BTreeMap::new();
-    let mut slot_prop_arity: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut slot_rewritten_prop_arity: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut slot_lean_prop_arity: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut slot_effective_universe: BTreeMap<String, u32> = BTreeMap::new();
     let mut promoted_levels: BTreeMap<String, u32> = BTreeMap::new();
 
     // 6a. Canonical synthetic record `structure`s (gives Lean 4 definitional structure eta, `BUG-X3`,
@@ -2828,6 +3466,22 @@ pub fn export_resolved_object_to_lean(
         if scc.iter().any(|n| !allowed.contains(n)) {
             continue;
         }
+        // `R16-HC-03`: immediately skip any slot/SCC whose upstream dependency was dropped during
+        // emission so downstream slots don't waste `TermExporter` work on already-doomed closures.
+        let scc_set: BTreeSet<&str> = scc.iter().map(String::as_str).collect();
+        if let Some(bad_dep) = scc.iter().find_map(|name| {
+            slot_deps.get(name).and_then(|deps| {
+                deps.iter()
+                    .find(|d| !scc_set.contains(d.as_str()) && !allowed.contains(*d))
+            })
+        }) {
+            let reason = format!("depends on skipped slot '{bad_dep}'");
+            for name in scc {
+                allowed.remove(&name);
+                skipped.insert(name, reason.clone());
+            }
+            continue;
+        }
         if scc.len() > 1 {
             // Mutually recursive `:data` SCC (`BUG-X5` + `R15-S4-01`): unify `scc_level` across all
             // members of the `mutual` block and propagate promoted universe levels downstream.
@@ -2844,7 +3498,9 @@ pub fn export_resolved_object_to_lean(
                         &allowed,
                         &structure_inds,
                         &indexed_inds,
-                        &slot_prop_arity,
+                        &slot_rewritten_prop_arity,
+                        &slot_lean_prop_arity,
+                        &slot_effective_universe,
                         &promoted_levels,
                         name,
                         params,
@@ -2886,7 +3542,9 @@ pub fn export_resolved_object_to_lean(
                         &allowed,
                         &structure_inds,
                         &indexed_inds,
-                        &slot_prop_arity,
+                        &slot_rewritten_prop_arity,
+                        &slot_lean_prop_arity,
+                        &slot_effective_universe,
                         &scc_promoted,
                         name,
                         params,
@@ -2949,7 +3607,9 @@ pub fn export_resolved_object_to_lean(
                     &allowed,
                     &structure_inds,
                     &indexed_inds,
-                    &slot_prop_arity,
+                    &slot_rewritten_prop_arity,
+                    &slot_lean_prop_arity,
+                    &slot_effective_universe,
                     &promoted_levels,
                     name,
                     params,
@@ -2974,7 +3634,9 @@ pub fn export_resolved_object_to_lean(
                     &allowed,
                     &structure_inds,
                     &indexed_inds,
-                    &slot_prop_arity,
+                    &slot_rewritten_prop_arity,
+                    &slot_lean_prop_arity,
+                    &slot_effective_universe,
                     &decl_promoted,
                     name,
                     params,
@@ -3007,7 +3669,9 @@ pub fn export_resolved_object_to_lean(
                     &allowed,
                     &structure_inds,
                     &indexed_inds,
-                    &slot_prop_arity,
+                    &slot_rewritten_prop_arity,
+                    &slot_lean_prop_arity,
+                    &slot_effective_universe,
                     &promoted_levels,
                     name,
                     fields,
@@ -3035,7 +3699,9 @@ pub fn export_resolved_object_to_lean(
                     Some(&allowed),
                     &structure_inds,
                     &indexed_inds,
-                    &slot_prop_arity,
+                    &slot_rewritten_prop_arity,
+                    &slot_lean_prop_arity,
+                    &slot_effective_universe,
                     &promoted_levels,
                 );
                 match exp.emit_term(contract, 0) {
@@ -3046,7 +3712,13 @@ pub fn export_resolved_object_to_lean(
                             sanitize_lean_comment(name)
                         );
                         let _ = writeln!(body, "axiom {} : {ty_s}\n", slot_lean_name(name));
-                        slot_prop_arity.insert(name.clone(), None);
+                        slot_rewritten_prop_arity.insert(name.clone(), None);
+                        slot_lean_prop_arity
+                            .insert(name.clone(), native_prop_codomain_arity(&env, contract));
+                        if let Ok(Term::Sort(s)) = whnf(&env, contract, EXPORT_WHNF_FUEL) {
+                            slot_effective_universe
+                                .insert(name.clone(), if s.is_prop() { 0 } else { s.level() });
+                        }
                         exported_abstracts.push(name.clone());
                     }
                     Err(e) => {
@@ -3067,7 +3739,9 @@ pub fn export_resolved_object_to_lean(
                     Some(&allowed),
                     &structure_inds,
                     &indexed_inds,
-                    &slot_prop_arity,
+                    &slot_rewritten_prop_arity,
+                    &slot_lean_prop_arity,
+                    &slot_effective_universe,
                     &promoted_levels,
                 );
                 let (ty_res, rewritten_prop_arity) = match exp
@@ -3096,8 +3770,22 @@ pub fn export_resolved_object_to_lean(
                     }
                 };
                 let val_res = exp.emit_term(elab, 0);
-                match (ty_res, val_res) {
-                    (Ok(ty_s), Ok(val_s)) => {
+                let eff_u_res: Result<Option<u32>, String> =
+                    if ty_res.is_ok() && val_res.is_ok() {
+                        if let Ok(Term::Sort(s)) = whnf(&env, contract, EXPORT_WHNF_FUEL) {
+                            if s.is_prop() || rewritten_prop_arity == Some(0) {
+                                Ok(Some(0))
+                            } else {
+                                exp.effective_lean_universe_of_type(elab, 0).map(Some)
+                            }
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                match (ty_res, val_res, eff_u_res) {
+                    (Ok(ty_s), Ok(val_s), Ok(eff_u)) => {
                         let lname = slot_lean_name(name);
                         let _ = writeln!(body, "-- Slot `{}`", sanitize_lean_comment(name));
                         if is_prop {
@@ -3106,10 +3794,16 @@ pub fn export_resolved_object_to_lean(
                         } else {
                             let _ = writeln!(body, "def {lname} : {ty_s} :=\n  {val_s}\n");
                         }
-                        slot_prop_arity.insert(name.clone(), rewritten_prop_arity);
+                        slot_rewritten_prop_arity.insert(name.clone(), rewritten_prop_arity);
+                        let lean_prop_arity = rewritten_prop_arity
+                            .or_else(|| native_prop_codomain_arity(&env, contract));
+                        slot_lean_prop_arity.insert(name.clone(), lean_prop_arity);
+                        if let Some(u) = eff_u {
+                            slot_effective_universe.insert(name.clone(), u);
+                        }
                         exported_terms.push(name.clone());
                     }
-                    (Err(e), _) | (_, Err(e)) => {
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                         allowed.remove(name);
                         skipped.insert(name.clone(), e);
                     }
@@ -3439,7 +4133,9 @@ fn compute_data_lean_level(
     allowed: &BTreeSet<String>,
     structure_inds: &BTreeSet<String>,
     indexed_inds: &BTreeMap<String, usize>,
-    slot_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_rewritten_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_lean_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_effective_universe: &BTreeMap<String, u32>,
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     params: &[(Usage, Term)],
@@ -3453,7 +4149,9 @@ fn compute_data_lean_level(
         Some(allowed),
         structure_inds,
         indexed_inds,
-        slot_prop_arity,
+        slot_rewritten_prop_arity,
+        slot_lean_prop_arity,
+        slot_effective_universe,
         promoted_levels,
     );
     for (pm, pty) in params {
@@ -3488,7 +4186,9 @@ fn emit_data_decl_lean(
     allowed: &BTreeSet<String>,
     structure_inds: &BTreeSet<String>,
     indexed_inds: &BTreeMap<String, usize>,
-    slot_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_rewritten_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_lean_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_effective_universe: &BTreeMap<String, u32>,
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     params: &[(Usage, Term)],
@@ -3505,7 +4205,9 @@ fn emit_data_decl_lean(
         Some(allowed),
         structure_inds,
         indexed_inds,
-        slot_prop_arity,
+        slot_rewritten_prop_arity,
+        slot_lean_prop_arity,
+        slot_effective_universe,
         promoted_levels,
     );
     let mut param_binders = Vec::with_capacity(params.len());
@@ -3617,7 +4319,9 @@ fn emit_struct_decl_lean(
     allowed: &BTreeSet<String>,
     structure_inds: &BTreeSet<String>,
     indexed_inds: &BTreeMap<String, usize>,
-    slot_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_rewritten_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_lean_prop_arity: &BTreeMap<String, Option<usize>>,
+    slot_effective_universe: &BTreeMap<String, u32>,
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     fields: &[(String, Term)],
@@ -3631,7 +4335,9 @@ fn emit_struct_decl_lean(
         Some(allowed),
         structure_inds,
         indexed_inds,
-        slot_prop_arity,
+        slot_rewritten_prop_arity,
+        slot_lean_prop_arity,
+        slot_effective_universe,
         promoted_levels,
     );
     let mut ftys = Vec::with_capacity(fields.len());
@@ -4456,5 +5162,202 @@ mod tests {
         assert_eq!(exp_big.exported_terms.len(), 2_000);
         assert!(exp_big.skipped_slots.is_empty());
         assert!(exp_big.lean_source.contains("def slot_c1999 : Prop"));
+    }
+
+    #[test]
+    fn audit_r16_c_lean_export_unified_borrow_ctor_eq_match_dos() {
+        let mut store = SpecStore::new();
+        let check_and_export = |store: &mut SpecStore, src: &str, label: &str| -> LeanObjectExport {
+            let doc = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse {label}: {e:?}"));
+            let root = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep = check_object(store, &mut CheckCache::new(), &std_eval_env(), root)
+                .unwrap_or_else(|e| panic!("check {label}: {e:?}"));
+            export_resolved_object_to_lean(&rep.resolved, label)
+        };
+
+        // 1. R16-HA-06 & R16-HB-09 & R16-HB-06 & R16-HB-07:
+        //    Borrow of Comp/Prop, Match returning Comp/Prop (arity 0 & arity 1), Let returning
+        //    arity-1 Comp/Prop, and higher-arity (k=1) Eq/Refl over Comp(0) -> Prop!
+        let src_prop_erasure = r#"(:tx
+          (:data Flag () (A) (B))
+          (:introduce borrow_comp_prop : (:Eq :U64 42 42) =
+            (:let ($t : (:Comp 0)) (:pi (($b : (:& :U64))) (:Eq :U64 0 0))
+              (:borrow $t as &br ($u : :Unit)
+                ()
+                (:refl :U64 42))))
+          (:introduce borrow_lin_comp : (:Comp 0 :linear) =
+            (:let (!t : (:Comp 0 :linear)) (:pi :linear (($x : :U64)) (:Eq :U64 0 0))
+              (:borrow !t as &b ($r : :U64)
+                0
+                !t)))
+          (:introduce match_arity0 : (:pi (($x : Flag)) (:Comp 0 :linear)) =
+            (:lam (($x : Flag))
+              (:match $x Flag (:Comp 0 :linear)
+                (:arm A () (:pi :linear (($y : :U64)) (:Eq :U64 0 0)))
+                (:arm B () (:pi :linear (($y : :U64)) (:Eq :U64 1 1))))))
+          (:introduce match_arity1 : (:pi (($t : Flag)) (:pi (($x : :U64)) (:Comp 0))) =
+            (:lam (($t : Flag))
+              (:match $t Flag (:pi (($x : :U64)) (:Comp 0))
+                (:arm A () (:lam (($x : :U64)) (:pi (($b : (:& :U64))) (:Eq :U64 $x $x))))
+                (:arm B () (:lam (($x : :U64)) (:pi (($b : (:& :U64))) (:Eq :U64 $x $x)))))))
+          (:introduce let_arity1 : (:pi (($x : :U64)) (:Comp 0)) =
+            (:let ($k : :U64) 0
+              (:lam (($x : :U64)) (:pi (($b : (:& :U64))) (:Eq :U64 $x $x)))))
+          (:abstract my_prop_abs : :Prop)
+          (:introduce use_my_prop_abs : (:pi ((~p : my_prop_abs)) my_prop_abs) =
+            (:lam ((~p : my_prop_abs)) ~p))
+          (:introduce eq_fn_borrow_prop :
+            (:Eq (:pi (($x : :U64)) (:Comp 0))
+                 (:lam (($x : :U64)) (:pi (($b : (:& :U64))) (:Eq :U64 $x $x)))
+                 (:lam (($x : :U64)) (:pi (($b : (:& :U64))) (:Eq :U64 $x $x)))) =
+            (:refl (:pi (($x : :U64)) (:Comp 0))
+                   (:lam (($x : :U64)) (:pi (($b : (:& :U64))) (:Eq :U64 $x $x)))))
+        )"#;
+        let exp_prop = check_and_export(&mut store, src_prop_erasure, "audit/r16_c_prop");
+        maybe_dump_lean("audit_r16_c_prop.lean", &exp_prop.lean_source);
+        assert!(
+            exp_prop.skipped_slots.is_empty(),
+            "R16-HA-06/HB-06/HB-07/HB-09 slots must export cleanly, skipped: {:?}",
+            exp_prop.skipped_slots
+        );
+        assert!(
+            exp_prop
+                .lean_source
+                .contains("def slot_match_5f_arity0 : ((v0 : slot_Flag) → Prop)"),
+            "R16-HA-06: match_arity0 must rewrite codomain to Prop:\n{}",
+            exp_prop.lean_source
+        );
+        assert!(
+            exp_prop
+                .lean_source
+                .contains("def slot_match_5f_arity1 : ((v0 : slot_Flag) → ((v1 : (BitVec 64)) → Prop))"),
+            "R16-HB-07: match_arity1 must rewrite codomain to Prop:\n{}",
+            exp_prop.lean_source
+        );
+        assert!(
+            exp_prop
+                .lean_source
+                .contains("def slot_let_5f_arity1 : ((v0 : (BitVec 64)) → Prop)"),
+            "R16-HB-07: let_arity1 must rewrite codomain to Prop:\n{}",
+            exp_prop.lean_source
+        );
+        assert!(
+            exp_prop
+                .lean_source
+                .contains("(@Eq ((v0 : (BitVec 64)) → Prop)"),
+            "R16-HB-06: Eq/Refl over k=1 Comp(0)->Prop must rewrite to Prop:\n{}",
+            exp_prop.lean_source
+        );
+        assert!(
+            exp_prop.lean_source.contains("def slot_borrow_5f_lin_5f_comp : Prop"),
+            "R16-HA-06/HB-09: borrow_lin_comp must rewrite to Prop:\n{}",
+            exp_prop.lean_source
+        );
+        assert!(
+            exp_prop
+                .lean_source
+                .contains("theorem slot_use_5f_my_5f_prop_5f_abs : ((v0 : slot_my_5f_prop_5f_abs) → slot_my_5f_prop_5f_abs)"),
+            "native Prop abstract slot must preserve theorem emission:\n{}",
+            exp_prop.lean_source
+        );
+
+        // 2. R16-HB-05 & R16-HB-08: Ctor field index bug (`&fields[..fi]`), Match/If promoted
+        //    universe clashes must ALL be cleanly skipped (never emitting ill-typed Lean 4!).
+        let src_clashes = r#"(:tx
+          (:data Tag () (A) (B))
+          (:data Pair2 ((~A : (:Type 0)) (~B : (:Type 0)))
+            (MkPair2 ($ ~A) ($ ~B)))
+          (:data NonUnif ((~T : (:Type 0)))
+            (leaf ($ ~T))
+            (nest ($ (:Data ^NonUnif (:Data ^Pair2 ~T ~T)))))
+          (:data Holder ((~S : (:Type 1)))
+            (mk ($ :U64) (~ ~S)))
+          (:data HolderComp ((~S : (:Comp 1)))
+            (mk ($ :U64) (~ ~S)))
+          (:introduce bad_ctor_univ : (:Data Holder (:Type 0)) =
+            (:ctor Holder.mk (:type-args (:Type 0)) 0 (:Data NonUnif :U64)))
+          (:introduce bad_ctor_prop : (:Data HolderComp (:Comp 0)) =
+            (:ctor HolderComp.mk (:type-args (:Comp 0)) 0 (:pi (($b : (:& :U64))) (:Eq :U64 0 0))))
+          (:introduce bad_match_ty : (:pi (($t : Tag)) (:Type 0)) =
+            (:lam (($t : Tag))
+              (:match $t Tag (:Type 0)
+                (:arm A () :U64)
+                (:arm B () (:Data NonUnif :U64)))))
+          (:introduce mk_nonunif : (:pi (($b : :Bool)) (:pi ((~T : (:Type 0))) (:Type 0))) =
+            (:lam (($b : :Bool))
+              (:if $b
+                (:lam ((~T : (:Type 0))) (:Data NonUnif ~T))
+                (:lam ((~T : (:Type 0))) (:Data NonUnif ~T)))))
+        )"#;
+        let exp_clashes = check_and_export(&mut store, src_clashes, "audit/r16_c_clashes");
+        maybe_dump_lean("audit_r16_c_clashes.lean", &exp_clashes.lean_source);
+        let skipped_clashes: BTreeSet<&str> = exp_clashes
+            .skipped_slots
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect();
+        for must_skip in ["bad_ctor_univ", "bad_ctor_prop", "bad_match_ty", "mk_nonunif"] {
+            assert!(
+                skipped_clashes.contains(must_skip),
+                "R16-HB-05/08: '{must_skip}' must be cleanly skipped; exported={:?}, skipped={:?}",
+                exp_clashes.exported_terms,
+                exp_clashes.skipped_slots
+            );
+        }
+
+        // 3. R16-HC-03: Exponential `O(2^N)` slot-DAG CPU DoS in `effective_lean_universe_of_type`
+        //    (`Z00..Z30`) AND `is_lean_prop_valued_type_inner` (`G00..G30`) must finish in O(N) (< 1s)!
+        let mut src_dag_a = String::from(
+            "(:tx\n  (:data Pair2 ((~A : (:Type 0)) (~B : (:Type 0))) (MkPair2 ($ ~A) ($ ~B)))\n\
+             (:data Nested ((~A : (:Type 0))) (Leaf ($ ~A)) (Nest ($ (:Data ^Nested (:Data ^Pair2 ~A ~A)))))\n\
+             (:introduce Z00 : (:Type 0) = :U64)\n",
+        );
+        for i in 1..=30 {
+            let _ = writeln!(
+                src_dag_a,
+                "  (:introduce Z{i:02} : (:Type 0) = (:sigma ($x : Z{:02}) Z{:02}))",
+                i - 1,
+                i - 1
+            );
+        }
+        src_dag_a.push(')');
+        let t0 = std::time::Instant::now();
+        let exp_dag_a = check_and_export(&mut store, &src_dag_a, "audit/r16_c_dag_a");
+        assert!(
+            t0.elapsed().as_secs_f64() < 1.5,
+            "R16-HC-03a: Z00..Z30 DAG took {:.2}s (expected O(N) << 1.5s)",
+            t0.elapsed().as_secs_f64()
+        );
+        assert_eq!(exp_dag_a.exported_terms.len(), 31);
+        maybe_dump_lean("audit_r16_c_dag_a.lean", &exp_dag_a.lean_source);
+
+        let mut src_dag_b = String::from(
+            "(:tx\n  (:introduce id_comp : (:pi (($T : (:Comp 0))) (:Comp 0)) = (:lam (($T : (:Comp 0))) $T))\n\
+             (:introduce G00 : (:pi (($b : :Bool)) (:Comp 0)) = (:lam (($b : :Bool)) (:pi (($x : (:& :U64))) (:Eq :U64 0 0))))\n",
+        );
+        for i in 1..=30 {
+            let _ = writeln!(
+                src_dag_b,
+                "  (:introduce G{i:02} : (:pi (($b : :Bool)) (:Comp 0)) = (:lam (($b : :Bool)) (:if $b (id_comp (G{:02} $b)) (id_comp (G{:02} $b)))))",
+                i - 1,
+                i - 1
+            );
+        }
+        src_dag_b.push(')');
+        let t1 = std::time::Instant::now();
+        let exp_dag_b = check_and_export(&mut store, &src_dag_b, "audit/r16_c_dag_b");
+        assert!(
+            t1.elapsed().as_secs_f64() < 1.5,
+            "R16-HC-03b: G00..G30 DAG took {:.2}s (expected bounded << 1.5s)",
+            t1.elapsed().as_secs_f64()
+        );
+        assert!(
+            exp_dag_b.skipped_slots.iter().any(|(s, _)| s == "G01"),
+            "R16-HC-03b: G01 passing Prop to id_comp must be skipped"
+        );
+        maybe_dump_lean("audit_r16_c_dag_b.lean", &exp_dag_b.lean_source);
     }
 }
