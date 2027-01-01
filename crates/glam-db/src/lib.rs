@@ -12,8 +12,9 @@ pub mod vcs;
 
 pub use backend::{CasSwapOutcome, SqliteBackend, StorageBackend, now_unix_s};
 pub use bundle::{
-    BUNDLE_MAGIC, BUNDLE_VERSION, CHECKER_VERSION, ExportSummary, ImportSummary, ProofImportMode,
-    decode_and_import_bundle, encode_bundle, validate_ref_target,
+    BUNDLE_MAGIC, BUNDLE_VERSION, BundleRecordTag, CHECKER_VERSION, ExportSummary, ImportSummary,
+    ProofImportMode, decode_and_import_bundle, encode_bundle, validate_ref_target,
+    validate_staged_spec_closure, verify_witness_envelope,
 };
 pub use codec::{
     WitnessPayload, format_term_brief, pack_witness_envelope, unpack_commit_envelope,
@@ -23,13 +24,14 @@ pub use demo::{seed_demo_projects, seed_demo_projects_with_force};
 pub use error::DbError;
 pub use glam_verify::LeanExportPackage;
 pub use types::{
-    CacheStats, CategoryStats, CommitNode, DiscoveryRecord, FootprintSummary, ProjectCacheStats,
-    RefEntry, RefKind, RemoteEntry, RemoteRefEntry, SemanticChangeKind, SemanticDiffEntry,
-    StoredProofCert, VerificationStatus,
+    CacheCategory, CacheStats, CategoryStats, CommitNode, DiscoveryRecord, FootprintSummary,
+    ProjectCacheStats, RefEntry, RefKind, RemoteEntry, RemoteRefEntry, SemanticChangeKind,
+    SemanticDiffEntry, StoredProofCert, VerificationStatus,
 };
 pub use vcs::{
-    ConflictDetail, GlamDb, LandOutcome, LandPolicy, VIEW_EVAL_MAX_STEPS, collect_delta_writes,
-    collect_object_vcs, default_kernel_env, eval_slot_bounded, eval_str_slot, eval_u64_slot,
+    ConflictDetail, GlamDb, LandOutcome, LandPolicy, PROOF_EVAL_MAX_STEPS, VIEW_EVAL_MAX_STEPS,
+    collect_delta_static_spec_refs, collect_delta_writes, collect_object_vcs,
+    collect_static_spec_refs, default_kernel_env, eval_slot_bounded, eval_str_slot, eval_u64_slot,
     is_doc_or_view_meta, match_meta_slot, resolve_home_dir,
 };
 
@@ -5784,6 +5786,133 @@ mod tests {
                 "R14-S5-02 V2: must NOT hit stale cache ({r2:?})"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audit_h1_h2_h4_db_regressions() {
+        use glam_obj::parse_tx_sexpr;
+        use std::sync::{Arc, Barrier};
+
+        let home = temp_home("h1_h2_h4");
+        let db = GlamDb::open(&home).unwrap();
+
+        // H1: typed enums & string parsers roundtrip cleanly.
+        for &c in CacheCategory::ALL {
+            assert_eq!(CacheCategory::parse(c.as_str()), Some(c));
+        }
+        assert_eq!(CacheCategory::parse("bogus"), None);
+        for p in [
+            LandPolicy::StrictCas,
+            LandPolicy::Tier1Only,
+            LandPolicy::AutoRebase,
+        ] {
+            assert_eq!(LandPolicy::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(
+            BundleRecordTag::from_u8(0x01),
+            Some(BundleRecordTag::Envelope)
+        );
+        assert_eq!(
+            BundleRecordTag::from_u8(0x02),
+            Some(BundleRecordTag::RefHint)
+        );
+        assert_eq!(BundleRecordTag::from_u8(0x03), None);
+
+        // H2: depth-200 WitnessPayload roundtrips cleanly across unified MAX_VC_AST_DEPTH = 256!
+        let mut e200 = SymExpr::Const(1);
+        for _ in 0..200 {
+            e200 = SymExpr::Add(Box::new(e200), Box::new(SymExpr::Const(1)));
+        }
+        let vc200 = VerificationCondition::new("d200", vec![], Pred::Eq(e200, SymExpr::Const(0)));
+        let wit = WitnessPayload {
+            claimed_goal: vc200.goal_hash(),
+            vc: vc200,
+            backend: "test".into(),
+            witness_trace: "ok".into(),
+        };
+        let env = pack_witness_envelope(&wit, HashAlg::Blake3_256);
+        assert_eq!(unpack_witness_envelope(&env).unwrap(), wit);
+
+        // R12-S5-L2: concurrent `create_project` on same name succeeds for EXACTLY 1 thread!
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let h = home.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let tdb = GlamDb::open(&h).unwrap();
+                b.wait();
+                tdb.create_project("race_proj", None).is_ok()
+            }));
+        }
+        let successes: usize = handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum();
+        assert_eq!(
+            successes, 1,
+            "R12-S5-L2: concurrent create_project must atomically succeed for exactly one caller"
+        );
+
+        // R12-S5-L3: `land_draft` targeting another draft preserves `target_entry.base_commit`!
+        let base_c = db.create_project("draft_target", None).unwrap();
+        let parent_draft = db.open_draft("draft_target", "parent", "head").unwrap();
+        assert_eq!(parent_draft.base_commit, Some(base_c.clone()));
+        let _child_draft = db
+            .open_draft("draft_target", "child", "wip/parent")
+            .unwrap();
+        let d_child = parse_tx_sexpr("(:tx (:introduce x : :U64 = 42))")
+            .unwrap()
+            .delta;
+        db.commit_delta_on_ref("draft_target", "wip/child", d_child, "t", "add x")
+            .unwrap();
+        let out = db
+            .land_draft(
+                "draft_target",
+                "wip/child",
+                "wip/parent",
+                LandPolicy::AutoRebase,
+            )
+            .unwrap();
+        assert!(matches!(out, LandOutcome::FastForward { .. }));
+        let parent_after = db.get_ref("draft_target", "wip/parent").unwrap().unwrap();
+        assert_eq!(
+            parent_after.base_commit,
+            Some(base_c.clone()),
+            "R12-S5-L3: FastForward land into a draft target must preserve target_entry.base_commit"
+        );
+
+        // Also verify Tier1Commuted into a draft target preserves `base_commit`!
+        let _child2 = db
+            .open_draft("draft_target", "child2", "wip/parent")
+            .unwrap();
+        let d_parent = parse_tx_sexpr("(:tx (:introduce p_only : :U64 = 1))")
+            .unwrap()
+            .delta;
+        db.commit_delta_on_ref("draft_target", "wip/parent", d_parent, "t", "parent edit")
+            .unwrap();
+        let d_c2 = parse_tx_sexpr("(:tx (:introduce c_only : :U64 = 2))")
+            .unwrap()
+            .delta;
+        db.commit_delta_on_ref("draft_target", "wip/child2", d_c2, "t", "child2 edit")
+            .unwrap();
+        let out2 = db
+            .land_draft(
+                "draft_target",
+                "wip/child2",
+                "wip/parent",
+                LandPolicy::AutoRebase,
+            )
+            .unwrap();
+        assert!(matches!(out2, LandOutcome::Tier1Commuted { .. }));
+        let parent_after2 = db.get_ref("draft_target", "wip/parent").unwrap().unwrap();
+        assert_eq!(
+            parent_after2.base_commit,
+            Some(base_c),
+            "R12-S5-L3: Tier1Commuted land into a draft target must preserve target_entry.base_commit"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

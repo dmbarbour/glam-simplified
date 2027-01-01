@@ -25,8 +25,8 @@ use glam_obj::sexpr::{Sexpr, parse_sexprs};
 
 use crate::vc::{Pred, SymExpr, SymMem, VCSet, VerificationCondition};
 
-/// Maximum recursive nesting depth in `vc_sexpr` forms, predicates, and expressions (`R3-S4-07`).
-const MAX_SEXPR_DEPTH: usize = 256;
+/// Maximum recursive nesting depth in `vc_sexpr` forms, predicates, and expressions (`R3-S4-07`, unified `H2`).
+const MAX_SEXPR_DEPTH: usize = crate::vc::MAX_VC_AST_DEPTH;
 /// Cumulative AST node budget across symbolic state, assumptions, and emitted VCs (`R10-S4-02`, `R13-S4-03`).
 const MAX_HOARE_PROG_NODES: usize = 65_536;
 

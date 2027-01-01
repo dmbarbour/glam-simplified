@@ -212,7 +212,7 @@ inductive HasType : Ctx → Usage → Term → Term → UsageVec → Prop where
       HasType Γ .zero resTy (.sort sRes) (UsageVec.zeros Γ.length) →
       HasType Γ mode (.borrow tgt obs cont) resTy
         (UsageVec.add (UsageVec.add u_tgt u_obs) u_cont)
-  | tryAlt {Γ mode primary fallback sndTy u1 u2 u_br} {sorts : Nat → GlamSort} :
+  | tryAlt {Γ mode primary fallback sndTy u1 u2 u_br} {sorts : Nat → GlamSort} {sFail : GlamSort} :
       mode.IsMode →
       HasType Γ mode primary (.sigma .many .boolTy sndTy) u1 →
       HasType Γ mode fallback (.sigma .many .boolTy sndTy) u2 →
@@ -223,6 +223,9 @@ inductive HasType : Ctx → Usage → Term → Term → UsageVec → Prop where
       (∀ (i : Nat) (h : i < Γ.length),
         UsageVec.getU u1 i ≠ .zero ∨ UsageVec.getU u2 i ≠ .zero →
         (sorts i).mode.isUnique = false ∧ (Γ[i].mult = .one → (sorts i).isComp = false)) →
+      (mode = .one →
+        HasType Γ .zero (Term.subst0 (.boolVal false) sndTy) (.sort sFail) (UsageVec.zeros Γ.length)) →
+      (mode = .one → sFail.isProp = true ∨ sFail.mode.isSubstructural = false) →
       HasType Γ mode (.tryAlt primary fallback) (.sigma .many .boolTy sndTy) u_br
   | eqTy {Γ mode T l r s} :
       mode.IsMode →
@@ -262,7 +265,7 @@ theorem isMode {Γ mode e T u} (h : HasType Γ mode e T u) : mode.IsMode := by
   | pi hm _ _ _ _ | lam hm _ _ _ _ _ _ | app hm _ _ _ _ | letE hm _ _ _ _ _
   | sigma hm _ _ _ _ _ _ | pair hm _ _ _ _ _ _ _ _ _ _ | letPair hm _ _ _ _ _ _ _ _ _ _
   | ifE hm _ _ _ _ | lazyTy hm _ _ | lazyVal hm _ _ _ _ _ _ | force hm _ | borrowTy hm _
-  | borrow hm _ _ _ _ _ _ _ _ _ | tryAlt hm _ _ _ _ _ | eqTy hm _ _ _ _ | refl hm _ _ _ =>
+  | borrow hm _ _ _ _ _ _ _ _ _ | tryAlt hm _ _ _ _ _ _ _ | eqTy hm _ _ _ _ | refl hm _ _ _ =>
     exact hm
 
 theorem usage_len {Γ mode e T u} (h : HasType Γ mode e T u) : u.length = Γ.length := by
@@ -297,7 +300,7 @@ theorem usage_len {Γ mode e T u} (h : HasType Γ mode e T u) : u.length = Γ.le
     rw [iht] at hlen1
     have hlen2 := UsageVec.length_add (hlen1.trans hc.symm)
     rw [hlen2, hlen1]
-  | tryAlt _ _ _ hjb _ _ _ _ _ =>
+  | tryAlt _ _ _ hjb _ _ _ _ _ _ _ =>
     have hbr := UsageVec.joinBranch_length hjb
     rw [Ctx.length_mults] at hbr
     exact hbr
@@ -358,7 +361,7 @@ theorem zero_mode_zeros {Γ e T u} (h : HasType Γ .zero e T u) :
     have hc := ihc rfl
     cases ho; cases hc
     rw [ht, UsageVec.add_zeros_zeros, UsageVec.add_zeros_zeros]
-  | @tryAlt Γ' _ _ _ _ _ _ _ _ _ _ _ hjb _ _ ih1 ih2 _ =>
+  | @tryAlt Γ' _ _ _ _ _ _ _ _ _ _ _ _ hjb _ _ _ _ ih1 ih2 _ =>
     subst hm
     have h1 := ih1 rfl
     have h2 := ih2 rfl
@@ -488,14 +491,15 @@ theorem zero_change_mults {Γ1 Γ2 e T u} (h : HasType Γ1 .zero e T u)
           (ihObs rfl hs) hfo
           (ihc rfl (SameTypes.cons rfl (SameTypes.cons rfl hs)))
           rfl rfl (ihRes rfl hs)
-    | tryAlt _ _ _ _ _ _ ih1 ih2 _ =>
+    | tryAlt _ _ _ _ _ _ _ _ ih1 ih2 _ _ =>
       intro hm Γ2 hs
       subst hm
       have hjb := UsageVec.joinBranch_zeros Γ2.mults
       rw [Ctx.length_mults] at hjb
-      exact .tryAlt (sorts := fun _ => .type0) (Or.inl rfl) (ih1 rfl hs) (ih2 rfl hs) hjb
+      exact .tryAlt (sorts := fun _ => .type0) (sFail := .type0) (Or.inl rfl) (ih1 rfl hs) (ih2 rfl hs) hjb
         (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
         (fun i _ hor => by simp [UsageVec.getU_zeros] at hor)
+        (fun h => nomatch h) (fun h => nomatch h)
     | eqTy _ _ hnb _ _ ihT ihl ihr =>
       intro _ Γ2 hs; exact .eqTy (Or.inl rfl) (ihT rfl hs) hnb (ihl rfl hs) (ihr rfl hs)
     | refl _ _ hnb _ ihT ihv =>

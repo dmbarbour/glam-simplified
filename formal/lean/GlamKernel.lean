@@ -18,6 +18,7 @@ import GlamKernel.Metatheory
 #print axioms GlamKernel.borrowTy_forbidden_in_lazyTy
 #print axioms GlamKernel.second_class_function_not_first_order
 #print axioms GlamKernel.speculation_unique_isolation
+#print axioms GlamKernel.speculation_failure_payload_discardable
 #print axioms GlamKernel.prop_sigma_no_large_elim
 #print axioms GlamKernel.subject_reduction_zero
 #print axioms GlamKernel.subject_reduction_zero_steps

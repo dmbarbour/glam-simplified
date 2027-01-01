@@ -6,33 +6,62 @@ use std::collections::BTreeMap;
 use glam_hash::{ArtifactHash, ContentHash, GoalHash, ImplHash, InterfaceHash};
 use glam_obj::{SlotPath, SpecDelta};
 
-/// Unified ref category inside `durable.sqlite`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RefKind {
-    Head,
-    Tag,
-    Draft,
-    RemoteTracking,
+macro_rules! define_str_enum {
+    ($(#[$meta:meta])* $vis:vis enum $ty:ident { $($(#[$vm:meta])* $v:ident => $s:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        $vis enum $ty { $($(#[$vm])* $v),+ }
+        impl $ty {
+            pub const ALL: &'static [Self] = &[$(Self::$v),+];
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$v => $s),+ }
+            }
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some(Self::$v),)+ _ => None }
+            }
+        }
+        const _: () = {
+            let mut i = 0;
+            while i < $ty::ALL.len() {
+                let a = $ty::ALL[i].as_str().as_bytes();
+                let mut j = i + 1;
+                while j < $ty::ALL.len() {
+                    let b = $ty::ALL[j].as_str().as_bytes();
+                    if a.len() == b.len() {
+                        let mut k = 0;
+                        let mut eq = true;
+                        while k < a.len() {
+                            if a[k] != b[k] { eq = false; break; }
+                            k += 1;
+                        }
+                        assert!(!eq, "duplicate string tag in define_str_enum!");
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        };
+    };
 }
 
-impl RefKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            RefKind::Head => "head",
-            RefKind::Tag => "tag",
-            RefKind::Draft => "draft",
-            RefKind::RemoteTracking => "remote",
-        }
+define_str_enum! {
+    /// Unified ref category inside `durable.sqlite`.
+    pub enum RefKind {
+        Head => "head",
+        Tag => "tag",
+        Draft => "draft",
+        RemoteTracking => "remote",
     }
+}
 
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "head" => Some(RefKind::Head),
-            "tag" => Some(RefKind::Tag),
-            "draft" => Some(RefKind::Draft),
-            "remote" => Some(RefKind::RemoteTracking),
-            _ => None,
-        }
+define_str_enum! {
+    /// Evictable cache category accepted by `glam cache clear --only <cat>` and `StorageBackend::clear_cache`.
+    pub enum CacheCategory {
+        Facts => "facts",
+        Proofs => "proofs",
+        Mutations => "mutations",
+        Index => "index",
+        Blobs => "blobs",
     }
 }
 
@@ -94,33 +123,15 @@ pub struct CommitNode {
     pub timestamp_s: u64,
 }
 
-/// Explicit trust/verification provenance tracked for every proof certificate in `cache.sqlite`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum VerificationStatus {
-    /// Verified locally by this node's checker at `checker_ver`.
-    VerifiedLocally,
-    /// Imported with `--lazy-proofs`; NEVER treated as proven until checked on demand!
-    UnverifiedCandidate,
-    /// Imported with `--trust-proofs` (or future PKI-signed CA trust policy).
-    TrustedExternally,
-}
-
-impl VerificationStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            VerificationStatus::VerifiedLocally => "verified_locally",
-            VerificationStatus::UnverifiedCandidate => "unverified_candidate",
-            VerificationStatus::TrustedExternally => "trusted_externally",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "verified_locally" => Some(VerificationStatus::VerifiedLocally),
-            "unverified_candidate" => Some(VerificationStatus::UnverifiedCandidate),
-            "trusted_externally" => Some(VerificationStatus::TrustedExternally),
-            _ => None,
-        }
+define_str_enum! {
+    /// Explicit trust/verification provenance tracked for every proof certificate in `cache.sqlite`.
+    pub enum VerificationStatus {
+        /// Verified locally by this node's checker at `checker_ver`.
+        VerifiedLocally => "verified_locally",
+        /// Imported with `--lazy-proofs`; NEVER treated as proven until checked on demand!
+        UnverifiedCandidate => "unverified_candidate",
+        /// Imported with `--trust-proofs` (or future PKI-signed CA trust policy).
+        TrustedExternally => "trusted_externally",
     }
 }
 

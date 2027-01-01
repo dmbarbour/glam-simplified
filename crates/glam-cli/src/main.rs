@@ -1720,4 +1720,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out16);
         let _ = std::fs::remove_dir_all(&out32);
     }
+
+    #[test]
+    fn audit_h1_h2_h4_cli_regressions() {
+        let home = temp_dir("audit_h1_h2_h4_cli");
+        let db = GlamDb::open(&home).expect("open db");
+        seed_demo_projects(&db).expect("seed demo");
+        let ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+
+        // 1. H1: single-source `CliCommand` registry + help text completeness + `shell_target_spec`.
+        let help = crate::commands::format_help_text();
+        for &cmd in crate::commands::CliCommand::ALL {
+            assert_eq!(
+                crate::commands::CliCommand::from_name(cmd.name()),
+                Some(cmd),
+                "command {} must round-trip via CliCommand::from_name",
+                cmd.name()
+            );
+            assert!(
+                help.contains(cmd.help_line()),
+                "help output must include line for {}",
+                cmd.name()
+            );
+        }
+        for flag in [
+            "--force",
+            "--entry",
+            "--only",
+            "--as",
+            "--lazy-proofs",
+            "--trust-proofs",
+            "-m <msg>",
+            "--author",
+        ] {
+            assert!(
+                help.contains(flag),
+                "help text missing documented flag {flag}"
+            );
+        }
+        for tokens in [
+            vec!["seed-demo".into()],
+            vec!["shell".into()],
+            vec!["query".into(), "search".into(), "align".into()],
+            vec![
+                "extract".into(),
+                "head".into(),
+                "--entry".into(),
+                "out.bin".into(),
+            ],
+        ] {
+            assert_eq!(
+                crate::commands::shell_target_spec(&db, "main", "align-32", &tokens),
+                "main",
+                "shell_target_spec({tokens:?}) should route to cur_proj"
+            );
+        }
+
+        // 2. H4 / R3-S5-L5: `resolve_user_config_readonly` rejects remote HTTP(S) layers cleanly
+        //    without network calls or mutating `durable.sqlite`.
+        let before_nodes = db.cache_stats().unwrap().durable_nodes.entries;
+        for url in [
+            "http://127.0.0.1:1/v1/refs/user/head",
+            "https://example.invalid/v1/cas/blake3-256/00",
+        ] {
+            let err = crate::layers::resolve_user_config_readonly(&db, &[url.into()], false)
+                .expect_err("read-only user config must reject remote HTTP(S) URLs");
+            assert!(
+                err.contains("read-only"),
+                "unexpected error for remote read-only layer '{url}': {err}"
+            );
+        }
+        let after_nodes = db.cache_stats().unwrap().durable_nodes.entries;
+        assert_eq!(before_nodes, after_nodes);
+
+        // 3. H4 / R3-S5-L6: reject silent trailing extra positional args across all subcommands.
+        let bad_invocations: &[&[&str]] = &[
+            &["project", "list", "extra"],
+            &["project", "refs", "main", "extra"],
+            &["project", "refs", "--bogus"],
+            &["draft", "list", "extra"],
+            &["draft", "drop", "wip/a", "extra"],
+            &["draft", "drop", "--bogus"],
+            &["remote", "add", "r1", "http://127.0.0.1:1", "extra"],
+            &["remote", "list", "extra"],
+            &["remote", "status", "extra"],
+            &["cache", "stats", "extra"],
+            &["view", "head", "abi.stack_align", "extra"],
+            &["query", "spec-hash", "head", "extra"],
+            &["query", "slots", "head", "extra"],
+            &["query", "mro", "head", "extra"],
+            &["query", "footprint", "abi.stack_align", "head", "extra"],
+            &["query", "blast", "abi.stack_align", "head", "extra"],
+            &["query", "search", "align", "extra"],
+            &["diff", "head", "align-32", "extra"],
+        ];
+        for argv in bad_invocations {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                dispatch(&ctx, &owned).is_err(),
+                "R3-S5-L6: command {argv:?} must reject extra/unknown arguments"
+            );
+        }
+
+        // Composite `-p` view also rejects > 1 positional arg cleanly.
+        let comp_ctx = CliContext {
+            home: home.clone(),
+            projects: vec![
+                "main".into(),
+                "glam:(:override abi.stack_align = 32)".into(),
+            ],
+            users: vec!["user".into()],
+            pure: true,
+            macro_stack: Vec::new(),
+        };
+        assert!(
+            dispatch(
+                &comp_ctx,
+                &["view".into(), "abi.stack_align".into(), "extra".into()]
+            )
+            .is_err(),
+            "R3-S5-L6: composite view must reject second positional arg"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

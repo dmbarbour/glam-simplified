@@ -80,7 +80,7 @@ impl SymState {
     }
 
     pub fn load_stack(&self, addr: &SymExpr) -> SymExpr {
-        SymExpr::select(self.stack_mem.clone(), addr.simplify()).simplify()
+        SymExpr::select(self.stack_mem.clone(), addr.simplify())
     }
 
     /// Instantiate symbolic parameters (e.g. `frame_sz := 16`) across the entire symbolic state.
@@ -473,7 +473,15 @@ impl VerifiedFragBuilder {
         }
     }
 
+    #[inline]
+    fn assert_reg(r: u8) {
+        assert!(r < 32, "RV64I register index {r} out of range 0..32");
+    }
+
     pub fn emit_add(&mut self, rd: u8, rs1: u8, rs2: u8) {
+        Self::assert_reg(rd);
+        Self::assert_reg(rs1);
+        Self::assert_reg(rs2);
         self.emitted = true;
         self.buf.emit_add(rd, rs1, rs2);
         if !self.reachable {
@@ -485,6 +493,8 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_addi(&mut self, rd: u8, rs1: u8, imm12: i32) {
+        Self::assert_reg(rd);
+        Self::assert_reg(rs1);
         assert!(
             (-2048..=2047).contains(&imm12),
             "RV64I addi immediate {imm12} outside signed 12-bit range [-2048, 2047]"
@@ -501,6 +511,8 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_mv(&mut self, rd: u8, rs1: u8) {
+        Self::assert_reg(rd);
+        Self::assert_reg(rs1);
         self.emitted = true;
         self.buf.emit_mv(rd, rs1);
         if !self.reachable {
@@ -512,6 +524,7 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_li(&mut self, rd: u8, imm12: i32) {
+        Self::assert_reg(rd);
         assert!(
             (-2048..=2047).contains(&imm12),
             "RV64I li immediate {imm12} outside signed 12-bit range [-2048, 2047]"
@@ -527,6 +540,8 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_sd(&mut self, rs2: u8, rs1: u8, imm12: i32) {
+        Self::assert_reg(rs2);
+        Self::assert_reg(rs1);
         assert!(
             (-2048..=2047).contains(&imm12),
             "RV64I sd immediate {imm12} outside signed 12-bit range [-2048, 2047]"
@@ -551,6 +566,8 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_ld(&mut self, rd: u8, rs1: u8, imm12: i32) {
+        Self::assert_reg(rd);
+        Self::assert_reg(rs1);
         assert!(
             (-2048..=2047).contains(&imm12),
             "RV64I ld immediate {imm12} outside signed 12-bit range [-2048, 2047]"
@@ -607,6 +624,7 @@ impl VerifiedFragBuilder {
     }
 
     pub fn emit_load_pool(&mut self, rd: u8, pool_key: u64) {
+        Self::assert_reg(rd);
         self.emitted = true;
         self.buf.emit_load_pool(rd, pool_key);
         if !self.reachable {
@@ -822,6 +840,7 @@ impl VerifiedFragBuilder {
     /// - Spawns VCs for taken branch `(assumptions ∧ reg(rs1) == 0) ==> target.contract`.
     /// - Narrows fall-through assumptions with `reg(rs1) != 0`.
     pub fn emit_relax_beqz(&mut self, rs1: u8, target: &TypedLabelRef) {
+        Self::assert_reg(rs1);
         self.register_label_contract(target.id, &target.contract);
         self.emitted = true;
         self.buf.emit_relax_beqz(rs1, target.id);
@@ -985,20 +1004,17 @@ impl VerifiedFragBuilder {
 }
 
 fn expr_mentions_init_sp(e: &SymExpr) -> bool {
-    match e {
-        SymExpr::InitReg(r) => *r == reg::SP,
-        SymExpr::Add(a, b)
-        | SymExpr::Sub(a, b)
-        | SymExpr::And(a, b)
-        | SymExpr::Or(a, b)
-        | SymExpr::Xor(a, b)
-        | SymExpr::Shl(a, b)
-        | SymExpr::LShr(a, b)
-        | SymExpr::AShr(a, b)
-        | SymExpr::Mul(a, b) => expr_mentions_init_sp(a) || expr_mentions_init_sp(b),
-        SymExpr::Select(m, a) => mem_mentions_init_sp(m) || expr_mentions_init_sp(a),
-        _ => false,
+    if matches!(e, SymExpr::InitReg(r) if *r == reg::SP) {
+        return true;
     }
+    e.try_visit_children(&mut |child| {
+        let hit = match child {
+            crate::vc::SymChild::Expr(sub) => expr_mentions_init_sp(sub),
+            crate::vc::SymChild::Mem(mem) => mem_mentions_init_sp(mem),
+        };
+        if hit { Err(()) } else { Ok(()) }
+    })
+    .is_err()
 }
 
 fn mem_mentions_init_sp(m: &SymMem) -> bool {
@@ -1038,7 +1054,17 @@ fn expr_is_pure_const_or_param(e: &SymExpr) -> bool {
         SymExpr::Add(a, b) | SymExpr::Sub(a, b) => {
             expr_is_pure_const_or_param(a) && expr_is_pure_const_or_param(b)
         }
-        _ => false,
+        SymExpr::InitReg(_)
+        | SymExpr::PoolAddr(_)
+        | SymExpr::Sym(_)
+        | SymExpr::And(_, _)
+        | SymExpr::Or(_, _)
+        | SymExpr::Xor(_, _)
+        | SymExpr::Shl(_, _)
+        | SymExpr::LShr(_, _)
+        | SymExpr::AShr(_, _)
+        | SymExpr::Mul(_, _)
+        | SymExpr::Select(_, _) => false,
     }
 }
 
@@ -1050,7 +1076,16 @@ fn expr_is_pure_sp_offset(e: &SymExpr) -> bool {
         SymExpr::Add(a, b) | SymExpr::Sub(a, b) => {
             expr_is_pure_sp_offset(a) && expr_is_pure_sp_offset(b)
         }
-        _ => false,
+        SymExpr::PoolAddr(_)
+        | SymExpr::Sym(_)
+        | SymExpr::And(_, _)
+        | SymExpr::Or(_, _)
+        | SymExpr::Xor(_, _)
+        | SymExpr::Shl(_, _)
+        | SymExpr::LShr(_, _)
+        | SymExpr::AShr(_, _)
+        | SymExpr::Mul(_, _)
+        | SymExpr::Select(_, _) => false,
     }
 }
 
@@ -1119,25 +1154,13 @@ fn collect_sp_and_other_pred_params(
 }
 
 fn collect_free_mems_expr(e: &SymExpr, out: &mut BTreeSet<String>) {
-    match e {
-        SymExpr::Add(a, b)
-        | SymExpr::Sub(a, b)
-        | SymExpr::And(a, b)
-        | SymExpr::Or(a, b)
-        | SymExpr::Xor(a, b)
-        | SymExpr::Shl(a, b)
-        | SymExpr::LShr(a, b)
-        | SymExpr::AShr(a, b)
-        | SymExpr::Mul(a, b) => {
-            collect_free_mems_expr(a, out);
-            collect_free_mems_expr(b, out);
+    let _ = e.try_visit_children(&mut |child| {
+        match child {
+            crate::vc::SymChild::Expr(sub) => collect_free_mems_expr(sub, out),
+            crate::vc::SymChild::Mem(mem) => collect_free_mems_mem(mem, out),
         }
-        SymExpr::Select(m, a) => {
-            collect_free_mems_mem(m, out);
-            collect_free_mems_expr(a, out);
-        }
-        _ => {}
-    }
+        Ok::<(), ()>(())
+    });
 }
 
 fn collect_free_mems_mem(m: &SymMem, out: &mut BTreeSet<String>) {
@@ -1201,28 +1224,17 @@ fn collect_contract_symbols(
 }
 
 fn collect_free_params_expr(e: &SymExpr, out: &mut BTreeSet<String>) {
-    match e {
-        SymExpr::Param(p) => {
-            out.insert(p.clone());
-        }
-        SymExpr::Add(a, b)
-        | SymExpr::Sub(a, b)
-        | SymExpr::And(a, b)
-        | SymExpr::Or(a, b)
-        | SymExpr::Xor(a, b)
-        | SymExpr::Shl(a, b)
-        | SymExpr::LShr(a, b)
-        | SymExpr::AShr(a, b)
-        | SymExpr::Mul(a, b) => {
-            collect_free_params_expr(a, out);
-            collect_free_params_expr(b, out);
-        }
-        SymExpr::Select(m, a) => {
-            collect_free_params_mem(m, out);
-            collect_free_params_expr(a, out);
-        }
-        _ => {}
+    if let SymExpr::Param(p) = e {
+        out.insert(p.clone());
+        return;
     }
+    let _ = e.try_visit_children(&mut |child| {
+        match child {
+            crate::vc::SymChild::Expr(sub) => collect_free_params_expr(sub, out),
+            crate::vc::SymChild::Mem(mem) => collect_free_params_mem(mem, out),
+        }
+        Ok::<(), ()>(())
+    });
 }
 
 fn collect_free_params_mem(m: &SymMem, out: &mut BTreeSet<String>) {

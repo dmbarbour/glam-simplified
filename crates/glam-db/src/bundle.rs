@@ -35,6 +35,125 @@ pub const BUNDLE_MAGIC: &[u8; 8] = b"GLAMBND1";
 pub const BUNDLE_VERSION: u16 = 1;
 pub const CHECKER_VERSION: &str = "glam-sym-bv64-v1";
 
+/// Typed wire record tag inside `glam-bundle-v1` streams (`H1`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleRecordTag {
+    Envelope = 0x01,
+    RefHint = 0x02,
+}
+
+impl BundleRecordTag {
+    pub const fn from_u8(b: u8) -> Option<Self> {
+        match b {
+            0x01 => Some(Self::Envelope),
+            0x02 => Some(Self::RefHint),
+            _ => None,
+        }
+    }
+}
+
+/// Shared witness envelope validation for both `glam-bundle-v1` import and HTTP `glam pull` (`H2`).
+pub fn verify_witness_envelope(
+    env: &CasEnvelope,
+    project_hint: &str,
+    mode: &ProofImportMode,
+) -> Result<StoredProofCert, DbError> {
+    let wit = unpack_witness_envelope(env)?;
+    let actual_goal = wit.vc.goal_hash();
+    if actual_goal != wit.claimed_goal {
+        return Err(DbError::ProofVerificationFailed {
+            goal: wit.vc.name,
+            reason: format!(
+                "claimed goal {} != actual VC goal {}",
+                wit.claimed_goal, actual_goal
+            ),
+        });
+    }
+    match mode {
+        ProofImportMode::VerifyEager => match verify_witness_locally(&wit.vc, &wit.witness_trace) {
+            VerifyOutcome::Valid(cert) => Ok(StoredProofCert {
+                goal_hash: cert.goal_hash,
+                checker_ver: CHECKER_VERSION.into(),
+                status: VerificationStatus::VerifiedLocally,
+                trust_source: None,
+                backend: cert.backend,
+                witness_trace: cert.witness_trace,
+                project: project_hint.to_string(),
+            }),
+            VerifyOutcome::Refuted { vc_name, reason }
+            | VerifyOutcome::Inconclusive {
+                vc_name, reason, ..
+            } => Err(DbError::ProofVerificationFailed {
+                goal: vc_name,
+                reason,
+            }),
+        },
+        ProofImportMode::Lazy => Ok(StoredProofCert {
+            goal_hash: actual_goal,
+            checker_ver: CHECKER_VERSION.into(),
+            status: VerificationStatus::UnverifiedCandidate,
+            trust_source: None,
+            backend: wit.backend,
+            witness_trace: wit.witness_trace,
+            project: project_hint.to_string(),
+        }),
+        ProofImportMode::TrustExternal(source) => Ok(StoredProofCert {
+            goal_hash: actual_goal,
+            checker_ver: CHECKER_VERSION.into(),
+            status: VerificationStatus::TrustedExternally,
+            trust_source: Some(source.clone()),
+            backend: wit.backend,
+            witness_trace: wit.witness_trace,
+            project: project_hint.to_string(),
+        }),
+    }
+}
+
+/// Shared zero-parse transitive `NodeKind::Spec` closure check across staged + persisted envelopes (`H2`).
+pub fn validate_staged_spec_closure<B: StorageBackend>(
+    backend: &B,
+    staged_by_hash: &HashMap<ContentHash, usize>,
+    staged_envelopes: &[CasEnvelope],
+    root_spec: &ContentHash,
+    label: &str,
+) -> Result<(), DbError> {
+    let mut visited: HashSet<ContentHash> = HashSet::new();
+    let mut work: Vec<ContentHash> = vec![root_spec.clone()];
+    while let Some(sh) = work.pop() {
+        if !visited.insert(sh.clone()) {
+            continue;
+        }
+        if let Some(&idx) = staged_by_hash.get(&sh) {
+            let env = &staged_envelopes[idx];
+            if env.kind != NodeKind::Spec {
+                return Err(DbError::InvalidBundle(format!(
+                    "commit for '{label}' references {} envelope {sh} where Spec was required",
+                    env.kind.name()
+                )));
+            }
+            for parent in &env.refs {
+                work.push(parent.clone());
+            }
+        } else if let Some(existing) = backend.get_envelope(&sh)? {
+            if existing.kind != NodeKind::Spec {
+                return Err(DbError::InvalidBundle(format!(
+                    "commit for '{label}' references {} envelope {sh} where Spec was required",
+                    existing.kind.name()
+                )));
+            }
+            for parent in existing.refs {
+                work.push(parent);
+            }
+        } else {
+            return Err(DbError::InvalidBundle(format!(
+                "commit for '{label}' references missing Spec envelope {sh}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Controls how imported `WitnessNode` proofs are validated into `cache.sqlite`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofImportMode {
@@ -117,12 +236,12 @@ pub fn encode_bundle(
     w.write_u32(total_records as u32);
 
     for env in envelopes {
-        w.write_u8(0x01);
+        w.write_u8(BundleRecordTag::Envelope as u8);
         let wire = env.encode_wire();
         w.write_bytes(&wire);
     }
     for (proj, ref_name, commit_hash) in ref_hints {
-        w.write_u8(0x02);
+        w.write_u8(BundleRecordTag::RefHint as u8);
         w.write_str(proj);
         w.write_str(ref_name);
         commit_hash.encode_wire(&mut w);
@@ -140,40 +259,12 @@ pub fn decode_and_import_bundle<B: StorageBackend>(
     project_hint: &str,
     mode: &ProofImportMode,
 ) -> Result<ImportSummary, DbError> {
-    decode_and_import_bundle_full(backend, bytes, project_hint, None, &["user"], mode)
-}
-
-/// Decode, checksum-verify, and import a `glam-bundle-v1` byte stream into `backend`,
-/// optionally allowing `0x02` ref hints targeting the protected `user` profile.
-pub fn decode_and_import_bundle_with_policy<B: StorageBackend>(
-    backend: &B,
-    bytes: &[u8],
-    project_hint: &str,
-    mode: &ProofImportMode,
-    allow_user_ref_hints: bool,
-) -> Result<ImportSummary, DbError> {
-    let protected: &[&str] = if allow_user_ref_hints { &[] } else { &["user"] };
-    decode_and_import_bundle_full(backend, bytes, project_hint, None, protected, mode)
-}
-
-/// Full atomic Phase-1/Phase-2 `glam-bundle-v1` decoder & importer (`R2-S5-06`):
-/// validates checksum, all envelope wire encodings, `unpack_commit_envelope` on all `Commit`
-/// envelopes, all proofs, `--as` target existence/commit-kind, and protected user profile names
-/// in Phase 1 BEFORE writing a single byte to SQLite in Phase 2!
-pub fn decode_and_import_bundle_full<B: StorageBackend>(
-    backend: &B,
-    bytes: &[u8],
-    project_hint: &str,
-    project_override: Option<(&str, &str)>,
-    protected_users: &[&str],
-    mode: &ProofImportMode,
-) -> Result<ImportSummary, DbError> {
     decode_and_import_bundle_with_refs(
         backend,
         bytes,
         project_hint,
-        project_override,
-        protected_users,
+        None,
+        &["user"],
         mode,
         false,
         0,
@@ -239,8 +330,12 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
 
     // Phase 1: Decode and verify every envelope, commit body, proof, & target ref BEFORE persisting!
     for _ in 0..record_count {
-        match r.read_u8()? {
-            0x01 => {
+        let raw_tag = r.read_u8()?;
+        let tag = BundleRecordTag::from_u8(raw_tag).ok_or_else(|| {
+            DbError::InvalidBundle(format!("unknown bundle record tag 0x{raw_tag:02x}"))
+        })?;
+        match tag {
+            BundleRecordTag::Envelope => {
                 let wire = r.read_bytes()?;
                 let env = CasEnvelope::decode_wire(wire)?;
                 let env_hash = env.content_hash();
@@ -253,83 +348,23 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
 
                 // `NodeKind::Spec` nodes are imported 100% zero-parse (`SpecHash == CasEnvelope::content_hash()`).
                 if env.kind == NodeKind::Witness {
-                    let wit = unpack_witness_envelope(&env)?;
-                    let actual_goal = wit.vc.goal_hash();
-                    if actual_goal != wit.claimed_goal {
-                        return Err(DbError::ProofVerificationFailed {
-                            goal: wit.vc.name,
-                            reason: format!(
-                                "claimed goal {} != actual VC goal {}",
-                                wit.claimed_goal, actual_goal
-                            ),
-                        });
+                    let cert = verify_witness_envelope(&env, project_hint, mode)?;
+                    match cert.status {
+                        VerificationStatus::VerifiedLocally => proofs_verified_locally += 1,
+                        VerificationStatus::UnverifiedCandidate => proofs_marked_unverified += 1,
+                        VerificationStatus::TrustedExternally => proofs_trusted_externally += 1,
                     }
-                    match mode {
-                        ProofImportMode::VerifyEager => {
-                            match verify_witness_locally(&wit.vc, &wit.witness_trace) {
-                                VerifyOutcome::Valid(cert) => {
-                                    staged_certs.push(StoredProofCert {
-                                        goal_hash: cert.goal_hash,
-                                        checker_ver: CHECKER_VERSION.into(),
-                                        status: VerificationStatus::VerifiedLocally,
-                                        trust_source: None,
-                                        backend: cert.backend,
-                                        witness_trace: cert.witness_trace,
-                                        project: project_hint.to_string(),
-                                    });
-                                    proofs_verified_locally += 1;
-                                }
-                                VerifyOutcome::Refuted { vc_name, reason }
-                                | VerifyOutcome::Inconclusive {
-                                    vc_name, reason, ..
-                                } => {
-                                    return Err(DbError::ProofVerificationFailed {
-                                        goal: vc_name,
-                                        reason,
-                                    });
-                                }
-                            }
-                        }
-                        ProofImportMode::Lazy => {
-                            staged_certs.push(StoredProofCert {
-                                goal_hash: actual_goal,
-                                checker_ver: CHECKER_VERSION.into(),
-                                status: VerificationStatus::UnverifiedCandidate,
-                                trust_source: None,
-                                backend: wit.backend,
-                                witness_trace: wit.witness_trace,
-                                project: project_hint.to_string(),
-                            });
-                            proofs_marked_unverified += 1;
-                        }
-                        ProofImportMode::TrustExternal(source) => {
-                            staged_certs.push(StoredProofCert {
-                                goal_hash: actual_goal,
-                                checker_ver: CHECKER_VERSION.into(),
-                                status: VerificationStatus::TrustedExternally,
-                                trust_source: Some(source.clone()),
-                                backend: wit.backend,
-                                witness_trace: wit.witness_trace,
-                                project: project_hint.to_string(),
-                            });
-                            proofs_trusted_externally += 1;
-                        }
-                    }
+                    staged_certs.push(cert);
                 }
                 let idx = staged_envelopes.len();
                 staged_by_hash.insert(env_hash, idx);
                 staged_envelopes.push(env);
             }
-            0x02 => {
+            BundleRecordTag::RefHint => {
                 let proj = r.read_str()?;
                 let ref_name = r.read_str()?;
                 let commit_hash = ContentHash::decode_wire(&mut r)?;
                 ref_hints.push((proj, ref_name, commit_hash));
-            }
-            other => {
-                return Err(DbError::InvalidBundle(format!(
-                    "unknown bundle record tag 0x{other:02x}"
-                )));
             }
         }
     }
@@ -343,40 +378,13 @@ pub fn decode_and_import_bundle_with_refs<B: StorageBackend>(
 
     // Zero-parse transitive `NodeKind::Spec` closure verification (`R5-S5-04`).
     let check_spec_closure = |root_spec: &ContentHash, label: &str| -> Result<(), DbError> {
-        let mut visited: HashSet<ContentHash> = HashSet::new();
-        let mut work: Vec<ContentHash> = vec![root_spec.clone()];
-        while let Some(sh) = work.pop() {
-            if !visited.insert(sh.clone()) {
-                continue;
-            }
-            if let Some(&idx) = staged_by_hash.get(&sh) {
-                let env = &staged_envelopes[idx];
-                if env.kind != NodeKind::Spec {
-                    return Err(DbError::InvalidBundle(format!(
-                        "commit for '{label}' references {} envelope {sh} where Spec was required",
-                        env.kind.name()
-                    )));
-                }
-                for parent in &env.refs {
-                    work.push(parent.clone());
-                }
-            } else if let Some(existing) = backend.get_envelope(&sh)? {
-                if existing.kind != NodeKind::Spec {
-                    return Err(DbError::InvalidBundle(format!(
-                        "commit for '{label}' references {} envelope {sh} where Spec was required",
-                        existing.kind.name()
-                    )));
-                }
-                for parent in existing.refs {
-                    work.push(parent);
-                }
-            } else {
-                return Err(DbError::InvalidBundle(format!(
-                    "commit for '{label}' references missing Spec envelope {sh}"
-                )));
-            }
-        }
-        Ok(())
+        validate_staged_spec_closure(
+            backend,
+            &staged_by_hash,
+            &staged_envelopes,
+            root_spec,
+            label,
+        )
     };
 
     // Validate every staged `Commit`'s `root_spec` closure in Phase 1 (`R5-S5-04`).

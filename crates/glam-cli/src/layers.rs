@@ -14,12 +14,9 @@
 use std::fs;
 use std::path::Path;
 
-use glam_db::{GlamDb, ProofImportMode};
+use glam_db::{GlamDb, ProofImportMode, collect_static_spec_refs};
 use glam_hash::{ContentHash, SpecHash};
-use glam_obj::{
-    ClauseKind, ParentEdge, ResolvedObject, SlotClause, SpecDelta, SpecNode, SpecStore,
-    parse_tx_sexpr,
-};
+use glam_obj::{ParentEdge, ResolvedObject, SpecDelta, SpecNode, SpecStore, parse_tx_sexpr};
 
 use crate::http_client::{RemoteRefStatus, fetch_remote_ref, pull_cas_wavefront};
 
@@ -423,6 +420,14 @@ pub fn resolve_user_config_readonly(
     }
     let mut layers = Vec::with_capacity(user_specs.len());
     for s in user_specs {
+        let trimmed = s.trim();
+        // `R3-S5-L5`: read-only user config resolution (used by HTTP GET/HEAD handlers)
+        // must never trigger remote HTTP pulls or persist envelopes into `durable.sqlite`.
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Err(format!(
+                "remote HTTP(S) user config layer '{trimmed}' is forbidden in read-only mode (pull it locally first)"
+            ));
+        }
         layers.push(parse_single_layer(db, s, None)?);
     }
     let mut store = SpecStore::new();
@@ -474,45 +479,20 @@ pub fn resolve_user_config_readonly(
     Ok(Some(obj))
 }
 
-fn hydrate_clause_static_parents(
-    db: &GlamDb,
-    clauses: &[SlotClause],
-    store: &mut SpecStore,
-) -> Result<(), String> {
-    for c in clauses {
-        if let ClauseKind::Extend(sub) = &c.kind {
-            for edge in sub
-                .add_parents
-                .iter()
-                .chain(sub.replace_parents.iter().flatten())
-            {
-                if let ParentEdge::Static { spec, .. } = edge
-                    && store.get(spec).is_none()
-                {
-                    db.hydrate_spec_into(spec.as_content_hash(), store)
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            hydrate_clause_static_parents(db, &sub.clauses, store)?;
-        }
-    }
-    Ok(())
-}
-
 fn hydrate_node_static_parents(
     db: &GlamDb,
     node: &SpecNode,
     store: &mut SpecStore,
 ) -> Result<(), String> {
-    for edge in &node.parents {
-        if let ParentEdge::Static { spec, .. } = edge
-            && store.get(spec).is_none()
-        {
-            db.hydrate_spec_into(spec.as_content_hash(), store)
+    let mut refs = Vec::new();
+    collect_static_spec_refs(node, &mut refs);
+    for sh in refs {
+        if store.get(&sh).is_none() {
+            db.hydrate_spec_into(sh.as_content_hash(), store)
                 .map_err(|e| e.to_string())?;
         }
     }
-    hydrate_clause_static_parents(db, &node.clauses, store)
+    Ok(())
 }
 
 /// Resolve and compose `-u` user configuration layers (returning `Ok(None)` in `--pure` mode
