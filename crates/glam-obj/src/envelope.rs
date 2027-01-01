@@ -768,12 +768,20 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                     stack.push(WriteItem::Term(ret_ty));
                     stack.push(WriteItem::Term(scrutinee));
                 }
-                ObjTerm::UsingPi { trait_ref, body_ty } => {
+                ObjTerm::UsingPi {
+                    trait_ref,
+                    body_ty,
+                    guard_id: _,
+                } => {
                     w.write_u8(47);
                     write_schema_ref(w, trait_ref);
                     stack.push(WriteItem::Term(body_ty));
                 }
-                ObjTerm::UsingLam { trait_ref, body } => {
+                ObjTerm::UsingLam {
+                    trait_ref,
+                    body,
+                    guard_id: _,
+                } => {
                     w.write_u8(48);
                     write_schema_ref(w, trait_ref);
                     stack.push(WriteItem::Term(body));
@@ -782,13 +790,18 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
                     trait_ref,
                     inst_ref,
                     guard_id: _,
+                    trait_guard_id: _,
                 } => {
-                    // `guard_id` is internal to Phase 1/2 and is never wire-encoded.
+                    // `guard_id` / `trait_guard_id` are internal to Phase 1/2 and are never wire-encoded.
                     w.write_u8(49);
                     write_schema_ref(w, trait_ref);
                     write_schema_ref(w, inst_ref);
                 }
-                ObjTerm::BundleVar { trait_ref, var_idx } => {
+                ObjTerm::BundleVar {
+                    trait_ref,
+                    var_idx,
+                    guard_id: _,
+                } => {
                     w.write_u8(50);
                     write_schema_ref(w, trait_ref);
                     w.write_u32(*var_idx as u32);
@@ -1090,12 +1103,17 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     trait_ref,
                     inst_ref,
                     guard_id: None,
+                    trait_guard_id: None,
                 }
             }
             50 => {
                 let trait_ref = read_schema_ref(r)?;
                 let var_idx = r.read_u32().map_err(ObjError::WireDecode)? as usize;
-                ObjTerm::BundleVar { trait_ref, var_idx }
+                ObjTerm::BundleVar {
+                    trait_ref,
+                    var_idx,
+                    guard_id: None,
+                }
             }
             4 | 5 | 8 => {
                 let usage = read_usage(r)?;
@@ -1312,11 +1330,13 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                         ObjTerm::UsingLam {
                             trait_ref,
                             body: Box::new(completed),
+                            guard_id: None,
                         }
                     } else {
                         ObjTerm::UsingPi {
                             trait_ref,
                             body_ty: Box::new(completed),
+                            guard_id: None,
                         }
                     }
                 }

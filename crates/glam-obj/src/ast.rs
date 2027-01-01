@@ -280,26 +280,34 @@ pub enum ObjTerm {
         arms: Vec<ObjNamedMatchArm>,
     },
     /// Second-class trait bundle `Pi` binder (`(:pi ((:using $m : T)) body_ty)`).
+    /// `guard_id` is populated internally during Phase 1/2 `EdgeMap` resolution and is never wire-encoded.
     UsingPi {
         trait_ref: SchemaRef,
         body_ty: Box<ObjTerm>,
+        guard_id: Option<String>,
     },
     /// Second-class trait bundle `Lam` binder (`(:lam ((:using $m : T)) body)`).
+    /// `guard_id` is populated internally during Phase 1/2 `EdgeMap` resolution and is never wire-encoded.
     UsingLam {
         trait_ref: SchemaRef,
         body: Box<ObjTerm>,
+        guard_id: Option<String>,
     },
     /// Second-class trait bundle instantiation (`(:bundle T Inst)`).
-    /// `guard_id` is populated internally during Phase 1/2 `EdgeMap` resolution and is never wire-encoded.
+    /// `guard_id` / `trait_guard_id` are populated internally during Phase 1/2 `EdgeMap` resolution
+    /// and are never wire-encoded.
     Bundle {
         trait_ref: SchemaRef,
         inst_ref: SchemaRef,
         guard_id: Option<String>,
+        trait_guard_id: Option<String>,
     },
     /// Second-class trait bundle variable forwarding (`(:bundle T $m)`).
+    /// `guard_id` is populated internally during Phase 1/2 `EdgeMap` resolution and is never wire-encoded.
     BundleVar {
         trait_ref: SchemaRef,
         var_idx: usize,
+        guard_id: Option<String>,
     },
 }
 
@@ -324,14 +332,21 @@ fn clone_leaf(t: &ObjTerm) -> Option<ObjTerm> {
             trait_ref,
             inst_ref,
             guard_id,
+            trait_guard_id,
         } => ObjTerm::Bundle {
             trait_ref: trait_ref.clone(),
             inst_ref: inst_ref.clone(),
             guard_id: guard_id.clone(),
+            trait_guard_id: trait_guard_id.clone(),
         },
-        ObjTerm::BundleVar { trait_ref, var_idx } => ObjTerm::BundleVar {
+        ObjTerm::BundleVar {
+            trait_ref,
+            var_idx,
+            guard_id,
+        } => ObjTerm::BundleVar {
             trait_ref: trait_ref.clone(),
             var_idx: *var_idx,
+            guard_id: guard_id.clone(),
         },
         _ => return None,
     })
@@ -431,10 +446,14 @@ impl core::fmt::Debug for ObjTerm {
                             trait_ref,
                             inst_ref,
                             guard_id,
-                        } => write!(f, "Bundle({trait_ref:?}, {inst_ref:?}, {guard_id:?})")?,
-                        BundleVar { trait_ref, var_idx } => {
-                            write!(f, "BundleVar({trait_ref:?}, #{var_idx})")?
-                        }
+                            trait_guard_id,
+                        } => write!(
+                            f,
+                            "Bundle({trait_ref:?}, {inst_ref:?}, {guard_id:?}, {trait_guard_id:?})"
+                        )?,
+                        BundleVar {
+                            trait_ref, var_idx, ..
+                        } => write!(f, "BundleVar({trait_ref:?}, #{var_idx})")?,
                         other => {
                             match other {
                                 Pi {
@@ -763,16 +782,19 @@ impl ObjTerm {
             } else {
                 i.saturating_sub(delta.unsigned_abs())
             })),
-            ObjTerm::BundleVar { trait_ref, var_idx } if *var_idx >= cut => {
-                Some(ObjTerm::BundleVar {
-                    trait_ref: trait_ref.clone(),
-                    var_idx: if delta >= 0 {
-                        var_idx.saturating_add(delta as usize)
-                    } else {
-                        var_idx.saturating_sub(delta.unsigned_abs())
-                    },
-                })
-            }
+            ObjTerm::BundleVar {
+                trait_ref,
+                var_idx,
+                guard_id,
+            } if *var_idx >= cut => Some(ObjTerm::BundleVar {
+                trait_ref: trait_ref.clone(),
+                var_idx: if delta >= 0 {
+                    var_idx.saturating_add(delta as usize)
+                } else {
+                    var_idx.saturating_sub(delta.unsigned_abs())
+                },
+                guard_id: guard_id.clone(),
+            }),
             _ => clone_leaf(t),
         })
     }
@@ -926,13 +948,23 @@ impl ObjTerm {
                     })
                     .collect(),
             },
-            UsingPi { trait_ref, body_ty } => UsingPi {
+            UsingPi {
+                trait_ref,
+                body_ty,
+                guard_id,
+            } => UsingPi {
                 trait_ref: trait_ref.clone(),
                 body_ty: f(1, body_ty).into(),
+                guard_id: guard_id.clone(),
             },
-            UsingLam { trait_ref, body } => UsingLam {
+            UsingLam {
+                trait_ref,
+                body,
+                guard_id,
+            } => UsingLam {
                 trait_ref: trait_ref.clone(),
                 body: f(1, body).into(),
+                guard_id: guard_id.clone(),
             },
             leaf => leaf.clone(),
         }
@@ -1175,30 +1207,56 @@ impl ObjTerm {
                         .zip(a2)
                         .all(|(x, y)| x.ctor_name == y.ctor_name && x.binders == y.binders)
             }
-            (UsingPi { trait_ref: a, .. }, UsingPi { trait_ref: b, .. })
-            | (UsingLam { trait_ref: a, .. }, UsingLam { trait_ref: b, .. }) => a == b,
+            (
+                UsingPi {
+                    trait_ref: a,
+                    guard_id: ga,
+                    ..
+                },
+                UsingPi {
+                    trait_ref: b,
+                    guard_id: gb,
+                    ..
+                },
+            )
+            | (
+                UsingLam {
+                    trait_ref: a,
+                    guard_id: ga,
+                    ..
+                },
+                UsingLam {
+                    trait_ref: b,
+                    guard_id: gb,
+                    ..
+                },
+            ) => a == b && ga == gb,
             (
                 Bundle {
                     trait_ref: t1,
                     inst_ref: i1,
                     guard_id: g1,
+                    trait_guard_id: tg1,
                 },
                 Bundle {
                     trait_ref: t2,
                     inst_ref: i2,
                     guard_id: g2,
+                    trait_guard_id: tg2,
                 },
-            ) => t1 == t2 && i1 == i2 && g1 == g2,
+            ) => t1 == t2 && i1 == i2 && g1 == g2 && tg1 == tg2,
             (
                 BundleVar {
                     trait_ref: t1,
                     var_idx: v1,
+                    guard_id: g1,
                 },
                 BundleVar {
                     trait_ref: t2,
                     var_idx: v2,
+                    guard_id: g2,
                 },
-            ) => t1 == t2 && v1 == v2,
+            ) => t1 == t2 && v1 == v2 && g1 == g2,
             _ => true,
         }
     }
@@ -1320,18 +1378,18 @@ impl ObjTerm {
         }
     }
 
-    /// Single shared `O(1)`-stack iterative mapper rewriting all `SlotRef`s, `SchemaRef`s, and
-    /// `Bundle`s across an `ObjTerm` (powering Phase 1 `EdgeMap` mapping, Phase 2 `remount_local_term`,
-    /// and Phase 2 `relativize_term` with zero duplicated traversal logic).
+    /// Single shared `O(1)`-stack iterative mapper rewriting all `SlotRef`s, leaf `SchemaRef`s,
+    /// and directory-guarded trait/bundle `SchemaRef`s (`UsingPi`/`UsingLam`/`Bundle`/`BundleVar`)
+    /// across an `ObjTerm` (powering Phase 1 `EdgeMap` mapping, Phase 2 `remount_local_term`,
+    /// and Phase 2 `relativize_term` with zero duplicated traversal logic, `R15-S2-02`).
     pub fn try_map_refs<E>(
         &self,
         mut on_slot: impl FnMut(&SlotRef) -> Result<SlotRef, E>,
-        mut on_schema: impl FnMut(&SchemaRef, bool) -> Result<SchemaRef, E>,
-        mut on_bundle: impl FnMut(
-            &SchemaRef,
+        mut on_schema: impl FnMut(&SchemaRef) -> Result<SchemaRef, E>,
+        mut on_guarded_dir: impl FnMut(
             &SchemaRef,
             Option<&str>,
-        ) -> Result<(SchemaRef, SchemaRef, Option<String>), E>,
+        ) -> Result<(SchemaRef, Option<String>), E>,
     ) -> Result<ObjTerm, E> {
         enum Op<'a> {
             Visit(&'a ObjTerm),
@@ -1348,18 +1406,27 @@ impl ObjTerm {
                         trait_ref,
                         inst_ref,
                         guard_id,
+                        trait_guard_id,
                     } => {
-                        let (mt, mi, mg) = on_bundle(trait_ref, inst_ref, guard_id.as_deref())?;
+                        let (mt, mtg) = on_guarded_dir(trait_ref, trait_guard_id.as_deref())?;
+                        let (mi, mig) = on_guarded_dir(inst_ref, guard_id.as_deref())?;
                         vals.push(ObjTerm::Bundle {
                             trait_ref: mt,
                             inst_ref: mi,
-                            guard_id: mg,
+                            guard_id: mig,
+                            trait_guard_id: mtg,
                         });
                     }
-                    ObjTerm::BundleVar { trait_ref, var_idx } => {
+                    ObjTerm::BundleVar {
+                        trait_ref,
+                        var_idx,
+                        guard_id,
+                    } => {
+                        let (mt, mg) = on_guarded_dir(trait_ref, guard_id.as_deref())?;
                         vals.push(ObjTerm::BundleVar {
-                            trait_ref: on_schema(trait_ref, true)?,
+                            trait_ref: mt,
                             var_idx: *var_idx,
+                            guard_id: mg,
                         });
                     }
                     _ if cur.is_leaf() => vals.push(cur.clone()),
@@ -1378,14 +1445,24 @@ impl ObjTerm {
                         ObjTerm::DataTy { data, .. }
                         | ObjTerm::Ctor { data, .. }
                         | ObjTerm::MatchData { data, .. } => {
-                            *data = on_schema(data, false)?;
+                            *data = on_schema(data)?;
                         }
                         ObjTerm::NewStruct { schema, .. } | ObjTerm::WithStruct { schema, .. } => {
-                            *schema = on_schema(schema, false)?;
+                            *schema = on_schema(schema)?;
                         }
-                        ObjTerm::UsingPi { trait_ref, .. }
-                        | ObjTerm::UsingLam { trait_ref, .. } => {
-                            *trait_ref = on_schema(trait_ref, true)?;
+                        ObjTerm::UsingPi {
+                            trait_ref,
+                            guard_id,
+                            ..
+                        }
+                        | ObjTerm::UsingLam {
+                            trait_ref,
+                            guard_id,
+                            ..
+                        } => {
+                            let (mt, mg) = on_guarded_dir(trait_ref, guard_id.as_deref())?;
+                            *trait_ref = mt;
+                            *guard_id = mg;
                         }
                         _ => {}
                     }
@@ -1546,20 +1623,35 @@ impl ObjTerm {
                         }
                         stack.extend([Enc::U(arms.len()), Enc::T(ret_ty), Enc::T(scrutinee)]);
                     }
-                    UsingPi { trait_ref, body_ty } => {
+                    UsingPi {
+                        trait_ref,
+                        body_ty,
+                        guard_id,
+                    } => {
                         h.write_u8(47);
                         trait_ref.encode(h);
+                        if let Some(g) = guard_id {
+                            h.write_u8(1).write_str(g);
+                        }
                         stack.push(Enc::T(body_ty));
                     }
-                    UsingLam { trait_ref, body } => {
+                    UsingLam {
+                        trait_ref,
+                        body,
+                        guard_id,
+                    } => {
                         h.write_u8(48);
                         trait_ref.encode(h);
+                        if let Some(g) = guard_id {
+                            h.write_u8(1).write_str(g);
+                        }
                         stack.push(Enc::T(body));
                     }
                     Bundle {
                         trait_ref,
                         inst_ref,
                         guard_id,
+                        trait_guard_id,
                     } => {
                         h.write_u8(49);
                         trait_ref.encode(h);
@@ -1568,11 +1660,21 @@ impl ObjTerm {
                             None => _ = h.write_u8(0),
                             Some(g) => _ = h.write_u8(1).write_str(g),
                         }
+                        if let Some(tg) = trait_guard_id {
+                            h.write_u8(1).write_str(tg);
+                        }
                     }
-                    BundleVar { trait_ref, var_idx } => {
+                    BundleVar {
+                        trait_ref,
+                        var_idx,
+                        guard_id,
+                    } => {
                         h.write_u8(50);
                         trait_ref.encode(h);
                         h.write_usize(*var_idx);
+                        if let Some(g) = guard_id {
+                            h.write_u8(1).write_str(g);
+                        }
                     }
                     Pi {
                         mult: m,

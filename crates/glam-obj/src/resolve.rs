@@ -1561,8 +1561,10 @@ fn body_deps(body: &SlotBody) -> &[ReadDep] {
     }
 }
 
-/// Capture `(mapped_inst, orig_inst, target_prefix, refs_map)` guards for every
-/// `ObjTerm::Bundle` in `term` whenever `edge_map.refs()` is non-identity (`R7-S2-02`, `R8-S2-03`).
+/// Capture `(mapped_dir, orig_dir, target_prefix, refs_map)` guards for every unguarded
+/// directory-level trait/bundle reference (`Bundle.inst_ref`, `Bundle.trait_ref`,
+/// `UsingPi.trait_ref`, `UsingLam.trait_ref`, `BundleVar.trait_ref`) whenever
+/// `edge_map.refs()` is non-identity (`R7-S2-02`, `R8-S2-03`, `R15-S2-02`).
 fn collect_term_bundle_guards(
     term: &ObjTerm,
     raw_prefix: &SlotPath,
@@ -1573,27 +1575,61 @@ fn collect_term_bundle_guards(
     if edge_map.refs().is_identity() {
         return;
     }
-    let mut stack = vec![term];
-    while let Some(cur) = stack.pop() {
-        if let ObjTerm::Bundle {
-            inst_ref: SchemaRef::Final { depth, path },
-            guard_id: None,
-            ..
-        } = cur
-            && let Ok(orig_inst) = SlotPath::resolve_relative(raw_prefix, *depth, path)
-            && let Ok(rel) = edge_map.refs().apply_dir_prefix(&orig_inst)
+    let mut push_dir_guard = |sr: &SchemaRef| {
+        if let SchemaRef::Final { depth, path } = sr
+            && let Ok(orig_dir) = SlotPath::resolve_relative(raw_prefix, *depth, path)
+            && let Ok(rel) = edge_map.refs().apply_dir_prefix(&orig_dir)
         {
-            let mapped_inst = if target_prefix.is_empty() {
+            let mapped_dir = if target_prefix.is_empty() {
                 rel
             } else {
                 target_prefix.join(&rel)
             };
-            out.push(BundleGuard::single(
-                mapped_inst,
-                orig_inst,
+            let bg = BundleGuard::single(
+                mapped_dir,
+                orig_dir,
                 target_prefix.clone(),
                 edge_map.refs().clone(),
-            ));
+            );
+            if !out.contains(&bg) {
+                out.push(bg);
+            }
+        }
+    };
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ObjTerm::Bundle {
+                trait_ref,
+                inst_ref,
+                guard_id,
+                trait_guard_id,
+            } => {
+                if guard_id.is_none() {
+                    push_dir_guard(inst_ref);
+                }
+                if trait_guard_id.is_none() {
+                    push_dir_guard(trait_ref);
+                }
+            }
+            ObjTerm::UsingPi {
+                trait_ref,
+                guard_id: None,
+                ..
+            }
+            | ObjTerm::UsingLam {
+                trait_ref,
+                guard_id: None,
+                ..
+            }
+            | ObjTerm::BundleVar {
+                trait_ref,
+                guard_id: None,
+                ..
+            } => {
+                push_dir_guard(trait_ref);
+            }
+            _ => {}
         }
         let _ = cur.try_visit_children(&mut |_, c| -> Result<(), ()> {
             stack.push(c);
@@ -2268,63 +2304,46 @@ fn transform_term_only(
                 path.to_dotted()
             ))),
         },
-        |sr, is_dir| match sr {
+        |sr| match sr {
             SchemaRef::Final { depth, path } => Ok(SchemaRef::Final {
                 depth: 0,
-                path: map_path(false, *depth, path, is_dir)?,
+                path: map_path(false, *depth, path, false)?,
             }),
             SchemaRef::RootAnchored(path) => Err(ObjError::EnvelopeDecode(format!(
                 "unexpected RootAnchored schema reference '{}' in Phase 1",
                 path.to_dotted()
             ))),
         },
-        |t_ref, i_ref, existing_gid| {
-            let mt = match t_ref {
-                SchemaRef::Final { depth, path } => SchemaRef::Final {
-                    depth: 0,
-                    path: map_path(false, *depth, path, true)?,
-                },
-                SchemaRef::RootAnchored(path) => {
-                    return Err(ObjError::EnvelopeDecode(format!(
-                        "unexpected RootAnchored bundle trait '{}' in Phase 1",
-                        path.to_dotted()
-                    )));
-                }
-            };
-            let (mi, gid) = match i_ref {
-                SchemaRef::Final { depth, path } => {
-                    let mapped_inst = map_path(false, *depth, path, true)?;
-                    let gid = if let Some(g) = existing_gid {
-                        Some(g.to_string())
-                    } else if !edge_map.refs().is_identity()
-                        && let Ok(orig_inst) = SlotPath::resolve_relative(raw_prefix, *depth, path)
-                    {
-                        let bg = BundleGuard::single(
-                            mapped_inst.clone(),
-                            orig_inst,
-                            SlotPath(Vec::new()),
-                            edge_map.refs().clone(),
-                        );
-                        Some(bg.id_hex())
-                    } else {
-                        None
-                    };
-                    (
-                        SchemaRef::Final {
-                            depth: 0,
-                            path: mapped_inst,
-                        },
-                        gid,
-                    )
-                }
-                SchemaRef::RootAnchored(path) => {
-                    return Err(ObjError::EnvelopeDecode(format!(
-                        "unexpected RootAnchored bundle instance '{}' in Phase 1",
-                        path.to_dotted()
-                    )));
-                }
-            };
-            Ok((mt, mi, gid))
+        |sr, existing_gid| match sr {
+            SchemaRef::Final { depth, path } => {
+                let mapped_dir = map_path(false, *depth, path, true)?;
+                let gid = if let Some(g) = existing_gid {
+                    Some(g.to_string())
+                } else if !edge_map.refs().is_identity()
+                    && let Ok(orig_dir) = SlotPath::resolve_relative(raw_prefix, *depth, path)
+                {
+                    let bg = BundleGuard::single(
+                        mapped_dir.clone(),
+                        orig_dir,
+                        SlotPath(Vec::new()),
+                        edge_map.refs().clone(),
+                    );
+                    Some(bg.id_hex())
+                } else {
+                    None
+                };
+                Ok((
+                    SchemaRef::Final {
+                        depth: 0,
+                        path: mapped_dir,
+                    },
+                    gid,
+                ))
+            }
+            SchemaRef::RootAnchored(path) => Err(ObjError::EnvelopeDecode(format!(
+                "unexpected RootAnchored trait/bundle reference '{}' in Phase 1",
+                path.to_dotted()
+            ))),
         },
     )
 }
@@ -3978,8 +3997,8 @@ fn relativize_term(term: &ObjTerm, prefix: &SlotPath) -> ObjTerm {
                 },
             })
         },
-        |sr, _| Ok(rel_schema(sr)),
-        |t_ref, i_ref, gid| Ok((rel_schema(t_ref), rel_schema(i_ref), gid.map(String::from))),
+        |sr| Ok(rel_schema(sr)),
+        |sr, gid| Ok((rel_schema(sr), gid.map(String::from))),
     )
     .unwrap()
 }
@@ -4345,10 +4364,9 @@ fn remount_local_term(
                 path: map_local_path(true, *depth, path, false)?,
             }),
         },
-        map_schema,
-        |t_ref, i_ref, old_gid_opt| {
-            let mt = map_schema(t_ref, true)?;
-            let mi = map_schema(i_ref, true)?;
+        |sr| map_schema(sr, false),
+        |sr, old_gid_opt| {
+            let mapped = map_schema(sr, true)?;
             let gid = if let Some(old_gid) = old_gid_opt {
                 Some(
                     prev_guard_map
@@ -4357,16 +4375,16 @@ fn remount_local_term(
                         .unwrap_or_else(|| old_gid.to_string()),
                 )
             } else if !edge_map.refs().is_identity()
-                && let SchemaRef::Final { depth, path } = i_ref
-                && let Ok(orig_inst) = SlotPath::resolve_relative(raw_sub_prefix, *depth, path)
+                && let SchemaRef::Final { depth, path } = sr
+                && let Ok(orig_dir) = SlotPath::resolve_relative(raw_sub_prefix, *depth, path)
                 && let SchemaRef::Final {
-                    path: ref mapped_inst,
+                    path: ref mapped_dir,
                     ..
-                } = mi
+                } = mapped
             {
                 let bg = BundleGuard::single(
-                    mapped_inst.clone(),
-                    orig_inst,
+                    mapped_dir.clone(),
+                    orig_dir,
                     target_prefix.clone(),
                     edge_map.refs().clone(),
                 );
@@ -4374,7 +4392,7 @@ fn remount_local_term(
             } else {
                 None
             };
-            Ok((mt, mi, gid))
+            Ok((mapped, gid))
         },
     )
 }
@@ -6608,17 +6626,21 @@ fn expand_using_binder_body(
     if matches!(term, ObjTerm::App { .. }) {
         enum AppStep<'a> {
             Plain(&'a ObjTerm),
-            BundleForward(SlotPath),
+            BundleForward(SlotPath, Option<&'a str>),
         }
         let mut steps = Vec::new();
         let mut cur = term;
         while let ObjTerm::App { fun, arg } = cur {
             ctx.charge(1)?;
-            if let ObjTerm::BundleVar { trait_ref, var_idx } = &**arg
+            if let ObjTerm::BundleVar {
+                trait_ref,
+                var_idx,
+                guard_id,
+            } = &**arg
                 && *var_idx == depth
             {
                 let target_tp = resolved_schema_path(trait_ref, ":bundle", ctx.caller)?.clone();
-                steps.push(AppStep::BundleForward(target_tp));
+                steps.push(AppStep::BundleForward(target_tp, guard_id.as_deref()));
             } else {
                 steps.push(AppStep::Plain(arg));
             }
@@ -6631,13 +6653,14 @@ fn expand_using_binder_body(
                     let ea = expand_using_binder_body(a, tpath, tinfo, ctx, depth)?;
                     acc = ObjTerm::app(acc, ea);
                 }
-                AppStep::BundleForward(target_tp) => {
+                AppStep::BundleForward(target_tp, guard_id) => {
                     let Some(target_info) = ctx.traits.get(&target_tp) else {
                         return Err(ObjError::InvalidTraitBundle {
                             slot: ctx.caller.clone(),
                             reason: format!("unknown trait '{}'", target_tp.to_dotted()),
                         });
                     };
+                    validate_trait_guard(&target_tp, target_info, guard_id, ctx)?;
                     ctx.charge(
                         target_info
                             .members
@@ -6669,7 +6692,11 @@ fn expand_using_binder_body(
             let l_callee = expand_using_binder_body(callee, tpath, tinfo, ctx, depth)?;
             let mut out_args = Vec::with_capacity(args.len());
             for a in args {
-                if let ObjTerm::BundleVar { trait_ref, var_idx } = a
+                if let ObjTerm::BundleVar {
+                    trait_ref,
+                    var_idx,
+                    guard_id,
+                } = a
                     && *var_idx == depth
                 {
                     let target_tp = resolved_schema_path(trait_ref, ":bundle", ctx.caller)?;
@@ -6679,6 +6706,7 @@ fn expand_using_binder_body(
                             reason: format!("unknown trait '{}'", target_tp.to_dotted()),
                         });
                     };
+                    validate_trait_guard(target_tp, target_info, guard_id.as_deref(), ctx)?;
                     ctx.charge(
                         target_info
                             .members
@@ -6725,7 +6753,11 @@ fn expand_using_binder_body(
                 Ok(ObjTerm::Var(*v))
             }
         }
-        ObjTerm::BundleVar { trait_ref, var_idx } => {
+        ObjTerm::BundleVar {
+            trait_ref,
+            var_idx,
+            guard_id,
+        } => {
             if *var_idx == depth {
                 Err(ObjError::InvalidTraitBundle {
                     slot: ctx.caller.clone(),
@@ -6738,11 +6770,13 @@ fn expand_using_binder_body(
                 Ok(ObjTerm::BundleVar {
                     trait_ref: trait_ref.clone(),
                     var_idx: *var_idx + k - 1,
+                    guard_id: guard_id.clone(),
                 })
             } else {
                 Ok(ObjTerm::BundleVar {
                     trait_ref: trait_ref.clone(),
                     var_idx: *var_idx,
+                    guard_id: guard_id.clone(),
                 })
             }
         }
@@ -6804,9 +6838,17 @@ fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
         | ObjTerm::IsFlat(_)
         | ObjTerm::FlatProof(_)
         | ObjTerm::Proj { .. } => lower_unary_spine(term, ctx),
-        ObjTerm::UsingPi { trait_ref, body_ty } => lower_using_pi(trait_ref, body_ty, ctx),
+        ObjTerm::UsingPi {
+            trait_ref,
+            body_ty,
+            guard_id,
+        } => lower_using_pi(trait_ref, body_ty, guard_id.as_deref(), ctx),
         ObjTerm::Pi { .. } => lower_pi_spine(term, ctx),
-        ObjTerm::UsingLam { trait_ref, body } => lower_using_lam(trait_ref, body, ctx),
+        ObjTerm::UsingLam {
+            trait_ref,
+            body,
+            guard_id,
+        } => lower_using_lam(trait_ref, body, guard_id.as_deref(), ctx),
         ObjTerm::Lam { .. } => lower_lam_spine(term, ctx),
         ObjTerm::MatchData {
             data,
@@ -7010,10 +7052,42 @@ fn lower_app_spine(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Ob
     Ok(acc)
 }
 
+/// Enforce `EdgeMap` firewall/virtualization guards on every member of a referenced trait
+/// (`UsingPi`, `UsingLam`, `BundleVar`, and `Bundle.trait_ref`, `R15-S2-02`).
+fn validate_trait_guard(
+    tpath: &SlotPath,
+    tinfo: &TraitInfo,
+    guard_id: Option<&str>,
+    ctx: &LowerCtx<'_>,
+) -> Result<(), ObjError> {
+    let Some(gid) = guard_id else {
+        return Ok(());
+    };
+    let Some(bg) = ctx.bundle_guards.iter().find(|bg| bg.id_hex() == gid) else {
+        return Err(ObjError::InvalidTraitBundle {
+            slot: ctx.caller.clone(),
+            reason: format!("missing trait guard '{gid}' for '{}'", tpath.to_dotted()),
+        });
+    };
+    for m in &tinfo.members {
+        let resolved = bg.resolve_member(&m.name)?;
+        let expected = tpath.join(&SlotPath::single(&m.name));
+        if resolved != expected {
+            return Err(ObjError::ForbiddenPath {
+                path: expected,
+                matched_prefix: resolved.0,
+                role: "trait-member",
+            });
+        }
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn lower_using_pi(
     trait_ref: &SchemaRef,
     body_ty: &ObjTerm,
+    guard_id: Option<&str>,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<ObjTerm, ObjError> {
     let tpath = resolved_schema_path(trait_ref, ":using", ctx.caller)?.clone();
@@ -7023,6 +7097,7 @@ fn lower_using_pi(
             reason: format!("unknown trait '{}'", tpath.to_dotted()),
         });
     };
+    validate_trait_guard(&tpath, &tinfo, guard_id, ctx)?;
     let expanded = expand_using_binder_body(body_ty, &tpath, &tinfo, ctx, 0)?;
     let mut acc = lower_obj_term(&expanded, ctx)?;
     let mut seen_one = false;
@@ -7055,6 +7130,7 @@ fn lower_using_pi(
 fn lower_using_lam(
     trait_ref: &SchemaRef,
     body: &ObjTerm,
+    guard_id: Option<&str>,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<ObjTerm, ObjError> {
     let tpath = resolved_schema_path(trait_ref, ":using", ctx.caller)?.clone();
@@ -7064,6 +7140,7 @@ fn lower_using_lam(
             reason: format!("unknown trait '{}'", tpath.to_dotted()),
         });
     };
+    validate_trait_guard(&tpath, &tinfo, guard_id, ctx)?;
     let expanded = expand_using_binder_body(body, &tpath, &tinfo, ctx, 0)?;
     let mut acc = lower_obj_term(&expanded, ctx)?;
     let mut mglobals = BTreeSet::new();
@@ -7084,6 +7161,7 @@ fn resolve_bundle_members(
     trait_ref: &SchemaRef,
     inst_ref: &SchemaRef,
     guard_id: Option<&str>,
+    trait_guard_id: Option<&str>,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<Vec<ObjTerm>, ObjError> {
     let tpath = resolved_schema_path(trait_ref, ":bundle trait", ctx.caller)?.clone();
@@ -7094,6 +7172,7 @@ fn resolve_bundle_members(
             reason: format!("unknown trait '{}'", tpath.to_dotted()),
         });
     };
+    validate_trait_guard(&tpath, &tinfo, trait_guard_id, ctx)?;
     let exact_guard = match guard_id {
         Some(gid) => {
             let Some(bg) = ctx.bundle_guards.iter().find(|bg| bg.id_hex() == gid) else {
@@ -7142,12 +7221,19 @@ fn lower_bundle_app(
         trait_ref,
         inst_ref,
         guard_id,
+        trait_guard_id,
     } = arg
     else {
         unreachable!()
     };
     let mut acc = lower_obj_term(fun, ctx)?;
-    for member in resolve_bundle_members(trait_ref, inst_ref, guard_id.as_deref(), ctx)? {
+    for member in resolve_bundle_members(
+        trait_ref,
+        inst_ref,
+        guard_id.as_deref(),
+        trait_guard_id.as_deref(),
+        ctx,
+    )? {
         acc = ObjTerm::app(acc, member);
     }
     Ok(acc)
@@ -7166,12 +7252,14 @@ fn lower_auto(
             trait_ref,
             inst_ref,
             guard_id,
+            trait_guard_id,
         } = a
         {
             l_args.extend(resolve_bundle_members(
                 trait_ref,
                 inst_ref,
                 guard_id.as_deref(),
+                trait_guard_id.as_deref(),
                 ctx,
             )?);
         } else {

@@ -5794,4 +5794,127 @@ mod tests {
             Value::Int(IntKind::U64, 42)
         );
     }
+
+    #[test]
+    fn audit_r15_s3_builtin_etv_prop_hint_lazy_proj_dep_eval() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+        let run_slot = |src: &str, slot: &str| -> Result<Value, EvalError> {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let doc = parse_tx_sexpr(src).expect("parse_tx_sexpr");
+            let root = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep =
+                check_object(&mut store, &mut cache, &std_eval_env(), root).expect("check_object");
+            ObjectEvaluator::new(rep.resolved, EvalConfig::default())
+                .eval_slot(&SlotPath::single(slot))
+        };
+
+        // R15-S3-01 (CRITICAL): Builtin type constructors (`:Dir`, `:Blob`, `:Cursor`, `:Obligation`)
+        // MUST NOT set `erased_type_val = true` when passed as a type parameter!
+        let src_s301 = r##"(:tx
+          (:introduce poly_id : (:pi ((~T : (:Type 0)) ($x : ~T)) ~T) =
+            (:lam ((~T : (:Type 0)) ($x : ~T)) $x))
+          (:introduce main_dir : :Dir =
+            (poly_id :Dir (:dir-insert-blob :dir-empty "k" #x"deadbeef"))))"##;
+        match run_slot(src_s301, "main_dir").expect("R15-S3-01: poly_id :Dir must not erase Dir") {
+            Value::Dir(ref d) => match d.open_path(&["k"]) {
+                Some(Artifact::Blob(b)) => assert_eq!(b.to_bytes(), vec![0xde, 0xad, 0xbe, 0xef]),
+                other => panic!("R15-S3-01: expected Blob at 'k', got {other:?}"),
+            },
+            other => panic!("R15-S3-01: expected Value::Dir, got {other:?}"),
+        }
+
+        // R15-S3-02 (HIGH): `app_head_returns_prop` and `infer_erasure_type_hint_ref` handle
+        // `BuiltinId::EqSubst` (instantiating `P y`) and `BuiltinId` returning `Prop`!
+        let src_s302 = r#"(:tx
+          (:abstract stuck_eq_pf : (:eq-subst :U64 (:lam ((~k : :U64)) :Prop) 0 0 (:refl :U64 0) (:Eq :U64 0 0)))
+          (:abstract stuck_prop : :Prop)
+          (:introduce eq_prop_ty : :U64 =
+            (:let ($f : (:pi (($pf : (:eq-subst :U64 (:lam ((~k : :U64)) :Prop) 0 0 (:refl :U64 0) (:Eq :U64 0 0)))) :U64))
+              (:lam (($pf : (:eq-subst :U64 (:lam ((~k : :U64)) :Prop) 0 0 (:refl :U64 0) (:Eq :U64 0 0)))) 77)
+              ($f stuck_eq_pf)))
+          (:introduce eq_subst_motive_y : :U64 =
+            (:let ($v : (:if :false :U64 :Prop))
+              (:eq-subst :Bool (:lam ((~b : :Bool)) (:if ~b :U64 :Prop))
+                :false :false (:refl :Bool :false) stuck_prop)
+              99)))"#;
+        assert_eq!(
+            run_slot(src_s302, "eq_prop_ty").unwrap(),
+            Value::Int(IntKind::U64, 77)
+        );
+        assert_eq!(
+            run_slot(src_s302, "eq_subst_motive_y").unwrap(),
+            Value::Int(IntKind::U64, 99)
+        );
+
+        // R15-S3-03 (HIGH): Proof builtins inside `:lazy` thunks MUST be recognized as erased
+        // proof terms (returning `Value::Erased`, NOT forcing or keeping non-Prop `Term::prop()`)!
+        let src_s303 = r#"(:tx
+          (:introduce lazy_proof_builtin : (:Lazy (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1))) =
+            (:lazy (:u64.add.comm 1 2)))
+          (:introduce force_lazy_proof : (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1)) =
+            (:force lazy_proof_builtin)))"#;
+        assert_eq!(
+            run_slot(src_s303, "lazy_proof_builtin").unwrap(),
+            Value::Erased
+        );
+        assert_eq!(
+            run_slot(src_s303, "force_lazy_proof").unwrap(),
+            Value::Erased
+        );
+
+        // R15-S3-04 (HIGH): Recursive `project_small_closed_ty_hint` preserves nested
+        // `Sigma` / `ArrayTy` / `DataTy` `Prop` hints across open dependent binders!
+        let src_s304 = r#"(:tx
+          (:introduce nested_sigma_prop : :U64 =
+            (:let ($f : (:pi (($n : :U64) ($p : (:sigma ($k : :U64) (:sigma ($q : :Prop) (:Eq :U64 $n $n))))) :U64))
+              (:lam (($n : :U64) ($p : (:sigma ($k : :U64) (:sigma ($q : :Prop) (:Eq :U64 $n $n)))))
+                (:let-pair ($k $rest) $p
+                  (:let-pair ($q $pf) $rest $k)))
+              ($f 5 (:pair 42
+                (:pair (:Eq :U64 0 0) (:refl :U64 5)
+                  : (:sigma ($q : :Prop) (:Eq :U64 5 5)))
+                : (:sigma ($k : :U64) (:sigma ($q : :Prop) (:Eq :U64 5 5))))))))"#;
+        assert_eq!(
+            run_slot(src_s304, "nested_sigma_prop").unwrap(),
+            Value::Int(IntKind::U64, 42)
+        );
+
+        // R15-S3-05 (MEDIUM):
+        // (a) `eval_app_spine_to_slot` must NOT eagerly pre-eval a `Usage::One` dependent arg
+        //     when the prior argument wasn't folded (`inst_param_ty.is_none()`).
+        // (b) `eval_env_val` folds multi-arm `Match` & `If` inside dependent types!
+        let src_s305 = r#"(:tx
+          (:data Tag () (A) (B))
+          (:abstract stuck_prop : :Prop)
+          (:introduce tag_to_bool : (:-> Tag :Bool) =
+            (:lam (($t : Tag)) (:match $t Tag :Bool (:arm A () :true) (:arm B () :false))))
+          (:introduce dep_lin : (:pi (($b : :Bool) (!x : (:if $b :U64 :Prop)))
+            (:sigma (!y : (:if $b :U64 :Prop)) :U64)) =
+            (:lam (($b : :Bool) (!x : (:if $b :U64 :Prop)))
+              (:pair (! !x) 55 : (:sigma (!y : (:if $b :U64 :Prop)) :U64))))
+          (:introduce call_dep_lin : (:sigma (!y : (:if ((:unfold tag_to_bool) (:ctor Tag.B)) :U64 :Prop)) :U64) =
+            (dep_lin ((:unfold tag_to_bool) (:ctor Tag.B)) stuck_prop))
+          (:abstract abs_match_v : (:pi (($t : Tag))
+            (:if (:match $t Tag :Bool (:arm A () :true) (:arm B () :false)) :U64 :Prop)))
+          (:introduce match_dep_ty : (:pi (($t : Tag))
+            (:sigma (!x : (:if (:match $t Tag :Bool (:arm A () :true) (:arm B () :false)) :U64 :Prop)) :U64)) =
+            (:lam (($t : Tag))
+              (:pair (! (abs_match_v $t)) 2
+                : (:sigma (!x : (:if (:match $t Tag :Bool (:arm A () :true) (:arm B () :false)) :U64 :Prop)) :U64))))
+          (:introduce main_match_dep : (:sigma (!x : :Prop) :U64) =
+            (match_dep_ty (:ctor Tag.B))))"#;
+        assert_eq!(
+            run_slot(src_s305, "call_dep_lin").unwrap(),
+            Value::pair(Value::Erased, Value::Int(IntKind::U64, 55))
+        );
+        assert_eq!(
+            run_slot(src_s305, "main_match_dep").unwrap(),
+            Value::pair(Value::Erased, Value::Int(IntKind::U64, 2))
+        );
+    }
 }

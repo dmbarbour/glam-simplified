@@ -545,7 +545,18 @@ pub fn is_valid_slot_segment(seg: &str) -> bool {
     !seg.bytes().any(|b| {
         matches!(
             b,
-            b'.' | b'^' | b':' | b'|' | b'#' | b'(' | b')' | b'"' | b';' | b'\\'
+            b'.' | b'^'
+                | b':'
+                | b'|'
+                | b'#'
+                | b'('
+                | b')'
+                | b'{'
+                | b'}'
+                | b','
+                | b'"'
+                | b';'
+                | b'\\'
         ) || b.is_ascii_whitespace()
             || b < 0x20
             || b == 0x7f

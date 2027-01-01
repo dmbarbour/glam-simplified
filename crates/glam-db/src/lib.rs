@@ -648,19 +648,23 @@ mod tests {
             ObjTerm::UsingPi {
                 trait_ref: SchemaRef::single("Monoid"),
                 body_ty: Box::new(ObjTerm::u64_ty()),
+                guard_id: None,
             },
             ObjTerm::UsingLam {
                 trait_ref: SchemaRef::single("Monoid"),
                 body: Box::new(ObjTerm::u64_val(0)),
+                guard_id: None,
             },
             ObjTerm::Bundle {
                 trait_ref: SchemaRef::single("Monoid"),
                 inst_ref: SchemaRef::single("Add"),
                 guard_id: None,
+                trait_guard_id: None,
             },
             ObjTerm::BundleVar {
                 trait_ref: SchemaRef::single("Monoid"),
                 var_idx: 0,
+                guard_id: None,
             },
         ];
 

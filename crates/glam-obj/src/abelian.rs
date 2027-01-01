@@ -11,7 +11,7 @@
 //! never compromise soundness — they can only fail to synthesize a proof.
 
 use glam_kernel::{
-    BuiltinId, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Term, Usage, WrapArithOp,
+    BuiltinId, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Sort, Term, Usage, WrapArithOp,
     def_eq_with_locals, infer_with_locals, whnf,
 };
 
@@ -20,6 +20,35 @@ const MAX_ABELIAN_ITEMS: usize = 64;
 const MAX_DIFF_DEPTH: usize = 32;
 const MAX_REWRITES: usize = 32;
 const MAX_SYNTH_NODES: usize = 16_384;
+
+/// Iterative `O(1)`-stack weighted AST node counter (capped at `cap + 1`) so proof synthesis
+/// charges actual synthesized term volume against its shared budget (`R15-S2-01`).
+fn term_node_weight_capped(term: &Term, cap: usize) -> usize {
+    let mut weight = 0usize;
+    let mut stack = vec![term];
+    while let Some(cur) = stack.pop() {
+        let extra = match cur {
+            Term::StrVal(s) => s.len() / 64,
+            Term::BytesVal(b) => b.len() / 64,
+            _ => 0,
+        };
+        weight = weight.saturating_add(1).saturating_add(extra);
+        if weight > cap {
+            return cap.saturating_add(1);
+        }
+        let _ = cur.try_visit_children(&mut |_, c| {
+            stack.push(c);
+            Ok::<(), ()>(())
+        });
+    }
+    weight
+}
+
+#[inline]
+fn charge_budget(budget: &mut usize, cost: usize) -> Option<()> {
+    *budget = budget.checked_sub(cost)?;
+    Some(())
+}
 
 /// Return the canonical kernel type declaration for any proof builtin.
 pub fn proof_builtin_decl(b: BuiltinId) -> Option<Term> {
@@ -588,26 +617,50 @@ struct AbelianProver<'a> {
     locals: &'a [(Usage, Term)],
     k: IntKind,
     atoms: Vec<Term>,
-    budget: usize,
+    atom_weights: Vec<usize>,
+    budget: &'a mut usize,
 }
 
 impl<'a> AbelianProver<'a> {
-    fn new(env: &'a Env, locals: &'a [(Usage, Term)], k: IntKind) -> Self {
+    fn new(env: &'a Env, locals: &'a [(Usage, Term)], k: IntKind, budget: &'a mut usize) -> Self {
         Self {
             env,
             locals,
             k,
             atoms: Vec::new(),
-            budget: MAX_SYNTH_NODES,
+            atom_weights: Vec::new(),
+            budget,
         }
     }
 
     fn charge(&mut self, n: usize) -> Option<()> {
-        self.budget = self.budget.checked_sub(n)?;
-        Some(())
+        charge_budget(self.budget, n)
+    }
+
+    fn item_weight(&self, item: Item) -> usize {
+        match item {
+            Item::Const(_) => 1,
+            Item::Pos(id) => self.atom_weights[id],
+            Item::Neg(id) => self.atom_weights[id].saturating_add(2),
+        }
+    }
+
+    fn items_weight(&self, items: &[Item]) -> usize {
+        if items.is_empty() {
+            return 1;
+        }
+        items.iter().fold(0usize, |acc, &it| {
+            acc.saturating_add(self.item_weight(it)).saturating_add(1)
+        })
     }
 
     fn intern_atom(&mut self, t: Term) -> Option<usize> {
+        let cap = (*self.budget).min(MAX_SYNTH_NODES / 4);
+        let w = term_node_weight_capped(&t, cap);
+        if w > cap {
+            return None;
+        }
+        self.charge(w)?;
         for (i, a) in self.atoms.iter().enumerate() {
             if def_eq_with_locals(self.env, self.locals, a, &t).unwrap_or(false) {
                 return Some(i);
@@ -618,6 +671,7 @@ impl<'a> AbelianProver<'a> {
         }
         let id = self.atoms.len();
         self.atoms.push(t);
+        self.atom_weights.push(w);
         Some(id)
     }
 
@@ -643,7 +697,9 @@ impl<'a> AbelianProver<'a> {
 
     /// Prove `sum(a) + sum(b) == sum(a ++ b)`.
     fn append_proof(&mut self, a: &[Item], b: &[Item]) -> Option<Term> {
-        self.charge(4)?;
+        let wa = self.items_weight(a);
+        let wb = self.items_weight(b);
+        self.charge(wa.saturating_add(wb).saturating_mul(6).saturating_add(4))?;
         let kt = Term::IntTy(self.k);
         if a.is_empty() {
             return Some(ax_add_zero(self.k, &self.sum_term(b)));
@@ -725,6 +781,10 @@ impl<'a> AbelianProver<'a> {
                 if la.len() + lb.len() > MAX_ABELIAN_ITEMS {
                     return None;
                 }
+                let w_comb = self
+                    .items_weight(&la)
+                    .saturating_add(self.items_weight(&lb));
+                self.charge(w_comb.saturating_mul(8).saturating_add(8))?;
                 let sa = self.sum_term(&la);
                 let sb = self.sum_term(&lb);
                 let p_l = congr_add_left(self.k, &args[0], &sa, &args[1], pa);
@@ -756,6 +816,10 @@ impl<'a> AbelianProver<'a> {
                 if la.len() + lb.len() > MAX_ABELIAN_ITEMS {
                     return None;
                 }
+                let w_comb = self
+                    .items_weight(&la)
+                    .saturating_add(self.items_weight(&lb));
+                self.charge(w_comb.saturating_mul(10).saturating_add(12))?;
                 let sa = self.sum_term(&la);
                 let sb = self.sum_term(&lb);
                 let p_l = congr_add_left(self.k, &args[0], &sa, &neg_b, pa);
@@ -829,15 +893,19 @@ impl<'a> AbelianProver<'a> {
                 op: PrimOp::IntAddWrap(k2),
                 args,
             } if *k2 == self.k && args.len() == 2 => {
-                let p0 = lemma_neg_add(self.k, &args[0], &args[1]);
-                let na = neg_wrap(self.k, args[0].clone());
-                let nb = neg_wrap(self.k, args[1].clone());
-                let split = add_wrap(self.k, na.clone(), nb.clone());
                 let (la, pa) = self.flatten_neg(&args[0], depth - 1)?;
                 let (lb, pb) = self.flatten_neg(&args[1], depth - 1)?;
                 if la.len() + lb.len() > MAX_ABELIAN_ITEMS {
                     return None;
                 }
+                let w_comb = self
+                    .items_weight(&la)
+                    .saturating_add(self.items_weight(&lb));
+                self.charge(w_comb.saturating_mul(32).saturating_add(32))?;
+                let p0 = lemma_neg_add(self.k, &args[0], &args[1]);
+                let na = neg_wrap(self.k, args[0].clone());
+                let nb = neg_wrap(self.k, args[1].clone());
+                let split = add_wrap(self.k, na.clone(), nb.clone());
                 let sa = self.sum_term(&la);
                 let sb = self.sum_term(&lb);
                 let p_l = congr_add_left(self.k, &na, &sa, &nb, pa);
@@ -856,6 +924,15 @@ impl<'a> AbelianProver<'a> {
                 op: PrimOp::IntSubWrap(k2),
                 args,
             } if *k2 == self.k && args.len() == 2 => {
+                let (la, pa) = self.flatten_neg(&args[0], depth - 1)?;
+                let (lb, pb) = self.flatten_pos(&args[1], depth - 1)?;
+                if la.len() + lb.len() > MAX_ABELIAN_ITEMS {
+                    return None;
+                }
+                let w_comb = self
+                    .items_weight(&la)
+                    .saturating_add(self.items_weight(&lb));
+                self.charge(w_comb.saturating_mul(40).saturating_add(40))?;
                 // `0 - (a - b) == 0 - (a + (0 - b)) == (0 - a) + (0 - (0 - b)) == (0 - a) + b`
                 let nb = neg_wrap(self.k, args[1].clone());
                 let a_nb = add_wrap(self.k, args[0].clone(), nb.clone());
@@ -870,11 +947,6 @@ impl<'a> AbelianProver<'a> {
                 let p2 =
                     congr_add_right(self.k, &na, &nnb, &args[1], lemma_neg_neg(self.k, &args[1]));
 
-                let (la, pa) = self.flatten_neg(&args[0], depth - 1)?;
-                let (lb, pb) = self.flatten_pos(&args[1], depth - 1)?;
-                if la.len() + lb.len() > MAX_ABELIAN_ITEMS {
-                    return None;
-                }
                 let sa = self.sum_term(&la);
                 let sb = self.sum_term(&lb);
                 let p_l = congr_add_left(self.k, &na, &sa, &args[1], pa);
@@ -902,7 +974,9 @@ impl<'a> AbelianProver<'a> {
 
     /// Swap adjacent items at `i` and `i + 1`, returning proof `sum(old) == sum(new)`.
     fn swap_adj_proof(&mut self, items: &[Item], i: usize) -> Option<Term> {
-        self.charge(4)?;
+        let wi = self.items_weight(items);
+        let mult = if i == 0 { 16 } else { 5 };
+        self.charge(wi.saturating_mul(mult).saturating_add(4))?;
         let kt = Term::IntTy(self.k);
         if i == 0 {
             let a = self.item_term(items[0]);
@@ -938,7 +1012,9 @@ impl<'a> AbelianProver<'a> {
 
     /// Cancel adjacent inverse pair at `i, i+1` (`Pos(id)` + `Neg(id)` or vice versa).
     fn cancel_adj_proof(&mut self, items: &[Item], i: usize) -> Option<Term> {
-        self.charge(4)?;
+        let wi = self.items_weight(items);
+        let mult = if i == 0 { 16 } else { 6 };
+        self.charge(wi.saturating_mul(mult).saturating_add(4))?;
         let kt = Term::IntTy(self.k);
         if i == 0 {
             let (id, pos_first) = match (items[0], items[1]) {
@@ -1026,7 +1102,8 @@ impl<'a> AbelianProver<'a> {
         while items.len() >= 2
             && let (Item::Const(c1), Item::Const(c2)) = (items[0], items[1])
         {
-            self.charge(4)?;
+            let wi = self.items_weight(&items);
+            self.charge(wi.saturating_mul(6).saturating_add(4))?;
             let prev_sum = self.sum_term(&items);
             let sum_c = self.k.normalize(c1.wrapping_add(c2));
             let step = if items.len() == 2 {
@@ -1097,6 +1174,16 @@ impl<'a> AbelianProver<'a> {
             }
         }
 
+        if !steps.is_empty() {
+            let depth_factor = (steps.len().ilog2() as usize).saturating_add(1);
+            let step_w = self
+                .items_weight(&items)
+                .saturating_add(term_node_weight_capped(t, MAX_SYNTH_NODES / 4))
+                .saturating_mul(steps.len())
+                .saturating_mul(depth_factor)
+                .saturating_mul(2);
+            self.charge(step_w)?;
+        }
         let proof = eq_trans_chain(&kt, t, &steps);
         Some((items, proof))
     }
@@ -1110,16 +1197,31 @@ pub fn prove_int_abelian_eq(
     lhs: &Term,
     rhs: &Term,
 ) -> Option<Term> {
+    let mut budget = MAX_SYNTH_NODES;
+    prove_int_abelian_eq_budgeted(env, locals, k, lhs, rhs, &mut budget)
+}
+
+/// Budget-tracked variant of `prove_int_abelian_eq` sharing a caller's synthesis budget (`R15-S2-01`).
+pub fn prove_int_abelian_eq_budgeted(
+    env: &Env,
+    locals: &[(Usage, Term)],
+    k: IntKind,
+    lhs: &Term,
+    rhs: &Term,
+    budget: &mut usize,
+) -> Option<Term> {
     let kt = Term::IntTy(k);
     if def_eq_with_locals(env, locals, lhs, rhs).unwrap_or(false) {
         return Some(Term::refl(kt, lhs.clone()));
     }
-    let mut prover = AbelianProver::new(env, locals, k);
+    let mut prover = AbelianProver::new(env, locals, k, budget);
     let (cl, pl) = prover.normalize(lhs)?;
     let (cr, pr) = prover.normalize(rhs)?;
     if cl != cr {
         return None;
     }
+    let norm_w = prover.items_weight(&cl);
+    prover.charge(norm_w.saturating_mul(8).saturating_add(16))?;
     let norm = prover.sum_term(&cl);
     let pr_symm = eq_symm(&kt, rhs, &norm, pr);
     Some(eq_trans(&kt, lhs, &norm, rhs, pl, pr_symm))
@@ -1215,10 +1317,12 @@ fn collect_int_rewrites(
     binder_depth: usize,
     depth: usize,
     out: &mut Vec<IntRewrite>,
+    budget: &mut usize,
 ) -> Option<Term> {
     if depth == 0 || out.len() >= MAX_REWRITES {
         return None;
     }
+    charge_budget(budget, 1)?;
     if def_eq_with_locals(env, cur_locals, a, b).unwrap_or(false) {
         return Some(a.clone());
     }
@@ -1235,7 +1339,7 @@ fn collect_int_rewrites(
             unshift_outer(&wa, binder_depth),
             unshift_outer(&wb, binder_depth),
         )
-        && let Some(pf) = prove_int_abelian_eq(env, outer_locals, ka, &ua, &ub)
+        && let Some(pf) = prove_int_abelian_eq_budgeted(env, outer_locals, ka, &ua, &ub, budget)
     {
         out.push(IntRewrite {
             path: path.clone(),
@@ -1275,6 +1379,7 @@ fn collect_int_rewrites(
                     binder_depth,
                     depth - 1,
                     out,
+                    budget,
                 );
                 path.pop();
                 nt.push(nx?);
@@ -1292,6 +1397,7 @@ fn collect_int_rewrites(
                     binder_depth,
                     depth - 1,
                     out,
+                    budget,
                 );
                 path.pop();
                 nf.push(nx?);
@@ -1319,6 +1425,7 @@ fn collect_int_rewrites(
                     binder_depth,
                     depth - 1,
                     out,
+                    budget,
                 );
                 path.pop();
                 na.push(nx?);
@@ -1349,6 +1456,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nl = nl?;
@@ -1363,6 +1471,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::array_ty(nl, ne?))
@@ -1390,6 +1499,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nf = nf?;
@@ -1405,6 +1515,7 @@ fn collect_int_rewrites(
                 binder_depth + 1,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             cur_locals.pop();
@@ -1435,6 +1546,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nf = nf?;
@@ -1449,6 +1561,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let ns = ns?;
@@ -1463,6 +1576,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::pair(*m1, nf, ns, nst?))
@@ -1479,6 +1593,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nf = nf?;
@@ -1493,6 +1608,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::app(nf, na?))
@@ -1513,6 +1629,7 @@ fn collect_int_rewrites(
                     binder_depth,
                     depth - 1,
                     out,
+                    budget,
                 );
                 path.pop();
                 na.push(nx?);
@@ -1542,6 +1659,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::Match {
@@ -1562,6 +1680,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::lazy_val(nx?))
@@ -1578,6 +1697,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::lazy_ty(nx?))
@@ -1594,6 +1714,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::force(nx?))
@@ -1610,6 +1731,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::borrow_ty(nx?))
@@ -1637,6 +1759,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nc = nc?;
@@ -1651,6 +1774,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nt = nt?;
@@ -1665,6 +1789,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::If {
@@ -1696,6 +1821,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nt = nt?;
@@ -1710,6 +1836,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             let nl = nl?;
@@ -1724,6 +1851,7 @@ fn collect_int_rewrites(
                 binder_depth,
                 depth - 1,
                 out,
+                budget,
             );
             path.pop();
             Some(Term::eq(nt, nl, nr?))
@@ -1821,12 +1949,25 @@ pub fn try_prove_eq(
     lhs: &Term,
     rhs: &Term,
 ) -> Option<Term> {
+    let mut budget = MAX_SYNTH_NODES;
+    try_prove_eq_budgeted(env, locals, ty, lhs, rhs, &mut budget)
+}
+
+/// Budget-tracked variant of `try_prove_eq` sharing a caller's synthesis budget (`R15-S2-01`, `R15-S2-05`).
+pub fn try_prove_eq_budgeted(
+    env: &Env,
+    locals: &[(Usage, Term)],
+    ty: &Term,
+    lhs: &Term,
+    rhs: &Term,
+    budget: &mut usize,
+) -> Option<Term> {
     if def_eq_with_locals(env, locals, lhs, rhs).unwrap_or(false) {
         return Some(Term::refl(ty.clone(), lhs.clone()));
     }
     let wty = whnf(env, ty, WHNF_FUEL).ok()?;
     if let Term::IntTy(k) = wty {
-        return prove_int_abelian_eq(env, locals, k, lhs, rhs);
+        return prove_int_abelian_eq_budgeted(env, locals, k, lhs, rhs, budget);
     }
     let mut cur_locals = locals.to_vec();
     let mut path = Vec::new();
@@ -1841,13 +1982,26 @@ pub fn try_prove_eq(
         0,
         MAX_DIFF_DEPTH,
         &mut rewrites,
+        budget,
     )?;
     if rewrites.is_empty() {
         return None;
     }
+    let ty_w = term_node_weight_capped(ty, *budget);
+    let lhs_w = term_node_weight_capped(&expanded_lhs, *budget);
     let mut cur_term = expanded_lhs.clone();
-    let mut cur_pf: Option<Term> = None;
+    // Transport `cur_pf : Eq ty expanded_lhs cur_term` directly over `Term::IntTy(rw.k)`
+    // (which always lives in `Val(0, UNR)`) instead of calling `eq_trans(ty, ...)`, so
+    // `>= 2` rewrites on higher-universe `ty : Val(u >= 1, _)` stay well-typed (`R15-S2-05`)!
+    let mut cur_pf = Term::refl(ty.clone(), expanded_lhs.clone());
     for rw in rewrites {
+        let cur_w = term_node_weight_capped(&cur_term, *budget);
+        let step_cost = ty_w
+            .saturating_add(lhs_w)
+            .saturating_add(cur_w)
+            .saturating_mul(3)
+            .saturating_add(8);
+        charge_budget(budget, step_cost)?;
         let hole_term =
             replace_at_path(&cur_term.shift(1, 0), &rw.path, Term::Var(rw.binder_depth));
         let next_term = replace_at_path(
@@ -1855,29 +2009,24 @@ pub fn try_prove_eq(
             &rw.path,
             rw.rhs.shift(rw.binder_depth as isize, 0),
         );
-        let step_pf = eq_congr_1(
-            &Term::IntTy(rw.k),
-            ty,
-            hole_term,
-            &cur_term,
-            &rw.lhs,
-            &rw.rhs,
-            rw.proof,
-        );
-        cur_pf = Some(match cur_pf {
-            None => step_pf,
-            Some(prev) => eq_trans(ty, &expanded_lhs, &cur_term, &next_term, prev, step_pf),
-        });
+        if !matches!(rw.proof, Term::Refl { .. }) {
+            let motive = Term::lam(
+                Usage::Zero,
+                Term::IntTy(rw.k),
+                Term::eq(ty.shift(1, 0), expanded_lhs.shift(1, 0), hole_term),
+            );
+            cur_pf = eq_subst_prop(Term::IntTy(rw.k), motive, rw.lhs, rw.rhs, rw.proof, cur_pf);
+        }
         cur_term = next_term;
     }
     if !def_eq_with_locals(env, locals, &cur_term, rhs).unwrap_or(false) {
         return None;
     }
-    cur_pf
+    Some(cur_pf)
 }
 
-/// Try to coerce `expr : got_ty` to `exp_ty` by wrapping it in `BuiltinId::EqSubst` steps
-/// for each differing Abelian-equivalent integer subterm inside `got_ty` vs `exp_ty`.
+/// Try to coerce `expr : got_ty` to `exp_ty` by wrapping it in `BuiltinId::EqSubst` /
+/// `BuiltinId::EqSubstProp` steps for each differing Abelian-equivalent integer subterm.
 pub fn try_coerce_via_eq_subst(
     env: &Env,
     locals: &[(Usage, Term)],
@@ -1885,6 +2034,27 @@ pub fn try_coerce_via_eq_subst(
     got_ty: &Term,
     exp_ty: &Term,
 ) -> Option<Term> {
+    let mut budget = MAX_SYNTH_NODES;
+    try_coerce_via_eq_subst_budgeted(env, locals, expr, got_ty, exp_ty, &mut budget)
+}
+
+/// Budget-tracked variant of `try_coerce_via_eq_subst` (`R15-S2-01`, `R15-S2-05`).
+pub fn try_coerce_via_eq_subst_budgeted(
+    env: &Env,
+    locals: &[(Usage, Term)],
+    expr: &Term,
+    got_ty: &Term,
+    exp_ty: &Term,
+    budget: &mut usize,
+) -> Option<Term> {
+    // Select `EqSubstProp` for `Prop` types, `EqSubst` for `Val(0, _)` types, and decline
+    // higher-universe / `Comp` / `Borrow` types instead of emitting ill-typed transport (`R15-S2-05`).
+    let got_sort_raw = infer_with_locals(env, locals, got_ty).ok()?;
+    let use_prop = match whnf(env, &got_sort_raw, WHNF_FUEL).ok()? {
+        Term::Sort(Sort::Prop) => true,
+        Term::Sort(Sort::Val(0, _)) => false,
+        _ => return None,
+    };
     let mut cur_locals = locals.to_vec();
     let mut path = Vec::new();
     let mut rewrites = Vec::new();
@@ -1898,23 +2068,37 @@ pub fn try_coerce_via_eq_subst(
         0,
         MAX_DIFF_DEPTH,
         &mut rewrites,
+        budget,
     )?;
     if rewrites.is_empty() {
         return None;
     }
     let mut cur_expr = expr.clone();
     for rw in rewrites {
+        let cur_w = term_node_weight_capped(&cur_ty, *budget);
+        charge_budget(budget, cur_w.saturating_mul(3).saturating_add(8))?;
         let motive_body =
             replace_at_path(&cur_ty.shift(1, 0), &rw.path, Term::Var(rw.binder_depth));
         let motive = Term::lam(Usage::Zero, Term::IntTy(rw.k), motive_body);
-        cur_expr = eq_subst(
-            Term::IntTy(rw.k),
-            motive,
-            rw.lhs,
-            rw.rhs.clone(),
-            rw.proof,
-            cur_expr,
-        );
+        cur_expr = if use_prop {
+            eq_subst_prop(
+                Term::IntTy(rw.k),
+                motive,
+                rw.lhs,
+                rw.rhs.clone(),
+                rw.proof,
+                cur_expr,
+            )
+        } else {
+            eq_subst(
+                Term::IntTy(rw.k),
+                motive,
+                rw.lhs,
+                rw.rhs.clone(),
+                rw.proof,
+                cur_expr,
+            )
+        };
         cur_ty = replace_at_path(&cur_ty, &rw.path, rw.rhs.shift(rw.binder_depth as isize, 0));
     }
     if !def_eq_with_locals(env, locals, &cur_ty, exp_ty).unwrap_or(false) {

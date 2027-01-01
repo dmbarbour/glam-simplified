@@ -738,11 +738,16 @@ pub(crate) fn synthesize_object_implicits(
         }
     }
 
-    // Stage 2: Finalize all `:data` and `:struct` schemas (converging up to 3 rounds if any
-    // inductive's inferred `(level, mode)` upgrades from its initial placeholder header).
+    // Stage 2: Finalize all `:data` and `:struct` schemas until fixed point (capped at
+    // `N_data + N_structs + 2` so deep schema chains propagate `(level, mode)` upgrades completely,
+    // `R15-S2-07`).
     if has_pending_schemas {
+        let max_rounds = lowered_obj_data
+            .len()
+            .saturating_add(lowered_obj_structs.len())
+            .saturating_add(2);
         let mut prev_meta: BTreeMap<String, (u32, ResourceMode)> = BTreeMap::new();
-        for round in 0..3 {
+        for round in 0..max_rounds {
             let mut next_data = done_data.clone();
             let mut next_structs = done_structs.clone();
             for (dp, info) in lowered_obj_data {
@@ -915,32 +920,103 @@ pub(crate) fn synthesize_object_implicits(
         }
     }
 
-    // Pass 1a: Synthesize implicits inside abstract contracts in dependency order (so `abs_pf : (:proj abs_r P)`
-    // runs AFTER `abs_r : (:Record (P :Prop))` regardless of alphabetical ordering!) while preserving
-    // `abstract_impl_deps` (`R8-S2-09`) and refreshing `base_env`.
-    let abs_paths: Vec<SlotPath> = {
-        let mut indeg: BTreeMap<SlotPath, usize> = lowered_obj_abstracts
-            .keys()
-            .map(|p| (p.clone(), 0))
-            .collect();
-        let mut rdeps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
-        for (p, ct) in &lowered_obj_abstracts {
-            let mut refs = BTreeSet::new();
-            collect_obj_final_slots(ct, &mut refs);
-            let mut seen = BTreeSet::new();
-            for dp in refs {
-                if &dp != p && indeg.contains_key(&dp) && seen.insert(dp.clone()) {
-                    *indeg.get_mut(p).unwrap() += 1;
-                    rdeps.entry(dp).or_default().push(p.clone());
-                }
+    // Unified Pass 1 (`R15-S2-06`): synthesize `Abstract` contracts, `Term` layer contracts, and
+    // ready acyclic `:alias` bodies in ONE Kahn topological dependency order so cross-category
+    // dependencies (e.g. `Abstract -> TermContract`, `TermContract -> later TermContract/Alias`,
+    // `Abstract -> Alias`) always find their targets in `base_env` regardless of alphabetical order!
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Pass1Item {
+        Abstract(SlotPath),
+        TermContract(SlotPath),
+        AliasBody(SlotPath),
+    }
+
+    let pass1_order: Vec<Pass1Item> = {
+        // Include ALL `Abstract` and `TermContract` nodes (even already-synthesized ones, which
+        // are O(1) no-ops when visited) so transitive edges through already-synthesized contracts
+        // (e.g. `AliasBody(z_alias) -> TermContract(z_rec) -> Abstract(a_abs)`) are preserved!
+        let mut indeg: BTreeMap<Pass1Item, usize> = BTreeMap::new();
+        for p in lowered_obj_abstracts.keys() {
+            indeg.insert(Pass1Item::Abstract(p.clone()), 0);
+        }
+        for p in &paths {
+            indeg.insert(Pass1Item::TermContract(p.clone()), 0);
+        }
+        for p in &acyclic_aliases {
+            if done_terms[p].layer_terms.iter().any(Option::is_none) {
+                indeg.insert(Pass1Item::AliasBody(p.clone()), 0);
             }
         }
-        let mut ready: BTreeSet<SlotPath> = indeg
+        let mut rdeps: BTreeMap<Pass1Item, Vec<Pass1Item>> = BTreeMap::new();
+        let all_items: Vec<Pass1Item> = indeg.keys().cloned().collect();
+        for item in &all_items {
+            let mut dep_items: BTreeSet<Pass1Item> = BTreeSet::new();
+            let mut refs: BTreeSet<SlotPath> = BTreeSet::new();
+            let self_path = match item {
+                Pass1Item::Abstract(p) => {
+                    collect_obj_final_slots(&lowered_obj_abstracts[p], &mut refs);
+                    if let Some(ideps) = abstract_impl_deps.get(p) {
+                        refs.extend(ideps.iter().cloned());
+                    }
+                    p
+                }
+                Pass1Item::TermContract(p) => {
+                    for l in &lowered_obj_terms[p].layers {
+                        collect_obj_final_slots(&l.contract, &mut refs);
+                        for d in &l.deps {
+                            if let ReadDep::Impl { path: dp, .. } = d {
+                                refs.insert(dp.clone());
+                            }
+                        }
+                    }
+                    p
+                }
+                Pass1Item::AliasBody(p) => {
+                    let tc = Pass1Item::TermContract(p.clone());
+                    if indeg.contains_key(&tc) {
+                        dep_items.insert(tc);
+                    }
+                    for l in &lowered_obj_terms[p].layers {
+                        collect_obj_final_slots(&l.term, &mut refs);
+                        for d in &l.deps {
+                            if let ReadDep::Impl { path: dp, .. } = d {
+                                refs.insert(dp.clone());
+                            }
+                        }
+                    }
+                    p
+                }
+            };
+            for dp in refs {
+                if &dp == self_path {
+                    continue;
+                }
+                let a = Pass1Item::Abstract(dp.clone());
+                if indeg.contains_key(&a) {
+                    dep_items.insert(a);
+                }
+                let tc = Pass1Item::TermContract(dp.clone());
+                if indeg.contains_key(&tc) {
+                    dep_items.insert(tc);
+                }
+                if acyclic_aliases.contains(&dp) {
+                    let ab = Pass1Item::AliasBody(dp);
+                    if indeg.contains_key(&ab) {
+                        dep_items.insert(ab);
+                    }
+                }
+            }
+            for dep in dep_items {
+                *indeg.get_mut(item).unwrap() += 1;
+                rdeps.entry(dep).or_default().push(item.clone());
+            }
+        }
+        let mut ready: BTreeSet<Pass1Item> = indeg
             .iter()
             .filter(|&(_, &deg)| deg == 0)
-            .map(|(p, _)| p.clone())
+            .map(|(it, _)| it.clone())
             .collect();
-        let mut out = Vec::with_capacity(lowered_obj_abstracts.len());
+        let mut out = Vec::with_capacity(all_items.len());
         let mut emitted = BTreeSet::new();
         while let Some(next) = ready.pop_first() {
             emitted.insert(next.clone());
@@ -956,126 +1032,266 @@ pub(crate) fn synthesize_object_implicits(
                 }
             }
         }
-        for p in lowered_obj_abstracts.keys() {
-            if !emitted.contains(p) {
-                out.push(p.clone());
+        // Emit any remaining cyclic items (Abstract & TermContract before AliasBody).
+        for it in &all_items {
+            if !emitted.contains(it) && !matches!(it, Pass1Item::AliasBody(_)) {
+                emitted.insert(it.clone());
+                out.push(it.clone());
+            }
+        }
+        for it in &all_items {
+            if !emitted.contains(it) {
+                out.push(it.clone());
             }
         }
         out
     };
-    let empty_impls = BTreeSet::new();
-    for ap in abs_paths {
-        if done_abstracts[&ap].is_some() {
-            continue;
-        }
-        let raw_ct = &lowered_obj_abstracts[&ap];
-        let ideps = abstract_impl_deps.get(&ap).unwrap_or(&empty_impls);
-        let mut env = base_env.clone();
-        if !ideps.is_empty() {
-            insert_pending_impl_paths(
-                &mut env,
-                ideps,
-                &lowered_obj_terms,
-                &done_terms,
-                &done_abstracts,
-            );
-        }
-        crate::abelian::insert_used_obj_proof_builtins(&mut env, raw_ct);
-        let mut locals = Vec::new();
-        let mut synth = SynthCtx {
-            env: &mut env,
-            data: &done_data,
-            structs: &done_structs,
-            impl_deps: ideps,
-            slot: &ap,
-            next_meta: 0,
-            subst_budget: MAX_SYNTH_SUBST_NODES,
-        };
-        let resolved_ct = synth.synth_term(&mut locals, raw_ct, None)?;
-        register_used_synthetic_records(&mut base_env, &resolved_ct);
-        base_env.insert_opaque(GlobalKey::slot(ap.env_symbol()), resolved_ct.clone());
-        done_abstracts.insert(ap, Some(resolved_ct));
-    }
 
-    // Pass 1b: Synthesize all term contracts first and refresh `base_env` before Pass 2 bodies (R2-S2-07)!
-    for path in &paths {
-        let layer_count = lowered_obj_terms[path].layers.len();
-        let mut updated_final_ct: Option<Term> = None;
-        for idx in 0..layer_count {
-            if done_terms[path].layer_contracts[idx].is_some() {
-                continue;
+    let empty_impls = BTreeSet::new();
+    for item in pass1_order {
+        match item {
+            Pass1Item::Abstract(ap) => {
+                if done_abstracts[&ap].is_some() {
+                    continue;
+                }
+                let raw_ct = &lowered_obj_abstracts[&ap];
+                let ideps = abstract_impl_deps.get(&ap).unwrap_or(&empty_impls);
+                let mut env = base_env.clone();
+                if !ideps.is_empty() {
+                    insert_pending_impl_paths(
+                        &mut env,
+                        ideps,
+                        &lowered_obj_terms,
+                        &done_terms,
+                        &done_abstracts,
+                    );
+                }
+                crate::abelian::insert_used_obj_proof_builtins(&mut env, raw_ct);
+                let mut locals = Vec::new();
+                let mut synth = SynthCtx {
+                    env: &mut env,
+                    data: &done_data,
+                    structs: &done_structs,
+                    impl_deps: ideps,
+                    slot: &ap,
+                    next_meta: 0,
+                    subst_budget: MAX_SYNTH_SUBST_NODES,
+                };
+                let resolved_ct = synth.synth_term(&mut locals, raw_ct, None)?;
+                register_used_synthetic_records(&mut base_env, &resolved_ct);
+                base_env.insert_opaque(GlobalKey::slot(ap.env_symbol()), resolved_ct.clone());
+                done_abstracts.insert(ap, Some(resolved_ct));
             }
-            let (raw_contract, impl_deps) = {
-                let l = &lowered_obj_terms[path].layers[idx];
-                let ideps: BTreeSet<SlotPath> = l
-                    .deps
-                    .iter()
-                    .filter_map(|d| match d {
-                        ReadDep::Impl { path, .. } => Some(path.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                (l.contract.clone(), ideps)
-            };
-            let mut env = base_env.clone();
-            insert_pending_impl_paths(
-                &mut env,
-                &impl_deps,
-                &lowered_obj_terms,
-                &done_terms,
-                &done_abstracts,
-            );
-            crate::abelian::insert_used_obj_proof_builtins(&mut env, &raw_contract);
-            let mut locals = Vec::new();
-            let mut synth = SynthCtx {
-                env: &mut env,
-                data: &done_data,
-                structs: &done_structs,
-                impl_deps: &impl_deps,
-                slot: path,
-                next_meta: 0,
-                subst_budget: MAX_SYNTH_SUBST_NODES,
-            };
-            let resolved_ct = synth.synth_term(&mut locals, &raw_contract, None)?;
-            register_used_synthetic_records(&mut base_env, &resolved_ct);
-            let mut extra_globals = BTreeSet::new();
-            collect_term_globals(&resolved_ct, &mut extra_globals);
-            let pt = lowered_obj_terms.get_mut(path).unwrap();
-            let layer = &mut pt.layers[idx];
-            for g in extra_globals {
-                let sp = SlotPath::from_dotted(&g);
-                if slot_names.contains(&sp) {
-                    let dep = if type_aliases.contains(&sp) {
-                        ReadDep::Impl { depth: 0, path: sp }
-                    } else {
-                        ReadDep::Interface { depth: 0, path: sp }
+            Pass1Item::TermContract(path) => {
+                let layer_count = lowered_obj_terms[&path].layers.len();
+                let mut updated_final_ct: Option<Term> = None;
+                for idx in 0..layer_count {
+                    if done_terms[&path].layer_contracts[idx].is_some() {
+                        continue;
+                    }
+                    let (raw_contract, impl_deps) = {
+                        let l = &lowered_obj_terms[&path].layers[idx];
+                        let ideps: BTreeSet<SlotPath> = l
+                            .deps
+                            .iter()
+                            .filter_map(|d| match d {
+                                ReadDep::Impl { path, .. } => Some(path.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        (l.contract.clone(), ideps)
                     };
-                    if !layer.deps.contains(&dep) {
-                        layer.deps.push(dep);
+                    let mut env = base_env.clone();
+                    insert_pending_impl_paths(
+                        &mut env,
+                        &impl_deps,
+                        &lowered_obj_terms,
+                        &done_terms,
+                        &done_abstracts,
+                    );
+                    crate::abelian::insert_used_obj_proof_builtins(&mut env, &raw_contract);
+                    let mut locals = Vec::new();
+                    let mut synth = SynthCtx {
+                        env: &mut env,
+                        data: &done_data,
+                        structs: &done_structs,
+                        impl_deps: &impl_deps,
+                        slot: &path,
+                        next_meta: 0,
+                        subst_budget: MAX_SYNTH_SUBST_NODES,
+                    };
+                    let resolved_ct = synth.synth_term(&mut locals, &raw_contract, None)?;
+                    register_used_synthetic_records(&mut base_env, &resolved_ct);
+                    let mut extra_globals = BTreeSet::new();
+                    collect_term_globals(&resolved_ct, &mut extra_globals);
+                    let pt = lowered_obj_terms.get_mut(&path).unwrap();
+                    let layer = &mut pt.layers[idx];
+                    for g in extra_globals {
+                        let sp = SlotPath::from_dotted(&g);
+                        if slot_names.contains(&sp) {
+                            let dep = if type_aliases.contains(&sp) {
+                                ReadDep::Impl { depth: 0, path: sp }
+                            } else {
+                                ReadDep::Interface { depth: 0, path: sp }
+                            };
+                            if !layer.deps.contains(&dep) {
+                                layer.deps.push(dep);
+                            }
+                        }
+                    }
+                    layer.deps.sort();
+                    layer.deps.dedup();
+                    let dt = done_terms.get_mut(&path).unwrap();
+                    dt.layer_contracts[idx] = Some(resolved_ct.clone());
+                    if idx + 1 == layer_count {
+                        dt.contract = Some(resolved_ct.clone());
+                        updated_final_ct = Some(resolved_ct);
+                    }
+                }
+                if let Some(ct) = updated_final_ct {
+                    if acyclic_aliases.contains(&path)
+                        && let Some(body) = elaborate_partial_layers(
+                            &path,
+                            &lowered_obj_terms[&path],
+                            &done_terms[&path],
+                            layer_count,
+                        )
+                    {
+                        base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
+                    } else {
+                        base_env.insert_opaque(GlobalKey::slot(path.env_symbol()), ct);
                     }
                 }
             }
-            layer.deps.sort();
-            layer.deps.dedup();
-            let dt = done_terms.get_mut(path).unwrap();
-            dt.layer_contracts[idx] = Some(resolved_ct.clone());
-            if idx + 1 == layer_count {
-                dt.contract = Some(resolved_ct.clone());
-                updated_final_ct = Some(resolved_ct);
-            }
-        }
-        if let Some(ct) = updated_final_ct {
-            if acyclic_aliases.contains(path)
-                && let Some(body) = elaborate_partial_layers(
-                    path,
-                    &lowered_obj_terms[path],
-                    &done_terms[path],
-                    layer_count,
-                )
-            {
-                base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
-            } else {
-                base_env.insert_opaque(GlobalKey::slot(path.env_symbol()), ct);
+            Pass1Item::AliasBody(path) => {
+                let layer_count = lowered_obj_terms[&path].layers.len();
+                if done_terms[&path].contract.is_none()
+                    || done_terms[&path]
+                        .layer_contracts
+                        .iter()
+                        .any(Option::is_none)
+                    || done_terms[&path].layer_terms.iter().all(Option::is_some)
+                {
+                    continue;
+                }
+                // Best-effort synthesis of ready acyclic `:alias` bodies so downstream `Abstract`
+                // and `Term` contracts referencing the alias can unfold it during Pass 1; if any
+                // layer depends on a non-alias body not yet synthesized, defer cleanly to Pass 2.
+                let mut trial_terms = done_terms[&path].layer_terms.clone();
+                let mut ok = true;
+                let mut extra_layer_deps: Vec<(usize, BTreeSet<String>)> = Vec::new();
+                for idx in 0..layer_count {
+                    if trial_terms[idx].is_some() {
+                        continue;
+                    }
+                    let l = &lowered_obj_terms[&path].layers[idx];
+                    let ideps: BTreeSet<SlotPath> = l
+                        .deps
+                        .iter()
+                        .filter_map(|d| match d {
+                            ReadDep::Impl { path, .. } => Some(path.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut env = base_env.clone();
+                    insert_pending_impl_paths(
+                        &mut env,
+                        &ideps,
+                        &lowered_obj_terms,
+                        &done_terms,
+                        &done_abstracts,
+                    );
+                    if l.uses_prior && idx > 0 {
+                        let prev_ct = done_terms[&path].layer_contracts[idx - 1].as_ref().unwrap();
+                        let prev_layers_ready = trial_terms[..idx].iter().all(Option::is_some);
+                        if prev_layers_ready {
+                            let tmp_dt = PartialTermSlot {
+                                contract: done_terms[&path].contract.clone(),
+                                layer_contracts: done_terms[&path].layer_contracts.clone(),
+                                layer_terms: trial_terms.clone(),
+                            };
+                            if let Some(pb) = elaborate_partial_layers(
+                                &path,
+                                &lowered_obj_terms[&path],
+                                &tmp_dt,
+                                idx,
+                            ) {
+                                crate::abelian::insert_used_proof_builtins(&mut env, &pb);
+                                env.insert_transparent(
+                                    GlobalKey::Prior(path.env_symbol()),
+                                    prev_ct.clone(),
+                                    pb,
+                                );
+                            } else {
+                                env.insert_opaque(
+                                    GlobalKey::Prior(path.env_symbol()),
+                                    prev_ct.clone(),
+                                );
+                            }
+                        } else {
+                            env.insert_opaque(GlobalKey::Prior(path.env_symbol()), prev_ct.clone());
+                        }
+                    }
+                    let resolved_ct = done_terms[&path].layer_contracts[idx].as_ref().unwrap();
+                    crate::abelian::insert_used_obj_proof_builtins(&mut env, &l.term);
+                    crate::abelian::insert_used_proof_builtins(&mut env, resolved_ct);
+                    let mut locals = Vec::new();
+                    let mut synth = SynthCtx {
+                        env: &mut env,
+                        data: &done_data,
+                        structs: &done_structs,
+                        impl_deps: &ideps,
+                        slot: &path,
+                        next_meta: 0,
+                        subst_budget: MAX_SYNTH_SUBST_NODES,
+                    };
+                    match synth.synth_term(&mut locals, &l.term, Some(resolved_ct)) {
+                        Ok(rt) => {
+                            let mut eg = BTreeSet::new();
+                            collect_term_globals(&rt, &mut eg);
+                            extra_layer_deps.push((idx, eg));
+                            trial_terms[idx] = Some(rt);
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    for (idx, eg) in extra_layer_deps {
+                        let layer = &mut lowered_obj_terms.get_mut(&path).unwrap().layers[idx];
+                        for g in eg {
+                            let sp = SlotPath::from_dotted(&g);
+                            if slot_names.contains(&sp) {
+                                let dep = if type_aliases.contains(&sp) {
+                                    ReadDep::Impl { depth: 0, path: sp }
+                                } else {
+                                    ReadDep::Interface { depth: 0, path: sp }
+                                };
+                                if !layer.deps.contains(&dep) {
+                                    layer.deps.push(dep);
+                                }
+                            }
+                        }
+                        layer.deps.sort();
+                        layer.deps.dedup();
+                    }
+                    let dt = done_terms.get_mut(&path).unwrap();
+                    dt.layer_terms = trial_terms;
+                    if let Some(ct) = dt.contract.clone()
+                        && let Some(body) = elaborate_partial_layers(
+                            &path,
+                            &lowered_obj_terms[&path],
+                            dt,
+                            layer_count,
+                        )
+                    {
+                        register_used_synthetic_records(&mut base_env, &ct);
+                        register_used_synthetic_records(&mut base_env, &body);
+                        base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
+                    }
+                }
             }
         }
     }
@@ -1630,14 +1846,34 @@ where
     for scc in sccs {
         let scc_items: Vec<IndGroupItem> = scc.iter().map(|&i| group[i].clone()).collect();
         if env.register_inductive_group(scc_items).is_err() {
+            // Preserve substructural `ResourceMode` joined across the failing SCC's declared modes
+            // and already-known non-self field types so fallback stubs never downgrade a linear/unique
+            // inductive or struct to `UNRESTRICTED` (`R15-S2-07`).
+            let mut scc_mode = ResourceMode::UNRESTRICTED;
+            for &i in &scc {
+                let (_, _, ctors, m) = &group[i];
+                scc_mode = scc_mode.join(*m);
+                for c in ctors {
+                    for (fu, fty) in &c.fields {
+                        if *fu != Usage::Zero {
+                            scc_mode = scc_mode.join(type_resource_mode(&env, fty));
+                        }
+                    }
+                }
+            }
             for &i in &scc {
                 let (n, ps, _, m) = &group[i];
+                let eff_m = m.join(scc_mode);
                 if env
-                    .register_inductive_group(vec![(n.clone(), ps.clone(), Vec::new(), *m)])
+                    .register_inductive_group(vec![(n.clone(), ps.clone(), Vec::new(), eff_m)])
                     .is_err()
                 {
-                    let _ =
-                        env.register_inductive_group(vec![(n.clone(), Vec::new(), Vec::new(), *m)]);
+                    let _ = env.register_inductive_group(vec![(
+                        n.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        eff_m,
+                    )]);
                 }
             }
         }
@@ -3379,8 +3615,14 @@ impl<'a> SynthCtx<'a> {
             if !contains_meta(&final_got)
                 && !contains_meta(exp)
                 && !def_eq_with_locals(self.env, locals, &final_got, exp).unwrap_or(false)
-                && let Some(coerced) =
-                    crate::abelian::try_coerce_via_eq_subst(self.env, locals, &out, &final_got, exp)
+                && let Some(coerced) = crate::abelian::try_coerce_via_eq_subst_budgeted(
+                    self.env,
+                    locals,
+                    &out,
+                    &final_got,
+                    exp,
+                    &mut self.subst_budget,
+                )
             {
                 crate::abelian::insert_used_proof_builtins(self.env, &coerced);
                 return Ok(coerced);
@@ -3437,9 +3679,14 @@ impl<'a> SynthCtx<'a> {
             Term::Eq { ty, lhs, rhs } => {
                 if def_eq_with_locals(self.env, locals, lhs, rhs).unwrap_or(false) {
                     Ok(Some(Term::refl((**ty).clone(), (**lhs).clone())))
-                } else if let Some(pf) =
-                    crate::abelian::try_prove_eq(self.env, locals, ty, lhs, rhs)
-                {
+                } else if let Some(pf) = crate::abelian::try_prove_eq_budgeted(
+                    self.env,
+                    locals,
+                    ty,
+                    lhs,
+                    rhs,
+                    &mut self.subst_budget,
+                ) {
                     crate::abelian::insert_used_proof_builtins(self.env, &pf);
                     Ok(Some(pf))
                 } else {

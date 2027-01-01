@@ -991,6 +991,7 @@ impl ElabCtx {
                         BinderSpec::Using(trait_ref) => ObjTerm::UsingPi {
                             trait_ref,
                             body_ty: Box::new(body_ty),
+                            guard_id: None,
                         },
                     };
                 }
@@ -1070,6 +1071,7 @@ impl ElabCtx {
                         BinderSpec::Using(trait_ref) => ObjTerm::UsingLam {
                             trait_ref,
                             body: Box::new(body),
+                            guard_id: None,
                         },
                     };
                 }
@@ -1278,6 +1280,7 @@ impl ElabCtx {
                     return Ok(ObjTerm::BundleVar {
                         trait_ref,
                         var_idx: idx,
+                        guard_id: None,
                     });
                 }
                 let (i_prior, i_depth, i_path) = parse_surface_slot_ref(raw_inst)?;
@@ -1293,6 +1296,7 @@ impl ElabCtx {
                         path: i_path,
                     },
                     guard_id: None,
+                    trait_guard_id: None,
                 })
             }
             "if" => {
@@ -2980,15 +2984,19 @@ fn build_print_env_and_data(
         match slot {
             ResolvedSlot::Abstract { contract, .. } => {
                 crate::infer::register_used_synthetic_records(&mut env, contract);
+                crate::abelian::insert_used_proof_builtins(&mut env, contract);
                 env.insert_opaque(GlobalKey::slot(p.env_symbol()), contract.clone());
             }
             ResolvedSlot::Term {
                 contract, layers, ..
             } => {
                 crate::infer::register_used_synthetic_records(&mut env, contract);
+                crate::abelian::insert_used_proof_builtins(&mut env, contract);
                 for l in layers {
                     crate::infer::register_used_synthetic_records(&mut env, &l.contract);
                     crate::infer::register_used_synthetic_records(&mut env, &l.term);
+                    crate::abelian::insert_used_proof_builtins(&mut env, &l.contract);
+                    crate::abelian::insert_used_proof_builtins(&mut env, &l.term);
                 }
                 if crate::infer::is_type_alias_contract(contract) {
                     let body = crate::resolve::elaborate_layers(p, layers);
@@ -2997,8 +3005,7 @@ fn build_print_env_and_data(
                         contract.clone(),
                         body.clone(),
                     );
-                    // Register `@prior.<slot>` so cooperative override layers (`i > 0`) matching
-                    // on `_slot` infer the exact scrutinee inductive type (`R8-S2-10`)!
+                    // Register `@prior.<slot>` fallback; per-layer printing overrides with exact prefix (`R8-S2-10`, `R15-S2-08`)!
                     if layers.len() > 1 {
                         env.insert_transparent(
                             GlobalKey::Prior(p.env_symbol()),
@@ -3016,16 +3023,19 @@ fn build_print_env_and_data(
             ResolvedSlot::DataDecl { params, ctors, .. } => {
                 for (_, pty) in params {
                     crate::infer::register_used_synthetic_records(&mut env, pty);
+                    crate::abelian::insert_used_proof_builtins(&mut env, pty);
                 }
                 for c in ctors {
                     for (_, fty) in &c.fields {
                         crate::infer::register_used_synthetic_records(&mut env, fty);
+                        crate::abelian::insert_used_proof_builtins(&mut env, fty);
                     }
                 }
             }
             ResolvedSlot::StructDecl { fields, .. } => {
                 for (_, fty) in fields {
                     crate::infer::register_used_synthetic_records(&mut env, fty);
+                    crate::abelian::insert_used_proof_builtins(&mut env, fty);
                 }
             }
         }
@@ -4588,7 +4598,7 @@ pub fn print_resolved_slot(
         own_schema: None,
         shift_carets: None,
     };
-    print_resolved_slot_with_data(path, slot, known_slots, &lookup)
+    print_resolved_slot_with_data(path, slot, known_slots, &lookup, None)
 }
 
 fn print_resolved_slot_with_data(
@@ -4596,6 +4606,7 @@ fn print_resolved_slot_with_data(
     slot: &ResolvedSlot,
     known_slots: &BTreeSet<SlotPath>,
     known_data: &PrintLookup<'_>,
+    obj_opt: Option<&ResolvedObject>,
 ) -> String {
     let empty = BTreeSet::new();
     match slot {
@@ -4635,19 +4646,97 @@ fn print_resolved_slot_with_data(
                         _ => {}
                     }
                 }
+                // Per-layer `@prior.<path>` binding: for `i > 0`, bind `GlobalKey::Prior` to the
+                // exact prefix `layers[..i]` (transparent whenever layer `i` unfolds `_self` via
+                // `ReadDep::PriorImpl` or is a multi-layer type alias) plus lower layers' transitive
+                // `ReadDep::Impl`s (`R15-S2-08`)!
+                let layer_env_owned = if i > 0
+                    && layer.uses_prior
+                    && let Some(base_env) = known_data.env
+                {
+                    let mut env = base_env.clone();
+                    let prev = &layers[i - 1];
+                    let transparent_prior = prior_impl_deps.contains(path)
+                        || crate::infer::is_type_alias_contract(&prev.contract);
+                    if transparent_prior {
+                        if let Some(obj) = obj_opt {
+                            let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
+                            let mut stack: Vec<SlotPath> = Vec::new();
+                            for lower in &layers[..i] {
+                                for d in &lower.deps {
+                                    if let ReadDep::Impl { path: dp, .. } = d {
+                                        stack.push(dp.clone());
+                                    }
+                                }
+                            }
+                            while let Some(dp) = stack.pop() {
+                                if !visited.insert(dp.clone()) {
+                                    continue;
+                                }
+                                if let Some(ResolvedSlot::Term {
+                                    contract: dct,
+                                    layers: dlayers,
+                                    ..
+                                }) = obj.slots.get(&dp)
+                                {
+                                    for dl in dlayers {
+                                        for d in &dl.deps {
+                                            if let ReadDep::Impl { path: sub, .. } = d
+                                                && !visited.contains(sub)
+                                            {
+                                                stack.push(sub.clone());
+                                            }
+                                        }
+                                    }
+                                    let body = crate::resolve::elaborate_layers(&dp, dlayers);
+                                    crate::abelian::insert_used_proof_builtins(&mut env, dct);
+                                    crate::abelian::insert_used_proof_builtins(&mut env, &body);
+                                    env.insert_transparent(
+                                        GlobalKey::slot(dp.env_symbol()),
+                                        dct.clone(),
+                                        body,
+                                    );
+                                }
+                            }
+                        }
+                        let prev_body = crate::resolve::elaborate_layers(path, &layers[..i]);
+                        crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
+                        crate::abelian::insert_used_proof_builtins(&mut env, &prev_body);
+                        env.insert_transparent(
+                            GlobalKey::Prior(path.env_symbol()),
+                            prev.contract.clone(),
+                            prev_body,
+                        );
+                    } else {
+                        crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
+                        env.insert_opaque(
+                            GlobalKey::Prior(path.env_symbol()),
+                            prev.contract.clone(),
+                        );
+                    }
+                    Some(env)
+                } else {
+                    None
+                };
+                let layer_lookup = PrintLookup {
+                    data: known_data.data,
+                    env: layer_env_owned.as_ref().or(known_data.env),
+                    own_schema: known_data.own_schema,
+                    shift_carets: known_data.shift_carets,
+                };
                 let contract_s = print_term_with_lookup(
                     contract,
                     &impl_deps,
                     &prior_impl_deps,
                     known_slots,
-                    known_data,
+                    &layer_lookup,
                 );
                 let body_s = print_term_with_lookup(
                     &layer.term,
                     &impl_deps,
                     &prior_impl_deps,
                     known_slots,
-                    known_data,
+                    &layer_lookup,
                 );
                 if i > 0 {
                     out.push('\n');
@@ -4846,6 +4935,8 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
                         }
                     }
                     let body = crate::resolve::elaborate_layers(&dp, layers);
+                    crate::abelian::insert_used_proof_builtins(&mut env, contract);
+                    crate::abelian::insert_used_proof_builtins(&mut env, &body);
                     env.insert_transparent(
                         GlobalKey::slot(dp.env_symbol()),
                         contract.clone(),
@@ -4863,7 +4954,13 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
             own_schema: None,
             shift_carets: None,
         };
-        lines.push(print_resolved_slot_with_data(p, slot, &known, &lookup));
+        lines.push(print_resolved_slot_with_data(
+            p,
+            slot,
+            &known,
+            &lookup,
+            Some(obj),
+        ));
     }
     lines.join("\n")
 }
