@@ -75,9 +75,10 @@ fn write_slot_ref(w: &mut WireWriter, r: &SlotRef) {
             w.write_u8(1).write_u32(*depth as u32);
             write_slot_path(w, path);
         }
-        SlotRef::RootAnchored { .. } => {
+        SlotRef::RootAnchored { is_prior, path } => {
             // Internal-only Phase 2 reference; tag 2 is always rejected on wire decode.
-            w.write_u8(2);
+            w.write_u8(2).write_u8(u8::from(*is_prior));
+            write_slot_path(w, path);
         }
     }
 }
@@ -115,9 +116,10 @@ fn write_schema_ref(w: &mut WireWriter, r: &SchemaRef) {
             w.write_u8(0).write_u32(*depth as u32);
             write_slot_path(w, path);
         }
-        SchemaRef::RootAnchored(_) => {
+        SchemaRef::RootAnchored(path) => {
             // Internal-only Phase 2 reference; tag 1 is always rejected on wire decode.
             w.write_u8(1);
+            write_slot_path(w, path);
         }
     }
 }
