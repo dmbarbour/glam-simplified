@@ -679,6 +679,8 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     // Phase 3: Apply the 7-form conflict lattice per leaf path!
     let mut resolved_abstracts: BTreeMap<SlotPath, (ObjTerm, Vec<ReadDep>)> = BTreeMap::new();
     let mut abstract_bundle_guards: BTreeMap<SlotPath, Vec<BundleGuard>> = BTreeMap::new();
+    let mut abstract_extra_guarded_contracts: BTreeMap<SlotPath, Vec<(ObjTerm, Vec<BundleGuard>)>> =
+        BTreeMap::new();
     let mut resolved_terms: BTreeMap<SlotPath, PendingObjTermSlot> = BTreeMap::new();
     let mut data_headers: BTreeMap<SlotPath, DataHeaderWithDeps> = BTreeMap::new();
     let mut ctor_fields: BTreeMap<SlotPath, TypedFieldsWithDeps> = BTreeMap::new();
@@ -691,10 +693,13 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         slot_provenance.insert(path.clone(), prov);
         match outcome {
             SlotOutcome::Removed => {}
-            SlotOutcome::Abstract(contract, deps, guards) => {
+            SlotOutcome::Abstract(contract, deps, guards, extra_guarded) => {
                 resolved_abstracts.insert(path.clone(), (contract, deps));
                 if !guards.is_empty() {
                     abstract_bundle_guards.insert(path.clone(), guards);
+                }
+                if !extra_guarded.is_empty() {
+                    abstract_extra_guarded_contracts.insert(path.clone(), extra_guarded);
                 }
             }
             SlotOutcome::Term(pending) => {
@@ -1082,6 +1087,26 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             object_lowered_nodes: &mut total_object_lowered_nodes,
         };
         lowered_obj_abstracts.insert(p.clone(), lower_obj_term(&ct, &mut ctx)?);
+        if let Some(extras) = abstract_extra_guarded_contracts.get(&p) {
+            for (ect, eguards) in extras {
+                let mut e_bdeps = Vec::new();
+                let mut e_nodes = 0usize;
+                let mut ectx = LowerCtx {
+                    caller: &p,
+                    impl_deps: &impl_deps,
+                    data_schemas: &lowered_obj_data,
+                    struct_schemas: &lowered_obj_structs,
+                    struct_node_counts: &struct_node_counts,
+                    traits: &traits,
+                    known_slots: &all_known_slots,
+                    bundle_guards: eguards,
+                    bundle_deps: &mut e_bdeps,
+                    lowered_nodes: &mut e_nodes,
+                    object_lowered_nodes: &mut total_object_lowered_nodes,
+                };
+                let _ = lower_obj_term(ect, &mut ectx)?;
+            }
+        }
         if !bdeps.is_empty() || !deps.is_empty() {
             let entry = schema_ref_deps.entry(p.clone()).or_default();
             for d in bdeps {
@@ -1136,6 +1161,24 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             object_lowered_nodes: &mut total_object_lowered_nodes,
         };
         lowered_contracts.insert(p.clone(), lower_obj_term(&pt.contract, &mut ctx)?);
+        for (ect, eguards) in &pt.extra_guarded_contracts {
+            let mut e_bdeps = Vec::new();
+            let mut e_nodes = 0usize;
+            let mut ectx = LowerCtx {
+                caller: p,
+                impl_deps: &ct_impls,
+                data_schemas: &lowered_obj_data,
+                struct_schemas: &lowered_obj_structs,
+                struct_node_counts: &struct_node_counts,
+                traits: &traits,
+                known_slots: &all_known_slots,
+                bundle_guards: eguards,
+                bundle_deps: &mut e_bdeps,
+                lowered_nodes: &mut e_nodes,
+                object_lowered_nodes: &mut total_object_lowered_nodes,
+            };
+            let _ = lower_obj_term(ect, &mut ectx)?;
+        }
         if !bdeps.is_empty() {
             let entry = schema_ref_deps.entry(p.clone()).or_default();
             for d in bdeps {
@@ -4464,6 +4507,9 @@ pub(crate) struct PendingObjTermSlot {
     pub(crate) layers: Vec<PendingObjLayer>,
     pub(crate) contract_replaced: bool,
     pub(crate) contract_bundle_guards: Vec<BundleGuard>,
+    /// Additional guarded ancestor/sibling contracts whose surface text matched via
+    /// `eq_ignoring_guards` and whose trait firewalls must still be validated (`R16-HA-03`).
+    pub(crate) extra_guarded_contracts: Vec<(ObjTerm, Vec<BundleGuard>)>,
 }
 
 pub(crate) struct PendingLayer {
@@ -4482,7 +4528,12 @@ pub(crate) struct PendingTermSlot {
 
 enum SlotOutcome {
     Removed,
-    Abstract(ObjTerm, Vec<ReadDep>, Vec<BundleGuard>),
+    Abstract(
+        ObjTerm,
+        Vec<ReadDep>,
+        Vec<BundleGuard>,
+        Vec<(ObjTerm, Vec<BundleGuard>)>,
+    ),
     Term(PendingObjTermSlot),
     DataSchema(Vec<(Usage, ObjTerm)>, bool, ResourceMode, Vec<ReadDep>),
     CtorField(Vec<(Usage, ObjTerm)>, Vec<ReadDep>),
@@ -4628,7 +4679,7 @@ fn find_active_contract_mismatch(
             let Some(cj) = c_j else {
                 continue;
             };
-            if ci != cj
+            if !ci.eq_ignoring_guards(cj)
                 && !is_ancestor_or_same(src_i, src_j, ancestors)
                 && !is_ancestor_or_same(src_j, src_i, ancestors)
             {
@@ -4689,7 +4740,7 @@ fn find_max_ancs_contract_mismatch(
                 continue;
             };
             let src_j = &clauses[cj].source;
-            if ti != tj
+            if !ti.eq_ignoring_guards(tj)
                 && !is_ancestor_or_same(src_i, src_j, ancestors)
                 && !is_ancestor_or_same(src_j, src_i, ancestors)
             {
@@ -4729,6 +4780,7 @@ fn resolve_single_slot_clauses(
     let mut strong_introducers: Vec<MappedSpec> = Vec::new();
     let mut contract: Option<ObjTerm> = None;
     let mut contract_bundle_guards: Vec<BundleGuard> = Vec::new();
+    let mut extra_guarded_contracts: Vec<(ObjTerm, Vec<BundleGuard>)> = Vec::new();
     let mut contract_deps: Vec<ReadDep> = Vec::new();
     let mut active_layers: Vec<PendingObjLayer> = Vec::new();
     let mut active_data_schema: Option<DataHeaderWithDeps> = None;
@@ -4784,7 +4836,7 @@ fn resolve_single_slot_clauses(
          -> Result<(), ObjError> {
             for &hi in max_ancs {
                 if let Some(anc_c) = &history[hi].2
-                    && anc_c != new_c
+                    && !anc_c.eq_ignoring_guards(new_c)
                 {
                     return Err(ObjError::OverrideContractMismatch {
                         path: path.clone(),
@@ -4839,6 +4891,7 @@ fn resolve_single_slot_clauses(
                         currently_removed = false;
                         contract = Some(c.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
+                        extra_guarded_contracts.clear();
                         contract_deps = deps.clone();
                     }
                     active_branches.push((
@@ -4848,7 +4901,7 @@ fn resolve_single_slot_clauses(
                         cl.order,
                     ));
                 } else if let Some(existing_c) = &contract {
-                    if existing_c != c && !has_incomparable {
+                    if !existing_c.eq_ignoring_guards(c) && !has_incomparable {
                         return Err(ObjError::OverrideContractMismatch {
                             path: path.clone(),
                             expected: Box::new(existing_c.clone()),
@@ -4856,6 +4909,9 @@ fn resolve_single_slot_clauses(
                         });
                     }
                     if has_incomp_removed_conflict.is_none() {
+                        if !cl.bundle_guards.is_empty() {
+                            extra_guarded_contracts.push((c.clone(), cl.bundle_guards.clone()));
+                        }
                         for d in deps {
                             if !contract_deps.contains(d) {
                                 contract_deps.push(d.clone());
@@ -5015,7 +5071,7 @@ fn resolve_single_slot_clauses(
                 if let Some(ct) = c {
                     let cdeps = extract_contract_deps(ct, body);
                     if let Some(existing_c) = &contract {
-                        if existing_c != ct && !has_incomparable {
+                        if !existing_c.eq_ignoring_guards(ct) && !has_incomparable {
                             return Err(ObjError::OverrideContractMismatch {
                                 path: path.clone(),
                                 expected: Box::new(existing_c.clone()),
@@ -5023,6 +5079,10 @@ fn resolve_single_slot_clauses(
                             });
                         }
                         if has_incomp_conflict.is_none() {
+                            if !cl.bundle_guards.is_empty() {
+                                extra_guarded_contracts
+                                    .push((ct.clone(), cl.bundle_guards.clone()));
+                            }
                             for d in cdeps {
                                 if !contract_deps.contains(&d) {
                                     contract_deps.push(d);
@@ -5147,7 +5207,7 @@ fn resolve_single_slot_clauses(
                 }
                 if !currently_removed
                     && let Some(existing_c) = &contract
-                    && existing_c != c
+                    && !existing_c.eq_ignoring_guards(c)
                     && active_branches.is_empty()
                 {
                     // `Introduce` must never silently change an active `Abstract`/`Default` contract (R2-S2-11b)!
@@ -5158,6 +5218,18 @@ fn resolve_single_slot_clauses(
                     });
                 }
                 let intro_cdeps = extract_contract_deps(c, body);
+                let prev_guarded_contract = if !currently_removed {
+                    contract
+                        .as_ref()
+                        .filter(|_| !contract_bundle_guards.is_empty())
+                        .map(|ec| (ec.clone(), contract_bundle_guards.clone()))
+                } else {
+                    extra_guarded_contracts.clear();
+                    None
+                };
+                if let Some(prev_gc) = prev_guarded_contract {
+                    extra_guarded_contracts.push(prev_gc);
+                }
                 if currently_removed {
                     if let Some((prev, _, _, _)) = active_branches
                         .iter()
@@ -5308,15 +5380,18 @@ fn resolve_single_slot_clauses(
                 }
 
                 if let Some(new_c) = c {
-                    if let Some(existing_c) = &contract
-                        && existing_c != new_c
-                        && active_branches.is_empty()
-                    {
-                        return Err(ObjError::OverrideContractMismatch {
-                            path: path.clone(),
-                            expected: Box::new(existing_c.clone()),
-                            found: Box::new(new_c.clone()),
-                        });
+                    if let Some(existing_c) = &contract {
+                        if !existing_c.eq_ignoring_guards(new_c) && active_branches.is_empty() {
+                            return Err(ObjError::OverrideContractMismatch {
+                                path: path.clone(),
+                                expected: Box::new(existing_c.clone()),
+                                found: Box::new(new_c.clone()),
+                            });
+                        }
+                        if !contract_bundle_guards.is_empty() {
+                            extra_guarded_contracts
+                                .push((existing_c.clone(), contract_bundle_guards.clone()));
+                        }
                     }
                     if contract.is_none() {
                         backfill_untyped_layers(&mut active_layers, new_c, &cl.bundle_guards);
@@ -5435,11 +5510,12 @@ fn resolve_single_slot_clauses(
                 strong_introducers.push(cl.source.clone());
                 currently_removed = false;
                 is_default_only = false;
-                if contract.as_ref() != Some(c) {
+                if !contract.as_ref().is_some_and(|ec| ec.eq_ignoring_guards(c)) {
                     contract_replaced = true;
                 }
                 contract = Some(c.clone());
                 contract_bundle_guards = cl.bundle_guards.clone();
+                extra_guarded_contracts.clear();
                 contract_deps = extract_contract_deps(c, body);
                 clear_concrete(
                     &mut active_layers,
@@ -5674,13 +5750,19 @@ fn resolve_single_slot_clauses(
                 layers: active_layers,
                 contract_replaced,
                 contract_bundle_guards,
+                extra_guarded_contracts,
             }),
             prov,
         ));
     }
     let ct = contract.ok_or_else(|| ObjError::OverrideUndefined(path.clone()))?;
     Ok((
-        SlotOutcome::Abstract(ct, contract_deps, contract_bundle_guards),
+        SlotOutcome::Abstract(
+            ct,
+            contract_deps,
+            contract_bundle_guards,
+            extra_guarded_contracts,
+        ),
         prov,
     ))
 }
@@ -6840,9 +6922,10 @@ fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
         | ObjTerm::Proj { .. } => lower_unary_spine(term, ctx),
         ObjTerm::UsingPi {
             trait_ref,
+            fn_mode,
             body_ty,
             guard_id,
-        } => lower_using_pi(trait_ref, body_ty, guard_id.as_deref(), ctx),
+        } => lower_using_pi(trait_ref, *fn_mode, body_ty, guard_id.as_deref(), ctx),
         ObjTerm::Pi { .. } => lower_pi_spine(term, ctx),
         ObjTerm::UsingLam {
             trait_ref,
@@ -7086,6 +7169,7 @@ fn validate_trait_guard(
 #[inline(never)]
 fn lower_using_pi(
     trait_ref: &SchemaRef,
+    outer_fn_mode: ResourceMode,
     body_ty: &ObjTerm,
     guard_id: Option<&str>,
     ctx: &mut LowerCtx<'_>,
@@ -7104,9 +7188,9 @@ fn lower_using_pi(
     let mut modes = Vec::with_capacity(tinfo.members.len());
     for m in &tinfo.members {
         modes.push(if seen_one {
-            ResourceMode::LINEAR_UNIQUE
+            outer_fn_mode.join(ResourceMode::LINEAR_UNIQUE)
         } else {
-            ResourceMode::UNRESTRICTED
+            outer_fn_mode
         });
         if m.usage == Usage::One {
             seen_one = true;

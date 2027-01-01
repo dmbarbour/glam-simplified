@@ -104,6 +104,25 @@ impl Env {
         self.inductives = other.inductives.clone();
     }
 
+    /// Atomically replace an already-registered inductive SCC (used by untrusted synthesis
+    /// fixed-point loops in `glam-obj::infer`, `R16-HC-05`); rolls back on any error.
+    pub fn replace_inductive_group(
+        &mut self,
+        group: Vec<InductiveSpec>,
+    ) -> Result<(), (String, KernelError)> {
+        let saved: Vec<(String, InductiveDecl)> = group
+            .iter()
+            .filter_map(|(n, _, _, _)| self.inductives.remove(n).map(|d| (n.clone(), d)))
+            .collect();
+        if let Err(e) = self.register_inductive_group(group) {
+            for (n, d) in saved {
+                self.inductives.insert(n, d);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Register an inductive datatype with explicit `ResourceMode` (`UNRESTRICTED`/`LINEAR`/`UNIQUE`),
     /// enforcing stratified-sort first-order/borrow rules, strict positivity, and substructurality.
     pub fn register_inductive_with_mode(
@@ -2707,7 +2726,7 @@ fn def_eq_at(
                 depth - 1,
             )
         }
-        Term::DataTy { .. } => {
+        Term::DataTy { name, args } => {
             if is_def_subsingleton(env, ctx, &wt, fuel, depth - 1)? {
                 return Ok(true);
             }
@@ -2720,7 +2739,7 @@ fn def_eq_at(
             {
                 return Ok(true);
             }
-            def_eq_struct_eta(env, ctx, &wa, &wb, &wt, fuel, depth - 1)
+            def_eq_struct_eta(env, ctx, &wa, &wb, name, args, fuel, depth - 1)
         }
         _ => def_eq_inner(env, ctx, a, b, fuel, depth - 1),
     }
@@ -2785,8 +2804,11 @@ fn def_eq_after_whnf(
                 return Ok(true);
             }
             match &*wt {
-                Term::DataTy { .. } => {
-                    return def_eq_struct_eta(env, ctx, wa, wb, &wt, fuel, depth);
+                Term::DataTy { name, args } => {
+                    if is_def_subsingleton(env, ctx, &wt, fuel, depth)? {
+                        return Ok(true);
+                    }
+                    return def_eq_struct_eta(env, ctx, wa, wb, name, args, fuel, depth);
                 }
                 Term::Pi {
                     mult,
@@ -2853,12 +2875,14 @@ fn is_def_subsingleton(
 
 /// Lean 4-style eta-equality for non-recursive single-constructor inductives (`!is_recursive && ctors.len() == 1`),
 /// covering definitional subsingletons, `Ctor(f_0, ..., f_{k-1}) ≡ x`, and `Pi` into structures.
+#[allow(clippy::too_many_arguments)]
 fn def_eq_struct_eta(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
-    a: &Term,
-    b: &Term,
-    ty: &Term,
+    wa: &Term,
+    wb: &Term,
+    name: &str,
+    args: &[Term],
     fuel: &mut usize,
     depth: usize,
 ) -> Result<bool, KernelError> {
@@ -2866,72 +2890,51 @@ fn def_eq_struct_eta(
     if depth == 0 {
         return Err(KernelError::ReductionFuelExhausted);
     }
-    if is_def_subsingleton(env, ctx, ty, fuel, depth)? {
-        return Ok(true);
+    let Some(decl) = env.get_inductive(name) else {
+        return Ok(false);
+    };
+    if decl.is_recursive || decl.ctors.len() != 1 {
+        return Ok(false);
     }
-    let wt = whnf_cow(env, ty, fuel, MAX_WHNF_DEPTH)?;
-    match &*wt {
-        Term::DataTy { name, args } => {
-            let Some(decl) = env.get_inductive(name) else {
-                return Ok(false);
-            };
-            if decl.is_recursive || decl.ctors.len() != 1 {
-                return Ok(false);
-            }
-            let ctor = &decl.ctors[0];
-            let k = ctor.fields.len();
-            let wa = whnf_cow(env, a, fuel, MAX_WHNF_DEPTH)?;
-            let wb = whnf_cow(env, b, fuel, MAX_WHNF_DEPTH)?;
-            let (fields, other) = match (&*wa, &*wb) {
-                (
-                    Term::Ctor {
-                        data_name,
-                        ctor_idx: 0,
-                        fields,
-                        ..
-                    },
-                    other,
-                )
-                | (
-                    other,
-                    Term::Ctor {
-                        data_name,
-                        ctor_idx: 0,
-                        fields,
-                        ..
-                    },
-                ) if data_name == name && fields.len() == k => (fields, other),
-                _ => return Ok(false),
-            };
-            for (i, (fval, (_, fty))) in fields.iter().zip(&ctor.fields).enumerate() {
-                let ret_ty = subst_params_bounded(fty, args, fuel)?;
-                let proj = Term::Match {
-                    scrutinee: clone_metered(other, fuel)?.into(),
-                    ret_ty: ret_ty.clone().into(),
-                    arms: vec![crate::term::MatchArm {
-                        ctor_idx: 0,
-                        field_count: k,
-                        body: Term::Var(k - 1 - i),
-                    }],
-                };
-                if !def_eq_at(env, ctx, &ret_ty, fval, &proj, fuel, depth - 1)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+    let ctor = &decl.ctors[0];
+    let k = ctor.fields.len();
+    let (fields, other) = match (wa, wb) {
+        (
+            Term::Ctor {
+                data_name,
+                ctor_idx: 0,
+                fields,
+                ..
+            },
+            other,
+        )
+        | (
+            other,
+            Term::Ctor {
+                data_name,
+                ctor_idx: 0,
+                fields,
+                ..
+            },
+        ) if data_name == name && fields.len() == k => (fields, other),
+        _ => return Ok(false),
+    };
+    for (i, (fval, (_, fty))) in fields.iter().zip(&ctor.fields).enumerate() {
+        let ret_ty = subst_params_bounded(fty, args, fuel)?;
+        let proj = Term::Match {
+            scrutinee: clone_metered(other, fuel)?.into(),
+            ret_ty: ret_ty.clone().into(),
+            arms: vec![crate::term::MatchArm {
+                ctor_idx: 0,
+                field_count: k,
+                body: Term::Var(k - 1 - i),
+            }],
+        };
+        if !def_eq_at(env, ctx, &ret_ty, fval, &proj, fuel, depth - 1)? {
+            return Ok(false);
         }
-        Term::Pi {
-            mult,
-            param_ty,
-            body_ty,
-            ..
-        } => with_local(ctx, *mult, clone_metered(param_ty, fuel)?, |ctx| {
-            let fa = Term::app(shift_bounded(a, 1, 0)?, Term::Var(0));
-            let fb = Term::app(shift_bounded(b, 1, 0)?, Term::Var(0));
-            def_eq_struct_eta(env, ctx, &fa, &fb, body_ty, fuel, depth - 1)
-        }),
-        _ => Ok(false),
     }
+    Ok(true)
 }
 
 fn eq_slice_typed(

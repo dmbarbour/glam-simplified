@@ -647,6 +647,7 @@ mod tests {
             },
             ObjTerm::UsingPi {
                 trait_ref: SchemaRef::single("Monoid"),
+                fn_mode: glam_kernel::ResourceMode::UNRESTRICTED,
                 body_ty: Box::new(ObjTerm::u64_ty()),
                 guard_id: None,
             },

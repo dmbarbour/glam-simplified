@@ -9065,6 +9065,7 @@ mod tests {
                 ClauseKind::Introduce {
                     contract: ObjTerm::UsingPi {
                         trait_ref: SchemaRef::single("T"),
+                        fn_mode: glam_kernel::ResourceMode::UNRESTRICTED,
                         body_ty: Box::new(ObjTerm::u64_ty()),
                         guard_id: None,
                     },
@@ -9672,6 +9673,7 @@ mod tests {
                 };
                 ct = ObjTerm::UsingPi {
                     trait_ref: SchemaRef::single("T"),
+                    fn_mode: glam_kernel::ResourceMode::UNRESTRICTED,
                     body_ty: Box::new(ct),
                     guard_id: None,
                 };
@@ -10684,6 +10686,224 @@ mod tests {
             let sh_rt = insert_tx(&mut store, &reparsed_src);
             check_object(&mut store, &mut cache, &builtin_runtime_env(), sh_rt)
                 .expect("R15-S2-08b: printed S-expr with EqSubst + 3-layer PriorImpl must round-trip cleanly");
+        }
+    }
+
+    #[test]
+    fn audit_r16_a_using_pi_guards_encode_opacity_seq_stage2() {
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let doc = parse_tx_sexpr(src).expect("parse tx");
+            store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            })
+        };
+        let mut store = SpecStore::new();
+        let mut cache = CheckCache::new();
+        let rt_env = builtin_runtime_env();
+
+        // 1. R16-HA-01: `ObjTerm::UsingPi` preserves explicit `:pi :linear/:unique` fn_mode AND
+        //    curried `Usage::One` propagation (plus wire envelope round-trip!).
+        {
+            let dup_lin_using = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract Monoid.op : (:-> :U64 :U64 :U64))
+                  (:introduce M.op : (:-> :U64 :U64 :U64) =
+                    (:lam (($a : :U64) ($b : :U64)) (:u64.add.wrap $a $b)))
+                  (:introduce dup_linear_using
+                    : (:pi (($g : (:pi :linear ((:using $m : Monoid)) :U64))) :U64)
+                    = (:lam (($g : (:pi :linear ((:using $m : Monoid)) :U64)))
+                        (:u64.add.wrap ($g (:bundle Monoid M)) ($g (:bundle Monoid M))))))"#,
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &rt_env, dup_lin_using).is_err(),
+                "R16-HA-01a: explicit :pi :linear (:using ...) must NOT allow Usage::Many duplication"
+            );
+
+            let use_after_lin = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract Monoid.op : (:-> :U64 :U64 :U64))
+                  (:data :linear Tok () (MkTok ($ :U64)))
+                  (:abstract consume : (:pi ((!t : Tok)) :U64))
+                  (:introduce use_after_lin
+                    : (:pi ((!c : Tok) (:using $m : Monoid)) :U64)
+                    = (:lam ((!c : Tok) (:using $m : Monoid))
+                        (:u64.add.wrap (consume !c) ($m.op 1 2)))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, use_after_lin.clone()).expect(
+                "R16-HA-01b: curried (!c : Tok) (:using $m : Monoid) must propagate fn_mode",
+            );
+
+            // Envelope wire round-trip of substructural UsingPi!
+            let node = store.get(&use_after_lin).unwrap().clone();
+            let env = crate::envelope::pack_spec_envelope(&node, glam_hash::HashAlg::Blake3_256);
+            let unpacked =
+                crate::envelope::unpack_spec_envelope(&env).expect("unpack UsingPi fn_mode");
+            assert_eq!(
+                unpacked, node,
+                "R16-HA-01c: UsingPi fn_mode must survive wire round-trip"
+            );
+        }
+
+        // 2. R16-HA-03: Benign mount of `:abstract` `:using` slot can be fulfilled/overridden
+        //    without spurious `OverrideContractMismatch`, while forbidden trait mounts STILL fail!
+        {
+            let lib = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:abstract Monoid.op : (:-> :U64 :U64 :U64))
+                  (:abstract combine : (:pi ((:using $m : Monoid)) :U64)))"#,
+            );
+            let intro_clause = parse_tx_sexpr(
+                r#"(:tx
+                  (:introduce M.combine : (:pi ((:using $m : M.Monoid)) :U64)
+                    = (:lam ((:using $m : M.Monoid)) ($m.op 1 2))))"#,
+            )
+            .unwrap()
+            .delta
+            .clauses
+            .pop()
+            .unwrap();
+            let app_benign = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::mount(lib.clone(), ["M"]))
+                    .with_clause(intro_clause.clone()),
+            );
+            check_object(&mut store, &mut cache, &rt_env, app_benign).expect(
+                "R16-HA-03a: fulfilling benignly mounted :abstract :using slot must succeed",
+            );
+
+            // Hostile firewall forbidding `Monoid.op` must STILL fail even when child fulfills `M.combine`!
+            let mut forbid_refs = PathMap::identity();
+            forbid_refs
+                .rules
+                .insert(Vec::new(), Some(vec!["M".to_string()]));
+            forbid_refs
+                .rules
+                .insert(vec!["Monoid".to_string(), "op".to_string()], None);
+            let mut mount_defs = PathMap::identity();
+            mount_defs
+                .rules
+                .insert(Vec::new(), Some(vec!["M".to_string()]));
+            let edge_forbid = EdgeMap::split(mount_defs, forbid_refs);
+            let app_forbid = store.insert(
+                SpecNode::new()
+                    .with_parent(ParentEdge::mapped(lib, edge_forbid))
+                    .with_clause(intro_clause),
+            );
+            assert!(
+                check_object(&mut store, &mut cache, &rt_env, app_forbid).is_err(),
+                "R16-HA-03b: child fulfilling mounted :abstract :using slot must NOT drop parent firewall check"
+            );
+        }
+
+        // 3. R16-HA-04: `ObjTerm::encode` must write explicit `0`/`1` tag for `guard_id` /
+        //    `trait_guard_id` (no CanonicalHasher collision with `Sort::Prop`).
+        {
+            let t_ref = SchemaRef::single("T");
+            let t1 = ObjTerm::app(
+                ObjTerm::app(
+                    ObjTerm::UsingPi {
+                        trait_ref: t_ref.clone(),
+                        fn_mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                        body_ty: Box::new(ObjTerm::prop()),
+                        guard_id: None,
+                    },
+                    ObjTerm::app(ObjTerm::type_u(0), ObjTerm::type_u(0x4141_4100)),
+                ),
+                ObjTerm::If {
+                    cond: Box::new(ObjTerm::app(ObjTerm::UnitTy, ObjTerm::UnitVal)),
+                    then_br: Box::new(ObjTerm::BoolTy),
+                    else_br: Box::new(ObjTerm::StrTy),
+                },
+            );
+            let t2 = ObjTerm::app(
+                ObjTerm::app(
+                    ObjTerm::UsingPi {
+                        trait_ref: t_ref,
+                        fn_mode: glam_kernel::ResourceMode::UNRESTRICTED,
+                        body_ty: Box::new(ObjTerm::UnitVal),
+                        guard_id: Some("AAA\x0f\x06\x0b".into()),
+                    },
+                    ObjTerm::BoolTy,
+                ),
+                ObjTerm::StrTy,
+            );
+            assert_ne!(t1, t2);
+            let mut h1 = glam_hash::CanonicalHasher::new(b"test");
+            t1.encode(&mut h1);
+            let mut h2 = glam_hash::CanonicalHasher::new(b"test");
+            t2.encode(&mut h2);
+            assert_ne!(
+                h1.finish(),
+                h2.finish(),
+                "R16-HA-04: ObjTerm::encode must not collide UsingPi guard_id None vs Some"
+            );
+        }
+
+        // 4. R16-HB-10: `verify_match_opacity` must check copyability on unshifted `inst_raw`
+        //    against `&locals[..n0]`, not falsely rejecting valid polymorphic borrowed matches.
+        {
+            let poly_borrow_match = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data :opaque Secret () (MkSecret ($ :U64)))
+                  (:data Inner ((~T : (:Type 0)))
+                    (MkInner ($ ~T)))
+                  (:data Outer ((~T : (:Type 0)))
+                    (MkOuter ($ :U64) ($ (:Data ^Inner ~T))))
+                  (:introduce unwrap_inner : (:pi ((~T : (:Type 0)) ($x : (:Data Inner ~T))) (:Data Inner ~T)) =
+                    (:lam ((~T : (:Type 0)) ($x : (:Data Inner ~T))) $x))
+                  (:introduce ok_opacity :
+                    (:pi ((~T : (:Type 0)) ($p : (:& (:Data Outer ~T)))) ~T) =
+                    (:lam ((~T : (:Type 0)) ($p : (:& (:Data Outer ~T))))
+                      (:match $p Outer ~T
+                        (:arm MkOuter ($tag $inner)
+                          (:match (unwrap_inner ~T $inner) Inner ~T
+                            (:arm MkInner ($v) $v)))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, poly_borrow_match)
+                .expect("R16-HB-10: verify_match_opacity must not falsely reject polymorphic borrowed Match");
+        }
+
+        // 5. R16-HC-02: Exponential `:seq` AST duplication must be rejected by `ElabCtx` node cap.
+        {
+            let mut seq_src = String::from(":U64");
+            for _ in 0..7 {
+                seq_src = format!("(:seq (!c : {seq_src}) 0 0 0 0 0 0 0 0 0 0)");
+            }
+            let full_src = format!("(:tx (:introduce bomb : :U64 = {seq_src}))");
+            assert!(
+                parse_tx_sexpr(&full_src).is_err(),
+                "R16-HC-02: nested :seq exponential AST bomb must fail parse_tx_sexpr node budget"
+            );
+        }
+
+        // 6. R16-HC-05: Stage-2 schema chain (`Big -> S0 -> ... -> S199`) must converge in O(N)
+        //    time (< 2s) with all structs promoted to `level = 1`.
+        {
+            let n = 200usize;
+            let mut src = String::from("(:tx\n  (:data Big () (Mk ($ (:Type 0))))\n");
+            src.push_str("  (:struct :opaque S0 (f : (:Record (a ^Big))))\n");
+            for i in 1..n {
+                src.push_str(&format!(
+                    "  (:struct :opaque S{i} (f : (:Record (a ^S{}))))\n",
+                    i - 1
+                ));
+            }
+            src.push(')');
+            let sh = insert_tx(&mut store, &src);
+            let t0 = std::time::Instant::now();
+            let rep = check_object(&mut store, &mut cache, &rt_env, sh)
+                .expect("R16-HC-05: 200-struct level-1 chain must check cleanly");
+            assert!(
+                t0.elapsed().as_secs_f64() < 3.0,
+                "R16-HC-05: 200-struct Stage-2 chain took {:.2}s (expected O(N) << 3s)",
+                t0.elapsed().as_secs_f64()
+            );
+            assert_eq!(rep.resolved.slots.len(), n + 1);
         }
     }
 }
