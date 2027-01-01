@@ -1,0 +1,16 @@
+{
+  "workspace-write-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|patch_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/guard_workspace_writes.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
