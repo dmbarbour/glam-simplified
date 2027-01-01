@@ -11405,4 +11405,262 @@ mod tests {
             assert_eq!(rep.resolved.slots.len(), 531);
         }
     }
+
+    #[test]
+    fn audit_r19_s2_stage2_stale_guarded_replace_early_alias_and_proof_builtins() {
+        let insert_tx = |store: &mut SpecStore, src: &str| -> SpecHash {
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse_tx({src}): {e}"));
+            let mut node = SpecNode::new();
+            node.parents.extend(tx.delta.add_parents);
+            node.clauses.extend(tx.delta.clauses);
+            store.insert(node)
+        };
+        let rt_env = builtin_runtime_env();
+
+        // 1. R19-S2-01a & b: Stage-2 `need_env_rebuild` deferral must NOT leave 0-ctor
+        //    placeholder inductives in `base_env` for downstream SCCs (neither when an
+        //    unrelated `:abstract use_a` references `A` nor when `A.C` itself references `use_a`)!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh1 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :opaque A (r : (:Record (v :U64))))
+                  (:abstract use_a : (:-> A :U64))
+                  (:data A.C ()
+                    (CMk (~ (:Eq (:Record (v :U64))
+                                 (:proj (:ctor ^^A.Mk (:record (v 1))) r)
+                                 (:record (v 1)))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh1)
+                .expect("R19-S2-01a: downstream schema projecting A.Mk must see A's real ctors");
+
+            // Also when downstream schema itself references `use_a` (forcing `use_a` into Stage-2 env)!
+            let sh1b = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :opaque A (r : (:Record (v :U64))))
+                  (:abstract use_a : (:-> A :U64))
+                  (:data A.C ()
+                    (CMk (~ (:Eq :U64
+                                 (^^use_a (:ctor ^^A.Mk (:record (v 1))))
+                                 (^^use_a (:ctor ^^A.Mk (:record (v 1)))))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh1b).expect(
+                "R19-S2-01a2: downstream schema using both use_a and A.Mk must flush stale A",
+            );
+
+            // Variant 1b: silent UnitTy corruption + missed dirty re-queue when A's (level, mode) stays (0, UNR)!
+            let sh2 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data A () (Mk ($ (:Record (v :U64)))))
+                  (:abstract use_a : (:-> A :U64))
+                  (:data Idx (($T : (:Type 0)) ($x : $T)) (IMk))
+                  (:data C ()
+                    (CMk ($ (:Data ^Idx (:Record (a ^A))
+                                   (:record (a (:ctor ^A.Mk (:record (v 1))))))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh2).expect(
+                "R19-S2-01b: downstream Idx record arg must infer A (not UnitTy) after A is synthesized",
+            );
+
+            // Variant 1c: transitive stale propagation through non-synthesizing middle schema B!
+            let sh3 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:struct :opaque A (r : (:Record (v :U64))))
+                  (:abstract use_a : (:-> A :U64))
+                  (:data B () (BMk ($ ^A)))
+                  (:data A.C ()
+                    (CMk ($ ^^B)
+                         (~ (:Eq :U64
+                                 (^^use_a (:ctor ^^A.Mk (:record (v 1))))
+                                 (^^use_a (:ctor ^^A.Mk (:record (v 1)))))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh3).expect(
+                "R19-S2-01c: stale A propagated through non-synthesizing B must flush before A.C",
+            );
+        }
+
+        // 2. R19-S2-02: C3-order symmetry for `Replace` and `Remove`+`Introduce` vs incomparable
+        //    guarded `Abstract` sibling (MUST NOT wipe sibling's `BundleGuard` firewall)!
+        {
+            let mut store = SpecStore::new();
+            let base = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:extend T (:abstract x : :U64))
+                  (:abstract f : (:pi ((:using $m : T)) :U64)))"#,
+            );
+            let left_rep = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{base})
+                      (:replace f : (:pi ((:using $m : T)) :U64) = (:lam ((:using $m : T)) 1)))"#
+                ),
+            );
+            let left_rem_intro = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{base})
+                      (:remove f)
+                      (:introduce f : (:pi ((:using $m : T)) :U64) = (:lam ((:using $m : T)) 1)))"#
+                ),
+            );
+            let right_abs = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{base})
+                      (:abstract f : (:pi ((:using $m : T)) :U64)))"#
+                ),
+            );
+            let secret_tx = parse_tx_sexpr("(:tx (:extend T (:abstract secret : :U64)))").unwrap();
+            let fw = EdgeMap::unified(PathMap::identity().forbid_prefix(["T", "secret"]));
+
+            // Variant A: Replace vs guarded Abstract in both parent orders
+            let join_rl = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::Static {
+                        spec: right_abs.clone(),
+                        edge_map: fw.clone(),
+                    },
+                    ParentEdge::static_parent(left_rep.clone()),
+                ],
+                clauses: secret_tx.delta.clauses.clone(),
+            });
+            let join_lr = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(left_rep),
+                    ParentEdge::Static {
+                        spec: right_abs.clone(),
+                        edge_map: fw.clone(),
+                    },
+                ],
+                clauses: secret_tx.delta.clauses.clone(),
+            });
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join_rl),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R19-S2-02a1: [Right(guarded Abstract), Left(Replace)] MUST reject ForbiddenPath"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join_lr),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R19-S2-02a2: [Left(Replace), Right(guarded Abstract)] MUST ALSO reject ForbiddenPath"
+            );
+
+            // Variant B: Remove + Introduce vs guarded Abstract in both parent orders
+            let join2_rl = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::Static {
+                        spec: right_abs.clone(),
+                        edge_map: fw.clone(),
+                    },
+                    ParentEdge::static_parent(left_rem_intro.clone()),
+                ],
+                clauses: secret_tx.delta.clauses.clone(),
+            });
+            let join2_lr = store.insert(SpecNode {
+                parents: vec![
+                    ParentEdge::static_parent(left_rem_intro),
+                    ParentEdge::Static {
+                        spec: right_abs,
+                        edge_map: fw,
+                    },
+                ],
+                clauses: secret_tx.delta.clauses,
+            });
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join2_rl),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R19-S2-02b1: [Right(guarded Abstract), Left(Remove+Introduce)] MUST reject ForbiddenPath"
+            );
+            assert!(
+                matches!(
+                    resolve_object(&mut store, join2_lr),
+                    Err(ObjError::ForbiddenPath { .. })
+                ),
+                "R19-S2-02b2: [Left(Remove+Introduce), Right(guarded Abstract)] MUST ALSO reject ForbiddenPath"
+            );
+        }
+
+        // 3. R19-S2-03: Stage-1 early-alias synthesis must NOT silently bake `Val(0, UNR)`
+        //    on unresolved `Abstract` or `uses_prior` `:alias` overrides, and must record
+        //    synthesized `extra_globals` into `layer.deps`!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh1 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Dummy () (Mk ($ (:Record (v :U64)))))
+                  (:abstract LinTy : (:-> (:Record (v :U64)) (:Type 0 :linear)))
+                  (:alias BadRec : (:Type 0 :linear) = (:Record (x (LinTy (:record (v 1)))))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh1).expect(
+                "R19-S2-03a: :alias referencing unresolved Abstract with pending schema must infer linear Record sort",
+            );
+
+            let p = insert_tx(&mut store, "(:tx (:alias A : (:Type 1) = (:Type 0)))");
+            let c = insert_tx(
+                &mut store,
+                &format!(
+                    r#"(:tx
+                      (:add-parent @{p})
+                      (:data Dummy () (Mk ($ (:Record (v :U64)))))
+                      (:override A : (:Type 1) = (:Record (x _A))))"#
+                ),
+            );
+            check_object(&mut store, &mut cache, &rt_env, c).expect(
+                "R19-S2-03b: uses_prior :alias override with pending schema must bind @prior and infer Type 1 Record sort",
+            );
+        }
+
+        // 4. R19-S2-04: Proof builtins referenced inside opaque `ReadDep::Interface` contracts
+        //    must be inserted into `local_env` (`cache.rs`) and `base_env` (`infer.rs`)!
+        {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let sh1 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data Idx (($a : :U64) ($b : :U64) (~pf : (:Eq :U64 $a $b))) (IMk))
+                  (:abstract h : (:pi (($x : :U64) ($y : :U64))
+                                   (:Data Idx (:u64.add.wrap $x $y) (:u64.add.wrap $y $x)
+                                              (:u64.add.comm $x $y))))
+                  (:introduce use_h : (:pi (($x : :U64) ($y : :U64)) :U64) =
+                    (:lam (($x : :U64) ($y : :U64))
+                      (:borrow (h $x $y) &b (!t $r) 1 $r))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh1).expect(
+                "R19-S2-04a: cache.rs must insert proof builtins from opaque ReadDep::Interface contracts",
+            );
+
+            let sh2 = insert_tx(
+                &mut store,
+                r#"(:tx
+                  (:data :linear Idx (($a : :U64) ($b : :U64) (~pf : (:Eq :U64 $a $b))) (IMk))
+                  (:abstract h : (:pi (($x : :U64) ($y : :U64))
+                                   (:Data Idx (:u64.add.wrap $x $y) (:u64.add.wrap $y $x)
+                                              (:u64.add.comm $x $y))))
+                  (:introduce use_h : (:pi (($x : :U64) ($y : :U64)) :U64) =
+                    (:lam (($x : :U64) ($y : :U64))
+                      (:match (:proj (:record (v (h $x $y))) v) Idx :U64 (:arm IMk () 1)))))"#,
+            );
+            check_object(&mut store, &mut cache, &rt_env, sh2).expect(
+                "R19-S2-04b: infer.rs build_synth_env must insert proof builtins from opaque contracts for record sort inference",
+            );
+        }
+    }
 }

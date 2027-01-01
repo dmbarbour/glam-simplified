@@ -4801,9 +4801,12 @@ fn resolve_single_slot_clauses(
     let mut currently_removed = false;
     let mut strong_introducers: Vec<MappedSpec> = Vec::new();
     let mut contract: Option<ObjTerm> = None;
+    let mut contract_source: Option<MappedSpec> = None;
     let mut contract_bundle_guards: Vec<BundleGuard> = Vec::new();
-    let mut extra_guarded_contracts: Vec<(ObjTerm, Vec<BundleGuard>)> = Vec::new();
-    let mut contract_deps: Vec<ReadDep> = Vec::new();
+    // Owner-tagged surviving contracts/guards and contract deps so `Remove`/`Replace` only
+    // supersede causal ancestors and NEVER wipe incomparable sibling firewalls (`R19-S2-02`)!
+    let mut extra_guarded_contracts: Vec<(MappedSpec, ObjTerm, Vec<BundleGuard>)> = Vec::new();
+    let mut contract_deps: Vec<(MappedSpec, ReadDep)> = Vec::new();
     let mut active_layers: Vec<PendingObjLayer> = Vec::new();
     let mut active_data_schema: Option<DataHeaderWithDeps> = None;
     let mut active_ctor_field: Option<TypedFieldsWithDeps> = None;
@@ -4910,9 +4913,11 @@ fn resolve_single_slot_clauses(
                     if has_incomp_removed_conflict.is_none() {
                         currently_removed = false;
                         contract = Some(c.clone());
+                        contract_source = Some(cl.source.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
-                        extra_guarded_contracts.clear();
-                        contract_deps = deps.clone();
+                        for d in deps {
+                            contract_deps.push((cl.source.clone(), d.clone()));
+                        }
                     }
                     active_branches.push((
                         cl.source.clone(),
@@ -4929,13 +4934,18 @@ fn resolve_single_slot_clauses(
                         });
                     }
                     if has_incomp_removed_conflict.is_none() {
-                        if !cl.bundle_guards.is_empty() || !contract_bundle_guards.is_empty() {
-                            extra_guarded_contracts.push((c.clone(), cl.bundle_guards.clone()));
+                        if !cl.bundle_guards.is_empty()
+                            || !contract_bundle_guards.is_empty()
+                            || !extra_guarded_contracts.is_empty()
+                        {
+                            extra_guarded_contracts.push((
+                                cl.source.clone(),
+                                c.clone(),
+                                cl.bundle_guards.clone(),
+                            ));
                         }
                         for d in deps {
-                            if !contract_deps.contains(d) {
-                                contract_deps.push(d.clone());
-                            }
+                            contract_deps.push((cl.source.clone(), d.clone()));
                         }
                     }
                     active_branches.push((
@@ -4946,8 +4956,11 @@ fn resolve_single_slot_clauses(
                     ));
                 } else {
                     contract = Some(c.clone());
+                    contract_source = Some(cl.source.clone());
                     contract_bundle_guards = cl.bundle_guards.clone();
-                    contract_deps = deps.clone();
+                    for d in deps {
+                        contract_deps.push((cl.source.clone(), d.clone()));
+                    }
                     backfill_untyped_layers(&mut active_layers, c, &contract_bundle_guards);
                     active_branches.push((
                         cl.source.clone(),
@@ -5035,9 +5048,11 @@ fn resolve_single_slot_clauses(
                     if let Some(ct) = c {
                         currently_removed = false;
                         contract = Some(ct.clone());
+                        contract_source = Some(cl.source.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
-                        extra_guarded_contracts.clear();
-                        contract_deps = extract_contract_deps(ct, body);
+                        for d in extract_contract_deps(ct, body) {
+                            contract_deps.push((cl.source.clone(), d));
+                        }
                         active_branches.push((
                             cl.source.clone(),
                             BranchAction::Abstract,
@@ -5103,20 +5118,27 @@ fn resolve_single_slot_clauses(
                             });
                         }
                         if has_incomp_conflict.is_none() {
-                            if !cl.bundle_guards.is_empty() || !contract_bundle_guards.is_empty() {
-                                extra_guarded_contracts
-                                    .push((ct.clone(), cl.bundle_guards.clone()));
+                            if !cl.bundle_guards.is_empty()
+                                || !contract_bundle_guards.is_empty()
+                                || !extra_guarded_contracts.is_empty()
+                            {
+                                extra_guarded_contracts.push((
+                                    cl.source.clone(),
+                                    ct.clone(),
+                                    cl.bundle_guards.clone(),
+                                ));
                             }
                             for d in cdeps {
-                                if !contract_deps.contains(&d) {
-                                    contract_deps.push(d);
-                                }
+                                contract_deps.push((cl.source.clone(), d));
                             }
                         }
                     } else {
                         contract = Some(ct.clone());
+                        contract_source = Some(cl.source.clone());
                         contract_bundle_guards = cl.bundle_guards.clone();
-                        contract_deps = cdeps;
+                        for d in cdeps {
+                            contract_deps.push((cl.source.clone(), d));
+                        }
                         backfill_untyped_layers(&mut active_layers, ct, &contract_bundle_guards);
                     }
                 }
@@ -5250,19 +5272,17 @@ fn resolve_single_slot_clauses(
                     });
                 }
                 let intro_cdeps = extract_contract_deps(c, body);
-                let prev_guarded_contract = if !currently_removed {
-                    contract
-                        .as_ref()
-                        .filter(|_| {
-                            !contract_bundle_guards.is_empty() || !cl.bundle_guards.is_empty()
-                        })
-                        .map(|ec| (ec.clone(), contract_bundle_guards.clone()))
-                } else {
-                    extra_guarded_contracts.clear();
-                    None
-                };
-                if let Some(prev_gc) = prev_guarded_contract {
-                    extra_guarded_contracts.push(prev_gc);
+                if !currently_removed
+                    && let (Some(csrc), Some(ec)) = (contract_source.take(), contract.as_ref())
+                    && (!contract_bundle_guards.is_empty()
+                        || !cl.bundle_guards.is_empty()
+                        || !extra_guarded_contracts.is_empty())
+                {
+                    extra_guarded_contracts.push((
+                        csrc,
+                        ec.clone(),
+                        contract_bundle_guards.clone(),
+                    ));
                 }
                 if currently_removed {
                     if let Some((prev, _, _, _)) = active_branches
@@ -5274,7 +5294,9 @@ fn resolve_single_slot_clauses(
                         pending_conflict = None;
                     }
                     strong_introducers.retain(|si| !is_ancestor_or_same(si, &cl.source, ancestors));
-                    contract_deps = intro_cdeps;
+                    for d in intro_cdeps {
+                        contract_deps.push((cl.source.clone(), d));
+                    }
                     currently_removed = false;
                 } else {
                     if let Some((prev, _, _, _)) = active_branches
@@ -5285,14 +5307,13 @@ fn resolve_single_slot_clauses(
                         pending_conflict = Some((prev.spec.clone(), cl.source.spec.clone()));
                     }
                     for d in intro_cdeps {
-                        if !contract_deps.contains(&d) {
-                            contract_deps.push(d);
-                        }
+                        contract_deps.push((cl.source.clone(), d));
                     }
                 }
                 strong_introducers.push(cl.source.clone());
                 ever_declared = true;
                 contract = Some(c.clone());
+                contract_source = Some(cl.source.clone());
                 contract_bundle_guards = cl.bundle_guards.clone();
                 is_default_only = false;
                 active_branches.push((
@@ -5426,20 +5447,26 @@ fn resolve_single_slot_clauses(
                                 found: Box::new(new_c.clone()),
                             });
                         }
-                        if !contract_bundle_guards.is_empty() || !cl.bundle_guards.is_empty() {
-                            extra_guarded_contracts
-                                .push((existing_c.clone(), contract_bundle_guards.clone()));
+                        if let Some(csrc) = contract_source.take()
+                            && (!contract_bundle_guards.is_empty()
+                                || !cl.bundle_guards.is_empty()
+                                || !extra_guarded_contracts.is_empty())
+                        {
+                            extra_guarded_contracts.push((
+                                csrc,
+                                existing_c.clone(),
+                                contract_bundle_guards.clone(),
+                            ));
                         }
                     }
                     if contract.is_none() {
                         backfill_untyped_layers(&mut active_layers, new_c, &cl.bundle_guards);
                     }
                     for d in extract_contract_deps(new_c, body) {
-                        if !contract_deps.contains(&d) {
-                            contract_deps.push(d);
-                        }
+                        contract_deps.push((cl.source.clone(), d));
                     }
                     contract = Some(new_c.clone());
+                    contract_source = Some(cl.source.clone());
                     contract_bundle_guards = cl.bundle_guards.clone();
                 }
 
@@ -5555,10 +5582,25 @@ fn resolve_single_slot_clauses(
                 if !contract.as_ref().is_some_and(|ec| ec.eq_ignoring_guards(c)) {
                     contract_replaced = true;
                 }
+                if let (Some(csrc), Some(ec)) = (contract_source.take(), contract.take())
+                    && !is_ancestor_or_same(&csrc, &cl.source, ancestors)
+                {
+                    extra_guarded_contracts.push((
+                        csrc,
+                        ec,
+                        std::mem::take(&mut contract_bundle_guards),
+                    ));
+                }
+                extra_guarded_contracts
+                    .retain(|(owner, _, _)| !is_ancestor_or_same(owner, &cl.source, ancestors));
+                contract_deps
+                    .retain(|(owner, _)| !is_ancestor_or_same(owner, &cl.source, ancestors));
                 contract = Some(c.clone());
+                contract_source = Some(cl.source.clone());
                 contract_bundle_guards = cl.bundle_guards.clone();
-                extra_guarded_contracts.clear();
-                contract_deps = extract_contract_deps(c, body);
+                for d in extract_contract_deps(c, body) {
+                    contract_deps.push((cl.source.clone(), d));
+                }
                 clear_concrete(
                     &mut active_layers,
                     &mut active_data_schema,
@@ -5623,10 +5665,21 @@ fn resolve_single_slot_clauses(
                 pending_contract_mismatch =
                     find_active_contract_mismatch(&active_branches, ancestors);
                 currently_removed = true;
-                contract = None;
-                contract_bundle_guards.clear();
-                extra_guarded_contracts.clear();
-                contract_deps.clear();
+                if let (Some(csrc), Some(ec)) = (contract_source.take(), contract.take())
+                    && !is_ancestor_or_same(&csrc, &cl.source, ancestors)
+                {
+                    extra_guarded_contracts.push((
+                        csrc,
+                        ec,
+                        std::mem::take(&mut contract_bundle_guards),
+                    ));
+                } else {
+                    contract_bundle_guards.clear();
+                }
+                extra_guarded_contracts
+                    .retain(|(owner, _, _)| !is_ancestor_or_same(owner, &cl.source, ancestors));
+                contract_deps
+                    .retain(|(owner, _)| !is_ancestor_or_same(owner, &cl.source, ancestors));
                 is_default_only = false;
                 clear_concrete(
                     &mut active_layers,
@@ -5773,13 +5826,31 @@ fn resolve_single_slot_clauses(
     if let Some((fty, deps)) = active_struct_field {
         return Ok((SlotOutcome::StructField(fty, deps), prov));
     }
+    let has_any_guard = !contract_bundle_guards.is_empty()
+        || extra_guarded_contracts
+            .iter()
+            .any(|(_, _, g)| !g.is_empty());
+    let extra_guarded_contracts: Vec<(ObjTerm, Vec<BundleGuard>)> = if has_any_guard {
+        extra_guarded_contracts
+            .into_iter()
+            .map(|(_, c, g)| (c, g))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut flat_contract_deps: Vec<ReadDep> = Vec::new();
+    for (_, d) in contract_deps {
+        if !flat_contract_deps.contains(&d) {
+            flat_contract_deps.push(d);
+        }
+    }
     if !active_layers.is_empty() {
         // Merge contract-level deps (e.g. `ReadDep::Impl` from `:unfold` in an `Abstract`,
         // `Default(Some)`, `Introduce`, `Override(Some)`, or `Replace` contract) into realized
         // layers so contract-less `Default(None)`/`Override(None)` never drops them (`R13-S2-08`, `R14-S2-05`).
-        if !contract_deps.is_empty() {
+        if !flat_contract_deps.is_empty() {
             for l in &mut active_layers {
-                for d in &contract_deps {
+                for d in &flat_contract_deps {
                     if !l.deps.contains(d) {
                         l.deps.push(d.clone());
                     }
@@ -5802,7 +5873,7 @@ fn resolve_single_slot_clauses(
     Ok((
         SlotOutcome::Abstract(
             ct,
-            contract_deps,
+            flat_contract_deps,
             contract_bundle_guards,
             extra_guarded_contracts,
         ),
