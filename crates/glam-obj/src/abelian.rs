@@ -11,7 +11,7 @@
 //! never compromise soundness — they can only fail to synthesize a proof.
 
 use glam_kernel::{
-    ArithOp, BuiltinId, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Term, Usage,
+    BuiltinId, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Term, Usage, WrapArithOp,
     def_eq_with_locals, infer_with_locals, whnf,
 };
 
@@ -174,12 +174,12 @@ pub fn proof_builtin_decl(b: BuiltinId) -> Option<Term> {
             Some(ty)
         }
         // ∀ (0 x y : K) (0 pf : Eq Bool (ok x y) true). Eq K (exact x y pf) (wrap x y)
-        BuiltinId::IntExactEqWrap(k, op) => {
-            let wrap_op = match op {
-                ArithOp::Add => PrimOp::IntAddWrap(k),
-                ArithOp::Sub => PrimOp::IntSubWrap(k),
-                ArithOp::Mul => PrimOp::IntMulWrap(k),
-                ArithOp::Div | ArithOp::Rem => return None,
+        BuiltinId::IntExactEqWrap(k, wop) => {
+            let op = wop.as_arith_op();
+            let wrap_op = match wop {
+                WrapArithOp::Add => PrimOp::IntAddWrap(k),
+                WrapArithOp::Sub => PrimOp::IntSubWrap(k),
+                WrapArithOp::Mul => PrimOp::IntMulWrap(k),
             };
             let kt = Term::IntTy(k);
             let ok_ty = Term::eq(
@@ -414,7 +414,7 @@ fn ax_add_neg_cancel(k: IntKind, x: &Term) -> Term {
     Term::app(Term::builtin(BuiltinId::IntAddNegCancel(k)), x.clone())
 }
 
-fn ax_exact_eq_wrap(k: IntKind, op: ArithOp, x: &Term, y: &Term, pf: &Term) -> Term {
+fn ax_exact_eq_wrap(k: IntKind, op: WrapArithOp, x: &Term, y: &Term, pf: &Term) -> Term {
     app_n(
         Term::builtin(BuiltinId::IntExactEqWrap(k, op)),
         &[x.clone(), y.clone(), pf.clone()],
@@ -697,18 +697,18 @@ impl<'a> AbelianProver<'a> {
                 }
             }
             Term::PrimOp {
-                op: PrimOp::IntExact(k2, op @ (ArithOp::Add | ArithOp::Sub | ArithOp::Mul)),
+                op: PrimOp::IntExact(k2, op),
                 args,
-            } if *k2 == self.k && args.len() == 3 => {
-                let wrap_op = match op {
-                    ArithOp::Add => PrimOp::IntAddWrap(self.k),
-                    ArithOp::Sub => PrimOp::IntSubWrap(self.k),
-                    ArithOp::Mul => PrimOp::IntMulWrap(self.k),
-                    _ => unreachable!(),
+            } if *k2 == self.k && args.len() == 3 && WrapArithOp::from_arith_op(*op).is_some() => {
+                let wop = WrapArithOp::from_arith_op(*op).unwrap();
+                let wrap_op = match wop {
+                    WrapArithOp::Add => PrimOp::IntAddWrap(self.k),
+                    WrapArithOp::Sub => PrimOp::IntSubWrap(self.k),
+                    WrapArithOp::Mul => PrimOp::IntMulWrap(self.k),
                 };
                 let wrapped = Term::prim(wrap_op, vec![args[0].clone(), args[1].clone()]);
-                let p0 = ax_exact_eq_wrap(self.k, *op, &args[0], &args[1], &args[2]);
-                if *op == ArithOp::Mul {
+                let p0 = ax_exact_eq_wrap(self.k, wop, &args[0], &args[1], &args[2]);
+                if wop == WrapArithOp::Mul {
                     let id = self.intern_atom(wrapped.clone())?;
                     return Some((vec![Item::Pos(id)], p0));
                 }
@@ -800,14 +800,14 @@ impl<'a> AbelianProver<'a> {
                 }
             }
             Term::PrimOp {
-                op: PrimOp::IntExact(k2, op @ (ArithOp::Add | ArithOp::Sub | ArithOp::Mul)),
+                op: PrimOp::IntExact(k2, op),
                 args,
-            } if *k2 == self.k && args.len() == 3 => {
-                let wrap_op = match op {
-                    ArithOp::Add => PrimOp::IntAddWrap(self.k),
-                    ArithOp::Sub => PrimOp::IntSubWrap(self.k),
-                    ArithOp::Mul => PrimOp::IntMulWrap(self.k),
-                    _ => unreachable!(),
+            } if *k2 == self.k && args.len() == 3 && WrapArithOp::from_arith_op(*op).is_some() => {
+                let wop = WrapArithOp::from_arith_op(*op).unwrap();
+                let wrap_op = match wop {
+                    WrapArithOp::Add => PrimOp::IntAddWrap(self.k),
+                    WrapArithOp::Sub => PrimOp::IntSubWrap(self.k),
+                    WrapArithOp::Mul => PrimOp::IntMulWrap(self.k),
                 };
                 let wrapped = Term::prim(wrap_op, vec![args[0].clone(), args[1].clone()]);
                 let neg_wrapped = neg_wrap(self.k, wrapped.clone());
@@ -815,9 +815,9 @@ impl<'a> AbelianProver<'a> {
                     self.k,
                     &w,
                     &wrapped,
-                    ax_exact_eq_wrap(self.k, *op, &args[0], &args[1], &args[2]),
+                    ax_exact_eq_wrap(self.k, wop, &args[0], &args[1], &args[2]),
                 );
-                if *op == ArithOp::Mul {
+                if wop == WrapArithOp::Mul {
                     let id = self.intern_atom(wrapped)?;
                     return Some((vec![Item::Neg(id)], p0));
                 }

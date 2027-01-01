@@ -10,11 +10,12 @@ use crate::term::{GlobalKey, Term, push_children};
 use crate::usage::{ResourceMode, Sort, Usage, UsageVec};
 
 /// Reduction fuel cap to guarantee decidable, bounded kernel checking.
-const DEFAULT_FUEL: usize = 4096;
-const MAX_SUBST_NODES: usize = 65_536;
+pub const DEFAULT_WHNF_FUEL: usize = 4096;
+const DEFAULT_FUEL: usize = DEFAULT_WHNF_FUEL;
+pub const MAX_SUBST_NODES: usize = 65_536;
 const MAX_SUBST_DEPTH: usize = 128;
 const MAX_WHNF_DEPTH: usize = 96;
-const MAX_WHNF_CONCAT_BYTES: usize = 1_048_576;
+pub const MAX_WHNF_CONCAT_BYTES: usize = 1_048_576;
 const MAX_INFER_DEPTH: usize = 64;
 const MAX_INFER_STEPS: usize = 250_000;
 
@@ -455,7 +456,7 @@ pub fn type_resource_mode(env: &Env, ty: &Term) -> ResourceMode {
     ensure_sort(env, &mut ctx, ty).map_or(ResourceMode::LINEAR_UNIQUE, Sort::mode)
 }
 
-/// Returns `true` iff `ty` is concretely copyable under `locals` (matches `Borrow`/`Match`/`Proj`).
+/// Returns `true` iff `ty` is concretely copyable under `locals` (matches `Borrow`/`Match`).
 pub fn is_copyable_type_with_locals(env: &Env, locals: &[(Usage, Term)], ty: &Term) -> bool {
     let mut ctx = locals_ctx(locals);
     ensure_sort(env, &mut ctx, ty)
@@ -925,7 +926,7 @@ fn check_captured_ctx_entries(
                 let es = ensure_sort(env, ctx, &e.ty)?;
                 ensure_first_order(es, label, &e.ty)?;
                 if forbid_sub {
-                    if e.mult == Usage::One || es.mode().is_substructural() {
+                    if !es.is_prop() && (e.mult == Usage::One || es.mode().is_substructural()) {
                         return check_mult(i, Usage::One, Usage::Zero);
                     }
                 } else {
@@ -1468,15 +1469,17 @@ fn infer(
             let s1 = ensure_sort(env, ctx, param_ty)?;
             ensure_binding_mult(*mult, param_ty, s1)?;
             let exp = mode * *mult;
-            let (body_ty, mut body_u, s2) = with_local(ctx, exp, (**param_ty).clone(), |ctx| {
+            let (body_ty, mut body_u) = with_local(ctx, exp, (**param_ty).clone(), |ctx| {
                 let (bt, bu) = infer(env, ctx, body, mode)?;
                 let s2 = ensure_sort(env, ctx, &bt)?;
                 ensure_no_borrow(s2, "Lam.return", &bt)?;
-                Ok((bt, bu, s2))
+                // `BUG-K1`: forbid runtime capture of non-Prop linear/unique vars (both outer vars
+                // under `Borrow -> Prop` `Comp(0)` lambdas and the param itself) inside a `Prop` body.
+                forbid_prop_runtime_capture(env, ctx, mode, s2, &bu, "Prop.Lam")?;
+                Ok((bt, bu))
             })?;
             check_mult(n, exp, body_u.pop_last())?;
             let fn_ty = Term::pi(*mult, (**param_ty).clone(), body_ty);
-            forbid_prop_runtime_capture(env, ctx, mode, pi_sort(s1, s2), &body_u, "Prop.Lam")?;
             Ok((fn_ty, body_u))
         }
 
@@ -1569,7 +1572,8 @@ fn infer(
         Term::FlatProof(ty) => {
             let s = ensure_sort(env, ctx, ty)?;
             ensure_no_borrow(s, "FlatProof", ty)?;
-            if !is_flat_in_ctx(env, ty, 32, &mut DEFAULT_FUEL.clone(), &mut BTreeMap::new()) {
+            let mut flat_fuel = DEFAULT_FUEL;
+            if !is_flat_in_ctx(env, ty, 32, &mut flat_fuel, &mut BTreeMap::new()) {
                 return Err(KernelError::NotFlatType(ty.clone()));
             }
             Ok((Term::is_flat((**ty).clone()), z()))
@@ -1582,7 +1586,11 @@ fn infer(
         | Term::Borrow { .. }
         | Term::TryAlt { .. } => infer_data_and_effects(env, ctx, term, mode),
 
-        _ => infer_complex(env, ctx, term, mode),
+        Term::Pair { .. }
+        | Term::LetPair { .. }
+        | Term::If { .. }
+        | Term::PrimOp { .. }
+        | Term::LazyVal(_) => infer_complex(env, ctx, term, mode),
     }
 }
 
@@ -2142,27 +2150,37 @@ fn whnf_primop(
             red.push(cow_into_owned_metered(wa, fuel)?);
         }
     }
-    let out_b = match (op, red.as_slice()) {
-        (PrimOp::StrConcat, [Term::StrVal(x), Term::StrVal(y)]) => x.len().saturating_add(y.len()),
-        (PrimOp::BytesConcat, [Term::BytesVal(x), Term::BytesVal(y)]) => {
-            x.len().saturating_add(y.len())
+    let out_b = if op.is_fixed_work() {
+        0
+    } else {
+        match (op, red.as_slice()) {
+            (PrimOp::StrConcat, [Term::StrVal(x), Term::StrVal(y)]) => {
+                x.len().saturating_add(y.len())
+            }
+            (PrimOp::BytesConcat, [Term::BytesVal(x), Term::BytesVal(y)]) => {
+                x.len().saturating_add(y.len())
+            }
+            (PrimOp::BytesPushLe(k), [Term::BytesVal(b), _]) => {
+                b.len().saturating_add(k.byte_len())
+            }
+            (
+                PrimOp::BytesSlice,
+                [
+                    Term::BytesVal(b),
+                    Term::IntVal(IntKind::U64, s),
+                    Term::IntVal(IntKind::U64, l),
+                ],
+            ) => {
+                let st = usize::try_from(*s).unwrap_or(b.len()).min(b.len());
+                usize::try_from(*l)
+                    .unwrap_or(b.len())
+                    .min(b.len().saturating_sub(st))
+            }
+            (PrimOp::BytesEq, [Term::BytesVal(x), Term::BytesVal(y)]) if x.len() == y.len() => {
+                x.len()
+            }
+            _ => 0,
         }
-        (PrimOp::BytesPushLe(k), [Term::BytesVal(b), _]) => b.len().saturating_add(k.byte_len()),
-        (
-            PrimOp::BytesSlice,
-            [
-                Term::BytesVal(b),
-                Term::IntVal(IntKind::U64, s),
-                Term::IntVal(IntKind::U64, l),
-            ],
-        ) => {
-            let st = usize::try_from(*s).unwrap_or(b.len()).min(b.len());
-            usize::try_from(*l)
-                .unwrap_or(b.len())
-                .min(b.len().saturating_sub(st))
-        }
-        (PrimOp::BytesEq, [Term::BytesVal(x), Term::BytesVal(y)]) if x.len() == y.len() => x.len(),
-        _ => 0,
     };
     if out_b > MAX_WHNF_CONCAT_BYTES {
         return Err(KernelError::ReductionFuelExhausted);

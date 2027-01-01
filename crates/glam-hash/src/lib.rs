@@ -510,12 +510,12 @@ mod tests {
             for b in &mut bytes {
                 *b = (next_u64() & 0xff) as u8;
             }
-            // Bias 1/3 of inputs with valid magic/version header and adversarial lengths.
+            // Bias 1/3 of inputs with valid wire envelope header (version=1, NodeKind, HashAlg, ref_count).
             if i % 3 == 0 && bytes.len() >= 8 {
-                bytes[0..4].copy_from_slice(b"GLAM");
-                bytes[4] = 1;
-                bytes[5] = 1;
-                bytes[6] = (i % 5) as u8;
+                bytes[0] = 1;
+                bytes[1] = 1 + (i % NodeKind::ALL.len()) as u8;
+                bytes[2] = HashAlg::Blake3_256.id();
+                bytes[3..7].copy_from_slice(&((i % 4) as u32).to_le_bytes());
             }
             let t0 = Instant::now();
             if let Ok(env) = CasEnvelope::decode_wire(&bytes) {

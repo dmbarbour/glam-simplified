@@ -86,137 +86,16 @@ fn term_within_nodes(term: &Term, max_nodes: usize, closed_only: bool) -> bool {
         if nodes > max_nodes {
             return false;
         }
-        match cur {
-            Term::Var(i) => {
-                if closed_only && *i >= depth {
-                    return false;
-                }
+        if let Term::Var(i) = cur {
+            if closed_only && *i >= depth {
+                return false;
             }
-            Term::Lam { param_ty, body, .. } => {
-                stack.push((param_ty, depth));
-                stack.push((body, depth + 1));
-            }
-            Term::Pi {
-                param_ty, body_ty, ..
-            } => {
-                stack.push((param_ty, depth));
-                stack.push((body_ty, depth + 1));
-            }
-            Term::Sigma { fst_ty, snd_ty, .. } => {
-                stack.push((fst_ty, depth));
-                stack.push((snd_ty, depth + 1));
-            }
-            Term::Let { ty, val, body, .. } => {
-                stack.push((ty, depth));
-                stack.push((val, depth));
-                stack.push((body, depth + 1));
-            }
-            Term::Rec {
-                arg_ty,
-                ret_ty,
-                body,
-                ..
-            } => {
-                stack.push((arg_ty, depth));
-                stack.push((ret_ty, depth + 1));
-                stack.push((body, depth + 2));
-            }
-            Term::App { fun, arg } => {
-                stack.push((fun, depth));
-                stack.push((arg, depth));
-            }
-            Term::Pair {
-                fst, snd, sigma_ty, ..
-            } => {
-                stack.push((fst, depth));
-                stack.push((snd, depth));
-                stack.push((sigma_ty, depth));
-            }
-            Term::LetPair { pair, body } => {
-                stack.push((pair, depth));
-                stack.push((body, depth + 2));
-            }
-            Term::If {
-                cond,
-                then_br,
-                else_br,
-            } => {
-                stack.push((cond, depth));
-                stack.push((then_br, depth));
-                stack.push((else_br, depth));
-            }
-            Term::PrimOp { args, .. } => {
-                for a in args {
-                    stack.push((a, depth));
-                }
-            }
-            Term::LazyTy(expr)
-            | Term::LazyVal(expr)
-            | Term::Force(expr)
-            | Term::BorrowTy(expr)
-            | Term::IsFlat(expr)
-            | Term::FlatProof(expr) => stack.push((expr, depth)),
-            Term::ArrayTy { elem_ty, len } => {
-                stack.push((elem_ty, depth));
-                stack.push((len, depth));
-            }
-            Term::Eq { ty, lhs, rhs } => {
-                stack.push((ty, depth));
-                stack.push((lhs, depth));
-                stack.push((rhs, depth));
-            }
-            Term::Refl { ty, val } => {
-                stack.push((ty, depth));
-                stack.push((val, depth));
-            }
-            Term::DataTy { args, .. } => {
-                for a in args {
-                    stack.push((a, depth));
-                }
-            }
-            Term::Ctor {
-                type_args, fields, ..
-            } => {
-                for a in type_args {
-                    stack.push((a, depth));
-                }
-                for f in fields {
-                    stack.push((f, depth));
-                }
-            }
-            Term::Match {
-                scrutinee,
-                ret_ty,
-                arms,
-            } => {
-                stack.push((scrutinee, depth));
-                stack.push((ret_ty, depth));
-                for a in arms {
-                    stack.push((&a.body, depth + a.field_count));
-                }
-            }
-            Term::Borrow { target, obs, cont } => {
-                stack.push((target, depth));
-                stack.push((obs, depth + 1));
-                stack.push((cont, depth + 2));
-            }
-            Term::TryAlt { primary, fallback } => {
-                stack.push((primary, depth));
-                stack.push((fallback, depth));
-            }
-            Term::Sort(_)
-            | Term::UnitTy
-            | Term::UnitVal
-            | Term::BoolTy
-            | Term::BoolVal(_)
-            | Term::IntTy(_)
-            | Term::IntVal(_, _)
-            | Term::StrTy
-            | Term::StrVal(_)
-            | Term::BytesTy
-            | Term::BytesVal(_)
-            | Term::Global(_) => {}
+            continue;
         }
+        let _ = cur.try_visit_children(&mut |b, child| {
+            stack.push((child, depth + b));
+            Ok::<(), ()>(())
+        });
     }
     true
 }
@@ -286,12 +165,8 @@ fn project_small_closed_ty_hint(ty: &Term) -> Option<Arc<Term>> {
     }
 }
 
-fn clone_small_closed_ty(ty: &Term) -> Option<Arc<Term>> {
-    project_small_closed_ty_hint(ty)
-}
-
 use glam_kernel::{
-    BuiltinId, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Sort, Term, Usage, eval_add_carry,
+    BuiltinId, Env, GlobalKey, IntKind, PrimOp, Sort, Term, Usage, eval_add_carry,
     eval_arith_checked, eval_mul_wide, eval_sub_borrow,
 };
 use glam_obj::{ResolvedObject, ResolvedSlot, SlotPath};
@@ -346,354 +221,9 @@ impl std::error::Error for EvalError {}
 
 /// Standard QTT kernel environment declaring the Phase 1 erased runtime primitives
 /// (arrays, bulk parallel combinators, bounded loops, bytes, and lazy Merkle `Dir`s).
+/// Delegates to `glam_obj::builtin_runtime_env()` as the single source of truth (`H2 #2.1`).
 pub fn std_eval_env() -> Env {
-    let mut env = Env::new();
-    let u64_ty = Term::u64_ty();
-    let u32_ty = Term::u32_ty();
-    let bool_ty = Term::BoolTy;
-    let bytes_ty = Term::BytesTy;
-    let str_ty = Term::StrTy;
-
-    let ty0 = Term::type_u(0);
-    let any_val0 = Term::val_sort(0, ResourceMode::LINEAR_UNIQUE);
-    // Opaque Merkle artifact & assembly types (`GlobalKey::Builtin`, disjoint from user slots).
-    env.insert_opaque(BuiltinId::Dir, ty0.clone());
-    env.insert_opaque(BuiltinId::Blob, ty0.clone());
-    env.insert_opaque(BuiltinId::Cursor, Term::val_sort(0, ResourceMode::LINEAR));
-    env.insert_opaque(
-        BuiltinId::Obligation,
-        Term::arrow(
-            Usage::Zero,
-            Term::prop(),
-            Term::val_sort(0, ResourceMode::LINEAR),
-        ),
-    );
-
-    // `:array_tabulate : (0 T : Type 0) -> (n : U64) -> (f : U64 -> T) -> Array n T`
-    // De Bruijn under `T` (2), `n` (1), `f` (0): `Array (Var 1) (Var 2)`
-    env.insert_opaque(
-        BuiltinId::ArrayTabulate,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::pi(
-                Usage::Many,
-                u64_ty.clone(),
-                Term::pi(
-                    Usage::Many,
-                    Term::arrow(Usage::Many, u64_ty.clone(), Term::Var(1)),
-                    Term::array_ty(Term::Var(1), Term::Var(2)),
-                ),
-            ),
-        ),
-    );
-
-    // `:array_map : (0 A : Type 0) -> (0 B : Type 0) -> (0 n : U64) -> (A -> B) -> Array n A -> Array n B`
-    env.insert_opaque(
-        BuiltinId::ArrayMap,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::pi(
-                Usage::Zero,
-                ty0.clone(),
-                Term::pi(
-                    Usage::Zero,
-                    u64_ty.clone(),
-                    Term::pi(
-                        Usage::Many,
-                        Term::arrow(Usage::Many, Term::Var(2), Term::Var(1)),
-                        Term::pi(
-                            Usage::Many,
-                            Term::array_ty(Term::Var(1), Term::Var(3)),
-                            Term::array_ty(Term::Var(2), Term::Var(3)),
-                        ),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // `:array_get : (0 T : Type 0) -> (0 n : U64) -> Array n T -> U64 -> T`
-    env.insert_opaque(
-        BuiltinId::ArrayGet,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::pi(
-                Usage::Zero,
-                u64_ty.clone(),
-                Term::arrow(
-                    Usage::Many,
-                    Term::array_ty(Term::Var(0), Term::Var(1)),
-                    Term::arrow(Usage::Many, u64_ty.clone(), Term::Var(1)),
-                ),
-            ),
-        ),
-    );
-
-    // `:array_set : (0 T : Type 0) -> (0 n : U64) -> (1 arr : Array n T) -> U64 -> T -> Array n T`
-    env.insert_opaque(
-        BuiltinId::ArraySet,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::pi(
-                Usage::Zero,
-                u64_ty.clone(),
-                Term::arrow(
-                    Usage::One,
-                    Term::array_ty(Term::Var(0), Term::Var(1)),
-                    Term::arrow(
-                        Usage::Many,
-                        u64_ty.clone(),
-                        Term::arrow(
-                            Usage::Many,
-                            Term::Var(1),
-                            Term::array_ty(Term::Var(0), Term::Var(1)),
-                        ),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // `:array_reduce : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> T`
-    env.insert_opaque(
-        BuiltinId::ArrayReduce,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::pi(
-                Usage::Zero,
-                u64_ty.clone(),
-                Term::arrow(
-                    Usage::Many,
-                    Term::Var(1),
-                    Term::arrow(
-                        Usage::Many,
-                        Term::arrow(
-                            Usage::Many,
-                            Term::Var(1),
-                            Term::arrow(Usage::Many, Term::Var(1), Term::Var(1)),
-                        ),
-                        Term::arrow(
-                            Usage::One,
-                            Term::array_ty(Term::Var(0), Term::Var(1)),
-                            Term::Var(1),
-                        ),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // `:array_scan : (0 T : Type 0) -> (0 n : U64) -> T -> (T -> T -> T) -> Array n T -> (Array n T ⊗ T)`
-    env.insert_opaque(
-        BuiltinId::ArrayScan,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::pi(
-                Usage::Zero,
-                u64_ty.clone(),
-                Term::arrow(
-                    Usage::Many,
-                    Term::Var(1),
-                    Term::arrow(
-                        Usage::Many,
-                        Term::arrow(
-                            Usage::Many,
-                            Term::Var(1),
-                            Term::arrow(Usage::Many, Term::Var(1), Term::Var(1)),
-                        ),
-                        Term::arrow(
-                            Usage::One,
-                            Term::array_ty(Term::Var(0), Term::Var(1)),
-                            Term::sigma(
-                                Usage::Many,
-                                Term::array_ty(Term::Var(0), Term::Var(1)),
-                                Term::Var(2),
-                            ),
-                        ),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // `:array_u32_to_bytes_le : (0 n : U64) -> Array n U32 -> Bytes`
-    env.insert_opaque(
-        BuiltinId::ArrayU32ToBytesLe,
-        Term::pi(
-            Usage::Zero,
-            u64_ty.clone(),
-            Term::arrow(
-                Usage::One,
-                Term::array_ty(Term::Var(0), u32_ty),
-                bytes_ty.clone(),
-            ),
-        ),
-    );
-
-    // `:for_range : (0 S : Type 0) -> U64 -> S -> (U64 -> S -> S) -> S`
-    env.insert_opaque(
-        BuiltinId::ForRange,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::arrow(
-                Usage::Many,
-                u64_ty.clone(),
-                Term::arrow(
-                    Usage::Many,
-                    Term::Var(0),
-                    Term::arrow(
-                        Usage::Many,
-                        Term::arrow(
-                            Usage::Many,
-                            u64_ty.clone(),
-                            Term::arrow(Usage::Many, Term::Var(0), Term::Var(0)),
-                        ),
-                        Term::Var(0),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // `:for_range_lin : (0 S : Val(0, LIN_UNIQ)) -> U64 -> (1 init : S) -> (U64 -> (1 s : S) -> S) -> S`
-    env.insert_opaque(
-        BuiltinId::ForRangeLin,
-        Term::pi(
-            Usage::Zero,
-            any_val0,
-            Term::arrow(
-                Usage::Many,
-                u64_ty.clone(),
-                Term::arrow(
-                    Usage::One,
-                    Term::Var(0),
-                    Term::arrow(
-                        Usage::Many,
-                        Term::arrow(
-                            Usage::Many,
-                            u64_ty.clone(),
-                            Term::arrow(Usage::One, Term::Var(0), Term::Var(0)),
-                        ),
-                        Term::Var(0),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
-    env.insert_opaque(
-        BuiltinId::IterateUntil,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::arrow(
-                Usage::Many,
-                u64_ty.clone(),
-                Term::arrow(
-                    Usage::Many,
-                    Term::Var(0),
-                    Term::arrow(
-                        Usage::Many,
-                        Term::arrow(
-                            Usage::Many,
-                            Term::Var(0),
-                            Term::sigma(Usage::Many, bool_ty, Term::Var(1)),
-                        ),
-                        Term::Var(0),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // `:par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
-    env.insert_opaque(
-        BuiltinId::ParPair,
-        Term::pi(
-            Usage::Zero,
-            ty0.clone(),
-            Term::pi(
-                Usage::Zero,
-                ty0,
-                Term::arrow(
-                    Usage::Many,
-                    Term::Var(1),
-                    Term::arrow(
-                        Usage::Many,
-                        Term::Var(0),
-                        Term::sigma(Usage::Many, Term::Var(1), Term::Var(1)),
-                    ),
-                ),
-            ),
-        ),
-    );
-
-    // Lazy Merkle `Dir` constructors callable directly from `glam` terms!
-    let dir_ty = Term::builtin(BuiltinId::Dir);
-    env.insert_opaque(BuiltinId::DirEmpty, dir_ty.clone());
-    env.insert_opaque(
-        BuiltinId::DirInsertBlob,
-        Term::arrow(
-            Usage::Many,
-            dir_ty.clone(),
-            Term::arrow(
-                Usage::Many,
-                str_ty.clone(),
-                Term::arrow(Usage::Many, bytes_ty.clone(), dir_ty.clone()),
-            ),
-        ),
-    );
-    env.insert_opaque(
-        BuiltinId::DirInsertDir,
-        Term::arrow(
-            Usage::Many,
-            dir_ty.clone(),
-            Term::arrow(
-                Usage::Many,
-                str_ty.clone(),
-                Term::arrow(Usage::Many, dir_ty.clone(), dir_ty.clone()),
-            ),
-        ),
-    );
-    env.insert_opaque(
-        BuiltinId::DirInsertLazyBlob,
-        Term::arrow(
-            Usage::Many,
-            dir_ty.clone(),
-            Term::arrow(
-                Usage::Many,
-                str_ty.clone(),
-                Term::arrow(Usage::Many, Term::lazy_ty(bytes_ty.clone()), dir_ty.clone()),
-            ),
-        ),
-    );
-    // `:dir_tabulate_lazy : U64 -> (U64 -> (Str ⊗ Lazy Bytes)) -> :Dir`
-    env.insert_opaque(
-        BuiltinId::DirTabulateLazy,
-        Term::arrow(
-            Usage::Many,
-            u64_ty,
-            Term::arrow(
-                Usage::Many,
-                Term::arrow(
-                    Usage::Many,
-                    Term::u64_ty(),
-                    Term::sigma(Usage::Many, str_ty, Term::lazy_ty(bytes_ty)),
-                ),
-                dir_ty,
-            ),
-        ),
-    );
-
-    env
+    glam_obj::builtin_runtime_env()
 }
 
 /// Builtin runtime arity and `Usage::Zero` erased-parameter bitmask (`bit i == 1` => arg `i` is erased).
@@ -724,6 +254,12 @@ fn builtin_spec(b: BuiltinId) -> Option<(usize, u32)> {
         | BuiltinId::Obligation
         | BuiltinId::DirEmpty => None,
     }
+}
+
+/// Proof-producing builtins (`Prop`-sorted outputs, excluding `EqSubst` which transports runtime values).
+#[inline]
+fn is_erased_proof_builtin(b: BuiltinId) -> bool {
+    b.is_proof_builtin() && b != BuiltinId::EqSubst
 }
 
 /// Safe de Bruijn index resolution (`idx.checked_add(1)` prevents `usize::MAX` overflow, `R2-S3-Low1`).
@@ -1788,23 +1324,40 @@ impl ObjectEvaluator {
         scope: &mut ErasureScope<'a>,
         env: &[EnvSlot],
     ) -> bool {
+        self.is_erased_or_prop_type_in_scope(ty, depth, scope, env, true)
+    }
+
+    fn is_erased_or_prop_type_in_scope<'a>(
+        &'a self,
+        ty: &Term,
+        depth: usize,
+        scope: &mut ErasureScope<'a>,
+        env: &[EnvSlot],
+        strict_prop: bool,
+    ) -> bool {
         if depth == 0 {
             return false;
         }
         match ty {
             Term::Eq { .. } | Term::IsFlat(_) => return true,
-            Term::Sort(_)
-            | Term::UnitTy
+            Term::Sort(_) => return !strict_prop,
+            Term::UnitTy
             | Term::BoolTy
             | Term::IntTy(_)
             | Term::StrTy
             | Term::BytesTy
             | Term::DataTy { .. } => return false,
+            // Wrapper types (`Array`, `Lazy`, `&T`) are erased ONLY when their inner type has sort `Prop`
+            // (never for `Type 0`-sorted `Array n Prop` or `Array n (Sigma 0 U64 Eq)`, `R9-S3-01`).
             Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) | Term::BorrowTy(elem_ty) => {
-                return self.is_prop_type_in_scope(elem_ty, depth - 1, scope, env);
+                return self.is_erased_or_prop_type_in_scope(elem_ty, depth - 1, scope, env, true);
             }
             Term::Var(idx) => {
-                return is_prop_var_in_scope(*idx, &scope.prop_vars, env);
+                return if strict_prop {
+                    is_prop_var_in_scope(*idx, &scope.prop_vars, env)
+                } else {
+                    is_erased_var_in_scope(*idx, &scope.prop_vars, env)
+                };
             }
             Term::Global(name) => {
                 let Some(contract) = self.lookup_slot_contract(name) else {
@@ -1836,30 +1389,42 @@ impl ObjectEvaluator {
         let unfolded = self.unfold_type_head(ty, 16);
         match unfolded.as_ref() {
             Term::Eq { .. } | Term::IsFlat(_) => true,
-            Term::Sort(_) => false,
+            Term::Sort(_) => !strict_prop,
             Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) | Term::BorrowTy(elem_ty) => {
-                self.is_prop_type_in_scope(elem_ty, depth - 1, scope, env)
+                self.is_erased_or_prop_type_in_scope(elem_ty, depth - 1, scope, env, true)
             }
-            Term::Var(idx) => is_prop_var_in_scope(*idx, &scope.prop_vars, env),
+            Term::Var(idx) => {
+                if strict_prop {
+                    is_prop_var_in_scope(*idx, &scope.prop_vars, env)
+                } else {
+                    is_erased_var_in_scope(*idx, &scope.prop_vars, env)
+                }
+            }
             Term::Pi {
                 param_ty, body_ty, ..
             } => {
                 let is_pf = self.is_prop_family_binder(param_ty, 8);
                 let hint = self.local_ty_shared(param_ty);
                 scope.push(false, hint, is_pf);
-                let res = self.is_prop_type_in_scope(body_ty, depth - 1, scope, env);
+                let res = self.is_erased_or_prop_type_in_scope(
+                    body_ty,
+                    depth - 1,
+                    scope,
+                    env,
+                    strict_prop,
+                );
                 scope.pop();
                 res
             }
             Term::Sigma { fst_ty, snd_ty, .. } => {
                 // `dep_sort(s1, s2, false) == Prop` iff BOTH `fst_ty : Prop` and `snd_ty : Prop` (`R9-S3-01`).
-                if !self.is_prop_type_in_scope(fst_ty, depth - 1, scope, env) {
+                if !self.is_erased_or_prop_type_in_scope(fst_ty, depth - 1, scope, env, true) {
                     return false;
                 }
                 let is_pf = self.is_prop_family_binder(fst_ty, 8);
                 let hint = self.local_ty_shared(fst_ty);
                 scope.push(false, hint, is_pf);
-                let res = self.is_prop_type_in_scope(snd_ty, depth - 1, scope, env);
+                let res = self.is_erased_or_prop_type_in_scope(snd_ty, depth - 1, scope, env, true);
                 scope.pop();
                 res
             }
@@ -1868,15 +1433,34 @@ impl ObjectEvaluator {
                 then_br,
                 else_br,
             } => match self.eval_env_val(cond, env, scope, 6) {
-                Some(Value::Bool(true)) => {
-                    self.is_prop_type_in_scope(then_br, depth - 1, scope, env)
-                }
-                Some(Value::Bool(false)) => {
-                    self.is_prop_type_in_scope(else_br, depth - 1, scope, env)
-                }
+                Some(Value::Bool(true)) => self.is_erased_or_prop_type_in_scope(
+                    then_br,
+                    depth - 1,
+                    scope,
+                    env,
+                    strict_prop,
+                ),
+                Some(Value::Bool(false)) => self.is_erased_or_prop_type_in_scope(
+                    else_br,
+                    depth - 1,
+                    scope,
+                    env,
+                    strict_prop,
+                ),
                 _ => {
-                    self.is_prop_type_in_scope(then_br, depth - 1, scope, env)
-                        && self.is_prop_type_in_scope(else_br, depth - 1, scope, env)
+                    self.is_erased_or_prop_type_in_scope(
+                        then_br,
+                        depth - 1,
+                        scope,
+                        env,
+                        strict_prop,
+                    ) && self.is_erased_or_prop_type_in_scope(
+                        else_br,
+                        depth - 1,
+                        scope,
+                        env,
+                        strict_prop,
+                    )
                 }
             },
             Term::Match {
@@ -1912,7 +1496,13 @@ impl ObjectEvaluator {
                     } else {
                         scope.push_falses(a.field_count);
                     }
-                    let ok = self.is_prop_type_in_scope(&a.body, depth - 1, scope, env);
+                    let ok = self.is_erased_or_prop_type_in_scope(
+                        &a.body,
+                        depth - 1,
+                        scope,
+                        env,
+                        strict_prop,
+                    );
                     scope.truncate(saved);
                     ok
                 };
@@ -1931,7 +1521,8 @@ impl ObjectEvaluator {
                 let is_pf = self.is_prop_family_binder(ty, 8);
                 let hint = self.local_ty_shared(ty);
                 scope.push(false, hint, is_pf);
-                let ok = self.is_prop_type_in_scope(body, depth - 1, scope, env);
+                let ok =
+                    self.is_erased_or_prop_type_in_scope(body, depth - 1, scope, env, strict_prop);
                 scope.pop();
                 ok
             }
@@ -1944,14 +1535,16 @@ impl ObjectEvaluator {
                 let saved = scope.len();
                 scope.push_with_val(false, ft, fpf, fv);
                 scope.push_with_val(false, st, spf, sv);
-                let ok = self.is_prop_type_in_scope(body, depth - 1, scope, env);
+                let ok =
+                    self.is_erased_or_prop_type_in_scope(body, depth - 1, scope, env, strict_prop);
                 scope.truncate(saved);
                 ok
             }
             Term::Borrow { cont, .. } => {
                 let saved = scope.len();
                 scope.push_falses(2);
-                let ok = self.is_prop_type_in_scope(cont, depth - 1, scope, env);
+                let ok =
+                    self.is_erased_or_prop_type_in_scope(cont, depth - 1, scope, env, strict_prop);
                 scope.truncate(saved);
                 ok
             }
@@ -2159,172 +1752,7 @@ impl ObjectEvaluator {
         scope: &mut ErasureScope<'a>,
         env: &[EnvSlot],
     ) -> bool {
-        if depth == 0 {
-            return false;
-        }
-        // Zero-cost O(1) fast paths for ground types and opaque/ambient globals (no unfolding needed).
-        match ty {
-            Term::Sort(_) | Term::Eq { .. } | Term::IsFlat(_) => return true,
-            Term::UnitTy
-            | Term::BoolTy
-            | Term::IntTy(_)
-            | Term::StrTy
-            | Term::BytesTy
-            | Term::DataTy { .. } => return false,
-            // Wrapper types (`Array`, `Lazy`, `&T`) are erased ONLY when their inner type has sort `Prop`
-            // (never for `Type 0`-sorted `Array n Prop` or `Array n (Sigma 0 U64 Eq)`, `R9-S3-01`).
-            Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) | Term::BorrowTy(elem_ty) => {
-                return self.is_prop_type_in_scope(elem_ty, depth - 1, scope, env);
-            }
-            Term::Var(idx) => {
-                return is_erased_var_in_scope(*idx, &scope.prop_vars, env);
-            }
-            Term::Global(name) => {
-                let Some(contract) = self.lookup_slot_contract(name) else {
-                    return false;
-                };
-                match self.unfold_type_head(contract, 8).as_ref() {
-                    Term::Sort(Sort::Prop) => return true,
-                    Term::UnitTy
-                    | Term::BoolTy
-                    | Term::IntTy(_)
-                    | Term::StrTy
-                    | Term::BytesTy
-                    | Term::DataTy { .. }
-                    | Term::ArrayTy { .. }
-                    | Term::LazyTy(_)
-                    | Term::BorrowTy(_)
-                    | Term::Sigma { .. }
-                    | Term::Pi { .. }
-                    | Term::Eq { .. }
-                    | Term::IsFlat(_) => return false,
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        if self.charge_steps(1).is_err() {
-            return false;
-        }
-        let unfolded = self.unfold_type_head(ty, 16);
-        match unfolded.as_ref() {
-            Term::Sort(_) | Term::Eq { .. } | Term::IsFlat(_) => true,
-            Term::ArrayTy { elem_ty, .. } | Term::LazyTy(elem_ty) | Term::BorrowTy(elem_ty) => {
-                self.is_prop_type_in_scope(elem_ty, depth - 1, scope, env)
-            }
-            Term::Var(idx) => is_erased_var_in_scope(*idx, &scope.prop_vars, env),
-            Term::Pi {
-                param_ty, body_ty, ..
-            } => {
-                let is_pf = self.is_prop_family_binder(param_ty, 8);
-                let hint = self.local_ty_shared(param_ty);
-                scope.push(false, hint, is_pf);
-                let res = self.is_erased_type_in_scope(body_ty, depth - 1, scope, env);
-                scope.pop();
-                res
-            }
-            Term::Sigma { .. } => {
-                self.is_prop_type_in_scope(unfolded.as_ref(), depth - 1, scope, env)
-            }
-            Term::If {
-                cond,
-                then_br,
-                else_br,
-            } => match self.eval_env_val(cond, env, scope, 6) {
-                Some(Value::Bool(true)) => {
-                    self.is_erased_type_in_scope(then_br, depth - 1, scope, env)
-                }
-                Some(Value::Bool(false)) => {
-                    self.is_erased_type_in_scope(else_br, depth - 1, scope, env)
-                }
-                _ => {
-                    self.is_erased_type_in_scope(then_br, depth - 1, scope, env)
-                        && self.is_erased_type_in_scope(else_br, depth - 1, scope, env)
-                }
-            },
-            Term::Match {
-                scrutinee,
-                ret_ty,
-                arms,
-            } => {
-                if matches!(
-                    self.unfold_type_head(ret_ty, 8).as_ref(),
-                    Term::Sort(Sort::Prop)
-                ) {
-                    return true;
-                }
-                if arms.is_empty() {
-                    return false;
-                }
-                let check_arm = |a: &glam_kernel::MatchArm,
-                                 known_fields: Option<&[Value]>,
-                                 scope: &mut ErasureScope<'a>|
-                 -> bool {
-                    if a.field_count > 1024
-                        || self.charge_steps((a.field_count / 16).max(1)).is_err()
-                    {
-                        return false;
-                    }
-                    let saved = scope.len();
-                    if let Some(fs) = known_fields
-                        && fs.len() == a.field_count
-                    {
-                        for fv in fs {
-                            scope.push_with_val(false, LocalTy::None, false, Some(fv.clone()));
-                        }
-                    } else {
-                        scope.push_falses(a.field_count);
-                    }
-                    let ok = self.is_erased_type_in_scope(&a.body, depth - 1, scope, env);
-                    scope.truncate(saved);
-                    ok
-                };
-                if let Some(Value::Data {
-                    ctor_idx,
-                    ref fields,
-                    ..
-                }) = self.eval_env_val(scrutinee, env, scope, 6)
-                    && let Some(arm) = arms.iter().find(|a| a.ctor_idx == ctor_idx)
-                {
-                    return check_arm(arm, Some(fields), scope);
-                }
-                arms.iter().all(|a| check_arm(a, None, scope))
-            }
-            Term::Let { ty, body, .. } => {
-                let is_pf = self.is_prop_family_binder(ty, 8);
-                let hint = self.local_ty_shared(ty);
-                scope.push(false, hint, is_pf);
-                let ok = self.is_erased_type_in_scope(body, depth - 1, scope, env);
-                scope.pop();
-                ok
-            }
-            Term::LetPair { pair, body } => {
-                let ((ft, fpf), (st, spf)) = self.let_pair_binder_hints(pair, scope, env);
-                let (fv, sv) = match self.eval_env_val(pair, env, scope, 6) {
-                    Some(Value::Pair(ref ab)) => (Some(ab.0.clone()), Some(ab.1.clone())),
-                    _ => (None, None),
-                };
-                let saved = scope.len();
-                scope.push_with_val(false, ft, fpf, fv);
-                scope.push_with_val(false, st, spf, sv);
-                let ok = self.is_erased_type_in_scope(body, depth - 1, scope, env);
-                scope.truncate(saved);
-                ok
-            }
-            Term::Borrow { cont, .. } => {
-                let saved = scope.len();
-                scope.push_falses(2);
-                let ok = self.is_erased_type_in_scope(cont, depth - 1, scope, env);
-                scope.truncate(saved);
-                ok
-            }
-            Term::Force(_) => self.stuck_elim_is_prop(unfolded.as_ref(), env, scope, depth - 1),
-            Term::Global(name) => self.lookup_slot_contract(name).is_some_and(|c| {
-                matches!(self.unfold_type_head(c, 8).as_ref(), Term::Sort(Sort::Prop))
-            }),
-            Term::App { .. } => self.app_head_returns_prop(unfolded.as_ref(), scope, env),
-            _ => false,
-        }
+        self.is_erased_or_prop_type_in_scope(ty, depth, scope, env, false)
     }
 
     /// Check whether `Term::Rec { arg_ty, ret_ty, .. }` returns an erased type, pushing the
@@ -2441,7 +1869,7 @@ impl ObjectEvaluator {
             if let Term::Sigma { fst_ty, snd_ty, .. } = u.as_ref() {
                 pf1 = self.is_prop_family_binder(fst_ty, 8);
                 etv1 = pf1;
-                th1 = clone_small_closed_ty(fst_ty);
+                th1 = project_small_closed_ty_hint(fst_ty);
                 let snd_inst = if let Term::Pair { fst, .. } = pair {
                     self.subst_top_bounded_eval(snd_ty, fst, 0)
                 } else {
@@ -2450,7 +1878,7 @@ impl ObjectEvaluator {
                 let snd_ref = snd_inst.as_ref().unwrap_or(snd_ty);
                 pf2 = self.is_prop_family_binder(snd_ref, 8);
                 etv2 = pf2;
-                th2 = clone_small_closed_ty(snd_ref);
+                th2 = project_small_closed_ty_hint(snd_ref);
             }
         }
         if let Term::Pair { fst, snd, .. } = pair {
@@ -2541,7 +1969,7 @@ impl ObjectEvaluator {
                     _ => None,
                 };
                 if let Some(ref fty) = fty_opt {
-                    let th = clone_small_closed_ty(fty);
+                    let th = project_small_closed_ty_hint(fty);
                     if matches!(v, Value::Erased) {
                         let pf = self.is_prop_family_binder(fty, 8);
                         EnvSlot::val_full(v, false, pf, pf, th)
@@ -2625,9 +2053,15 @@ impl ObjectEvaluator {
                 fields.get(arms[0].field_count - 1 - v).cloned()
             }
             Term::PrimOp { op, args } => {
-                let mut vals = Vec::with_capacity(args.len());
+                // Skip erased proof arg[2] on `IntExact` (`H3/BUG-E3`).
+                let eval_len = if matches!(op, PrimOp::IntExact(_, _)) && args.len() == 3 {
+                    2
+                } else {
+                    args.len()
+                };
+                let mut vals = Vec::with_capacity(eval_len);
                 let mut arg_bytes = 0usize;
-                for a in args {
+                for a in &args[..eval_len] {
                     let v = self.eval_env_val(a, env, scope, depth - 1)?;
                     match &v {
                         Value::Str(s) => arg_bytes = arg_bytes.saturating_add(s.len()),
@@ -2657,137 +2091,16 @@ impl ObjectEvaluator {
             if nodes > 4096 || (nodes.is_multiple_of(16) && self.charge_steps(1).is_err()) {
                 return false;
             }
-            match cur {
-                Term::Var(i) => {
-                    if *i >= depth {
-                        return false;
-                    }
+            if let Term::Var(i) = cur {
+                if *i >= depth {
+                    return false;
                 }
-                Term::Lam { param_ty, body, .. } => {
-                    stack.push((param_ty, depth));
-                    stack.push((body, depth + 1));
-                }
-                Term::Pi {
-                    param_ty, body_ty, ..
-                } => {
-                    stack.push((param_ty, depth));
-                    stack.push((body_ty, depth + 1));
-                }
-                Term::Sigma { fst_ty, snd_ty, .. } => {
-                    stack.push((fst_ty, depth));
-                    stack.push((snd_ty, depth + 1));
-                }
-                Term::Let { ty, val, body, .. } => {
-                    stack.push((ty, depth));
-                    stack.push((val, depth));
-                    stack.push((body, depth + 1));
-                }
-                Term::Rec {
-                    arg_ty,
-                    ret_ty,
-                    body,
-                    ..
-                } => {
-                    stack.push((arg_ty, depth));
-                    stack.push((ret_ty, depth + 1));
-                    stack.push((body, depth + 2));
-                }
-                Term::App { fun, arg } => {
-                    stack.push((fun, depth));
-                    stack.push((arg, depth));
-                }
-                Term::Pair {
-                    fst, snd, sigma_ty, ..
-                } => {
-                    stack.push((fst, depth));
-                    stack.push((snd, depth));
-                    stack.push((sigma_ty, depth));
-                }
-                Term::LetPair { pair, body } => {
-                    stack.push((pair, depth));
-                    stack.push((body, depth + 2));
-                }
-                Term::If {
-                    cond,
-                    then_br,
-                    else_br,
-                } => {
-                    stack.push((cond, depth));
-                    stack.push((then_br, depth));
-                    stack.push((else_br, depth));
-                }
-                Term::PrimOp { args, .. } => {
-                    for a in args {
-                        stack.push((a, depth));
-                    }
-                }
-                Term::LazyTy(expr)
-                | Term::LazyVal(expr)
-                | Term::Force(expr)
-                | Term::BorrowTy(expr)
-                | Term::IsFlat(expr)
-                | Term::FlatProof(expr) => stack.push((expr, depth)),
-                Term::ArrayTy { elem_ty, len } => {
-                    stack.push((elem_ty, depth));
-                    stack.push((len, depth));
-                }
-                Term::Eq { ty, lhs, rhs } => {
-                    stack.push((ty, depth));
-                    stack.push((lhs, depth));
-                    stack.push((rhs, depth));
-                }
-                Term::Refl { ty, val } => {
-                    stack.push((ty, depth));
-                    stack.push((val, depth));
-                }
-                Term::DataTy { args, .. } => {
-                    for a in args {
-                        stack.push((a, depth));
-                    }
-                }
-                Term::Ctor {
-                    type_args, fields, ..
-                } => {
-                    for a in type_args {
-                        stack.push((a, depth));
-                    }
-                    for f in fields {
-                        stack.push((f, depth));
-                    }
-                }
-                Term::Match {
-                    scrutinee,
-                    ret_ty,
-                    arms,
-                } => {
-                    stack.push((scrutinee, depth));
-                    stack.push((ret_ty, depth));
-                    for a in arms {
-                        stack.push((&a.body, depth + a.field_count));
-                    }
-                }
-                Term::Borrow { target, obs, cont } => {
-                    stack.push((target, depth));
-                    stack.push((obs, depth + 1));
-                    stack.push((cont, depth + 2));
-                }
-                Term::TryAlt { primary, fallback } => {
-                    stack.push((primary, depth));
-                    stack.push((fallback, depth));
-                }
-                Term::Sort(_)
-                | Term::UnitTy
-                | Term::UnitVal
-                | Term::BoolTy
-                | Term::BoolVal(_)
-                | Term::IntTy(_)
-                | Term::IntVal(_, _)
-                | Term::StrTy
-                | Term::StrVal(_)
-                | Term::BytesTy
-                | Term::BytesVal(_)
-                | Term::Global(_) => {}
+                continue;
             }
+            let _ = cur.try_visit_children(&mut |b, child| {
+                stack.push((child, depth + b));
+                Ok::<(), ()>(())
+            });
         }
         true
     }
@@ -3096,6 +2409,9 @@ impl ObjectEvaluator {
                     }
                 }
             }
+            Term::Global(GlobalKey::Builtin(b)) if is_erased_proof_builtin(*b) => {
+                Some(UnfoldTerm::Owned(Term::prop()))
+            }
             Term::Global(name) => self.lookup_slot_contract(name).map(UnfoldTerm::Borrowed),
             Term::UnitVal => Some(UnfoldTerm::Owned(Term::UnitTy)),
             Term::BoolVal(_) => Some(UnfoldTerm::Owned(Term::BoolTy)),
@@ -3387,6 +2703,9 @@ impl ObjectEvaluator {
                                 small_only,
                             );
                         }
+                        (b, _) if is_erased_proof_builtin(b) => {
+                            return Some(UnfoldTerm::Owned(Term::prop()));
+                        }
                         _ => {}
                     }
                 }
@@ -3421,7 +2740,7 @@ impl ObjectEvaluator {
     fn infer_small_closed_ty(&self, term: &Term, env: &[EnvSlot]) -> Option<Arc<Term>> {
         let mut scope = ErasureScope::new();
         let ty = self.infer_erasure_type_hint_ref(term, env, &mut scope, 6, true)?;
-        clone_small_closed_ty(ty.as_ref())
+        project_small_closed_ty_hint(ty.as_ref())
     }
 
     fn attach_binding_ty_hint(
@@ -3432,7 +2751,7 @@ impl ObjectEvaluator {
         env: &[EnvSlot],
     ) -> Result<EnvSlot, EvalError> {
         if let Some(ty) = binder_ty {
-            if let Some(th) = clone_small_closed_ty(ty) {
+            if let Some(th) = project_small_closed_ty_hint(ty) {
                 return Ok(slot.with_ty_hint(Some(th)));
             }
             if is_ground_non_dep_ty(ty) || !is_small_term(ty) {
@@ -3734,6 +3053,7 @@ impl ObjectEvaluator {
                         res
                     })
             }
+            Term::Global(GlobalKey::Builtin(b)) if is_erased_proof_builtin(*b) => true,
             Term::Global(key) => {
                 if let Some(contract) = self.lookup_slot_contract(key) {
                     self.is_erased_type_in_scope(contract, 8, scope, env)
@@ -3787,7 +3107,9 @@ impl ObjectEvaluator {
         let mut cur_key = key.clone();
         for _ in 0..16 {
             let (sp, explicit_layer) = match &cur_key {
-                GlobalKey::Builtin(b) => return builtin_spec(*b).is_some(),
+                GlobalKey::Builtin(b) => {
+                    return builtin_spec(*b).is_some() && !is_erased_proof_builtin(*b);
+                }
                 GlobalKey::Layer { idx, slot } => {
                     (SlotPath::from_dotted(slot), Some(*idx as usize))
                 }
@@ -3912,6 +3234,7 @@ impl ObjectEvaluator {
             }
             Term::Global(key) => match key {
                 GlobalKey::Builtin(BuiltinId::DirEmpty) => Ok(Value::dir(Dir::new())),
+                GlobalKey::Builtin(b) if is_erased_proof_builtin(*b) => Ok(Value::Erased),
                 GlobalKey::Builtin(b) if builtin_spec(*b).is_some() => {
                     Err(EvalError::FirstClassFunctionEscaped)
                 }
@@ -3983,8 +3306,14 @@ impl ObjectEvaluator {
                 snd,
                 sigma_ty,
             } => {
-                // Unfold parameterized type aliases & check BOTH `fst_ty` and dependent `snd_ty` (`R2-S3-09`, `R4-S3-04`, `R10-S3-03`)!
+                // Unfold parameterized type aliases & erase `Prop`-sorted Sigmas to `Value::Erased`
+                // (`H3/BUG-E2`, `R12-S3-L2`, `R2-S3-09`, `R4-S3-04`, `R10-S3-03`)!
                 let unfolded_sig = self.unfold_type_head(sigma_ty, 16);
+                self.check_step_budget()?;
+                if self.is_erased_type_in_env(unfolded_sig.as_ref(), 16, env) {
+                    self.check_step_budget()?;
+                    return Ok(Value::Erased);
+                }
                 self.check_step_budget()?;
                 let fst_erased = *fst_mult == Usage::Zero
                     || matches!(unfolded_sig.as_ref(), Term::Sigma { fst_ty, .. } if self.is_erased_type_in_env(fst_ty, 16, env))
@@ -4542,6 +3871,9 @@ impl ObjectEvaluator {
                     if *b == BuiltinId::DirEmpty {
                         return Ok(EnvSlot::with_mult(mult, Value::dir(Dir::new())));
                     }
+                    if is_erased_proof_builtin(*b) {
+                        return Ok(EnvSlot::val(Value::Erased));
+                    }
                     if builtin_spec(*b).is_some() {
                         return Ok(EnvSlot::PartialBuiltin {
                             builtin: *b,
@@ -4566,12 +3898,12 @@ impl ObjectEvaluator {
                         env: Arc::from([]),
                         ty_hint: self
                             .lookup_slot_contract(key)
-                            .and_then(clone_small_closed_ty),
+                            .and_then(project_small_closed_ty_hint),
                     });
                 }
                 let th = self
                     .lookup_slot_contract(key)
-                    .and_then(clone_small_closed_ty);
+                    .and_then(project_small_closed_ty_hint);
                 Ok(
                     EnvSlot::with_mult(mult, self.eval_inner(term, env, depth + 1, task_live)?)
                         .with_ty_hint(th),
@@ -4799,6 +4131,11 @@ impl ObjectEvaluator {
         if let Term::Global(GlobalKey::Builtin(b)) = head
             && let Some((arity, erased_mask)) = builtin_spec(*b)
         {
+            if *b == BuiltinId::EqSubst && spine.len() == arity {
+                // Route saturated `EqSubst` through `eval_to_slot` so transported second-class
+                // callables, linear values, and type hints stay intact (`H3/BUG-E4`).
+                return self.eval_to_slot(spine[5], env, res_mult, depth + 1, task_live);
+            }
             if spine.len() == arity
                 && let Some(res) = self.try_eval_builtin(*b, &spine, env, depth, task_live)?
             {
@@ -5093,7 +4430,8 @@ impl ObjectEvaluator {
                                 } else {
                                     Usage::Many
                                 };
-                                let need_arg_hint = clone_small_closed_ty(param_ty).is_none()
+                                let need_arg_hint = project_small_closed_ty_hint(param_ty)
+                                    .is_none()
                                     && !is_ground_non_dep_ty(param_ty)
                                     && is_small_term(param_ty);
                                 let uneval_hint = if need_arg_hint
@@ -5105,7 +4443,7 @@ impl ObjectEvaluator {
                                 };
                                 let s = self
                                     .force_pending_arg(arg, eff_mult, depth + 1, task_live)?
-                                    .with_ty_hint(clone_small_closed_ty(param_ty));
+                                    .with_ty_hint(project_small_closed_ty_hint(param_ty));
                                 if let Some((ut, ue)) = uneval_hint
                                     && matches!(s, EnvSlot::Val { ty_hint: None, .. })
                                 {
@@ -5136,7 +4474,7 @@ impl ObjectEvaluator {
                             } else {
                                 Usage::Many
                             };
-                            let need_arg_hint = clone_small_closed_ty(arg_ty).is_none()
+                            let need_arg_hint = project_small_closed_ty_hint(arg_ty).is_none()
                                 && !is_ground_non_dep_ty(arg_ty)
                                 && is_small_term(arg_ty);
                             let uneval_hint = if need_arg_hint
@@ -5148,7 +4486,7 @@ impl ObjectEvaluator {
                             };
                             let slot = self
                                 .force_pending_arg(arg, eff_mult, depth + 1, task_live)?
-                                .with_ty_hint(clone_small_closed_ty(arg_ty));
+                                .with_ty_hint(project_small_closed_ty_hint(arg_ty));
                             let slot = if let Some((ut, ue)) = uneval_hint
                                 && matches!(slot, EnvSlot::Val { ty_hint: None, .. })
                             {
@@ -5356,16 +4694,19 @@ impl ObjectEvaluator {
                             }
                         }
                         Term::Global(key) => {
-                            if let GlobalKey::Builtin(b) = key
-                                && builtin_spec(*b).is_some()
-                            {
-                                return self.eval_builtin_pending_to_slot(
-                                    *b,
-                                    args,
-                                    res_mult,
-                                    depth + 1,
-                                    task_live,
-                                );
+                            if let GlobalKey::Builtin(b) = key {
+                                if is_erased_proof_builtin(*b) {
+                                    return Ok(EnvSlot::val(Value::Erased));
+                                }
+                                if builtin_spec(*b).is_some() {
+                                    return self.eval_builtin_pending_to_slot(
+                                        *b,
+                                        args,
+                                        res_mult,
+                                        depth + 1,
+                                        task_live,
+                                    );
+                                }
                             }
                             let erased = self.is_erased_proof_term(cur_ref, &cur_env, 8);
                             self.check_step_budget()?;
@@ -5894,14 +5235,46 @@ impl ObjectEvaluator {
                 }
                 let slot =
                     self.force_pending_arg(it.next().unwrap(), res_mult, depth, task_live)?;
-                if !args.is_empty() {
-                    return Err(EvalError::TypeError(
-                        "builtin `EqSubst` returned non-callable value with extra args".into(),
-                    ));
+                if args.is_empty() {
+                    return Ok(slot);
                 }
-                return Ok(slot);
+                return match slot {
+                    EnvSlot::SecondClass {
+                        term: sc_t,
+                        env: sc_e,
+                        ..
+                    } => self.apply_callable_to_slot(
+                        CallableRoot::Shared(sc_t),
+                        self.clone_env_metered(&sc_e)?,
+                        args,
+                        res_mult,
+                        depth + 1,
+                        task_live,
+                    ),
+                    EnvSlot::PartialBuiltin {
+                        builtin: inner_b,
+                        args: mut prev,
+                    } => {
+                        prev.extend(args);
+                        self.eval_builtin_pending_to_slot(
+                            inner_b,
+                            prev.into(),
+                            res_mult,
+                            depth + 1,
+                            task_live,
+                        )
+                    }
+                    EnvSlot::Val {
+                        val: Value::Erased,
+                        prop_family,
+                        ..
+                    } => Ok(EnvSlot::erased_full(prop_family, prop_family)),
+                    EnvSlot::Val { .. } => Err(EvalError::TypeError(
+                        "builtin `EqSubst` returned non-callable value with extra args".into(),
+                    )),
+                };
             }
-            b if b.is_proof_builtin() => Value::Unit,
+            b if is_erased_proof_builtin(b) => return Ok(EnvSlot::val(Value::Erased)),
             _ => return Err(EvalError::UnknownSlot(format!("{builtin:?}"))),
         };
         if !args.is_empty() {
@@ -6386,11 +5759,7 @@ impl ObjectEvaluator {
                 depth + 1,
                 task_live,
             )?)),
-            b if b.is_proof_builtin()
-                && builtin_spec(b).is_some_and(|(arity, _)| spine.len() == arity) =>
-            {
-                Ok(Some(Value::Unit))
-            }
+            b if is_erased_proof_builtin(b) => Ok(Some(Value::Erased)),
             _ => Ok(None),
         }
     }
@@ -6722,6 +6091,10 @@ impl ObjectEvaluator {
                             match head {
                                 Term::Global(key) => {
                                     if let GlobalKey::Builtin(b) = key
+                                        && is_erased_proof_builtin(*b)
+                                    {
+                                        erased_args.fill(true);
+                                    } else if let GlobalKey::Builtin(b) = key
                                         && let Some((_, mask)) = builtin_spec(*b)
                                     {
                                         for (i, slot) in erased_args.iter_mut().enumerate() {
@@ -7658,7 +7031,7 @@ impl ObjectEvaluator {
                 let me = Arc::clone(self);
                 handles.push(s.spawn(move || {
                     let mut wl = 0usize;
-                    let mut local = Vec::with_capacity(end - start);
+                    let mut local = Vec::with_capacity((end - start).min(4096));
                     let mut acc = offset;
                     for i in start..end {
                         local.push(acc.clone());
@@ -7680,7 +7053,7 @@ impl ObjectEvaluator {
                 .collect()
         });
 
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.min(4096));
         let mut first_err2 = None;
         for (res, wl) in parts {
             *task_live = task_live.saturating_add(wl);
@@ -8024,152 +7397,192 @@ fn value_contains_dir_with_work(val: &Value) -> (bool, usize) {
 }
 
 /// Evaluate a pure `PrimOp` directly on runtime `Value`s (fast path matching `PrimOp::eval_const`).
+/// Exhaustive on `PrimOp` (`H1`) so adding a new primitive fails to compile until implemented here.
 pub fn eval_prim_value(op: PrimOp, args: &[Value]) -> Result<Value, EvalError> {
-    // Support both 2-arg erased calls and 3-arg full-arity kernel calls for `IntExact` (AUD-070).
-    if let PrimOp::IntExact(ok, aop) = op
-        && let [Value::Int(k1, a), Value::Int(k2, b), _] = args
-        && *k1 == ok
-        && *k2 == ok
-    {
-        let (na, nb) = (ok.normalize(*a), ok.normalize(*b));
-        return match eval_arith_checked(ok, aop, na, nb) {
-            Some(r) => Ok(Value::Int(ok, r)),
-            None => Err(EvalError::PrimOpError(format!(
-                "exact arithmetic precondition violated for {ok}.{}",
-                aop.name()
-            ))),
-        };
-    }
-    if let [Value::Int(k1, a), Value::Int(k2, b)] = args
-        && k1 == k2
-    {
-        let k = *k1;
-        let (na, nb) = (k.normalize(*a), k.normalize(*b));
-        let sh = (*b as u32) & (k.bits() - 1);
-        return match op {
-            PrimOp::IntAddWrap(ok) if ok == k => {
-                Ok(Value::Int(k, k.normalize(na.wrapping_add(nb))))
-            }
-            PrimOp::IntSubWrap(ok) if ok == k => {
-                Ok(Value::Int(k, k.normalize(na.wrapping_sub(nb))))
-            }
-            PrimOp::IntMulWrap(ok) if ok == k => {
-                Ok(Value::Int(k, k.normalize(na.wrapping_mul(nb))))
-            }
-            PrimOp::IntArithOk(ok, aop) if ok == k => {
-                Ok(Value::Bool(eval_arith_checked(k, aop, na, nb).is_some()))
-            }
-            PrimOp::IntExact(ok, aop) if ok == k => match eval_arith_checked(k, aop, na, nb) {
-                Some(r) => Ok(Value::Int(k, r)),
+    let bad_args = || EvalError::TypeError(format!("PrimOp {op:?} unexpected args"));
+    match op {
+        PrimOp::IntExact(ok, aop) => {
+            let (a, b) = match args {
+                [Value::Int(k1, a), Value::Int(k2, b)]
+                | [Value::Int(k1, a), Value::Int(k2, b), _]
+                    if *k1 == ok && *k2 == ok =>
+                {
+                    (*a, *b)
+                }
+                _ => return Err(bad_args()),
+            };
+            let (na, nb) = (ok.normalize(a), ok.normalize(b));
+            match eval_arith_checked(ok, aop, na, nb) {
+                Some(r) => Ok(Value::Int(ok, r)),
                 None => Err(EvalError::PrimOpError(format!(
-                    "exact arithmetic precondition violated for {k}.{}",
+                    "exact arithmetic precondition violated for {ok}.{}",
                     aop.name()
                 ))),
-            },
-            PrimOp::IntOpt(ok, aop) if ok == k => {
-                let (flag, val) = match eval_arith_checked(k, aop, na, nb) {
-                    Some(r) => (true, r),
-                    None => (false, 0),
-                };
-                Ok(Value::pair(Value::Bool(flag), Value::Int(k, val)))
             }
-            PrimOp::IntAddCarry(ok) if ok == k => {
-                let (c, r) = eval_add_carry(k, na, nb);
-                Ok(Value::pair(Value::Bool(c), Value::Int(k, r)))
-            }
-            PrimOp::IntSubBorrow(ok) if ok == k => {
-                let (b_flag, r) = eval_sub_borrow(k, na, nb);
-                Ok(Value::pair(Value::Bool(b_flag), Value::Int(k, r)))
-            }
-            PrimOp::IntMulWide(ok) if ok == k => {
-                let (hi, lo) = eval_mul_wide(k, na, nb);
-                Ok(Value::pair(
-                    Value::Int(k, hi),
-                    Value::Int(k.unsigned_kind(), lo),
-                ))
-            }
-            PrimOp::IntAnd(ok) if ok == k => Ok(Value::Int(k, na & nb)),
-            PrimOp::IntOr(ok) if ok == k => Ok(Value::Int(k, na | nb)),
-            PrimOp::IntXor(ok) if ok == k => Ok(Value::Int(k, na ^ nb)),
-            PrimOp::IntShl(ok) if ok == k => Ok(Value::Int(k, k.normalize(na.wrapping_shl(sh)))),
-            PrimOp::IntShr(ok) if ok == k => {
-                let r = if k.is_signed() {
-                    (k.as_i64(na) >> sh) as u64
-                } else {
-                    na >> sh
-                };
-                Ok(Value::Int(k, k.normalize(r)))
-            }
-            PrimOp::IntEq(ok) if ok == k => Ok(Value::Bool(na == nb)),
-            PrimOp::IntNe(ok) if ok == k => Ok(Value::Bool(na != nb)),
-            PrimOp::IntLt(ok) if ok == k => Ok(Value::Bool(if k.is_signed() {
-                k.as_i64(na) < k.as_i64(nb)
-            } else {
-                na < nb
-            })),
-            PrimOp::IntLe(ok) if ok == k => Ok(Value::Bool(if k.is_signed() {
-                k.as_i64(na) <= k.as_i64(nb)
-            } else {
-                na <= nb
-            })),
-            _ => Err(EvalError::TypeError(format!(
-                "PrimOp {op:?} int kind mismatch"
-            ))),
-        };
-    }
-    match (op, args) {
-        (PrimOp::IntCast { from, to }, [Value::Int(k1, a)]) if *k1 == from => {
-            let v = if from.is_signed() {
-                from.as_i64(*a) as u64
-            } else {
-                from.normalize(*a)
+        }
+        PrimOp::IntAddWrap(ok)
+        | PrimOp::IntSubWrap(ok)
+        | PrimOp::IntMulWrap(ok)
+        | PrimOp::IntArithOk(ok, _)
+        | PrimOp::IntOpt(ok, _)
+        | PrimOp::IntAddCarry(ok)
+        | PrimOp::IntSubBorrow(ok)
+        | PrimOp::IntMulWide(ok)
+        | PrimOp::IntAnd(ok)
+        | PrimOp::IntOr(ok)
+        | PrimOp::IntXor(ok)
+        | PrimOp::IntShl(ok)
+        | PrimOp::IntShr(ok)
+        | PrimOp::IntEq(ok)
+        | PrimOp::IntNe(ok)
+        | PrimOp::IntLt(ok)
+        | PrimOp::IntLe(ok) => {
+            let [Value::Int(k1, a), Value::Int(k2, b)] = args else {
+                return Err(bad_args());
             };
-            Ok(Value::Int(to, to.normalize(v)))
+            if *k1 != ok || *k2 != ok {
+                return Err(EvalError::TypeError(format!(
+                    "PrimOp {op:?} int kind mismatch"
+                )));
+            }
+            let (na, nb) = (ok.normalize(*a), ok.normalize(*b));
+            let sh = (*b as u32) & (ok.bits() - 1);
+            match op {
+                PrimOp::IntAddWrap(_) => Ok(Value::Int(ok, ok.normalize(na.wrapping_add(nb)))),
+                PrimOp::IntSubWrap(_) => Ok(Value::Int(ok, ok.normalize(na.wrapping_sub(nb)))),
+                PrimOp::IntMulWrap(_) => Ok(Value::Int(ok, ok.normalize(na.wrapping_mul(nb)))),
+                PrimOp::IntArithOk(_, aop) => {
+                    Ok(Value::Bool(eval_arith_checked(ok, aop, na, nb).is_some()))
+                }
+                PrimOp::IntOpt(_, aop) => {
+                    let (flag, val) = match eval_arith_checked(ok, aop, na, nb) {
+                        Some(r) => (true, r),
+                        None => (false, 0),
+                    };
+                    Ok(Value::pair(Value::Bool(flag), Value::Int(ok, val)))
+                }
+                PrimOp::IntAddCarry(_) => {
+                    let (c, r) = eval_add_carry(ok, na, nb);
+                    Ok(Value::pair(Value::Bool(c), Value::Int(ok, r)))
+                }
+                PrimOp::IntSubBorrow(_) => {
+                    let (b_flag, r) = eval_sub_borrow(ok, na, nb);
+                    Ok(Value::pair(Value::Bool(b_flag), Value::Int(ok, r)))
+                }
+                PrimOp::IntMulWide(_) => {
+                    let (hi, lo) = eval_mul_wide(ok, na, nb);
+                    Ok(Value::pair(
+                        Value::Int(ok, hi),
+                        Value::Int(ok.unsigned_kind(), lo),
+                    ))
+                }
+                PrimOp::IntAnd(_) => Ok(Value::Int(ok, na & nb)),
+                PrimOp::IntOr(_) => Ok(Value::Int(ok, na | nb)),
+                PrimOp::IntXor(_) => Ok(Value::Int(ok, na ^ nb)),
+                PrimOp::IntShl(_) => Ok(Value::Int(ok, ok.normalize(na.wrapping_shl(sh)))),
+                PrimOp::IntShr(_) => {
+                    let r = if ok.is_signed() {
+                        (ok.as_i64(na) >> sh) as u64
+                    } else {
+                        na >> sh
+                    };
+                    Ok(Value::Int(ok, ok.normalize(r)))
+                }
+                PrimOp::IntEq(_) => Ok(Value::Bool(na == nb)),
+                PrimOp::IntNe(_) => Ok(Value::Bool(na != nb)),
+                PrimOp::IntLt(_) => Ok(Value::Bool(if ok.is_signed() {
+                    ok.as_i64(na) < ok.as_i64(nb)
+                } else {
+                    na < nb
+                })),
+                PrimOp::IntLe(_) => Ok(Value::Bool(if ok.is_signed() {
+                    ok.as_i64(na) <= ok.as_i64(nb)
+                } else {
+                    na <= nb
+                })),
+                _ => unreachable!(),
+            }
         }
-        (PrimOp::BoolNot, [Value::Bool(b)]) => Ok(Value::Bool(!b)),
-        (PrimOp::BoolAnd, [Value::Bool(a), Value::Bool(b)]) => Ok(Value::Bool(*a && *b)),
-        (PrimOp::BoolOr, [Value::Bool(a), Value::Bool(b)]) => Ok(Value::Bool(*a || *b)),
-        (PrimOp::StrConcat, [Value::Str(a), Value::Str(b)]) => Ok(Value::str(format!("{a}{b}"))),
-        (PrimOp::StrFromU64, [Value::Int(IntKind::U64, n)]) => Ok(Value::str(n.to_string())),
-        (PrimOp::BytesLen, [Value::Bytes(b)]) => Ok(Value::Int(IntKind::U64, b.len() as u64)),
-        (PrimOp::BytesConcat, [Value::Bytes(a), Value::Bytes(b)]) => {
-            let mut out = Vec::with_capacity(a.len() + b.len());
-            out.extend_from_slice(a);
-            out.extend_from_slice(b);
-            Ok(Value::bytes(out))
-        }
-        (PrimOp::BytesPushLe(k), [Value::Bytes(b), Value::Int(k1, v)]) if *k1 == k => {
-            let mut out = Vec::with_capacity(b.len() + k.byte_len());
-            out.extend_from_slice(b);
-            out.extend_from_slice(&k.normalize(*v).to_le_bytes()[..k.byte_len()]);
-            Ok(Value::bytes(out))
-        }
-        (
-            PrimOp::BytesSlice,
+        PrimOp::IntCast { from, to } => match args {
+            [Value::Int(k1, a)] if *k1 == from => {
+                let v = if from.is_signed() {
+                    from.as_i64(*a) as u64
+                } else {
+                    from.normalize(*a)
+                };
+                Ok(Value::Int(to, to.normalize(v)))
+            }
+            _ => Err(bad_args()),
+        },
+        PrimOp::BoolNot => match args {
+            [Value::Bool(b)] => Ok(Value::Bool(!b)),
+            _ => Err(bad_args()),
+        },
+        PrimOp::BoolAnd => match args {
+            [Value::Bool(a), Value::Bool(b)] => Ok(Value::Bool(*a && *b)),
+            _ => Err(bad_args()),
+        },
+        PrimOp::BoolOr => match args {
+            [Value::Bool(a), Value::Bool(b)] => Ok(Value::Bool(*a || *b)),
+            _ => Err(bad_args()),
+        },
+        PrimOp::StrConcat => match args {
+            [Value::Str(a), Value::Str(b)] => Ok(Value::str(format!("{a}{b}"))),
+            _ => Err(bad_args()),
+        },
+        PrimOp::StrFromU64 => match args {
+            [Value::Int(IntKind::U64, n)] => Ok(Value::str(n.to_string())),
+            _ => Err(bad_args()),
+        },
+        PrimOp::BytesLen => match args {
+            [Value::Bytes(b)] => Ok(Value::Int(IntKind::U64, b.len() as u64)),
+            _ => Err(bad_args()),
+        },
+        PrimOp::BytesConcat => match args {
+            [Value::Bytes(a), Value::Bytes(b)] => {
+                let mut out = Vec::with_capacity(a.len() + b.len());
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                Ok(Value::bytes(out))
+            }
+            _ => Err(bad_args()),
+        },
+        PrimOp::BytesPushLe(k) => match args {
+            [Value::Bytes(b), Value::Int(k1, v)] if *k1 == k => {
+                let mut out = Vec::with_capacity(b.len() + k.byte_len());
+                out.extend_from_slice(b);
+                out.extend_from_slice(&k.normalize(*v).to_le_bytes()[..k.byte_len()]);
+                Ok(Value::bytes(out))
+            }
+            _ => Err(bad_args()),
+        },
+        PrimOp::BytesSlice => match args {
             [
                 Value::Bytes(b),
                 Value::Int(IntKind::U64, off),
                 Value::Int(IntKind::U64, len),
-            ],
-        ) => {
-            let s = usize::try_from(*off).unwrap_or(usize::MAX).min(b.len());
-            let l = usize::try_from(*len).unwrap_or(usize::MAX);
-            let e = s.saturating_add(l).min(b.len());
-            Ok(Value::bytes(b[s..e].to_vec()))
-        }
-        (PrimOp::BytesGet, [Value::Bytes(b), Value::Int(IntKind::U64, i)]) => {
-            let (ok, val) = usize::try_from(*i)
-                .ok()
-                .and_then(|idx| b.get(idx))
-                .map_or((false, 0), |&v| (true, v as u64));
-            Ok(Value::pair(Value::Bool(ok), Value::Int(IntKind::U8, val)))
-        }
-        (PrimOp::BytesEq, [Value::Bytes(a), Value::Bytes(b)]) => {
-            Ok(Value::Bool(Arc::ptr_eq(a, b) || a == b))
-        }
-        _ => Err(EvalError::TypeError(format!(
-            "PrimOp {op:?} unexpected args"
-        ))),
+            ] => {
+                let s = usize::try_from(*off).unwrap_or(usize::MAX).min(b.len());
+                let l = usize::try_from(*len).unwrap_or(usize::MAX);
+                let e = s.saturating_add(l).min(b.len());
+                Ok(Value::bytes(b[s..e].to_vec()))
+            }
+            _ => Err(bad_args()),
+        },
+        PrimOp::BytesGet => match args {
+            [Value::Bytes(b), Value::Int(IntKind::U64, i)] => {
+                let (ok, val) = usize::try_from(*i)
+                    .ok()
+                    .and_then(|idx| b.get(idx))
+                    .map_or((false, 0), |&v| (true, v as u64));
+                Ok(Value::pair(Value::Bool(ok), Value::Int(IntKind::U8, val)))
+            }
+            _ => Err(bad_args()),
+        },
+        PrimOp::BytesEq => match args {
+            [Value::Bytes(a), Value::Bytes(b)] => Ok(Value::Bool(Arc::ptr_eq(a, b) || a == b)),
+            _ => Err(bad_args()),
+        },
     }
 }
 

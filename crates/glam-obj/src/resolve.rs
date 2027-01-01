@@ -4486,13 +4486,15 @@ enum BranchAction {
 
 #[inline]
 fn branches_conflict(a: BranchAction, b: BranchAction) -> bool {
+    use BranchAction as B;
     match (a, b) {
-        (BranchAction::Abstract, BranchAction::Removed)
-        | (BranchAction::Removed, BranchAction::Abstract) => true,
-        (BranchAction::Abstract, _) | (_, BranchAction::Abstract) => false,
-        (BranchAction::Cooperative, BranchAction::Cooperative)
-        | (BranchAction::Removed, BranchAction::Removed) => false,
-        _ => true,
+        (B::Abstract, B::Removed) | (B::Removed, B::Abstract) => true,
+        (B::Abstract, B::Abstract | B::Cooperative | B::Exclusive)
+        | (B::Cooperative | B::Exclusive, B::Abstract) => false,
+        (B::Cooperative, B::Cooperative) | (B::Removed, B::Removed) => false,
+        (B::Cooperative, B::Exclusive | B::Removed)
+        | (B::Exclusive, B::Cooperative | B::Exclusive | B::Removed)
+        | (B::Removed, B::Cooperative | B::Exclusive) => true,
     }
 }
 
@@ -7825,20 +7827,25 @@ fn compute_layer_and_impl_hashes(
     data_schemas: &BTreeMap<SlotPath, ResolvedDataInfo>,
     struct_schemas: &BTreeMap<SlotPath, ResolvedStructInfo>,
 ) -> Result<(LayerMap, BTreeMap<SlotPath, ImplHash>), ObjError> {
-    let mode_env = build_mode_env(
-        data_schemas,
-        struct_schemas,
-        abstracts.iter(),
-        terms.iter().map(|(p, pt)| {
-            let alias_body =
-                if crate::infer::is_type_alias_contract(&pt.contract) && !pt.layers.is_empty() {
+    // Only build the kernel `mode_env` when at least one slot has `layers.len() > 1` (`H2-3.1`),
+    // because `SlotLayer.prior_mult` is only used when elaborating multi-layer `prior` telescopes!
+    let mode_env = terms.values().any(|pt| pt.layers.len() > 1).then(|| {
+        build_mode_env(
+            data_schemas,
+            struct_schemas,
+            abstracts.iter(),
+            terms.iter().map(|(p, pt)| {
+                let alias_body = if crate::infer::is_type_alias_contract(&pt.contract)
+                    && !pt.layers.is_empty()
+                {
                     Some(crate::infer::elaborate_pending_layers(p, &pt.layers))
                 } else {
                     None
                 };
-            (p, &pt.contract, alias_body)
-        }),
-    );
+                (p, &pt.contract, alias_body)
+            }),
+        )
+    });
     enum HashFrame<'a> {
         Enter(&'a SlotPath),
         Exit(&'a SlotPath),
@@ -8016,14 +8023,15 @@ fn compute_layer_and_impl_hashes(
                                 ImplHash::from_digest(ch.finish())
                             }
                         };
-                        let prior_mult =
-                            if glam_kernel::type_resource_mode(&mode_env, &layer.contract)
+                        let prior_mult = if let Some(ref env) = mode_env
+                            && slot.layers.len() > 1
+                            && glam_kernel::type_resource_mode(env, &layer.contract)
                                 .is_substructural()
-                            {
-                                Usage::One
-                            } else {
-                                Usage::Many
-                            };
+                        {
+                            Usage::One
+                        } else {
+                            Usage::Many
+                        };
                         built_layers.push(SlotLayer {
                             source_spec: layer.source_spec.clone(),
                             contract: layer.contract.clone(),

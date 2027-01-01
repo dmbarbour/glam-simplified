@@ -2,7 +2,7 @@
 
 use glam_hash::{CanonicalHasher, TermHash};
 
-use crate::prim::{ArithOp, IntKind, PrimOp};
+use crate::prim::{IntKind, PrimOp, WrapArithOp};
 use crate::usage::{ResourceMode, Sort, Usage};
 
 /// Pattern-match arm for inductive `data` elimination (`Match`).
@@ -48,78 +48,82 @@ pub enum BuiltinId {
     IntAddZero(IntKind),
     IntSubEqAddNeg(IntKind),
     IntAddNegCancel(IntKind),
-    IntExactEqWrap(IntKind, ArithOp),
+    IntExactEqWrap(IntKind, WrapArithOp),
 }
 
-impl BuiltinId {
-    const FIXED: [Self; 22] = [
-        Self::Dir,
-        Self::Blob,
-        Self::Cursor,
-        Self::Obligation,
-        Self::DirEmpty,
-        Self::DirInsertBlob,
-        Self::DirInsertDir,
-        Self::DirInsertLazyBlob,
-        Self::DirTabulateLazy,
-        Self::ArrayTabulate,
-        Self::ArrayMap,
-        Self::ArrayGet,
-        Self::ArraySet,
-        Self::ArrayReduce,
-        Self::ArrayScan,
-        Self::ArrayU32ToBytesLe,
-        Self::ForRange,
-        Self::ForRangeLin,
-        Self::IterateUntil,
-        Self::ParPair,
-        Self::EqSubst,
-        Self::EqSubstProp,
-    ];
+const BI_K: u16 = IntKind::ALL.len() as u16;
+const BI_W: u16 = WrapArithOp::ALL.len() as u16;
+const BI_COMM_BASE: u16 = 32;
+const BI_ASSOC_BASE: u16 = BI_COMM_BASE + BI_K;
+const BI_ZERO_BASE: u16 = BI_ASSOC_BASE + BI_K;
+const BI_SUB_NEG_BASE: u16 = BI_ZERO_BASE + BI_K;
+const BI_NEG_CANCEL_BASE: u16 = BI_SUB_NEG_BASE + BI_K;
+const BI_EXACT_BASE: u16 = BI_NEG_CANCEL_BASE + BI_K;
+const BI_EXACT_END: u16 = BI_EXACT_BASE + BI_K * BI_W;
 
-    pub fn tag(self) -> u16 {
-        match self {
-            Self::IntAddComm(k) => 32 + k.tag() as u16,
-            Self::IntAddAssoc(k) => 40 + k.tag() as u16,
-            Self::IntAddZero(k) => 48 + k.tag() as u16,
-            Self::IntSubEqAddNeg(k) => 56 + k.tag() as u16,
-            Self::IntAddNegCancel(k) => 64 + k.tag() as u16,
-            Self::IntExactEqWrap(k, op) => 72 + (k.tag() as u16) * 3 + (op.tag() as u16),
-            other => Self::FIXED.iter().position(|&x| x == other).unwrap() as u16,
-        }
-    }
-
-    pub fn from_tag(tag: u16) -> Option<Self> {
-        if let Some(&b) = Self::FIXED.get(tag as usize) {
-            return Some(b);
-        }
-        Some(match tag {
-            32..=39 => Self::IntAddComm(IntKind::from_tag((tag - 32) as u8)?),
-            40..=47 => Self::IntAddAssoc(IntKind::from_tag((tag - 40) as u8)?),
-            48..=55 => Self::IntAddZero(IntKind::from_tag((tag - 48) as u8)?),
-            56..=63 => Self::IntSubEqAddNeg(IntKind::from_tag((tag - 56) as u8)?),
-            64..=71 => Self::IntAddNegCancel(IntKind::from_tag((tag - 64) as u8)?),
-            72..=95 => {
-                let d = (tag - 72) as u8;
-                Self::IntExactEqWrap(IntKind::from_tag(d / 3)?, ArithOp::from_tag(d % 3)?)
+macro_rules! define_fixed_builtins {
+    (runtime { $($rv:ident = $rid:literal),+ $(,)? } proof { $($pv:ident = $pid:literal),+ $(,)? }) => {
+        impl BuiltinId {
+            pub const fn tag(self) -> u16 {
+                match self {
+                    $(Self::$rv => $rid,)+
+                    $(Self::$pv => $pid,)+
+                    Self::IntAddComm(k) => BI_COMM_BASE + k.tag() as u16,
+                    Self::IntAddAssoc(k) => BI_ASSOC_BASE + k.tag() as u16,
+                    Self::IntAddZero(k) => BI_ZERO_BASE + k.tag() as u16,
+                    Self::IntSubEqAddNeg(k) => BI_SUB_NEG_BASE + k.tag() as u16,
+                    Self::IntAddNegCancel(k) => BI_NEG_CANCEL_BASE + k.tag() as u16,
+                    Self::IntExactEqWrap(k, op) => BI_EXACT_BASE + (k.tag() as u16) * BI_W + (op.tag() as u16),
+                }
             }
-            _ => return None,
-        })
-    }
+            pub const fn from_tag(tag: u16) -> Option<Self> {
+                Some(match tag {
+                    $($rid => Self::$rv,)+
+                    $($pid => Self::$pv,)+
+                    t if t >= BI_COMM_BASE && t < BI_ASSOC_BASE => Self::IntAddComm(match IntKind::from_tag((t - BI_COMM_BASE) as u8) { Some(k) => k, None => return None }),
+                    t if t >= BI_ASSOC_BASE && t < BI_ZERO_BASE => Self::IntAddAssoc(match IntKind::from_tag((t - BI_ASSOC_BASE) as u8) { Some(k) => k, None => return None }),
+                    t if t >= BI_ZERO_BASE && t < BI_SUB_NEG_BASE => Self::IntAddZero(match IntKind::from_tag((t - BI_ZERO_BASE) as u8) { Some(k) => k, None => return None }),
+                    t if t >= BI_SUB_NEG_BASE && t < BI_NEG_CANCEL_BASE => Self::IntSubEqAddNeg(match IntKind::from_tag((t - BI_SUB_NEG_BASE) as u8) { Some(k) => k, None => return None }),
+                    t if t >= BI_NEG_CANCEL_BASE && t < BI_EXACT_BASE => Self::IntAddNegCancel(match IntKind::from_tag((t - BI_NEG_CANCEL_BASE) as u8) { Some(k) => k, None => return None }),
+                    t if t >= BI_EXACT_BASE && t < BI_EXACT_END => {
+                        let d = t - BI_EXACT_BASE;
+                        match (IntKind::from_tag((d / BI_W) as u8), WrapArithOp::from_tag((d % BI_W) as u8)) {
+                            (Some(k), Some(op)) => Self::IntExactEqWrap(k, op),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                })
+            }
+            pub const fn is_proof_builtin(self) -> bool {
+                match self {
+                    $(Self::$rv => false,)+
+                    $(Self::$pv => true,)+
+                    Self::IntAddComm(_) | Self::IntAddAssoc(_) | Self::IntAddZero(_)
+                    | Self::IntSubEqAddNeg(_) | Self::IntAddNegCancel(_)
+                    | Self::IntExactEqWrap(_, _) => true,
+                }
+            }
+            pub fn all_proof_builtins() -> Vec<Self> {
+                let mut out = vec![$(Self::$pv),+];
+                for k in IntKind::ALL {
+                    out.extend([Self::IntAddComm(k), Self::IntAddAssoc(k), Self::IntAddZero(k), Self::IntSubEqAddNeg(k), Self::IntAddNegCancel(k)]);
+                    for op in WrapArithOp::ALL { out.push(Self::IntExactEqWrap(k, op)); }
+                }
+                out
+            }
+        }
+    };
+}
 
-    pub const fn is_proof_builtin(self) -> bool {
-        matches!(
-            self,
-            Self::EqSubst
-                | Self::EqSubstProp
-                | Self::IntAddComm(_)
-                | Self::IntAddAssoc(_)
-                | Self::IntAddZero(_)
-                | Self::IntSubEqAddNeg(_)
-                | Self::IntAddNegCancel(_)
-                | Self::IntExactEqWrap(_, _)
-        )
+define_fixed_builtins! {
+    runtime {
+        Dir = 0, Blob = 1, Cursor = 2, Obligation = 3, DirEmpty = 4, DirInsertBlob = 5,
+        DirInsertDir = 6, DirInsertLazyBlob = 7, DirTabulateLazy = 8, ArrayTabulate = 9,
+        ArrayMap = 10, ArrayGet = 11, ArraySet = 12, ArrayReduce = 13, ArrayScan = 14,
+        ArrayU32ToBytesLe = 15, ForRange = 16, ForRangeLin = 17, IterateUntil = 18, ParPair = 19,
     }
+    proof { EqSubst = 20, EqSubstProp = 21 }
 }
 
 /// Typed external global key inside core `Term`s and `Env`.
@@ -276,6 +280,53 @@ pub enum Term {
     },
 }
 
+macro_rules! leaf_term_pat {
+    () => {
+        Term::Sort(_)
+            | Term::Var(_)
+            | Term::Global(_)
+            | Term::UnitTy
+            | Term::UnitVal
+            | Term::BoolTy
+            | Term::BoolVal(_)
+            | Term::IntTy(_)
+            | Term::IntVal(_, _)
+            | Term::StrTy
+            | Term::StrVal(_)
+            | Term::BytesTy
+            | Term::BytesVal(_)
+    };
+}
+
+macro_rules! compound_term_pat {
+    () => {
+        Term::Pi { .. }
+            | Term::Lam { .. }
+            | Term::App { .. }
+            | Term::Let { .. }
+            | Term::Sigma { .. }
+            | Term::Pair { .. }
+            | Term::LetPair { .. }
+            | Term::If { .. }
+            | Term::PrimOp { .. }
+            | Term::ArrayTy { .. }
+            | Term::LazyTy(_)
+            | Term::LazyVal(_)
+            | Term::Force(_)
+            | Term::IsFlat(_)
+            | Term::FlatProof(_)
+            | Term::DataTy { .. }
+            | Term::Ctor { .. }
+            | Term::Match { .. }
+            | Term::Rec { .. }
+            | Term::Eq { .. }
+            | Term::Refl { .. }
+            | Term::BorrowTy(_)
+            | Term::Borrow { .. }
+            | Term::TryAlt { .. }
+    };
+}
+
 fn clone_leaf(t: &Term) -> Option<Term> {
     Some(match t {
         Term::Sort(s) => Term::Sort(*s),
@@ -291,7 +342,7 @@ fn clone_leaf(t: &Term) -> Option<Term> {
         Term::StrVal(s) => Term::StrVal(s.clone()),
         Term::BytesTy => Term::BytesTy,
         Term::BytesVal(b) => Term::BytesVal(b.clone()),
-        _ => return None,
+        compound_term_pat!() => return None,
     })
 }
 
@@ -383,45 +434,42 @@ impl core::fmt::Debug for Term {
                         StrVal(s) => write!(f, "StrVal({s:?})")?,
                         BytesTy => f.write_str("BytesTy")?,
                         BytesVal(b) => write!(f, "BytesVal({}B)", b.len())?,
-                        other => {
-                            match other {
-                                Pi { mult: m, .. } => write!(f, "Pi({m:?}, ")?,
-                                Lam { mult: m, .. } => write!(f, "Lam({m:?}, ")?,
-                                App { .. } => f.write_str("App(")?,
-                                Let { mult: m, .. } => write!(f, "Let({m:?}, ")?,
-                                Sigma { fst_mult: m, .. } => write!(f, "Sigma({m:?}, ")?,
-                                Pair { fst_mult: m, .. } => write!(f, "Pair({m:?}, ")?,
-                                LetPair { .. } => f.write_str("LetPair(")?,
-                                If { .. } => f.write_str("If(")?,
-                                PrimOp { op, .. } => write!(f, "PrimOp({op:?}, ")?,
-                                ArrayTy { .. } => f.write_str("ArrayTy(")?,
-                                LazyTy(_) => f.write_str("LazyTy(")?,
-                                LazyVal(_) => f.write_str("LazyVal(")?,
-                                Force(_) => f.write_str("Force(")?,
-                                IsFlat(_) => f.write_str("IsFlat(")?,
-                                FlatProof(_) => f.write_str("FlatProof(")?,
-                                DataTy { name, .. } => write!(f, "DataTy({name:?}, ")?,
-                                Ctor {
-                                    data_name,
-                                    ctor_idx,
-                                    ..
-                                } => write!(f, "Ctor({data_name:?}#{ctor_idx}, ")?,
-                                Match { .. } => f.write_str("Match(")?,
-                                Rec { mult: m, .. } => write!(f, "Rec({m:?}, ")?,
-                                Eq { .. } => f.write_str("Eq(")?,
-                                Refl { .. } => f.write_str("Refl(")?,
-                                BorrowTy(_) => f.write_str("BorrowTy(")?,
-                                Borrow { .. } => f.write_str("Borrow(")?,
-                                TryAlt { .. } => f.write_str("TryAlt(")?,
-                                _ => unreachable!(),
-                            }
-                            stack.push(Dbg::Lit(")"));
-                            push_children(other, &mut ch);
-                            for (i, c) in ch.drain(..).enumerate().rev() {
-                                stack.push(Dbg::T(c));
-                                if i > 0 {
-                                    stack.push(Dbg::Lit(", "));
-                                }
+                        Pi { mult: m, .. } => write!(f, "Pi({m:?}, ")?,
+                        Lam { mult: m, .. } => write!(f, "Lam({m:?}, ")?,
+                        App { .. } => f.write_str("App(")?,
+                        Let { mult: m, .. } => write!(f, "Let({m:?}, ")?,
+                        Sigma { fst_mult: m, .. } => write!(f, "Sigma({m:?}, ")?,
+                        Pair { fst_mult: m, .. } => write!(f, "Pair({m:?}, ")?,
+                        LetPair { .. } => f.write_str("LetPair(")?,
+                        If { .. } => f.write_str("If(")?,
+                        PrimOp { op, .. } => write!(f, "PrimOp({op:?}, ")?,
+                        ArrayTy { .. } => f.write_str("ArrayTy(")?,
+                        LazyTy(_) => f.write_str("LazyTy(")?,
+                        LazyVal(_) => f.write_str("LazyVal(")?,
+                        Force(_) => f.write_str("Force(")?,
+                        IsFlat(_) => f.write_str("IsFlat(")?,
+                        FlatProof(_) => f.write_str("FlatProof(")?,
+                        DataTy { name, .. } => write!(f, "DataTy({name:?}, ")?,
+                        Ctor {
+                            data_name,
+                            ctor_idx,
+                            ..
+                        } => write!(f, "Ctor({data_name:?}#{ctor_idx}, ")?,
+                        Match { .. } => f.write_str("Match(")?,
+                        Rec { mult: m, .. } => write!(f, "Rec({m:?}, ")?,
+                        Eq { .. } => f.write_str("Eq(")?,
+                        Refl { .. } => f.write_str("Refl(")?,
+                        BorrowTy(_) => f.write_str("BorrowTy(")?,
+                        Borrow { .. } => f.write_str("Borrow(")?,
+                        TryAlt { .. } => f.write_str("TryAlt(")?,
+                    }
+                    if !t.is_leaf() {
+                        stack.push(Dbg::Lit(")"));
+                        push_children(t, &mut ch);
+                        for (i, c) in ch.drain(..).enumerate().rev() {
+                            stack.push(Dbg::T(c));
+                            if i > 0 {
+                                stack.push(Dbg::Lit(", "));
                             }
                         }
                     }
@@ -732,7 +780,7 @@ impl Term {
             BorrowTy(t) => Self::borrow_ty(f(0, t)),
             Borrow { target, obs, cont } => Self::borrow(f(0, target), f(1, obs), f(2, cont)),
             TryAlt { primary, fallback } => Self::try_alt(f(0, primary), f(0, fallback)),
-            leaf => leaf.clone(),
+            leaf @ leaf_term_pat!() => clone_leaf(leaf).unwrap(),
         }
     }
 
@@ -833,58 +881,69 @@ impl Term {
                 f(1, b)?;
                 f(2, c)
             }
-            _ => Ok(()),
+            leaf_term_pat!() => Ok(()),
         }
     }
 
     /// Returns `true` iff `self` and `other` have identical head variant, scalars, and child arities.
     pub(crate) fn same_shallow(&self, other: &Self) -> bool {
         use Term::*;
-        if core::mem::discriminant(self) != core::mem::discriminant(other) {
-            return false;
-        }
-        match (self, other) {
-            (Sort(a), Sort(b)) => a == b,
-            (Var(a), Var(b)) => a == b,
-            (Global(a), Global(b)) => a == b,
-            (StrVal(a), StrVal(b)) => a == b,
-            (Pi { mult: a, .. }, Pi { mult: b, .. })
-            | (Lam { mult: a, .. }, Lam { mult: b, .. })
-            | (Let { mult: a, .. }, Let { mult: b, .. })
-            | (Sigma { fst_mult: a, .. }, Sigma { fst_mult: b, .. })
-            | (Pair { fst_mult: a, .. }, Pair { fst_mult: b, .. })
-            | (Rec { mult: a, .. }, Rec { mult: b, .. }) => a == b,
-            (BoolVal(a), BoolVal(b)) => a == b,
-            (IntTy(a), IntTy(b)) => a == b,
-            (IntVal(k1, v1), IntVal(k2, v2)) => k1 == k2 && v1 == v2,
-            (BytesVal(a), BytesVal(b)) => a == b,
-            (PrimOp { op: o1, args: a1 }, PrimOp { op: o2, args: a2 }) => {
-                o1 == o2 && a1.len() == a2.len()
+        match self {
+            Sort(a) => matches!(other, Sort(b) if a == b),
+            Var(a) => matches!(other, Var(b) if a == b),
+            Global(a) => matches!(other, Global(b) if a == b),
+            StrVal(a) => matches!(other, StrVal(b) if a == b),
+            BoolVal(a) => matches!(other, BoolVal(b) if a == b),
+            IntTy(a) => matches!(other, IntTy(b) if a == b),
+            IntVal(k1, v1) => matches!(other, IntVal(k2, v2) if k1 == k2 && v1 == v2),
+            BytesVal(a) => matches!(other, BytesVal(b) if a == b),
+            Pi { mult: a, .. } => matches!(other, Pi { mult: b, .. } if a == b),
+            Lam { mult: a, .. } => matches!(other, Lam { mult: b, .. } if a == b),
+            Let { mult: a, .. } => matches!(other, Let { mult: b, .. } if a == b),
+            Sigma { fst_mult: a, .. } => matches!(other, Sigma { fst_mult: b, .. } if a == b),
+            Pair { fst_mult: a, .. } => matches!(other, Pair { fst_mult: b, .. } if a == b),
+            Rec { mult: a, .. } => matches!(other, Rec { mult: b, .. } if a == b),
+            PrimOp { op: o1, args: a1 } => {
+                matches!(other, PrimOp { op: o2, args: a2 } if o1 == o2 && a1.len() == a2.len())
             }
-            (DataTy { name: n1, args: a1 }, DataTy { name: n2, args: a2 }) => {
-                n1 == n2 && a1.len() == a2.len()
+            DataTy { name: n1, args: a1 } => {
+                matches!(other, DataTy { name: n2, args: a2 } if n1 == n2 && a1.len() == a2.len())
             }
-            (
-                Ctor {
-                    data_name: n1,
-                    ctor_idx: c1,
-                    type_args: t1,
-                    fields: f1,
-                },
-                Ctor {
-                    data_name: n2,
-                    ctor_idx: c2,
-                    type_args: t2,
-                    fields: f2,
-                },
-            ) => n1 == n2 && c1 == c2 && t1.len() == t2.len() && f1.len() == f2.len(),
-            (Match { arms: a, .. }, Match { arms: b, .. }) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b)
-                        .all(|(x, y)| x.ctor_idx == y.ctor_idx && x.field_count == y.field_count)
-            }
-            _ => true,
+            Ctor {
+                data_name: n1,
+                ctor_idx: c1,
+                type_args: t1,
+                fields: f1,
+            } => matches!(
+                other,
+                Ctor { data_name: n2, ctor_idx: c2, type_args: t2, fields: f2 }
+                    if n1 == n2 && c1 == c2 && t1.len() == t2.len() && f1.len() == f2.len()
+            ),
+            Match { arms: a, .. } => matches!(
+                other,
+                Match { arms: b, .. }
+                    if a.len() == b.len()
+                        && a.iter().zip(b).all(|(x, y)| x.ctor_idx == y.ctor_idx && x.field_count == y.field_count)
+            ),
+            UnitTy
+            | UnitVal
+            | BoolTy
+            | StrTy
+            | BytesTy
+            | App { .. }
+            | LetPair { .. }
+            | If { .. }
+            | ArrayTy { .. }
+            | LazyTy(_)
+            | LazyVal(_)
+            | Force(_)
+            | IsFlat(_)
+            | FlatProof(_)
+            | Eq { .. }
+            | Refl { .. }
+            | BorrowTy(_)
+            | Borrow { .. }
+            | TryAlt { .. } => core::mem::discriminant(self) == core::mem::discriminant(other),
         }
     }
 
@@ -972,28 +1031,16 @@ impl Term {
                 take(ret_ty);
                 out.extend(arms.drain(..).map(|a| a.body));
             }
-            _ => {}
+            leaf_term_pat!() => {}
         }
     }
 
     /// Returns `true` iff `self` is an atomic leaf term with zero child `Term`s.
     pub fn is_leaf(&self) -> bool {
-        matches!(
-            self,
-            Term::Sort(_)
-                | Term::Var(_)
-                | Term::Global(_)
-                | Term::UnitTy
-                | Term::UnitVal
-                | Term::BoolTy
-                | Term::BoolVal(_)
-                | Term::IntTy(_)
-                | Term::IntVal(_, _)
-                | Term::StrTy
-                | Term::StrVal(_)
-                | Term::BytesTy
-                | Term::BytesVal(_)
-        )
+        match self {
+            leaf_term_pat!() => true,
+            compound_term_pat!() => false,
+        }
     }
 
     /// Shift free de Bruijn indices `>= cutoff` by `delta` (O(1) Rust stack across all variants).
@@ -1031,6 +1078,21 @@ impl Term {
         enum Enc<'a> {
             T(&'a Term),
             U(usize),
+        }
+        fn enc_node<'a>(
+            h: &mut CanonicalHasher,
+            stack: &mut Vec<Enc<'a>>,
+            tmp: &mut Vec<&'a Term>,
+            cur: &'a Term,
+            tag: u8,
+            u: Option<Usage>,
+        ) {
+            h.write_u8(tag);
+            if let Some(m) = u {
+                h.write_u8(m.tag());
+            }
+            push_children(cur, tmp);
+            stack.extend(tmp.drain(..).rev().map(Enc::T));
         }
         let mut stack: Vec<Enc<'_>> = vec![Enc::T(self)];
         let mut tmp: Vec<&Term> = Vec::new();
@@ -1103,37 +1165,28 @@ impl Term {
                         }
                         stack.extend([Enc::U(arms.len()), Enc::T(ret_ty), Enc::T(scrutinee)]);
                     }
-                    other => {
-                        let (tag, u) = match other {
-                            Pi { mult: m, .. } => (4, Some(*m)),
-                            Lam { mult: m, .. } => (5, Some(*m)),
-                            App { .. } => (6, None),
-                            Let { mult: m, .. } => (7, Some(*m)),
-                            Sigma { fst_mult: m, .. } => (8, Some(*m)),
-                            Pair { fst_mult: m, .. } => (9, Some(*m)),
-                            LetPair { .. } => (10, None),
-                            If { .. } => (15, None),
-                            Eq { .. } => (18, None),
-                            Refl { .. } => (19, None),
-                            ArrayTy { .. } => (28, None),
-                            LazyTy(_) => (29, None),
-                            LazyVal(_) => (30, None),
-                            Force(_) => (31, None),
-                            IsFlat(_) => (32, None),
-                            FlatProof(_) => (33, None),
-                            Rec { mult: m, .. } => (37, Some(*m)),
-                            BorrowTy(_) => (38, None),
-                            Borrow { .. } => (39, None),
-                            TryAlt { .. } => (40, None),
-                            _ => unreachable!(),
-                        };
-                        h.write_u8(tag);
-                        if let Some(m) = u {
-                            h.write_u8(m.tag());
-                        }
-                        push_children(other, &mut tmp);
-                        stack.extend(tmp.drain(..).rev().map(Enc::T));
+                    Pi { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 4, Some(*m)),
+                    Lam { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 5, Some(*m)),
+                    App { .. } => enc_node(h, &mut stack, &mut tmp, cur, 6, None),
+                    Let { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 7, Some(*m)),
+                    Sigma { fst_mult: m, .. } => {
+                        enc_node(h, &mut stack, &mut tmp, cur, 8, Some(*m))
                     }
+                    Pair { fst_mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 9, Some(*m)),
+                    LetPair { .. } => enc_node(h, &mut stack, &mut tmp, cur, 10, None),
+                    If { .. } => enc_node(h, &mut stack, &mut tmp, cur, 15, None),
+                    Eq { .. } => enc_node(h, &mut stack, &mut tmp, cur, 18, None),
+                    Refl { .. } => enc_node(h, &mut stack, &mut tmp, cur, 19, None),
+                    ArrayTy { .. } => enc_node(h, &mut stack, &mut tmp, cur, 28, None),
+                    LazyTy(_) => enc_node(h, &mut stack, &mut tmp, cur, 29, None),
+                    LazyVal(_) => enc_node(h, &mut stack, &mut tmp, cur, 30, None),
+                    Force(_) => enc_node(h, &mut stack, &mut tmp, cur, 31, None),
+                    IsFlat(_) => enc_node(h, &mut stack, &mut tmp, cur, 32, None),
+                    FlatProof(_) => enc_node(h, &mut stack, &mut tmp, cur, 33, None),
+                    Rec { mult: m, .. } => enc_node(h, &mut stack, &mut tmp, cur, 37, Some(*m)),
+                    BorrowTy(_) => enc_node(h, &mut stack, &mut tmp, cur, 38, None),
+                    Borrow { .. } => enc_node(h, &mut stack, &mut tmp, cur, 39, None),
+                    TryAlt { .. } => enc_node(h, &mut stack, &mut tmp, cur, 40, None),
                 },
             }
         }

@@ -18,8 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use glam_hash::GoalHash;
+#[cfg(test)]
+use glam_kernel::IntKind;
 use glam_kernel::{
-    ArithOp, BuiltinId, CtorDecl, Env, GlobalKey, IntKind, PrimOp, ResourceMode, Sort, Term, Usage,
+    BuiltinId, CtorDecl, Env, GlobalKey, PrimOp, ResourceMode, Sort, Term, Usage, WrapArithOp,
     infer_with_locals, whnf,
 };
 use glam_obj::abelian::proof_builtin_decl;
@@ -727,10 +729,9 @@ fn proof_builtin_to_lean(b: BuiltinId) -> Option<String> {
         BuiltinId::IntExactEqWrap(k, op) => {
             let prefix = if k.is_signed() { "s" } else { "u" };
             let suffix = match op {
-                ArithOp::Add => "Add",
-                ArithOp::Sub => "Sub",
-                ArithOp::Mul => "Mul",
-                ArithOp::Div | ArithOp::Rem => return None,
+                WrapArithOp::Add => "Add",
+                WrapArithOp::Sub => "Sub",
+                WrapArithOp::Mul => "Mul",
             };
             format!("(Glam.{prefix}ExactEqWrap{suffix} {})", k.bits())
         }
@@ -1008,35 +1009,9 @@ fn tarjan_sccs(nodes: &[String], deps: &BTreeMap<String, BTreeSet<String>>) -> V
 }
 
 fn populate_proof_builtins(env: &mut Env) {
-    let all_kinds = [
-        IntKind::U8,
-        IntKind::U16,
-        IntKind::U32,
-        IntKind::U64,
-        IntKind::I8,
-        IntKind::I16,
-        IntKind::I32,
-        IntKind::I64,
-    ];
-    for b in [BuiltinId::EqSubst, BuiltinId::EqSubstProp] {
+    for b in BuiltinId::all_proof_builtins() {
         if let Some(ty) = proof_builtin_decl(b) {
             env.insert_opaque(b, ty);
-        }
-    }
-    for k in all_kinds {
-        for b in [
-            BuiltinId::IntAddComm(k),
-            BuiltinId::IntAddAssoc(k),
-            BuiltinId::IntAddZero(k),
-            BuiltinId::IntSubEqAddNeg(k),
-            BuiltinId::IntAddNegCancel(k),
-            BuiltinId::IntExactEqWrap(k, ArithOp::Add),
-            BuiltinId::IntExactEqWrap(k, ArithOp::Sub),
-            BuiltinId::IntExactEqWrap(k, ArithOp::Mul),
-        ] {
-            if let Some(ty) = proof_builtin_decl(b) {
-                env.insert_opaque(b, ty);
-            }
         }
     }
 }

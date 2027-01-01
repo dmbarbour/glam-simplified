@@ -13,38 +13,87 @@ use crate::blake3::Blake3Hasher;
 use crate::wire::{WireReader, WireWriter};
 use crate::{Digest, HashError};
 
-/// Registered content-hash algorithms (explicitly encoded on the wire and in bundles).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HashAlg {
-    Blake3_256 = 0x01,
+macro_rules! define_u8_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident = $id:literal => $str_name:literal),+ $(,)?
+        }
+        err_id($id_var:ident) => $err_id:expr;
+        err_name($name_var:ident) => $err_name:expr;
+    ) => {
+        $(#[$meta])*
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name {
+            $($variant = $id),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub const fn id(self) -> u8 {
+                self as u8
+            }
+
+            pub const fn from_id_opt(id: u8) -> Option<Self> {
+                match id {
+                    $($id => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            pub const fn from_id($id_var: u8) -> Result<Self, HashError> {
+                match Self::from_id_opt($id_var) {
+                    Some(v) => Ok(v),
+                    None => Err($err_id),
+                }
+            }
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $str_name),+
+                }
+            }
+
+            pub fn from_name($name_var: &str) -> Result<Self, HashError> {
+                match $name_var {
+                    $($str_name => Ok(Self::$variant),)+
+                    _ => Err($err_name),
+                }
+            }
+        }
+
+        const _: () = {
+            let all = $name::ALL;
+            let mut i = 0;
+            while i < all.len() {
+                let v = all[i];
+                let Some(round) = $name::from_id_opt(v.id()) else {
+                    panic!("from_id_opt roundtrip failed");
+                };
+                assert!(round as u8 == v as u8);
+                let mut j = i + 1;
+                while j < all.len() {
+                    assert!(all[i].id() != all[j].id());
+                    j += 1;
+                }
+                i += 1;
+            }
+        };
+    };
+}
+
+define_u8_enum! {
+    /// Registered content-hash algorithms (explicitly encoded on the wire and in bundles).
+    pub enum HashAlg {
+        Blake3_256 = 0x01 => "blake3-256",
+    }
+    err_id(other) => HashError::UnknownHashAlg(other);
+    err_name(name) => HashError::UnknownHashAlgName(name.to_string());
 }
 
 impl HashAlg {
-    pub const fn id(self) -> u8 {
-        self as u8
-    }
-
-    pub const fn from_id(id: u8) -> Result<Self, HashError> {
-        match id {
-            0x01 => Ok(Self::Blake3_256),
-            other => Err(HashError::UnknownHashAlg(other)),
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Blake3_256 => "blake3-256",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Result<Self, HashError> {
-        match name {
-            "blake3-256" => Ok(Self::Blake3_256),
-            _ => Err(HashError::UnknownHashAlgName(name.to_string())),
-        }
-    }
-
     pub const fn digest_len(self) -> usize {
         match self {
             Self::Blake3_256 => 32,
@@ -210,42 +259,17 @@ fn hex_nibble(b: u8) -> Result<u8, HashError> {
     }
 }
 
-/// Top-level immutable CAS node kind inside a `CasEnvelope`.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NodeKind {
-    Spec = 0x01,
-    Term = 0x02,
-    Witness = 0x03,
-    Artifact = 0x04,
-    Commit = 0x05,
-}
-
-impl NodeKind {
-    pub const fn id(self) -> u8 {
-        self as u8
+define_u8_enum! {
+    /// Top-level immutable CAS node kind inside a `CasEnvelope`.
+    pub enum NodeKind {
+        Spec = 0x01 => "spec",
+        Term = 0x02 => "term",
+        Witness = 0x03 => "witness",
+        Artifact = 0x04 => "artifact",
+        Commit = 0x05 => "commit",
     }
-
-    pub const fn from_id(id: u8) -> Result<Self, HashError> {
-        match id {
-            0x01 => Ok(Self::Spec),
-            0x02 => Ok(Self::Term),
-            0x03 => Ok(Self::Witness),
-            0x04 => Ok(Self::Artifact),
-            0x05 => Ok(Self::Commit),
-            other => Err(HashError::InvalidWireTag("NodeKind", other)),
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Spec => "spec",
-            Self::Term => "term",
-            Self::Witness => "witness",
-            Self::Artifact => "artifact",
-            Self::Commit => "commit",
-        }
-    }
+    err_id(other) => HashError::InvalidWireTag("NodeKind", other);
+    err_name(_name) => HashError::InvalidWireTag("NodeKind", 0);
 }
 
 /// Compact index into `CasEnvelope::refs` used inside canonical envelope bodies.

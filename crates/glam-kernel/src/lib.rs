@@ -13,12 +13,13 @@ pub mod term;
 pub mod usage;
 
 pub use check::{
-    CtorDecl, Decl, Env, InductiveDecl, KernelError, check, def_eq_with_locals, infer_closed,
-    infer_with_locals, is_copyable_type, is_copyable_type_with_locals, is_flat_type,
-    type_resource_mode, whnf,
+    CtorDecl, DEFAULT_WHNF_FUEL, Decl, Env, InductiveDecl, KernelError, MAX_SUBST_NODES,
+    MAX_WHNF_CONCAT_BYTES, check, def_eq_with_locals, infer_closed, infer_with_locals,
+    is_copyable_type, is_copyable_type_with_locals, is_flat_type, type_resource_mode, whnf,
 };
 pub use prim::{
-    ArithOp, IntKind, PrimOp, eval_add_carry, eval_arith_checked, eval_mul_wide, eval_sub_borrow,
+    ArithOp, IntKind, PrimOp, PrimOpTag, WrapArithOp, eval_add_carry, eval_arith_checked,
+    eval_mul_wide, eval_sub_borrow,
 };
 pub use term::{BuiltinId, GlobalKey, MatchArm, Term};
 pub use usage::{ResourceMode, Sort, Usage};
@@ -7229,5 +7230,126 @@ mod tests {
             .expect("A : Val(0, LINEAR) is statically non-unique and safe in TryAlt");
         // Applying `ok_try_lin_poly` to `UniqBuf` MUST fail because `UNIQUE </= LINEAR`:
         assert!(infer_closed(&env, &Term::app(ok_try_lin_poly, uniq_ty)).is_err());
+    }
+
+    // Compile-time bijection & uniqueness assertions for all kernel tag tables (`H1`).
+    const _: () = {
+        let mut i = 0;
+        while i < Usage::ALL.len() {
+            let u = Usage::ALL[i];
+            assert!(matches!(Usage::from_tag(u.tag()), Some(x) if x as u8 == u as u8));
+            i += 1;
+        }
+        let mut ki = 0;
+        while ki < IntKind::ALL.len() {
+            let k = IntKind::ALL[ki];
+            assert!(matches!(IntKind::from_tag(k.tag()), Some(x) if x as u8 == k as u8));
+            assert!(
+                matches!(BuiltinId::from_tag(BuiltinId::IntAddComm(k).tag()), Some(b) if b.tag() == BuiltinId::IntAddComm(k).tag())
+            );
+            assert!(
+                matches!(BuiltinId::from_tag(BuiltinId::IntAddAssoc(k).tag()), Some(b) if b.tag() == BuiltinId::IntAddAssoc(k).tag())
+            );
+            assert!(
+                matches!(BuiltinId::from_tag(BuiltinId::IntAddZero(k).tag()), Some(b) if b.tag() == BuiltinId::IntAddZero(k).tag())
+            );
+            assert!(
+                matches!(BuiltinId::from_tag(BuiltinId::IntSubEqAddNeg(k).tag()), Some(b) if b.tag() == BuiltinId::IntSubEqAddNeg(k).tag())
+            );
+            assert!(
+                matches!(BuiltinId::from_tag(BuiltinId::IntAddNegCancel(k).tag()), Some(b) if b.tag() == BuiltinId::IntAddNegCancel(k).tag())
+            );
+            let mut wi = 0;
+            while wi < WrapArithOp::ALL.len() {
+                let w = WrapArithOp::ALL[wi];
+                assert!(matches!(WrapArithOp::from_tag(w.tag()), Some(x) if x as u8 == w as u8));
+                assert!(w.tag() == w.as_arith_op().tag());
+                let b = BuiltinId::IntExactEqWrap(k, w);
+                assert!(matches!(BuiltinId::from_tag(b.tag()), Some(x) if x.tag() == b.tag()));
+                wi += 1;
+            }
+            ki += 1;
+        }
+        let mut ai = 0;
+        while ai < ArithOp::ALL.len() {
+            let a = ArithOp::ALL[ai];
+            assert!(matches!(ArithOp::from_tag(a.tag()), Some(x) if x as u8 == a as u8));
+            ai += 1;
+        }
+        let mut pi = 0;
+        while pi < PrimOpTag::ALL.len() {
+            let t = PrimOpTag::ALL[pi];
+            assert!(matches!(PrimOpTag::from_u8(t as u8), Some(x) if x as u8 == t as u8));
+            let mut pj = pi + 1;
+            while pj < PrimOpTag::ALL.len() {
+                assert!(PrimOpTag::ALL[pi] as u8 != PrimOpTag::ALL[pj] as u8);
+                pj += 1;
+            }
+            pi += 1;
+        }
+        let mut bt = 0u16;
+        while bt < 128 {
+            if let Some(b) = BuiltinId::from_tag(bt) {
+                assert!(b.tag() == bt);
+            }
+            bt += 1;
+        }
+    };
+
+    #[test]
+    fn audit_h3_bug_k1_prop_lam_body_forbids_linear_capture_under_borrow_comp_sort() {
+        let mut env = Env::new();
+        env.register_inductive_with_mode(
+            "Tok",
+            vec![],
+            vec![CtorDecl {
+                name: "MkTok".into(),
+                fields: vec![],
+            }],
+            ResourceMode::LINEAR,
+        )
+        .unwrap();
+        let tok_ty = Term::DataTy {
+            name: "Tok".into(),
+            args: vec![],
+        };
+        let eq_true = Term::eq(Term::BoolTy, Term::BoolVal(true), Term::BoolVal(true));
+        let g_ty = Term::pi(Usage::One, tok_ty.clone(), eq_true.clone());
+        let g_body = Term::lam(
+            Usage::One,
+            tok_ty.clone(),
+            Term::refl(Term::BoolTy, Term::BoolVal(true)),
+        );
+        // `g` is a Prop-sorted proof function (checked in mode=Zero).
+        check(&env, &g_body, &g_ty).expect("Prop-sorted g checks in mode=Zero");
+        env.insert_transparent(GlobalKey::slot("g"), g_ty, g_body);
+
+        // `h : (1 t : Tok) -> (&Unit) -> Eq Bool true true` has sort `Comp(0)` (because `&Unit -> Prop : Comp(0)`).
+        // Calling `g t` inside the `Prop`-typed body MUST be rejected at runtime mode (`BUG-K1`)!
+        let h_ty = Term::pi(
+            Usage::One,
+            tok_ty.clone(),
+            Term::pi(Usage::Many, Term::borrow_ty(Term::UnitTy), eq_true),
+        );
+        let h_body = Term::lam(
+            Usage::One,
+            tok_ty.clone(),
+            Term::lam(
+                Usage::Many,
+                Term::borrow_ty(Term::UnitTy),
+                Term::app(Term::slot("g"), Term::Var(1)),
+            ),
+        );
+        assert!(
+            check(&env, &h_body, &h_ty).is_err(),
+            "BUG-K1: Comp(0) lambda returning Prop must NOT capture & drop linear Tok via transparent Prop fn g"
+        );
+
+        // Direct `infer_closed` on `Lam(One, Tok, App(g, Var(0)))` must also reject linear param capture in Prop body!
+        let direct_lam = Term::lam(Usage::One, tok_ty, Term::app(Term::slot("g"), Term::Var(0)));
+        assert!(
+            infer_closed(&env, &direct_lam).is_err(),
+            "BUG-K1: infer_closed on Lam(One, Tok, App(g, Var(0))) must reject linear capture in Prop body"
+        );
     }
 }

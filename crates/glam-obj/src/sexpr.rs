@@ -352,25 +352,31 @@ pub fn parse_sexprs(src: &str) -> Result<Vec<Sexpr>, SexprError> {
 /// - `&name` -> `(Usage::Many, "&name")` (scoped read-only borrow `ω`, no shadowing)
 fn parse_local_sigil(atom: &str) -> Result<(Usage, String), SexprError> {
     if let Some(rest) = atom.strip_prefix('$') {
-        if rest.is_empty() {
-            return Err(SexprError::elab("empty `$` local binder name"));
+        if rest.is_empty() || rest.contains('.') {
+            return Err(SexprError::elab(format!(
+                "invalid `$` local binder name '{atom}' (must be non-empty and contain no '.')"
+            )));
         }
         Ok((Usage::Many, atom.to_string()))
     } else if let Some(rest) = atom.strip_prefix('&') {
-        if rest.is_empty() || rest.starts_with('!') {
+        if rest.is_empty() || rest.starts_with('!') || rest.contains('.') {
             return Err(SexprError::elab(format!(
-                "invalid borrow binder name '{atom}' (expected `&name`)"
+                "invalid borrow binder name '{atom}' (expected `&name` without '.')"
             )));
         }
         Ok((Usage::Many, atom.to_string()))
     } else if let Some(rest) = atom.strip_prefix('!') {
-        if rest.is_empty() {
-            return Err(SexprError::elab("empty `!` linear binder name"));
+        if rest.is_empty() || rest.contains('.') {
+            return Err(SexprError::elab(format!(
+                "invalid `!` linear binder name '{atom}' (must be non-empty and contain no '.')"
+            )));
         }
         Ok((Usage::One, atom.to_string()))
     } else if let Some(rest) = atom.strip_prefix('~') {
-        if rest.is_empty() {
-            return Err(SexprError::elab("empty `~` erased binder name"));
+        if rest.is_empty() || rest.contains('.') {
+            return Err(SexprError::elab(format!(
+                "invalid `~` erased binder name '{atom}' (must be non-empty and contain no '.')"
+            )));
         }
         Ok((Usage::Zero, atom.to_string()))
     } else {
@@ -489,36 +495,9 @@ fn validate_decl_slot_path(raw: &str, allow_dot: bool) -> Result<SlotPath, Sexpr
     Ok(sp)
 }
 
-fn parse_int_kind_prefix(s: &str) -> Option<IntKind> {
-    match s {
-        "u8" => Some(IntKind::U8),
-        "u16" => Some(IntKind::U16),
-        "u32" => Some(IntKind::U32),
-        "u64" => Some(IntKind::U64),
-        "i8" => Some(IntKind::I8),
-        "i16" => Some(IntKind::I16),
-        "i32" => Some(IntKind::I32),
-        "i64" => Some(IntKind::I64),
-        _ => None,
-    }
-}
-
-fn int_kind_lower(k: IntKind) -> &'static str {
-    match k {
-        IntKind::U8 => "u8",
-        IntKind::U16 => "u16",
-        IntKind::U32 => "u32",
-        IntKind::U64 => "u64",
-        IntKind::I8 => "i8",
-        IntKind::I16 => "i16",
-        IntKind::I32 => "i32",
-        IntKind::I64 => "i64",
-    }
-}
-
 fn map_builtin_global(kw: &str) -> Option<BuiltinId> {
     if let Some((prefix, rest)) = kw.split_once('.')
-        && let Some(k) = parse_int_kind_prefix(prefix)
+        && let Some(k) = IntKind::from_lower_name(prefix)
     {
         return match rest {
             "add.comm" => Some(BuiltinId::IntAddComm(k)),
@@ -527,13 +506,13 @@ fn map_builtin_global(kw: &str) -> Option<BuiltinId> {
             "sub.def" => Some(BuiltinId::IntSubEqAddNeg(k)),
             "add.neg-cancel" | "add.neg_cancel" => Some(BuiltinId::IntAddNegCancel(k)),
             "add.exact-eq-wrap" | "add.exact_eq_wrap" => {
-                Some(BuiltinId::IntExactEqWrap(k, ArithOp::Add))
+                Some(BuiltinId::IntExactEqWrap(k, glam_kernel::WrapArithOp::Add))
             }
             "sub.exact-eq-wrap" | "sub.exact_eq_wrap" => {
-                Some(BuiltinId::IntExactEqWrap(k, ArithOp::Sub))
+                Some(BuiltinId::IntExactEqWrap(k, glam_kernel::WrapArithOp::Sub))
             }
             "mul.exact-eq-wrap" | "mul.exact_eq_wrap" => {
-                Some(BuiltinId::IntExactEqWrap(k, ArithOp::Mul))
+                Some(BuiltinId::IntExactEqWrap(k, glam_kernel::WrapArithOp::Mul))
             }
             _ => None,
         };
@@ -590,18 +569,14 @@ fn format_builtin_id(b: BuiltinId) -> std::borrow::Cow<'static, str> {
         BuiltinId::ParPair => Cow::Borrowed(":par_pair"),
         BuiltinId::EqSubst => Cow::Borrowed(":eq-subst"),
         BuiltinId::EqSubstProp => Cow::Borrowed(":eq-subst-prop"),
-        BuiltinId::IntAddComm(k) => Cow::Owned(format!(":{}.add.comm", int_kind_lower(k))),
-        BuiltinId::IntAddAssoc(k) => Cow::Owned(format!(":{}.add.assoc", int_kind_lower(k))),
-        BuiltinId::IntAddZero(k) => Cow::Owned(format!(":{}.add.zero", int_kind_lower(k))),
-        BuiltinId::IntSubEqAddNeg(k) => Cow::Owned(format!(":{}.sub.def", int_kind_lower(k))),
-        BuiltinId::IntAddNegCancel(k) => {
-            Cow::Owned(format!(":{}.add.neg-cancel", int_kind_lower(k)))
+        BuiltinId::IntAddComm(k) => Cow::Owned(format!(":{}.add.comm", k.lower_name())),
+        BuiltinId::IntAddAssoc(k) => Cow::Owned(format!(":{}.add.assoc", k.lower_name())),
+        BuiltinId::IntAddZero(k) => Cow::Owned(format!(":{}.add.zero", k.lower_name())),
+        BuiltinId::IntSubEqAddNeg(k) => Cow::Owned(format!(":{}.sub.def", k.lower_name())),
+        BuiltinId::IntAddNegCancel(k) => Cow::Owned(format!(":{}.add.neg-cancel", k.lower_name())),
+        BuiltinId::IntExactEqWrap(k, op) => {
+            Cow::Owned(format!(":{}.{}.exact-eq-wrap", k.lower_name(), op.name()))
         }
-        BuiltinId::IntExactEqWrap(k, op) => Cow::Owned(format!(
-            ":{}.{}.exact-eq-wrap",
-            int_kind_lower(k),
-            op.name()
-        )),
     }
 }
 
@@ -920,7 +895,7 @@ impl ElabCtx {
             }
             "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => {
                 expect_len(head, items, 2)?;
-                let k = parse_int_kind_lower(kw).unwrap();
+                let k = IntKind::from_lower_name(kw).unwrap();
                 let raw = parse_signed_or_unsigned(&items[1], k)?;
                 Ok(ObjTerm::IntVal(k, k.normalize(raw)))
             }
@@ -4300,7 +4275,7 @@ fn fmt_match(
         out.push_str(&format!(" (:arm {cname} ("));
         let base_n = locals.len();
         let capped_fields = arm.field_count.min(256);
-        let mut subst_budget = 65_536usize;
+        let mut subst_budget = glam_kernel::MAX_SUBST_NODES;
         for i in 0..capped_fields {
             if i > 0 {
                 out.push(' ');
@@ -4313,8 +4288,12 @@ fn fmt_match(
                 let inst_raw = crate::infer::try_subst_params(ty, targs, &mut subst_budget).ok()?;
                 let inst = inst_raw.shift(i as isize, 0);
                 Some(if is_b && u != Usage::Zero {
+                    let loc_ctx: Vec<(Usage, Term)> = locals
+                        .iter()
+                        .map(|(_, lt)| (Usage::Many, lt.clone().unwrap_or_else(|| Term::type_u(0))))
+                        .collect();
                     if let Some(env) = known_data.env
-                        && !glam_kernel::is_copyable_type(env, &inst)
+                        && !glam_kernel::is_copyable_type_with_locals(env, &loc_ctx, &inst)
                     {
                         Term::borrow_ty(inst)
                     } else {
@@ -4923,20 +4902,6 @@ fn parse_spec_hash_atom(s: &Sexpr) -> Result<SpecHash, SexprError> {
     parse_spec_hash_str(a)
 }
 
-fn parse_int_kind_lower(s: &str) -> Option<IntKind> {
-    match s {
-        "u8" => Some(IntKind::U8),
-        "u16" => Some(IntKind::U16),
-        "u32" => Some(IntKind::U32),
-        "u64" => Some(IntKind::U64),
-        "i8" => Some(IntKind::I8),
-        "i16" => Some(IntKind::I16),
-        "i32" => Some(IntKind::I32),
-        "i64" => Some(IntKind::I64),
-        _ => None,
-    }
-}
-
 fn parse_u64_str(s: &str) -> Result<u64, SexprError> {
     let clean: String = s.chars().filter(|&c| c != '_').collect();
     if let Some(hex) = clean
@@ -5004,17 +4969,8 @@ fn try_parse_int_atom(a: &str) -> Result<Option<ObjTerm>, SexprError> {
     if !looks_numeric {
         return Ok(None);
     }
-    for (suffix, kind) in [
-        ("u64", IntKind::U64),
-        ("u32", IntKind::U32),
-        ("u16", IntKind::U16),
-        ("u8", IntKind::U8),
-        ("i64", IntKind::I64),
-        ("i32", IntKind::I32),
-        ("i16", IntKind::I16),
-        ("i8", IntKind::I8),
-    ] {
-        if let Some(stem) = a.strip_suffix(suffix)
+    for kind in IntKind::ALL.into_iter().rev() {
+        if let Some(stem) = a.strip_suffix(kind.lower_name())
             && !stem.is_empty()
         {
             let v = parse_signed_or_unsigned(&Sexpr::Atom(stem.to_string()), kind)?;
@@ -5023,17 +4979,6 @@ fn try_parse_int_atom(a: &str) -> Result<Option<ObjTerm>, SexprError> {
     }
     let v = parse_u64_str(a)?;
     Ok(Some(ObjTerm::u64_val(v)))
-}
-
-fn parse_arith_op(s: &str) -> Option<ArithOp> {
-    match s {
-        "add" => Some(ArithOp::Add),
-        "sub" => Some(ArithOp::Sub),
-        "mul" => Some(ArithOp::Mul),
-        "div" => Some(ArithOp::Div),
-        "rem" => Some(ArithOp::Rem),
-        _ => None,
-    }
 }
 
 fn try_parse_prim_op(name: &str) -> Option<PrimOp> {
@@ -5049,15 +4994,15 @@ fn try_parse_prim_op(name: &str) -> Option<PrimOp> {
         _ => {}
     }
     if let Some(rest) = name.strip_prefix("bytes.push-le.")
-        && let Some(k) = parse_int_kind_lower(rest)
+        && let Some(k) = IntKind::from_lower_name(rest)
     {
         return Some(PrimOp::BytesPushLe(k));
     }
     let (head, rest) = name.split_once('.')?;
-    let k = parse_int_kind_lower(head)?;
+    let k = IntKind::from_lower_name(head)?;
     if let Some((op_s, mode_s)) = rest.split_once('.') {
         if op_s == "cast" {
-            let to = parse_int_kind_lower(mode_s)?;
+            let to = IntKind::from_lower_name(mode_s)?;
             return Some(PrimOp::IntCast { from: k, to });
         }
         return match (op_s, mode_s) {
@@ -5067,9 +5012,9 @@ fn try_parse_prim_op(name: &str) -> Option<PrimOp> {
             ("add", "carry") => Some(PrimOp::IntAddCarry(k)),
             ("sub", "borrow") => Some(PrimOp::IntSubBorrow(k)),
             ("mul", "wide") => Some(PrimOp::IntMulWide(k)),
-            (a, "ok") => Some(PrimOp::IntArithOk(k, parse_arith_op(a)?)),
-            (a, "exact") => Some(PrimOp::IntExact(k, parse_arith_op(a)?)),
-            (a, "opt") => Some(PrimOp::IntOpt(k, parse_arith_op(a)?)),
+            (a, "ok") => Some(PrimOp::IntArithOk(k, ArithOp::from_name(a)?)),
+            (a, "exact") => Some(PrimOp::IntExact(k, ArithOp::from_name(a)?)),
+            (a, "opt") => Some(PrimOp::IntOpt(k, ArithOp::from_name(a)?)),
             _ => None,
         };
     }

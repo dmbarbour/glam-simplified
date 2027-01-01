@@ -74,7 +74,7 @@ impl ReadDep {
         match self {
             ReadDep::PriorInterface { .. } | ReadDep::PriorImpl { .. } => true,
             ReadDep::RootAnchored { is_prior, .. } => *is_prior,
-            _ => false,
+            ReadDep::Interface { .. } | ReadDep::Impl { .. } => false,
         }
     }
 
@@ -82,7 +82,7 @@ impl ReadDep {
         match self {
             ReadDep::Impl { .. } | ReadDep::PriorImpl { .. } => true,
             ReadDep::RootAnchored { is_impl, .. } => *is_impl,
-            _ => false,
+            ReadDep::Interface { .. } | ReadDep::PriorInterface { .. } => false,
         }
     }
 
