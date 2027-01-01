@@ -111,6 +111,10 @@ impl Env {
         &mut self,
         group: Vec<InductiveSpec>,
     ) -> Result<(), (String, KernelError)> {
+        if group.is_empty() {
+            return Ok(());
+        }
+        let _guard = DepthGuard::enter().map_err(|e| (group[0].0.clone(), e))?;
         let gnames: BTreeSet<&str> = group.iter().map(|(n, _, _, _)| n.as_str()).collect();
         let term_mentions_group = |t: &Term| -> bool {
             term_any(
@@ -222,6 +226,41 @@ impl Env {
         }
         let res = (|| -> Result<(), (String, KernelError)> {
             let _guard = DepthGuard::enter().map_err(|e| (group[0].0.clone(), e))?;
+            // Compute mutual reachability and initialize `is_recursive` BEFORE `check_params` and
+            // the fixpoint loop so recursive inductives can never satisfy `IsFlat` or struct-eta
+            // during registration (`R19-S1-01`).
+            let g_len = group.len();
+            let mut reach = vec![vec![false; g_len]; g_len];
+            for (i, (name, _, ctors, _)) in group.iter().enumerate() {
+                for (j, (other, _, _, _)) in group.iter().enumerate() {
+                    let mut found = false;
+                    for (_, f) in ctors.iter().flat_map(|c| &c.fields) {
+                        if mentions_target(self, PosTarget::Data(other), f, 32)
+                            .map_err(|e| (name.clone(), e))?
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    reach[i][j] = found;
+                    charge_infer_step().map_err(|e| (name.clone(), e))?;
+                }
+            }
+            for k in 0..g_len {
+                for i in 0..g_len {
+                    charge_infer_steps((g_len / 64).max(1)).map_err(|e| (group[i].0.clone(), e))?;
+                    if reach[i][k] {
+                        for j in 0..g_len {
+                            reach[i][j] |= reach[k][j];
+                        }
+                    }
+                }
+            }
+            for (i, (name, _, _, _)) in group.iter().enumerate() {
+                if let Some(d) = self.inductives.get_mut(name) {
+                    d.is_recursive = reach[i][i];
+                }
+            }
             let check_params = |env: &Env,
                                 name: &str,
                                 params: &[(Usage, Term)]|
@@ -244,7 +283,6 @@ impl Env {
                 .iter()
                 .map(|(name, params, _, _)| check_params(self, name, params))
                 .collect::<Result<_, _>>()?;
-            let g_len = group.len();
             let total_params: usize = group.iter().map(|g| g.1.len()).sum();
             let max_iters = 4 + 3 * g_len + total_params;
             let mut converged = false;
@@ -319,32 +357,6 @@ impl Env {
             for (name, params, _, _) in &group {
                 let _ = check_params(self, name, params)?;
             }
-            let mut reach = vec![vec![false; g_len]; g_len];
-            for (i, (name, _, ctors, _)) in group.iter().enumerate() {
-                for (j, (other, _, _, _)) in group.iter().enumerate() {
-                    let mut found = false;
-                    for (_, f) in ctors.iter().flat_map(|c| &c.fields) {
-                        if mentions_target(self, PosTarget::Data(other), f, 32)
-                            .map_err(|e| (name.clone(), e))?
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
-                    reach[i][j] = found;
-                    charge_infer_step().map_err(|e| (name.clone(), e))?;
-                }
-            }
-            for k in 0..g_len {
-                for i in 0..g_len {
-                    charge_infer_steps((g_len / 64).max(1)).map_err(|e| (group[i].0.clone(), e))?;
-                    if reach[i][k] {
-                        for j in 0..g_len {
-                            reach[i][j] |= reach[k][j];
-                        }
-                    }
-                }
-            }
             for (i, (name, params, ctors, _)) in group.iter().enumerate() {
                 let pc = PosCheck::new(self, name, params.len());
                 for (j, (tname, _, _, _)) in group.iter().enumerate() {
@@ -367,9 +379,6 @@ impl Env {
                             charge_infer_step().map_err(|e| (name.clone(), e))?;
                         }
                     }
-                }
-                if let Some(d) = self.inductives.get_mut(name) {
-                    d.is_recursive = reach[i][i];
                 }
             }
             Ok(())
@@ -1643,9 +1652,7 @@ fn infer(
                 Ok((bt, s2, bu))
             })?;
             let param_used = body_u.pop_last();
-            if !(s1.is_prop() && exp == Usage::One) {
-                check_mult(n, exp, param_used)?;
-            }
+            check_mult(n, exp, param_used)?;
             // `R15-S1-02`: encode one-shot/unique closure capture discipline in `Pi.fn_mode`.
             let mut cap_mode = ResourceMode::UNRESTRICTED;
             if mode != Usage::Zero {
