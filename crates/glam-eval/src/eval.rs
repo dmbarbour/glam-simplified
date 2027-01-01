@@ -409,6 +409,11 @@ enum EnvSlot {
         builtin: BuiltinId,
         args: Vec<PendingArg>,
     },
+    PartialRec {
+        term: Arc<Term>,
+        env: Arc<[EnvSlot]>,
+        applied: Vec<PendingArg>,
+    },
 }
 
 /// Queued argument for unified second-class callable dispatch (`R2-S3-04` lazy `0`-erasure).
@@ -752,9 +757,9 @@ impl EnvSlot {
                     Ok(val)
                 }
             }
-            EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
-                Err(EvalError::FirstClassFunctionEscaped)
-            }
+            EnvSlot::SecondClass { .. }
+            | EnvSlot::PartialBuiltin { .. }
+            | EnvSlot::PartialRec { .. } => Err(EvalError::FirstClassFunctionEscaped),
         }
     }
 
@@ -1388,7 +1393,9 @@ impl ObjectEvaluator {
                                 continue;
                             }
                         }
-                        Term::Rec { body, .. } => {
+                        Term::Rec {
+                            index_params, body, ..
+                        } if index_params.is_empty() => {
                             let wa = self.unfold_type_head(arg, depth);
                             if matches!(wa.as_ref(), Term::Ctor { .. })
                                 && self.charge_term_weight_div(head.as_ref(), 16).is_ok()
@@ -1402,7 +1409,46 @@ impl ObjectEvaluator {
                                 continue;
                             }
                         }
-                        _ => {}
+                        _ => {
+                            let mut rev_prev = Vec::new();
+                            let mut h = head.as_ref();
+                            while let Term::App { fun: f, arg: a } = h {
+                                rev_prev.push(a.as_ref());
+                                h = f.as_ref();
+                            }
+                            if let Term::Rec {
+                                index_params, body, ..
+                            } = h
+                                && !index_params.is_empty()
+                                && rev_prev.len() == index_params.len()
+                            {
+                                rev_prev.reverse();
+                                let wa = self.unfold_type_head(arg, depth);
+                                if matches!(wa.as_ref(), Term::Ctor { .. })
+                                    && self.charge_term_weight_div(h, 16).is_ok()
+                                    && self.charge_term_weight_div(wa.as_ref(), 16).is_ok()
+                                {
+                                    let mut vals = Vec::with_capacity(index_params.len() + 2);
+                                    vals.push(h.clone());
+                                    let mut ok = true;
+                                    for a in rev_prev {
+                                        if self.charge_term_weight_div(a, 16).is_err() {
+                                            ok = false;
+                                            break;
+                                        }
+                                        vals.push(a.clone());
+                                    }
+                                    vals.push(wa.into_owned());
+                                    if ok
+                                        && let Some(next) =
+                                            self.subst_params_bounded_eval(body, &vals)
+                                    {
+                                        cur = UnfoldTerm::Owned(next);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     }
                     break;
                 }
@@ -1681,12 +1727,10 @@ impl ObjectEvaluator {
         match ty {
             Term::Eq { .. } | Term::IsFlat(_) => return true,
             Term::Sort(_) => return !strict_prop,
-            Term::UnitTy
-            | Term::BoolTy
-            | Term::IntTy(_)
-            | Term::StrTy
-            | Term::BytesTy
-            | Term::DataTy { .. } => return false,
+            Term::UnitTy | Term::BoolTy | Term::IntTy(_) | Term::StrTy | Term::BytesTy => {
+                return false;
+            }
+            Term::DataTy { name, .. } => return self.is_prop_data_name(name),
             Term::Sigma { fst_ty, .. }
                 if matches!(
                     fst_ty.as_ref(),
@@ -1695,7 +1739,6 @@ impl ObjectEvaluator {
                         | Term::IntTy(_)
                         | Term::StrTy
                         | Term::BytesTy
-                        | Term::DataTy { .. }
                         | Term::Sort(_)
                         | Term::BorrowTy(_)
                 ) =>
@@ -1852,13 +1895,16 @@ impl ObjectEvaluator {
             },
             Term::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
-                if matches!(
-                    self.unfold_type_head(ret_ty, 8).as_ref(),
-                    Term::Sort(Sort::Prop)
-                ) {
+                if *motive_arity == 0
+                    && matches!(
+                        self.unfold_type_head(ret_ty, 8).as_ref(),
+                        Term::Sort(Sort::Prop)
+                    )
+                {
                     return true;
                 }
                 if arms.is_empty() {
@@ -2181,21 +2227,72 @@ impl ObjectEvaluator {
         self.is_erased_or_prop_type_in_scope(ty, depth, scope, env, false)
     }
 
-    /// Check whether `Term::Rec { arg_ty, ret_ty, .. }` returns an erased type, pushing the
-    /// required extra De Bruijn binder slot for `arg : arg_ty` (`R11-S3-01`, `R13-S3-01`)!
+    fn is_prop_data_name(&self, name: &str) -> bool {
+        matches!(
+            self.object.slots.get(&SlotPath::from_dotted(name)),
+            Some(ResolvedSlot::DataDecl { is_prop: true, .. })
+        )
+    }
+
+    fn subst_params_under_binders_eval(
+        &self,
+        ty: &Term,
+        type_args: &[Term],
+        extra_binders: usize,
+    ) -> Option<Term> {
+        if type_args.is_empty() {
+            self.charge_term_weight_div(ty, 16).ok()?;
+            return Some(ty.clone());
+        }
+        if extra_binders == 0 {
+            return self.subst_params_bounded_eval(ty, type_args);
+        }
+        let k_s = isize::try_from(extra_binders).ok()?;
+        let mut vals = Vec::with_capacity(type_args.len() + extra_binders);
+        for a in type_args {
+            vals.push(self.shift_bounded_eval(a, k_s)?);
+        }
+        for j in (0..extra_binders).rev() {
+            vals.push(Term::Var(j));
+        }
+        self.subst_params_bounded_eval(ty, &vals)
+    }
+
+    fn build_rec_pi(
+        index_params: &[(Usage, Term)],
+        mult: Usage,
+        arg_ty: &Term,
+        ret_ty: &Term,
+    ) -> Term {
+        let mut acc = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
+        for (im, ity) in index_params.iter().rev() {
+            acc = Term::pi(*im, ity.clone(), acc);
+        }
+        acc
+    }
+
+    /// Check whether `Term::Rec { index_params, arg_ty, ret_ty, .. }` returns an erased type,
+    /// pushing the required De Bruijn binder slots for `index_params` + `arg : arg_ty` (`R11-S3-01`, `R13-S3-01`)!
     fn is_rec_ret_erased<'a>(
         &'a self,
+        index_params: &[(Usage, Term)],
         arg_ty: &Term,
         ret_ty: &Term,
         scope: &mut ErasureScope<'a>,
         env: &[EnvSlot],
         depth: usize,
     ) -> bool {
+        let saved = scope.len();
+        for (_, ity) in index_params {
+            let pf = self.is_prop_family_binder(ity, 8);
+            let hint = self.local_ty_shared(ity);
+            scope.push(false, hint, pf);
+        }
         let arg_pf = self.is_prop_family_binder(arg_ty, 8);
         let hint = self.local_ty_shared(arg_ty);
         scope.push(false, hint, arg_pf);
         let res = self.is_erased_type_in_scope(ret_ty, depth, scope, env);
-        scope.pop();
+        scope.truncate(saved);
         res
     }
 
@@ -2352,13 +2449,16 @@ impl ObjectEvaluator {
             },
             Term::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
-                if matches!(
-                    self.unfold_type_head(ret_ty, 8).as_ref(),
-                    Term::Sort(Sort::Borrow(_))
-                ) {
+                if *motive_arity == 0
+                    && matches!(
+                        self.unfold_type_head(ret_ty, 8).as_ref(),
+                        Term::Sort(Sort::Borrow(_))
+                    )
+                {
                     return true;
                 }
                 if let Some(Value::Data {
@@ -2811,12 +2911,19 @@ impl ObjectEvaluator {
                     _ => false,
                 }
             }
-            Term::Rec { ret_ty, .. } => {
+            Term::Rec {
+                index_params,
+                ret_ty,
+                ..
+            } => {
                 let u = self.unfold_type_head(ret_ty, 8);
                 match u.as_ref() {
                     Term::Sort(Sort::Val(_, _) | Sort::Comp(_, _) | Sort::Borrow(_)) => true,
-                    Term::Var(idx) => self.is_non_prop_sort_var(*idx, &scope, env),
-                    _ => self.is_runnable_type_fn_ty_in_env(ret_ty, env),
+                    Term::Var(idx) if index_params.is_empty() => {
+                        self.is_non_prop_sort_var(*idx, &scope, env)
+                    }
+                    _ if index_params.is_empty() => self.is_runnable_type_fn_ty_in_env(ret_ty, env),
+                    _ => false,
                 }
             }
             Term::If {
@@ -2825,7 +2932,11 @@ impl ObjectEvaluator {
                 self.is_runnable_type_fn_term_depth(then_br, env, depth - 1)
                     || self.is_runnable_type_fn_term_depth(else_br, env, depth - 1)
             }
-            Term::Match { ret_ty, .. } => self.is_runnable_type_fn_ty_in_env(ret_ty, env),
+            Term::Match {
+                motive_arity,
+                ret_ty,
+                ..
+            } => *motive_arity == 0 && self.is_runnable_type_fn_ty_in_env(ret_ty, env),
             _ => false,
         }
     }
@@ -2949,6 +3060,7 @@ impl ObjectEvaluator {
     #[inline(never)]
     fn match_erased_short_circuit(
         self: &Arc<Self>,
+        motive_arity: usize,
         ret_ty: &Term,
         arms: &[glam_kernel::MatchArm],
         env: &[EnvSlot],
@@ -2956,10 +3068,16 @@ impl ObjectEvaluator {
         task_live: &mut usize,
     ) -> Result<Option<Value>, EvalError> {
         let mut ret_scope = ErasureScope::new();
+        if motive_arity > 0 {
+            ret_scope.push_falses(motive_arity);
+        }
         let ret_is_prop = self.is_prop_type_in_scope(ret_ty, 16, &mut ret_scope, env);
         self.check_step_budget()?;
         if ret_is_prop {
             return Ok(Some(Value::Erased));
+        }
+        if motive_arity > 0 {
+            return Ok(None);
         }
         let ret_erased = self.type_is_erased_runtime(ret_ty, env, depth, task_live)?;
         self.check_step_budget()?;
@@ -3253,17 +3371,12 @@ impl ObjectEvaluator {
             .enumerate()
             .map(|(i, v)| {
                 let fty_opt: Option<Term> = match slot_opt {
-                    Some(ResolvedSlot::DataDecl { ctors, .. }) => ctors
+                    Some(ResolvedSlot::DataDecl { params, ctors, .. }) => ctors
                         .get(ctor_idx)
                         .and_then(|c| c.fields.get(i))
                         .and_then(|(_, fty)| {
-                            if targs.is_empty() {
-                                self.charge_term_weight_div(fty, 16)
-                                    .ok()
-                                    .map(|_| fty.clone())
-                            } else {
-                                self.subst_params_bounded_eval(fty, &targs)
-                            }
+                            let p = params.len().min(targs.len());
+                            self.subst_params_under_binders_eval(fty, &targs[..p], i)
                         }),
                     Some(ResolvedSlot::StructDecl { fields: sfs, .. }) => {
                         sfs.get(i).and_then(|(_, fty)| {
@@ -3872,8 +3985,13 @@ impl ObjectEvaluator {
                 }
                 Some(UnfoldTerm::Owned((**sigma_ty).clone()))
             }
-            Term::Match { ret_ty, .. } => {
-                if (small_only && !is_small_term(ret_ty))
+            Term::Match {
+                motive_arity,
+                ret_ty,
+                ..
+            } => {
+                if *motive_arity > 0
+                    || (small_only && !is_small_term(ret_ty))
                     || self.charge_term_weight_div(ret_ty, 16).is_err()
                 {
                     return None;
@@ -3882,20 +4000,28 @@ impl ObjectEvaluator {
             }
             Term::Rec {
                 mult,
+                index_params,
                 arg_ty,
                 ret_ty,
                 ..
             } => {
-                if (small_only && (!is_small_term(arg_ty) || !is_small_term(ret_ty)))
+                if (small_only
+                    && (index_params.iter().any(|(_, t)| !is_small_term(t))
+                        || !is_small_term(arg_ty)
+                        || !is_small_term(ret_ty)))
+                    || index_params
+                        .iter()
+                        .any(|(_, t)| self.charge_term_weight_div(t, 16).is_err())
                     || self.charge_term_weight_div(arg_ty, 16).is_err()
                     || self.charge_term_weight_div(ret_ty, 16).is_err()
                 {
                     return None;
                 }
-                Some(UnfoldTerm::Owned(Term::pi(
+                Some(UnfoldTerm::Owned(Self::build_rec_pi(
+                    index_params,
                     *mult,
-                    (**arg_ty).clone(),
-                    (**ret_ty).clone(),
+                    arg_ty,
+                    ret_ty,
                 )))
             }
             Term::Lam {
@@ -4301,9 +4427,12 @@ impl ObjectEvaluator {
                 scope.pop();
                 res
             }
-            Term::Rec { arg_ty, ret_ty, .. } => {
-                self.is_rec_ret_erased(arg_ty, ret_ty, scope, env, 8)
-            }
+            Term::Rec {
+                index_params,
+                arg_ty,
+                ret_ty,
+                ..
+            } => self.is_rec_ret_erased(index_params, arg_ty, ret_ty, scope, env, 8),
             Term::Pair { sigma_ty, .. } => self.is_erased_type_in_scope(sigma_ty, 8, scope, env),
             // `LazyTy(T)` has sort `ensure_sort(T)` in `glam-kernel` (`Lazy Prop : Type 0` is NOT
             // erased, while `Lazy (Eq ...) : Prop` IS erased, `R13-S3-02`, `R14-S3-02`)!
@@ -4498,8 +4627,22 @@ impl ObjectEvaluator {
                 self.is_erased_proof_term_in_scope(then_br, env, depth - 1, scope)
                     && self.is_erased_proof_term_in_scope(else_br, env, depth - 1, scope)
             }
-            Term::Match { ret_ty, arms, .. } => {
-                if self.is_erased_type_in_scope(ret_ty, 8, scope, env)
+            Term::Match {
+                motive_arity,
+                ret_ty,
+                arms,
+                ..
+            } => {
+                let ret_e = if *motive_arity == 0 {
+                    self.is_erased_type_in_scope(ret_ty, 8, scope, env)
+                } else {
+                    let saved = scope.len();
+                    scope.push_falses(*motive_arity);
+                    let r = self.is_prop_type_in_scope(ret_ty, 8, scope, env);
+                    scope.truncate(saved);
+                    r
+                };
+                if ret_e
                     || self
                         .lookup_env_val(term, env, scope.len(), 6)
                         .is_some_and(Value::is_erased)
@@ -4564,6 +4707,7 @@ impl ObjectEvaluator {
                 };
                 self.app_ret_type_is_erased(head_ty, &spine, scope, env)
             }
+            Term::Ctor { data_name, .. } => self.is_prop_data_name(data_name),
             _ => false,
         }
     }
@@ -4734,9 +4878,9 @@ impl ObjectEvaluator {
                             Ok(val.clone())
                         }
                     }
-                    EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
-                        Err(EvalError::FirstClassFunctionEscaped)
-                    }
+                    EnvSlot::SecondClass { .. }
+                    | EnvSlot::PartialBuiltin { .. }
+                    | EnvSlot::PartialRec { .. } => Err(EvalError::FirstClassFunctionEscaped),
                 }
             }
             Term::Global(key) => match key {
@@ -4762,9 +4906,15 @@ impl ObjectEvaluator {
                     Err(EvalError::FirstClassFunctionEscaped)
                 }
             }
-            Term::Rec { arg_ty, ret_ty, .. } => {
+            Term::Rec {
+                index_params,
+                arg_ty,
+                ret_ty,
+                ..
+            } => {
                 let mut scope = ErasureScope::new();
-                let erased = self.is_rec_ret_erased(arg_ty, ret_ty, &mut scope, env, 16);
+                let erased =
+                    self.is_rec_ret_erased(index_params, arg_ty, ret_ty, &mut scope, env, 16);
                 self.check_step_budget()?;
                 if erased {
                     Ok(Value::Erased)
@@ -5016,6 +5166,9 @@ impl ObjectEvaluator {
                     self.charge_steps(fields.len() / 8)?;
                 }
                 let slot_opt = self.object.slots.get(&SlotPath::from_dotted(data_name));
+                if matches!(slot_opt, Some(ResolvedSlot::DataDecl { is_prop: true, .. })) {
+                    return Ok(Value::Erased);
+                }
                 let mut vals = Vec::with_capacity(fields.len());
                 for (i, f) in fields.iter().enumerate() {
                     let (field_is_zero, field_ty_opt): (bool, Option<Cow<'_, Term>>) =
@@ -5024,10 +5177,15 @@ impl ObjectEvaluator {
                                 .get(*ctor_idx)
                                 .and_then(|c| c.fields.get(i))
                                 .map(|(u, fty)| {
-                                    let inst = if type_args.is_empty() {
+                                    let inst = if *u == Usage::Zero {
+                                        None
+                                    } else if type_args.is_empty() && i == 0 {
                                         Some(Cow::Borrowed(fty))
                                     } else {
-                                        self.subst_params_bounded_eval(fty, type_args)
+                                        let mut env_vals = Vec::with_capacity(type_args.len() + i);
+                                        env_vals.extend_from_slice(type_args);
+                                        env_vals.extend_from_slice(&fields[..i]);
+                                        self.subst_params_bounded_eval(fty, &env_vals)
                                             .map(Cow::Owned)
                                     };
                                     (*u == Usage::Zero, inst)
@@ -5076,18 +5234,30 @@ impl ObjectEvaluator {
             }
             Term::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
-                if let Some(short) =
-                    self.match_erased_short_circuit(ret_ty, arms, env, depth, task_live)?
-                {
+                if let Some(short) = self.match_erased_short_circuit(
+                    *motive_arity,
+                    ret_ty,
+                    arms,
+                    env,
+                    depth,
+                    task_live,
+                )? {
                     return Ok(short);
                 }
-                let Some((data_name, ctor_idx, fields)) = self
-                    .eval_inner(scrutinee, env, depth + 1, task_live)?
-                    .into_data()
-                else {
+                let scrut_val = self.eval_inner(scrutinee, env, depth + 1, task_live)?;
+                if scrut_val.is_erased() && arms.len() == 1 {
+                    let arm = &arms[0];
+                    let mut next_env = self.extend_env_metered(env, arm.field_count)?;
+                    for _ in 0..arm.field_count {
+                        next_env.push(EnvSlot::val(Value::Erased));
+                    }
+                    return self.eval_inner(&arm.body, &mut next_env, depth + 1, task_live);
+                }
+                let Some((data_name, ctor_idx, fields)) = scrut_val.into_data() else {
                     return Err(EvalError::TypeError("Match expected inductive Data".into()));
                 };
                 let match_overhead = (arms.len() / 16).saturating_add(fields.len() / 16);
@@ -5344,7 +5514,9 @@ impl ObjectEvaluator {
             if used_vars.contains(&db_idx) {
                 if matches!(
                     s,
-                    EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. }
+                    EnvSlot::SecondClass { .. }
+                        | EnvSlot::PartialBuiltin { .. }
+                        | EnvSlot::PartialRec { .. }
                 ) {
                     return Err(EvalError::FirstClassFunctionEscaped);
                 }
@@ -5517,10 +5689,16 @@ impl ObjectEvaluator {
                     ty_hint: None,
                 })
             }
-            Term::Rec { arg_ty, ret_ty, .. } => {
+            Term::Rec {
+                index_params,
+                arg_ty,
+                ret_ty,
+                ..
+            } => {
                 let mut scope = ErasureScope::new();
-                let erased = self.is_rec_ret_erased(arg_ty, ret_ty, &mut scope, env, 16)
-                    && !self.is_runnable_type_fn_term(term, env);
+                let erased =
+                    self.is_rec_ret_erased(index_params, arg_ty, ret_ty, &mut scope, env, 16)
+                        && !self.is_runnable_type_fn_term(term, env);
                 self.check_step_budget()?;
                 if erased {
                     let slot = self.erased_slot_for_term(term, env);
@@ -5702,22 +5880,38 @@ impl ObjectEvaluator {
             }
             Term::Match {
                 scrutinee,
+                motive_arity,
                 ret_ty,
                 arms,
             } => {
                 self.charge_steps(1)?;
-                let ret_erased = self.type_is_erased_runtime(ret_ty, env, depth, task_live)?
-                    && !self.is_runnable_type_fn_ty_in_env(ret_ty, env);
+                let ret_erased = if *motive_arity == 0 {
+                    self.type_is_erased_runtime(ret_ty, env, depth, task_live)?
+                        && !self.is_runnable_type_fn_ty_in_env(ret_ty, env)
+                } else {
+                    let mut mscope = ErasureScope::new();
+                    mscope.push_falses(*motive_arity);
+                    self.is_prop_type_in_scope(ret_ty, 16, &mut mscope, env)
+                };
                 self.check_step_budget()?;
                 if ret_erased {
-                    let (pf, etv, btv, nps) =
-                        self.eval_dynamic_type_flags(Some(ret_ty), term, env, depth, task_live)?;
+                    let (pf, etv, btv, nps) = if *motive_arity == 0 {
+                        self.eval_dynamic_type_flags(Some(ret_ty), term, env, depth, task_live)?
+                    } else {
+                        (false, true, false, false)
+                    };
                     return Ok(EnvSlot::erased_full(pf, etv, btv, nps));
                 }
-                let Some((data_name, ctor_idx, fields)) = self
-                    .eval_inner(scrutinee, env, depth + 1, task_live)?
-                    .into_data()
-                else {
+                let scrut_val = self.eval_inner(scrutinee, env, depth + 1, task_live)?;
+                if scrut_val.is_erased() && arms.len() == 1 {
+                    let arm = &arms[0];
+                    let mut next_env = self.extend_env_metered(env, arm.field_count)?;
+                    for _ in 0..arm.field_count {
+                        next_env.push(EnvSlot::val(Value::Erased));
+                    }
+                    return self.eval_to_slot(&arm.body, &mut next_env, mult, depth + 1, task_live);
+                }
+                let Some((data_name, ctor_idx, fields)) = scrut_val.into_data() else {
                     return Err(EvalError::TypeError("Match expected inductive Data".into()));
                 };
                 let match_overhead = (arms.len() / 16).saturating_add(fields.len() / 16);
@@ -5972,6 +6166,27 @@ impl ObjectEvaluator {
                         return self.eval_builtin_pending_to_slot(
                             builtin,
                             args.into(),
+                            res_mult,
+                            depth + 1,
+                            task_live,
+                        );
+                    }
+                    EnvSlot::PartialRec {
+                        term: rec_t,
+                        env: rec_e,
+                        mut applied,
+                    } => {
+                        let snap = self.snapshot_env(env)?;
+                        for a in spine {
+                            applied.push(PendingArg::Uneval {
+                                term: self.clone_term_metered_arc(a)?,
+                                env: Arc::clone(&snap),
+                            });
+                        }
+                        return self.apply_callable_to_slot(
+                            CallableRoot::Shared(rec_t),
+                            self.clone_env_metered(&rec_e)?,
+                            applied.into(),
                             res_mult,
                             depth + 1,
                             task_live,
@@ -6334,8 +6549,42 @@ impl ObjectEvaluator {
                             cur_ref = body;
                         }
                         Term::Rec {
-                            mult, arg_ty, body, ..
+                            mult,
+                            index_params,
+                            arg_ty,
+                            body,
+                            ..
                         } => {
+                            let q = index_params.len();
+                            let rec_arc = match &root {
+                                CallableRoot::Shared(a) if std::ptr::eq(cur_ref, a.as_ref()) => {
+                                    Arc::clone(a)
+                                }
+                                _ => self.clone_term_metered_arc(cur_ref)?,
+                            };
+                            if args.len() < q + 1 {
+                                return Ok(EnvSlot::PartialRec {
+                                    term: rec_arc,
+                                    env: self.snapshot_env(&cur_env)?,
+                                    applied: args.into_iter().collect(),
+                                });
+                            }
+                            let rec_snap = self.snapshot_env(&cur_env)?;
+                            let mut idx_slots = Vec::with_capacity(q);
+                            let base_len = cur_env.len();
+                            for (im, ity) in index_params {
+                                let iarg = args.pop_front().unwrap();
+                                let ierased = *im == Usage::Zero
+                                    || self.is_erased_type_in_env(ity, 16, &cur_env);
+                                self.check_step_budget()?;
+                                let ieff = if ierased { Usage::Zero } else { *im };
+                                let ihint = project_small_closed_ty_hint(ity);
+                                let islot = self
+                                    .force_pending_arg(iarg, ieff, depth + 1, task_live)?
+                                    .with_ty_hint(ihint);
+                                cur_env.push(islot.clone());
+                                idx_slots.push(islot);
+                            }
                             let arg = args.pop_front().unwrap();
                             let rem_lams = args.len();
                             let arg_erased = *mult == Usage::Zero
@@ -6373,18 +6622,14 @@ impl ObjectEvaluator {
                             } else {
                                 slot
                             };
-                            let rec_arc = match &root {
-                                CallableRoot::Shared(a) if std::ptr::eq(cur_ref, a.as_ref()) => {
-                                    Arc::clone(a)
-                                }
-                                _ => self.clone_term_metered_arc(cur_ref)?,
-                            };
+                            cur_env.truncate(base_len);
                             let rec_self = EnvSlot::SecondClass {
                                 term: rec_arc,
-                                env: self.snapshot_env(&cur_env)?,
+                                env: rec_snap,
                                 ty_hint: None,
                             };
                             cur_env.push(rec_self);
+                            cur_env.extend(idx_slots);
                             cur_env.push(slot);
                             cur_ref = body;
                         }
@@ -6496,27 +6741,43 @@ impl ObjectEvaluator {
                         }
                         Term::Match {
                             scrutinee,
+                            motive_arity,
                             ret_ty,
                             arms,
                         } => {
-                            let ret_erased = self
-                                .type_is_erased_runtime(ret_ty, &cur_env, depth, task_live)?
-                                && !self.is_runnable_type_fn_ty_in_env(ret_ty, &cur_env);
+                            let ret_erased = if *motive_arity == 0 {
+                                self.type_is_erased_runtime(ret_ty, &cur_env, depth, task_live)?
+                                    && !self.is_runnable_type_fn_ty_in_env(ret_ty, &cur_env)
+                            } else {
+                                let mut mscope = ErasureScope::new();
+                                mscope.push_falses(*motive_arity);
+                                self.is_prop_type_in_scope(ret_ty, 16, &mut mscope, &cur_env)
+                            };
                             self.check_step_budget()?;
                             if ret_erased {
-                                let (pf, etv, btv, nps) = self.eval_dynamic_type_flags(
-                                    Some(ret_ty),
-                                    cur_ref,
-                                    &cur_env,
-                                    depth,
-                                    task_live,
-                                )?;
+                                let (pf, etv, btv, nps) = if *motive_arity == 0 {
+                                    self.eval_dynamic_type_flags(
+                                        Some(ret_ty),
+                                        cur_ref,
+                                        &cur_env,
+                                        depth,
+                                        task_live,
+                                    )?
+                                } else {
+                                    (false, true, false, false)
+                                };
                                 return Ok(EnvSlot::erased_full(pf, etv, btv, nps));
                             }
-                            let Some((data_name, ctor_idx, fields)) = self
-                                .eval_inner(scrutinee, &mut cur_env, depth + 1, task_live)?
-                                .into_data()
-                            else {
+                            let scrut_val =
+                                self.eval_inner(scrutinee, &mut cur_env, depth + 1, task_live)?;
+                            if scrut_val.is_erased() && arms.len() == 1 {
+                                for _ in 0..arms[0].field_count {
+                                    cur_env.push(EnvSlot::val(Value::Erased));
+                                }
+                                cur_ref = &arms[0].body;
+                                continue;
+                            }
+                            let Some((data_name, ctor_idx, fields)) = scrut_val.into_data() else {
                                 return Err(EvalError::TypeError(
                                     "Match expected inductive Data".into(),
                                 ));
@@ -6554,6 +6815,22 @@ impl ObjectEvaluator {
                                     combined.extend(args);
                                     return self.eval_builtin_pending_to_slot(
                                         builtin,
+                                        combined,
+                                        res_mult,
+                                        depth + 1,
+                                        task_live,
+                                    );
+                                }
+                                EnvSlot::PartialRec {
+                                    term,
+                                    env,
+                                    applied: prev,
+                                } => {
+                                    let mut combined: VecDeque<PendingArg> = prev.into();
+                                    combined.extend(args);
+                                    return self.apply_callable_to_slot(
+                                        CallableRoot::Shared(term),
+                                        self.clone_env_metered(&env)?,
                                         combined,
                                         res_mult,
                                         depth + 1,
@@ -6894,7 +7171,9 @@ impl ObjectEvaluator {
                     task_live,
                 )? {
                     EnvSlot::Val { val, .. } => val,
-                    EnvSlot::SecondClass { .. } | EnvSlot::PartialBuiltin { .. } => {
+                    EnvSlot::SecondClass { .. }
+                    | EnvSlot::PartialBuiltin { .. }
+                    | EnvSlot::PartialRec { .. } => {
                         return Err(EvalError::FirstClassFunctionEscaped);
                     }
                 };
@@ -7166,6 +7445,21 @@ impl ObjectEvaluator {
                             task_live,
                         )
                     }
+                    EnvSlot::PartialRec {
+                        term: rec_t,
+                        env: rec_e,
+                        mut applied,
+                    } => {
+                        applied.extend(args);
+                        self.apply_callable_to_slot(
+                            CallableRoot::Shared(rec_t),
+                            self.clone_env_metered(&rec_e)?,
+                            applied.into(),
+                            res_mult,
+                            depth + 1,
+                            task_live,
+                        )
+                    }
                     EnvSlot::Val {
                         val: Value::Erased,
                         prop_family,
@@ -7230,6 +7524,23 @@ impl ObjectEvaluator {
                 let mut combined: VecDeque<PendingArg> = prev.iter().cloned().collect();
                 combined.extend(pending);
                 self.eval_builtin_pending_to_val(*builtin, combined, depth, task_live)
+            }
+            EnvSlot::PartialRec {
+                term,
+                env,
+                applied: prev,
+            } => {
+                let mut combined: VecDeque<PendingArg> = prev.iter().cloned().collect();
+                combined.extend(pending);
+                self.apply_callable_to_slot(
+                    CallableRoot::Shared(Arc::clone(term)),
+                    self.clone_env_metered(env)?,
+                    combined,
+                    Usage::Many,
+                    depth,
+                    task_live,
+                )?
+                .into_value()
             }
             EnvSlot::Val {
                 val: Value::Erased,
@@ -7958,34 +8269,55 @@ impl ObjectEvaluator {
                         }
                         Term::Rec {
                             mult,
+                            index_params,
                             arg_ty,
                             ret_ty,
                             body,
-                            ..
                         } => {
-                            let erased =
-                                self.is_rec_ret_erased(arg_ty, ret_ty, &mut scope, env, 16);
+                            let erased = self.is_rec_ret_erased(
+                                index_params,
+                                arg_ty,
+                                ret_ty,
+                                &mut scope,
+                                env,
+                                16,
+                            );
                             self.check_step_budget()?;
                             if !erased {
+                                for (_, ity) in index_params {
+                                    self.charge_term_weight_div(ity, 16)?;
+                                }
+                                self.charge_term_weight_div(arg_ty, 16)?;
+                                self.charge_term_weight_div(ret_ty, 16)?;
+                                let rec_ty = LocalTy::Shared(Arc::new(Self::build_rec_pi(
+                                    index_params,
+                                    *mult,
+                                    arg_ty,
+                                    ret_ty,
+                                )));
+                                stack.push(FreeVarAction::PopTo(scope.len()));
+                                scope.push(false, rec_ty, false);
+                                for (im, ity) in index_params {
+                                    let ie = *im == Usage::Zero
+                                        || self.is_erased_type_in_scope(ity, 16, &mut scope, env);
+                                    self.check_step_budget()?;
+                                    let ipf = self.is_prop_family_binder(ity, 8);
+                                    self.check_step_budget()?;
+                                    let shifted_ity = self
+                                        .shift_bounded_eval(ity, 1)
+                                        .map(|t| LocalTy::Shared(Arc::new(t)))
+                                        .unwrap_or(LocalTy::None);
+                                    scope.push(ie, shifted_ity, ipf);
+                                }
                                 let arg_e = *mult == Usage::Zero
                                     || self.is_erased_type_in_scope(arg_ty, 16, &mut scope, env);
                                 self.check_step_budget()?;
                                 let arg_pf = self.is_prop_family_binder(arg_ty, 8);
                                 self.check_step_budget()?;
-                                self.charge_term_weight_div(arg_ty, 16)?;
-                                self.charge_term_weight_div(ret_ty, 16)?;
-                                let rec_ty = LocalTy::Shared(Arc::new(Term::pi(
-                                    *mult,
-                                    (**arg_ty).clone(),
-                                    (**ret_ty).clone(),
-                                )));
-                                // Shift `arg_ty` by `+1` for `rec_self` matching kernel `with_rec_locals` (`R11-S3-02`)!
                                 let shifted_arg_ty = self
                                     .shift_bounded_eval(arg_ty, 1)
                                     .map(|t| LocalTy::Shared(Arc::new(t)))
                                     .unwrap_or(LocalTy::None);
-                                stack.push(FreeVarAction::PopTo(scope.len()));
-                                scope.push(false, rec_ty, false);
                                 scope.push(arg_e, shifted_arg_ty, arg_pf);
                                 stack.push(FreeVarAction::Visit(body));
                             }
@@ -8131,37 +8463,59 @@ impl ObjectEvaluator {
                                 }
                                 Term::Rec {
                                     mult,
+                                    index_params,
                                     arg_ty,
                                     ret_ty,
                                     body,
-                                    ..
                                 } => {
                                     let saved = scope.len();
-                                    if let Some(first) = erased_args.first_mut() {
-                                        *first = *mult == Usage::Zero
+                                    let q = index_params.len();
+                                    for (j, (im, ity)) in index_params.iter().enumerate() {
+                                        if let Some(slot) = erased_args.get_mut(j) {
+                                            *slot = *im == Usage::Zero
+                                                || self.is_erased_type_in_scope(
+                                                    ity, 16, &mut scope, env,
+                                                );
+                                            self.check_step_budget()?;
+                                        }
+                                    }
+                                    if let Some(arg_slot) = erased_args.get_mut(q) {
+                                        *arg_slot = *mult == Usage::Zero
                                             || self.is_erased_type_in_scope(
                                                 arg_ty, 16, &mut scope, env,
                                             );
                                         self.check_step_budget()?;
                                     }
-                                    if erased_args.len() > 1 {
+                                    if erased_args.len() > q + 1 {
                                         let arg_pf = self.is_prop_family_binder(arg_ty, 8);
                                         self.check_step_budget()?;
+                                        for (_, ity) in index_params {
+                                            self.charge_term_weight_div(ity, 16)?;
+                                        }
                                         self.charge_term_weight_div(arg_ty, 16)?;
                                         self.charge_term_weight_div(ret_ty, 16)?;
-                                        let rec_ty = LocalTy::Shared(Arc::new(Term::pi(
+                                        let rec_ty = LocalTy::Shared(Arc::new(Self::build_rec_pi(
+                                            index_params,
                                             *mult,
-                                            (**arg_ty).clone(),
-                                            (**ret_ty).clone(),
+                                            arg_ty,
+                                            ret_ty,
                                         )));
                                         let shifted_arg_ty = self
                                             .shift_bounded_eval(arg_ty, 1)
                                             .map(|t| LocalTy::Shared(Arc::new(t)))
                                             .unwrap_or(LocalTy::None);
                                         scope.push(false, rec_ty, false);
-                                        scope.push(erased_args[0], shifted_arg_ty, arg_pf);
+                                        for (j, (_, ity)) in index_params.iter().enumerate() {
+                                            let ipf = self.is_prop_family_binder(ity, 8);
+                                            let s_ity = self
+                                                .shift_bounded_eval(ity, 1)
+                                                .map(|t| LocalTy::Shared(Arc::new(t)))
+                                                .unwrap_or(LocalTy::None);
+                                            scope.push(erased_args[j], s_ity, ipf);
+                                        }
+                                        scope.push(erased_args[q], shifted_arg_ty, arg_pf);
                                         let mut cur = body.as_ref();
-                                        let mut idx = 1usize;
+                                        let mut idx = q + 1;
                                         while idx < erased_args.len() {
                                             if let Term::Lam {
                                                 mult,
@@ -8450,11 +8804,19 @@ impl ObjectEvaluator {
                         }
                         Term::Match {
                             scrutinee,
+                            motive_arity,
                             ret_ty,
                             arms,
                         } => {
-                            let ret_erased =
-                                self.is_erased_type_in_scope(ret_ty, 16, &mut scope, env);
+                            let ret_erased = if *motive_arity == 0 {
+                                self.is_erased_type_in_scope(ret_ty, 16, &mut scope, env)
+                            } else {
+                                let saved_m = scope.len();
+                                scope.push_falses(*motive_arity);
+                                let r = self.is_prop_type_in_scope(ret_ty, 16, &mut scope, env);
+                                scope.truncate(saved_m);
+                                r
+                            };
                             self.check_step_budget()?;
                             if ret_erased {
                                 continue;
@@ -8518,21 +8880,20 @@ impl ObjectEvaluator {
                                             .slots
                                             .get(&SlotPath::from_dotted(dname))?
                                         {
-                                            ResolvedSlot::DataDecl { ctors, .. } => {
+                                            ResolvedSlot::DataDecl { params, ctors, .. } => {
                                                 let ctor = ctors.get(a.ctor_idx)?;
                                                 if ctor.fields.len() != a.field_count {
                                                     return None;
                                                 }
+                                                let p = params.len().min(targs.len());
+                                                let p_args = &targs[..p];
                                                 let mut es = Vec::with_capacity(a.field_count);
                                                 for (fi, (u, fty)) in ctor.fields.iter().enumerate()
                                                 {
-                                                    let inst_opt = if targs.is_empty() {
-                                                        self.charge_term_weight_div(fty, 16)
-                                                            .ok()
-                                                            .map(|_| fty.clone())
-                                                    } else {
-                                                        self.subst_params_bounded_eval(fty, targs)
-                                                    };
+                                                    let inst_opt = self
+                                                        .subst_params_under_binders_eval(
+                                                            fty, p_args, fi,
+                                                        );
                                                     let is_e = *u == Usage::Zero
                                                         || inst_opt.as_ref().is_some_and(|it| {
                                                             self.is_erased_type_in_scope(
@@ -8543,17 +8904,7 @@ impl ObjectEvaluator {
                                                         inst_opt.as_ref().is_some_and(|it| {
                                                             self.is_prop_family_binder(it, 8)
                                                         });
-                                                    // Shift instantiated field type by `+fi` matching kernel `push_match_arm_fields` (`R11-S3-02`)!
                                                     let hint = inst_opt
-                                                        .and_then(|it| {
-                                                            if fi == 0 {
-                                                                Some(it)
-                                                            } else {
-                                                                let fi_s =
-                                                                    isize::try_from(fi).ok()?;
-                                                                self.shift_bounded_eval(&it, fi_s)
-                                                            }
-                                                        })
                                                         .map(|it| LocalTy::Shared(Arc::new(it)))
                                                         .unwrap_or(LocalTy::None);
                                                     es.push((is_e, hint, is_pf));
@@ -9049,9 +9400,11 @@ fn runtime_var_uses_at_most_one_bounded(
                     0
                 }
             }
-            Term::Rec { body, .. } => {
+            Term::Rec {
+                index_params, body, ..
+            } => {
                 if target
-                    .checked_add(2)
+                    .checked_add(index_params.len().saturating_add(2))
                     .is_none_or(|t| count_uses(body, t, 0, visited, max_nodes, depth - 1) > 0)
                 {
                     2

@@ -56,7 +56,9 @@ pub enum ResolvedSlot {
     /// Resolved open inductive `:data` variant object (constructors canonically sorted by name).
     DataDecl {
         params: Vec<(Usage, Term)>,
+        indices: Vec<(Usage, Term)>,
         ctors: Vec<CtorDecl>,
+        is_prop: bool,
         is_opaque: bool,
         mode: ResourceMode,
         impl_deps: BTreeSet<SlotPath>,
@@ -405,17 +407,28 @@ struct SubParentOp {
     replace_late_origins: Vec<Option<SlotPath>>,
 }
 
-/// Typed parameter/field list paired with its read dependencies (Phase 3–5 `ObjTerm`).
-type TypedFieldsWithDeps = (Vec<(Usage, ObjTerm)>, Vec<ReadDep>);
+/// Typed constructor fields + return indices paired with read dependencies (Phase 3–5 `ObjTerm`).
+type TypedFieldsWithDeps = (Vec<(Usage, ObjTerm)>, Vec<ObjTerm>, Vec<ReadDep>);
 
-/// Resolved `:data` header metadata (params + opacity + substructural mode + deps, Phase 3–5 `ObjTerm`).
-type DataHeaderWithDeps = (Vec<(Usage, ObjTerm)>, bool, ResourceMode, Vec<ReadDep>);
+/// Resolved `:data` header metadata (params, indices, is_prop, is_opaque, mode, deps; Phase 3–5 `ObjTerm`).
+type DataHeaderWithDeps = (
+    Vec<(Usage, ObjTerm)>,
+    Vec<(Usage, ObjTerm)>,
+    bool,
+    bool,
+    ResourceMode,
+    Vec<ReadDep>,
+);
+
+pub(crate) type RawCtorSpec = (String, Vec<(Usage, ObjTerm)>, Vec<ObjTerm>);
 
 /// Pre-kernel open `:data` schema metadata used during Phase 4–5 lowering over `ObjTerm`.
 #[derive(Clone, Debug)]
 pub(crate) struct RawDataInfo {
     pub(crate) params: Vec<(Usage, ObjTerm)>,
-    pub(crate) ctors: Vec<(String, Vec<(Usage, ObjTerm)>)>,
+    pub(crate) indices: Vec<(Usage, ObjTerm)>,
+    pub(crate) ctors: Vec<RawCtorSpec>,
+    pub(crate) is_prop: bool,
     pub(crate) is_opaque: bool,
     pub(crate) mode: ResourceMode,
     pub(crate) impl_deps: BTreeSet<SlotPath>,
@@ -442,7 +455,9 @@ impl RawStructInfo {
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedDataInfo {
     pub(crate) params: Vec<(Usage, Term)>,
+    pub(crate) indices: Vec<(Usage, Term)>,
     pub(crate) ctors: Vec<CtorDecl>,
+    pub(crate) is_prop: bool,
     pub(crate) is_opaque: bool,
     pub(crate) mode: ResourceMode,
     pub(crate) impl_deps: BTreeSet<SlotPath>,
@@ -705,11 +720,14 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             SlotOutcome::Term(pending) => {
                 resolved_terms.insert(path.clone(), pending);
             }
-            SlotOutcome::DataSchema(params, is_opaque, mode, deps) => {
-                data_headers.insert(path.clone(), (params, is_opaque, mode, deps));
+            SlotOutcome::DataSchema(params, indices, is_prop, is_opaque, mode, deps) => {
+                data_headers.insert(
+                    path.clone(),
+                    (params, indices, is_prop, is_opaque, mode, deps),
+                );
             }
-            SlotOutcome::CtorField(fields, deps) => {
-                ctor_fields.insert(path.clone(), (fields, deps));
+            SlotOutcome::CtorField(fields, ret_indices, deps) => {
+                ctor_fields.insert(path.clone(), (fields, ret_indices, deps));
             }
             SlotOutcome::StructSchema(is_opaque, mode) => {
                 struct_headers.insert(path.clone(), (is_opaque, mode));
@@ -722,7 +740,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
 
     // Phase 4: Assemble open `:data` and `:struct` schemas from surviving named child slots!
     let mut raw_data_schemas: BTreeMap<SlotPath, RawDataInfo> = BTreeMap::new();
-    for (dpath, (params, is_opaque, mode, header_deps)) in data_headers {
+    for (dpath, (params, indices, is_prop, is_opaque, mode, header_deps)) in data_headers {
         let mut ctors = Vec::new();
         let mut ctor_index = BTreeMap::new();
         let mut impl_deps: BTreeSet<SlotPath> = header_deps
@@ -732,13 +750,13 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                 _ => None,
             })
             .collect();
-        for (cpath, (fields, fdeps)) in &ctor_fields {
+        for (cpath, (fields, ret_indices, fdeps)) in &ctor_fields {
             if cpath.parent().as_ref() == Some(&dpath)
                 && let Some(cname) = cpath.leaf_name()
             {
                 let idx = ctors.len();
                 ctor_index.insert(cname.to_string(), idx);
-                ctors.push((cname.to_string(), fields.clone()));
+                ctors.push((cname.to_string(), fields.clone(), ret_indices.clone()));
                 for d in fdeps {
                     if let ReadDep::Impl { path, .. } = d {
                         impl_deps.insert(path.clone());
@@ -750,7 +768,9 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             dpath,
             RawDataInfo {
                 params,
+                indices,
                 ctors,
+                is_prop,
                 is_opaque,
                 mode,
                 impl_deps,
@@ -792,7 +812,7 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     // Record orphan `:ctor` / `:field` child paths (no owning header yet) + their referenced
     // type dependencies for scoped mutant cache soundness (`R12-S5-01`, `R13-S5-01`).
     let mut orphan_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
-    for (cpath, (fields, fdeps)) in &ctor_fields {
+    for (cpath, (fields, ret_indices, fdeps)) in &ctor_fields {
         if !cpath
             .parent()
             .is_some_and(|p| raw_data_schemas.contains_key(&p))
@@ -800,6 +820,9 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             let mut dep_set: BTreeSet<SlotPath> = fdeps.iter().map(|d| d.path().clone()).collect();
             for (_, fty) in fields {
                 collect_obj_refs(fty, &mut dep_set);
+            }
+            for ridx in ret_indices {
+                collect_obj_refs(ridx, &mut dep_set);
             }
             orphan_schema_deps.insert(cpath.clone(), dep_set.into_iter().collect());
         }
@@ -1011,9 +1034,15 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
         for (_, pty) in &mut info.params {
             *pty = lower_obj_term(pty, &mut ctx)?;
         }
-        for (_, cfields) in &mut info.ctors {
+        for (_, ity) in &mut info.indices {
+            *ity = lower_obj_term(ity, &mut ctx)?;
+        }
+        for (_, cfields, ret_indices) in &mut info.ctors {
             for (_, fty) in cfields {
                 *fty = lower_obj_term(fty, &mut ctx)?;
+            }
+            for ridx in ret_indices {
+                *ridx = lower_obj_term(ridx, &mut ctx)?;
             }
         }
         if !bdeps.is_empty() || !info.impl_deps.is_empty() {
@@ -1341,12 +1370,15 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
                         path: gsp,
                     });
                     let mut next = BTreeSet::new();
-                    for (_, pty) in &dinfo.params {
+                    for (_, pty) in dinfo.params.iter().chain(dinfo.indices.iter()) {
                         collect_obj_final_slots(pty, &mut next);
                     }
-                    for (_, cfields) in &dinfo.ctors {
+                    for (_, cfields, ret_indices) in &dinfo.ctors {
                         for (_, fty) in cfields {
                             collect_obj_final_slots(fty, &mut next);
+                        }
+                        for r in ret_indices {
+                            collect_obj_final_slots(r, &mut next);
                         }
                     }
                     worklist.extend(next);
@@ -1457,7 +1489,14 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
     }
     let mut data_hashes: BTreeMap<SlotPath, (InterfaceHash, ImplHash)> = BTreeMap::new();
     for (p, info) in &lowered_data {
-        let (ih, mh) = hash_data_decl(&info.params, &info.ctors, info.is_opaque, info.mode);
+        let (ih, mh) = hash_data_decl(
+            &info.params,
+            &info.indices,
+            &info.ctors,
+            info.is_prop,
+            info.is_opaque,
+            info.mode,
+        );
         iface_hashes.insert(p.clone(), ih);
         data_hashes.insert(p.clone(), (ih, mh));
     }
@@ -1514,7 +1553,9 @@ pub fn resolve_object(store: &mut SpecStore, root: SpecHash) -> Result<ResolvedO
             p,
             ResolvedSlot::DataDecl {
                 params: info.params,
+                indices: info.indices,
                 ctors: info.ctors,
+                is_prop: info.is_prop,
                 is_opaque: info.is_opaque,
                 mode: info.mode,
                 impl_deps: info.impl_deps,
@@ -1718,14 +1759,23 @@ fn collect_body_bundle_guards(
         SlotBody::Term { term, .. } => {
             collect_term_bundle_guards(term, raw_prefix, target_prefix, edge_map, out);
         }
-        SlotBody::DataSchema { params, .. } => {
-            for (_, ty) in params {
+        SlotBody::DataSchema {
+            params, indices, ..
+        } => {
+            for (_, ty) in params.iter().chain(indices.iter()) {
                 collect_term_bundle_guards(ty, raw_prefix, target_prefix, edge_map, out);
             }
         }
-        SlotBody::CtorField { fields, .. } => {
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            ..
+        } => {
             for (_, ty) in fields {
                 collect_term_bundle_guards(ty, raw_prefix, target_prefix, edge_map, out);
+            }
+            for r in ret_indices {
+                collect_term_bundle_guards(r, raw_prefix, target_prefix, edge_map, out);
             }
         }
         SlotBody::StructField { field_ty, .. } => {
@@ -2202,6 +2252,8 @@ fn transform_body(
         }
         SlotBody::DataSchema {
             params,
+            indices,
+            is_prop,
             is_opaque,
             mode,
             deps,
@@ -2213,15 +2265,28 @@ fn transform_body(
                     transform_term_only(ty, raw_prefix, raw_full, mapped_path, edge_map)?,
                 ));
             }
+            let mut m_indices = Vec::with_capacity(indices.len());
+            for (u, ty) in indices {
+                m_indices.push((
+                    *u,
+                    transform_term_only(ty, raw_prefix, raw_full, mapped_path, edge_map)?,
+                ));
+            }
             let m_deps = transform_deps(deps, raw_prefix, edge_map)?;
             Ok(SlotBody::DataSchema {
                 params: m_params,
+                indices: m_indices,
+                is_prop: *is_prop,
                 is_opaque: *is_opaque,
                 mode: *mode,
                 deps: m_deps,
             })
         }
-        SlotBody::CtorField { fields, deps } => {
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps,
+        } => {
             let mut m_fields = Vec::with_capacity(fields.len());
             for (u, ty) in fields {
                 m_fields.push((
@@ -2229,9 +2294,20 @@ fn transform_body(
                     transform_term_only(ty, raw_prefix, raw_full, mapped_path, edge_map)?,
                 ));
             }
+            let mut m_ret = Vec::with_capacity(ret_indices.len());
+            for r in ret_indices {
+                m_ret.push(transform_term_only(
+                    r,
+                    raw_prefix,
+                    raw_full,
+                    mapped_path,
+                    edge_map,
+                )?);
+            }
             let m_deps = transform_deps(deps, raw_prefix, edge_map)?;
             Ok(SlotBody::CtorField {
                 fields: m_fields,
+                ret_indices: m_ret,
                 deps: m_deps,
             })
         }
@@ -3977,6 +4053,8 @@ fn relativize_body(body: &SlotBody, prefix: &SlotPath) -> SlotBody {
         },
         SlotBody::DataSchema {
             params,
+            indices,
+            is_prop,
             is_opaque,
             mode,
             deps,
@@ -3985,14 +4063,27 @@ fn relativize_body(body: &SlotBody, prefix: &SlotPath) -> SlotBody {
                 .iter()
                 .map(|(u, ty)| (*u, relativize_term(ty, prefix)))
                 .collect(),
+            indices: indices
+                .iter()
+                .map(|(u, ty)| (*u, relativize_term(ty, prefix)))
+                .collect(),
+            is_prop: *is_prop,
             is_opaque: *is_opaque,
             mode: *mode,
             deps: relativize_deps(deps, prefix),
         },
-        SlotBody::CtorField { fields, deps } => SlotBody::CtorField {
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps,
+        } => SlotBody::CtorField {
             fields: fields
                 .iter()
                 .map(|(u, ty)| (*u, relativize_term(ty, prefix)))
+                .collect(),
+            ret_indices: ret_indices
+                .iter()
+                .map(|r| relativize_term(r, prefix))
                 .collect(),
             deps: relativize_deps(deps, prefix),
         },
@@ -4237,6 +4328,8 @@ fn remount_local_body(
         }),
         SlotBody::DataSchema {
             params,
+            indices,
+            is_prop,
             is_opaque,
             mode,
             deps,
@@ -4255,8 +4348,24 @@ fn remount_local_body(
                     )?,
                 ));
             }
+            let mut mi = Vec::with_capacity(indices.len());
+            for (u, ty) in indices {
+                mi.push((
+                    *u,
+                    remount_local_term(
+                        ty,
+                        raw_sub_prefix,
+                        target_prefix,
+                        edge_map,
+                        allow_root_anchor,
+                        prev_guard_map,
+                    )?,
+                ));
+            }
             Ok(SlotBody::DataSchema {
                 params: mp,
+                indices: mi,
+                is_prop: *is_prop,
                 is_opaque: *is_opaque,
                 mode: *mode,
                 deps: remount_local_deps(
@@ -4268,7 +4377,11 @@ fn remount_local_body(
                 )?,
             })
         }
-        SlotBody::CtorField { fields, deps } => {
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps,
+        } => {
             let mut mf = Vec::with_capacity(fields.len());
             for (u, ty) in fields {
                 mf.push((
@@ -4283,8 +4396,20 @@ fn remount_local_body(
                     )?,
                 ));
             }
+            let mut mr = Vec::with_capacity(ret_indices.len());
+            for r in ret_indices {
+                mr.push(remount_local_term(
+                    r,
+                    raw_sub_prefix,
+                    target_prefix,
+                    edge_map,
+                    allow_root_anchor,
+                    prev_guard_map,
+                )?);
+            }
             Ok(SlotBody::CtorField {
                 fields: mf,
+                ret_indices: mr,
                 deps: remount_local_deps(
                     deps,
                     raw_sub_prefix,
@@ -4554,8 +4679,15 @@ enum SlotOutcome {
         Vec<(ObjTerm, Vec<BundleGuard>)>,
     ),
     Term(PendingObjTermSlot),
-    DataSchema(Vec<(Usage, ObjTerm)>, bool, ResourceMode, Vec<ReadDep>),
-    CtorField(Vec<(Usage, ObjTerm)>, Vec<ReadDep>),
+    DataSchema(
+        Vec<(Usage, ObjTerm)>,
+        Vec<(Usage, ObjTerm)>,
+        bool,
+        bool,
+        ResourceMode,
+        Vec<ReadDep>,
+    ),
+    CtorField(Vec<(Usage, ObjTerm)>, Vec<ObjTerm>, Vec<ReadDep>),
     StructSchema(bool, ResourceMode),
     StructField(ObjTerm, Vec<ReadDep>),
 }
@@ -5744,7 +5876,7 @@ fn resolve_single_slot_clauses(
         .write_usize(clauses.len());
     // Hash active orphan/schema payloads (field usages, types, and deps) into `slot_provenance`
     // so editing an orphan `:ctor` or `:field` always changes its provenance digest (`R12-S5-01`).
-    if let Some((fields, fdeps)) = &active_ctor_field {
+    if let Some((fields, ret_indices, fdeps)) = &active_ctor_field {
         ph.write_u8(1).write_usize(fields.len());
         for (u, fty) in fields {
             ph.write_u8(match u {
@@ -5753,6 +5885,12 @@ fn resolve_single_slot_clauses(
                 Usage::Many => 2,
             });
             fty.encode(&mut ph);
+        }
+        if !ret_indices.is_empty() {
+            ph.write_usize(ret_indices.len());
+            for r in ret_indices {
+                r.encode(&mut ph);
+            }
         }
         ph.write_usize(fdeps.len());
         for d in fdeps {
@@ -5816,11 +5954,14 @@ fn resolve_single_slot_clauses(
     if currently_removed {
         return Ok((SlotOutcome::Removed, prov));
     }
-    if let Some((params, is_opaque, mode, deps)) = active_data_schema {
-        return Ok((SlotOutcome::DataSchema(params, is_opaque, mode, deps), prov));
+    if let Some((params, indices, is_prop, is_opaque, mode, deps)) = active_data_schema {
+        return Ok((
+            SlotOutcome::DataSchema(params, indices, is_prop, is_opaque, mode, deps),
+            prov,
+        ));
     }
-    if let Some((fields, deps)) = active_ctor_field {
-        return Ok((SlotOutcome::CtorField(fields, deps), prov));
+    if let Some((fields, ret_indices, deps)) = active_ctor_field {
+        return Ok((SlotOutcome::CtorField(fields, ret_indices, deps), prov));
     }
     if let Some((is_opaque, mode)) = active_struct_schema {
         return Ok((SlotOutcome::StructSchema(is_opaque, mode), prov));
@@ -5925,14 +6066,27 @@ fn apply_body(
         }
         SlotBody::DataSchema {
             params,
+            indices,
+            is_prop,
             is_opaque,
             mode,
             deps,
         } => {
-            *active_data_schema = Some((params.clone(), *is_opaque, *mode, deps.clone()));
+            *active_data_schema = Some((
+                params.clone(),
+                indices.clone(),
+                *is_prop,
+                *is_opaque,
+                *mode,
+                deps.clone(),
+            ));
         }
-        SlotBody::CtorField { fields, deps } => {
-            *active_ctor_field = Some((fields.clone(), deps.clone()));
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps,
+        } => {
+            *active_ctor_field = Some((fields.clone(), ret_indices.clone(), deps.clone()));
         }
         SlotBody::StructSchema { is_opaque, mode } => {
             *active_struct_schema = Some((*is_opaque, *mode));
@@ -6118,7 +6272,7 @@ pub(crate) fn collect_obj_final_slots(term: &ObjTerm, out: &mut BTreeSet<SlotPat
 
 fn is_obj_type_alias_contract(contract: &ObjTerm) -> bool {
     match contract {
-        ObjTerm::Sort(s) => !s.is_prop(),
+        ObjTerm::Sort(_) => true,
         ObjTerm::Pi { body_ty, .. } | ObjTerm::UsingPi { body_ty, .. } => {
             is_obj_type_alias_contract(body_ty)
         }
@@ -6259,15 +6413,17 @@ fn build_mode_env<'a>(
             env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct);
         }
     }
-    let data_items: Vec<_> = data_schemas
+    let data_items: Vec<crate::infer::IndGroupItem> = data_schemas
         .iter()
         .map(|(p, info)| {
-            (
+            glam_kernel::InductiveSpec::new(
                 p.env_symbol(),
                 info.params.clone(),
                 info.ctors.clone(),
                 info.mode,
             )
+            .with_indices(info.indices.clone())
+            .with_prop(info.is_prop)
         })
         .collect();
     let nom_structs: Vec<_> = struct_schemas
@@ -6294,13 +6450,10 @@ fn build_mode_env<'a>(
                     (u, fty.clone())
                 })
                 .collect();
-            full_group.push((
+            full_group.push(glam_kernel::InductiveSpec::new(
                 p.env_symbol(),
                 Vec::new(),
-                vec![CtorDecl {
-                    name: "Mk".to_string(),
-                    fields: cfields,
-                }],
+                vec![CtorDecl::new("Mk", cfields)],
                 info.mode,
             ));
         }
@@ -6313,13 +6466,25 @@ fn build_mode_env<'a>(
             scc.iter().map(|&i| full_group[i].clone()).collect();
         if env.register_inductive_group(scc_items).is_err() {
             for &i in &scc {
-                let (n, ps, _, m) = &full_group[i];
-                if env
-                    .register_inductive_group(vec![(n.clone(), ps.clone(), Vec::new(), *m)])
-                    .is_err()
-                {
-                    let _ =
-                        env.register_inductive_group(vec![(n.clone(), Vec::new(), Vec::new(), *m)]);
+                let it = &full_group[i];
+                let stub = glam_kernel::InductiveSpec::new(
+                    it.name.clone(),
+                    it.params.clone(),
+                    Vec::new(),
+                    it.mode,
+                )
+                .with_indices(it.indices.clone())
+                .with_prop(it.is_prop);
+                if env.register_inductive_group(vec![stub]).is_err() {
+                    let _ = env.register_inductive_group(vec![
+                        glam_kernel::InductiveSpec::new(
+                            it.name.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                            it.mode,
+                        )
+                        .with_prop(it.is_prop),
+                    ]);
                 }
             }
         }
@@ -6373,8 +6538,16 @@ fn build_trait_infos(
                 k_params.push((*u, k));
             }
         }
+        let mut k_indices = Vec::with_capacity(info.indices.len());
+        for (u, ity) in &info.indices {
+            if let Some(k) =
+                crate::infer::synth_term_for_mode(&mut pre_env, &empty_d, &empty_s, dp, ity)
+            {
+                k_indices.push((*u, k));
+            }
+        }
         let mut k_ctors = Vec::with_capacity(info.ctors.len());
-        for (cname, cfields) in &info.ctors {
+        for (cname, cfields, ret_indices) in &info.ctors {
             let mut kf = Vec::with_capacity(cfields.len());
             for (u, fty) in cfields {
                 if let Some(k) =
@@ -6383,16 +6556,27 @@ fn build_trait_infos(
                     kf.push((*u, k));
                 }
             }
+            let mut kr = Vec::with_capacity(ret_indices.len());
+            for r in ret_indices {
+                if let Some(k) =
+                    crate::infer::synth_term_for_mode(&mut pre_env, &empty_d, &empty_s, dp, r)
+                {
+                    kr.push(k);
+                }
+            }
             k_ctors.push(CtorDecl {
                 name: cname.clone(),
                 fields: kf,
+                ret_indices: kr,
             });
         }
         tmp_data.insert(
             dp.clone(),
             ResolvedDataInfo {
                 params: k_params,
+                indices: k_indices,
                 ctors: k_ctors,
+                is_prop: info.is_prop,
                 is_opaque: info.is_opaque,
                 mode: info.mode,
                 impl_deps: info.impl_deps.clone(),
@@ -7072,9 +7256,10 @@ fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
         ObjTerm::MatchData {
             data,
             scrutinee,
+            motive_arity,
             ret_ty,
             arms,
-        } => lower_match_data(data, scrutinee, ret_ty, arms, ctx),
+        } => lower_match_data(data, scrutinee, *motive_arity, ret_ty, arms, ctx),
         ObjTerm::NewStruct { schema, fields } => lower_new_struct(schema, fields, ctx),
         ObjTerm::WithStruct {
             schema,
@@ -7496,6 +7681,7 @@ fn lower_auto(
 fn lower_match_data(
     data: &SchemaRef,
     scrutinee: &ObjTerm,
+    motive_arity: usize,
     ret_ty: &ObjTerm,
     arms: &[ObjNamedMatchArm],
     ctx: &mut LowerCtx<'_>,
@@ -7552,6 +7738,7 @@ fn lower_match_data(
     l_arms.sort_by_key(|a| a.ctor_idx);
     Ok(ObjTerm::Match {
         scrutinee: Box::new(l_scrut),
+        motive_arity,
         ret_ty: Box::new(l_ret_ty),
         arms: l_arms,
     })
@@ -7639,6 +7826,7 @@ fn lower_with_struct(
         }
         return Ok(ObjTerm::Match {
             scrutinee: Box::new(scrut),
+            motive_arity: 0,
             ret_ty: Box::new(ObjTerm::DataTy {
                 data: SchemaRef::final_at(0, spath.clone()),
                 args: Vec::new(),
@@ -7845,15 +8033,17 @@ fn lower_compound(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
         ObjTerm::DataTy { data, args } => lower_c_data_ty(data, args, ctx),
         ObjTerm::Match {
             scrutinee,
+            motive_arity,
             ret_ty,
             arms,
-        } => lower_c_match(scrutinee, ret_ty, arms, ctx),
+        } => lower_c_match(scrutinee, *motive_arity, ret_ty, arms, ctx),
         ObjTerm::Rec {
             mult,
+            index_params,
             arg_ty,
             ret_ty,
             body,
-        } => lower_c_rec(*mult, arg_ty, ret_ty, body, ctx),
+        } => lower_c_rec(*mult, index_params, arg_ty, ret_ty, body, ctx),
         ObjTerm::Borrow { target, obs, cont } => lower_c_borrow(target, obs, cont, ctx),
         ObjTerm::TryAlt { primary, fallback } => lower_c_try_alt(primary, fallback, ctx),
         _ => Ok(term.clone()),
@@ -8001,6 +8191,7 @@ fn lower_c_data_ty(
 #[inline(never)]
 fn lower_c_match(
     scrutinee: &ObjTerm,
+    motive_arity: usize,
     ret_ty: &ObjTerm,
     arms: &[ObjMatchArm],
     ctx: &mut LowerCtx<'_>,
@@ -8017,6 +8208,7 @@ fn lower_c_match(
     }
     Ok(ObjTerm::Match {
         scrutinee: Box::new(s),
+        motive_arity,
         ret_ty: Box::new(r),
         arms: la,
     })
@@ -8025,13 +8217,19 @@ fn lower_c_match(
 #[inline(never)]
 fn lower_c_rec(
     mult: Usage,
+    index_params: &[(Usage, ObjTerm)],
     arg_ty: &ObjTerm,
     ret_ty: &ObjTerm,
     body: &ObjTerm,
     ctx: &mut LowerCtx<'_>,
 ) -> Result<ObjTerm, ObjError> {
+    let mut lip = Vec::with_capacity(index_params.len());
+    for (im, ity) in index_params {
+        lip.push((*im, lower_obj_term(ity, ctx)?));
+    }
     Ok(ObjTerm::Rec {
         mult,
+        index_params: lip,
         arg_ty: Box::new(lower_obj_term(arg_ty, ctx)?),
         ret_ty: Box::new(lower_obj_term(ret_ty, ctx)?),
         body: Box::new(lower_obj_term(body, ctx)?),
@@ -8076,7 +8274,7 @@ fn extract_data_app_spine(
     }
     if let ObjTerm::Slot(SlotRef::Final { depth: 0, path }) = cur
         && let Some(info) = data_schemas.get(path)
-        && !info.params.is_empty()
+        && (!info.params.is_empty() || !info.indices.is_empty())
     {
         args.reverse();
         return Some((path.clone(), args));
@@ -8096,25 +8294,57 @@ fn hash_interface(contract: &Term) -> InterfaceHash {
 
 fn hash_data_decl(
     params: &[(Usage, Term)],
+    indices: &[(Usage, Term)],
     ctors: &[CtorDecl],
+    is_prop: bool,
     is_opaque: bool,
     mode: ResourceMode,
 ) -> (InterfaceHash, ImplHash) {
     let mut ih = InterfaceHash::hasher();
-    ih.write_u8(0xDA)
-        .write_bool(is_opaque)
-        .write_u8(mode.tag())
-        .write_usize(params.len());
-    for (u, ty) in params {
-        ih.write_u8(u.tag());
-        ty.encode(&mut ih);
-    }
-    ih.write_usize(ctors.len());
-    for c in ctors {
-        ih.write_str(&c.name).write_usize(c.fields.len());
-        for (u, ty) in &c.fields {
+    let has_ext = is_prop || !indices.is_empty() || ctors.iter().any(|c| !c.ret_indices.is_empty());
+    if !has_ext {
+        ih.write_u8(0xDA)
+            .write_bool(is_opaque)
+            .write_u8(mode.tag())
+            .write_usize(params.len());
+        for (u, ty) in params {
             ih.write_u8(u.tag());
             ty.encode(&mut ih);
+        }
+        ih.write_usize(ctors.len());
+        for c in ctors {
+            ih.write_str(&c.name).write_usize(c.fields.len());
+            for (u, ty) in &c.fields {
+                ih.write_u8(u.tag());
+                ty.encode(&mut ih);
+            }
+        }
+    } else {
+        ih.write_u8(0xDB)
+            .write_bool(is_opaque)
+            .write_u8(mode.tag())
+            .write_bool(is_prop)
+            .write_usize(params.len());
+        for (u, ty) in params {
+            ih.write_u8(u.tag());
+            ty.encode(&mut ih);
+        }
+        ih.write_usize(indices.len());
+        for (u, ty) in indices {
+            ih.write_u8(u.tag());
+            ty.encode(&mut ih);
+        }
+        ih.write_usize(ctors.len());
+        for c in ctors {
+            ih.write_str(&c.name).write_usize(c.fields.len());
+            for (u, ty) in &c.fields {
+                ih.write_u8(u.tag());
+                ty.encode(&mut ih);
+            }
+            ih.write_usize(c.ret_indices.len());
+            for r in &c.ret_indices {
+                r.encode(&mut ih);
+            }
         }
     }
     let d = ih.finish();

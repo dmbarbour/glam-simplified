@@ -1244,38 +1244,101 @@ impl ElabCtx {
             "rec" => {
                 if items.len() != 5 || !matches!(&items[2], Sexpr::Atom(s) if s == "->") {
                     return Err(SexprError::elab(
-                        "`:rec` syntax is `(:rec ($self $x : ArgTy) -> RetTy body)`",
+                        "`:rec` syntax is `(:rec ($self $x : ArgTy) -> RetTy body)` or `(:rec ($self (~i : I)... ($x : ArgTy)) -> RetTy body)`",
                     ));
                 }
                 let Sexpr::List(hdr) = &items[1] else {
                     return Err(SexprError::elab(
-                        "`:rec` binder must be `($self $x : ArgTy)`",
+                        "`:rec` binder must be `($self $x : ArgTy)` or `($self (~i : I)... ($x : ArgTy))`",
                     ));
                 };
-                if hdr.len() != 4 || !matches!(&hdr[2], Sexpr::Atom(s) if s == ":") {
-                    return Err(SexprError::elab(
-                        "`:rec` binder must be `($self $x : ArgTy)`",
-                    ));
+                if hdr.len() == 4 && matches!(&hdr[2], Sexpr::Atom(s) if s == ":") {
+                    let (self_mult, self_name) =
+                        parse_local_sigil(expect_atom(&hdr[0], "rec self name")?)?;
+                    let (arg_mult, arg_name) =
+                        parse_local_sigil(expect_atom(&hdr[1], "rec arg name")?)?;
+                    let arg_ty = self.elab_term(&hdr[3])?;
+                    self.push_local(arg_mult, arg_name.clone())?;
+                    let ret_ty = self.elab_term(&items[3])?;
+                    self.pop_local();
+                    self.push_local(self_mult, self_name)?;
+                    self.push_local(arg_mult, arg_name)?;
+                    let body = self.elab_term(&items[4])?;
+                    self.pop_local();
+                    self.pop_local();
+                    Ok(ObjTerm::Rec {
+                        mult: arg_mult,
+                        index_params: Vec::new(),
+                        arg_ty: Box::new(arg_ty),
+                        ret_ty: Box::new(ret_ty),
+                        body: Box::new(body),
+                    })
+                } else if hdr.len() >= 2 && matches!(&hdr[1], Sexpr::List(_)) {
+                    let (self_mult, self_name) =
+                        parse_local_sigil(expect_atom(&hdr[0], "rec self name")?)?;
+                    let binder_count = hdr.len() - 1;
+                    self.check_flat_chain(":rec", binder_count)?;
+                    let mut parsed_binders = Vec::with_capacity(binder_count);
+                    for b in &hdr[1..] {
+                        let (bm, bn, bty) = match self.parse_value_binder(b) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                for _ in 0..parsed_binders.len() {
+                                    self.pop_local();
+                                }
+                                return Err(e);
+                            }
+                        };
+                        if let Err(e) = self.push_local(bm, bn.clone()) {
+                            for _ in 0..parsed_binders.len() {
+                                self.pop_local();
+                            }
+                            return Err(e);
+                        }
+                        parsed_binders.push((bm, bn, bty));
+                    }
+                    let ret_res = self.elab_term(&items[3]);
+                    for _ in 0..parsed_binders.len() {
+                        self.pop_local();
+                    }
+                    let ret_ty = ret_res?;
+                    let (arg_mult, arg_name, arg_ty) = parsed_binders.pop().unwrap();
+                    let mut index_params = Vec::with_capacity(parsed_binders.len());
+                    self.push_local(self_mult, self_name)?;
+                    let mut pushed = 1usize;
+                    for (im, iname, ity) in parsed_binders {
+                        if let Err(e) = self.push_local(im, iname) {
+                            for _ in 0..pushed {
+                                self.pop_local();
+                            }
+                            return Err(e);
+                        }
+                        pushed += 1;
+                        index_params.push((im, ity));
+                    }
+                    if let Err(e) = self.push_local(arg_mult, arg_name) {
+                        for _ in 0..pushed {
+                            self.pop_local();
+                        }
+                        return Err(e);
+                    }
+                    pushed += 1;
+                    let body_res = self.elab_term(&items[4]);
+                    for _ in 0..pushed {
+                        self.pop_local();
+                    }
+                    Ok(ObjTerm::Rec {
+                        mult: arg_mult,
+                        index_params,
+                        arg_ty: Box::new(arg_ty),
+                        ret_ty: Box::new(ret_ty),
+                        body: Box::new(body_res?),
+                    })
+                } else {
+                    Err(SexprError::elab(
+                        "`:rec` binder must be `($self $x : ArgTy)` or `($self (~i : I)... ($x : ArgTy))`",
+                    ))
                 }
-                let (self_mult, self_name) =
-                    parse_local_sigil(expect_atom(&hdr[0], "rec self name")?)?;
-                let (arg_mult, arg_name) =
-                    parse_local_sigil(expect_atom(&hdr[1], "rec arg name")?)?;
-                let arg_ty = self.elab_term(&hdr[3])?;
-                self.push_local(arg_mult, arg_name.clone())?;
-                let ret_ty = self.elab_term(&items[3])?;
-                self.pop_local();
-                self.push_local(self_mult, self_name)?;
-                self.push_local(arg_mult, arg_name)?;
-                let body = self.elab_term(&items[4])?;
-                self.pop_local();
-                self.pop_local();
-                Ok(ObjTerm::Rec {
-                    mult: arg_mult,
-                    arg_ty: Box::new(arg_ty),
-                    ret_ty: Box::new(ret_ty),
-                    body: Box::new(body),
-                })
             }
             _ => unreachable!(),
         }
@@ -1590,7 +1653,40 @@ impl ElabCtx {
                 let scrut = Box::new(self.elab_term(&items[1])?);
                 let (depth, dpath, is_unfold) = parse_type_target(&items[2], ":match data type")?;
                 self.record_dep(false, depth, dpath.clone(), is_unfold);
-                let ret_ty = Box::new(self.elab_term(&items[3])?);
+                let (motive_arity, ret_ty) = match &items[3] {
+                    Sexpr::List(mp)
+                        if mp.len() == 3 && matches!(&mp[0], Sexpr::Atom(s) if s == ":motive") =>
+                    {
+                        let Sexpr::List(mvars) = &mp[1] else {
+                            return Err(SexprError::elab(
+                                "`:motive` binders must be a list `(:motive (~i0 ... ~s) RetTy)`",
+                            ));
+                        };
+                        if mvars.is_empty() {
+                            return Err(SexprError::elab(
+                                "`:motive` requires at least one binder (scrutinee)",
+                            ));
+                        }
+                        self.check_flat_chain(":motive", mvars.len())?;
+                        let mut pushed = 0usize;
+                        for mv in mvars {
+                            let (mm, mn) = parse_local_sigil(expect_atom(mv, "motive var")?)?;
+                            if let Err(e) = self.push_local(mm, mn) {
+                                for _ in 0..pushed {
+                                    self.pop_local();
+                                }
+                                return Err(e);
+                            }
+                            pushed += 1;
+                        }
+                        let r = self.elab_term(&mp[2]);
+                        for _ in 0..pushed {
+                            self.pop_local();
+                        }
+                        (pushed, Box::new(r?))
+                    }
+                    other => (0, Box::new(self.elab_term(other)?)),
+                };
 
                 let mut arms = Vec::with_capacity(items.len() - 4);
                 for a in &items[4..] {
@@ -1646,6 +1742,7 @@ impl ElabCtx {
                 Ok(ObjTerm::MatchData {
                     data: SchemaRef::Final { depth, path: dpath },
                     scrutinee: scrut,
+                    motive_arity,
                     ret_ty,
                     arms,
                 })
@@ -2375,20 +2472,37 @@ fn apply_delta_item(delta: &mut SpecDelta, item: &Sexpr, depth: usize) -> Result
             Ok(())
         }
         ":data-header" => {
-            // Inside `(:extend DataName (:data-header [:opaque] [:linear|:unique] (params...)))`
-            let (is_opaque, mode, consumed) = parse_schema_modifiers(&parts[1..])?;
+            // Inside `(:extend DataName (:data-header [:prop] [:opaque] [:linear|:unique] (params...) [: (indices...)]))`
+            let (is_prop, is_opaque, mode, consumed) = parse_data_modifiers(&parts[1..])?;
             let rem = &parts[1 + consumed..];
-            if rem.len() != 1 {
-                return Err(SexprError::elab(
-                    "`:data-header` syntax: `(:data-header [:opaque] [:linear|:unique] (params...))`",
-                ));
-            }
-            let (params, deps) = parse_data_params(&rem[0])?;
+            let (params, indices, deps) = match rem {
+                [p_sexpr] => {
+                    let (p, _, d) = parse_data_params_with_binders(p_sexpr)?;
+                    (p, Vec::new(), d)
+                }
+                [p_sexpr, Sexpr::Atom(colon), idx_sexpr] if colon == ":" => {
+                    let (p, pbinders, mut d) = parse_data_params_with_binders(p_sexpr)?;
+                    let (idxs, ideps) = parse_data_indices_in_scope(idx_sexpr, &pbinders)?;
+                    for dep in ideps {
+                        if !d.contains(&dep) {
+                            d.push(dep);
+                        }
+                    }
+                    (p, idxs, d)
+                }
+                _ => {
+                    return Err(SexprError::elab(
+                        "`:data-header` syntax: `(:data-header [:prop] [:opaque] [:linear|:unique] (params...) [: (indices...)])`",
+                    ));
+                }
+            };
             delta.clauses.push(SlotClause::new(
                 SlotPath(Vec::new()),
                 ClauseKind::Introduce {
                     contract: ObjTerm::type_u(0),
-                    body: SlotBody::data_schema_with(params, is_opaque, mode, deps),
+                    body: SlotBody::data_schema_indexed(
+                        params, indices, is_prop, is_opaque, mode, deps,
+                    ),
                 },
             ));
             Ok(())
@@ -2557,37 +2671,76 @@ fn parse_data_params_with_binders(s: &Sexpr) -> Result<DataParamsWithBinders, Se
     Ok((params, binders, ctx.into_read_deps()))
 }
 
-fn parse_data_params(s: &Sexpr) -> Result<TypedFieldsWithDeps, SexprError> {
-    let (params, _, deps) = parse_data_params_with_binders(s)?;
-    Ok((params, deps))
+type CtorFieldsWithRetIndices = (Vec<(Usage, ObjTerm)>, Vec<ObjTerm>, Vec<ReadDep>);
+
+fn parse_data_indices_in_scope(
+    s: &Sexpr,
+    param_binders: &[(Usage, String)],
+) -> Result<TypedFieldsWithDeps, SexprError> {
+    let Sexpr::List(idx_items) = s else {
+        return Err(SexprError::elab("`:data` indices must be a list"));
+    };
+    let mut ctx = ElabCtx::default();
+    for (m, pname) in param_binders {
+        ctx.push_local(*m, pname.clone())?;
+    }
+    let mut indices = Vec::with_capacity(idx_items.len());
+    for item in idx_items {
+        let (m, iname, ity) = ctx.parse_value_binder(item)?;
+        ctx.push_local(m, iname)?;
+        indices.push((m, ity));
+    }
+    Ok((indices, ctx.into_read_deps()))
 }
 
 fn parse_ctor_field_list_in_scope(
     items: &[Sexpr],
     param_binders: &[(Usage, String)],
-) -> Result<TypedFieldsWithDeps, SexprError> {
+) -> Result<CtorFieldsWithRetIndices, SexprError> {
+    let (field_items, ret_idx_items) =
+        if items.len() >= 2 && matches!(&items[items.len() - 2], Sexpr::Atom(a) if a == ":") {
+            let Sexpr::List(ridxs) = &items[items.len() - 1] else {
+                return Err(SexprError::elab(
+                    "constructor return indices after `:` must be a list `(idx0 ...)`",
+                ));
+            };
+            (&items[..items.len() - 2], ridxs.as_slice())
+        } else {
+            (items, &[][..])
+        };
     let mut ctx = ElabCtx::default();
     for (m, pname) in param_binders {
         ctx.push_local(*m, pname.clone())?;
     }
-    let mut fields = Vec::with_capacity(items.len());
-    for f in items {
-        let (fm, fty) = match f {
+    let mut fields = Vec::with_capacity(field_items.len());
+    for (fi, f) in field_items.iter().enumerate() {
+        let (fm, fname, fty) = match f {
+            Sexpr::List(triple)
+                if triple.len() == 3 && matches!(&triple[1], Sexpr::Atom(a) if a == ":") =>
+            {
+                let (m, n, t) = ctx.parse_value_binder(f)?;
+                (m, n, t)
+            }
             Sexpr::List(pair) if pair.len() == 2 => {
                 if let Ok(m) = parse_usage_marker(&pair[0]) {
-                    (m, ctx.elab_term(&pair[1])?)
+                    (m, format!("__ctor_f{fi}"), ctx.elab_term(&pair[1])?)
                 } else {
-                    (Usage::Many, ctx.elab_term(f)?)
+                    (Usage::Many, format!("__ctor_f{fi}"), ctx.elab_term(f)?)
                 }
             }
-            _ => (Usage::Many, ctx.elab_term(f)?),
+            _ => (Usage::Many, format!("__ctor_f{fi}"), ctx.elab_term(f)?),
         };
+        ctx.push_local(fm, fname)?;
         fields.push((fm, fty));
     }
-    Ok((fields, ctx.into_read_deps()))
+    let mut ret_indices = Vec::with_capacity(ret_idx_items.len());
+    for r in ret_idx_items {
+        ret_indices.push(ctx.elab_term(r)?);
+    }
+    Ok((fields, ret_indices, ctx.into_read_deps()))
 }
 
-fn parse_ctor_field_list(items: &[Sexpr]) -> Result<TypedFieldsWithDeps, SexprError> {
+fn parse_ctor_field_list(items: &[Sexpr]) -> Result<CtorFieldsWithRetIndices, SexprError> {
     parse_ctor_field_list_in_scope(items, &[])
 }
 
@@ -2707,8 +2860,8 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
 
     if verb == ":data" {
         // Open variant data object sugar:
-        // `(:data [:opaque] [:linear|:unique] Name (params...) (Ctor0 ($ FieldTy0) ...) ...)`
-        let (is_opaque, mode, consumed) = parse_schema_modifiers(&parts[1..])?;
+        // `(:data [:prop] [:opaque] [:linear|:unique] Name (params...) [: (indices...)] (Ctor0 Field... [: (ret_idx...)]) ...)`
+        let (is_prop, is_opaque, mode, consumed) = parse_data_modifiers(&parts[1..])?;
         let after_mods = &parts[1 + consumed..];
         let raw_path = expect_atom(
             after_mods
@@ -2721,19 +2874,33 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
         let param_sexpr = rest
             .first()
             .ok_or_else(|| SexprError::elab("`:data` expects parameter list `(...)`"))?;
-        let (params, param_binders, pdeps) = parse_data_params_with_binders(param_sexpr)?;
+        let (params, param_binders, mut pdeps) = parse_data_params_with_binders(param_sexpr)?;
+        let (indices, ctor_slice) =
+            if rest.len() >= 3 && matches!(&rest[1], Sexpr::Atom(a) if a == ":") {
+                let (idxs, ideps) = parse_data_indices_in_scope(&rest[2], &param_binders)?;
+                for d in ideps {
+                    if !pdeps.contains(&d) {
+                        pdeps.push(d);
+                    }
+                }
+                (idxs, &rest[3..])
+            } else {
+                (Vec::new(), &rest[1..])
+            };
         let mut sub = SpecDelta::default();
         sub.clauses.push(SlotClause::new(
             SlotPath(Vec::new()),
             ClauseKind::Introduce {
                 contract: ObjTerm::type_u(0),
-                body: SlotBody::data_schema_with(params, is_opaque, mode, pdeps),
+                body: SlotBody::data_schema_indexed(
+                    params, indices, is_prop, is_opaque, mode, pdeps,
+                ),
             },
         ));
-        for c_sexpr in &rest[1..] {
+        for c_sexpr in ctor_slice {
             let Sexpr::List(cparts) = c_sexpr else {
                 return Err(SexprError::elab(
-                    "`:data` constructor must be `(CtorName FieldTy...)`",
+                    "`:data` constructor must be `(CtorName FieldTy... [: (ret_idx...)])`",
                 ));
             };
             let cname = expect_atom(
@@ -2747,12 +2914,13 @@ fn parse_slot_clause(parts: &[Sexpr], depth: usize) -> Result<SlotClause, SexprE
                     "invalid `:data` constructor name '{cname}'"
                 )));
             }
-            let (fields, fdeps) = parse_ctor_field_list_in_scope(&cparts[1..], &param_binders)?;
+            let (fields, ret_indices, fdeps) =
+                parse_ctor_field_list_in_scope(&cparts[1..], &param_binders)?;
             sub.clauses.push(SlotClause::new(
                 SlotPath::single(cname),
                 ClauseKind::Introduce {
                     contract: ObjTerm::type_u(0),
-                    body: SlotBody::ctor_field(fields, fdeps),
+                    body: SlotBody::ctor_field_indexed(fields, ret_indices, fdeps),
                 },
             ));
         }
@@ -2888,10 +3056,10 @@ fn parse_contract_and_body(
         && let Some(Sexpr::Atom(tag)) = items.first()
     {
         if tag == ":ctor" {
-            let (fields, deps) = parse_ctor_field_list(&items[1..])?;
+            let (fields, ret_indices, deps) = parse_ctor_field_list(&items[1..])?;
             return Ok((
                 Some(ObjTerm::type_u(0)),
-                SlotBody::ctor_field(fields, deps),
+                SlotBody::ctor_field_indexed(fields, ret_indices, deps),
                 false,
             ));
         }
@@ -3070,8 +3238,13 @@ fn build_print_env_and_data(
                     }
                 }
             }
-            ResolvedSlot::DataDecl { params, ctors, .. } => {
-                for (_, pty) in params {
+            ResolvedSlot::DataDecl {
+                params,
+                indices,
+                ctors,
+                ..
+            } => {
+                for (_, pty) in params.iter().chain(indices.iter()) {
                     crate::infer::register_used_synthetic_records(&mut env, pty);
                     crate::abelian::insert_used_proof_builtins(&mut env, pty);
                 }
@@ -3079,6 +3252,10 @@ fn build_print_env_and_data(
                     for (_, fty) in &c.fields {
                         crate::infer::register_used_synthetic_records(&mut env, fty);
                         crate::abelian::insert_used_proof_builtins(&mut env, fty);
+                    }
+                    for r in &c.ret_indices {
+                        crate::infer::register_used_synthetic_records(&mut env, r);
+                        crate::abelian::insert_used_proof_builtins(&mut env, r);
                     }
                 }
             }
@@ -3105,11 +3282,22 @@ fn build_print_env_and_data(
             match slot {
                 ResolvedSlot::DataDecl {
                     params,
+                    indices,
                     ctors,
+                    is_prop,
                     mode,
                     ..
                 } => {
-                    data_items.push((p.env_symbol(), params.clone(), ctors.clone(), *mode));
+                    data_items.push(
+                        glam_kernel::InductiveSpec::new(
+                            p.env_symbol(),
+                            params.clone(),
+                            ctors.clone(),
+                            *mode,
+                        )
+                        .with_indices(indices.clone())
+                        .with_prop(*is_prop),
+                    );
                 }
                 ResolvedSlot::StructDecl {
                     is_opaque, mode, ..
@@ -3134,12 +3322,23 @@ fn build_print_env_and_data(
         match slot {
             ResolvedSlot::DataDecl {
                 params,
+                indices,
                 ctors,
+                is_prop,
                 mode,
                 ..
             } => {
                 known_data.insert(p.env_symbol(), ctors.clone());
-                ind_group.push((p.env_symbol(), params.clone(), ctors.clone(), *mode));
+                ind_group.push(
+                    glam_kernel::InductiveSpec::new(
+                        p.env_symbol(),
+                        params.clone(),
+                        ctors.clone(),
+                        *mode,
+                    )
+                    .with_indices(indices.clone())
+                    .with_prop(*is_prop),
+                );
             }
             ResolvedSlot::StructDecl {
                 fields,
@@ -3159,12 +3358,14 @@ fn build_print_env_and_data(
                         (u, ty.clone())
                     })
                     .collect();
-                let ctors = vec![CtorDecl {
-                    name: "Mk".to_string(),
-                    fields: cfields,
-                }];
+                let ctors = vec![CtorDecl::new("Mk", cfields)];
                 known_data.insert(p.env_symbol(), ctors.clone());
-                ind_group.push((p.env_symbol(), Vec::new(), ctors, *mode));
+                ind_group.push(glam_kernel::InductiveSpec::new(
+                    p.env_symbol(),
+                    Vec::new(),
+                    ctors,
+                    *mode,
+                ));
             }
             _ => {}
         }
@@ -3657,11 +3858,13 @@ fn fmt_term(
         }
         Term::Match {
             scrutinee,
+            motive_arity,
             ret_ty,
             arms,
         } => {
             fmt_match(
                 scrutinee,
+                *motive_arity,
                 ret_ty,
                 arms,
                 locals,
@@ -3674,12 +3877,14 @@ fn fmt_term(
         }
         Term::Rec {
             mult,
+            index_params,
             arg_ty,
             ret_ty,
             body,
         } => {
             fmt_rec(
                 *mult,
+                index_params,
                 arg_ty,
                 ret_ty,
                 body,
@@ -4319,6 +4524,7 @@ fn fmt_ctor(
 #[allow(clippy::too_many_arguments)]
 fn fmt_match(
     scrutinee: &Term,
+    motive_arity: usize,
     ret_ty: &Term,
     arms: &[glam_kernel::MatchArm],
     locals: &mut Vec<(String, Option<Term>)>,
@@ -4427,20 +4633,75 @@ fn fmt_match(
     } else {
         out.push_str(&format!(" {disp_inferred} "));
     }
-    fmt_term(
-        ret_ty,
-        locals,
-        impl_deps,
-        prior_impl_deps,
-        known_slots,
-        known_data,
-        out,
-    );
-    let targs = inferred_full
+    let all_args = inferred_full
         .as_ref()
         .map(|(_, a, _)| a.as_slice())
         .unwrap_or(&[]);
+    let ind_decl = known_data.env.and_then(|e| e.get_inductive(&inferred_data));
+    let param_len = ind_decl.map_or(all_args.len(), |d| d.params.len().min(all_args.len()));
+    let targs = &all_args[..param_len];
     let is_b = inferred_full.as_ref().is_some_and(|(_, _, b)| *b);
+    if motive_arity == 0 {
+        fmt_term(
+            ret_ty,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+    } else {
+        let base_m = locals.len();
+        out.push_str("(:motive (");
+        let capped_m = motive_arity.min(256);
+        let mut mbudget = glam_kernel::MAX_SUBST_NODES;
+        for j in 0..capped_m {
+            if j > 0 {
+                out.push(' ');
+            }
+            let mn = format!("~m{}", base_m + j);
+            out.push_str(&mn);
+            let mty = ind_decl.and_then(|d| {
+                if j < d.indices.len() {
+                    crate::infer::try_subst_params_under_binders(
+                        &d.indices[j].1,
+                        targs,
+                        j,
+                        &mut mbudget,
+                    )
+                    .ok()
+                } else {
+                    let q = d.indices.len();
+                    let mut margs: Vec<Term> =
+                        targs.iter().map(|a| a.shift(q as isize, 0)).collect();
+                    for k in (0..q).rev() {
+                        margs.push(Term::Var(k));
+                    }
+                    let dt = Term::DataTy {
+                        name: d.name.clone(),
+                        args: margs,
+                    };
+                    Some(if is_b { Term::borrow_ty(dt) } else { dt })
+                }
+            });
+            locals.push((mn, mty));
+        }
+        out.push_str(") ");
+        fmt_term(
+            ret_ty,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        for _ in 0..capped_m {
+            locals.pop();
+        }
+        out.push(')');
+    }
     for arm in arms {
         let cname = ctors_opt
             .and_then(|cs| cs.get(arm.ctor_idx))
@@ -4459,8 +4720,9 @@ fn fmt_match(
                 .and_then(|c| c.fields.get(i));
             let u = field_info.map(|(u, _)| *u).unwrap_or(Usage::Many);
             let fty = field_info.and_then(|(_, ty)| {
-                let inst_raw = crate::infer::try_subst_params(ty, targs, &mut subst_budget).ok()?;
-                let inst = inst_raw.shift(i as isize, 0);
+                let inst =
+                    crate::infer::try_subst_params_under_binders(ty, targs, i, &mut subst_budget)
+                        .ok()?;
                 Some(if is_b && u != Usage::Zero {
                     let loc_ctx: Vec<(Usage, Term)> = locals
                         .iter()
@@ -4508,6 +4770,7 @@ fn fmt_match(
 #[allow(clippy::too_many_arguments)]
 fn fmt_rec(
     mult: Usage,
+    index_params: &[(Usage, Term)],
     arg_ty: &Term,
     ret_ty: &Term,
     body: &Term,
@@ -4520,45 +4783,111 @@ fn fmt_rec(
 ) {
     let base_k = locals.len();
     let self_n = format!("$r{base_k}");
-    let arg_n = format!("{}x{base_k}", sigil_for_usage(mult));
-    out.push_str(&format!("(:rec ({self_n} {arg_n} : "));
-    fmt_term(
-        arg_ty,
-        locals,
-        impl_deps,
-        prior_impl_deps,
-        known_slots,
-        known_data,
-        out,
-    );
-    out.push_str(") -> ");
-    locals.push((arg_n.clone(), Some(arg_ty.clone())));
-    fmt_term(
-        ret_ty,
-        locals,
-        impl_deps,
-        prior_impl_deps,
-        known_slots,
-        known_data,
-        out,
-    );
-    locals.pop();
-    out.push(' ');
-    let fn_ty = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
-    locals.push((self_n, Some(fn_ty)));
-    locals.push((arg_n, Some(arg_ty.shift(1, 0))));
-    fmt_term(
-        body,
-        locals,
-        impl_deps,
-        prior_impl_deps,
-        known_slots,
-        known_data,
-        out,
-    );
-    locals.pop();
-    locals.pop();
-    out.push(')');
+    if index_params.is_empty() {
+        let arg_n = format!("{}x{base_k}", sigil_for_usage(mult));
+        out.push_str(&format!("(:rec ({self_n} {arg_n} : "));
+        fmt_term(
+            arg_ty,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        out.push_str(") -> ");
+        locals.push((arg_n.clone(), Some(arg_ty.clone())));
+        fmt_term(
+            ret_ty,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        locals.pop();
+        out.push(' ');
+        let fn_ty = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
+        locals.push((self_n, Some(fn_ty)));
+        locals.push((arg_n, Some(arg_ty.shift(1, 0))));
+        fmt_term(
+            body,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        locals.pop();
+        locals.pop();
+        out.push(')');
+    } else {
+        let q = index_params.len();
+        out.push_str(&format!("(:rec ({self_n}"));
+        let mut idx_names = Vec::with_capacity(q);
+        for (j, (im, ity)) in index_params.iter().enumerate() {
+            let iname = format!("{}i{}_{j}", sigil_for_usage(*im), base_k);
+            out.push_str(&format!(" ({iname} : "));
+            fmt_term(
+                ity,
+                locals,
+                impl_deps,
+                prior_impl_deps,
+                known_slots,
+                known_data,
+                out,
+            );
+            out.push(')');
+            locals.push((iname.clone(), Some(ity.clone())));
+            idx_names.push(iname);
+        }
+        let arg_n = format!("{}x{base_k}", sigil_for_usage(mult));
+        out.push_str(&format!(" ({arg_n} : "));
+        fmt_term(
+            arg_ty,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        out.push_str(")) -> ");
+        locals.push((arg_n.clone(), Some(arg_ty.clone())));
+        fmt_term(
+            ret_ty,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        locals.truncate(base_k);
+        out.push(' ');
+        let mut fn_ty = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
+        for (im, ity) in index_params.iter().rev() {
+            fn_ty = Term::pi(*im, ity.clone(), fn_ty);
+        }
+        locals.push((self_n, Some(fn_ty)));
+        for (j, (iname, (_, ity))) in idx_names.into_iter().zip(index_params).enumerate() {
+            locals.push((iname, Some(ity.shift(1, j))));
+        }
+        locals.push((arg_n, Some(arg_ty.shift(1, q))));
+        fmt_term(
+            body,
+            locals,
+            impl_deps,
+            prior_impl_deps,
+            known_slots,
+            known_data,
+            out,
+        );
+        locals.truncate(base_k);
+        out.push(')');
+    }
 }
 
 #[inline(never)]
@@ -4803,7 +5132,9 @@ fn print_resolved_slot_with_data(
         }
         ResolvedSlot::DataDecl {
             params,
+            indices,
             ctors,
+            is_prop,
             is_opaque,
             mode,
             impl_deps,
@@ -4811,7 +5142,7 @@ fn print_resolved_slot_with_data(
         } => {
             let depth_carets = "^".repeat(path.0.len());
             let mut locals = Vec::new();
-            let mods = fmt_schema_modifiers(*is_opaque, *mode);
+            let mods = fmt_data_modifiers(*is_prop, *is_opaque, *mode);
             let disp_path = if path.is_empty() {
                 ".".to_string()
             } else {
@@ -4839,10 +5170,37 @@ fn print_resolved_slot_with_data(
                 locals.push((pname, Some(ty.clone())));
             }
             out.push(')');
+            let p_len = locals.len();
+            if !indices.is_empty() {
+                out.push_str(" : (");
+                for (j, (u, ty)) in indices.iter().enumerate() {
+                    if j > 0 {
+                        out.push(' ');
+                    }
+                    let iname = format!("{}i{j}", sigil_for_usage(*u));
+                    out.push_str(&format!("({iname} : "));
+                    fmt_term_shifted(
+                        ty,
+                        &mut locals,
+                        impl_deps,
+                        &empty,
+                        known_slots,
+                        known_data,
+                        path,
+                        &depth_carets,
+                        &mut out,
+                    );
+                    out.push(')');
+                    locals.push((iname, Some(ty.clone())));
+                }
+                out.push(')');
+                locals.truncate(p_len);
+            }
             for c in ctors {
                 out.push_str(&format!(" ({}", c.name));
-                for (u, fty) in &c.fields {
-                    out.push_str(&format!(" ({} ", sigil_for_usage(*u)));
+                for (fi, (u, fty)) in c.fields.iter().enumerate() {
+                    let fname = format!("{}f{fi}", sigil_for_usage(*u));
+                    out.push_str(&format!(" ({fname} : "));
                     fmt_term_shifted(
                         fty,
                         &mut locals,
@@ -4855,7 +5213,29 @@ fn print_resolved_slot_with_data(
                         &mut out,
                     );
                     out.push(')');
+                    locals.push((fname, Some(fty.clone())));
                 }
+                if !c.ret_indices.is_empty() {
+                    out.push_str(" : (");
+                    for (j, ridx) in c.ret_indices.iter().enumerate() {
+                        if j > 0 {
+                            out.push(' ');
+                        }
+                        fmt_term_shifted(
+                            ridx,
+                            &mut locals,
+                            impl_deps,
+                            &empty,
+                            known_slots,
+                            known_data,
+                            path,
+                            &depth_carets,
+                            &mut out,
+                        );
+                    }
+                    out.push(')');
+                }
+                locals.truncate(p_len);
                 out.push(')');
             }
             out.push(')');
@@ -5018,6 +5398,33 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn parse_data_modifiers(items: &[Sexpr]) -> Result<(bool, bool, ResourceMode, usize), SexprError> {
+    let mut is_prop = false;
+    let mut is_opaque = false;
+    let mut mode = ResourceMode::UNRESTRICTED;
+    let mut idx = 0;
+    while let Some(Sexpr::Atom(a)) = items.get(idx) {
+        match a.as_str() {
+            ":prop" => is_prop = true,
+            ":opaque" => is_opaque = true,
+            ":linear" => mode = mode.join(ResourceMode::LINEAR),
+            ":unique" => mode = mode.join(ResourceMode::UNIQUE),
+            _ => break,
+        }
+        idx += 1;
+    }
+    Ok((is_prop, is_opaque, mode, idx))
+}
+
+fn fmt_data_modifiers(is_prop: bool, is_opaque: bool, mode: ResourceMode) -> String {
+    let mut s = String::new();
+    if is_prop {
+        s.push_str(" :prop");
+    }
+    s.push_str(&fmt_schema_modifiers(is_opaque, mode));
+    s
+}
 
 fn parse_schema_modifiers(items: &[Sexpr]) -> Result<(bool, ResourceMode, usize), SexprError> {
     let mut is_opaque = false;
@@ -5774,6 +6181,95 @@ mod tests {
         assert!(
             str_ratio < 3.4,
             "tokenizer string literal scaling appears superlinear: 100KB={ds1:.4}s 200KB={ds2:.4}s ratio={str_ratio:.2}x"
+        );
+    }
+
+    #[test]
+    fn phase_t1_surface_gadt_prop_acc_wire_and_printer_roundtrip() {
+        use crate::cache::{CheckCache, check_object};
+        use crate::envelope::{pack_spec_envelope, unpack_spec_envelope};
+        use crate::spec::{SpecNode, SpecStore};
+        use glam_hash::HashAlg;
+        use glam_kernel::Env;
+
+        let src = r#"(:tx
+          (:data Ty () (TU64) (TBool))
+          (:introduce interp : (:-> Ty (:Type 0)) =
+            (:lam ($t : Ty)
+              (:match $t Ty (:Type 0)
+                (:arm TU64 () :U64)
+                (:arm TBool () :Bool))))
+          (:data Expr () : ((~t : ^Ty))
+            (LitU64 ($n : :U64) : ((:ctor ^Ty.TU64)))
+            (LitBool ($b : :Bool) : ((:ctor ^Ty.TBool)))
+            (Add ($a : (. (:ctor ^Ty.TU64))) ($b : (. (:ctor ^Ty.TU64))) : ((:ctor ^Ty.TU64)))
+            (EqU64 ($a : (. (:ctor ^Ty.TU64))) ($b : (. (:ctor ^Ty.TU64))) : ((:ctor ^Ty.TBool)))
+            (If (~t : ^Ty) ($c : (. (:ctor ^Ty.TBool))) ($a : (. ~t)) ($b : (. ~t)) : (~t)))
+          (:introduce eval : (:pi ((~t : Ty) ($e : (Expr ~t))) (interp ~t)) =
+            (:rec ($self (~t : Ty) ($e : (Expr ~t))) -> (interp ~t)
+              (:match $e Expr (:motive (~mt ~me) (interp ~mt))
+                (:arm LitU64 ($n) $n)
+                (:arm LitBool ($b) $b)
+                (:arm Add ($a $b)
+                  (:u64.add.wrap ($self (:ctor Ty.TU64) $a) ($self (:ctor Ty.TU64) $b)))
+                (:arm EqU64 ($a $b)
+                  (:u64.eq ($self (:ctor Ty.TU64) $a) ($self (:ctor Ty.TU64) $b)))
+                (:arm If (~it $c $a $b)
+                  (:if ($self (:ctor Ty.TBool) $c) ($self ~it $a) ($self ~it $b))))))
+          (:introduce unwrap_u64 : (:-> (Expr (:ctor Ty.TU64)) :U64) =
+            (:lam ($e : (Expr (:ctor Ty.TU64)))
+              (:match $e Expr :U64
+                (:arm LitU64 ($n) $n)
+                (:arm Add ($a $b) 1)
+                (:arm If (~it $c $a $b) 2))))
+          (:data :prop EqF ((~A : (:Type 0)) (~x : ~A)) : ((~y : ~A))
+            (ReflF : (~x)))
+          (:introduce absurd_u64 : (:pi ((~p : (EqF :U64 0 1))) :U64) =
+            (:lam (~p : (EqF :U64 0 1))
+              (:match ~p EqF :U64)))
+          (:data :prop Acc ((~A : (:Type 0)) (~r : (:pi ((~x : ~A) (~y : ~A)) :Prop))) : ((~x : ~A))
+            (AccIntro (~x : ~A) (~h : (:pi ((~y : ~A) (~p : (~r ~y ~x))) (. ~A ~r ~y))) : (~x)))
+          (:introduce sample : :U64 =
+            (eval (:ctor Ty.TU64)
+              (:ctor Expr.If (:ctor Ty.TU64)
+                (:ctor Expr.EqU64 (:ctor Expr.LitU64 3) (:ctor Expr.LitU64 3))
+                (:ctor Expr.Add (:ctor Expr.LitU64 10) (:ctor Expr.LitU64 32))
+                (:ctor Expr.LitU64 0)))))"#;
+
+        let tx = parse_tx_sexpr(src).expect("parse GADT + Prop Acc tx");
+        let spec = SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        };
+        // 1. Canonical CasEnvelope wire roundtrip!
+        let env_wire = pack_spec_envelope(&spec, HashAlg::Blake3_256);
+        let unpacked = unpack_spec_envelope(&env_wire).expect("unpack GADT SpecNode");
+        assert_eq!(
+            unpacked, spec,
+            "wire roundtrip must preserve indexed DataSchema/CtorField/MatchData/Rec"
+        );
+
+        // 2. Full resolution + kernel typechecking!
+        let mut store = SpecStore::new();
+        let sh = store.insert(unpacked);
+        let mut cache = CheckCache::new();
+        let rep = check_object(&mut store, &mut cache, &Env::new(), sh)
+            .expect("GADT + absurd_u64 + Prop Acc must check cleanly");
+
+        // 3. Lossless printer -> re-parse -> re-check roundtrip!
+        let printed = print_resolved_object(&rep.resolved);
+        let tx2 = parse_tx_sexpr(&printed)
+            .unwrap_or_else(|e| panic!("re-parse printed GADT failed: {e}\n{printed}"));
+        let sh2 = store.insert(SpecNode {
+            parents: tx2.delta.add_parents,
+            clauses: tx2.delta.clauses,
+        });
+        let rep2 = check_object(&mut store, &mut cache, &Env::new(), sh2)
+            .unwrap_or_else(|e| panic!("re-check printed GADT failed: {e:?}\n{printed}"));
+        assert_eq!(
+            rep2.resolved.slots[&SlotPath::single("sample")].impl_hash(),
+            rep.resolved.slots[&SlotPath::single("sample")].impl_hash(),
+            "printed GADT roundtrip must preserve canonical ImplHash"
         );
     }
 }

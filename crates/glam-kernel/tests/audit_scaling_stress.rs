@@ -17,14 +17,13 @@ fn reg_rec(env: &mut Env, name: &str, sorts: &[Sort]) {
         .collect();
     let fields: Vec<(Usage, Term)> = sorts
         .iter()
-        .enumerate()
-        .map(|(i, &s)| {
+        .map(|&s| {
             let u = if s.mode().is_substructural() {
                 Usage::One
             } else {
                 Usage::Many
             };
-            (u, Term::Var(k - 1 - i))
+            (u, Term::Var(k - 1))
         })
         .collect();
     let mode = sorts
@@ -36,6 +35,7 @@ fn reg_rec(env: &mut Env, name: &str, sorts: &[Sort]) {
         vec![CtorDecl {
             name: "Mk".into(),
             fields,
+            ret_indices: vec![],
         }],
         mode,
     )
@@ -163,6 +163,7 @@ fn stress_test_audit_kernel_deep_stack_and_fuel_scaling() {
             vec![CtorDecl {
                 name: "MkWide".into(),
                 fields,
+                ret_indices: vec![],
             }],
         )
         .unwrap();

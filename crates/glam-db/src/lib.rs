@@ -603,6 +603,7 @@ mod tests {
             },
             ObjTerm::Match {
                 scrutinee: Box::new(ObjTerm::Var(0)),
+                motive_arity: 0,
                 ret_ty: Box::new(ObjTerm::u64_ty()),
                 arms: vec![ObjMatchArm {
                     ctor_idx: 0,
@@ -610,9 +611,16 @@ mod tests {
                     body: ObjTerm::u64_val(0),
                 }],
             },
+            ObjTerm::Match {
+                scrutinee: Box::new(ObjTerm::Var(0)),
+                motive_arity: 2,
+                ret_ty: Box::new(ObjTerm::u64_ty()),
+                arms: vec![],
+            },
             ObjTerm::MatchData {
                 data: SchemaRef::single("List"),
                 scrutinee: Box::new(ObjTerm::Var(0)),
+                motive_arity: 0,
                 ret_ty: Box::new(ObjTerm::u64_ty()),
                 arms: vec![ObjNamedMatchArm {
                     ctor_name: "Nil".into(),
@@ -620,8 +628,23 @@ mod tests {
                     body: ObjTerm::u64_val(0),
                 }],
             },
+            ObjTerm::MatchData {
+                data: SchemaRef::single("Expr"),
+                scrutinee: Box::new(ObjTerm::Var(0)),
+                motive_arity: 2,
+                ret_ty: Box::new(ObjTerm::u64_ty()),
+                arms: vec![],
+            },
             ObjTerm::Rec {
                 mult: Usage::Many,
+                index_params: vec![],
+                arg_ty: Box::new(ObjTerm::u64_ty()),
+                ret_ty: Box::new(ObjTerm::u64_ty()),
+                body: Box::new(ObjTerm::Var(0)),
+            },
+            ObjTerm::Rec {
+                mult: Usage::Many,
+                index_params: vec![(Usage::Zero, ObjTerm::BoolTy)],
                 arg_ty: Box::new(ObjTerm::u64_ty()),
                 ret_ty: Box::new(ObjTerm::u64_ty()),
                 body: Box::new(ObjTerm::Var(0)),
@@ -5528,6 +5551,7 @@ mod tests {
                 contract: ObjTerm::type_u(0),
                 body: glam_obj::SlotBody::CtorField {
                     fields: vec![(glam_kernel::Usage::Zero, orphan_fty)],
+                    ret_indices: vec![],
                     deps: vec![],
                 },
             },

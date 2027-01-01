@@ -290,12 +290,15 @@ pub enum SlotBody {
     },
     DataSchema {
         params: Vec<(Usage, ObjTerm)>,
+        indices: Vec<(Usage, ObjTerm)>,
+        is_prop: bool,
         is_opaque: bool,
         mode: ResourceMode,
         deps: Vec<ReadDep>,
     },
     CtorField {
         fields: Vec<(Usage, ObjTerm)>,
+        ret_indices: Vec<ObjTerm>,
         deps: Vec<ReadDep>,
     },
     StructSchema {
@@ -316,6 +319,8 @@ impl SlotBody {
     pub fn data_schema(params: Vec<(Usage, ObjTerm)>, deps: Vec<ReadDep>) -> Self {
         SlotBody::DataSchema {
             params,
+            indices: Vec::new(),
+            is_prop: false,
             is_opaque: false,
             mode: ResourceMode::UNRESTRICTED,
             deps,
@@ -330,6 +335,26 @@ impl SlotBody {
     ) -> Self {
         SlotBody::DataSchema {
             params,
+            indices: Vec::new(),
+            is_prop: false,
+            is_opaque,
+            mode,
+            deps,
+        }
+    }
+
+    pub fn data_schema_indexed(
+        params: Vec<(Usage, ObjTerm)>,
+        indices: Vec<(Usage, ObjTerm)>,
+        is_prop: bool,
+        is_opaque: bool,
+        mode: ResourceMode,
+        deps: Vec<ReadDep>,
+    ) -> Self {
+        SlotBody::DataSchema {
+            params,
+            indices,
+            is_prop,
             is_opaque,
             mode,
             deps,
@@ -348,7 +373,23 @@ impl SlotBody {
     }
 
     pub fn ctor_field(fields: Vec<(Usage, ObjTerm)>, deps: Vec<ReadDep>) -> Self {
-        SlotBody::CtorField { fields, deps }
+        SlotBody::CtorField {
+            fields,
+            ret_indices: Vec::new(),
+            deps,
+        }
+    }
+
+    pub fn ctor_field_indexed(
+        fields: Vec<(Usage, ObjTerm)>,
+        ret_indices: Vec<ObjTerm>,
+        deps: Vec<ReadDep>,
+    ) -> Self {
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps,
+        }
     }
 
     pub fn struct_field(field_ty: ObjTerm, deps: Vec<ReadDep>) -> Self {
@@ -364,25 +405,60 @@ impl SlotBody {
             }
             SlotBody::DataSchema {
                 params,
+                indices,
+                is_prop,
                 is_opaque,
                 mode,
                 deps,
             } => {
-                h.write_u8(1)
-                    .write_bool(*is_opaque)
-                    .write_u8(mode.tag())
-                    .write_usize(params.len());
-                for (u, ty) in params {
-                    h.write_u8(u.tag());
-                    ty.encode(h);
+                if indices.is_empty() && !*is_prop {
+                    h.write_u8(1)
+                        .write_bool(*is_opaque)
+                        .write_u8(mode.tag())
+                        .write_usize(params.len());
+                    for (u, ty) in params {
+                        h.write_u8(u.tag());
+                        ty.encode(h);
+                    }
+                } else {
+                    h.write_u8(5)
+                        .write_bool(*is_opaque)
+                        .write_u8(mode.tag())
+                        .write_bool(*is_prop)
+                        .write_usize(params.len());
+                    for (u, ty) in params {
+                        h.write_u8(u.tag());
+                        ty.encode(h);
+                    }
+                    h.write_usize(indices.len());
+                    for (u, ty) in indices {
+                        h.write_u8(u.tag());
+                        ty.encode(h);
+                    }
                 }
                 encode_deps(deps, h);
             }
-            SlotBody::CtorField { fields, deps } => {
-                h.write_u8(2).write_usize(fields.len());
-                for (u, ty) in fields {
-                    h.write_u8(u.tag());
-                    ty.encode(h);
+            SlotBody::CtorField {
+                fields,
+                ret_indices,
+                deps,
+            } => {
+                if ret_indices.is_empty() {
+                    h.write_u8(2).write_usize(fields.len());
+                    for (u, ty) in fields {
+                        h.write_u8(u.tag());
+                        ty.encode(h);
+                    }
+                } else {
+                    h.write_u8(6).write_usize(fields.len());
+                    for (u, ty) in fields {
+                        h.write_u8(u.tag());
+                        ty.encode(h);
+                    }
+                    h.write_usize(ret_indices.len());
+                    for r in ret_indices {
+                        r.encode(h);
+                    }
                 }
                 encode_deps(deps, h);
             }

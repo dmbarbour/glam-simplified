@@ -2975,6 +2975,7 @@ mod tests {
                         body: SlotBody::term(
                             ObjTerm::Match {
                                 scrutinee: Box::new(ObjTerm::slot("Secret.val")),
+                                motive_arity: 0,
                                 ret_ty: Box::new(ObjTerm::u64_ty()),
                                 arms: vec![ObjMatchArm {
                                     ctor_idx: 0,
@@ -3444,6 +3445,7 @@ mod tests {
                                         ObjTerm::Var(0),
                                         ObjTerm::Match {
                                             scrutinee: Box::new(ObjTerm::Var(0)),
+                                            motive_arity: 0,
                                             ret_ty: Box::new(ObjTerm::DataTy {
                                                 data: SchemaRef::single("Secret"),
                                                 args: vec![],
@@ -3456,6 +3458,7 @@ mod tests {
                                         },
                                         ObjTerm::Match {
                                             scrutinee: Box::new(ObjTerm::Var(0)),
+                                            motive_arity: 0,
                                             ret_ty: Box::new(ObjTerm::u64_ty()),
                                             arms: vec![ObjMatchArm {
                                                 ctor_idx: 0,
@@ -3532,6 +3535,7 @@ mod tests {
                                     }),
                                     ObjTerm::Match {
                                         scrutinee: Box::new(ObjTerm::Var(0)),
+                                        motive_arity: 0,
                                         ret_ty: Box::new(ObjTerm::u64_ty()),
                                         arms: vec![ObjMatchArm {
                                             ctor_idx: 0,
@@ -3541,6 +3545,7 @@ mod tests {
                                                     ObjTerm::slot("id_s"),
                                                     ObjTerm::Var(0),
                                                 )),
+                                                motive_arity: 0,
                                                 ret_ty: Box::new(ObjTerm::u64_ty()),
                                                 arms: vec![ObjMatchArm {
                                                     ctor_idx: 0,
@@ -3585,6 +3590,7 @@ mod tests {
                                     ObjTerm::u64_ty(),
                                     ObjTerm::Match {
                                         scrutinee: Box::new(ObjTerm::Var(0)),
+                                        motive_arity: 0,
                                         ret_ty: Box::new(ObjTerm::u64_ty()),
                                         arms: vec![ObjMatchArm {
                                             ctor_idx: 0,
@@ -3981,7 +3987,8 @@ mod tests {
                                         Usage::Many,
                                         ObjTerm::ArrayTy {
                                             len: Box::new(ObjTerm::Match {
-                                                scrutinee: Box::new(ObjTerm::Var(0)),
+                                                scrutinee: Box::new(ObjTerm::Var(1)),
+                                                motive_arity: 0,
                                                 ret_ty: Box::new(ObjTerm::u64_ty()),
                                                 arms: vec![ObjMatchArm {
                                                     ctor_idx: 0,
@@ -5443,6 +5450,7 @@ mod tests {
                     body: SlotBody::term(
                         ObjTerm::Match {
                             scrutinee: Box::new(ObjTerm::UnitVal),
+                            motive_arity: 0,
                             ret_ty: Box::new(ObjTerm::u64_ty()),
                             arms: vec![ObjMatchArm {
                                 ctor_idx: 0,
@@ -6441,6 +6449,8 @@ mod tests {
                             contract: ObjTerm::type_u(0),
                             body: SlotBody::DataSchema {
                                 params: vec![],
+                                indices: vec![],
+                                is_prop: false,
                                 is_opaque: false,
                                 mode: glam_kernel::ResourceMode::UNRESTRICTED,
                                 deps: vec![],
@@ -6453,6 +6463,7 @@ mod tests {
                             contract: ObjTerm::type_u(0),
                             body: SlotBody::CtorField {
                                 fields: vec![],
+                                ret_indices: vec![],
                                 deps: vec![],
                             },
                         },
@@ -8029,10 +8040,10 @@ mod tests {
             kenv.register_inductive_with_mode(
                 "Tok",
                 vec![],
-                vec![glam_kernel::CtorDecl {
-                    name: "Mk".into(),
-                    fields: vec![(Usage::Many, Term::u64_ty())],
-                }],
+                vec![glam_kernel::CtorDecl::new(
+                    "Mk",
+                    vec![(Usage::Many, Term::u64_ty())],
+                )],
                 glam_kernel::ResourceMode::LINEAR,
             )
             .unwrap();
@@ -8152,6 +8163,7 @@ mod tests {
                 ObjTerm::MatchData {
                     data: bad_seg_schema.clone(),
                     scrutinee: Box::new(ObjTerm::Var(0)),
+                    motive_arity: 0,
                     ret_ty: Box::new(ObjTerm::u64_ty()),
                     arms: vec![],
                 },
@@ -8541,6 +8553,8 @@ mod tests {
                         contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
                             params: vec![],
+                            indices: vec![],
+                            is_prop: false,
                             is_opaque: true,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8553,6 +8567,7 @@ mod tests {
                         contract: ObjTerm::type_u(0),
                         body: SlotBody::CtorField {
                             fields: vec![(Usage::Many, ObjTerm::u64_ty())],
+                            ret_indices: vec![],
                             deps: vec![],
                         },
                     },
@@ -8563,6 +8578,8 @@ mod tests {
                         contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
                             params: vec![(Usage::Zero, ObjTerm::type_u(0))],
+                            indices: vec![],
+                            is_prop: false,
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8575,6 +8592,7 @@ mod tests {
                         contract: ObjTerm::type_u(0),
                         body: SlotBody::CtorField {
                             fields: vec![(Usage::Many, mk_sig_chain(10, ObjTerm::Var(0)))],
+                            ret_indices: vec![],
                             deps: vec![],
                         },
                     },
@@ -8585,6 +8603,8 @@ mod tests {
                         contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
                             params: vec![(Usage::Zero, ObjTerm::type_u(0))],
+                            indices: vec![],
+                            is_prop: false,
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8603,6 +8623,7 @@ mod tests {
                                     args: vec![mk_sig_chain(10, ObjTerm::Var(0))],
                                 },
                             )],
+                            ret_indices: vec![],
                             deps: vec![ReadDep::Interface {
                                 depth: 0,
                                 path: SlotPath::single("D0"),
@@ -8616,6 +8637,8 @@ mod tests {
                         contract: ObjTerm::type_u(0),
                         body: SlotBody::DataSchema {
                             params: vec![(Usage::Zero, ObjTerm::type_u(0))],
+                            indices: vec![],
+                            is_prop: false,
                             is_opaque: false,
                             mode: glam_kernel::ResourceMode::UNRESTRICTED,
                             deps: vec![],
@@ -8634,6 +8657,7 @@ mod tests {
                                     args: vec![mk_sig_chain(10, ObjTerm::Var(0))],
                                 },
                             )],
+                            ret_indices: vec![],
                             deps: vec![ReadDep::Interface {
                                 depth: 0,
                                 path: SlotPath::single("D1"),
@@ -8661,18 +8685,21 @@ mod tests {
                                 },
                                 ObjTerm::Match {
                                     scrutinee: ObjTerm::Var(0).into(),
+                                    motive_arity: 0,
                                     ret_ty: ObjTerm::u64_ty().into(),
                                     arms: vec![ObjMatchArm {
                                         ctor_idx: 0,
                                         field_count: 1,
                                         body: ObjTerm::Match {
                                             scrutinee: ObjTerm::Var(0).into(),
+                                            motive_arity: 0,
                                             ret_ty: ObjTerm::u64_ty().into(),
                                             arms: vec![ObjMatchArm {
                                                 ctor_idx: 0,
                                                 field_count: 1,
                                                 body: ObjTerm::Match {
                                                     scrutinee: ObjTerm::Var(0).into(),
+                                                    motive_arity: 0,
                                                     ret_ty: ObjTerm::u64_ty().into(),
                                                     arms: vec![ObjMatchArm {
                                                         ctor_idx: 0,
@@ -8784,10 +8811,10 @@ mod tests {
             kenv.register_inductive_with_mode(
                 "Tok",
                 vec![],
-                vec![glam_kernel::CtorDecl {
-                    name: "Mk".into(),
-                    fields: vec![(Usage::Many, Term::u64_ty())],
-                }],
+                vec![glam_kernel::CtorDecl::new(
+                    "Mk",
+                    vec![(Usage::Many, Term::u64_ty())],
+                )],
                 glam_kernel::ResourceMode::LINEAR,
             )
             .unwrap();

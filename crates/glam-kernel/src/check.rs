@@ -32,29 +32,140 @@ pub struct Decl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CtorDecl {
     pub name: String,
-    /// `(multiplicity, field_type)` where `field_type` may reference type params as
-    /// de Bruijn `Var(params.len() - 1 - i)` (outermost = param 0).
+    /// Dependent telescope of `(multiplicity, field_type)` in scope
+    /// `[params..., fields[0..fi]...]` (`Var(0)` = `field_{fi-1}`, `Var(fi + p - 1 - i)` = `param_i`).
     pub fields: Vec<(Usage, Term)>,
+    /// Return index terms (length == `decl.indices.len()`) in scope `[params..., fields...]`.
+    pub ret_indices: Vec<Term>,
 }
 
-/// Specification tuple for registering one inductive datatype inside a mutual group.
-pub type InductiveSpec = (String, Vec<(Usage, Term)>, Vec<CtorDecl>, ResourceMode);
+impl CtorDecl {
+    pub fn new(name: impl Into<String>, fields: Vec<(Usage, Term)>) -> Self {
+        Self {
+            name: name.into(),
+            fields,
+            ret_indices: Vec::new(),
+        }
+    }
 
-/// User-defined inductive datatype registered in `Env`.
+    pub fn indexed(
+        name: impl Into<String>,
+        fields: Vec<(Usage, Term)>,
+        ret_indices: Vec<Term>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            fields,
+            ret_indices,
+        }
+    }
+}
+
+/// Specification for registering one inductive datatype inside a mutual group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InductiveSpec {
+    pub name: String,
+    pub params: Vec<(Usage, Term)>,
+    pub indices: Vec<(Usage, Term)>,
+    pub ctors: Vec<CtorDecl>,
+    pub mode: ResourceMode,
+    pub is_prop: bool,
+}
+
+impl InductiveSpec {
+    pub fn new(
+        name: impl Into<String>,
+        params: Vec<(Usage, Term)>,
+        ctors: Vec<CtorDecl>,
+        mode: ResourceMode,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            params,
+            indices: Vec::new(),
+            ctors,
+            mode,
+            is_prop: false,
+        }
+    }
+
+    pub fn with_indices(mut self, indices: Vec<(Usage, Term)>) -> Self {
+        self.indices = indices;
+        self
+    }
+
+    pub fn with_prop(mut self, is_prop: bool) -> Self {
+        self.is_prop = is_prop;
+        self
+    }
+}
+
+impl From<(String, Vec<(Usage, Term)>, Vec<CtorDecl>, ResourceMode)> for InductiveSpec {
+    fn from(
+        (name, params, ctors, mode): (String, Vec<(Usage, Term)>, Vec<CtorDecl>, ResourceMode),
+    ) -> Self {
+        Self::new(name, params, ctors, mode)
+    }
+}
+
+/// User-defined inductive datatype family registered in `Env`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InductiveDecl {
     pub name: String,
-    /// Type parameters `(mult, param_ty)` (e.g., `[(Zero, Val(0, UNRESTRICTED))]` for `List A`).
+    /// Uniform type parameters `(mult, param_ty)` (e.g., `[(Zero, Val(0, UNRESTRICTED))]` for `List A`).
     pub params: Vec<(Usage, Term)>,
+    /// Varying index telescope `(Zero, index_ty)` in scope `[params..., indices[0..j]...]`.
+    pub indices: Vec<(Usage, Term)>,
     pub ctors: Vec<CtorDecl>,
     /// `true` iff any constructor field recursively references `self.name`.
     pub is_recursive: bool,
+    /// `true` iff this inductive family targets `Sort::Prop` (e.g., `Acc`, `Empty`, `EqF`).
+    pub is_prop: bool,
     /// Substructural resource discipline (`UNRESTRICTED`, `LINEAR`, `UNIQUE`, or both).
     pub mode: ResourceMode,
-    /// Universe level `u` such that `DataTy(name, args) : Val(u, mode)`.
+    /// Universe level `u` such that `DataTy(name, args) : Val(u, mode)` (0 when `is_prop`).
     pub level: u32,
-    /// For each parameter `i`, `true` iff every constructor uses param `i` strictly positively.
+    /// For each uniform parameter `i`, `true` iff every constructor uses param `i` strictly positively.
     pub param_strictly_positive: Vec<bool>,
+}
+
+impl InductiveDecl {
+    /// `true` iff a `Prop`-sorted inductive may eliminate into a non-`Prop` motive
+    /// (CIC / Lean 4 subsingleton elimination: 0 constructors like `Empty`, OR 1 constructor
+    /// where every field is either `Prop`-sorted or uniquely pinned as a bare `ret_indices` var,
+    /// like `Acc` / `EqF`).
+    pub fn allows_large_elim(&self, env: &Env) -> bool {
+        if !self.is_prop || self.ctors.is_empty() {
+            return true;
+        }
+        if self.ctors.len() != 1 {
+            return false;
+        }
+        let ctor = &self.ctors[0];
+        let k = ctor.fields.len();
+        let mut ctx: Vec<LocalEntry> = self
+            .params
+            .iter()
+            .map(|(m, ty)| LocalEntry {
+                mult: *m,
+                ty: ty.clone(),
+            })
+            .collect();
+        for (fi, (fm, fty)) in ctor.fields.iter().enumerate() {
+            let pinned_by_index = ctor
+                .ret_indices
+                .iter()
+                .any(|r| matches!(r, Term::Var(v) if *v == k - 1 - fi));
+            if !pinned_by_index && !is_prop(env, &mut ctx, fty).unwrap_or(false) {
+                return false;
+            }
+            ctx.push(LocalEntry {
+                mult: *fm,
+                ty: fty.clone(),
+            });
+        }
+        true
+    }
 }
 
 /// Global typing environment (declarations + registered inductive datatypes).
@@ -107,14 +218,15 @@ impl Env {
     /// Atomically replace an already-registered inductive SCC (`R16-HC-05`); rejects if any
     /// outside inductive or existing declaration syntactically references a member of `group`
     /// (`R17-S1-01`, `R18-HB-01`, `R18-HA-04`, `R20-HB-06`) and rolls back on error.
-    pub fn replace_inductive_group(
+    pub fn replace_inductive_group<S: Into<InductiveSpec>>(
         &mut self,
-        group: Vec<InductiveSpec>,
+        group: Vec<S>,
     ) -> Result<(), (String, KernelError)> {
+        let group: Vec<InductiveSpec> = group.into_iter().map(Into::into).collect();
         if group.is_empty() {
             return Ok(());
         }
-        let gnames: BTreeSet<&str> = group.iter().map(|(n, _, _, _)| n.as_str()).collect();
+        let gnames: BTreeSet<&str> = group.iter().map(|s| s.name.as_str()).collect();
         let term_mentions_group = |t: &Term| -> bool {
             term_any(
                 t,
@@ -142,7 +254,12 @@ impl Env {
                 .params
                 .iter()
                 .map(|(_, p)| p)
-                .chain(d.ctors.iter().flat_map(|c| c.fields.iter().map(|(_, f)| f)));
+                .chain(d.indices.iter().map(|(_, p)| p))
+                .chain(
+                    d.ctors
+                        .iter()
+                        .flat_map(|c| c.fields.iter().map(|(_, f)| f).chain(&c.ret_indices)),
+                );
             for t in terms {
                 if term_mentions_group(t) {
                     return Err((
@@ -157,7 +274,7 @@ impl Env {
         }
         let saved: Vec<(String, InductiveDecl)> = group
             .iter()
-            .filter_map(|(n, _, _, _)| self.inductives.remove(n).map(|d| (n.clone(), d)))
+            .filter_map(|s| self.inductives.remove(&s.name).map(|d| (s.name.clone(), d)))
             .collect();
         if let Err(e) = self.register_inductive_group(group) {
             for (n, d) in saved {
@@ -177,71 +294,94 @@ impl Env {
         ctors: Vec<CtorDecl>,
         mode: ResourceMode,
     ) -> Result<(), KernelError> {
-        self.register_inductive_group(vec![(name.into(), params, ctors, mode)])
+        self.register_inductive_group(vec![InductiveSpec::new(name, params, ctors, mode)])
             .map_err(|(_, e)| e)
     }
 
-    /// Atomically register a group of (possibly mutually recursive) inductive datatypes,
-    /// computing exact universe levels, `ResourceMode` propagation, parameter strict positivity,
-    /// and checking strict positivity across every mutual-recursion SCC.
-    pub fn register_inductive_group(
+    /// Register a single (possibly indexed and/or `Prop`-sorted) inductive family.
+    pub fn register_indexed_inductive(&mut self, spec: InductiveSpec) -> Result<(), KernelError> {
+        self.register_inductive_group(vec![spec])
+            .map_err(|(_, e)| e)
+    }
+
+    /// Atomically register a group of (possibly mutually recursive, indexed, and/or `Prop`-sorted)
+    /// inductive datatypes, computing exact universe levels, `ResourceMode` propagation,
+    /// parameter strict positivity, and checking strict positivity across every mutual-recursion SCC.
+    pub fn register_inductive_group<S: Into<InductiveSpec>>(
         &mut self,
-        group: Vec<InductiveSpec>,
+        group: Vec<S>,
     ) -> Result<(), (String, KernelError)> {
+        let group: Vec<InductiveSpec> = group.into_iter().map(Into::into).collect();
         if group.is_empty() {
             return Ok(());
         }
         let mut seen = BTreeSet::new();
-        for (name, _, _, _) in &group {
-            if !seen.insert(name.as_str()) || self.inductives.contains_key(name) {
+        for s in &group {
+            if !seen.insert(s.name.as_str()) || self.inductives.contains_key(&s.name) {
                 return Err((
-                    name.clone(),
+                    s.name.clone(),
                     KernelError::NonPositiveInductive(
-                        name.clone(),
+                        s.name.clone(),
                         "duplicate inductive name".into(),
                     ),
                 ));
             }
+            if s.is_prop && s.mode.is_substructural() {
+                return Err((
+                    s.name.clone(),
+                    KernelError::NonPositiveInductive(
+                        s.name.clone(),
+                        "Prop inductive cannot be substructural".into(),
+                    ),
+                ));
+            }
         }
-        for (n, ps, _, m) in &group {
+        for s in &group {
             self.inductives.insert(
-                n.clone(),
+                s.name.clone(),
                 InductiveDecl {
-                    name: n.clone(),
-                    params: ps.clone(),
+                    name: s.name.clone(),
+                    params: s.params.clone(),
+                    indices: s.indices.clone(),
                     ctors: Vec::new(),
                     is_recursive: false,
-                    mode: *m,
+                    is_prop: s.is_prop,
+                    mode: s.mode,
                     level: 0,
-                    param_strictly_positive: vec![true; ps.len()],
+                    param_strictly_positive: vec![true; s.params.len()],
                 },
             );
         }
         let res = (|| -> Result<(), (String, KernelError)> {
-            let _guard = DepthGuard::enter().map_err(|e| (group[0].0.clone(), e))?;
-            // Compute mutual reachability and initialize `is_recursive` BEFORE `check_params` and
+            let _guard = DepthGuard::enter().map_err(|e| (group[0].name.clone(), e))?;
+            // Compute mutual reachability and initialize `is_recursive` BEFORE `check_header` and
             // the fixpoint loop so recursive inductives can never satisfy `IsFlat` or struct-eta
             // during registration (`R19-S1-01`).
             let g_len = group.len();
             let mut reach = vec![vec![false; g_len]; g_len];
-            for (i, (name, _, ctors, _)) in group.iter().enumerate() {
-                for (j, (other, _, _, _)) in group.iter().enumerate() {
+            for (i, s) in group.iter().enumerate() {
+                for (j, other) in group.iter().enumerate() {
                     let mut found = false;
-                    for (_, f) in ctors.iter().flat_map(|c| &c.fields) {
-                        if mentions_target(self, PosTarget::Data(other), f, 32)
-                            .map_err(|e| (name.clone(), e))?
+                    for f in s
+                        .ctors
+                        .iter()
+                        .flat_map(|c| c.fields.iter().map(|(_, ty)| ty))
+                    {
+                        if mentions_target(self, PosTarget::Data(&other.name), f, 32)
+                            .map_err(|e| (s.name.clone(), e))?
                         {
                             found = true;
                             break;
                         }
                     }
                     reach[i][j] = found;
-                    charge_infer_step().map_err(|e| (name.clone(), e))?;
+                    charge_infer_step().map_err(|e| (s.name.clone(), e))?;
                 }
             }
             for k in 0..g_len {
                 for i in 0..g_len {
-                    charge_infer_steps((g_len / 64).max(1)).map_err(|e| (group[i].0.clone(), e))?;
+                    charge_infer_steps((g_len / 64).max(1))
+                        .map_err(|e| (group[i].name.clone(), e))?;
                     if reach[i][k] {
                         for j in 0..g_len {
                             reach[i][j] |= reach[k][j];
@@ -249,93 +389,162 @@ impl Env {
                     }
                 }
             }
-            for (i, (name, _, _, _)) in group.iter().enumerate() {
-                if let Some(d) = self.inductives.get_mut(name) {
+            for (i, s) in group.iter().enumerate() {
+                if let Some(d) = self.inductives.get_mut(&s.name) {
                     d.is_recursive = reach[i][i];
                 }
             }
-            let check_params = |env: &Env,
-                                name: &str,
-                                params: &[(Usage, Term)]|
+            let check_header = |env: &Env,
+                                s: &InductiveSpec|
              -> Result<Vec<LocalEntry>, (String, KernelError)> {
-                let mut ctx = Vec::with_capacity(params.len());
-                for (pmult, pty) in params {
-                    charge_infer_steps((ctx.len() / 16).max(1))
-                        .map_err(|e| (name.to_string(), e))?;
-                    let ps = ensure_sort(env, &mut ctx, pty).map_err(|e| (name.to_string(), e))?;
-                    ensure_no_borrow(ps, name, pty).map_err(|e| (name.to_string(), e))?;
-                    ensure_binding_mult(*pmult, pty, ps).map_err(|e| (name.to_string(), e))?;
+                let mut ctx = Vec::with_capacity(s.params.len() + s.indices.len());
+                for (pmult, pty) in &s.params {
+                    charge_infer_steps((ctx.len() / 16).max(1)).map_err(|e| (s.name.clone(), e))?;
+                    let ps = ensure_sort(env, &mut ctx, pty).map_err(|e| (s.name.clone(), e))?;
+                    ensure_no_borrow(ps, &s.name, pty).map_err(|e| (s.name.clone(), e))?;
+                    ensure_binding_mult(*pmult, pty, ps).map_err(|e| (s.name.clone(), e))?;
                     ctx.push(LocalEntry {
                         mult: *pmult,
                         ty: pty.clone(),
                     });
                 }
+                for (imult, ity) in &s.indices {
+                    charge_infer_steps((ctx.len() / 16).max(1)).map_err(|e| (s.name.clone(), e))?;
+                    if *imult != Usage::Zero {
+                        return Err((
+                            s.name.clone(),
+                            KernelError::NonPositiveInductive(
+                                s.name.clone(),
+                                "inductive indices must have Usage::Zero".into(),
+                            ),
+                        ));
+                    }
+                    let is = ensure_sort(env, &mut ctx, ity).map_err(|e| (s.name.clone(), e))?;
+                    ensure_no_borrow(is, &s.name, ity).map_err(|e| (s.name.clone(), e))?;
+                    ctx.push(LocalEntry {
+                        mult: Usage::Zero,
+                        ty: ity.clone(),
+                    });
+                }
+                ctx.truncate(s.params.len());
                 Ok(ctx)
             };
             let mut ctxs: Vec<_> = group
                 .iter()
-                .map(|(name, params, _, _)| check_params(self, name, params))
+                .map(|s| check_header(self, s))
                 .collect::<Result<_, _>>()?;
-            let total_params: usize = group.iter().map(|g| g.1.len()).sum();
+            let total_params: usize = group.iter().map(|s| s.params.len()).sum();
             let max_iters = 4 + 3 * g_len + total_params;
             let mut converged = false;
             for iter in 0..max_iters {
                 let mut changed = false;
-                for (idx, (name, params, ctors, decl_mode)) in group.iter().enumerate() {
+                for (idx, s) in group.iter().enumerate() {
                     let (eff_mode, lvl) = (|| -> Result<(ResourceMode, u32), KernelError> {
-                        let d = &self.inductives[name];
+                        let d = &self.inductives[&s.name];
                         let (mut eff_mode, mut lvl) = (d.mode, d.level);
-                        for ctor in ctors {
-                            let lbl = format!("inductive {}::{}", name, ctor.name);
-                            for (mult, fty) in &ctor.fields {
-                                charge_infer_steps((ctxs[idx].len() / 16).max(1))?;
-                                let fs = ensure_sort(self, &mut ctxs[idx], fty)?;
-                                if !fs.is_prop() {
-                                    lvl = lvl.max(fs.level());
-                                }
-                                if *mult == Usage::Zero {
-                                    ensure_no_borrow(fs, &lbl, fty)?;
-                                } else {
-                                    ensure_first_order(fs, &lbl, fty)?;
-                                    let fm = fs.mode();
-                                    if fm.is_substructural()
-                                        && (*mult == Usage::Many || !decl_mode.is_substructural())
-                                    {
-                                        return Err(KernelError::SubstructuralRequiresLinearUsage(
-                                            fty.clone().into(),
-                                        ));
+                        let p_len = s.params.len();
+                        for ctor in &s.ctors {
+                            let lbl = format!("inductive {}::{}", s.name, ctor.name);
+                            check_arity(&lbl, s.indices.len(), ctor.ret_indices.len())?;
+                            let ctor_res = (|| -> Result<(), KernelError> {
+                                for (mult, fty) in &ctor.fields {
+                                    charge_infer_steps((ctxs[idx].len() / 16).max(1))?;
+                                    let fs = ensure_sort(self, &mut ctxs[idx], fty)?;
+                                    if !s.is_prop && !fs.is_prop() {
+                                        lvl = lvl.max(fs.level());
                                     }
-                                    eff_mode = eff_mode.join(fm);
+                                    if s.is_prop {
+                                        ensure_no_borrow(fs, &lbl, fty)?;
+                                        if fs.mode().is_substructural() {
+                                            return Err(
+                                                KernelError::SubstructuralRequiresLinearUsage(
+                                                    fty.clone().into(),
+                                                ),
+                                            );
+                                        }
+                                        if *mult != Usage::Zero && !fs.is_prop() {
+                                            ensure_first_order(fs, &lbl, fty)?;
+                                        }
+                                    } else if *mult == Usage::Zero {
+                                        ensure_no_borrow(fs, &lbl, fty)?;
+                                    } else {
+                                        ensure_first_order(fs, &lbl, fty)?;
+                                        let fm = fs.mode();
+                                        if fm.is_substructural()
+                                            && (*mult == Usage::Many || !s.mode.is_substructural())
+                                        {
+                                            return Err(
+                                                KernelError::SubstructuralRequiresLinearUsage(
+                                                    fty.clone().into(),
+                                                ),
+                                            );
+                                        }
+                                        eff_mode = eff_mode.join(fm);
+                                    }
+                                    ctxs[idx].push(LocalEntry {
+                                        mult: *mult,
+                                        ty: fty.clone(),
+                                    });
                                 }
-                            }
+                                let k = ctor.fields.len();
+                                let k_s =
+                                    isize::try_from(k).map_err(|_| KernelError::UnboundVar(0))?;
+                                let mut fuel = DEFAULT_FUEL;
+                                for (j, (ridx, (_, ity))) in
+                                    ctor.ret_indices.iter().zip(&s.indices).enumerate()
+                                {
+                                    let shifted_ity = shift_bounded(ity, k_s, j)?;
+                                    let exp_ity = subst_params_bounded(
+                                        &shifted_ity,
+                                        &ctor.ret_indices[..j],
+                                        &mut fuel,
+                                    )?;
+                                    let _ = check_expr(
+                                        self,
+                                        &mut ctxs[idx],
+                                        ridx,
+                                        &exp_ity,
+                                        Usage::Zero,
+                                    )?;
+                                }
+                                Ok(())
+                            })();
+                            ctxs[idx].truncate(p_len);
+                            ctor_res?;
                         }
                         Ok((eff_mode, lvl))
                     })()
-                    .map_err(|e| (name.clone(), e))?;
-                    let pc = PosCheck::new(self, name, params.len());
-                    let mut new_psp = Vec::with_capacity(params.len());
-                    for i in 0..params.len() {
-                        let t = PosTarget::Param(params.len() - 1 - i);
+                    .map_err(|e| (s.name.clone(), e))?;
+                    let pc = PosCheck::new(self, &s.name, s.params.len(), s.indices.len());
+                    let mut new_psp = Vec::with_capacity(s.params.len());
+                    for i in 0..s.params.len() {
+                        let base_t = PosTarget::Param(s.params.len() - 1 - i);
                         let mut ok = true;
-                        for (_, fty) in ctors.iter().flat_map(|c| &c.fields) {
-                            if !pc
-                                .strictly_pos(t, fty, 0, 32)
-                                .map_err(|e| (name.clone(), e))?
-                            {
-                                ok = false;
-                                break;
+                        'param_chk: for c in &s.ctors {
+                            for (fi, (_, fty)) in c.fields.iter().enumerate() {
+                                let Some(t) = base_t.shift(fi) else {
+                                    ok = false;
+                                    break 'param_chk;
+                                };
+                                if !pc
+                                    .strictly_pos(t, fty, fi, 32)
+                                    .map_err(|e| (s.name.clone(), e))?
+                                {
+                                    ok = false;
+                                    break 'param_chk;
+                                }
                             }
                         }
                         new_psp.push(ok);
                     }
-                    let d = self.inductives.get_mut(name).unwrap();
+                    let d = self.inductives.get_mut(&s.name).unwrap();
                     if eff_mode != d.mode || lvl != d.level || new_psp != d.param_strictly_positive
                     {
                         (d.mode, d.level, d.param_strictly_positive, changed) =
                             (eff_mode, lvl, new_psp, true);
                     }
                     if iter == 0 {
-                        d.ctors = ctors.clone();
+                        d.ctors = s.ctors.clone();
                     }
                 }
                 if iter > 0 && !changed {
@@ -344,32 +553,61 @@ impl Env {
                 }
             }
             if !converged {
-                return Err((group[0].0.clone(), KernelError::ReductionFuelExhausted));
+                return Err((group[0].name.clone(), KernelError::ReductionFuelExhausted));
             }
-            // Re-validate every inductive's `params` telescope against converged levels/modes (`R3-S1-06`).
-            for (name, params, _, _) in &group {
-                let _ = check_params(self, name, params)?;
+            // Re-validate every inductive's header telescope against converged levels/modes (`R3-S1-06`).
+            for s in &group {
+                let _ = check_header(self, s)?;
             }
-            for (i, (name, params, ctors, _)) in group.iter().enumerate() {
-                let pc = PosCheck::new(self, name, params.len());
-                for (j, (tname, _, _, _)) in group.iter().enumerate() {
+            for (i, s) in group.iter().enumerate() {
+                let pc = PosCheck::new(self, &s.name, s.params.len(), s.indices.len());
+                for (j, other) in group.iter().enumerate() {
+                    for (_, ity) in &s.indices {
+                        if mentions_target(self, PosTarget::Data(&other.name), ity, 32)
+                            .map_err(|e| (s.name.clone(), e))?
+                        {
+                            return Err((
+                                s.name.clone(),
+                                KernelError::NonPositiveInductive(
+                                    s.name.clone(),
+                                    "index type cannot mention inductive in same mutual group"
+                                        .into(),
+                                ),
+                            ));
+                        }
+                    }
+                    for ctor in &s.ctors {
+                        for ridx in &ctor.ret_indices {
+                            if mentions_target(self, PosTarget::Data(&other.name), ridx, 32)
+                                .map_err(|e| (s.name.clone(), e))?
+                            {
+                                return Err((
+                                    s.name.clone(),
+                                    KernelError::NonPositiveInductive(
+                                        s.name.clone(),
+                                        ctor.name.clone(),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     if i == j || (reach[i][j] && reach[j][i]) {
-                        for ctor in ctors {
-                            for (_, f) in &ctor.fields {
+                        for ctor in &s.ctors {
+                            for (fi, (_, f)) in ctor.fields.iter().enumerate() {
                                 if !pc
-                                    .strictly_pos(PosTarget::Data(tname), f, 0, 32)
-                                    .map_err(|e| (name.clone(), e))?
+                                    .strictly_pos(PosTarget::Data(&other.name), f, fi, 32)
+                                    .map_err(|e| (s.name.clone(), e))?
                                 {
                                     return Err((
-                                        name.clone(),
+                                        s.name.clone(),
                                         KernelError::NonPositiveInductive(
-                                            name.clone(),
+                                            s.name.clone(),
                                             ctor.name.clone(),
                                         ),
                                     ));
                                 }
                             }
-                            charge_infer_step().map_err(|e| (name.clone(), e))?;
+                            charge_infer_step().map_err(|e| (s.name.clone(), e))?;
                         }
                     }
                 }
@@ -377,8 +615,8 @@ impl Env {
             Ok(())
         })();
         if let Err(e) = res {
-            for (name, _, _, _) in &group {
-                self.inductives.remove(name);
+            for s in &group {
+                self.inductives.remove(&s.name);
             }
             return Err(e);
         }
@@ -618,13 +856,22 @@ fn is_flat_in_ctx(
                 return cached;
             }
             let res = env.get_inductive(name).is_some_and(|decl| {
+                if decl.is_prop {
+                    return true;
+                }
+                if args.len() != decl.params.len() + decl.indices.len() {
+                    return false;
+                }
+                let type_args = &args[..decl.params.len()];
                 let mut f = DEFAULT_FUEL;
                 !decl.is_recursive
-                    && decl.ctors.iter().flat_map(|c| &c.fields).all(|(m, fty)| {
-                        *m == Usage::Zero
-                            || subst_params_bounded(fty, args, &mut f).is_ok_and(|inst| {
-                                is_flat_in_ctx(env, &inst, depth - 1, budget, seen)
-                            })
+                    && decl.ctors.iter().all(|c| {
+                        c.fields.iter().enumerate().all(|(fi, (m, fty))| {
+                            *m == Usage::Zero
+                                || subst_params_under_binders(fty, type_args, fi, &mut f).is_ok_and(
+                                    |inst| is_flat_in_ctx(env, &inst, depth - 1, budget, seen),
+                                )
+                        })
                     })
             });
             if args.is_empty() {
@@ -805,17 +1052,46 @@ fn with_two_locals<R>(
     })
 }
 
+fn build_rec_fn_ty(
+    index_params: &[(Usage, Term)],
+    mult: Usage,
+    arg_ty: &Term,
+    ret_ty: &Term,
+) -> Term {
+    let mut acc = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
+    for (im, ity) in index_params.iter().rev() {
+        acc = Term::pi(*im, ity.clone(), acc);
+    }
+    acc
+}
+
 fn with_rec_locals<R>(
     ctx: &mut Vec<LocalEntry>,
+    index_params: &[(Usage, Term)],
     mult: Usage,
-    arg_mult: Usage,
+    mode: Usage,
     arg_ty: &Term,
     ret_ty: &Term,
     f: impl FnOnce(&mut Vec<LocalEntry>) -> Result<R, KernelError>,
 ) -> Result<R, KernelError> {
-    let fn_ty = Term::pi(mult, arg_ty.clone(), ret_ty.clone());
-    let shifted_arg = shift_bounded(arg_ty, 1, 0)?;
-    with_two_locals(ctx, (Usage::Many, fn_ty), (arg_mult, shifted_arg), f)
+    let fn_ty = build_rec_fn_ty(index_params, mult, arg_ty, ret_ty);
+    with_ctx_rollback(ctx, |ctx| {
+        ctx.push(LocalEntry {
+            mult: Usage::Many,
+            ty: fn_ty,
+        });
+        for (j, (im, ity)) in index_params.iter().enumerate() {
+            ctx.push(LocalEntry {
+                mult: mode * *im,
+                ty: shift_bounded(ity, 1, j)?,
+            });
+        }
+        ctx.push(LocalEntry {
+            mult: mode * mult,
+            ty: shift_bounded(arg_ty, 1, index_params.len())?,
+        });
+        f(ctx)
+    })
 }
 
 fn check_expr(
@@ -952,6 +1228,32 @@ fn ok_or_fuel<T>(r: Result<T, KernelError>) -> Result<Option<T>, KernelError> {
     }
 }
 
+/// Substitute uniform `type_args` (living in outer `ctx`) into `ty` (living in
+/// `[params[0..p], extra[0..extra_binders]]`), yielding a term in `[ctx..., extra[0..extra_binders]]`.
+fn subst_params_under_binders(
+    ty: &Term,
+    type_args: &[Term],
+    extra_binders: usize,
+    fuel: &mut usize,
+) -> Result<Term, KernelError> {
+    if type_args.is_empty() || is_base_closed(ty) || matches!(ty, Term::Global(_)) {
+        charge_term_work(ty, fuel)?;
+        return Ok(ty.clone());
+    }
+    if extra_binders == 0 {
+        return subst_params_bounded(ty, type_args, fuel);
+    }
+    let k_s = isize::try_from(extra_binders).map_err(|_| KernelError::UnboundVar(0))?;
+    let mut vals = Vec::with_capacity(type_args.len() + extra_binders);
+    for a in type_args {
+        vals.push(shift_bounded(a, k_s, 0)?);
+    }
+    for j in (0..extra_binders).rev() {
+        vals.push(Term::Var(j));
+    }
+    subst_params_bounded(ty, &vals, fuel)
+}
+
 fn push_match_arm_fields(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
@@ -960,24 +1262,140 @@ fn push_match_arm_fields(
     is_borrowed: bool,
     mode: Usage,
 ) -> Result<Vec<Usage>, KernelError> {
-    // Stage entries first so any error leaves `ctx` completely untouched (`R3-S1-01`).
+    let base_n = ctx.len();
     let mut uses = Vec::with_capacity(ctor.fields.len());
-    let mut entries = Vec::with_capacity(ctor.fields.len());
     let mut fuel = DEFAULT_FUEL;
-    for (fi, (fm, ft)) in ctor.fields.iter().enumerate() {
-        let fi_s = isize::try_from(fi).map_err(|_| KernelError::UnboundVar(0))?;
-        let inst_raw = subst_params_bounded(ft, type_args, &mut fuel)?;
-        let (u, bt) = if is_borrowed && *fm != Usage::Zero {
-            let b_raw = borrow_field_ty(env, ctx, true, inst_raw)?;
-            (mode * Usage::Many, shift_bounded(&b_raw, fi_s, 0)?)
-        } else {
-            (mode * *fm, shift_bounded(&inst_raw, fi_s, 0)?)
-        };
-        uses.push(u);
-        entries.push(LocalEntry { mult: u, ty: bt });
+    let res = (|| -> Result<(), KernelError> {
+        for (fi, (fm, ft)) in ctor.fields.iter().enumerate() {
+            let inst = subst_params_under_binders(ft, type_args, fi, &mut fuel)?;
+            let (u, bt) = if is_borrowed && *fm != Usage::Zero {
+                let b_raw = borrow_field_ty(env, ctx, true, inst)?;
+                (mode * Usage::Many, b_raw)
+            } else {
+                (mode * *fm, inst)
+            };
+            uses.push(u);
+            ctx.push(LocalEntry { mult: u, ty: bt });
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        ctx.truncate(base_n);
+        return Err(e);
     }
-    ctx.extend(entries);
     Ok(uses)
+}
+
+/// Push `[idx_0..idx_{q-1}, scrut]` motive binders (`Usage::Zero`) for dependent `Match`.
+fn push_motive_binders(
+    ctx: &mut Vec<LocalEntry>,
+    decl: &InductiveDecl,
+    type_args: &[Term],
+    is_borrowed: bool,
+    fuel: &mut usize,
+) -> Result<(), KernelError> {
+    let base_n = ctx.len();
+    let q = decl.indices.len();
+    let res = (|| -> Result<(), KernelError> {
+        for (j, (_, ity)) in decl.indices.iter().enumerate() {
+            let inst = subst_params_under_binders(ity, type_args, j, fuel)?;
+            ctx.push(LocalEntry {
+                mult: Usage::Zero,
+                ty: inst,
+            });
+        }
+        let q_s = isize::try_from(q).map_err(|_| KernelError::UnboundVar(0))?;
+        let mut all_args = Vec::with_capacity(type_args.len() + q);
+        for a in type_args {
+            all_args.push(shift_bounded(a, q_s, 0)?);
+        }
+        for j in (0..q).rev() {
+            all_args.push(Term::Var(j));
+        }
+        let data_ty = Term::DataTy {
+            name: decl.name.clone(),
+            args: all_args,
+        };
+        let scrut_ty = if is_borrowed {
+            Term::borrow_ty(data_ty)
+        } else {
+            data_ty
+        };
+        ctx.push(LocalEntry {
+            mult: Usage::Zero,
+            ty: scrut_ty,
+        });
+        Ok(())
+    })();
+    if let Err(e) = res {
+        ctx.truncate(base_n);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Sound constructor/literal disjointness check for GADT absurd-branch refutation:
+/// returns `Ok(true)` ONLY when `a` and `b` have provably disjoint canonical heads
+/// under ANY substitution for outer vars and pattern vars `Var(0..field_count)`.
+fn indices_disjoint(
+    env: &Env,
+    a: &Term,
+    b: &Term,
+    field_count: usize,
+    fuel: &mut usize,
+    depth: usize,
+) -> Result<bool, KernelError> {
+    charge_infer_step()?;
+    if depth == 0 {
+        return Ok(false);
+    }
+    let wa = whnf_cow(env, a, fuel, depth)?;
+    let wb = whnf_cow(env, b, fuel, depth)?;
+    match (&*wa, &*wb) {
+        (Term::Var(v), _) | (_, Term::Var(v)) if *v < field_count => Ok(false),
+        (
+            Term::Ctor {
+                data_name: d1,
+                ctor_idx: c1,
+                fields: f1,
+                ..
+            },
+            Term::Ctor {
+                data_name: d2,
+                ctor_idx: c2,
+                fields: f2,
+                ..
+            },
+        ) if d1 == d2 && env.get_inductive(d1).is_some_and(|d| !d.is_prop) => {
+            if c1 != c2 {
+                return Ok(true);
+            }
+            if f1.len() == f2.len() {
+                for (x, y) in f1.iter().zip(f2) {
+                    if indices_disjoint(env, x, y, field_count, fuel, depth - 1)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        (Term::BoolVal(x), Term::BoolVal(y)) => Ok(x != y),
+        (Term::IntVal(k1, x), Term::IntVal(k2, y)) if k1 == k2 => {
+            Ok(k1.normalize(*x) != k2.normalize(*y))
+        }
+        (Term::StrVal(x), Term::StrVal(y)) => Ok(x != y),
+        (Term::BytesVal(x), Term::BytesVal(y)) => Ok(x != y),
+        (
+            Term::Pair {
+                fst: a1, snd: b1, ..
+            },
+            Term::Pair {
+                fst: a2, snd: b2, ..
+            },
+        ) => Ok(indices_disjoint(env, a1, a2, field_count, fuel, depth - 1)?
+            || indices_disjoint(env, b1, b2, field_count, fuel, depth - 1)?),
+        _ => Ok(false),
+    }
 }
 
 fn term_any(term: &Term, depth: usize, pred: &mut impl FnMut(usize, &Term) -> bool) -> bool {
@@ -1171,14 +1589,16 @@ struct PosCheck<'a> {
     env: &'a Env,
     self_name: &'a str,
     self_params: usize,
+    self_indices: usize,
 }
 
 impl<'a> PosCheck<'a> {
-    fn new(env: &'a Env, self_name: &'a str, self_params: usize) -> Self {
+    fn new(env: &'a Env, self_name: &'a str, self_params: usize, self_indices: usize) -> Self {
         Self {
             env,
             self_name,
             self_params,
+            self_indices,
         }
     }
 
@@ -1213,9 +1633,17 @@ impl<'a> PosCheck<'a> {
         };
         match &*w {
             Term::DataTy { name, args } if name == self.self_name => {
+                if args.len() != self.self_params + self.self_indices {
+                    return Ok(false);
+                }
+                let (pargs, iargs) = args.split_at(self.self_params);
+                for ia in iargs {
+                    if mentions_target(self.env, target, ia, depth - 1)? {
+                        return Ok(false);
+                    }
+                }
                 let uniform = matches!(target, PosTarget::Param(_))
-                    && args.len() == self.self_params
-                    && args.iter().enumerate().all(|(i, a)| {
+                    && pargs.iter().enumerate().all(|(i, a)| {
                         self.self_params
                             .checked_sub(1 + i)
                             .and_then(|base| base.checked_add(bdepth))
@@ -1224,7 +1652,7 @@ impl<'a> PosCheck<'a> {
                 if uniform {
                     return Ok(true);
                 }
-                for a in args {
+                for a in pargs {
                     if mentions_target(self.env, target, a, depth - 1)? {
                         return Ok(false);
                     }
@@ -1235,16 +1663,22 @@ impl<'a> PosCheck<'a> {
                 let Some(decl) = self.env.get_inductive(name) else {
                     return Ok(false);
                 };
-                if args.len() != decl.param_strictly_positive.len() {
+                if args.len() != decl.param_strictly_positive.len() + decl.indices.len() {
                     return Ok(false);
                 }
-                for (a, &sp) in args.iter().zip(&decl.param_strictly_positive) {
+                let (pargs, iargs) = args.split_at(decl.param_strictly_positive.len());
+                for (a, &sp) in pargs.iter().zip(&decl.param_strictly_positive) {
                     let ok = if sp {
                         self.strictly_pos(target, a, bdepth, depth - 1)?
                     } else {
                         !mentions_target(self.env, target, a, depth - 1)?
                     };
                     if !ok {
+                        return Ok(false);
+                    }
+                }
+                for ia in iargs {
+                    if mentions_target(self.env, target, ia, depth - 1)? {
                         return Ok(false);
                     }
                 }
@@ -1452,57 +1886,126 @@ fn shift_rec_state(
     Ok((nr, na, subs))
 }
 
-/// Verify structural termination of `Rec`: every occurrence of `rec_var` in `body`
-/// must be applied directly to a variable in `subterms` (bound by `Match` on `arg_var`
-/// or transitively on a subterm of `arg_var`).
-fn check_structural_rec(
-    term: &Term,
-    rec_var: usize,
-    arg_var: usize,
-    subterms: &BTreeSet<usize>,
-    depth: usize,
-) -> Result<(), KernelError> {
-    if depth == 0 {
-        return Err(KernelError::ReductionFuelExhausted);
+fn peel_app_spine(mut t: &Term) -> (&Term, Vec<&Term>) {
+    let mut rev_args = Vec::new();
+    while let Term::App { fun, arg } = t {
+        rev_args.push(&**arg);
+        t = fun;
     }
-    match term {
-        Term::Var(i) if *i == rec_var => Err(KernelError::NonStructuralRecursion),
-        Term::App { fun, arg } if matches!(&**fun, Term::Var(f) if *f == rec_var) => {
-            if matches!(&**arg, Term::Var(a) if subterms.contains(a)) {
+    rev_args.reverse();
+    (t, rev_args)
+}
+
+/// Returns `true` iff uninstantiated `CtorDecl` field type `ty` peels `Pi` binders to a
+/// direct recursive occurrence of `rec_ind_name` (preventing impredicative `Prop` parameter
+/// instantiation like `PBox (∀ X, PBox X -> PBox X)` from forging a structural subterm).
+fn is_recursive_field_ty(env: &Env, ty: &Term, rec_ind_name: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Ok(w) = whnf_if_redex(env, ty) else {
+        return false;
+    };
+    match &*w {
+        Term::DataTy { name, .. } => name == rec_ind_name,
+        Term::Pi { body_ty, .. } => is_recursive_field_ty(env, body_ty, rec_ind_name, depth - 1),
+        _ => false,
+    }
+}
+
+struct RecGuard<'a> {
+    env: &'a Env,
+    ind_name: &'a str,
+    index_arity: usize,
+}
+
+impl<'a> RecGuard<'a> {
+    fn check(
+        &self,
+        term: &Term,
+        rec_var: usize,
+        arg_var: usize,
+        subterms: &BTreeSet<usize>,
+        depth: usize,
+    ) -> Result<(), KernelError> {
+        if depth == 0 {
+            return Err(KernelError::ReductionFuelExhausted);
+        }
+        match term {
+            Term::Var(i) if *i == rec_var => Err(KernelError::NonStructuralRecursion),
+            Term::App { .. } => {
+                let (head, args) = peel_app_spine(term);
+                if matches!(head, Term::Var(f) if *f == rec_var) {
+                    if args.len() <= self.index_arity {
+                        return Err(KernelError::NonStructuralRecursion);
+                    }
+                    for a in &args[..self.index_arity] {
+                        self.check(a, rec_var, arg_var, subterms, depth - 1)?;
+                    }
+                    let (dec_head, dec_args) = peel_app_spine(args[self.index_arity]);
+                    if !matches!(dec_head, Term::Var(a) if subterms.contains(a)) {
+                        return Err(KernelError::NonStructuralRecursion);
+                    }
+                    for a in dec_args
+                        .into_iter()
+                        .chain(args[self.index_arity + 1..].iter().copied())
+                    {
+                        self.check(a, rec_var, arg_var, subterms, depth - 1)?;
+                    }
+                    Ok(())
+                } else {
+                    self.check(head, rec_var, arg_var, subterms, depth - 1)?;
+                    for a in args {
+                        self.check(a, rec_var, arg_var, subterms, depth - 1)?;
+                    }
+                    Ok(())
+                }
+            }
+            Term::Match {
+                scrutinee,
+                motive_arity,
+                ret_ty,
+                arms,
+            } => {
+                self.check(scrutinee, rec_var, arg_var, subterms, depth - 1)?;
+                if *motive_arity == 0 {
+                    self.check(ret_ty, rec_var, arg_var, subterms, depth - 1)?;
+                } else {
+                    let (nr, na, subs) =
+                        shift_rec_state(rec_var, arg_var, subterms, *motive_arity)?;
+                    self.check(ret_ty, nr, na, &subs, depth - 1)?;
+                }
+                let (shead, _) = peel_app_spine(scrutinee);
+                let dec = matches!(shead, Term::Var(v) if *v == arg_var || subterms.contains(v));
+                let rec_decl = dec.then(|| self.env.get_inductive(self.ind_name)).flatten();
+                for arm in arms {
+                    if arm.field_count > MAX_SUBST_NODES {
+                        return Err(KernelError::ReductionFuelExhausted);
+                    }
+                    let (nr, na, mut subs) =
+                        shift_rec_state(rec_var, arg_var, subterms, arm.field_count)?;
+                    if let Some(ctor) = rec_decl.and_then(|d| d.ctors.get(arm.ctor_idx))
+                        && ctor.fields.len() == arm.field_count
+                    {
+                        for (fi, (_, fty)) in ctor.fields.iter().enumerate() {
+                            if is_recursive_field_ty(self.env, fty, self.ind_name, 32) {
+                                subs.insert(arm.field_count - 1 - fi);
+                            }
+                        }
+                    }
+                    self.check(&arm.body, nr, na, &subs, depth - 1)?;
+                }
                 Ok(())
-            } else {
-                Err(KernelError::NonStructuralRecursion)
             }
-        }
-        Term::Match {
-            scrutinee,
-            ret_ty,
-            arms,
-        } => {
-            check_structural_rec(scrutinee, rec_var, arg_var, subterms, depth - 1)?;
-            check_structural_rec(ret_ty, rec_var, arg_var, subterms, depth - 1)?;
-            let dec = matches!(&**scrutinee, Term::Var(v) if *v == arg_var || subterms.contains(v));
-            for arm in arms {
-                if arm.field_count > MAX_SUBST_NODES {
-                    return Err(KernelError::ReductionFuelExhausted);
+            _ => term.try_visit_children(&mut |d, c| {
+                if d == 0 {
+                    self.check(c, rec_var, arg_var, subterms, depth - 1)
+                } else {
+                    let (nr, na, subs) = shift_rec_state(rec_var, arg_var, subterms, d)?;
+                    self.check(c, nr, na, &subs, depth - 1)
                 }
-                let (nr, na, mut subs) =
-                    shift_rec_state(rec_var, arg_var, subterms, arm.field_count)?;
-                if dec {
-                    subs.extend(0..arm.field_count);
-                }
-                check_structural_rec(&arm.body, nr, na, &subs, depth - 1)?;
-            }
-            Ok(())
+            }),
         }
-        _ => term.try_visit_children(&mut |d, c| {
-            if d == 0 {
-                check_structural_rec(c, rec_var, arg_var, subterms, depth - 1)
-            } else {
-                let (nr, na, subs) = shift_rec_state(rec_var, arg_var, subterms, d)?;
-                check_structural_rec(c, nr, na, &subs, depth - 1)
-            }
-        }),
     }
 }
 
@@ -1973,13 +2476,26 @@ fn infer_data_and_effects(
     match term {
         Term::DataTy { name, args } => {
             let decl = ind(env, name)?;
-            check_arity(format!("DataTy::{name}"), decl.params.len(), args.len())?;
+            check_arity(
+                format!("DataTy::{name}"),
+                decl.params.len() + decl.indices.len(),
+                args.len(),
+            )?;
             let mut fuel = DEFAULT_FUEL;
-            for (i, (arg, (_, pty))) in args.iter().zip(decl.params.iter()).enumerate() {
+            for (i, (arg, (_, pty))) in args
+                .iter()
+                .zip(decl.params.iter().chain(decl.indices.iter()))
+                .enumerate()
+            {
                 let exp_pty = subst_params_bounded(pty, &args[..i], &mut fuel)?;
                 let _ = check_expr(env, ctx, arg, &exp_pty, Usage::Zero)?;
             }
-            Ok((Term::Sort(Sort::Val(decl.level, decl.mode)), z()))
+            let s = if decl.is_prop {
+                Sort::Prop
+            } else {
+                Sort::Val(decl.level, decl.mode)
+            };
+            Ok((Term::Sort(s), z()))
         }
 
         Term::Ctor {
@@ -1993,37 +2509,113 @@ fn infer_data_and_effects(
             let lbl = format!("Ctor::{data_name}::{}", ctor.name);
             check_arity(&lbl, decl.params.len(), type_args.len())?;
             check_arity(&lbl, ctor.fields.len(), fields.len())?;
-            let res_ty = Term::DataTy {
-                name: data_name.clone(),
-                args: type_args.clone(),
-            };
-            let _ = ensure_sort(env, ctx, &res_ty)?;
             let mut fuel = DEFAULT_FUEL;
+            for (i, (arg, (_, pty))) in type_args.iter().zip(decl.params.iter()).enumerate() {
+                let exp_pty = subst_params_bounded(pty, &type_args[..i], &mut fuel)?;
+                let _ = check_expr(env, ctx, arg, &exp_pty, Usage::Zero)?;
+            }
             let mut total_u = z();
+            let mut env_vals = Vec::with_capacity(type_args.len() + fields.len());
+            env_vals.extend_from_slice(type_args);
             for (fv, (fm, ft)) in fields.iter().zip(&ctor.fields) {
-                let exp = subst_params_bounded(ft, type_args, &mut fuel)?;
+                let exp = subst_params_bounded(ft, &env_vals, &mut fuel)?;
                 let fu = check_expr_cbv(env, ctx, fv, &exp, mode, *fm, "Ctor.Prop")?;
                 total_u = total_u.add(&fu);
+                env_vals.push(fv.clone());
             }
+            let mut all_args = Vec::with_capacity(type_args.len() + ctor.ret_indices.len());
+            all_args.extend_from_slice(type_args);
+            for ridx in &ctor.ret_indices {
+                all_args.push(subst_params_bounded(ridx, &env_vals, &mut fuel)?);
+            }
+            let res_ty = Term::DataTy {
+                name: data_name.clone(),
+                args: all_args,
+            };
+            let _ = ensure_sort(env, ctx, &res_ty)?;
             Ok((res_ty, total_u))
         }
 
         Term::Match {
             scrutinee,
+            motive_arity,
             ret_ty,
             arms,
         } => {
-            let _ = ensure_sort(env, ctx, ret_ty)?;
-            let (scrut_ty, scrut_u) = infer(env, ctx, scrutinee, mode)?;
+            // Allow matching on `Usage::Zero` `Prop`-sorted inductives (e.g. `~acc : Acc`, `~e : Empty`).
+            let (scrut_ty, mut scrut_u) = match infer(env, ctx, scrutinee, mode) {
+                Ok(pair) => pair,
+                Err(orig_err @ KernelError::MultiplicityViolation { .. })
+                    if mode != Usage::Zero =>
+                {
+                    let (zt, _) = infer(env, ctx, scrutinee, Usage::Zero)?;
+                    let (_, inner_z) = unwrap_borrow(env, &zt)?;
+                    if let Term::DataTy { name, .. } = &inner_z
+                        && env.get_inductive(name).is_some_and(|d| d.is_prop)
+                    {
+                        (zt, z())
+                    } else {
+                        return Err(orig_err);
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             let (is_borrowed, inner) = unwrap_borrow(env, &scrut_ty)?;
             let Term::DataTy {
                 name: data_name,
-                args: type_args,
+                args: all_args,
             } = &inner
             else {
                 return Err(KernelError::ExpectedInductive(Box::new(inner)));
             };
             let decl = ind(env, data_name)?;
+            let p = decl.params.len();
+            let q = decl.indices.len();
+            check_arity(format!("DataTy::{data_name}"), p + q, all_args.len())?;
+            if decl.is_prop {
+                // `Prop`-sorted scrutinees are completely erased at runtime (`Usage::Zero`).
+                scrut_u = z();
+            }
+            let (type_args, scrut_indices) = all_args.split_at(p);
+            if *motive_arity != 0 && *motive_arity != q + 1 {
+                return Err(KernelError::ArityMismatch(
+                    format!("Match::{data_name}::motive"),
+                    q + 1,
+                    *motive_arity,
+                ));
+            }
+            let mut fuel = DEFAULT_FUEL;
+            let (motive_s, result_ty) = if *motive_arity == 0 {
+                (ensure_sort(env, ctx, ret_ty)?, (**ret_ty).clone())
+            } else {
+                if is_borrowed && mentions_var(0, ret_ty) {
+                    return Err(KernelError::SecondClassBorrowEscaped(
+                        "Match.motive".into(),
+                        ret_ty.clone(),
+                    ));
+                }
+                let ms = with_ctx_rollback(ctx, |ctx| {
+                    push_motive_binders(ctx, decl, type_args, is_borrowed, &mut fuel)?;
+                    ensure_sort(env, ctx, ret_ty)
+                })?;
+                let mut mvals = Vec::with_capacity(q + 1);
+                mvals.extend_from_slice(scrut_indices);
+                mvals.push((**scrutinee).clone());
+                let res = subst_params_bounded(ret_ty, &mvals, &mut fuel)?;
+                let _ = ensure_sort(env, ctx, &res)?;
+                (ms, res)
+            };
+            if decl.is_prop && !motive_s.is_prop() && !decl.allows_large_elim(env) {
+                return Err(KernelError::TypeMismatch {
+                    expected: Box::new(Term::prop()),
+                    found: Box::new(result_ty),
+                });
+            }
+            let arm_field_mode = if decl.is_prop && !motive_s.is_prop() {
+                Usage::Zero
+            } else {
+                mode
+            };
             let mut covered = vec![false; decl.ctors.len()];
             let mut joined_arms: Option<UsageVec> = None;
 
@@ -2039,12 +2631,45 @@ fn infer_data_and_effects(
                 )?;
                 covered[arm.ctor_idx] = true;
                 let (field_uses, mut arm_u) = with_ctx_rollback(ctx, |ctx| {
-                    let field_uses =
-                        push_match_arm_fields(env, ctx, ctor, type_args, is_borrowed, mode)?;
+                    let field_uses = push_match_arm_fields(
+                        env,
+                        ctx,
+                        ctor,
+                        type_args,
+                        is_borrowed,
+                        arm_field_mode,
+                    )?;
                     let (arm_ty, arm_u) = infer(env, ctx, &arm.body, mode)?;
                     let fk =
                         isize::try_from(arm.field_count).map_err(|_| KernelError::UnboundVar(0))?;
-                    expect_sub(env, ctx, &arm_ty, &shift_bounded(ret_ty, fk, 0)?)?;
+                    let exp_arm_ty = if *motive_arity == 0 {
+                        shift_bounded(ret_ty, fk, 0)?
+                    } else {
+                        let mut afuel = DEFAULT_FUEL;
+                        let mut mvals = Vec::with_capacity(q + 1);
+                        for ridx in &ctor.ret_indices {
+                            mvals.push(subst_params_under_binders(
+                                ridx,
+                                type_args,
+                                arm.field_count,
+                                &mut afuel,
+                            )?);
+                        }
+                        let mut targs_k = Vec::with_capacity(p);
+                        for a in type_args {
+                            targs_k.push(shift_bounded(a, fk, 0)?);
+                        }
+                        let ctor_val = Term::Ctor {
+                            data_name: data_name.clone(),
+                            ctor_idx: arm.ctor_idx,
+                            type_args: targs_k,
+                            fields: (0..arm.field_count).rev().map(Term::Var).collect(),
+                        };
+                        mvals.push(ctor_val);
+                        let ret_shifted = shift_bounded(ret_ty, fk, q + 1)?;
+                        subst_params_bounded(&ret_shifted, &mvals, &mut afuel)?
+                    };
+                    expect_sub(env, ctx, &arm_ty, &exp_arm_ty)?;
                     Ok((field_uses, arm_u))
                 })?;
                 for &exp in field_uses.iter().rev() {
@@ -2055,42 +2680,90 @@ fn infer_data_and_effects(
                     Some(prev) => join_branch_usages(ctx, &prev, &arm_u)?,
                 });
             }
-            if let Some(missing_ctor) = covered.iter().position(|c| !*c) {
-                return Err(KernelError::NonExhaustiveMatch(
-                    data_name.clone(),
-                    missing_ctor,
-                ));
+            for (ci, is_cov) in covered.iter().enumerate() {
+                if *is_cov {
+                    continue;
+                }
+                let mut refuted = false;
+                if q > 0 {
+                    let c = &decl.ctors[ci];
+                    let k = c.fields.len();
+                    let fk = isize::try_from(k).map_err(|_| KernelError::UnboundVar(0))?;
+                    for (s_idx, c_ridx) in scrut_indices.iter().zip(&c.ret_indices) {
+                        let s_sh = shift_bounded(s_idx, fk, 0)?;
+                        let c_inst = subst_params_under_binders(c_ridx, type_args, k, &mut fuel)?;
+                        if indices_disjoint(env, &s_sh, &c_inst, k, &mut fuel, MAX_WHNF_DEPTH)? {
+                            refuted = true;
+                            break;
+                        }
+                    }
+                }
+                if !refuted {
+                    return Err(KernelError::NonExhaustiveMatch(data_name.clone(), ci));
+                }
             }
-            Ok((
-                (**ret_ty).clone(),
-                scrut_u.add(&joined_arms.unwrap_or_else(z)),
-            ))
+            let arms_u = match joined_arms {
+                Some(u) => u,
+                None if mode == Usage::Zero => z(),
+                // Provably unreachable 0-arm match (e.g. `Empty` / refuted GADT): discharges outer
+                // linear obligations so absurd branches join cleanly with live sibling branches.
+                None => UsageVec(
+                    ctx.iter()
+                        .map(|e| {
+                            if e.mult == Usage::One {
+                                Usage::One
+                            } else {
+                                Usage::Zero
+                            }
+                        })
+                        .collect(),
+                ),
+            };
+            Ok((result_ty, scrut_u.add(&arms_u)))
         }
 
         Term::Rec {
             mult,
+            index_params,
             arg_ty,
             ret_ty,
             body,
         } => {
-            let _ = ensure_sort(env, ctx, arg_ty)?;
-            let arg_whnf = whnf(env, arg_ty, DEFAULT_FUEL)?;
-            if !matches!(arg_whnf, Term::DataTy { .. }) {
-                return Err(KernelError::ExpectedInductive(Box::new(arg_whnf)));
-            }
-            let fn_ty = Term::pi(*mult, (**arg_ty).clone(), (**ret_ty).clone());
+            let q = index_params.len();
+            let fn_ty = build_rec_fn_ty(index_params, *mult, arg_ty, ret_ty);
             let fn_s = ensure_sort(env, ctx, &fn_ty)?;
-            let arg_use = mode * *mult;
-            let body_u = with_rec_locals(ctx, *mult, arg_use, arg_ty, ret_ty, |ctx| {
+            let rec_ind_name = with_ctx_rollback(ctx, |ctx| {
+                for (im, ity) in index_params {
+                    ctx.push(LocalEntry {
+                        mult: *im,
+                        ty: ity.clone(),
+                    });
+                }
+                let _ = ensure_sort(env, ctx, arg_ty)?;
+                let arg_whnf = whnf(env, arg_ty, DEFAULT_FUEL)?;
+                let Term::DataTy { ref name, .. } = arg_whnf else {
+                    return Err(KernelError::ExpectedInductive(Box::new(arg_whnf)));
+                };
+                Ok(name.clone())
+            })?;
+            let body_u = with_rec_locals(ctx, index_params, *mult, mode, arg_ty, ret_ty, |ctx| {
                 let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
                 let body_s = ensure_sort(env, ctx, &body_ty)?;
                 forbid_prop_runtime_capture(env, ctx, mode, body_s, &body_u, "Prop.Rec")?;
-                check_mult(n + 1, arg_use, body_u.pop_last())?;
+                check_mult(n + 1 + q, mode * *mult, body_u.pop_last())?;
+                for (j, (im, _)) in index_params.iter().enumerate().rev() {
+                    check_mult(n + 1 + j, mode * *im, body_u.pop_last())?;
+                }
                 let _ = body_u.pop_last();
-                expect_sub(env, ctx, &body_ty, &shift_bounded(ret_ty, 1, 1)?)?;
+                expect_sub(env, ctx, &body_ty, &shift_bounded(ret_ty, 1, q + 1)?)?;
                 Ok(body_u)
             })?;
-            check_structural_rec(body, 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
+            RecGuard {
+                env,
+                ind_name: &rec_ind_name,
+                index_arity: q,
+            }
+            .check(body, q + 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
             for (i, e) in ctx.iter().enumerate() {
                 if body_u.0[i] != Usage::Zero {
                     check_mult(i, e.mult, Usage::Many)?;
@@ -2399,7 +3072,9 @@ fn whnf_app(
         Term::Lam { body, .. } => Ok(WhnfStep::Continue(
             subst_top_bounded_with_fuel(body, arg, 0, Some(fuel))?.0,
         )),
-        Term::Rec { body, .. } => {
+        Term::Rec {
+            index_params, body, ..
+        } if index_params.is_empty() => {
             let wa = whnf_cow(env, arg, fuel, depth - 1)?;
             if matches!(&*wa, Term::Ctor { .. }) {
                 let r_clone = clone_metered(&wf, fuel)?;
@@ -2416,10 +3091,35 @@ fn whnf_app(
                 )))
             }
         }
-        _ => Ok(WhnfStep::Done(Term::app(
-            cow_into_owned_metered(wf, fuel)?,
-            clone_metered(arg, fuel)?,
-        ))),
+        _ => {
+            // Indexed `Term::Rec` saturated spine `App(...App(Rec, i_0)..., i_{q-1}, Ctor(...))`:
+            let (head, prev_args) = peel_app_spine(&wf);
+            if let Term::Rec {
+                index_params, body, ..
+            } = head
+                && !index_params.is_empty()
+                && prev_args.len() == index_params.len()
+            {
+                let wa = whnf_cow(env, arg, fuel, depth - 1)?;
+                if matches!(&*wa, Term::Ctor { .. }) {
+                    let mut vals = Vec::with_capacity(index_params.len() + 2);
+                    vals.push(clone_metered(head, fuel)?);
+                    for a in prev_args {
+                        vals.push(clone_metered(a, fuel)?);
+                    }
+                    vals.push(cow_into_owned_metered(wa, fuel)?);
+                    return Ok(WhnfStep::Continue(subst_params_bounded(body, &vals, fuel)?));
+                }
+                return Ok(WhnfStep::Done(Term::app(
+                    cow_into_owned_metered(wf, fuel)?,
+                    cow_into_owned_metered(wa, fuel)?,
+                )));
+            }
+            Ok(WhnfStep::Done(Term::app(
+                cow_into_owned_metered(wf, fuel)?,
+                clone_metered(arg, fuel)?,
+            )))
+        }
     }
 }
 
@@ -2478,6 +3178,7 @@ fn whnf_match_try(
     match cur {
         Term::Match {
             scrutinee,
+            motive_arity,
             ret_ty,
             arms,
         } => {
@@ -2498,6 +3199,7 @@ fn whnf_match_try(
                 }
                 Ok(WhnfStep::Done(Term::Match {
                     scrutinee: s_own.into(),
+                    motive_arity: *motive_arity,
                     ret_ty: r_own.into(),
                     arms: arms.clone(),
                 }))
@@ -2895,6 +3597,11 @@ fn def_eq_after_whnf(
     if def_eq_structural(env, ctx, wa, wb, fuel, depth)? {
         return Ok(true);
     }
+    // Two `Sort`s (or a `Sort` vs. non-`Sort`) can never become equal via `Prop` irrelevance or
+    // `Pi`/struct eta, and comparing their higher sorts would climb universes until fuel exhaustion.
+    if matches!(wa, Term::Sort(_)) || matches!(wb, Term::Sort(_)) {
+        return Ok(false);
+    }
     // Fall back to type-directed `Prop` irrelevance, `Pi` eta, or Lean-style structure eta
     // whenever `wa` and `wb` share a common supertype via `join_types` (`R15-S1-03`, `R15-S1-04`).
     if let Some(ta) = try_infer_zero(env, ctx, wa)?
@@ -2950,16 +3657,26 @@ fn is_def_subsingleton(
             let Some(decl) = env.get_inductive(name) else {
                 return Ok(false);
             };
-            if decl.is_recursive || decl.ctors.len() != 1 {
+            if decl.is_recursive
+                || !decl.indices.is_empty()
+                || decl.ctors.len() != 1
+                || args.len() != decl.params.len()
+            {
                 return Ok(false);
             }
-            for (_, fty) in &decl.ctors[0].fields {
-                let inst = subst_params_bounded(fty, args, fuel)?;
-                if !is_def_subsingleton(env, ctx, &inst, fuel, depth - 1)? {
-                    return Ok(false);
+            with_ctx_rollback(ctx, |ctx| {
+                for (fi, (fm, fty)) in decl.ctors[0].fields.iter().enumerate() {
+                    let inst = subst_params_under_binders(fty, args, fi, fuel)?;
+                    if !is_def_subsingleton(env, ctx, &inst, fuel, depth - 1)? {
+                        return Ok(false);
+                    }
+                    ctx.push(LocalEntry {
+                        mult: *fm,
+                        ty: inst,
+                    });
                 }
-            }
-            Ok(true)
+                Ok(true)
+            })
         }
         Term::Pi {
             mult,
@@ -2993,10 +3710,26 @@ fn def_eq_struct_eta(
     let Some(decl) = env.get_inductive(name) else {
         return Ok(false);
     };
-    if decl.is_recursive || decl.ctors.len() != 1 {
+    if decl.is_recursive
+        || decl.is_prop
+        || !decl.indices.is_empty()
+        || decl.ctors.len() != 1
+        || args.len() != decl.params.len()
+    {
         return Ok(false);
     }
     let ctor = &decl.ctors[0];
+    // Only apply simple projection eta when constructor fields do not depend on earlier fields.
+    if ctor.fields.iter().enumerate().any(|(fi, (_, fty))| {
+        fi > 0
+            && term_any(
+                fty,
+                0,
+                &mut |d, t| matches!(t, Term::Var(v) if v.checked_sub(d).is_some_and(|r| r < fi)),
+            )
+    }) {
+        return Ok(false);
+    }
     let k = ctor.fields.len();
     let (fields, other) = match (wa, wb) {
         (
@@ -3019,10 +3752,12 @@ fn def_eq_struct_eta(
         ) if data_name == name && fields.len() == k => (fields, other),
         _ => return Ok(false),
     };
+    let mut env_vals = args.to_vec();
     for (i, (fval, (_, fty))) in fields.iter().zip(&ctor.fields).enumerate() {
-        let ret_ty = subst_params_bounded(fty, args, fuel)?;
+        let ret_ty = subst_params_bounded(fty, &env_vals, fuel)?;
         let proj = Term::Match {
             scrutinee: clone_metered(other, fuel)?.into(),
+            motive_arity: 0,
             ret_ty: ret_ty.clone().into(),
             arms: vec![crate::term::MatchArm {
                 ctor_idx: 0,
@@ -3033,6 +3768,7 @@ fn def_eq_struct_eta(
         if !def_eq_at(env, ctx, &ret_ty, fval, &proj, fuel, depth - 1)? {
             return Ok(false);
         }
+        env_vals.push(fval.clone());
     }
     Ok(true)
 }
@@ -3211,19 +3947,18 @@ fn def_eq_structural(
         (
             Term::Match {
                 scrutinee: s1,
+                motive_arity: m1,
                 ret_ty: r1,
                 arms: a1,
             },
             Term::Match {
                 scrutinee: s2,
+                motive_arity: m2,
                 ret_ty: r2,
                 arms: a2,
             },
         ) => {
-            if a1.len() != a2.len()
-                || !def_eq_inner(env, ctx, s1, s2, fuel, depth)?
-                || !def_eq_inner(env, ctx, r1, r2, fuel, depth)?
-            {
+            if m1 != m2 || a1.len() != a2.len() || !def_eq_inner(env, ctx, s1, s2, fuel, depth)? {
                 return Ok(false);
             }
             let Some(s_ty) = try_infer_zero(env, ctx, s1)? else {
@@ -3238,6 +3973,25 @@ fn def_eq_structural(
             let Some(decl) = env.get_inductive(name) else {
                 return Ok(false);
             };
+            let p = decl.params.len();
+            if args.len() != p + decl.indices.len() {
+                return Ok(false);
+            }
+            let type_args = &args[..p];
+            let ret_ok = if *m1 == 0 {
+                def_eq_inner(env, ctx, r1, r2, fuel, depth)?
+            } else {
+                if *m1 != decl.indices.len() + 1 {
+                    return Ok(false);
+                }
+                with_ctx_rollback(ctx, |ctx| {
+                    push_motive_binders(ctx, decl, type_args, is_b, fuel)?;
+                    def_eq_inner(env, ctx, r1, r2, fuel, depth)
+                })?
+            };
+            if !ret_ok {
+                return Ok(false);
+            }
             for (x, y) in a1.iter().zip(a2) {
                 let Some(c) = decl.ctors.get(x.ctor_idx) else {
                     return Ok(false);
@@ -3249,7 +4003,7 @@ fn def_eq_structural(
                     return Ok(false);
                 }
                 let eq = with_ctx_rollback(ctx, |ctx| {
-                    let _ = push_match_arm_fields(env, ctx, c, args, is_b, Usage::One)?;
+                    let _ = push_match_arm_fields(env, ctx, c, type_args, is_b, Usage::One)?;
                     def_eq_inner(env, ctx, &x.body, &y.body, fuel, depth)
                 })?;
                 if !eq {
@@ -3261,30 +4015,54 @@ fn def_eq_structural(
         (
             Term::Rec {
                 mult: m1,
+                index_params: ip1,
                 arg_ty: a1,
                 ret_ty: r1,
                 body: b1,
             },
             Term::Rec {
                 mult: m2,
+                index_params: ip2,
                 arg_ty: a2,
                 ret_ty: r2,
                 body: b2,
             },
-        ) => Ok(m1 == m2
-            && def_eq_inner(env, ctx, a1, a2, fuel, depth)?
-            && with_local(ctx, *m1, (**a1).clone(), |ctx| {
-                def_eq_inner(env, ctx, r1, r2, fuel, depth)
-            })?
-            && with_rec_locals(ctx, *m1, *m1, a1, r1, |ctx| {
+        ) => {
+            if m1 != m2 || ip1.len() != ip2.len() {
+                return Ok(false);
+            }
+            let header_ok = with_ctx_rollback(ctx, |ctx| {
+                for ((u1, t1), (u2, t2)) in ip1.iter().zip(ip2) {
+                    if u1 != u2 || !def_eq_inner(env, ctx, t1, t2, fuel, depth)? {
+                        return Ok(false);
+                    }
+                    ctx.push(LocalEntry {
+                        mult: *u1,
+                        ty: t1.clone(),
+                    });
+                }
+                if !def_eq_inner(env, ctx, a1, a2, fuel, depth)? {
+                    return Ok(false);
+                }
+                with_local(ctx, *m1, (**a1).clone(), |ctx| {
+                    def_eq_inner(env, ctx, r1, r2, fuel, depth)
+                })
+            })?;
+            if !header_ok {
+                return Ok(false);
+            }
+            with_rec_locals(ctx, ip1, *m1, Usage::Many, a1, r1, |ctx| {
                 def_eq_inner(env, ctx, b1, b2, fuel, depth)
-            })?),
+            })
+        }
         (Term::DataTy { name: n1, args: a1 }, Term::DataTy { name: n2, args: a2 }) => {
             if n1 != n2 {
                 return Ok(false);
             }
             if let Some(decl) = env.get_inductive(n1) {
-                eq_slice_typed(env, ctx, &decl.params, a1, a2, fuel, depth)
+                let mut all_p = decl.params.clone();
+                all_p.extend(decl.indices.iter().cloned());
+                eq_slice_typed(env, ctx, &all_p, a1, a2, fuel, depth)
             } else {
                 eq_slice(env, ctx, a1, a2, fuel, depth)
             }
@@ -3314,11 +4092,13 @@ fn def_eq_structural(
                     && f1.len() == f2.len()
                     && f1.len() == ctor.fields.len()
                 {
+                    let mut env_vals = t1.clone();
                     for ((x, y), (_, fty)) in f1.iter().zip(f2).zip(&ctor.fields) {
-                        let inst = subst_params_bounded(fty, t1, fuel)?;
+                        let inst = subst_params_bounded(fty, &env_vals, fuel)?;
                         if !def_eq_at(env, ctx, &inst, x, y, fuel, depth)? {
                             return Ok(false);
                         }
+                        env_vals.push(x.clone());
                     }
                     return Ok(true);
                 }

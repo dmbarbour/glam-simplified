@@ -353,6 +353,7 @@ struct ClauseDb {
     active_dense: Vec<usize>,
     sparse: HashMap<u64, (Vec<i32>, u64)>,
     lit_occ: HashMap<i32, Vec<(u64, u64)>>,
+    lit_occ_ready: bool,
     next_gen: u64,
 }
 
@@ -365,7 +366,34 @@ impl ClauseDb {
             active_dense: Vec::with_capacity(cap.min(DENSE_LIMIT as usize)),
             sparse: HashMap::new(),
             lit_occ: HashMap::new(),
+            lit_occ_ready: false,
             next_gen: 0,
+        }
+    }
+
+    fn ensure_lit_occ(&mut self) {
+        if self.lit_occ_ready {
+            return;
+        }
+        self.lit_occ_ready = true;
+        for &idx in &self.active_dense {
+            if let Some((cl, _, epoch)) = &self.dense[idx] {
+                let id = idx as u64;
+                for &lit in cl {
+                    let entry = self.lit_occ.entry(lit).or_default();
+                    if entry.last() != Some(&(id, *epoch)) {
+                        entry.push((id, *epoch));
+                    }
+                }
+            }
+        }
+        for (&id, (cl, epoch)) in &self.sparse {
+            for &lit in cl {
+                let entry = self.lit_occ.entry(lit).or_default();
+                if entry.last() != Some(&(id, *epoch)) {
+                    entry.push((id, *epoch));
+                }
+            }
         }
     }
 
@@ -448,10 +476,12 @@ impl ClauseDb {
     fn insert(&mut self, id: u64, cl: Vec<i32>) {
         self.next_gen = self.next_gen.wrapping_add(1);
         let epoch = self.next_gen;
-        for &lit in &cl {
-            let entry = self.lit_occ.entry(lit).or_default();
-            if entry.last() != Some(&(id, epoch)) {
-                entry.push((id, epoch));
+        if self.lit_occ_ready {
+            for &lit in &cl {
+                let entry = self.lit_occ.entry(lit).or_default();
+                if entry.last() != Some(&(id, epoch)) {
+                    entry.push((id, epoch));
+                }
             }
         }
         // Always route in-bounds IDs (`idx < self.dense.len()`) into `dense` (zero allocation,
@@ -765,6 +795,7 @@ fn verify_rat_groups(
     seen_hints: &mut HashSet<u64>,
     work_budget: &mut usize,
 ) -> Result<(), String> {
+    db.ensure_lit_occ();
     // Parse `-rid` groups.
     let mut groups: Vec<(u64, Vec<i64>)> = Vec::new();
     for &h in rat_tail {
