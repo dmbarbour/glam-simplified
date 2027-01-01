@@ -361,15 +361,17 @@ impl StorageBackend for SqliteBackend {
         self.durable.execute_batch("BEGIN IMMEDIATE")?;
         let res = (|| -> Result<(), DbError> {
             let now = now_unix_s() as i64;
-            for env in envelopes {
-                let hash = env.content_hash();
-                let key = hash.to_storage_key();
-                let refs_blob = encode_refs_blob(&env.refs);
-                let byte_len = (refs_blob.len() + env.body.len()) as i64;
-                self.durable.execute(
+            if !envelopes.is_empty() {
+                let mut env_stmt = self.durable.prepare(
                     "INSERT OR IGNORE INTO cas_nodes(hash, alg, kind, refs_blob, body_blob, byte_len, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
+                )?;
+                for env in envelopes {
+                    let hash = env.content_hash();
+                    let key = hash.to_storage_key();
+                    let refs_blob = encode_refs_blob(&env.refs);
+                    let byte_len = (refs_blob.len() + env.body.len()) as i64;
+                    env_stmt.execute(params![
                         key,
                         env.hash_alg.id() as i64,
                         env.kind.id() as i64,
@@ -377,11 +379,11 @@ impl StorageBackend for SqliteBackend {
                         &env.body,
                         byte_len,
                         now,
-                    ],
-                )?;
+                    ])?;
+                }
             }
-            for entry in refs {
-                self.durable.execute(
+            if !refs.is_empty() {
+                let mut ref_stmt = self.durable.prepare(
                     "INSERT INTO refs(project, ref_name, kind, commit_hash, base_commit, change_id, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(project, ref_name) DO UPDATE SET
@@ -390,7 +392,9 @@ impl StorageBackend for SqliteBackend {
                         base_commit = excluded.base_commit,
                         change_id = excluded.change_id,
                         updated_at = excluded.updated_at",
-                    params![
+                )?;
+                for entry in refs {
+                    ref_stmt.execute(params![
                         &entry.project,
                         &entry.ref_name,
                         entry.kind.as_str(),
@@ -398,8 +402,8 @@ impl StorageBackend for SqliteBackend {
                         entry.base_commit.as_ref().map(ContentHash::to_storage_key),
                         &entry.change_id,
                         entry.updated_at as i64,
-                    ],
-                )?;
+                    ])?;
+                }
             }
             Ok(())
         })();
