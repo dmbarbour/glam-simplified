@@ -1854,9 +1854,9 @@ impl GlamDb {
                             "extracted Dir payload exceeds {MAX_EXTRACT_TOTAL_BYTES} byte safety cap"
                         )));
                     }
-                    // Deduplicate hashing & cache writes for DAG-shared `Arc` leaves (`R16-HC-06`).
+                    // Deduplicate hashing & cache writes for DAG-shared `Arc` leaves (`R16-HC-06`, `R17-S3-L3`).
                     let mut leaf_hash_cache: std::collections::HashMap<
-                        (usize, usize),
+                        (u8, usize, usize),
                         ArtifactHash,
                     > = std::collections::HashMap::new();
                     let mut stored_hashes: HashSet<ArtifactHash> = HashSet::new();

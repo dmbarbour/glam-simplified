@@ -6117,4 +6117,225 @@ mod tests {
             t0.elapsed().as_secs_f64()
         );
     }
+
+    #[test]
+    fn audit_r17_s3_borrow_erasure_meta_lazy_dynamic_ty() {
+        use glam_kernel::IntKind;
+        use glam_obj::SlotPath;
+
+        let run_slot = |src: &str, slot: &str| -> Result<Value, EvalError> {
+            let doc = glam_obj::parse_tx_sexpr(src).expect("parse tx");
+            let mut store = glam_obj::SpecStore::new();
+            let sh = store.insert(glam_obj::SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let mut cache = glam_obj::CheckCache::new();
+            let rep = glam_obj::check_object(&mut store, &mut cache, &std_eval_env(), sh)
+                .expect("glam-kernel check");
+            let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+            ev.eval_slot(&SlotPath::from_dotted(slot))
+        };
+
+        // 1. R17-S3-01: Open `BorrowTy` inside `Pi` (`(:& (:Data Vec $n))`) must NOT be projected
+        //    to `UnitTy` by `project_closed_ty_inner` (otherwise `Comp 0` becomes `Prop` and erases Array!).
+        let src_s3_01 = r#"(:tx
+          (:data Vec (($n : :U64)) (MkV))
+          (:introduce run_open_bor : (:pi (($n : :U64)) :U64) =
+            (:lam (($n : :U64))
+              (:let ($arr : (:Array 2 (:sigma (~f : (:pi (($r : (:& (:Data Vec $n)))) (:Eq :U64 0 0))) (:Eq :U64 0 0))))
+                (:array_tabulate (:sigma (~f : (:pi (($r : (:& (:Data Vec $n)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)) 2
+                  (:lam (($i : :U64))
+                    (:pair (~ (:lam (($r : (:& (:Data Vec $n)))) (:refl :U64 0))) (:refl :U64 0)
+                      : (:sigma (~f : (:pi (($r : (:& (:Data Vec $n)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)))))
+                (:array_get :U64 2
+                  (:array_map (:sigma (~f : (:pi (($r : (:& (:Data Vec $n)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)) :U64 2
+                    (:lam (($x : (:sigma (~f : (:pi (($r : (:& (:Data Vec $n)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)))) 41)
+                    $arr)
+                  0))))
+          (:introduce main : :U64 = (run_open_bor 7)))"#;
+        assert_eq!(
+            run_slot(src_s3_01, "main")
+                .expect("R17-S3-01: open BorrowTy inside Pi must keep Comp 0 Array non-erased"),
+            Value::Int(IntKind::U64, 41)
+        );
+
+        // 2. R17-S3-02: `Sort::Borrow` erasure bypasses B1 (`:& Eq`), B2 (`~B : (:Borrow 0)`), B3 (`:if $b (:& :U64) (:& :Bool)`).
+        let src_s3_02 = r#"(:tx
+          (:alias PBorEq : (:Comp 0) = (:pi (($r : (:& (:Eq :U64 0 0)))) (:Eq :U64 0 0)))
+          (:alias TBorEq = (:sigma (~f : PBorEq) (:Eq :U64 0 0)))
+          (:introduce out_b1 : :U64 =
+            (:array_get :U64 2
+              (:array_map TBorEq :U64 2 (:lam (($x : TBorEq)) 51)
+                (:array_tabulate TBorEq 2
+                  (:lam (($i : :U64))
+                    (:pair (~ (:lam (($r : (:& (:Eq :U64 0 0)))) (:refl :U64 0))) (:refl :U64 0) : TBorEq))))
+              0))
+          (:introduce mk_b2 :
+            (:pi ((~B : (:Borrow 0))
+                  ($a : (:Array 2 (:sigma (~f : (:pi (($r : ~B)) (:Eq :U64 0 0))) (:Eq :U64 0 0)))))
+              :U64) =
+            (:lam ((~B : (:Borrow 0))
+                   ($a : (:Array 2 (:sigma (~f : (:pi (($r : ~B)) (:Eq :U64 0 0))) (:Eq :U64 0 0)))))
+              (:array_get :U64 2
+                (:array_map (:sigma (~f : (:pi (($r : ~B)) (:Eq :U64 0 0))) (:Eq :U64 0 0)) :U64 2
+                  (:lam (($x : (:sigma (~f : (:pi (($r : ~B)) (:Eq :U64 0 0))) (:Eq :U64 0 0)))) 52)
+                  $a)
+                0)))
+          (:introduce out_b2 : :U64 =
+            (mk_b2 (:& (:Eq :U64 0 0))
+              (:array_tabulate (:sigma (~f : (:pi (($r : (:& (:Eq :U64 0 0)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)) 2
+                (:lam (($i : :U64))
+                  (:pair (~ (:lam (($r : (:& (:Eq :U64 0 0)))) (:refl :U64 0))) (:refl :U64 0)
+                    : (:sigma (~f : (:pi (($r : (:& (:Eq :U64 0 0)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)))))))
+          (:introduce mk_b3 :
+            (:pi (($b : :Bool)
+                  ($a : (:Array 2 (:sigma (~f : (:pi (($r : (:if $b (:& :U64) (:& :Bool)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)))))
+              :U64) =
+            (:lam (($b : :Bool)
+                   ($a : (:Array 2 (:sigma (~f : (:pi (($r : (:if $b (:& :U64) (:& :Bool)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)))))
+              (:array_get :U64 2
+                (:array_map (:sigma (~f : (:pi (($r : (:if $b (:& :U64) (:& :Bool)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)) :U64 2
+                  (:lam (($x : (:sigma (~f : (:pi (($r : (:if $b (:& :U64) (:& :Bool)))) (:Eq :U64 0 0))) (:Eq :U64 0 0)))) 53)
+                  $a)
+                0)))
+          (:introduce out_b3 : :U64 =
+            (mk_b3 :true
+              (:array_tabulate (:sigma (~f : (:pi (($r : (:& :U64))) (:Eq :U64 0 0))) (:Eq :U64 0 0)) 2
+                (:lam (($i : :U64))
+                  (:pair (~ (:lam (($r : (:& :U64))) (:refl :U64 0))) (:refl :U64 0)
+                    : (:sigma (~f : (:pi (($r : (:& :U64))) (:Eq :U64 0 0))) (:Eq :U64 0 0))))))))"#;
+        assert_eq!(
+            run_slot(src_s3_02, "out_b1").expect("R17-S3-02 B1: BorrowTy(Eq) is Borrow, not Prop"),
+            Value::Int(IntKind::U64, 51)
+        );
+        assert_eq!(
+            run_slot(src_s3_02, "out_b2").expect("R17-S3-02 B2: ~B : Borrow 0 preserves Borrow"),
+            Value::Int(IntKind::U64, 52)
+        );
+        assert_eq!(
+            run_slot(src_s3_02, "out_b3")
+                .expect("R17-S3-02 B3: If BorrowTy in Pi preserves Comp 0"),
+            Value::Int(IntKind::U64, 53)
+        );
+
+        // 3. R17-S3-03: `Match` & `LetPair` inside `is_erased_or_prop_type_in_scope` must extract
+        //    `ErasedMeta` flags from runtime constructor fields / pair components!
+        let src_s3_03 = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:data TyBox () (MkBox (~ (:Type 0)) ($ :U64)))
+          (:introduce use_match_ty : (:pi (($b : TyBox)) :U64) =
+            (:lam (($b : TyBox))
+              (:let ($x : (:match $b TyBox (:Type 0) (:arm MkBox (~T $v) ~T)))
+                (abs_poly (:match $b TyBox (:Type 0) (:arm MkBox (~T $v) ~T)) ())
+                61)))
+          (:introduce use_pair_ty : (:pi (($p : (:sigma (~T : (:Type 0)) :U64))) :U64) =
+            (:lam (($p : (:sigma (~T : (:Type 0)) :U64)))
+              (:let ($x : (:let-pair (~T $v) $p ~T))
+                (abs_poly (:let-pair (~T $v) $p ~T) ())
+                62)))
+          (:introduce out_match : :U64 = (use_match_ty (:ctor TyBox.MkBox :Prop 1)))
+          (:introduce out_pair : :U64 = (use_pair_ty (:pair (~ :Prop) 1 : (:sigma (~T : (:Type 0)) :U64)))))"#;
+        assert_eq!(
+            run_slot(src_s3_03, "out_match")
+                .expect("R17-S3-03a: Match type annotation sees ErasedMeta"),
+            Value::Int(IntKind::U64, 61)
+        );
+        assert_eq!(
+            run_slot(src_s3_03, "out_pair")
+                .expect("R17-S3-03b: LetPair type annotation sees ErasedMeta"),
+            Value::Int(IntKind::U64, 62)
+        );
+
+        // 4. R17-S3-04: `apply_callable_to_slot` `Borrow` arm must preserve `Value::ErasedMeta`
+        //    flags when `obs` returns an erased type (`:Prop`) and `LetPair` must handle `ErasedMeta`!
+        let src_s3_04 = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce borrow_callable :
+            (:pi (($p : (:sigma ($T : (:Type 0)) :U64)))
+              (:pi :linear (($u : :U64)) (:sigma (!A : (:Type 0)) :U64))) =
+            (:lam (($p : (:sigma ($T : (:Type 0)) :U64)))
+              (:borrow 0 &rz ($z2 $T) (:let-pair ($T1 $v) $p $T1)
+                (:lam (($u : :U64))
+                  (:let ($x : $T) (abs_poly $T ())
+                    (:pair (! $T) $u : (:sigma (!A : (:Type 0)) :U64)))))))
+          (:introduce out_bor_app : (:sigma (!A : (:Type 0)) :U64) =
+            (borrow_callable (:pair :Prop 0 : (:sigma ($T : (:Type 0)) :U64)) 64)))"#;
+        assert_eq!(
+            run_slot(src_s3_04, "out_bor_app")
+                .expect("R17-S3-04: apply_callable_to_slot Borrow preserves ErasedMeta")
+                .into_pair()
+                .expect("pair")
+                .1,
+            Value::Int(IntKind::U64, 64)
+        );
+
+        // 5. R17-S3-05: `Lazy (Type 0)` must distinguish `:Prop` vs `:U64` (including via `mk_lazy_ty`
+        //    and `id_ty :U64` without collapsing `(id_ty :U64)` to `Term::prop()`!).
+        let src_s3_05 = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce id_ty : (:pi (($T : (:Type 0))) (:Type 0)) =
+            (:lam (($T : (:Type 0))) $T))
+          (:introduce mk_lazy_ty : (:pi (($T : (:Type 0))) (:Lazy (:Type 0))) =
+            (:lam (($T : (:Type 0))) (:lazy $T)))
+          (:introduce use_lazy_u64 :
+            (:pi (($l : (:Lazy (:Type 0)))
+                  ($x : (:force $l))
+                  ($f : (:-> (:force $l) :U64)))
+              :U64) =
+            (:lam (($l : (:Lazy (:Type 0)))
+                   ($x : (:force $l))
+                   ($f : (:-> (:force $l) :U64)))
+              (:let ($y : (:force $l)) $x ($f $y))))
+          (:introduce out_lazy_prop : :U64 =
+            (:let ($l : (:Lazy (:Type 0))) (mk_lazy_ty :Prop)
+              (:let ($x : (:force $l)) (abs_poly (:force $l) ()) 71)))
+          (:introduce out_lazy_u64 : :U64 =
+            (use_lazy_u64 ((:unfold mk_lazy_ty) :U64) 72 (:lam (($v : :U64)) $v)))
+          (:introduce out_lazy_id_u64 : :U64 =
+            (use_lazy_u64 (:lazy ((:unfold id_ty) :U64)) 73 (:lam (($v : :U64)) $v))))"#;
+        assert_eq!(
+            run_slot(src_s3_05, "out_lazy_prop")
+                .expect("R17-S3-05a: Lazy (Type 0) :Prop erases Force"),
+            Value::Int(IntKind::U64, 71)
+        );
+        assert_eq!(
+            run_slot(src_s3_05, "out_lazy_u64").expect("R17-S3-05b: mk_lazy_ty :U64 preserves U64"),
+            Value::Int(IntKind::U64, 72)
+        );
+        assert_eq!(
+            run_slot(src_s3_05, "out_lazy_id_u64")
+                .expect("R17-S3-05c: lazy (id_ty :U64) preserves U64"),
+            Value::Int(IntKind::U64, 73)
+        );
+
+        // 6. R17-S3-06: Dynamic runtime `If ($f ()) :Prop :U64` in `Let` and `Borrow` must evaluate
+        //    runtime `Value::ErasedMeta` flags accurately!
+        let src_s3_06 = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce dyn_let : (:pi (($f : (:-> :Unit :Bool))) :U64) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:let ($T : (:Type 0)) (:if ($f ()) :Prop :U64)
+                (:let ($x : $T) (abs_poly $T ()) 81))))
+          (:introduce dyn_borrow : (:pi (($f : (:-> :Unit :Bool)) ($u : :U64)) (:sigma (!A : (:Type 0)) :U64)) =
+            (:lam (($f : (:-> :Unit :Bool)) ($u : :U64))
+              (:borrow $u &ru ($u2 $T) (:if ($f ()) :Prop :U64)
+                (:let ($x : $T) (abs_poly $T ())
+                  (:pair (! $T) 82 : (:sigma (!A : (:Type 0)) :U64))))))
+          (:introduce out_dyn_let : :U64 = (dyn_let (:lam (($u : :Unit)) :true)))
+          (:introduce out_dyn_borrow : (:sigma (!A : (:Type 0)) :U64) =
+            (dyn_borrow (:lam (($u : :Unit)) :true) 0)))"#;
+        assert_eq!(
+            run_slot(src_s3_06, "out_dyn_let").expect("R17-S3-06a: runtime If :Prop :U64 in Let"),
+            Value::Int(IntKind::U64, 81)
+        );
+        assert_eq!(
+            run_slot(src_s3_06, "out_dyn_borrow")
+                .expect("R17-S3-06b: runtime If :Prop :U64 in Borrow")
+                .into_pair()
+                .expect("pair")
+                .1,
+            Value::Int(IntKind::U64, 82)
+        );
+    }
 }
