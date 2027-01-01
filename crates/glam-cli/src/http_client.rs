@@ -3,7 +3,7 @@
 //! Fetches remote refs via `GET /v1/refs/<project>/<ref>` (supporting `If-None-Match` -> `304`)
 //! and synchronizes missing CAS envelopes via BFS wavefront parallel `GET /v1/cas/<alg>/<hex>`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::thread;
@@ -416,9 +416,10 @@ pub(crate) fn pull_cas_wavefront_checked(
     let mut fetched_order: Vec<(ContentHash, CasEnvelope)> = Vec::new();
     let mut local_witnesses: Vec<CasEnvelope> = Vec::new();
 
-    // Preload locally verified goals at `CHECKER_VERSION` so local `UnverifiedCandidate`
-    // witnesses from prior `--lazy-proofs` pulls get verified & upgraded under `VerifyEager` (`R2-S5-05`).
-    let locally_verified_goals: HashSet<glam_hash::GoalHash> =
+    // Preload locally verified `(goal_hash -> (backend, witness_trace))` certs at `CHECKER_VERSION`
+    // so local `UnverifiedCandidate` or forged-trace witnesses from prior `--lazy-proofs` pulls
+    // ALWAYS get verified locally under `VerifyEager` (`R2-S5-05`, `R18-HC-03`).
+    let locally_verified_certs: HashMap<glam_hash::GoalHash, (String, String)> =
         if matches!(proof_mode, ProofImportMode::VerifyEager) {
             db.backend()
                 .load_verified_proof_certs()
@@ -428,10 +429,10 @@ pub(crate) fn pull_cas_wavefront_checked(
                     c.status == VerificationStatus::VerifiedLocally
                         && c.checker_ver == CHECKER_VERSION
                 })
-                .map(|c| c.goal_hash)
+                .map(|c| (c.goal_hash, (c.backend, c.witness_trace)))
                 .collect()
         } else {
-            HashSet::new()
+            HashMap::new()
         };
 
     while !frontier.is_empty() {
@@ -627,7 +628,10 @@ pub(crate) fn pull_cas_wavefront_checked(
         if actual_goal != wit.claimed_goal {
             return Err(format!("local witness goal mismatch for {}", wit.vc.name));
         }
-        if locally_verified_goals.contains(&actual_goal) {
+        if locally_verified_certs
+            .get(&actual_goal)
+            .is_some_and(|(b, t)| *b == wit.backend && *t == wit.witness_trace)
+        {
             continue;
         }
         let cert = verify_witness_envelope(env, project_hint, &ProofImportMode::VerifyEager)

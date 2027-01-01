@@ -1119,14 +1119,36 @@ struct TermExporter<'a> {
     /// Memoized per-slot effective Lean `Prop` codomain arity (either natively `Sort::Prop` or
     /// rewritten from `Comp`/`Borrow` -> `Prop`) (`R16-HC-03`).
     slot_lean_prop_arity: &'a BTreeMap<String, Option<usize>>,
-    /// Memoized per-slot effective Lean 4 universe level for `Sort`-typed slots (`R16-HC-03`).
-    slot_effective_universe: &'a BTreeMap<String, u32>,
+    /// Memoized per-slot effective Lean 4 universe level keyed by `(slot, applied_args)` for
+    /// `Sort`- and `Pi(..., Sort)`-typed slots (`R16-HC-03`, `R18-HC-02`).
+    slot_effective_universe: &'a BTreeMap<(String, usize), u32>,
+    /// Per-slot on-demand memo & cycle guard for `effective_lean_universe_after_apps` (`R18-HC-02`).
+    after_apps_memo: BTreeMap<(String, usize), u32>,
+    after_apps_active: BTreeSet<(String, usize)>,
     /// Inductives promoted to a higher Lean universe `u_lean > d.level` (`R15-S4-01`).
     promoted_levels: &'a BTreeMap<String, u32>,
     locals: Vec<(Usage, Term)>,
     local_prop_arity: Vec<Option<usize>>,
     /// Shared per-slot analysis + emission step budget preventing exponential DAG blowups (`R16-HC-03`).
     work_budget: usize,
+}
+
+/// If `ty` reduces (through `k >= 0` leading `Pi` binders) to `Term::Sort(s)`, return `Some((k, s))`.
+fn sort_codomain_arity_and_sort(env: &Env, ty: &Term) -> Option<(usize, Sort)> {
+    let mut cur = ty.clone();
+    let mut arity = 0usize;
+    for _ in 0..MAX_TERM_EXPORT_DEPTH {
+        let w = whnf(env, &cur, EXPORT_WHNF_FUEL).unwrap_or(cur);
+        match &w {
+            Term::Sort(s) => return Some((arity, *s)),
+            Term::Pi { body_ty, .. } => {
+                arity += 1;
+                cur = (**body_ty).clone();
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// If `ty` reduces (through `Pi` binders) to `Sort::Comp(_, _) | Sort::Borrow(_)`, return the
@@ -1192,7 +1214,7 @@ impl<'a> TermExporter<'a> {
         indexed_inds: &'a BTreeMap<String, usize>,
         slot_rewritten_prop_arity: &'a BTreeMap<String, Option<usize>>,
         slot_lean_prop_arity: &'a BTreeMap<String, Option<usize>>,
-        slot_effective_universe: &'a BTreeMap<String, u32>,
+        slot_effective_universe: &'a BTreeMap<(String, usize), u32>,
         promoted_levels: &'a BTreeMap<String, u32>,
     ) -> Self {
         Self {
@@ -1204,6 +1226,8 @@ impl<'a> TermExporter<'a> {
             slot_rewritten_prop_arity,
             slot_lean_prop_arity,
             slot_effective_universe,
+            after_apps_memo: BTreeMap::new(),
+            after_apps_active: BTreeSet::new(),
             promoted_levels,
             locals: Vec::new(),
             local_prop_arity: Vec::new(),
@@ -1389,6 +1413,83 @@ impl<'a> TermExporter<'a> {
             whnf(self.env, &sort_ty, EXPORT_WHNF_FUEL),
             Ok(Term::Sort(Sort::Prop))
         )
+    }
+
+    /// True iff `term` syntactically contains any inductive in `self.promoted_levels` or any
+    /// non-trivial `App`/`Global` that could supply a promoted universe argument (`R18-HC-02`).
+    fn term_may_supply_promoted_type(&self, term: &Term) -> bool {
+        if self.promoted_levels.is_empty() {
+            return false;
+        }
+        let mut stack = vec![term];
+        let mut seen = 0usize;
+        while let Some(cur) = stack.pop() {
+            seen += 1;
+            if seen > 64 {
+                return true;
+            }
+            match cur {
+                Term::DataTy { name, .. } if self.promoted_levels.contains_key(name) => {
+                    return true;
+                }
+                Term::Global(GlobalKey::Slot(s)) => {
+                    if self
+                        .slot_effective_universe
+                        .get(&(s.clone(), 0))
+                        .copied()
+                        .unwrap_or(1)
+                        > 0
+                    {
+                        return true;
+                    }
+                }
+                Term::UnitVal
+                | Term::BoolVal(_)
+                | Term::IntVal(_, _)
+                | Term::StrVal(_)
+                | Term::BytesVal(_)
+                | Term::UnitTy
+                | Term::BoolTy
+                | Term::IntTy(_)
+                | Term::StrTy
+                | Term::BytesTy
+                | Term::Var(_) => {}
+                _ => {
+                    let _ = cur.try_visit_children(&mut |_, c| {
+                        stack.push(c);
+                        Ok::<(), ()>(())
+                    });
+                }
+            }
+        }
+        false
+    }
+
+    /// Fast-path O(1) lookup of an uncurried `App` spine headed by a memoized `Slot` in
+    /// `slot_effective_universe` or `after_apps_memo`, BEFORE calling `whnf`, provided no
+    /// argument can supply a promoted higher-universe inductive (`R18-HC-02`).
+    fn head_effective_universe_fast(&self, mut term: &Term, mut applied: usize) -> Option<u32> {
+        for _ in 0..MAX_TERM_EXPORT_DEPTH {
+            match term {
+                Term::App { fun, arg } => {
+                    if self.term_may_supply_promoted_type(arg) {
+                        return None;
+                    }
+                    applied += 1;
+                    term = fun;
+                }
+                Term::Global(GlobalKey::Slot(s)) => {
+                    let key = (s.clone(), applied);
+                    return self
+                        .slot_effective_universe
+                        .get(&key)
+                        .or_else(|| self.after_apps_memo.get(&key))
+                        .copied();
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Fast-path head arity lookup for uncurried `App` spines over memoized slots or locals.
@@ -2063,7 +2164,7 @@ impl<'a> TermExporter<'a> {
                 Ok(u_max)
             }
             Term::Global(GlobalKey::Slot(s)) => {
-                if let Some(&u) = self.slot_effective_universe.get(s) {
+                if let Some(&u) = self.slot_effective_universe.get(&(s.clone(), 0)) {
                     return Ok(u);
                 }
                 let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
@@ -2083,6 +2184,9 @@ impl<'a> TermExporter<'a> {
                 Ok(0)
             }
             Term::App { fun, .. } => {
+                if let Some(u) = self.head_effective_universe_fast(ty, 0) {
+                    return Ok(u);
+                }
                 let w = whnf(self.env, ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
                 if w != *ty {
                     return self.effective_lean_universe_of_type(&w, depth + 1);
@@ -2140,7 +2244,13 @@ impl<'a> TermExporter<'a> {
             return Err("exceeded Lean export nesting depth limit".into());
         }
         match term {
-            Term::App { fun, .. } => {
+            Term::App { fun, arg } => {
+                if self.term_may_supply_promoted_type(arg) {
+                    let w = whnf(self.env, term, EXPORT_WHNF_FUEL).unwrap_or_else(|_| term.clone());
+                    if w != *term {
+                        return self.effective_lean_universe_after_apps(&w, applied, depth + 1);
+                    }
+                }
                 self.effective_lean_universe_after_apps(fun, applied + 1, depth + 1)
             }
             Term::Lam {
@@ -2227,6 +2337,48 @@ impl<'a> TermExporter<'a> {
                     u_max = u_max.max(r?);
                 }
                 Ok(u_max)
+            }
+            Term::Global(GlobalKey::Slot(s)) => {
+                let key = (s.clone(), applied);
+                if let Some(&u) = self.slot_effective_universe.get(&key) {
+                    return Ok(u);
+                }
+                if let Some(&u) = self.after_apps_memo.get(&key) {
+                    return Ok(u);
+                }
+                if !self.after_apps_active.insert(key.clone()) {
+                    return Ok(0);
+                }
+                let w = whnf(self.env, term, EXPORT_WHNF_FUEL).unwrap_or_else(|_| term.clone());
+                let res = if w != *term {
+                    self.effective_lean_universe_after_apps(&w, applied, depth + 1)
+                } else if let Ok(mut ty) = infer_with_locals(self.env, &self.locals, term) {
+                    let mut rem = applied;
+                    while rem > 0 {
+                        let tw =
+                            whnf(self.env, &ty, EXPORT_WHNF_FUEL).unwrap_or_else(|_| ty.clone());
+                        if let Term::Pi { ref body_ty, .. } = tw {
+                            ty = (**body_ty).clone();
+                            rem -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if rem == 0
+                        && let Ok(Term::Sort(s)) = whnf(self.env, &ty, EXPORT_WHNF_FUEL)
+                    {
+                        Ok(if s.is_prop() { 0 } else { s.level() })
+                    } else {
+                        Ok(0)
+                    }
+                } else {
+                    Ok(0)
+                };
+                self.after_apps_active.remove(&key);
+                if let Ok(u) = res {
+                    self.after_apps_memo.insert(key, u);
+                }
+                res
             }
             _ => {
                 let w = whnf(self.env, term, EXPORT_WHNF_FUEL).unwrap_or_else(|_| term.clone());
@@ -2378,6 +2530,18 @@ impl<'a> TermExporter<'a> {
                     }
                 }
                 Term::App { .. } => {
+                    if let Some((arity, s)) = sort_codomain_arity_and_sort(self.env, &exp_w)
+                        && !s.is_prop()
+                        && let Some(u_act) = self.head_effective_universe_fast(expr, arity)
+                    {
+                        if u_act > s.level() {
+                            return Err(format!(
+                                "promoted inductive universe Type {u_act} exceeds fixed Type {} in Lean 4",
+                                s.level()
+                            ));
+                        }
+                        return Ok(());
+                    }
                     let w = whnf(self.env, expr, EXPORT_WHNF_FUEL).unwrap_or_else(|_| expr.clone());
                     if w != *expr {
                         self.check_no_promoted_universe_clash(&exp_w, &w, depth + 1)?;
@@ -3612,7 +3776,7 @@ pub fn export_resolved_object_to_lean(
     let mut indexed_inds: BTreeMap<String, usize> = BTreeMap::new();
     let mut slot_rewritten_prop_arity: BTreeMap<String, Option<usize>> = BTreeMap::new();
     let mut slot_lean_prop_arity: BTreeMap<String, Option<usize>> = BTreeMap::new();
-    let mut slot_effective_universe: BTreeMap<String, u32> = BTreeMap::new();
+    let mut slot_effective_universe: BTreeMap<(String, usize), u32> = BTreeMap::new();
     let mut promoted_levels: BTreeMap<String, u32> = BTreeMap::new();
 
     // 6a. Canonical synthetic record `structure`s (gives Lean 4 definitional structure eta, `BUG-X3`,
@@ -3922,9 +4086,11 @@ pub fn export_resolved_object_to_lean(
                         slot_rewritten_prop_arity.insert(name.clone(), None);
                         slot_lean_prop_arity
                             .insert(name.clone(), native_prop_codomain_arity(&env, contract));
-                        if let Ok(Term::Sort(s)) = whnf(&env, contract, EXPORT_WHNF_FUEL) {
-                            slot_effective_universe
-                                .insert(name.clone(), if s.is_prop() { 0 } else { s.level() });
+                        if let Some((arity, s)) = sort_codomain_arity_and_sort(&env, contract) {
+                            slot_effective_universe.insert(
+                                (name.clone(), arity),
+                                if s.is_prop() { 0 } else { s.level() },
+                            );
                         }
                         exported_abstracts.push(name.clone());
                     }
@@ -3977,19 +4143,21 @@ pub fn export_resolved_object_to_lean(
                     }
                 };
                 let val_res = exp.emit_term(elab, 0);
-                let eff_u_res: Result<Option<u32>, String> = if ty_res.is_ok() && val_res.is_ok() {
-                    if let Ok(Term::Sort(s)) = whnf(&env, contract, EXPORT_WHNF_FUEL) {
-                        if s.is_prop() || rewritten_prop_arity == Some(0) {
-                            Ok(Some(0))
+                let eff_u_res: Result<Option<(usize, u32)>, String> =
+                    if ty_res.is_ok() && val_res.is_ok() {
+                        if let Some((arity, s)) = sort_codomain_arity_and_sort(&env, contract) {
+                            if s.is_prop() || rewritten_prop_arity == Some(arity) {
+                                Ok(Some((arity, 0)))
+                            } else {
+                                exp.effective_lean_universe_after_apps(elab, arity, 0)
+                                    .map(|u| Some((arity, u)))
+                            }
                         } else {
-                            exp.effective_lean_universe_of_type(elab, 0).map(Some)
+                            Ok(None)
                         }
                     } else {
                         Ok(None)
-                    }
-                } else {
-                    Ok(None)
-                };
+                    };
                 match (ty_res, val_res, eff_u_res) {
                     (Ok(ty_s), Ok(val_s), Ok(eff_u)) => {
                         let lname = slot_lean_name(name);
@@ -4004,8 +4172,8 @@ pub fn export_resolved_object_to_lean(
                         let lean_prop_arity = rewritten_prop_arity
                             .or_else(|| native_prop_codomain_arity(&env, contract));
                         slot_lean_prop_arity.insert(name.clone(), lean_prop_arity);
-                        if let Some(u) = eff_u {
-                            slot_effective_universe.insert(name.clone(), u);
+                        if let Some((arity, u)) = eff_u {
+                            slot_effective_universe.insert((name.clone(), arity), u);
                         }
                         exported_terms.push(name.clone());
                     }
@@ -4341,7 +4509,7 @@ fn compute_data_lean_level(
     indexed_inds: &BTreeMap<String, usize>,
     slot_rewritten_prop_arity: &BTreeMap<String, Option<usize>>,
     slot_lean_prop_arity: &BTreeMap<String, Option<usize>>,
-    slot_effective_universe: &BTreeMap<String, u32>,
+    slot_effective_universe: &BTreeMap<(String, usize), u32>,
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     params: &[(Usage, Term)],
@@ -4394,7 +4562,7 @@ fn emit_data_decl_lean(
     indexed_inds: &BTreeMap<String, usize>,
     slot_rewritten_prop_arity: &BTreeMap<String, Option<usize>>,
     slot_lean_prop_arity: &BTreeMap<String, Option<usize>>,
-    slot_effective_universe: &BTreeMap<String, u32>,
+    slot_effective_universe: &BTreeMap<(String, usize), u32>,
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     params: &[(Usage, Term)],
@@ -4527,7 +4695,7 @@ fn emit_struct_decl_lean(
     indexed_inds: &BTreeMap<String, usize>,
     slot_rewritten_prop_arity: &BTreeMap<String, Option<usize>>,
     slot_lean_prop_arity: &BTreeMap<String, Option<usize>>,
-    slot_effective_universe: &BTreeMap<String, u32>,
+    slot_effective_universe: &BTreeMap<(String, usize), u32>,
     promoted_levels: &BTreeMap<String, u32>,
     name: &str,
     fields: &[(String, Term)],
@@ -5654,5 +5822,52 @@ mod tests {
                 exp.skipped_slots
             );
         }
+    }
+
+    #[test]
+    fn audit_r18_d_after_apps_dag_memo() {
+        let mut store = SpecStore::new();
+        let mut src = String::from(
+            "(:tx\n\
+               (:data APair2 ((~A : (:Type 0)) (~B : (:Type 0))) (MkPair2 ($ ~A) ($ ~B)))\n\
+               (:data ANonUnif ((~T : (:Type 0))) (leaf ($ ~T)) (nest ($ (:Data ^ANonUnif (:Data ^APair2 ~T ~T)))))\n\
+               (:introduce G00 : (:pi (($x : :U64)) (:Type 0)) = (:lam (($x : :U64)) :U64))\n\
+               (:introduce G01 : (:pi (($b : :Bool) ($x : :U64)) (:Type 0)) = (:lam (($b : :Bool)) (:if $b G00 G00)))\n",
+        );
+        for k in 2..=18 {
+            let _ = writeln!(
+                src,
+                "  (:introduce G{k:02} : (:pi (($b : :Bool) ($x : :U64)) (:Type 0)) = (:lam (($b : :Bool)) (:if $b (G{:02} $b) (G{:02} $b))))",
+                k - 1,
+                k - 1
+            );
+        }
+        for h in 0..20 {
+            let _ = writeln!(
+                src,
+                "  (:introduce H{h:02} : (:pi (($b : :Bool) ($x : :U64)) (:Type 0)) = (:lam (($b : :Bool)) (:if $b (G18 $b) (G18 $b))))"
+            );
+        }
+        src.push(')');
+        let doc = parse_tx_sexpr(&src).expect("parse R18-HC-02 DAG");
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check R18-HC-02 DAG");
+        let t0 = std::time::Instant::now();
+        let exp = export_resolved_object_to_lean(&rep.resolved, "audit/r18_d");
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "R18-HC-02: G00..G18 + H00..H19 DAG export took {:.2}s (expected << 2.0s)",
+            t0.elapsed().as_secs_f64()
+        );
+        assert!(
+            exp.skipped_slots.is_empty(),
+            "R18-HC-02: memoized effective_lean_universe_after_apps must not falsely skip G16..G18 / H00..H19; skipped={:?}",
+            exp.skipped_slots
+        );
+        maybe_dump_lean("audit_r18_d.lean", &exp.lean_source);
     }
 }

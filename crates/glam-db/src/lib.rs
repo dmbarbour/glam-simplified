@@ -6876,4 +6876,206 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn audit_r18_d_witness_trace_auth_and_remove_parents_refs() {
+        use crate::bundle::{ProofImportMode, encode_bundle};
+        use crate::codec::{WitnessPayload, pack_commit_envelope, pack_witness_envelope};
+        use glam_hash::{ContentHash, Digest, HashAlg, SpecHash};
+        use glam_obj::{
+            ClauseKind, ParentEdge, SlotClause, SlotPath, SpecDelta, SpecNode, SpecStore,
+            parse_tx_sexpr,
+        };
+        use glam_verify::{Pred, SymExpr, VerificationCondition};
+
+        let home = temp_home("audit_r18_d");
+        let db = GlamDb::open(&home).unwrap();
+        db.create_project("r18_d", None).unwrap();
+
+        let base_commit_h = db
+            .commit_delta_on_ref(
+                "r18_d",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce a : :U64 = 1))")
+                    .unwrap()
+                    .delta,
+                "test",
+                "base",
+            )
+            .unwrap();
+        let base_commit = db.get_commit(&base_commit_h).unwrap();
+        let base_spec_h = base_commit.root_spec.clone();
+
+        // 1. R18-HC-03: Witness-auth MUST check `(backend, witness_trace)` match against
+        //    `cache.sqlite`, NOT `GoalHash` alone!
+        {
+            let vc = VerificationCondition::new(
+                "triv_r18",
+                vec![],
+                Pred::Eq(SymExpr::Const(0), SymExpr::Const(0)),
+            );
+            let goal_h = vc.goal_hash();
+            // Seed `cache.sqlite` with a genuine `VerifiedLocally` cert for `goal_h`.
+            let valid_wit = WitnessPayload {
+                claimed_goal: goal_h,
+                backend: "built-in-symbolic".into(),
+                witness_trace: "built-in-symbolic:valid".into(),
+                vc: vc.clone(),
+            };
+            let valid_wit_env = pack_witness_envelope(&valid_wit, HashAlg::Blake3_256);
+            let b_valid = encode_bundle(&[valid_wit_env], &[]);
+            db.import_bundle(&b_valid, None, &ProofImportMode::VerifyEager)
+                .expect("seed VerifiedLocally cert for goal_h");
+
+            // Now craft a FORGED witness with the SAME `goal_h` but corrupt LRAT trace!
+            let forged_wit = WitnessPayload {
+                claimed_goal: goal_h,
+                backend: "external".into(),
+                witness_trace: "lrat-v1:\n999 0 0\n".into(),
+                vc,
+            };
+            let forged_wit_env = pack_witness_envelope(&forged_wit, HashAlg::Blake3_256);
+            let forged_wit_h = forged_wit_env.content_hash();
+
+            let draft_delta = parse_tx_sexpr("(:tx (:introduce b : :U64 = 2))")
+                .unwrap()
+                .delta;
+            let (mut store, base_sh) = db.hydrate_spec_store(&base_spec_h).unwrap();
+            let draft_spec = SpecNode {
+                parents: vec![ParentEdge::static_parent(base_sh)],
+                clauses: draft_delta.clauses.clone(),
+            };
+            let draft_sh = store.insert(draft_spec);
+            let draft_spec_h = db.put_spec_tree(&store, draft_sh).unwrap();
+
+            let forged_commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![base_commit_h.clone()],
+                    root_spec: draft_spec_h,
+                    delta: Some(draft_delta),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("b")],
+                    witnesses: vec![forged_wit_h.clone()],
+                    change_id: Some("r18-forged".into()),
+                    author: "attacker".into(),
+                    message: "forged witness".into(),
+                    timestamp_s: 42,
+                },
+                HashAlg::Blake3_256,
+            );
+            let forged_commit_h = forged_commit_env.content_hash();
+            // Import under Lazy mode: preserves existing `VerifiedLocally` cert for `goal_h`!
+            let b_forged = encode_bundle(&[forged_wit_env, forged_commit_env], &[]);
+            db.import_bundle(&b_forged, None, &ProofImportMode::Lazy)
+                .expect("lazy import forged witness");
+
+            db.upsert_ref(&RefEntry {
+                project: "r18_d".into(),
+                ref_name: "wip/forged".into(),
+                kind: RefKind::Draft,
+                commit_hash: forged_commit_h,
+                base_commit: Some(base_commit_h.clone()),
+                change_id: Some("r18-forged".into()),
+                updated_at: 42,
+            })
+            .unwrap();
+
+            // Fast-Forward MUST reject because `forged_wit`'s trace is NOT verified!
+            let ff_res = db.land_draft("r18_d", "wip/forged", "head", LandPolicy::AutoRebase);
+            assert!(
+                ff_res.is_err(),
+                "R18-HC-03a: Fast-Forward land_draft MUST reject forged witness matching only GoalHash, got {ff_res:?}"
+            );
+
+            // Advance `head` disjointly so `wip/forged` lands via Tier-1, which MUST strip `forged_wit_h`!
+            db.commit_delta_on_ref(
+                "r18_d",
+                "head",
+                parse_tx_sexpr("(:tx (:introduce c : :U64 = 3))")
+                    .unwrap()
+                    .delta,
+                "test",
+                "advance head",
+            )
+            .unwrap();
+            let landed = db
+                .land_draft("r18_d", "wip/forged", "head", LandPolicy::AutoRebase)
+                .expect(
+                    "R18-HC-03b: Tier-1 land_draft should succeed after stripping forged witness",
+                );
+            let LandOutcome::Tier1Commuted { new_commit, .. } = landed else {
+                panic!("expected Tier1Commuted, got {landed:?}");
+            };
+            let landed_c = db.get_commit(&new_commit).unwrap();
+            assert!(
+                !landed_c.witnesses.contains(&forged_wit_h),
+                "R18-HC-03b: Tier-1 land_draft MUST strip forged witness from landed commit: {:?}",
+                landed_c.witnesses
+            );
+        }
+
+        // 2. R18-HB-04: `delta.remove_parents` MUST be collected in both bundle/pull validation
+        //    AND `put_spec_tree` CAS closure persistence!
+        {
+            // (a) Bundle importer must reject Commit whose `delta.remove_parents` references a missing SpecHash!
+            let home_b = temp_home("r18_d_rem_parent_bundle");
+            let db_b = GlamDb::open(&home_b).unwrap();
+            let base_spec_env = db.backend().get_envelope(&base_spec_h).unwrap().unwrap();
+            let missing_sh =
+                SpecHash::from_content_hash(ContentHash::blake3(Digest::from_bytes([0xCD; 32])));
+            let bad_rem_commit = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: base_spec_h.clone(),
+                    delta: Some(SpecDelta {
+                        remove_parents: vec![missing_sh],
+                        ..SpecDelta::default()
+                    }),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "attacker".into(),
+                    message: "missing remove_parent".into(),
+                    timestamp_s: 1,
+                },
+                HashAlg::Blake3_256,
+            );
+            let b_rem = encode_bundle(&[base_spec_env, bad_rem_commit], &[]);
+            assert!(
+                db_b.import_bundle(&b_rem, None, &ProofImportMode::VerifyEager)
+                    .is_err(),
+                "R18-HB-04a: bundle import MUST reject commit with missing delta.remove_parents SpecHash"
+            );
+            let _ = std::fs::remove_dir_all(&home_b);
+
+            // (b) `put_spec_tree` must persist `Extend(SpecDelta { remove_parents: [P] })` refs!
+            let mut store = SpecStore::new();
+            let p_node = SpecNode {
+                parents: vec![],
+                clauses: parse_tx_sexpr("(:tx (:introduce removed_p : :U64 = 9))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            };
+            let p_sh = store.insert(p_node);
+            let outer_node = SpecNode {
+                parents: vec![],
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("Sub"),
+                    ClauseKind::Extend(SpecDelta {
+                        remove_parents: vec![p_sh],
+                        ..SpecDelta::default()
+                    }),
+                )],
+            };
+            let outer_sh = store.insert(outer_node);
+            let outer_cas = db.put_spec_tree(&store, outer_sh).unwrap();
+            db.hydrate_spec_store(&outer_cas).expect(
+                "R18-HB-04b: hydrate_spec_store must find P referenced by Extend remove_parents",
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
