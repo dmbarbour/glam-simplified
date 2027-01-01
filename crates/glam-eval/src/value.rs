@@ -262,6 +262,11 @@ pub struct LazyHandle {
 pub enum Value {
     /// Erased (`0`-multiplicity) proof or type witness — zero runtime computation!
     Erased,
+    /// Internal erased value carrying `(prop_family, erased_type_val)` bitflags across
+    /// `Pair`/`Data`/`Array`/`Lazy` round-trips (`R16-HB-04`). Proof-irrelevant in `PartialEq`,
+    /// `content_hash`, `Display`, and `Debug` (identical to `Value::Erased`).
+    #[doc(hidden)]
+    ErasedMeta(u8),
     Unit,
     Bool(bool),
     Int(IntKind, u64),
@@ -287,7 +292,8 @@ impl PartialEq for Value {
         let mut seen: HashSet<(u8, usize, usize)> = HashSet::new();
         while let Some((lhs, rhs)) = stack.pop() {
             match (lhs, rhs) {
-                (Value::Erased, Value::Erased) | (Value::Unit, Value::Unit) => {}
+                (Value::Erased | Value::ErasedMeta(_), Value::Erased | Value::ErasedMeta(_))
+                | (Value::Unit, Value::Unit) => {}
                 (Value::Bool(a), Value::Bool(b)) => {
                     if a != b {
                         return false;
@@ -617,6 +623,29 @@ impl Value {
         Some(arc)
     }
 
+    #[inline]
+    pub(crate) fn erased_with_flags(prop_family: bool, erased_type_val: bool) -> Self {
+        let bits = u8::from(prop_family) | (u8::from(erased_type_val || prop_family) << 1);
+        if bits == 0 {
+            Value::Erased
+        } else {
+            Value::ErasedMeta(bits)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_erased(&self) -> bool {
+        matches!(self, Value::Erased | Value::ErasedMeta(_))
+    }
+
+    #[inline]
+    pub(crate) fn erased_flags(&self) -> (bool, bool) {
+        match self {
+            Value::ErasedMeta(bits) => ((*bits & 1) != 0, (*bits & 2) != 0),
+            _ => (false, false),
+        }
+    }
+
     pub fn into_dir(self) -> Option<Dir> {
         let arc = self.into_dir_arc()?;
         Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
@@ -646,7 +675,7 @@ impl Value {
                 Frame::Val(cur) => {
                     let h = hashers.last_mut().unwrap();
                     match cur {
-                        Value::Erased => {
+                        Value::Erased | Value::ErasedMeta(_) => {
                             h.write_u8(0);
                         }
                         Value::Unit => {
@@ -898,7 +927,7 @@ impl fmt::Display for Value {
             }
             *rem -= 1;
             match v {
-                Value::Erased => w.write_str("<erased>"),
+                Value::Erased | Value::ErasedMeta(_) => w.write_str("<erased>"),
                 Value::Unit => w.write_str("()"),
                 Value::Bool(b) => write!(w, "{b}"),
                 Value::Int(k, v) => {
@@ -951,7 +980,7 @@ impl fmt::Debug for Value {
             }
             *rem -= 1;
             match v {
-                Value::Erased => w.write_str("Erased"),
+                Value::Erased | Value::ErasedMeta(_) => w.write_str("Erased"),
                 Value::Unit => w.write_str("Unit"),
                 Value::Bool(b) => write!(w, "Bool({b})"),
                 Value::Int(k, n) => write!(w, "Int({k:?}, {n})"),

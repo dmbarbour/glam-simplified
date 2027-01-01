@@ -5917,4 +5917,204 @@ mod tests {
             Value::pair(Value::Erased, Value::Int(IntKind::U64, 2))
         );
     }
+
+    #[test]
+    fn audit_r16_b_eval_strict_prop_linear_move_proj_pf_erased_meta() {
+        use glam_kernel::IntKind;
+        use glam_obj::SlotPath;
+
+        let run_slot = |src: &str, slot: &str| -> Result<Value, EvalError> {
+            let doc = glam_obj::parse_tx_sexpr(src).expect("parse tx");
+            let mut store = glam_obj::SpecStore::new();
+            let sh = store.insert(glam_obj::SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let mut cache = glam_obj::CheckCache::new();
+            let rep = glam_obj::check_object(&mut store, &mut cache, &std_eval_env(), sh)
+                .expect("glam-kernel check");
+            let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+            ev.eval_slot(&SlotPath::from_dotted(slot))
+        };
+
+        // 1. R16-HA-02: `strict_prop` must NOT classify `fn_mode.is_substructural()` or
+        //    `Borrow`-domain `Pi` into `Prop` as `Prop` (otherwise `Sigma`/`Array` gets erased!).
+        let src_ha02 = r#"(:tx
+          (:alias PLin : (:Comp 0 :linear) = (:pi :linear (($x : :U64)) (:Eq :U64 0 0)))
+          (:alias TLin = (:sigma (~f : PLin) (:Eq :U64 0 0)))
+          (:introduce arr_lin : (:Array 3 TLin) =
+            (:array_tabulate TLin 3
+              (:lam (($i : :U64))
+                (:pair (~ (:lam (($x : :U64)) (:refl :U64 0))) (:refl :U64 0) : TLin))))
+          (:introduce out_lin : :U64 =
+            (:array_get :U64 3 (:array_map TLin :U64 3 (:lam (($x : TLin)) 42) arr_lin) 0))
+          (:alias PBor : (:Comp 0) = (:pi (($r : (:& :U64))) (:Eq :U64 0 0)))
+          (:alias TBor = (:sigma (~f : PBor) (:Eq :U64 0 0)))
+          (:introduce arr_bor : (:Array 3 TBor) =
+            (:array_tabulate TBor 3
+              (:lam (($i : :U64))
+                (:pair (~ (:lam (($r : (:& :U64))) (:refl :U64 0))) (:refl :U64 0) : TBor))))
+          (:introduce out_bor : :U64 =
+            (:array_get :U64 3 (:array_map TBor :U64 3 (:lam (($x : TBor)) 99) arr_bor) 0)))"#;
+        assert_eq!(
+            run_slot(src_ha02, "out_lin").expect("R16-HA-02a: linear Pi in Sigma Array"),
+            Value::Int(IntKind::U64, 42)
+        );
+        assert_eq!(
+            run_slot(src_ha02, "out_bor").expect("R16-HA-02b: Borrow Pi in Sigma Array"),
+            Value::Int(IntKind::U64, 99)
+        );
+
+        // 2. R16-HB-01: Moving linear `Data` (`!t : Tag`) must NOT wipe `env` slot referenced
+        //    at `Usage::Zero` in dependent type annotations.
+        let src_hb01 = r#"(:tx
+          (:data Tag () (A) (B))
+          (:abstract abs_dep : (:pi (($b : :Bool)) (:if $b :U64 :Prop)))
+          (:introduce run_dep_let :
+            (:pi (($f : (:-> :Unit :Bool))
+                  (!t : Tag)
+                  (~pf : (:Eq :Bool ($f ()) (:match !t Tag :Bool (:arm A () :true) (:arm B () :false)))))
+              :U64) =
+            (:lam (($f : (:-> :Unit :Bool))
+                   (!t : Tag)
+                   (~pf : (:Eq :Bool ($f ()) (:match !t Tag :Bool (:arm A () :true) (:arm B () :false)))))
+              (:let (!t2 : Tag) !t
+                (:let ($v : (:if (:match !t Tag :Bool (:arm A () :true) (:arm B () :false)) :U64 :Prop))
+                  (:eq-subst :Bool (:lam ((~b : :Bool)) (:if ~b :U64 :Prop))
+                    ($f ())
+                    (:match !t Tag :Bool (:arm A () :true) (:arm B () :false))
+                    ~pf
+                    (abs_dep ($f ())))
+                  (:match !t2 Tag :U64 (:arm A () 42) (:arm B () 42))))))
+          (:introduce main : :U64 =
+            (run_dep_let (:lam (($u : :Unit)) :false) (:ctor Tag.B) (:refl :Bool :false))))"#;
+        assert_eq!(
+            run_slot(src_hb01, "main")
+                .expect("R16-HB-01: moved Tag still visible in Usage::Zero dep type"),
+            Value::Int(IntKind::U64, 42)
+        );
+
+        // 3. R16-HB-02: `project_closed_ty_inner` preserves open `Pi` returning `Prop` and
+        //    tracks `binder_depth` inside `Sigma.snd_ty`.
+        let src_hb02 = r#"(:tx
+          (:introduce dep_pi_sigma :
+            (:pi (($n : :U64)
+                  ($p : (:sigma (~Q : (:pi (($e : (:Eq :U64 $n $n))) :Prop)) :U64)))
+              :U64) =
+            (:lam (($n : :U64)
+                   ($p : (:sigma (~Q : (:pi (($e : (:Eq :U64 $n $n))) :Prop)) :U64)))
+              (:let-pair (~Q $v) $p
+                (:let-pair ($id $v2)
+                  (:pair (:lam (($x : (~Q (:refl :U64 $n)))) $x) $v
+                    : (:sigma ($id : (:pi (($x : (~Q (:refl :U64 $n)))) (~Q (:refl :U64 $n)))) :U64))
+                  $v2))))
+          (:introduce caller : (:pi (($n : :U64)) :U64) =
+            (:lam (($n : :U64))
+              (dep_pi_sigma $n
+                (:pair (~ (:lam (($e : (:Eq :U64 $n $n))) (:Eq :U64 0 0))) 42
+                  : (:sigma (~Q : (:pi (($e : (:Eq :U64 $n $n))) :Prop)) :U64)))))
+          (:introduce main : :U64 = (caller 5)))"#;
+        assert_eq!(
+            run_slot(src_hb02, "main")
+                .expect("R16-HB-02: open Pi inside Sigma preserves proof lambda erasure"),
+            Value::Int(IntKind::U64, 42)
+        );
+
+        // 4. R16-HB-03: Multi-arg `prop_family` variable (`~Q : U64 -> Prop`) must NOT collapse to
+        //    0-ary `Eq`, and `eval_to_slot_let_chain` must short-circuit erased proof terms.
+        let src_hb03 = r#"(:tx
+          (:abstract abs_u64 : :U64)
+          (:introduce take_lin_q :
+            (:pi ((~Q : (:-> :U64 :Prop)) (!pf : (~Q 5))) (:sigma ($x : (~Q 5)) :U64)) =
+            (:lam ((~Q : (:-> :U64 :Prop)) (!pf : (~Q 5)))
+              (:pair !pf 42 : (:sigma ($x : (~Q 5)) :U64))))
+          (:introduce run_q :
+            (:pi ((~Q : (:-> :U64 :Prop)) ($pf : (~Q 5))) :U64) =
+            (:lam ((~Q : (:-> :U64 :Prop)) ($pf : (~Q 5)))
+              (:let-pair ($x $v)
+                (take_lin_q ~Q (:let ($k : :U64) abs_u64 $pf))
+                $v)))
+          (:introduce main : :U64 =
+            (run_q (:lam (($n : :U64)) (:Eq :U64 $n $n)) (:refl :U64 5))))"#;
+        assert_eq!(
+            run_slot(src_hb03, "main")
+                .expect("R16-HB-03: multi-arg prop_family must erase Usage::One Prop let"),
+            Value::Int(IntKind::U64, 42)
+        );
+
+        // 5. R16-HB-04: `erased_type_val` (`:Prop`) survives `Pair`/`LetPair` and `Ctor`/`Match`.
+        let src_hb04 = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce unpack_pair :
+            (:pi (($p : (:sigma (~T : (:Type 0)) :U64))) :U64) =
+            (:lam (($p : (:sigma (~T : (:Type 0)) :U64)))
+              (:let-pair (~T $v) $p
+                (:let ($x : ~T) (abs_poly ~T ()) $v))))
+          (:data TyBox () (MkBox (~ (:Type 0)) ($ :U64)))
+          (:introduce unpack_ctor : (:pi (($b : TyBox)) :U64) =
+            (:lam (($b : TyBox))
+              (:match $b TyBox :U64
+                (:arm MkBox (~T $v)
+                  (:let ($x : ~T) (abs_poly ~T ()) $v)))))
+          (:introduce main_pair : :U64 =
+            (unpack_pair (:pair (~ :Prop) 42 : (:sigma (~T : (:Type 0)) :U64))))
+          (:introduce main_ctor : :U64 =
+            (unpack_ctor (:ctor TyBox.MkBox :Prop 77))))"#;
+        assert_eq!(
+            run_slot(src_hb04, "main_pair").expect("R16-HB-04a: :Prop survives Pair/LetPair"),
+            Value::Int(IntKind::U64, 42)
+        );
+        assert_eq!(
+            run_slot(src_hb04, "main_ctor").expect("R16-HB-04b: :Prop survives Ctor/Match"),
+            Value::Int(IntKind::U64, 77)
+        );
+
+        // 6. R16-HC-04: `project_closed_ty_inner` enforces a strict 64-node budget so large closed
+        //    wide `DataTy` param annotations in `:for_range` cannot bypass step budgeting!
+        let mut params = String::new();
+        for i in 0..20 {
+            params.push_str(&format!(" (~a{i} : (:Type 0))"));
+        }
+        let u64_20 = vec![":U64"; 20].join(" ");
+        let t1 = format!("(:Data D {u64_20})");
+        let t2 = format!("(:Data D {})", vec![t1.as_str(); 20].join(" "));
+        let t3 = format!("(:Data D {})", vec![t2.as_str(); 20].join(" "));
+        let src_hc04 = format!(
+            r#"(:tx
+              (:data D ({params}) (Mk))
+              (:alias T3 = {t3})
+              (:introduce run_loop : :U64 =
+                (:let ($ign : T3)
+                  (:for_range T3 5000 (:ctor D.Mk (:type-args {}))
+                    (:lam (($i : :U64) ($acc : T3)) $acc))
+                  123)))"#,
+            vec![t2.as_str(); 20].join(" ")
+        );
+        let doc_hc = glam_obj::parse_tx_sexpr(&src_hc04).expect("parse hc04");
+        let mut store_hc = glam_obj::SpecStore::new();
+        let sh_hc = store_hc.insert(glam_obj::SpecNode {
+            parents: doc_hc.delta.add_parents,
+            clauses: doc_hc.delta.clauses,
+        });
+        let rep_hc = glam_obj::check_object(
+            &mut store_hc,
+            &mut glam_obj::CheckCache::new(),
+            &std_eval_env(),
+            sh_hc,
+        )
+        .expect("check hc04");
+        let ev_hc = ObjectEvaluator::new(rep_hc.resolved, EvalConfig::default());
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            ev_hc
+                .eval_slot(&SlotPath::single("run_loop"))
+                .expect("R16-HC-04: bounded projection loop"),
+            Value::Int(IntKind::U64, 123)
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 1.0,
+            "R16-HC-04: 5000-iter 8.4k-node DataTy loop took {:.2}s (must be << 1.0s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
 }
