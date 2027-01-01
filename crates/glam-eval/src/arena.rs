@@ -140,6 +140,7 @@ fn symbolic_count_bounded_inner(
         *budget -= 1;
         match cur {
             Value::Erased
+            | Value::ErasedMeta(_)
             | Value::Unit
             | Value::Bool(_)
             | Value::Int(_, _)
@@ -211,6 +212,7 @@ pub fn symbolic_node_count_with_work(v: &Value) -> (usize, usize) {
         scanned = scanned.saturating_add(1);
         match cur {
             Value::Erased
+            | Value::ErasedMeta(_)
             | Value::Unit
             | Value::Bool(_)
             | Value::Int(_, _)
