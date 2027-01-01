@@ -11895,4 +11895,21 @@ mod tests {
             "R20-HA-L1: ObjTerm::IntVal PartialEq must normalize bit-width"
         );
     }
+
+    #[test]
+    fn phase_t3_all_proof_builtin_decls_well_sorted() {
+        use glam_kernel::{BuiltinId, Env, Term, infer_closed};
+        let mut env = Env::new();
+        for b in BuiltinId::all_proof_builtins() {
+            let ty = abelian::proof_builtin_decl(b)
+                .unwrap_or_else(|| panic!("missing proof_builtin_decl for {b:?}"));
+            let sort = infer_closed(&env, &ty)
+                .unwrap_or_else(|e| panic!("proof_builtin_decl({b:?}) ill-typed: {e:?}"));
+            assert!(
+                matches!(sort, Term::Sort(_)),
+                "proof_builtin_decl({b:?}) must inhabit a Sort, got {sort:?}"
+            );
+            env.insert_opaque(b, ty);
+        }
+    }
 }

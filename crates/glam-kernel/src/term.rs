@@ -43,6 +43,13 @@ pub enum BuiltinId {
     ParPair,
     EqSubst,
     EqSubstProp,
+    Quot,
+    QuotMk,
+    QuotLift,
+    QuotInd,
+    QuotSound,
+    FunExt,
+    FunExtZero,
     IntAddComm(IntKind),
     IntAddAssoc(IntKind),
     IntAddZero(IntKind),
@@ -123,7 +130,17 @@ define_fixed_builtins! {
         ArrayMap = 10, ArrayGet = 11, ArraySet = 12, ArrayReduce = 13, ArrayScan = 14,
         ArrayU32ToBytesLe = 15, ForRange = 16, ForRangeLin = 17, IterateUntil = 18, ParPair = 19,
     }
-    proof { EqSubst = 20, EqSubstProp = 21 }
+    proof {
+        EqSubst = 20,
+        EqSubstProp = 21,
+        Quot = 22,
+        QuotMk = 23,
+        QuotLift = 24,
+        QuotInd = 25,
+        QuotSound = 26,
+        FunExt = 27,
+        FunExtZero = 28,
+    }
 }
 
 /// Typed external global key inside core `Term`s and `Env`.

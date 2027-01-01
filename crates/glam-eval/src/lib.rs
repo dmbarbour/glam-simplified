@@ -6896,4 +6896,265 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn phase_t3_prop_quotients_funext_erasure_and_binary_lift() {
+        use glam_kernel::IntKind;
+        use glam_obj::{
+            CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+            print_resolved_object,
+        };
+        let src = r#"(:tx
+          (:struct PairU64 (a : :U64) (b : :U64))
+          (:introduce pair_sum : (:pi (($p : PairU64)) :U64) =
+            (:lam (($p : PairU64)) (:u64.add.wrap (:proj $p a) (:proj $p b))))
+          (:introduce PairEqv : (:pi ((~x : PairU64) (~y : PairU64)) :Prop) =
+            (:lam ((~x : PairU64) (~y : PairU64))
+              (:Eq :U64
+                (:u64.add.wrap (:proj ~x a) (:proj ~x b))
+                (:u64.add.wrap (:proj ~y a) (:proj ~y b)))))
+          (:introduce SumBag : (:Type 0) = (:Quot PairU64 PairEqv))
+          (:introduce mk_bag : (:pi (($a : :U64) ($b : :U64)) SumBag) =
+            (:lam (($a : :U64) ($b : :U64))
+              (:quot.mk PairU64 PairEqv (:record (a $a) (b $b)))))
+          (:introduce sum_of : (:pi (($q : SumBag)) :U64) =
+            (:lam (($q : SumBag))
+              (:quot.lift PairU64 PairEqv :U64
+                (:lam (($p : PairU64)) (:u64.add.wrap (:proj $p a) (:proj $p b)))
+                (:lam ((~x : PairU64) (~y : PairU64) (~h : (PairEqv ~x ~y))) ~h)
+                $q)))
+          (:introduce thm_beta :
+            (:Eq :U64
+              (:quot.lift PairU64 PairEqv :U64
+                (:lam (($p : PairU64)) (:u64.add.wrap (:proj $p a) (:proj $p b)))
+                (:lam ((~x : PairU64) (~y : PairU64) (~h : (PairEqv ~x ~y))) ~h)
+                (:quot.mk PairU64 PairEqv (:record (a 19) (b 23))))
+              42) =
+            (:refl :U64 42))
+          (:introduce thm_swap_eq :
+            (:Eq SumBag
+              (:quot.mk PairU64 PairEqv (:record (a 19) (b 23)))
+              (:quot.mk PairU64 PairEqv (:record (a 23) (b 19)))) =
+            (:quot.sound PairU64 PairEqv
+              (:record (a 19) (b 23))
+              (:record (a 23) (b 19))
+              (:refl :U64 42)))
+          (:introduce add4_reassoc :
+            (:pi ((~a : :U64) (~b : :U64) (~c : :U64) (~d : :U64))
+              (:Eq :U64
+                (:u64.add.wrap (:u64.add.wrap ~a ~c) (:u64.add.wrap ~b ~d))
+                (:u64.add.wrap (:u64.add.wrap ~a ~b) (:u64.add.wrap ~c ~d)))) =
+            (:lam ((~a : :U64) (~b : :U64) (~c : :U64) (~d : :U64)) :_))
+          (:introduce pair_add : (:pi (($x : PairU64) ($y : PairU64)) PairU64) =
+            (:lam (($x : PairU64) ($y : PairU64))
+              (:record
+                (a (:u64.add.wrap (:proj $x a) (:proj $y a)))
+                (b (:u64.add.wrap (:proj $x b) (:proj $y b))))))
+          (:introduce add_left_eqv :
+            (:pi ((~p1 : PairU64) (~y1 : PairU64) (~y2 : PairU64) (~hy : (PairEqv ~y1 ~y2)))
+              (PairEqv ((:unfold pair_add) ~p1 ~y1) ((:unfold pair_add) ~p1 ~y2))) =
+            (:lam ((~p1 : PairU64) (~y1 : PairU64) (~y2 : PairU64) (~hy : (PairEqv ~y1 ~y2)))
+              (:eq-subst-prop :U64
+                (:lam ((~s : :U64))
+                  (:Eq :U64
+                    (:u64.add.wrap (:proj ((:unfold pair_add) ~p1 ~y1) a)
+                                   (:proj ((:unfold pair_add) ~p1 ~y1) b))
+                    ~s))
+                (:u64.add.wrap
+                  (:u64.add.wrap (:proj ~p1 a) (:proj ~p1 b))
+                  (:u64.add.wrap (:proj ~y2 a) (:proj ~y2 b)))
+                (:u64.add.wrap (:proj ((:unfold pair_add) ~p1 ~y2) a)
+                               (:proj ((:unfold pair_add) ~p1 ~y2) b))
+                (:eq-subst-prop :U64
+                  (:lam ((~t : :U64))
+                    (:Eq :U64 ~t
+                      (:u64.add.wrap (:proj ((:unfold pair_add) ~p1 ~y2) a)
+                                     (:proj ((:unfold pair_add) ~p1 ~y2) b))))
+                  (:u64.add.wrap (:proj ((:unfold pair_add) ~p1 ~y2) a)
+                                 (:proj ((:unfold pair_add) ~p1 ~y2) b))
+                  (:u64.add.wrap
+                    (:u64.add.wrap (:proj ~p1 a) (:proj ~p1 b))
+                    (:u64.add.wrap (:proj ~y2 a) (:proj ~y2 b)))
+                  (add4_reassoc (:proj ~p1 a) (:proj ~p1 b) (:proj ~y2 a) (:proj ~y2 b))
+                  (:refl :U64 (:u64.add.wrap (:proj ((:unfold pair_add) ~p1 ~y2) a)
+                                             (:proj ((:unfold pair_add) ~p1 ~y2) b))))
+                (:eq-subst-prop :U64
+                  (:lam ((~ys : :U64))
+                    (:Eq :U64
+                      (:u64.add.wrap (:proj ((:unfold pair_add) ~p1 ~y1) a)
+                                     (:proj ((:unfold pair_add) ~p1 ~y1) b))
+                      (:u64.add.wrap (:u64.add.wrap (:proj ~p1 a) (:proj ~p1 b)) ~ys)))
+                  (:u64.add.wrap (:proj ~y1 a) (:proj ~y1 b))
+                  (:u64.add.wrap (:proj ~y2 a) (:proj ~y2 b))
+                  ~hy
+                  (add4_reassoc (:proj ~p1 a) (:proj ~p1 b) (:proj ~y1 a) (:proj ~y1 b))))))
+          (:introduce add_right_eqv :
+            (:pi ((~x1 : PairU64) (~x2 : PairU64) (~p2 : PairU64) (~hx : (PairEqv ~x1 ~x2)))
+              (PairEqv ((:unfold pair_add) ~x1 ~p2) ((:unfold pair_add) ~x2 ~p2))) =
+            (:lam ((~x1 : PairU64) (~x2 : PairU64) (~p2 : PairU64) (~hx : (PairEqv ~x1 ~x2)))
+              (:eq-subst-prop :U64
+                (:lam ((~s : :U64))
+                  (:Eq :U64
+                    (:u64.add.wrap (:proj ((:unfold pair_add) ~x1 ~p2) a)
+                                   (:proj ((:unfold pair_add) ~x1 ~p2) b))
+                    ~s))
+                (:u64.add.wrap
+                  (:u64.add.wrap (:proj ~x2 a) (:proj ~x2 b))
+                  (:u64.add.wrap (:proj ~p2 a) (:proj ~p2 b)))
+                (:u64.add.wrap (:proj ((:unfold pair_add) ~x2 ~p2) a)
+                               (:proj ((:unfold pair_add) ~x2 ~p2) b))
+                (:eq-subst-prop :U64
+                  (:lam ((~t : :U64))
+                    (:Eq :U64 ~t
+                      (:u64.add.wrap (:proj ((:unfold pair_add) ~x2 ~p2) a)
+                                     (:proj ((:unfold pair_add) ~x2 ~p2) b))))
+                  (:u64.add.wrap (:proj ((:unfold pair_add) ~x2 ~p2) a)
+                                 (:proj ((:unfold pair_add) ~x2 ~p2) b))
+                  (:u64.add.wrap
+                    (:u64.add.wrap (:proj ~x2 a) (:proj ~x2 b))
+                    (:u64.add.wrap (:proj ~p2 a) (:proj ~p2 b)))
+                  (add4_reassoc (:proj ~x2 a) (:proj ~x2 b) (:proj ~p2 a) (:proj ~p2 b))
+                  (:refl :U64 (:u64.add.wrap (:proj ((:unfold pair_add) ~x2 ~p2) a)
+                                             (:proj ((:unfold pair_add) ~x2 ~p2) b))))
+                (:eq-subst-prop :U64
+                  (:lam ((~xs : :U64))
+                    (:Eq :U64
+                      (:u64.add.wrap (:proj ((:unfold pair_add) ~x1 ~p2) a)
+                                     (:proj ((:unfold pair_add) ~x1 ~p2) b))
+                      (:u64.add.wrap ~xs (:u64.add.wrap (:proj ~p2 a) (:proj ~p2 b)))))
+                  (:u64.add.wrap (:proj ~x1 a) (:proj ~x1 b))
+                  (:u64.add.wrap (:proj ~x2 a) (:proj ~x2 b))
+                  ~hx
+                  (add4_reassoc (:proj ~x1 a) (:proj ~x1 b) (:proj ~p2 a) (:proj ~p2 b))))))
+          (:introduce add_left : (:pi (($p1 : PairU64) ($r : SumBag)) SumBag) =
+            (:lam (($p1 : PairU64) ($r : SumBag))
+              (:quot.lift PairU64 PairEqv SumBag
+                (:lam (($p2 : PairU64))
+                  (:quot.mk PairU64 PairEqv (pair_add $p1 $p2)))
+                (:lam ((~y1 : PairU64) (~y2 : PairU64) (~hy : (PairEqv ~y1 ~y2)))
+                  (:quot.sound PairU64 PairEqv
+                    (pair_add $p1 ~y1) (pair_add $p1 ~y2)
+                    (add_left_eqv $p1 ~y1 ~y2 ~hy)))
+                $r)))
+          (:introduce combine_bag : (:pi (($q1 : SumBag) ($q2 : SumBag)) SumBag) =
+            (:lam (($q1 : SumBag) ($q2 : SumBag))
+              ((:quot.lift PairU64 PairEqv (:pi (($r : SumBag)) SumBag)
+                 (:lam (($p1 : PairU64)) (:lam (($r : SumBag)) ((:unfold add_left) $p1 $r)))
+                 (:lam ((~x1 : PairU64) (~x2 : PairU64) (~hx : (PairEqv ~x1 ~x2)))
+                   (:funext SumBag (:lam ((~r : SumBag)) SumBag)
+                     (:lam (($r : SumBag)) ((:unfold add_left) ~x1 $r))
+                     (:lam (($r : SumBag)) ((:unfold add_left) ~x2 $r))
+                     (:lam ((~r : SumBag))
+                       (:quot.ind PairU64 PairEqv
+                         (:lam ((~rq : SumBag))
+                           (:Eq SumBag ((:unfold add_left) ~x1 ~rq) ((:unfold add_left) ~x2 ~rq)))
+                         (:lam ((~p2 : PairU64))
+                           (:quot.sound PairU64 PairEqv
+                             (pair_add ~x1 ~p2) (pair_add ~x2 ~p2)
+                             (add_right_eqv ~x1 ~x2 ~p2 ~hx)))
+                         ~r))))
+                 $q1)
+               $q2)))
+          (:introduce sample_sum : :U64 = (sum_of (mk_bag 19 23)))
+          (:introduce sample_combined : :U64 =
+            (sum_of (combine_bag (mk_bag 10 20) (mk_bag 5 7))))
+          (:introduce partial_sum : :U64 =
+            (:let ($f : (:pi (($q : SumBag)) :U64))
+              (:quot.lift PairU64 PairEqv :U64
+                (:lam (($p : PairU64)) (:u64.add.wrap (:proj $p a) (:proj $p b)))
+                (:lam ((~x : PairU64) (~y : PairU64) (~h : (PairEqv ~x ~y))) ~h))
+              ($f (mk_bag 100 23)))))"#;
+        let tx = parse_tx_sexpr(src).expect("parse T3 Quotient test");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let mut cache = CheckCache::new();
+        let rep = check_object(&mut store, &mut cache, &std_eval_env(), root)
+            .expect("check T3 Quotient test");
+        // Printer roundtrip preserves exact ImplHash!
+        let printed = print_resolved_object(&rep.resolved);
+        let tx2 = parse_tx_sexpr(&printed).expect("re-parse printed T3 Quotient object");
+        let root2 = store.insert(SpecNode {
+            parents: tx2.delta.add_parents,
+            clauses: tx2.delta.clauses,
+        });
+        let rep2 = check_object(&mut store, &mut cache, &std_eval_env(), root2)
+            .expect("re-check printed T3 Quotient object");
+        for (sp, s1) in &rep.resolved.slots {
+            let s2 = &rep2.resolved.slots[sp];
+            assert_eq!(
+                s1.interface_hash(),
+                s2.interface_hash(),
+                "Phase T3 printer roundtrip InterfaceHash mismatch on {sp}"
+            );
+            assert_eq!(
+                s1.elaborate_term(sp),
+                s2.elaborate_term(sp),
+                "Phase T3 printer roundtrip kernel Term mismatch on {sp}"
+            );
+        }
+
+        let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("sample_sum"))
+                .expect("eval sum_of"),
+            Value::Int(IntKind::U64, 42)
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("sample_combined"))
+                .expect("eval binary curried combine_bag"),
+            Value::Int(IntKind::U64, 42)
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("partial_sum"))
+                .expect("eval partially-applied quot.lift"),
+            Value::Int(IntKind::U64, 123)
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::from_dotted("thm_swap_eq"))
+                .expect("quot.sound erases to Value::Erased"),
+            Value::Erased
+        );
+
+        // Negative control 1: cannot quotient a `:linear` datatype!
+        let bad_lin = r#"(:tx
+          (:data :linear LinTok () (Mk ($ :U64)))
+          (:introduce bad_q : (:Type 0) =
+            (:Quot LinTok (:lam ((~a : LinTok) (~b : LinTok)) (:Eq :U64 0 0)))))"#;
+        let tx_bad = parse_tx_sexpr(bad_lin).expect("parse bad_lin");
+        let r_bad = store.insert(SpecNode {
+            parents: tx_bad.delta.add_parents,
+            clauses: tx_bad.delta.clauses,
+        });
+        assert!(
+            check_object(&mut store, &mut cache, &std_eval_env(), r_bad).is_err(),
+            "Phase T3 negative control: `:Quot` MUST reject `:linear` domain"
+        );
+
+        // Negative control 2: cannot lift a non-invariant observer (first_elem)!
+        let bad_obs = r#"(:tx
+          (:struct PairU64 (a : :U64) (b : :U64))
+          (:introduce PairEqv : (:pi ((~x : PairU64) (~y : PairU64)) :Prop) =
+            (:lam ((~x : PairU64) (~y : PairU64))
+              (:Eq :U64
+                (:u64.add.wrap (:proj ~x a) (:proj ~x b))
+                (:u64.add.wrap (:proj ~y a) (:proj ~y b)))))
+          (:introduce bad_first : (:pi (($q : (:Quot PairU64 PairEqv))) :U64) =
+            (:lam (($q : (:Quot PairU64 PairEqv)))
+              (:quot.lift PairU64 PairEqv :U64
+                (:lam (($p : PairU64)) (:proj $p a))
+                (:lam ((~x : PairU64) (~y : PairU64) (~h : (PairEqv ~x ~y))) ~h)
+                $q))))"#;
+        let tx_bad2 = parse_tx_sexpr(bad_obs).expect("parse bad_obs");
+        let r_bad2 = store.insert(SpecNode {
+            parents: tx_bad2.delta.add_parents,
+            clauses: tx_bad2.delta.clauses,
+        });
+        assert!(
+            check_object(&mut store, &mut cache, &std_eval_env(), r_bad2).is_err(),
+            "Phase T3 negative control: `:quot.lift` MUST reject non-invariant observer"
+        );
+    }
 }

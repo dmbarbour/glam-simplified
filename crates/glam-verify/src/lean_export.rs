@@ -667,6 +667,22 @@ def eqSubst.{u, v} (A : Sort u) (P : A → Sort v) (x y : A) (pf : Eq x y) (v : 
 theorem eqSubstProp.{u} (A : Sort u) (P : A → Prop) (x y : A) (pf : Eq x y) (v : P x) : P y :=
   pf ▸ v
 
+abbrev quot.{u} (A : Sort u) (r : A → A → Prop) : Sort u := Quot r
+
+abbrev quotMk.{u} (A : Sort u) (r : A → A → Prop) (a : A) : Quot r := Quot.mk r a
+
+abbrev quotLift.{u, v} (A : Sort u) (r : A → A → Prop) (B : Sort v) (f : A → B)
+    (h : ∀ a b, r a b → f a = f b) (q : Quot r) : B := Quot.lift f h q
+
+theorem quotInd.{u} (A : Sort u) (r : A → A → Prop) (P : Quot r → Prop)
+    (h : ∀ a, P (Quot.mk r a)) (q : Quot r) : P q := Quot.ind h q
+
+theorem quotSound.{u} (A : Sort u) (r : A → A → Prop) (a b : A)
+    (h : r a b) : Quot.mk r a = Quot.mk r b := Quot.sound h
+
+theorem funExt.{u, v} (A : Sort u) (B : A → Sort v) (f g : (x : A) → B x)
+    (h : ∀ x, f x = g x) : f = g := funext h
+
 theorem intAddComm (w : Nat) (x y : BitVec w) : x + y = y + x :=
   BitVec.add_comm x y
 
@@ -831,6 +847,12 @@ fn proof_builtin_to_lean(b: BuiltinId) -> Option<String> {
     Some(match b {
         BuiltinId::EqSubst => "Glam.eqSubst".into(),
         BuiltinId::EqSubstProp => "Glam.eqSubstProp".into(),
+        BuiltinId::Quot => "Glam.quot".into(),
+        BuiltinId::QuotMk => "Glam.quotMk".into(),
+        BuiltinId::QuotLift => "Glam.quotLift".into(),
+        BuiltinId::QuotInd => "Glam.quotInd".into(),
+        BuiltinId::QuotSound => "Glam.quotSound".into(),
+        BuiltinId::FunExt | BuiltinId::FunExtZero => "Glam.funExt".into(),
         BuiltinId::IntAddComm(k) => format!("(Glam.intAddComm {})", k.bits()),
         BuiltinId::IntAddAssoc(k) => format!("(Glam.intAddAssoc {})", k.bits()),
         BuiltinId::IntAddZero(k) => format!("(Glam.intAddZero {})", k.bits()),
@@ -1209,6 +1231,15 @@ fn is_universe_poly_builtin_arg(mut fun: &Term) -> bool {
             }
             Term::Global(GlobalKey::Builtin(BuiltinId::EqSubst)) => return arg_idx <= 1,
             Term::Global(GlobalKey::Builtin(BuiltinId::EqSubstProp)) => return arg_idx == 0,
+            Term::Global(GlobalKey::Builtin(
+                BuiltinId::Quot | BuiltinId::QuotMk | BuiltinId::QuotInd | BuiltinId::QuotSound,
+            )) => return arg_idx == 0,
+            Term::Global(GlobalKey::Builtin(BuiltinId::QuotLift)) => {
+                return arg_idx == 0 || arg_idx == 2;
+            }
+            Term::Global(GlobalKey::Builtin(BuiltinId::FunExt | BuiltinId::FunExtZero)) => {
+                return arg_idx <= 1;
+            }
             _ => return false,
         }
     }
@@ -1216,8 +1247,9 @@ fn is_universe_poly_builtin_arg(mut fun: &Term) -> bool {
 }
 
 /// If `term` is an `App` spine headed by `BuiltinId::EqSubst` with `>= 6` arguments
-/// (`A, P, x, y, h, v, ...extra`), return `Some((v, extra.len()))` so stuck `EqSubst`
-/// expressions propagate the effective Lean universe of the transported value `v` (`R20-HA-06`).
+/// (`A, P, x, y, h, v, ...extra`) or `BuiltinId::QuotLift` with `>= 6` arguments
+/// (`A, r, B, f, h, q, ...extra`), return `Some((val_or_f, extra_apps))` so stuck
+/// expressions propagate the effective Lean universe (`R20-HA-06`, Phase T3).
 fn eq_subst_transported_val_arg(mut term: &Term) -> Option<(&Term, usize)> {
     let mut rev_args: Vec<&Term> = Vec::new();
     for _ in 0..MAX_TERM_EXPORT_DEPTH {
@@ -1229,6 +1261,10 @@ fn eq_subst_transported_val_arg(mut term: &Term) -> Option<(&Term, usize)> {
             Term::Global(GlobalKey::Builtin(BuiltinId::EqSubst)) if rev_args.len() >= 6 => {
                 let n = rev_args.len();
                 return Some((rev_args[n - 6], n - 6));
+            }
+            Term::Global(GlobalKey::Builtin(BuiltinId::QuotLift)) if rev_args.len() >= 6 => {
+                let n = rev_args.len();
+                return Some((rev_args[n - 4], n - 5));
             }
             _ => return None,
         }
@@ -2378,6 +2414,18 @@ impl<'a> TermExporter<'a> {
                 if let Some((v_arg, extra)) = eq_subst_transported_val_arg(ty) {
                     let u_v = self.effective_lean_universe_after_apps(v_arg, extra, depth + 1)?;
                     return Ok(u_v.max(infer_u(self.env, &self.locals)));
+                }
+                if let Term::App { fun: qf, .. } = ty
+                    && let Term::App {
+                        fun: qhead,
+                        arg: qa,
+                    } = qf.as_ref()
+                    && matches!(
+                        qhead.as_ref(),
+                        Term::Global(GlobalKey::Builtin(BuiltinId::Quot))
+                    )
+                {
+                    return self.effective_lean_universe_of_type(qa, depth + 1);
                 }
                 if let Some(u) = self.head_effective_universe_fast(ty, 0) {
                     return Ok(u.max(infer_u(self.env, &self.locals)));
@@ -6904,5 +6952,79 @@ mod tests {
             );
         }
         maybe_dump_lean("stdlib_wf.lean", &wf_exp.lean_source);
+    }
+
+    #[test]
+    fn phase_t3_prop_quotients_and_funext_export_to_lean() {
+        let src = r#"(:tx
+          (:struct PairU64 (a : :U64) (b : :U64))
+          (:introduce PairEqv : (:pi ((~x : PairU64) (~y : PairU64)) :Prop) =
+            (:lam ((~x : PairU64) (~y : PairU64))
+              (:Eq :U64
+                (:u64.add.wrap (:proj ~x a) (:proj ~x b))
+                (:u64.add.wrap (:proj ~y a) (:proj ~y b)))))
+          (:introduce SumBag : (:Type 0) = (:Quot PairU64 PairEqv))
+          (:introduce mk_bag : (:pi (($a : :U64) ($b : :U64)) SumBag) =
+            (:lam (($a : :U64) ($b : :U64))
+              (:quot.mk PairU64 PairEqv (:record (a $a) (b $b)))))
+          (:introduce sum_of : (:pi (($q : SumBag)) :U64) =
+            (:lam (($q : SumBag))
+              (:quot.lift PairU64 PairEqv :U64
+                (:lam (($p : PairU64)) (:u64.add.wrap (:proj $p a) (:proj $p b)))
+                (:lam ((~x : PairU64) (~y : PairU64) (~h : (PairEqv ~x ~y))) ~h)
+                $q)))
+          (:introduce thm_beta :
+            (:Eq :U64
+              (:quot.lift PairU64 PairEqv :U64
+                (:lam (($p : PairU64)) (:u64.add.wrap (:proj $p a) (:proj $p b)))
+                (:lam ((~x : PairU64) (~y : PairU64) (~h : (PairEqv ~x ~y))) ~h)
+                (:quot.mk PairU64 PairEqv (:record (a 19) (b 23))))
+              42) =
+            (:refl :U64 42))
+          (:introduce thm_swap_eq :
+            (:Eq SumBag
+              (:quot.mk PairU64 PairEqv (:record (a 19) (b 23)))
+              (:quot.mk PairU64 PairEqv (:record (a 23) (b 19)))) =
+            (:quot.sound PairU64 PairEqv
+              (:record (a 19) (b 23))
+              (:record (a 23) (b 19))
+              (:refl :U64 42)))
+          (:introduce thm_ind_sum_self :
+            (:pi ((~q : SumBag))
+              (:Eq :U64 (sum_of ~q) (sum_of ~q))) =
+            (:lam ((~q : SumBag))
+              (:quot.ind PairU64 PairEqv
+                (:lam ((~x : SumBag)) (:Eq :U64 (sum_of ~x) (sum_of ~x)))
+                (:lam ((~p : PairU64)) (:refl :U64 (sum_of (:quot.mk PairU64 PairEqv ~p))))
+                ~q)))
+          (:introduce thm_funext_add0 :
+            (:Eq (:pi (($x : :U64)) :U64)
+              (:lam (($x : :U64)) (:u64.add.wrap 0 $x))
+              (:lam (($x : :U64)) $x)) =
+            (:funext :U64 (:lam ((~x : :U64)) :U64)
+              (:lam (($x : :U64)) (:u64.add.wrap 0 $x))
+              (:lam (($x : :U64)) $x)
+              (:lam ((~x : :U64)) (:u64.add.zero ~x)))))"#;
+        let doc = parse_tx_sexpr(src).expect("parse T3 Lean export test");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: doc.delta.add_parents,
+            clauses: doc.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check T3 Lean export test");
+        let exp = export_resolved_object_to_lean(&rep.resolved, "phase_t3/quotients_funext");
+        assert!(
+            exp.skipped_slots.is_empty(),
+            "Phase T3 Lean export must export EVERY Quotient + FunExt slot with 0 skips; skipped={:?}",
+            exp.skipped_slots
+        );
+        assert!(exp.lean_source.contains("Glam.quot"));
+        assert!(exp.lean_source.contains("Glam.quotMk"));
+        assert!(exp.lean_source.contains("Glam.quotLift"));
+        assert!(exp.lean_source.contains("Glam.quotInd"));
+        assert!(exp.lean_source.contains("Glam.quotSound"));
+        assert!(exp.lean_source.contains("Glam.funExt"));
+        maybe_dump_lean("phase_t3_quotients_funext.lean", &exp.lean_source);
     }
 }

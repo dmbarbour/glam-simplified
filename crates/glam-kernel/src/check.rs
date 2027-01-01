@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::prim::{IntKind, PrimOp};
-use crate::term::{GlobalKey, Term, push_children};
+use crate::term::{BuiltinId, GlobalKey, Term, push_children};
 use crate::usage::{ResourceMode, Sort, Usage, UsageVec};
 
 /// Reduction fuel cap to guarantee decidable, bounded kernel checking.
@@ -3109,6 +3109,25 @@ fn whnf_app(
                     }
                     vals.push(cow_into_owned_metered(wa, fuel)?);
                     return Ok(WhnfStep::Continue(subst_params_bounded(body, &vals, fuel)?));
+                }
+                return Ok(WhnfStep::Done(Term::app(
+                    cow_into_owned_metered(wf, fuel)?,
+                    cow_into_owned_metered(wa, fuel)?,
+                )));
+            }
+            // Lean-style `Prop` Quotient O(1) head reduction:
+            // `QuotLift A r B f h (QuotMk A' r' a) ~> f a`.
+            if matches!(head, Term::Global(GlobalKey::Builtin(BuiltinId::QuotLift)))
+                && prev_args.len() == 5
+            {
+                let wa = whnf_cow(env, arg, fuel, depth - 1)?;
+                let (qhead, qargs) = peel_app_spine(&wa);
+                if matches!(qhead, Term::Global(GlobalKey::Builtin(BuiltinId::QuotMk)))
+                    && qargs.len() == 3
+                {
+                    let f_own = clone_metered(prev_args[3], fuel)?;
+                    let a_own = clone_metered(qargs[2], fuel)?;
+                    return Ok(WhnfStep::Continue(Term::app(f_own, a_own)));
                 }
                 return Ok(WhnfStep::Done(Term::app(
                     cow_into_owned_metered(wf, fuel)?,

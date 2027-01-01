@@ -361,6 +361,12 @@ fn builtin_spec(b: BuiltinId) -> Option<(usize, u32)> {
         BuiltinId::DirTabulateLazy => Some((2, 0)),
         BuiltinId::EqSubst => Some((6, 0b01_1111)),
         BuiltinId::EqSubstProp => Some((6, 0b11_1111)),
+        BuiltinId::Quot => Some((2, 0b11)),
+        BuiltinId::QuotMk => Some((3, 0b011)),
+        BuiltinId::QuotLift => Some((6, 0b01_0111)),
+        BuiltinId::QuotInd | BuiltinId::QuotSound | BuiltinId::FunExt | BuiltinId::FunExtZero => {
+            Some((5, 0b1_1111))
+        }
         BuiltinId::IntAddComm(_) | BuiltinId::IntSubEqAddNeg(_) => Some((2, 0b11)),
         BuiltinId::IntAddAssoc(_) | BuiltinId::IntExactEqWrap(_, _) => Some((3, 0b111)),
         BuiltinId::IntAddZero(_) | BuiltinId::IntAddNegCancel(_) => Some((1, 0b1)),
@@ -372,10 +378,14 @@ fn builtin_spec(b: BuiltinId) -> Option<(usize, u32)> {
     }
 }
 
-/// Proof-producing builtins (`Prop`-sorted outputs, excluding `EqSubst` which transports runtime values).
+/// Proof-producing builtins (`Prop`-sorted outputs, excluding `EqSubst`/`Quot`/`QuotMk`/`QuotLift`).
 #[inline]
 fn is_erased_proof_builtin(b: BuiltinId) -> bool {
-    b.is_proof_builtin() && b != BuiltinId::EqSubst
+    b.is_proof_builtin()
+        && !matches!(
+            b,
+            BuiltinId::EqSubst | BuiltinId::Quot | BuiltinId::QuotMk | BuiltinId::QuotLift
+        )
 }
 
 /// Safe de Bruijn index resolution (`idx.checked_add(1)` prevents `usize::MAX` overflow, `R2-S3-Low1`).
@@ -4250,6 +4260,22 @@ impl ObjectEvaluator {
                                 small_only,
                             );
                         }
+                        (BuiltinId::Quot, [_, _]) => {
+                            return Some(UnfoldTerm::Owned(Term::type_u(0)));
+                        }
+                        (BuiltinId::QuotMk, [a, r, _]) => {
+                            return Some(UnfoldTerm::Owned(Term::app(
+                                Term::app(Term::builtin(BuiltinId::Quot), (*a).clone()),
+                                (*r).clone(),
+                            )));
+                        }
+                        (BuiltinId::QuotLift, [_, _, b_ty, _, _, _]) => {
+                            if !small_only || is_small_term(b_ty) {
+                                self.charge_term_weight_div(b_ty, 16).ok()?;
+                                return Some(UnfoldTerm::Owned((*b_ty).clone()));
+                            }
+                            return None;
+                        }
                         (b, _) if is_erased_proof_builtin(b) => {
                             return Some(UnfoldTerm::Owned(Term::eq(
                                 Term::UnitTy,
@@ -6085,6 +6111,10 @@ impl ObjectEvaluator {
                 // callables, linear values, and type hints stay intact (`H3/BUG-E4`).
                 return self.eval_to_slot(spine[5], env, res_mult, depth + 1, task_live);
             }
+            if *b == BuiltinId::QuotMk && spine.len() == arity {
+                // Zero-cost identity erasure for `Quot.mk A r a -> a`.
+                return self.eval_to_slot(spine[2], env, res_mult, depth + 1, task_live);
+            }
             if spine.len() == arity
                 && let Some(res) = self.try_eval_builtin(*b, &spine, env, depth, task_live)?
             {
@@ -7419,62 +7449,36 @@ impl ObjectEvaluator {
                 if args.is_empty() {
                     return Ok(slot);
                 }
-                return match slot {
-                    EnvSlot::SecondClass {
-                        term: sc_t,
-                        env: sc_e,
-                        ..
-                    } => self.apply_callable_to_slot(
-                        CallableRoot::Shared(sc_t),
-                        self.clone_env_metered(&sc_e)?,
-                        args,
-                        res_mult,
-                        depth + 1,
-                        task_live,
-                    ),
-                    EnvSlot::PartialBuiltin {
-                        builtin: inner_b,
-                        args: mut prev,
-                    } => {
-                        prev.extend(args);
-                        self.eval_builtin_pending_to_slot(
-                            inner_b,
-                            prev.into(),
-                            res_mult,
-                            depth + 1,
-                            task_live,
-                        )
-                    }
-                    EnvSlot::PartialRec {
-                        term: rec_t,
-                        env: rec_e,
-                        mut applied,
-                    } => {
-                        applied.extend(args);
-                        self.apply_callable_to_slot(
-                            CallableRoot::Shared(rec_t),
-                            self.clone_env_metered(&rec_e)?,
-                            applied.into(),
-                            res_mult,
-                            depth + 1,
-                            task_live,
-                        )
-                    }
-                    EnvSlot::Val {
-                        val: Value::Erased,
-                        prop_family,
-                        borrow_type_val,
-                        ..
-                    } => Ok(EnvSlot::erased_full(
-                        prop_family,
-                        prop_family,
-                        borrow_type_val,
-                        false,
-                    )),
-                    EnvSlot::Val { .. } => Err(EvalError::TypeError(
-                        "builtin `EqSubst` returned non-callable value with extra args".into(),
-                    )),
-                };
+                return self
+                    .apply_slot_to_pending_args(slot, args, res_mult, depth, task_live, "EqSubst");
+            }
+            BuiltinId::Quot => return Ok(EnvSlot::val(Value::Erased)),
+            BuiltinId::QuotMk => {
+                let _ = it.next().unwrap();
+                let _ = it.next().unwrap();
+                let slot =
+                    self.force_pending_arg(it.next().unwrap(), res_mult, depth, task_live)?;
+                if args.is_empty() {
+                    return Ok(slot);
+                }
+                return Err(EvalError::TypeError(
+                    "builtin `QuotMk` returned non-callable value with extra args".into(),
+                ));
+            }
+            BuiltinId::QuotLift => {
+                for _ in 0..3 {
+                    let _ = it.next().unwrap();
+                }
+                let f_arg = it.next().unwrap();
+                let _ = it.next().unwrap(); // erased respect proof `h`
+                let q_arg = it.next().unwrap();
+                let f_slot = self.force_pending_arg(f_arg, Usage::Many, depth, task_live)?;
+                let mut call_args = VecDeque::with_capacity(1 + args.len());
+                call_args.push_back(q_arg);
+                call_args.extend(args);
+                return self.apply_slot_to_pending_args(
+                    f_slot, call_args, res_mult, depth, task_live, "QuotLift",
+                );
             }
             b if is_erased_proof_builtin(b) => return Ok(EnvSlot::val(Value::Erased)),
             _ => return Err(EvalError::UnknownSlot(format!("{builtin:?}"))),
@@ -7485,6 +7489,73 @@ impl ObjectEvaluator {
             )));
         }
         Ok(EnvSlot::with_mult(res_mult, val))
+    }
+
+    fn apply_slot_to_pending_args(
+        self: &Arc<Self>,
+        slot: EnvSlot,
+        args: VecDeque<PendingArg>,
+        res_mult: Usage,
+        depth: usize,
+        task_live: &mut usize,
+        label: &str,
+    ) -> Result<EnvSlot, EvalError> {
+        match slot {
+            EnvSlot::SecondClass {
+                term: sc_t,
+                env: sc_e,
+                ..
+            } => self.apply_callable_to_slot(
+                CallableRoot::Shared(sc_t),
+                self.clone_env_metered(&sc_e)?,
+                args,
+                res_mult,
+                depth + 1,
+                task_live,
+            ),
+            EnvSlot::PartialBuiltin {
+                builtin: inner_b,
+                args: mut prev,
+            } => {
+                prev.extend(args);
+                self.eval_builtin_pending_to_slot(
+                    inner_b,
+                    prev.into(),
+                    res_mult,
+                    depth + 1,
+                    task_live,
+                )
+            }
+            EnvSlot::PartialRec {
+                term: rec_t,
+                env: rec_e,
+                mut applied,
+            } => {
+                applied.extend(args);
+                self.apply_callable_to_slot(
+                    CallableRoot::Shared(rec_t),
+                    self.clone_env_metered(&rec_e)?,
+                    applied.into(),
+                    res_mult,
+                    depth + 1,
+                    task_live,
+                )
+            }
+            EnvSlot::Val {
+                val: Value::Erased,
+                prop_family,
+                borrow_type_val,
+                ..
+            } => Ok(EnvSlot::erased_full(
+                prop_family,
+                prop_family,
+                borrow_type_val,
+                false,
+            )),
+            EnvSlot::Val { .. } => Err(EvalError::TypeError(format!(
+                "builtin `{label}` returned non-callable value with extra args"
+            ))),
+        }
     }
 
     fn invoke_sc(
@@ -7982,6 +8053,13 @@ impl ObjectEvaluator {
             }
             BuiltinId::EqSubst if spine.len() == 6 => Ok(Some(self.eval_inner(
                 spine[5],
+                env,
+                depth + 1,
+                task_live,
+            )?)),
+            BuiltinId::Quot if spine.len() == 2 => Ok(Some(Value::Erased)),
+            BuiltinId::QuotMk if spine.len() == 3 => Ok(Some(self.eval_inner(
+                spine[2],
                 env,
                 depth + 1,
                 task_live,
