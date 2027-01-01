@@ -20,16 +20,28 @@ pub enum Usage {
 }
 
 impl Usage {
+    pub const ALL: [Self; 3] = [Self::Zero, Self::One, Self::Many];
+
     pub const fn tag(self) -> u8 {
         self as u8
     }
 
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Zero),
+            1 => Some(Self::One),
+            2 => Some(Self::Many),
+            _ => None,
+        }
+    }
+
     /// Checks whether actual consumption `used` satisfies declared availability `self`.
     pub const fn allows_consumption(self, used: Usage) -> bool {
-        matches!(
-            (self, used),
-            (Usage::Many, _) | (Usage::One, Usage::One) | (Usage::Zero, Usage::Zero)
-        )
+        match self {
+            Usage::Many => true,
+            Usage::One => matches!(used, Usage::One),
+            Usage::Zero => matches!(used, Usage::Zero),
+        }
     }
 }
 
@@ -38,7 +50,7 @@ impl Add for Usage {
     fn add(self, rhs: Usage) -> Usage {
         match (self, rhs) {
             (Usage::Zero, x) | (x, Usage::Zero) => x,
-            _ => Usage::Many,
+            (Usage::One | Usage::Many, Usage::One | Usage::Many) => Usage::Many,
         }
     }
 }
@@ -56,7 +68,11 @@ impl Mul for Usage {
 
 impl fmt::Display for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(["0", "1", "ω"][*self as usize])
+        f.write_str(match self {
+            Usage::Zero => "0",
+            Usage::One => "1",
+            Usage::Many => "ω",
+        })
     }
 }
 
@@ -101,12 +117,17 @@ impl ResourceMode {
     pub const LINEAR: Self = Self(1);
     pub const UNIQUE: Self = Self(2);
     pub const LINEAR_UNIQUE: Self = Self(3);
+    pub const ALL_MASK: u8 = Self::LINEAR.0 | Self::UNIQUE.0;
 
     pub const fn tag(self) -> u8 {
         self.0
     }
     pub const fn from_tag(tag: u8) -> Option<Self> {
-        if tag <= 3 { Some(Self(tag)) } else { None }
+        if (tag & !Self::ALL_MASK) == 0 {
+            Some(Self(tag))
+        } else {
+            None
+        }
     }
     pub const fn is_substructural(self) -> bool {
         self.0 != 0
@@ -151,12 +172,15 @@ impl Sort {
     /// - `Val(u, _) <: Comp(u)` and `Comp(u) <: Comp(u)`
     /// - `Borrow(u) <: Borrow(u)`
     pub const fn is_subsort_of(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Prop, Self::Prop) => true,
-            (Self::Val(u1, m1), Self::Val(u2, m2)) => u1 == u2 && m1.is_subset_of(m2),
-            (Self::Val(u1, _), Self::Comp(u2)) | (Self::Comp(u1), Self::Comp(u2)) => u1 == u2,
-            (Self::Borrow(u1), Self::Borrow(u2)) => u1 == u2,
-            _ => false,
+        match self {
+            Self::Prop => matches!(other, Self::Prop),
+            Self::Val(u1, m1) => match other {
+                Self::Val(u2, m2) => u1 == u2 && m1.is_subset_of(m2),
+                Self::Comp(u2) => u1 == u2,
+                Self::Prop | Self::Borrow(_) => false,
+            },
+            Self::Comp(u1) => matches!(other, Self::Comp(u2) if u1 == u2),
+            Self::Borrow(u1) => matches!(other, Self::Borrow(u2) if u1 == u2),
         }
     }
 
@@ -173,7 +197,7 @@ impl Sort {
                 Some(Self::Comp(u1))
             }
             (Self::Borrow(u1), Self::Borrow(u2)) if u1 == u2 => Some(Self::Borrow(u1)),
-            _ => None,
+            (Self::Prop | Self::Val(_, _) | Self::Comp(_) | Self::Borrow(_), _) => None,
         }
     }
 

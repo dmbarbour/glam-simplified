@@ -5712,4 +5712,85 @@ mod tests {
             assert_eq!(vb, Value::Int(IntKind::U64, 42));
         }
     }
+
+    #[test]
+    fn audit_h3_h4_eval_parity_regressions() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let run_slot = |src: &str, slot: &str| -> Result<Value, EvalError> {
+            let tx = parse_tx_sexpr(src).expect("parse tx");
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep =
+                check_object(&mut store, &mut cache, &std_eval_env(), root).expect("check_object");
+            ObjectEvaluator::new(rep.resolved, EvalConfig::default())
+                .eval_slot(&SlotPath::single(slot))
+        };
+
+        // H3/BUG-E1: Proof builtins (bare, applied, and over-applied EqSubstProp) must evaluate to Value::Erased!
+        let src_e1 = r#"(:tx
+          (:introduce p_comm : (:Eq :U64 (:u64.add.wrap 1 2) (:u64.add.wrap 2 1)) =
+            (:u64.add.comm 1 2))
+          (:introduce p_bare : (:pi ((~a : :U64) (~b : :U64)) (:Eq :U64 (:u64.add.wrap ~a ~b) (:u64.add.wrap ~b ~a))) =
+            :u64.add.comm)
+          (:introduce p_over : (:Eq :U64 0 0) =
+            ((:eq-subst-prop :U64 (:lam ((~x : :U64)) (:-> :U64 (:Eq :U64 ~x ~x))) 0 0 (:refl :U64 0) (:lam (($y : :U64)) (:refl :U64 0))) 9)))"#;
+        assert_eq!(run_slot(src_e1, "p_comm").unwrap(), Value::Erased);
+        assert_eq!(run_slot(src_e1, "p_bare").unwrap(), Value::Erased);
+        assert_eq!(run_slot(src_e1, "p_over").unwrap(), Value::Erased);
+
+        // H3/BUG-E2 (R12-S3-L2): Prop-sorted Sigma pair evaluates directly to Value::Erased!
+        let src_e2 = r#"(:tx
+          (:introduce p_sig : (:sigma ($p : (:Eq :U64 0 0)) (:Eq :U64 1 1)) =
+            (:pair (:refl :U64 0) (:refl :U64 1) : (:sigma ($p : (:Eq :U64 0 0)) (:Eq :U64 1 1)))))"#;
+        assert_eq!(run_slot(src_e2, "p_sig").unwrap(), Value::Erased);
+
+        // H3/BUG-E3: `eval_env_val` skips erased arg[2] on `PrimOp::IntExact` when folding dependent `If`!
+        let src_e3 = r#"(:tx
+          (:abstract abs_pf : (:pi (($n : :U64) ($ok : (:Eq :Bool (:u64.add.ok $n 1) :true)))
+            (:if (:u64.eq (:u64.add.exact $n 1 $ok) 1) :Prop :U64)))
+          (:introduce mk : (:pi (($n : :U64) ($ok : (:Eq :Bool (:u64.add.ok $n 1) :true)))
+            (:sigma (!x : (:if (:u64.eq (:u64.add.exact $n 1 $ok) 1) :Prop :U64)) :U64)) =
+            (:lam (($n : :U64) ($ok : (:Eq :Bool (:u64.add.ok $n 1) :true)))
+              (:pair (! (abs_pf $n $ok)) 42
+                : (:sigma (!x : (:if (:u64.eq (:u64.add.exact $n 1 $ok) 1) :Prop :U64)) :U64))))
+          (:introduce main : (:sigma (!x : :Prop) :U64) = (mk 0 (:refl :Bool :true))))"#;
+        assert_eq!(
+            run_slot(src_e3, "main").unwrap(),
+            Value::pair(Value::Erased, Value::Int(IntKind::U64, 42))
+        );
+
+        // H3/BUG-E4: Saturated `EqSubst` routes through `eval_to_slot`, preserving linear ownership
+        // (for in-place `array_set`) and `ty_hint` (for dependent `Record` containing `Prop`)!
+        let src_e4 = r#"(:tx
+          (:introduce arr_transport : :U64 =
+            (:let (!a : (:Array (:u64.add.wrap 1 2) :U64))
+              (:array-tabulate :U64 (:u64.add.wrap 1 2) (:lam (($i : :U64)) $i))
+              (:let (!b : (:Array (:u64.add.wrap 2 1) :U64))
+                (:eq-subst :U64 (:lam ((~n : :U64)) (:Array ~n :U64))
+                  (:u64.add.wrap 1 2) (:u64.add.wrap 2 1) (:u64.add.comm 1 2) !a)
+                (:let (!c : (:Array (:u64.add.wrap 2 1) :U64))
+                  (:array-set :U64 (:u64.add.wrap 2 1) !b 1 42)
+                  (:array-get :U64 (:u64.add.wrap 2 1) !c 1)))))
+          (:introduce rec_transport : :U64 =
+            (:let ($r : (:Record (P :Prop) (v :U64)))
+              (:eq-subst :U64 (:lam ((~k : :U64)) (:Record (P :Prop) (v :U64)))
+                0 0 (:refl :U64 0) (:record (P (:Eq :U64 0 0)) (v 42)))
+              (:proj
+                (:record (k (:proj $r v)) (q (:lam ((!x : (:proj $r P))) !x)))
+                k))))"#;
+        assert_eq!(
+            run_slot(src_e4, "arr_transport").unwrap(),
+            Value::Int(IntKind::U64, 42)
+        );
+        assert_eq!(
+            run_slot(src_e4, "rec_transport").unwrap(),
+            Value::Int(IntKind::U64, 42)
+        );
+    }
 }

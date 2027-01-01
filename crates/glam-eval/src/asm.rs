@@ -188,6 +188,15 @@ impl Monoid for FragmentBuf {
     }
 }
 
+/// Monotone relaxation lattice tier for relaxable branch/jump instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum BranchTier {
+    Compact = 0,
+    Branch = 1,
+    Long = 2,
+}
+
 /// Errors raised during post-emission layout & relaxation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutError {
@@ -197,6 +206,7 @@ pub enum LayoutError {
     UndefinedPoolKey(u64),
     PoolConflict(u64),
     BranchOutOfRange { target: LabelId, offset: i64 },
+    AddrOutOfRange { offset: i64 },
 }
 
 impl fmt::Display for LayoutError {
@@ -232,14 +242,14 @@ pub fn layout_and_relax(
 
     let n = text.items.len();
     // Monotone tier lattice per item:
-    // - RelaxBeqz: 0 (2B c.beqz if rs1 in 8..=15) -> 1 (4B beq) -> 2 (8B bne+jal)
-    // - RelaxJ:    0 (2B c.j) -> 1 (4B jal)
-    let mut tiers: Vec<u8> = text
+    // - RelaxBeqz: Compact (2B c.beqz if rs1 in 8..=15) -> Branch (4B beq) -> Long (8B bne+jal)
+    // - RelaxJ:    Compact (2B c.j) -> Branch (4B jal)
+    let mut tiers: Vec<BranchTier> = text
         .items
         .iter()
         .map(|item| match item {
-            FragmentItem::RelaxBeqz { rs1, .. } if !(8..=15).contains(rs1) => 1,
-            _ => 0,
+            FragmentItem::RelaxBeqz { rs1, .. } if !(8..=15).contains(rs1) => BranchTier::Branch,
+            _ => BranchTier::Compact,
         })
         .collect();
 
@@ -249,7 +259,7 @@ pub fn layout_and_relax(
     let mut passes = 0usize;
     let mut text_end;
 
-    // Knaster-Tarski least-fixpoint loop (guaranteed <= 3 iterations on finite {0,1,2} lattice!).
+    // Knaster-Tarski least-fixpoint loop (monotone on {Compact, Branch, Long}^N: guaranteed <= 2*N + 1 iterations).
     loop {
         passes += 1;
         label_offsets.clear();
@@ -276,13 +286,16 @@ pub fn layout_and_relax(
                 }
                 FragmentItem::RelaxBeqz { .. } => {
                     pc += match tiers[i] {
-                        0 => 2,
-                        1 => 4,
-                        _ => 8,
+                        BranchTier::Compact => 2,
+                        BranchTier::Branch => 4,
+                        BranchTier::Long => 8,
                     };
                 }
                 FragmentItem::RelaxJ { .. } => {
-                    pc += if tiers[i] == 0 { 2 } else { 4 };
+                    pc += match tiers[i] {
+                        BranchTier::Compact => 2,
+                        BranchTier::Branch | BranchTier::Long => 4,
+                    };
                 }
                 FragmentItem::LoadLabelAddr { .. } | FragmentItem::LoadPoolAddr { .. } => {
                     pc += 8;
@@ -370,21 +383,21 @@ pub fn layout_and_relax(
             FragmentItem::RelaxBeqz { rs1, target } => {
                 let t_off = label_offsets[target];
                 let delta = t_off as i64 - here as i64;
-                if tiers[i] > 0 {
+                if tiers[i] > BranchTier::Compact {
                     relaxed_branches += 1;
                 }
                 match tiers[i] {
-                    0 => {
+                    BranchTier::Compact => {
                         debug_assert!((-256..=254).contains(&delta) && (delta & 1) == 0);
                         out.extend_from_slice(&encode_c_beqz(*rs1, delta as i32).to_le_bytes());
                     }
-                    1 => {
+                    BranchTier::Branch => {
                         debug_assert!((-4096..=4094).contains(&delta) && (delta & 1) == 0);
                         out.extend_from_slice(
                             &encode_b(0x63, 0x0, *rs1, 0, delta as i32).to_le_bytes(),
                         );
                     }
-                    _ => {
+                    BranchTier::Long => {
                         // `bne rs1, x0, +8; jal x0, (delta - 4)`
                         let jal_delta = delta - 4;
                         debug_assert!((-1_048_576..=1_048_574).contains(&jal_delta));
@@ -396,28 +409,33 @@ pub fn layout_and_relax(
             FragmentItem::RelaxJ { target } => {
                 let t_off = label_offsets[target];
                 let delta = t_off as i64 - here as i64;
-                if tiers[i] > 0 {
+                if tiers[i] > BranchTier::Compact {
                     relaxed_branches += 1;
                 }
-                if tiers[i] == 0 {
-                    debug_assert!((-2048..=2046).contains(&delta) && (delta & 1) == 0);
-                    out.extend_from_slice(&encode_c_j(delta as i32).to_le_bytes());
-                } else {
-                    debug_assert!((-1_048_576..=1_048_574).contains(&delta) && (delta & 1) == 0);
-                    out.extend_from_slice(&encode_j(0x6f, 0, delta as i32).to_le_bytes());
+                match tiers[i] {
+                    BranchTier::Compact => {
+                        debug_assert!((-2048..=2046).contains(&delta) && (delta & 1) == 0);
+                        out.extend_from_slice(&encode_c_j(delta as i32).to_le_bytes());
+                    }
+                    BranchTier::Branch | BranchTier::Long => {
+                        debug_assert!(
+                            (-1_048_576..=1_048_574).contains(&delta) && (delta & 1) == 0
+                        );
+                        out.extend_from_slice(&encode_j(0x6f, 0, delta as i32).to_le_bytes());
+                    }
                 }
             }
             FragmentItem::LoadLabelAddr { rd, target } => {
                 let &t_off = label_offsets
                     .get(target)
                     .ok_or(LayoutError::UndefinedLabel(*target))?;
-                emit_auipc_addi(&mut out, *rd, t_off as i64 - here as i64);
+                emit_auipc_addi(&mut out, *rd, t_off as i64 - here as i64)?;
             }
             FragmentItem::LoadPoolAddr { rd, pool_key } => {
                 let &p_off = pool_offsets
                     .get(pool_key)
                     .ok_or(LayoutError::UndefinedPoolKey(*pool_key))?;
-                emit_auipc_addi(&mut out, *rd, p_off as i64 - here as i64);
+                emit_auipc_addi(&mut out, *rd, p_off as i64 - here as i64)?;
             }
         }
     }
@@ -454,13 +472,13 @@ pub fn layout_and_relax(
 }
 
 #[inline]
-fn needed_beqz_tier(rs1: u8, delta: i64, target: LabelId) -> Result<u8, LayoutError> {
+fn needed_beqz_tier(rs1: u8, delta: i64, target: LabelId) -> Result<BranchTier, LayoutError> {
     if (8..=15).contains(&rs1) && (-256..=254).contains(&delta) && (delta & 1) == 0 {
-        Ok(0)
+        Ok(BranchTier::Compact)
     } else if (-4096..=4094).contains(&delta) && (delta & 1) == 0 {
-        Ok(1)
+        Ok(BranchTier::Branch)
     } else if (-1_048_572..=1_048_574).contains(&delta) && (delta & 1) == 0 {
-        Ok(2)
+        Ok(BranchTier::Long)
     } else {
         Err(LayoutError::BranchOutOfRange {
             target,
@@ -470,11 +488,11 @@ fn needed_beqz_tier(rs1: u8, delta: i64, target: LabelId) -> Result<u8, LayoutEr
 }
 
 #[inline]
-fn needed_j_tier(delta: i64, target: LabelId) -> Result<u8, LayoutError> {
+fn needed_j_tier(delta: i64, target: LabelId) -> Result<BranchTier, LayoutError> {
     if (-2048..=2046).contains(&delta) && (delta & 1) == 0 {
-        Ok(0)
+        Ok(BranchTier::Compact)
     } else if (-1_048_576..=1_048_574).contains(&delta) && (delta & 1) == 0 {
-        Ok(1)
+        Ok(BranchTier::Branch)
     } else {
         Err(LayoutError::BranchOutOfRange {
             target,
@@ -555,11 +573,19 @@ fn encode_u(opcode: u32, rd: u8, imm20: u32) -> u32 {
 }
 
 #[inline]
-fn emit_auipc_addi(out: &mut Vec<u8>, rd: u8, delta: i64) {
-    let lo = (delta as i32) << 20 >> 20;
-    let hi = (delta as i32).wrapping_sub(lo) as u32;
+fn emit_auipc_addi(out: &mut Vec<u8>, rd: u8, delta: i64) -> Result<(), LayoutError> {
+    // Exact signed 32-bit PC-relative reach of `auipc` (hi20) + sign-extended `addi` (lo12) (`R6-S3-L4`):
+    // `[-2^31 - 2048, 2^31 - 2049]` = `[-0x8000_0800, 0x7fff_f7ff]`.
+    const MIN_AUIPC_ADDI_DELTA: i64 = -0x8000_0800;
+    const MAX_AUIPC_ADDI_DELTA: i64 = 0x7fff_f7ff;
+    if !(MIN_AUIPC_ADDI_DELTA..=MAX_AUIPC_ADDI_DELTA).contains(&delta) {
+        return Err(LayoutError::AddrOutOfRange { offset: delta });
+    }
+    let lo = ((delta as i32) << 20) >> 20;
+    let hi = (delta - lo as i64) as i32 as u32;
     out.extend_from_slice(&encode_u(0x17, rd, hi).to_le_bytes());
     out.extend_from_slice(&encode_i(0x13, rd, 0x0, rd, lo).to_le_bytes());
+    Ok(())
 }
 
 #[inline]
@@ -602,4 +628,29 @@ fn encode_c_j(imm: i32) -> u16 {
         | (b3_1 << 3)
         | (b5 << 2)
         | 0b01) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_s3_l4_auipc_addi_enforces_signed_32bit_reach() {
+        let mut out = Vec::new();
+        assert!(emit_auipc_addi(&mut out, 10, -0x8000_0800).is_ok());
+        assert!(emit_auipc_addi(&mut out, 10, 0x7fff_f7ff).is_ok());
+        assert_eq!(out.len(), 16);
+        assert_eq!(
+            emit_auipc_addi(&mut out, 10, -0x8000_0801),
+            Err(LayoutError::AddrOutOfRange {
+                offset: -0x8000_0801
+            })
+        );
+        assert_eq!(
+            emit_auipc_addi(&mut out, 10, 0x7fff_f800),
+            Err(LayoutError::AddrOutOfRange {
+                offset: 0x7fff_f800
+            })
+        );
+    }
 }

@@ -802,8 +802,8 @@ fn verify_match_opacity_with_locals(
     term: &Term,
     impl_deps: &BTreeSet<SlotPath>,
 ) -> Result<(), ObjError> {
-    const OPACITY_WHNF_FUEL: usize = 4096;
-    const MAX_OPACITY_SUBST_NODES: usize = 65_536;
+    const OPACITY_WHNF_FUEL: usize = glam_kernel::DEFAULT_WHNF_FUEL;
+    const MAX_OPACITY_SUBST_NODES: usize = glam_kernel::MAX_SUBST_NODES;
 
     fn unwrap_data_ty(
         env: &Env,

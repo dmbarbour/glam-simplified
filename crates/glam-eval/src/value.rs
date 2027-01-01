@@ -627,6 +627,7 @@ impl Value {
     /// `Pair`, `Data.fields`, `Array`, and `Lazy`, so deep or shared DAGs hash in
     /// `O(unique nodes)` and `O(1)` Rust stack (`R2-S3-07`, `R3-S3-03`, `R3-S3-05`).
     pub fn content_hash(&self) -> Digest {
+        const VAL_TAG_INT: u8 = 3;
         enum Frame<'a> {
             Val(&'a Value),
             FinishSub((u8, usize)),
@@ -655,7 +656,9 @@ impl Value {
                             h.write_u8(2).write_bool(*b);
                         }
                         Value::Int(k, v) => {
-                            h.write_u8(3).write_u8(k.tag()).write_u64(k.normalize(*v));
+                            h.write_u8(VAL_TAG_INT)
+                                .write_u8(k.tag())
+                                .write_u64(k.normalize(*v));
                         }
                         Value::Str(s) => {
                             h.write_u8(4);
@@ -725,7 +728,7 @@ impl Value {
                                 match buf.as_ref() {
                                     ArrayBuf::U8(v) => {
                                         for &x in v {
-                                            ah.write_u8(3)
+                                            ah.write_u8(VAL_TAG_INT)
                                                 .write_u8(IntKind::U8.tag())
                                                 .write_u64(x as u64);
                                         }
@@ -735,7 +738,7 @@ impl Value {
                                     }
                                     ArrayBuf::U32(v) => {
                                         for &x in v {
-                                            ah.write_u8(3)
+                                            ah.write_u8(VAL_TAG_INT)
                                                 .write_u8(IntKind::U32.tag())
                                                 .write_u64(x as u64);
                                         }
@@ -745,7 +748,7 @@ impl Value {
                                     }
                                     ArrayBuf::I32(v) => {
                                         for &x in v {
-                                            ah.write_u8(3)
+                                            ah.write_u8(VAL_TAG_INT)
                                                 .write_u8(IntKind::I32.tag())
                                                 .write_u64(IntKind::I32.normalize(x as i64 as u64));
                                         }
@@ -755,7 +758,7 @@ impl Value {
                                     }
                                     ArrayBuf::U64(v) => {
                                         for &x in v {
-                                            ah.write_u8(3)
+                                            ah.write_u8(VAL_TAG_INT)
                                                 .write_u8(IntKind::U64.tag())
                                                 .write_u64(x);
                                         }

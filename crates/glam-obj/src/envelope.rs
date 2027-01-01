@@ -311,12 +311,8 @@ fn write_usage(w: &mut WireWriter, u: Usage) {
 }
 
 fn read_usage(r: &mut WireReader<'_>) -> Result<Usage, ObjError> {
-    match r.read_u8().map_err(ObjError::WireDecode)? {
-        0 => Ok(Usage::Zero),
-        1 => Ok(Usage::One),
-        2 => Ok(Usage::Many),
-        b => Err(ObjError::WireDecode(HashError::InvalidWireTag("Usage", b))),
-    }
+    let b = r.read_u8().map_err(ObjError::WireDecode)?;
+    Usage::from_tag(b).ok_or(ObjError::WireDecode(HashError::InvalidWireTag("Usage", b)))
 }
 
 fn write_int_kind(w: &mut WireWriter, k: IntKind) {
@@ -338,160 +334,83 @@ fn read_arith_op(r: &mut WireReader<'_>) -> Result<ArithOp, ObjError> {
 }
 
 fn write_prim_op(w: &mut WireWriter, op: PrimOp) {
+    w.write_u8(op.tag() as u8);
     match op {
-        PrimOp::IntAddWrap(k) => {
-            w.write_u8(0);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntSubWrap(k) => {
-            w.write_u8(1);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntMulWrap(k) => {
-            w.write_u8(2);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntArithOk(k, aop) => {
-            w.write_u8(3);
-            write_int_kind(w, k);
-            w.write_u8(aop.tag());
-        }
-        PrimOp::IntExact(k, aop) => {
-            w.write_u8(4);
+        PrimOp::IntAddWrap(k)
+        | PrimOp::IntSubWrap(k)
+        | PrimOp::IntMulWrap(k)
+        | PrimOp::IntAnd(k)
+        | PrimOp::IntOr(k)
+        | PrimOp::IntXor(k)
+        | PrimOp::IntShl(k)
+        | PrimOp::IntShr(k)
+        | PrimOp::IntEq(k)
+        | PrimOp::IntNe(k)
+        | PrimOp::IntLt(k)
+        | PrimOp::IntLe(k)
+        | PrimOp::BytesPushLe(k)
+        | PrimOp::IntAddCarry(k)
+        | PrimOp::IntSubBorrow(k)
+        | PrimOp::IntMulWide(k) => write_int_kind(w, k),
+        PrimOp::IntArithOk(k, aop) | PrimOp::IntExact(k, aop) | PrimOp::IntOpt(k, aop) => {
             write_int_kind(w, k);
             w.write_u8(aop.tag());
-        }
-        PrimOp::IntAnd(k) => {
-            w.write_u8(5);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntOr(k) => {
-            w.write_u8(6);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntXor(k) => {
-            w.write_u8(7);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntShl(k) => {
-            w.write_u8(8);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntShr(k) => {
-            w.write_u8(9);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntEq(k) => {
-            w.write_u8(10);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntNe(k) => {
-            w.write_u8(11);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntLt(k) => {
-            w.write_u8(12);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntLe(k) => {
-            w.write_u8(13);
-            write_int_kind(w, k);
         }
         PrimOp::IntCast { from, to } => {
-            w.write_u8(14);
             write_int_kind(w, from);
             write_int_kind(w, to);
         }
-        PrimOp::BoolNot => {
-            w.write_u8(15);
-        }
-        PrimOp::BoolAnd => {
-            w.write_u8(16);
-        }
-        PrimOp::BoolOr => {
-            w.write_u8(17);
-        }
-        PrimOp::StrConcat => {
-            w.write_u8(18);
-        }
-        PrimOp::StrFromU64 => {
-            w.write_u8(19);
-        }
-        PrimOp::BytesLen => {
-            w.write_u8(20);
-        }
-        PrimOp::BytesConcat => {
-            w.write_u8(21);
-        }
-        PrimOp::BytesPushLe(k) => {
-            w.write_u8(22);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntOpt(k, aop) => {
-            w.write_u8(23);
-            write_int_kind(w, k);
-            w.write_u8(aop.tag());
-        }
-        PrimOp::IntAddCarry(k) => {
-            w.write_u8(24);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntSubBorrow(k) => {
-            w.write_u8(25);
-            write_int_kind(w, k);
-        }
-        PrimOp::IntMulWide(k) => {
-            w.write_u8(26);
-            write_int_kind(w, k);
-        }
-        PrimOp::BytesSlice => {
-            w.write_u8(27);
-        }
-        PrimOp::BytesGet => {
-            w.write_u8(28);
-        }
-        PrimOp::BytesEq => {
-            w.write_u8(29);
-        }
+        PrimOp::BoolNot
+        | PrimOp::BoolAnd
+        | PrimOp::BoolOr
+        | PrimOp::StrConcat
+        | PrimOp::StrFromU64
+        | PrimOp::BytesLen
+        | PrimOp::BytesConcat
+        | PrimOp::BytesSlice
+        | PrimOp::BytesGet
+        | PrimOp::BytesEq => {}
     }
 }
 
 fn read_prim_op(r: &mut WireReader<'_>) -> Result<PrimOp, ObjError> {
-    Ok(match r.read_u8().map_err(ObjError::WireDecode)? {
-        0 => PrimOp::IntAddWrap(read_int_kind(r)?),
-        1 => PrimOp::IntSubWrap(read_int_kind(r)?),
-        2 => PrimOp::IntMulWrap(read_int_kind(r)?),
-        3 => PrimOp::IntArithOk(read_int_kind(r)?, read_arith_op(r)?),
-        4 => PrimOp::IntExact(read_int_kind(r)?, read_arith_op(r)?),
-        5 => PrimOp::IntAnd(read_int_kind(r)?),
-        6 => PrimOp::IntOr(read_int_kind(r)?),
-        7 => PrimOp::IntXor(read_int_kind(r)?),
-        8 => PrimOp::IntShl(read_int_kind(r)?),
-        9 => PrimOp::IntShr(read_int_kind(r)?),
-        10 => PrimOp::IntEq(read_int_kind(r)?),
-        11 => PrimOp::IntNe(read_int_kind(r)?),
-        12 => PrimOp::IntLt(read_int_kind(r)?),
-        13 => PrimOp::IntLe(read_int_kind(r)?),
-        14 => PrimOp::IntCast {
+    use glam_kernel::PrimOpTag as T;
+    let b = r.read_u8().map_err(ObjError::WireDecode)?;
+    let tag = T::from_u8(b).ok_or(ObjError::WireDecode(HashError::InvalidWireTag("PrimOp", b)))?;
+    Ok(match tag {
+        T::IntAddWrap => PrimOp::IntAddWrap(read_int_kind(r)?),
+        T::IntSubWrap => PrimOp::IntSubWrap(read_int_kind(r)?),
+        T::IntMulWrap => PrimOp::IntMulWrap(read_int_kind(r)?),
+        T::IntArithOk => PrimOp::IntArithOk(read_int_kind(r)?, read_arith_op(r)?),
+        T::IntExact => PrimOp::IntExact(read_int_kind(r)?, read_arith_op(r)?),
+        T::IntAnd => PrimOp::IntAnd(read_int_kind(r)?),
+        T::IntOr => PrimOp::IntOr(read_int_kind(r)?),
+        T::IntXor => PrimOp::IntXor(read_int_kind(r)?),
+        T::IntShl => PrimOp::IntShl(read_int_kind(r)?),
+        T::IntShr => PrimOp::IntShr(read_int_kind(r)?),
+        T::IntEq => PrimOp::IntEq(read_int_kind(r)?),
+        T::IntNe => PrimOp::IntNe(read_int_kind(r)?),
+        T::IntLt => PrimOp::IntLt(read_int_kind(r)?),
+        T::IntLe => PrimOp::IntLe(read_int_kind(r)?),
+        T::IntCast => PrimOp::IntCast {
             from: read_int_kind(r)?,
             to: read_int_kind(r)?,
         },
-        15 => PrimOp::BoolNot,
-        16 => PrimOp::BoolAnd,
-        17 => PrimOp::BoolOr,
-        18 => PrimOp::StrConcat,
-        19 => PrimOp::StrFromU64,
-        20 => PrimOp::BytesLen,
-        21 => PrimOp::BytesConcat,
-        22 => PrimOp::BytesPushLe(read_int_kind(r)?),
-        23 => PrimOp::IntOpt(read_int_kind(r)?, read_arith_op(r)?),
-        24 => PrimOp::IntAddCarry(read_int_kind(r)?),
-        25 => PrimOp::IntSubBorrow(read_int_kind(r)?),
-        26 => PrimOp::IntMulWide(read_int_kind(r)?),
-        27 => PrimOp::BytesSlice,
-        28 => PrimOp::BytesGet,
-        29 => PrimOp::BytesEq,
-        b => return Err(ObjError::WireDecode(HashError::InvalidWireTag("PrimOp", b))),
+        T::BoolNot => PrimOp::BoolNot,
+        T::BoolAnd => PrimOp::BoolAnd,
+        T::BoolOr => PrimOp::BoolOr,
+        T::StrConcat => PrimOp::StrConcat,
+        T::StrFromU64 => PrimOp::StrFromU64,
+        T::BytesLen => PrimOp::BytesLen,
+        T::BytesConcat => PrimOp::BytesConcat,
+        T::BytesPushLe => PrimOp::BytesPushLe(read_int_kind(r)?),
+        T::IntOpt => PrimOp::IntOpt(read_int_kind(r)?, read_arith_op(r)?),
+        T::IntAddCarry => PrimOp::IntAddCarry(read_int_kind(r)?),
+        T::IntSubBorrow => PrimOp::IntSubBorrow(read_int_kind(r)?),
+        T::IntMulWide => PrimOp::IntMulWide(read_int_kind(r)?),
+        T::BytesSlice => PrimOp::BytesSlice,
+        T::BytesGet => PrimOp::BytesGet,
+        T::BytesEq => PrimOp::BytesEq,
     })
 }
 
@@ -871,20 +790,52 @@ pub fn write_term(w: &mut WireWriter, root: &ObjTerm) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UnaryOp {
+    LazyTy,
+    LazyVal,
+    Force,
+    IsFlat,
+    FlatProof,
+    BorrowTy,
+}
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    Pi,
+    Lam,
+    App,
+    Sigma,
+    LetPair,
+    Refl,
+    ArrayTy,
+    TryAlt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TernaryOp {
+    Let,
+    Pair,
+    If,
+    Eq,
+    Rec,
+    Borrow,
+}
+
 enum TermFrame {
-    Unary(u8),
+    Unary(UnaryOp),
     UsingBinder {
         is_lam: bool,
         trait_ref: SchemaRef,
     },
     Proj,
     Binary {
-        tag: u8,
+        op: BinaryOp,
         usage: Usage,
         first: Option<ObjTerm>,
     },
     Ternary {
-        tag: u8,
+        op: TernaryOp,
         usage: Usage,
         args: Vec<ObjTerm>,
     },
@@ -1109,16 +1060,28 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
             }
             4 | 5 | 8 => {
                 let usage = read_usage(r)?;
+                let op = match tag {
+                    4 => BinaryOp::Pi,
+                    5 => BinaryOp::Lam,
+                    _ => BinaryOp::Sigma,
+                };
                 frames.push(TermFrame::Binary {
-                    tag,
+                    op,
                     usage,
                     first: None,
                 });
                 continue 'decode;
             }
             6 | 10 | 19 | 28 | 40 => {
+                let op = match tag {
+                    6 => BinaryOp::App,
+                    10 => BinaryOp::LetPair,
+                    19 => BinaryOp::Refl,
+                    28 => BinaryOp::ArrayTy,
+                    _ => BinaryOp::TryAlt,
+                };
                 frames.push(TermFrame::Binary {
-                    tag,
+                    op,
                     usage: Usage::Many,
                     first: None,
                 });
@@ -1126,8 +1089,13 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
             }
             7 | 9 | 37 => {
                 let usage = read_usage(r)?;
+                let op = match tag {
+                    7 => TernaryOp::Let,
+                    9 => TernaryOp::Pair,
+                    _ => TernaryOp::Rec,
+                };
                 frames.push(TermFrame::Ternary {
-                    tag,
+                    op,
                     usage,
                     args: Vec::with_capacity(3),
                 });
@@ -1138,8 +1106,13 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
             13 => ObjTerm::BoolTy,
             14 => ObjTerm::BoolVal(r.read_bool().map_err(ObjError::WireDecode)?),
             15 | 18 | 39 => {
+                let op = match tag {
+                    15 => TernaryOp::If,
+                    18 => TernaryOp::Eq,
+                    _ => TernaryOp::Borrow,
+                };
                 frames.push(TermFrame::Ternary {
-                    tag,
+                    op,
                     usage: Usage::Many,
                     args: Vec::with_capacity(3),
                 });
@@ -1206,7 +1179,15 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                 continue 'decode;
             }
             29 | 30 | 31 | 32 | 33 | 38 => {
-                frames.push(TermFrame::Unary(tag));
+                let op = match tag {
+                    29 => UnaryOp::LazyTy,
+                    30 => UnaryOp::LazyVal,
+                    31 => UnaryOp::Force,
+                    32 => UnaryOp::IsFlat,
+                    33 => UnaryOp::FlatProof,
+                    _ => UnaryOp::BorrowTy,
+                };
+                frames.push(TermFrame::Unary(op));
                 continue 'decode;
             }
             34 => {
@@ -1281,13 +1262,12 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
         // Deliver `completed` upward through finished parent frames.
         while let Some(frame) = frames.pop() {
             completed = match frame {
-                TermFrame::Unary(29) => ObjTerm::LazyTy(Box::new(completed)),
-                TermFrame::Unary(30) => ObjTerm::LazyVal(Box::new(completed)),
-                TermFrame::Unary(31) => ObjTerm::Force(Box::new(completed)),
-                TermFrame::Unary(32) => ObjTerm::IsFlat(Box::new(completed)),
-                TermFrame::Unary(33) => ObjTerm::FlatProof(Box::new(completed)),
-                TermFrame::Unary(38) => ObjTerm::BorrowTy(Box::new(completed)),
-                TermFrame::Unary(_) => unreachable!(),
+                TermFrame::Unary(UnaryOp::LazyTy) => ObjTerm::LazyTy(Box::new(completed)),
+                TermFrame::Unary(UnaryOp::LazyVal) => ObjTerm::LazyVal(Box::new(completed)),
+                TermFrame::Unary(UnaryOp::Force) => ObjTerm::Force(Box::new(completed)),
+                TermFrame::Unary(UnaryOp::IsFlat) => ObjTerm::IsFlat(Box::new(completed)),
+                TermFrame::Unary(UnaryOp::FlatProof) => ObjTerm::FlatProof(Box::new(completed)),
+                TermFrame::Unary(UnaryOp::BorrowTy) => ObjTerm::BorrowTy(Box::new(completed)),
                 TermFrame::UsingBinder { is_lam, trait_ref } => {
                     if is_lam {
                         ObjTerm::UsingLam {
@@ -1310,114 +1290,112 @@ pub fn read_term(r: &mut WireReader<'_>) -> Result<ObjTerm, ObjError> {
                     }
                 }
                 TermFrame::Binary {
-                    tag,
+                    op,
                     usage,
                     first: None,
                 } => {
                     frames.push(TermFrame::Binary {
-                        tag,
+                        op,
                         usage,
                         first: Some(completed),
                     });
                     continue 'decode;
                 }
                 TermFrame::Binary {
-                    tag,
+                    op,
                     usage,
                     first: Some(a),
-                } => match tag {
-                    4 => ObjTerm::Pi {
+                } => match op {
+                    BinaryOp::Pi => ObjTerm::Pi {
                         mult: usage,
                         param_ty: Box::new(a),
                         body_ty: Box::new(completed),
                     },
-                    5 => ObjTerm::Lam {
+                    BinaryOp::Lam => ObjTerm::Lam {
                         mult: usage,
                         param_ty: Box::new(a),
                         body: Box::new(completed),
                     },
-                    6 => ObjTerm::App {
+                    BinaryOp::App => ObjTerm::App {
                         fun: Box::new(a),
                         arg: Box::new(completed),
                     },
-                    8 => ObjTerm::Sigma {
+                    BinaryOp::Sigma => ObjTerm::Sigma {
                         fst_mult: usage,
                         fst_ty: Box::new(a),
                         snd_ty: Box::new(completed),
                     },
-                    10 => ObjTerm::LetPair {
+                    BinaryOp::LetPair => ObjTerm::LetPair {
                         pair: Box::new(a),
                         body: Box::new(completed),
                     },
-                    19 => ObjTerm::Refl {
+                    BinaryOp::Refl => ObjTerm::Refl {
                         ty: Box::new(a),
                         val: Box::new(completed),
                     },
-                    28 => ObjTerm::ArrayTy {
+                    BinaryOp::ArrayTy => ObjTerm::ArrayTy {
                         len: Box::new(a),
                         elem_ty: Box::new(completed),
                     },
-                    40 => ObjTerm::TryAlt {
+                    BinaryOp::TryAlt => ObjTerm::TryAlt {
                         primary: Box::new(a),
                         fallback: Box::new(completed),
                     },
-                    _ => unreachable!(),
                 },
                 TermFrame::Ternary {
-                    tag,
+                    op,
                     usage,
                     mut args,
                 } => {
-                    if tag == 7 && args.len() == 2 {
+                    if op == TernaryOp::Let && args.len() == 2 {
                         let_tail_depth -= 1;
                     }
                     args.push(completed);
                     if args.len() < 3 {
-                        if tag == 7 && args.len() == 2 {
+                        if op == TernaryOp::Let && args.len() == 2 {
                             let_tail_depth += 1;
                         }
-                        frames.push(TermFrame::Ternary { tag, usage, args });
+                        frames.push(TermFrame::Ternary { op, usage, args });
                         continue 'decode;
                     }
                     let mut it = args.into_iter();
                     let a = it.next().unwrap();
                     let b = it.next().unwrap();
                     let c = it.next().unwrap();
-                    match tag {
-                        7 => ObjTerm::Let {
+                    match op {
+                        TernaryOp::Let => ObjTerm::Let {
                             mult: usage,
                             ty: Box::new(a),
                             val: Box::new(b),
                             body: Box::new(c),
                         },
-                        9 => ObjTerm::Pair {
+                        TernaryOp::Pair => ObjTerm::Pair {
                             fst_mult: usage,
                             fst: Box::new(a),
                             snd: Box::new(b),
                             sigma_ty: Box::new(c),
                         },
-                        15 => ObjTerm::If {
+                        TernaryOp::If => ObjTerm::If {
                             cond: Box::new(a),
                             then_br: Box::new(b),
                             else_br: Box::new(c),
                         },
-                        18 => ObjTerm::Eq {
+                        TernaryOp::Eq => ObjTerm::Eq {
                             ty: Box::new(a),
                             lhs: Box::new(b),
                             rhs: Box::new(c),
                         },
-                        37 => ObjTerm::Rec {
+                        TernaryOp::Rec => ObjTerm::Rec {
                             mult: usage,
                             arg_ty: Box::new(a),
                             ret_ty: Box::new(b),
                             body: Box::new(c),
                         },
-                        39 => ObjTerm::Borrow {
+                        TernaryOp::Borrow => ObjTerm::Borrow {
                             target: Box::new(a),
                             obs: Box::new(b),
                             cont: Box::new(c),
                         },
-                        _ => unreachable!(),
                     }
                 }
                 TermFrame::PrimOp {
@@ -2251,38 +2229,50 @@ pub fn unpack_spec_envelope(env: &CasEnvelope) -> Result<SpecNode, ObjError> {
     Ok(spec)
 }
 
-fn collect_delta_refs_in_order(delta: &SpecDelta, refs: &mut RefTable) {
-    for p in &delta.add_parents {
-        if let ParentEdge::Static { spec, .. } = p {
+fn collect_parent_edge_refs(p: &ParentEdge, refs: &mut RefTable) {
+    match p {
+        ParentEdge::Static { spec, .. } => {
             refs.intern(spec.as_content_hash().clone());
         }
+        ParentEdge::LateBound { .. } => {}
+    }
+}
+
+fn collect_clause_refs(c: &SlotClause, refs: &mut RefTable) {
+    match &c.kind {
+        ClauseKind::Extend(sub) => collect_delta_refs_in_order(sub, refs),
+        ClauseKind::Abstract { .. }
+        | ClauseKind::Introduce { .. }
+        | ClauseKind::Override { .. }
+        | ClauseKind::Replace { .. }
+        | ClauseKind::Default { .. }
+        | ClauseKind::Remove
+        | ClauseKind::RemoveTree => {}
+    }
+}
+
+fn collect_delta_refs_in_order(delta: &SpecDelta, refs: &mut RefTable) {
+    for p in &delta.add_parents {
+        collect_parent_edge_refs(p, refs);
     }
     for rp in &delta.remove_parents {
         refs.intern(rp.as_content_hash().clone());
     }
     if let Some(ps) = &delta.replace_parents {
         for p in ps {
-            if let ParentEdge::Static { spec, .. } = p {
-                refs.intern(spec.as_content_hash().clone());
-            }
+            collect_parent_edge_refs(p, refs);
         }
     }
     for c in &delta.clauses {
-        if let ClauseKind::Extend(sub) = &c.kind {
-            collect_delta_refs_in_order(sub, refs);
-        }
+        collect_clause_refs(c, refs);
     }
 }
 
 fn collect_spec_refs_in_order(spec: &SpecNode, refs: &mut RefTable) {
     for p in &spec.parents {
-        if let ParentEdge::Static { spec, .. } = p {
-            refs.intern(spec.as_content_hash().clone());
-        }
+        collect_parent_edge_refs(p, refs);
     }
     for c in &spec.clauses {
-        if let ClauseKind::Extend(sub) = &c.kind {
-            collect_delta_refs_in_order(sub, refs);
-        }
+        collect_clause_refs(c, refs);
     }
 }

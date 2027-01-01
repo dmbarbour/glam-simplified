@@ -19,11 +19,11 @@ use crate::resolve::{
 };
 use crate::spec::ReadDep;
 
-const WHNF_FUEL: usize = 4_096;
+const WHNF_FUEL: usize = glam_kernel::DEFAULT_WHNF_FUEL;
 const MAX_AUTO_IMPLICITS: usize = 128;
 const MAX_UNIFY_DEPTH: usize = 64;
 const MAX_UNIFY_STEPS: usize = 4_096;
-const MAX_SYNTH_SUBST_NODES: usize = 65_536;
+const MAX_SYNTH_SUBST_NODES: usize = glam_kernel::MAX_SUBST_NODES;
 
 /// Encode a canonical record's ordered `(field_name, sort)` schema into a bijective synthetic
 /// inductive name `"{f0:s0,f1:s1,...}"` disjoint from every valid user `SlotPath::env_symbol()`.
@@ -85,10 +85,7 @@ pub fn parse_canonical_record_data_name(name: &str) -> Option<Vec<(String, Sort)
 
 /// Build the kernel `IndGroupItem` (`params`, single `Mk` constructor, joined `ResourceMode`)
 /// for a canonical synthetic record inductive `"{f0:s0,...}"`.
-pub(crate) fn canonical_record_inductive_spec(
-    name: &str,
-    fields: &[(String, Sort)],
-) -> IndGroupItem {
+pub fn canonical_record_inductive_spec(name: &str, fields: &[(String, Sort)]) -> IndGroupItem {
     let k = fields.len();
     let mut params = Vec::with_capacity(k);
     let mut ctor_fields = Vec::with_capacity(k);
@@ -1106,7 +1103,7 @@ pub(crate) fn synthesize_object_implicits(
                         .any(|d| matches!(d, ReadDep::PriorImpl { path: dp, .. } if dp == &path)))
                 .then(|| elaborate_partial_layers(&path, pt, dt, idx))
                 .flatten();
-                let ideps: BTreeSet<SlotPath> = l
+                let mut ideps: BTreeSet<SlotPath> = l
                     .deps
                     .iter()
                     .filter_map(|d| match d {
@@ -1114,6 +1111,16 @@ pub(crate) fn synthesize_object_implicits(
                         _ => None,
                     })
                     .collect();
+                // `R5-S2-L3b`: when unfolding transparent `PriorImpl`, also expose lower layers' `ReadDep::Impl`.
+                if pb.is_some() {
+                    for lower in &pt.layers[..idx] {
+                        for d in &lower.deps {
+                            if let ReadDep::Impl { path: dp, .. } = d {
+                                ideps.insert(dp.clone());
+                            }
+                        }
+                    }
+                }
                 (
                     l.uses_prior,
                     pc,
@@ -1299,41 +1306,14 @@ fn needs_synthesis(term: &ObjTerm, data: &BTreeMap<SlotPath, RawDataInfo>) -> bo
 }
 
 pub(crate) fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer]) -> Term {
-    fn repl(term: &Term, target: &GlobalKey, depth: usize) -> Term {
-        if matches!(term, Term::Let { .. }) {
-            let mut frames = Vec::new();
-            let mut cur = term;
-            let mut d = depth;
-            while let Term::Let {
-                mult,
-                ty,
-                val,
-                body,
-            } = cur
-            {
-                frames.push((*mult, repl(ty, target, d), repl(val, target, d)));
-                d += 1;
-                cur = body;
-            }
-            let mut acc = repl(cur, target, d);
-            for (mult, ty, val) in frames.into_iter().rev() {
-                acc = Term::let_in(mult, ty, val, acc);
-            }
-            return acc;
-        }
-        match term {
-            Term::Var(i) => Term::Var(if *i >= depth { *i + 1 } else { *i }),
-            Term::Global(k) if k == target => Term::Var(depth),
-            _ => term.map_children(&mut |b, c| repl(c, target, depth + b)),
-        }
-    }
     let prior_key = GlobalKey::Prior(path.env_symbol());
     if layers.len() == 1 {
         return layers[0].term.clone();
     }
-    let mut acc = repl(&layers[layers.len() - 1].term, &prior_key, 0);
+    let mut acc =
+        crate::resolve::replace_global_with_var(&layers[layers.len() - 1].term, &prior_key, 0);
     for k in (1..layers.len() - 1).rev() {
-        let body = repl(&layers[k].term, &prior_key, 0);
+        let body = crate::resolve::replace_global_with_var(&layers[k].term, &prior_key, 0);
         acc = Term::let_in(Usage::Many, layers[k].contract.clone(), body, acc);
     }
     Term::let_in(
@@ -1348,7 +1328,7 @@ pub(crate) fn elaborate_pending_layers(path: &SlotPath, layers: &[PendingLayer])
 /// atomic group-registration rollback when an indexed `DataDecl` references another `DataDecl`'s
 /// constructor OR when a `DataDecl` references a nominal struct's `.Mk` (`R10-S2-10`, `R12-S2-08`).
 /// One inductive schema item `(name, params, ctors, mode)` registered into a kernel `Env`.
-pub(crate) type IndGroupItem = (
+pub type IndGroupItem = (
     String,
     Vec<(Usage, Term)>,
     Vec<CtorDecl>,
@@ -1359,7 +1339,7 @@ pub(crate) type IndGroupItem = (
 /// topological order (dependencies FIRST!) via iterative Tarjan's algorithm (`O(V + E)`,
 /// `O(1)` Rust call stack). Follows transparent type aliases already in `env` so an indexed
 /// inductive referencing `Tag.A` (directly or via an alias) always registers AFTER `Tag` (`R12-S2-08`).
-pub(crate) fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> Vec<Vec<usize>> {
+pub fn partition_inductives_by_scc(items: &[IndGroupItem], env: &Env) -> Vec<Vec<usize>> {
     let n = items.len();
     if n == 0 {
         return Vec::new();
@@ -1665,8 +1645,13 @@ where
     env
 }
 
-/// Minimal runtime builtin signatures (`GlobalKey::Builtin`, structurally disjoint from user slots)
-/// matching `glam_eval::std_eval_env()` so `(:auto :array_get $arr $i)` / `(:auto :array_tabulate $n $f)` work seamlessly!
+/// Canonical QTT kernel environment declaring all Phase 1–4.5 runtime builtins
+/// (`GlobalKey::Builtin`, structurally disjoint from user slots). Single source of truth
+/// shared by `glam-obj::infer` and `glam-eval::std_eval_env()` (`H2-2.1`).
+pub fn builtin_runtime_env() -> Env {
+    builtin_synth_env()
+}
+
 pub(crate) fn builtin_synth_env() -> Env {
     let mut env = Env::new();
     let u64_ty = Term::u64_ty();
@@ -1903,7 +1888,7 @@ pub(crate) fn builtin_synth_env() -> Env {
         BuiltinId::ForRange,
         Term::pi(
             Usage::Zero,
-            ty0,
+            ty0.clone(),
             Term::arrow(
                 Usage::Many,
                 u64_ty.clone(),
@@ -1948,22 +1933,22 @@ pub(crate) fn builtin_synth_env() -> Env {
             ),
         ),
     );
-    // `:iterate_until : (0 S : Val(0, LIN_UNIQ)) -> U64 -> (1 init : S) -> ((1 s : S) -> (Bool ⊗ S)) -> S`
+    // `:iterate_until : (0 S : Type 0) -> U64 -> S -> (S -> (Bool ⊗ S)) -> S`
     env.insert_opaque(
         BuiltinId::IterateUntil,
         Term::pi(
             Usage::Zero,
-            any_val0.clone(),
+            ty0.clone(),
             Term::arrow(
                 Usage::Many,
                 u64_ty,
                 Term::arrow(
-                    Usage::One,
+                    Usage::Many,
                     Term::Var(0),
                     Term::arrow(
                         Usage::Many,
                         Term::arrow(
-                            Usage::One,
+                            Usage::Many,
                             Term::Var(0),
                             Term::sigma(Usage::Many, Term::BoolTy, Term::Var(1)),
                         ),
@@ -1973,27 +1958,28 @@ pub(crate) fn builtin_synth_env() -> Env {
             ),
         ),
     );
-    // `:par_pair : (0 A : Val(0, LIN_UNIQ)) -> (0 B : Val(0, LIN_UNIQ)) -> (1 a : A) -> (1 b : B) -> (A ⊗ B)`
+    // `:par_pair : (0 A : Type 0) -> (0 B : Type 0) -> A -> B -> (A ⊗ B)`
     env.insert_opaque(
         BuiltinId::ParPair,
         Term::pi(
             Usage::Zero,
-            any_val0.clone(),
+            ty0.clone(),
             Term::pi(
                 Usage::Zero,
-                any_val0,
+                ty0,
                 Term::arrow(
-                    Usage::One,
+                    Usage::Many,
                     Term::Var(1),
                     Term::arrow(
-                        Usage::One,
+                        Usage::Many,
                         Term::Var(0),
-                        Term::sigma(Usage::One, Term::Var(1), Term::Var(1)),
+                        Term::sigma(Usage::Many, Term::Var(1), Term::Var(1)),
                     ),
                 ),
             ),
         ),
     );
+    let _ = any_val0;
     env
 }
 
@@ -3827,11 +3813,7 @@ fn try_subst_top(body: &Term, arg: &Term, budget: &mut usize) -> Result<Term, St
     Ok(body.subst_top(arg))
 }
 
-pub(crate) fn try_subst_params(
-    ty: &Term,
-    args: &[Term],
-    budget: &mut usize,
-) -> Result<Term, String> {
+pub fn try_subst_params(ty: &Term, args: &[Term], budget: &mut usize) -> Result<Term, String> {
     if args.is_empty() {
         charge_term_nodes_bounded(ty, budget)?;
         return Ok(ty.clone());
