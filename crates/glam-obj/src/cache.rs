@@ -634,6 +634,10 @@ fn check_resolved(
                                 ResolvedSlot::Abstract { contract: ct, .. }
                                 | ResolvedSlot::Term { contract: ct, .. } => {
                                     if !visited_impls.contains(dp) {
+                                        crate::abelian::insert_used_proof_builtins(
+                                            &mut local_env,
+                                            ct,
+                                        );
                                         local_env.insert_opaque(
                                             GlobalKey::slot(dp.env_symbol()),
                                             ct.clone(),
@@ -761,6 +765,7 @@ fn insert_impl_dep_transitive(
                                 ) = obj.slots.get(sub_dp)
                                 && !visited.contains(sub_dp)
                             {
+                                crate::abelian::insert_used_proof_builtins(local_env, sct);
                                 local_env.insert_opaque(
                                     GlobalKey::slot(sub_dp.env_symbol()),
                                     sct.clone(),
@@ -769,6 +774,7 @@ fn insert_impl_dep_transitive(
                         }
                     }
                     ResolvedSlot::Abstract { contract: ct, .. } => {
+                        crate::abelian::insert_used_proof_builtins(local_env, ct);
                         local_env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
                     }
                     ResolvedSlot::DataDecl { .. } | ResolvedSlot::StructDecl { .. } => {}

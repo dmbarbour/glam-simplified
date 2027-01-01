@@ -516,6 +516,7 @@ pub(crate) fn synthesize_object_implicits(
         &data_params_ready,
         &acyclic_aliases,
         &elaborate_partial_layers,
+        None,
     );
     let slot_names: BTreeSet<SlotPath> = lowered_obj_terms
         .keys()
@@ -552,6 +553,7 @@ pub(crate) fn synthesize_object_implicits(
                             if type_aliases.contains(&dp) && !acyclic_aliases.contains(&dp) {
                                 if let Some(ct) = &dt.contract {
                                     register_used_synthetic_records(env, ct);
+                                    crate::abelian::insert_used_proof_builtins(env, ct);
                                     env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
                                 }
                                 continue;
@@ -568,6 +570,7 @@ pub(crate) fn synthesize_object_implicits(
                             }
                         } else if let Some(Some(ct)) = done_abstracts.get(&dp) {
                             register_used_synthetic_records(env, ct);
+                            crate::abelian::insert_used_proof_builtins(env, ct);
                             env.insert_opaque(GlobalKey::slot(dp.env_symbol()), ct.clone());
                         }
                     }
@@ -576,10 +579,12 @@ pub(crate) fn synthesize_object_implicits(
                             let dt = &done_terms[&dp];
                             if let Some(ct) = &dt.contract {
                                 register_used_synthetic_records(env, ct);
+                                crate::abelian::insert_used_proof_builtins(env, ct);
                                 if let Some(body) =
                                     elaborate_partial_layers(&dp, pt, dt, pt.layers.len())
                                 {
                                     register_used_synthetic_records(env, &body);
+                                    crate::abelian::insert_used_proof_builtins(env, &body);
                                     env.insert_transparent(
                                         GlobalKey::slot(dp.env_symbol()),
                                         ct.clone(),
@@ -632,6 +637,7 @@ pub(crate) fn synthesize_object_implicits(
             slot: dp,
             next_meta: 0,
             subst_budget: MAX_SYNTH_SUBST_NODES,
+            strict_record_sort: false,
         };
         for (u, pty) in &info.params {
             let sp = synth.synth_term(&mut locals, pty, None)?;
@@ -641,6 +647,7 @@ pub(crate) fn synthesize_object_implicits(
         if !info.impl_deps.is_empty() {
             for (_, sp) in &k_params {
                 register_used_synthetic_records(&mut base_env, sp);
+                crate::abelian::insert_used_proof_builtins(&mut base_env, sp);
             }
         }
         data_params_ready.insert(dp.clone(), k_params);
@@ -658,15 +665,52 @@ pub(crate) fn synthesize_object_implicits(
             &data_params_ready,
             &acyclic_aliases,
             &elaborate_partial_layers,
+            None,
         );
     }
 
     // Stage 1: Best-effort early synthesis of pending acyclic `:alias` bodies (e.g.
     // `(:alias LinRec = (:Record (t Tok)))`) so `:data`/`:struct` fields referencing an alias
     // whose body is a `(:Record ...)` unfold accurately during schema synthesis!
+    // Pre-checks that referenced non-schema slots are ready, binds `@prior`, enforces
+    // `strict_record_sort`, and records synthesized `extra_globals` into `layer.deps` (`R19-S2-03`).
     let has_pending_schemas =
         done_data.len() < lowered_obj_data.len() || done_structs.len() < lowered_obj_structs.len();
     let mut early_alias_paths: Vec<SlotPath> = Vec::new();
+    let alias_non_schema_deps_ready = |path: &SlotPath,
+                                       pt: &PendingObjTermSlot,
+                                       done_terms: &BTreeMap<SlotPath, PartialTermSlot>,
+                                       done_abstracts: &BTreeMap<SlotPath, Option<Term>>|
+     -> bool {
+        let mut refs = BTreeSet::new();
+        for l in &pt.layers {
+            collect_obj_final_slots(&l.term, &mut refs);
+            for d in &l.deps {
+                if let ReadDep::Impl { path: dp, .. } = d {
+                    refs.insert(dp.clone());
+                }
+            }
+        }
+        for dp in refs {
+            if &dp == path {
+                continue;
+            }
+            if lowered_obj_abstracts.contains_key(&dp) && done_abstracts[&dp].is_none() {
+                return false;
+            }
+            if done_terms.contains_key(&dp) {
+                if done_terms[&dp].contract.is_none() {
+                    return false;
+                }
+                if acyclic_aliases.contains(&dp)
+                    && done_terms[&dp].layer_terms.iter().any(Option::is_none)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
     if has_pending_schemas {
         for path in &ordered_paths {
             if !acyclic_aliases.contains(path) {
@@ -678,6 +722,7 @@ pub(crate) fn synthesize_object_implicits(
                     done_terms[path].layer_terms[i].is_some()
                         && done_terms[path].layer_contracts[i].is_some()
                 })
+                || !alias_non_schema_deps_ready(path, pt, &done_terms, &done_abstracts)
             {
                 continue;
             }
@@ -685,6 +730,7 @@ pub(crate) fn synthesize_object_implicits(
             let mut ok = true;
             let mut trial_terms: Vec<Option<Term>> = done_terms[path].layer_terms.clone();
             let trial_cts: Vec<Option<Term>> = done_terms[path].layer_contracts.clone();
+            let mut extra_layer_deps: Vec<(usize, BTreeSet<String>)> = Vec::new();
             for idx in 0..layer_count {
                 if trial_cts[idx].is_none() {
                     ok = false;
@@ -704,7 +750,7 @@ pub(crate) fn synthesize_object_implicits(
                     .collect();
                 let resolved_ct = trial_cts[idx].as_ref().unwrap();
                 let mut cloned_env;
-                let env_ref: &mut Env = if ideps.is_empty() {
+                let env_ref: &mut Env = if ideps.is_empty() && !(l.uses_prior && idx > 0) {
                     crate::abelian::insert_used_obj_proof_builtins(&mut base_env, &l.term);
                     crate::abelian::insert_used_proof_builtins(&mut base_env, resolved_ct);
                     &mut base_env
@@ -717,6 +763,45 @@ pub(crate) fn synthesize_object_implicits(
                         &done_terms,
                         &done_abstracts,
                     );
+                    if l.uses_prior && idx > 0 {
+                        let Some(prev_ct) = trial_cts[idx - 1].as_ref() else {
+                            ok = false;
+                            break;
+                        };
+                        crate::abelian::insert_used_proof_builtins(&mut cloned_env, prev_ct);
+                        let prev_layers_ready = trial_terms[..idx].iter().all(Option::is_some);
+                        if prev_layers_ready {
+                            let tmp_dt = PartialTermSlot {
+                                contract: done_terms[path].contract.clone(),
+                                layer_contracts: trial_cts.clone(),
+                                layer_terms: trial_terms.clone(),
+                            };
+                            if let Some(pb) = elaborate_partial_layers(
+                                path,
+                                &lowered_obj_terms[path],
+                                &tmp_dt,
+                                idx,
+                            ) {
+                                register_used_synthetic_records(&mut cloned_env, &pb);
+                                crate::abelian::insert_used_proof_builtins(&mut cloned_env, &pb);
+                                cloned_env.insert_transparent(
+                                    GlobalKey::Prior(path.env_symbol()),
+                                    prev_ct.clone(),
+                                    pb,
+                                );
+                            } else {
+                                cloned_env.insert_opaque(
+                                    GlobalKey::Prior(path.env_symbol()),
+                                    prev_ct.clone(),
+                                );
+                            }
+                        } else {
+                            cloned_env.insert_opaque(
+                                GlobalKey::Prior(path.env_symbol()),
+                                prev_ct.clone(),
+                            );
+                        }
+                    }
                     crate::abelian::insert_used_obj_proof_builtins(&mut cloned_env, &l.term);
                     crate::abelian::insert_used_proof_builtins(&mut cloned_env, resolved_ct);
                     &mut cloned_env
@@ -730,9 +815,13 @@ pub(crate) fn synthesize_object_implicits(
                     slot: path,
                     next_meta: 0,
                     subst_budget: MAX_SYNTH_SUBST_NODES,
+                    strict_record_sort: true,
                 };
                 match synth.synth_term(&mut locals, &l.term, Some(resolved_ct)) {
                     Ok(rt) => {
+                        let mut eg = BTreeSet::new();
+                        collect_term_globals(&rt, &mut eg);
+                        extra_layer_deps.push((idx, eg));
                         trial_terms[idx] = Some(rt);
                     }
                     Err(_) => {
@@ -742,6 +831,24 @@ pub(crate) fn synthesize_object_implicits(
                 }
             }
             if ok {
+                for (idx, eg) in extra_layer_deps {
+                    let layer = &mut lowered_obj_terms.get_mut(path).unwrap().layers[idx];
+                    for g in eg {
+                        let sp = SlotPath::from_dotted(&g);
+                        if slot_names.contains(&sp) {
+                            let dep = if type_aliases.contains(&sp) {
+                                ReadDep::Impl { depth: 0, path: sp }
+                            } else {
+                                ReadDep::Interface { depth: 0, path: sp }
+                            };
+                            if !layer.deps.contains(&dep) {
+                                layer.deps.push(dep);
+                            }
+                        }
+                    }
+                    layer.deps.sort();
+                    layer.deps.dedup();
+                }
                 let dt = done_terms.get_mut(path).unwrap();
                 dt.layer_terms = trial_terms;
                 if let Some(ct) = dt.contract.clone()
@@ -750,6 +857,8 @@ pub(crate) fn synthesize_object_implicits(
                 {
                     register_used_synthetic_records(&mut base_env, &ct);
                     register_used_synthetic_records(&mut base_env, &body);
+                    crate::abelian::insert_used_proof_builtins(&mut base_env, &ct);
+                    crate::abelian::insert_used_proof_builtins(&mut base_env, &body);
                     base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
                     early_alias_paths.push(path.clone());
                 }
@@ -762,24 +871,6 @@ pub(crate) fn synthesize_object_implicits(
     // borrowing when `impl_deps` is empty (`R15-S2-07`, `R16-HC-05`: reduces `O(N^3)` -> `O(N)`
     // on deep schema chains!).
     if has_pending_schemas {
-        // Pre-insert all proof builtins referenced by any schema into `base_env` once so
-        // schemas with empty `impl_deps` never need to clone `base_env`.
-        for info in lowered_obj_data.values() {
-            for (_, pty) in &info.params {
-                crate::abelian::insert_used_obj_proof_builtins(&mut base_env, pty);
-            }
-            for (_, cfields) in &info.ctors {
-                for (_, fty) in cfields {
-                    crate::abelian::insert_used_obj_proof_builtins(&mut base_env, fty);
-                }
-            }
-        }
-        for info in lowered_obj_structs.values() {
-            for (_, fty) in &info.fields {
-                crate::abelian::insert_used_obj_proof_builtins(&mut base_env, fty);
-            }
-        }
-
         // Collect all schema nodes (`Data` ∪ `Struct`) and build their direct dependency graph
         // (expanding 1-hop through `acyclic_aliases` so alias-mediated schema chains stay ordered).
         let mut schema_nodes: Vec<SlotPath> =
@@ -893,6 +984,11 @@ pub(crate) fn synthesize_object_implicits(
         let mut schema_deps: BTreeMap<SlotPath, BTreeSet<SlotPath>> = BTreeMap::new();
         let mut rev_schema_deps: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
         let mut alias_to_schema_users: BTreeMap<SlotPath, Vec<SlotPath>> = BTreeMap::new();
+        // Transitive non-schema decls actually referenced by any schema so unrelated
+        // `:abstract`/`:def` slots don't sit in Stage-2 `base_env.decls` and force
+        // `replace_inductive_group` failures (`R19-S2-01`).
+        let mut stage2_needed_decls: BTreeSet<SlotPath> = BTreeSet::new();
+        let mut decl_work: Vec<SlotPath> = Vec::new();
         for p in &schema_nodes {
             let mut raw_refs = BTreeSet::new();
             if let Some(info) = lowered_obj_data.get(p) {
@@ -911,6 +1007,11 @@ pub(crate) fn synthesize_object_implicits(
                 }
                 raw_refs.extend(info.impl_deps.iter().cloned());
             }
+            for r in &raw_refs {
+                if !schema_set.contains(r) && stage2_needed_decls.insert(r.clone()) {
+                    decl_work.push(r.clone());
+                }
+            }
             let mut deps = BTreeSet::new();
             let mut used_aliases = BTreeSet::new();
             expand_transitive_schema_deps(&raw_refs, &mut deps, &mut used_aliases);
@@ -925,6 +1026,67 @@ pub(crate) fn synthesize_object_implicits(
             }
             schema_deps.insert(p.clone(), deps);
         }
+        while let Some(dp) = decl_work.pop() {
+            let mut next_refs = BTreeSet::new();
+            if let Some(ct) = lowered_obj_abstracts.get(&dp) {
+                collect_obj_schema_refs(ct, &mut next_refs);
+                if let Some(ideps) = abstract_impl_deps.get(&dp) {
+                    next_refs.extend(ideps.iter().cloned());
+                }
+            } else if let Some(pt) = lowered_obj_terms.get(&dp) {
+                collect_obj_schema_refs(&pt.contract, &mut next_refs);
+                for l in &pt.layers {
+                    collect_obj_schema_refs(&l.contract, &mut next_refs);
+                    if acyclic_aliases.contains(&dp) {
+                        collect_obj_schema_refs(&l.term, &mut next_refs);
+                    }
+                    for d in &l.deps {
+                        if let ReadDep::Impl { path: ip, .. } = d {
+                            next_refs.insert(ip.clone());
+                        }
+                    }
+                }
+            }
+            for nr in next_refs {
+                if !schema_set.contains(&nr) && stage2_needed_decls.insert(nr.clone()) {
+                    decl_work.push(nr);
+                }
+            }
+        }
+        // Seed proof builtins referenced by raw schemas into any rebuilt Stage-2 env.
+        let seed_stage2_proof_builtins = |env: &mut Env| {
+            for info in lowered_obj_data.values() {
+                for (_, pty) in &info.params {
+                    crate::abelian::insert_used_obj_proof_builtins(env, pty);
+                }
+                for (_, cfields) in &info.ctors {
+                    for (_, fty) in cfields {
+                        crate::abelian::insert_used_obj_proof_builtins(env, fty);
+                    }
+                }
+            }
+            for info in lowered_obj_structs.values() {
+                for (_, fty) in &info.fields {
+                    crate::abelian::insert_used_obj_proof_builtins(env, fty);
+                }
+            }
+        };
+        // Rebuild Stage-2 `base_env` with only `stage2_needed_decls` so unrelated `:abstract`/`:def`
+        // slots referencing schemas do not block `O(1)` `replace_inductive_group` (`R19-S2-01`).
+        base_env = build_synth_env(
+            &lowered_obj_terms,
+            &done_terms,
+            &done_abstracts,
+            lowered_obj_data,
+            lowered_obj_structs,
+            &done_data,
+            &done_structs,
+            &data_params_ready,
+            &acyclic_aliases,
+            &elaborate_partial_layers,
+            Some(&stage2_needed_decls),
+        );
+        seed_stage2_proof_builtins(&mut base_env);
 
         // Iterative Tarjan SCC over `schema_nodes` -> reverse topological order (deps first!).
         let schema_sccs: Vec<Vec<SlotPath>> = {
@@ -1019,13 +1181,15 @@ pub(crate) fn synthesize_object_implicits(
             }
         }
 
-        let mut registered_meta: BTreeMap<String, (u32, ResourceMode)> = schema_nodes
+        // Track `(level, mode, ctors.len())` so 0-ctor placeholder -> real-ctor transitions at
+        // `(0, UNRESTRICTED)` are always observed and propagated (`R19-S2-01`).
+        let mut registered_meta: BTreeMap<String, (u32, ResourceMode, usize)> = schema_nodes
             .iter()
             .filter_map(|p| {
                 let sym = p.env_symbol();
                 base_env
                     .get_inductive(&sym)
-                    .map(|ind| (sym, (ind.level, ind.mode)))
+                    .map(|ind| (sym, (ind.level, ind.mode, ind.ctors.len())))
             })
             .collect();
 
@@ -1038,8 +1202,95 @@ pub(crate) fn synthesize_object_implicits(
             let mut next_dirty: BTreeSet<SlotPath> = BTreeSet::new();
             let mut round_upgraded_schemas: BTreeSet<SlotPath> = BTreeSet::new();
             let mut need_env_rebuild = false;
+            let mut stale_schemas: BTreeSet<SlotPath> = BTreeSet::new();
 
             for (cur_si, scc) in schema_sccs.iter().enumerate() {
+                let scc_will_synth = scc.iter().any(|p| {
+                    if let Some(info) = lowered_obj_data.get(p) {
+                        if round == 0 {
+                            !done_data.contains_key(p)
+                        } else {
+                            dirty.contains(p) && raw_data_needs_synthesis(info, lowered_obj_data)
+                        }
+                    } else if let Some(info) = lowered_obj_structs.get(p) {
+                        if round == 0 {
+                            !done_structs.contains_key(p)
+                        } else {
+                            dirty.contains(p) && raw_struct_needs_synthesis(info, lowered_obj_data)
+                        }
+                    } else {
+                        false
+                    }
+                });
+                let scc_depends_on_stale = !stale_schemas.is_empty()
+                    && scc.iter().any(|p| {
+                        schema_deps
+                            .get(p)
+                            .is_some_and(|ds| ds.iter().any(|d| stale_schemas.contains(d)))
+                    });
+                // Flush ONE rebuild before synthesizing any SCC that depends on a deferred stale
+                // schema so downstream synthesis never sees a 0-ctor placeholder (`R19-S2-01`)!
+                if scc_will_synth && scc_depends_on_stale {
+                    stage2_ops = stage2_ops.saturating_add(schema_nodes.len().max(1));
+                    if stage2_ops > max_stage2_ops {
+                        return Err(ObjError::KernelCheckFailed {
+                            slot: scc[0].clone(),
+                            err: KernelError::ReductionFuelExhausted,
+                        });
+                    }
+                    base_env = build_synth_env(
+                        &lowered_obj_terms,
+                        &done_terms,
+                        &done_abstracts,
+                        lowered_obj_data,
+                        lowered_obj_structs,
+                        &done_data,
+                        &done_structs,
+                        &data_params_ready,
+                        &acyclic_aliases,
+                        &elaborate_partial_layers,
+                        Some(&stage2_needed_decls),
+                    );
+                    seed_stage2_proof_builtins(&mut base_env);
+                    for sp in &schema_nodes {
+                        let sym = sp.env_symbol();
+                        if let Some(ind) = base_env.get_inductive(&sym) {
+                            let new_m = (ind.level, ind.mode, ind.ctors.len());
+                            let old_m = registered_meta.get(&sym).copied();
+                            if old_m != Some(new_m) {
+                                registered_meta.insert(sym, new_m);
+                                round_upgraded_schemas.insert(sp.clone());
+                                if let Some(deps) = rev_schema_deps.get(sp) {
+                                    for dep in deps {
+                                        let dep_needs_synth =
+                                            lowered_obj_data.get(dep).is_some_and(|i| {
+                                                raw_data_needs_synthesis(i, lowered_obj_data)
+                                            }) || lowered_obj_structs.get(dep).is_some_and(|i| {
+                                                raw_struct_needs_synthesis(i, lowered_obj_data)
+                                            });
+                                        if !dep_needs_synth {
+                                            continue;
+                                        }
+                                        let dep_si = scc_idx_of[dep];
+                                        let will_run_this_round = dep_si >= cur_si
+                                            && if round == 0 {
+                                                !done_data.contains_key(dep)
+                                                    && !done_structs.contains_key(dep)
+                                            } else {
+                                                dirty.contains(dep)
+                                            };
+                                        if !will_run_this_round {
+                                            next_dirty.insert(dep.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stale_schemas.clear();
+                    need_env_rebuild = false;
+                }
+
                 let mut scc_changed_ast = false;
                 for p in scc {
                     let is_data = lowered_obj_data.contains_key(p);
@@ -1085,6 +1336,7 @@ pub(crate) fn synthesize_object_implicits(
                             slot: p,
                             next_meta: 0,
                             subst_budget: MAX_SYNTH_SUBST_NODES,
+                            strict_record_sort: false,
                         };
                         for (u, pty) in &info.params {
                             let sp = synth.synth_term(&mut locals, pty, None)?;
@@ -1105,10 +1357,12 @@ pub(crate) fn synthesize_object_implicits(
                         if !info.impl_deps.is_empty() {
                             for (_, pty) in &k_params {
                                 register_used_synthetic_records(&mut base_env, pty);
+                                crate::abelian::insert_used_proof_builtins(&mut base_env, pty);
                             }
                             for c in &k_ctors {
                                 for (_, fty) in &c.fields {
                                     register_used_synthetic_records(&mut base_env, fty);
+                                    crate::abelian::insert_used_proof_builtins(&mut base_env, fty);
                                 }
                             }
                         }
@@ -1164,6 +1418,7 @@ pub(crate) fn synthesize_object_implicits(
                             slot: p,
                             next_meta: 0,
                             subst_budget: MAX_SYNTH_SUBST_NODES,
+                            strict_record_sort: false,
                         };
                         for (fname, fty) in &info.fields {
                             k_fields
@@ -1172,6 +1427,7 @@ pub(crate) fn synthesize_object_implicits(
                         if !info.impl_deps.is_empty() {
                             for (_, fty) in &k_fields {
                                 register_used_synthetic_records(&mut base_env, fty);
+                                crate::abelian::insert_used_proof_builtins(&mut base_env, fty);
                             }
                         }
                         done_structs.insert(
@@ -1233,15 +1489,16 @@ pub(crate) fn synthesize_object_implicits(
                     }
                     if !group.is_empty() && base_env.replace_inductive_group(group).is_err() {
                         // A downstream inductive or declaration in `base_env` references a member
-                        // of `group` (`R17-S1-01`, `R18-HB-01`); batch ONE clean `build_synth_env`
-                        // rebuild at the end of the round instead of per-SCC (`R18-HC-01`)!
+                        // of `group` (`R17-S1-01`, `R18-HB-01`); record as stale and flush ONE
+                        // rebuild before any downstream synthesizing SCC or at end-of-round (`R19-S2-01`)!
                         need_env_rebuild = true;
+                        stale_schemas.extend(scc.iter().cloned());
                         continue;
                     }
                     for p in scc {
                         let sym = p.env_symbol();
                         if let Some(ind) = base_env.get_inductive(&sym) {
-                            let new_m = (ind.level, ind.mode);
+                            let new_m = (ind.level, ind.mode, ind.ctors.len());
                             let old_m = registered_meta.get(&sym).copied();
                             if old_m != Some(new_m) {
                                 registered_meta.insert(sym, new_m);
@@ -1267,6 +1524,10 @@ pub(crate) fn synthesize_object_implicits(
                             }
                         }
                     }
+                } else if scc_depends_on_stale {
+                    // Propagate staleness transitively across skipped non-synthesizing SCCs
+                    // in topological order (`R19-S2-01`).
+                    stale_schemas.extend(scc.iter().cloned());
                 }
             }
 
@@ -1289,14 +1550,16 @@ pub(crate) fn synthesize_object_implicits(
                     &data_params_ready,
                     &acyclic_aliases,
                     &elaborate_partial_layers,
+                    Some(&stage2_needed_decls),
                 );
-                // Sync `registered_meta` across ALL schemas in the rebuilt `base_env` (`R18-HC-01`):
-                // non-synthesizing schemas are already re-registered at their converged `(level, mode)`,
+                seed_stage2_proof_builtins(&mut base_env);
+                // Sync `registered_meta` across ALL schemas in the rebuilt `base_env` (`R18-HC-01`, `R19-S2-01`):
+                // non-synthesizing schemas are already re-registered at their converged `(level, mode, ctors)`,
                 // so only queue downstream dependents that actually need re-synthesis!
                 for sp in &schema_nodes {
                     let sym = sp.env_symbol();
                     if let Some(ind) = base_env.get_inductive(&sym) {
-                        let new_m = (ind.level, ind.mode);
+                        let new_m = (ind.level, ind.mode, ind.ctors.len());
                         let old_m = registered_meta.get(&sym).copied();
                         if old_m != Some(new_m) {
                             registered_meta.insert(sym, new_m);
@@ -1319,10 +1582,10 @@ pub(crate) fn synthesize_object_implicits(
                 }
             }
 
-            // If an inductive's `(level, mode)` upgraded, invalidate affected early-synthesized
+            // If an inductive's `(level, mode, ctors)` upgraded, invalidate affected early-synthesized
             // aliases, rebuild `base_env` so stale transparent aliases are purged BEFORE the next
             // round, and re-run lightweight trial synthesis on them against the upgraded `base_env`
-            // so dependent schemas see converged levels/modes (`R17-S2-06`)!
+            // so dependent schemas see converged levels/modes (`R17-S2-06`, `R19-S2-03`)!
             if !round_upgraded_schemas.is_empty() && !early_alias_paths.is_empty() {
                 let mut invalidated_aliases: Vec<SlotPath> = Vec::new();
                 for ap in &early_alias_paths {
@@ -1372,17 +1635,23 @@ pub(crate) fn synthesize_object_implicits(
                         &data_params_ready,
                         &acyclic_aliases,
                         &elaborate_partial_layers,
+                        Some(&stage2_needed_decls),
                     );
+                    seed_stage2_proof_builtins(&mut base_env);
                     for path in &ordered_paths {
                         if !invalidated_set.contains(path) {
                             continue;
                         }
                         let pt = &lowered_obj_terms[path];
+                        if !alias_non_schema_deps_ready(path, pt, &done_terms, &done_abstracts) {
+                            continue;
+                        }
                         let layer_count = pt.layers.len();
                         let mut ok = true;
                         let mut trial_terms: Vec<Option<Term>> =
                             done_terms[path].layer_terms.clone();
                         let trial_cts: Vec<Option<Term>> = done_terms[path].layer_contracts.clone();
+                        let mut extra_layer_deps: Vec<(usize, BTreeSet<String>)> = Vec::new();
                         for idx in 0..layer_count {
                             if trial_cts[idx].is_none() {
                                 ok = false;
@@ -1402,7 +1671,9 @@ pub(crate) fn synthesize_object_implicits(
                                 .collect();
                             let resolved_ct = trial_cts[idx].as_ref().unwrap();
                             let mut cloned_env;
-                            let env_ref: &mut Env = if ideps.is_empty() {
+                            let env_ref: &mut Env = if ideps.is_empty()
+                                && !(l.uses_prior && idx > 0)
+                            {
                                 crate::abelian::insert_used_obj_proof_builtins(
                                     &mut base_env,
                                     &l.term,
@@ -1421,6 +1692,52 @@ pub(crate) fn synthesize_object_implicits(
                                     &done_terms,
                                     &done_abstracts,
                                 );
+                                if l.uses_prior && idx > 0 {
+                                    let Some(prev_ct) = trial_cts[idx - 1].as_ref() else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    crate::abelian::insert_used_proof_builtins(
+                                        &mut cloned_env,
+                                        prev_ct,
+                                    );
+                                    let prev_layers_ready =
+                                        trial_terms[..idx].iter().all(Option::is_some);
+                                    if prev_layers_ready {
+                                        let tmp_dt = PartialTermSlot {
+                                            contract: done_terms[path].contract.clone(),
+                                            layer_contracts: trial_cts.clone(),
+                                            layer_terms: trial_terms.clone(),
+                                        };
+                                        if let Some(pb) = elaborate_partial_layers(
+                                            path,
+                                            &lowered_obj_terms[path],
+                                            &tmp_dt,
+                                            idx,
+                                        ) {
+                                            register_used_synthetic_records(&mut cloned_env, &pb);
+                                            crate::abelian::insert_used_proof_builtins(
+                                                &mut cloned_env,
+                                                &pb,
+                                            );
+                                            cloned_env.insert_transparent(
+                                                GlobalKey::Prior(path.env_symbol()),
+                                                prev_ct.clone(),
+                                                pb,
+                                            );
+                                        } else {
+                                            cloned_env.insert_opaque(
+                                                GlobalKey::Prior(path.env_symbol()),
+                                                prev_ct.clone(),
+                                            );
+                                        }
+                                    } else {
+                                        cloned_env.insert_opaque(
+                                            GlobalKey::Prior(path.env_symbol()),
+                                            prev_ct.clone(),
+                                        );
+                                    }
+                                }
                                 crate::abelian::insert_used_obj_proof_builtins(
                                     &mut cloned_env,
                                     &l.term,
@@ -1440,9 +1757,13 @@ pub(crate) fn synthesize_object_implicits(
                                 slot: path,
                                 next_meta: 0,
                                 subst_budget: MAX_SYNTH_SUBST_NODES,
+                                strict_record_sort: true,
                             };
                             match synth.synth_term(&mut locals, &l.term, Some(resolved_ct)) {
                                 Ok(rt) => {
+                                    let mut eg = BTreeSet::new();
+                                    collect_term_globals(&rt, &mut eg);
+                                    extra_layer_deps.push((idx, eg));
                                     trial_terms[idx] = Some(rt);
                                 }
                                 Err(_) => {
@@ -1452,6 +1773,25 @@ pub(crate) fn synthesize_object_implicits(
                             }
                         }
                         if ok {
+                            for (idx, eg) in extra_layer_deps {
+                                let layer =
+                                    &mut lowered_obj_terms.get_mut(path).unwrap().layers[idx];
+                                for g in eg {
+                                    let sp = SlotPath::from_dotted(&g);
+                                    if slot_names.contains(&sp) {
+                                        let dep = if type_aliases.contains(&sp) {
+                                            ReadDep::Impl { depth: 0, path: sp }
+                                        } else {
+                                            ReadDep::Interface { depth: 0, path: sp }
+                                        };
+                                        if !layer.deps.contains(&dep) {
+                                            layer.deps.push(dep);
+                                        }
+                                    }
+                                }
+                                layer.deps.sort();
+                                layer.deps.dedup();
+                            }
                             let dt = done_terms.get_mut(path).unwrap();
                             dt.layer_terms = trial_terms;
                             if let Some(ct) = dt.contract.clone()
@@ -1464,6 +1804,8 @@ pub(crate) fn synthesize_object_implicits(
                             {
                                 register_used_synthetic_records(&mut base_env, &ct);
                                 register_used_synthetic_records(&mut base_env, &body);
+                                crate::abelian::insert_used_proof_builtins(&mut base_env, &ct);
+                                crate::abelian::insert_used_proof_builtins(&mut base_env, &body);
                                 base_env.insert_transparent(
                                     GlobalKey::slot(path.env_symbol()),
                                     ct,
@@ -1482,7 +1824,7 @@ pub(crate) fn synthesize_object_implicits(
             dirty = next_dirty;
         }
 
-        // Canonical single rebuild of `base_env` after Stage 2 convergence.
+        // Canonical single rebuild of `base_env` after Stage 2 convergence (full decls).
         base_env = build_synth_env(
             &lowered_obj_terms,
             &done_terms,
@@ -1494,6 +1836,7 @@ pub(crate) fn synthesize_object_implicits(
             &data_params_ready,
             &acyclic_aliases,
             &elaborate_partial_layers,
+            None,
         );
     }
 
@@ -1658,11 +2001,13 @@ pub(crate) fn synthesize_object_implicits(
                     slot: &ap,
                     next_meta: 0,
                     subst_budget: MAX_SYNTH_SUBST_NODES,
+                    strict_record_sort: false,
                 };
                 let resolved_ct = synth.synth_term(&mut locals, raw_ct, None)?;
                 if !ideps.is_empty() {
                     register_used_synthetic_records(&mut base_env, &resolved_ct);
                 }
+                crate::abelian::insert_used_proof_builtins(&mut base_env, &resolved_ct);
                 base_env.insert_opaque(GlobalKey::slot(ap.env_symbol()), resolved_ct.clone());
                 done_abstracts.insert(ap, Some(resolved_ct));
             }
@@ -1716,11 +2061,13 @@ pub(crate) fn synthesize_object_implicits(
                         slot: &path,
                         next_meta: 0,
                         subst_budget: MAX_SYNTH_SUBST_NODES,
+                        strict_record_sort: false,
                     };
                     let resolved_ct = synth.synth_term(&mut locals, &raw_contract, None)?;
                     if !impl_deps.is_empty() {
                         register_used_synthetic_records(&mut base_env, &resolved_ct);
                     }
+                    crate::abelian::insert_used_proof_builtins(&mut base_env, &resolved_ct);
                     let mut extra_globals = BTreeSet::new();
                     collect_term_globals(&resolved_ct, &mut extra_globals);
                     let pt = lowered_obj_terms.get_mut(&path).unwrap();
@@ -1748,6 +2095,7 @@ pub(crate) fn synthesize_object_implicits(
                     }
                 }
                 if let Some(ct) = updated_final_ct {
+                    crate::abelian::insert_used_proof_builtins(&mut base_env, &ct);
                     if acyclic_aliases.contains(&path)
                         && let Some(body) = elaborate_partial_layers(
                             &path,
@@ -1756,6 +2104,7 @@ pub(crate) fn synthesize_object_implicits(
                             layer_count,
                         )
                     {
+                        crate::abelian::insert_used_proof_builtins(&mut base_env, &body);
                         base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
                     } else {
                         base_env.insert_opaque(GlobalKey::slot(path.env_symbol()), ct);
@@ -1810,6 +2159,7 @@ pub(crate) fn synthesize_object_implicits(
                         if l.uses_prior && idx > 0 {
                             let prev_ct =
                                 done_terms[&path].layer_contracts[idx - 1].as_ref().unwrap();
+                            crate::abelian::insert_used_proof_builtins(&mut cloned_env, prev_ct);
                             let prev_layers_ready = trial_terms[..idx].iter().all(Option::is_some);
                             if prev_layers_ready {
                                 let tmp_dt = PartialTermSlot {
@@ -1858,6 +2208,7 @@ pub(crate) fn synthesize_object_implicits(
                         slot: &path,
                         next_meta: 0,
                         subst_budget: MAX_SYNTH_SUBST_NODES,
+                        strict_record_sort: false,
                     };
                     match synth.synth_term(&mut locals, &l.term, Some(resolved_ct)) {
                         Ok(rt) => {
@@ -1903,6 +2254,8 @@ pub(crate) fn synthesize_object_implicits(
                     {
                         register_used_synthetic_records(&mut base_env, &ct);
                         register_used_synthetic_records(&mut base_env, &body);
+                        crate::abelian::insert_used_proof_builtins(&mut base_env, &ct);
+                        crate::abelian::insert_used_proof_builtins(&mut base_env, &body);
                         base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
                     }
                 }
@@ -1980,8 +2333,10 @@ pub(crate) fn synthesize_object_implicits(
                 );
                 if uses_prior && let Some(pc) = prev_contract {
                     register_used_synthetic_records(&mut cloned_env, &pc);
+                    crate::abelian::insert_used_proof_builtins(&mut cloned_env, &pc);
                     if let Some(pb) = prev_body {
                         register_used_synthetic_records(&mut cloned_env, &pb);
+                        crate::abelian::insert_used_proof_builtins(&mut cloned_env, &pb);
                         cloned_env.insert_transparent(GlobalKey::Prior(path.env_symbol()), pc, pb);
                     } else {
                         cloned_env.insert_opaque(GlobalKey::Prior(path.env_symbol()), pc);
@@ -2001,10 +2356,12 @@ pub(crate) fn synthesize_object_implicits(
                 slot: &path,
                 next_meta: 0,
                 subst_budget: MAX_SYNTH_SUBST_NODES,
+                strict_record_sort: false,
             };
             let resolved_term =
                 synth.synth_term(&mut locals, &raw_term, Some(&resolved_contract))?;
             register_used_synthetic_records(&mut base_env, &resolved_term);
+            crate::abelian::insert_used_proof_builtins(&mut base_env, &resolved_term);
 
             // Ensure any globals introduced by synthesized implicit arguments are recorded in `deps`.
             let mut extra_globals = BTreeSet::new();
@@ -2043,6 +2400,8 @@ pub(crate) fn synthesize_object_implicits(
                 layer_count,
             )
         {
+            crate::abelian::insert_used_proof_builtins(&mut base_env, &ct);
+            crate::abelian::insert_used_proof_builtins(&mut base_env, &body);
             base_env.insert_transparent(GlobalKey::slot(path.env_symbol()), ct, body);
         }
     }
@@ -2102,6 +2461,7 @@ pub(crate) fn synth_term_for_mode(
         slot,
         next_meta: 0,
         subst_budget: MAX_SYNTH_SUBST_NODES,
+        strict_record_sort: false,
     };
     synth.synth_term(&mut locals, term, None).ok()
 }
@@ -2471,28 +2831,38 @@ fn build_synth_env<F>(
     data_params_ready: &BTreeMap<SlotPath, Vec<(Usage, Term)>>,
     type_aliases: &BTreeSet<SlotPath>,
     elaborate_partial_layers: &F,
+    decl_filter: Option<&BTreeSet<SlotPath>>,
 ) -> Env
 where
     F: Fn(&SlotPath, &PendingObjTermSlot, &PartialTermSlot, usize) -> Option<Term>,
 {
     let mut env = builtin_synth_env();
     for (p, ct_opt) in done_abstracts {
+        if decl_filter.is_some_and(|allowed| !allowed.contains(p)) {
+            continue;
+        }
         if let Some(ct) = ct_opt {
             register_used_synthetic_records(&mut env, ct);
+            crate::abelian::insert_used_proof_builtins(&mut env, ct);
             env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
         }
     }
     for (p, pt) in lowered_obj_terms {
+        if decl_filter.is_some_and(|allowed| !allowed.contains(p)) {
+            continue;
+        }
         let dt = &done_terms[p];
         let Some(ct) = &dt.contract else {
             continue;
         };
         register_used_synthetic_records(&mut env, ct);
+        crate::abelian::insert_used_proof_builtins(&mut env, ct);
         if type_aliases.contains(p)
             && !pt.layers.is_empty()
             && let Some(body) = elaborate_partial_layers(p, pt, dt, pt.layers.len())
         {
             register_used_synthetic_records(&mut env, &body);
+            crate::abelian::insert_used_proof_builtins(&mut env, &body);
             env.insert_transparent(GlobalKey::slot(p.env_symbol()), ct.clone(), body);
         } else {
             env.insert_opaque(GlobalKey::slot(p.env_symbol()), ct.clone());
@@ -2501,21 +2871,25 @@ where
     for info in done_data.values() {
         for (_, pty) in &info.params {
             register_used_synthetic_records(&mut env, pty);
+            crate::abelian::insert_used_proof_builtins(&mut env, pty);
         }
         for c in &info.ctors {
             for (_, fty) in &c.fields {
                 register_used_synthetic_records(&mut env, fty);
+                crate::abelian::insert_used_proof_builtins(&mut env, fty);
             }
         }
     }
     for params in data_params_ready.values() {
         for (_, pty) in params {
             register_used_synthetic_records(&mut env, pty);
+            crate::abelian::insert_used_proof_builtins(&mut env, pty);
         }
     }
     for info in done_structs.values() {
         for (_, fty) in &info.fields {
             register_used_synthetic_records(&mut env, fty);
+            crate::abelian::insert_used_proof_builtins(&mut env, fty);
         }
     }
 
@@ -2968,6 +3342,7 @@ struct SynthCtx<'a> {
     slot: &'a SlotPath,
     next_meta: usize,
     subst_budget: usize,
+    strict_record_sort: bool,
 }
 
 impl<'a> SynthCtx<'a> {
@@ -3156,13 +3531,21 @@ impl<'a> SynthCtx<'a> {
             return Ok(Sort::Prop);
         }
         register_used_synthetic_records(self.env, fty);
-        let raw_sort = infer_with_locals(self.env, locals, fty)
-            .ok()
-            .and_then(|st| whnf(self.env, &st, WHNF_FUEL).ok())
-            .and_then(|w| match w {
+        let raw_sort = match infer_with_locals(self.env, locals, fty) {
+            Ok(st) => whnf(self.env, &st, WHNF_FUEL).ok().and_then(|w| match w {
                 Term::Sort(s) => Some(s),
                 _ => None,
-            });
+            }),
+            Err(e) => {
+                if self.strict_record_sort {
+                    return Err(ObjError::KernelCheckFailed {
+                        slot: self.slot.clone(),
+                        err: e,
+                    });
+                }
+                None
+            }
+        };
         let refined = match raw_sort {
             Some(s) if !matches!(s, Sort::Prop | Sort::Val(0, ResourceMode::UNRESTRICTED)) => {
                 whnf(self.env, fty, WHNF_FUEL)
