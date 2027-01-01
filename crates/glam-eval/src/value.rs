@@ -233,10 +233,11 @@ impl ArrayBuf {
 }
 
 /// Per-slot bitflags preserved inside `LazyHandle::env_type_flags` and `Value::ErasedMeta`
-/// (`R11-S3-03`, `R11-S3-05`, `R17-S3-02`).
+/// (`R11-S3-03`, `R11-S3-05`, `R17-S3-02`, `R20-HA-04`).
 pub const ENV_FLAG_PROP_FAMILY: u8 = 1;
 pub const ENV_FLAG_ERASED_TYPE_VAL: u8 = 2;
 pub const ENV_FLAG_BORROW_TYPE_VAL: u8 = 4;
+pub const ENV_FLAG_NON_PROP_SORT: u8 = 8;
 
 /// First-order latent data demand handle (`Lazy A` — NEVER represents a function closure).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -630,10 +631,13 @@ impl Value {
         prop_family: bool,
         erased_type_val: bool,
         borrow_type_val: bool,
+        non_prop_sort_val: bool,
     ) -> Self {
         let bits = (u8::from(prop_family) * ENV_FLAG_PROP_FAMILY)
-            | (u8::from(erased_type_val || prop_family) * ENV_FLAG_ERASED_TYPE_VAL)
-            | (u8::from(borrow_type_val) * ENV_FLAG_BORROW_TYPE_VAL);
+            | (u8::from(erased_type_val || prop_family || non_prop_sort_val)
+                * ENV_FLAG_ERASED_TYPE_VAL)
+            | (u8::from(borrow_type_val) * ENV_FLAG_BORROW_TYPE_VAL)
+            | (u8::from(non_prop_sort_val) * ENV_FLAG_NON_PROP_SORT);
         if bits == 0 {
             Value::Erased
         } else {
@@ -647,14 +651,15 @@ impl Value {
     }
 
     #[inline]
-    pub(crate) fn erased_flags(&self) -> (bool, bool, bool) {
+    pub(crate) fn erased_flags(&self) -> (bool, bool, bool, bool) {
         match self {
             Value::ErasedMeta(bits) => (
                 (*bits & ENV_FLAG_PROP_FAMILY) != 0,
                 (*bits & ENV_FLAG_ERASED_TYPE_VAL) != 0,
                 (*bits & ENV_FLAG_BORROW_TYPE_VAL) != 0,
+                (*bits & ENV_FLAG_NON_PROP_SORT) != 0,
             ),
-            _ => (false, false, false),
+            _ => (false, false, false, false),
         }
     }
 

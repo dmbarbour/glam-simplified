@@ -6700,4 +6700,223 @@ mod tests {
             Value::pair(Value::Erased, Value::Int(IntKind::U64, 83))
         );
     }
+
+    #[test]
+    fn audit_r20_c_eval_sort_bit_pi_hints_and_dyn_erasure_rollout() {
+        use glam_kernel::{IntKind, Term};
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        let run_slot = |src: &str, slot: &str| -> Result<Value, EvalError> {
+            let tx = parse_tx_sexpr(src).expect("parse tx");
+            let mut store = SpecStore::new();
+            let root = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep =
+                check_object(&mut store, &mut cache, &std_eval_env(), root).expect("check_object");
+            ObjectEvaluator::new(rep.resolved, EvalConfig::default())
+                .eval_slot(&SlotPath::single(slot))
+        };
+
+        // 1. R20-HA-04 / HC-02a: Separate `non_prop_sort_val` bit from `erased_type_val`:
+        //    (a) `~S : Type 0` instantiated to `:Prop` inside `run_prop`: `(:-> :U64 ~S)` is a
+        //        Prop-family (NOT a runnable type fn), so `($mk abs_u64)` MUST erase cleanly!
+        let src_ha04a = r#"(:tx
+          (:abstract abs_u64 : :U64)
+          (:introduce run_prop : (:pi ((~S : (:Type 0)) ($g : (:-> :U64 ~S))) :U64) =
+            (:lam ((~S : (:Type 0)) ($g : (:-> :U64 ~S)))
+              (:let ($f : (:-> :U64 ~S)) (:let ($k : :U64) abs_u64 $g) 42)))
+          (:introduce main : :U64 =
+            (run_prop :Prop (:lam (($n : :U64)) (:Eq :U64 $n $n)))))"#;
+        assert_eq!(
+            run_slot(src_ha04a, "main")
+                .expect("R20-HA-04a: ~S=:Prop must NOT treat U64 -> ~S as runnable type fn"),
+            Value::Int(IntKind::U64, 42)
+        );
+
+        //    (b) Dynamic `S_prop = (:if ... :Prop :U64)` + abstract `abs_pf_fn : U64 -> S_prop`
+        //        MUST erase cleanly without evaluating `abs_pf_fn` or `abs_u64`!
+        let src_ha04b = r#"(:tx
+          (:abstract abs_u64 : :U64)
+          (:abstract abs_pf_fn : (:pi ((~S : (:Type 0)) ($k : :U64)) (:-> :U64 ~S)))
+          (:introduce dyn_s : (:pi (($f : (:-> :Unit :Bool))) :U64) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:let ($S : (:Type 0)) (:if ($f ()) :Prop :U64)
+                (:let ($g : (:-> :U64 $S)) (abs_pf_fn $S abs_u64) 43))))
+          (:introduce main : :U64 =
+            (dyn_s (:lam (($u : :Unit)) :true))))"#;
+        assert_eq!(
+            run_slot(src_ha04b, "main")
+                .expect("R20-HA-04b: dynamic S=:Prop must erase U64 -> S cleanly"),
+            Value::Int(IntKind::U64, 43)
+        );
+
+        //    (c) `(:lazy (:Type 0))` MUST retain `non_prop_sort_val = true` across Lazy/Force!
+        let src_ha04c = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce choose_ty : (:-> :Bool (:Type 0)) =
+            (:lam (($b : :Bool)) (:if $b :Prop :U64)))
+          (:introduce apply_s : (:pi (($S : (:Type 1)) ($f : (:-> :Bool $S)) ($b : :Bool)) $S) =
+            (:lam (($S : (:Type 1)) ($f : (:-> :Bool $S)) ($b : :Bool)) ($f $b)))
+          (:introduce main : :U64 =
+            (:let ($T : (:Type 0)) (apply_s (:force (:lazy (:Type 0))) choose_ty :true)
+              (:let ($x : $T) (abs_poly $T ()) 44))))"#;
+        assert_eq!(
+            run_slot(src_ha04c, "main").expect(
+                "R20-HA-04c: (:lazy (:Type 0)) must preserve non_prop_sort_val across Force"
+            ),
+            Value::Int(IntKind::U64, 44)
+        );
+
+        // 2. R20-HA-05 / HC-02b: `infer_erasure_type_hint_ref` (`Pi`/`Sigma`/`LazyTy`/`ArrayTy`)
+        //    and `eval_inner(Term::Pi)` runnable type-fn preservation!
+        let src_ha05a = r#"(:tx
+          (:abstract abs_fn : (:pi ((~C : (:Comp 0)) ($u : :Unit)) ~C))
+          (:introduce dyn_comp_fn : (:pi (($g : (:-> :Unit :Bool))) :U64) =
+            (:lam (($g : (:-> :Unit :Bool)))
+              (:let ($f : (:-> :Bool (:Comp 0)))
+                (:lam (($b : :Bool))
+                  (:if $b (:-> (:& :U64) (:Eq :U64 0 0)) (:-> :U64 :U64)))
+                (:let ($C : (:Comp 0)) ($f ($g ()))
+                  (:let ($x : $C) (abs_fn $C ()) 51)))))
+          (:introduce main : :U64 = (dyn_comp_fn (:lam (($u : :Unit)) :true))))"#;
+        assert_eq!(
+            run_slot(src_ha05a, "main")
+                .expect("R20-HA-05a: lam returning If of Pi->Comp 0 must stay runnable"),
+            Value::Int(IntKind::U64, 51)
+        );
+
+        let src_ha05b = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:abstract abs_c1 : (:pi ((~C : (:Comp 1)) ($u : :Unit)) ~C))
+          (:introduce choose_ty : (:-> :Bool (:Type 0)) =
+            (:lam (($b : :Bool)) (:if $b :Prop :U64)))
+          (:introduce run_c1 :
+            (:pi (($C : (:Comp 1)) ($g : $C) ($use : (:-> $C :U64))) :U64) =
+            (:lam (($C : (:Comp 1)) ($g : $C) ($use : (:-> $C :U64))) ($use $g)))
+          (:introduce main_b1 : :U64 =
+            (run_c1
+              (:if :true (:-> :Bool (:Type 0)) (:-> :Bool (:pi ((~X : (:Type 0))) :U64)))
+              choose_ty
+              (:lam (($h : (:-> :Bool (:Type 0))))
+                (:let ($R : (:Type 0)) ($h :true)
+                  (:let ($x : $R) (abs_poly $R ()) 52)))))
+          (:introduce dyn_tfn_ty : (:pi (($f : (:-> :Unit :Bool))) :U64) =
+            (:lam (($f : (:-> :Unit :Bool)))
+              (:let ($C : (:Comp 1))
+                (:if ($f ()) (:-> :Bool (:Type 0)) (:-> :Bool (:pi ((~X : (:Type 0))) :U64)))
+                (:let ($g : $C) (abs_c1 $C ()) 53))))
+          (:introduce main_b2 : :U64 = (dyn_tfn_ty (:lam (($u : :Unit)) :true))))"#;
+        assert_eq!(
+            run_slot(src_ha05b, "main_b1").expect(
+                "R20-HA-05b1: eval_inner(Term::Pi) must not mark runnable type-fn type as etv"
+            ),
+            Value::Int(IntKind::U64, 52)
+        );
+        assert!(
+            matches!(
+                run_slot(src_ha05b, "main_b2"),
+                Err(EvalError::AbstractSlot(_))
+            ),
+            "R20-HA-05b2: dynamic (:-> :Bool (:Type 0)) must stay non-erased (not silently erased)"
+        );
+
+        //    (c) `(:Lazy (:Eq ...))` has sort `Prop` (NOT `Type 0`), so a lambda returning it
+        //        inside `If` with abstract cond in `Borrow` MUST erase cleanly!
+        let src_ha05c = r#"(:tx
+          (:abstract abs_bool : :Bool)
+          (:introduce main : :U64 =
+            (:borrow
+              (:if abs_bool
+                (:lam (($n : :U64)) (:Lazy (:Eq :U64 $n $n)))
+                (:lam (($n : :U64)) (:Lazy (:Eq :U64 $n $n))))
+              &rf (!f $o) ()
+              (:let ($r : :Prop) (!f 0) 54))))"#;
+        assert_eq!(
+            run_slot(src_ha05c, "main")
+                .expect("R20-HA-05c: lam returning Lazy(Eq) is Prop-family, must erase cleanly"),
+            Value::Int(IntKind::U64, 54)
+        );
+
+        // 3. R20-HB-03: Complete `type_is_erased_runtime` rollout across `eval_app_spine_to_slot`
+        //    (`i == 0` linear param), `eval_slot_depth` (`Abstract` & `Term` slots), and `Borrow`!
+        let src_hb03 = r#"(:tx
+          (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
+          (:introduce dyn_ty : (:Type 0) =
+            (:if (:array-get :Bool 1 (:array-tabulate :Bool 1 (:lam (($i : :U64)) :true)) 0)
+              :Prop :U64))
+          (:introduce consume : (:pi ((!x : dyn_ty)) (:sigma (!a : dyn_ty) :U64)) =
+            (:lam ((!x : dyn_ty)) (:pair (! !x) 61 : (:sigma (!a : dyn_ty) :U64))))
+          (:introduce main_app_one : :U64 =
+            (:let-pair (!a $n) (consume (abs_poly dyn_ty ()))
+              (:let ($drop : dyn_ty) !a $n)))
+          (:abstract abs_d : dyn_ty)
+          (:introduce dyn_val : dyn_ty = abs_d)
+          (:introduce main_borrow_obs : :U64 =
+            (:borrow 0 &ru ($u $o) (abs_poly dyn_ty ()) 62))
+          (:introduce main_borrow_tgt : :U64 =
+            (:borrow (abs_poly dyn_ty ()) &rt (!t $o) ()
+              (:let ($drop : dyn_ty) !t 63))))"#;
+        assert_eq!(
+            run_slot(src_hb03, "main_app_one")
+                .expect("R20-HB-03a: Usage::One param at i=0 with dyn_ty must erase cleanly"),
+            Value::Int(IntKind::U64, 61)
+        );
+        assert_eq!(
+            run_slot(src_hb03, "abs_d")
+                .expect("R20-HB-03b: eval_slot_depth on Abstract : dyn_ty must erase"),
+            Value::Erased
+        );
+        assert_eq!(
+            run_slot(src_hb03, "dyn_val")
+                .expect("R20-HB-03c: eval_slot_depth on Term : dyn_ty must erase"),
+            Value::Erased
+        );
+        assert_eq!(
+            run_slot(src_hb03, "main_borrow_obs")
+                .expect("R20-HB-03d: Borrow obs of dyn_ty must erase cleanly"),
+            Value::Int(IntKind::U64, 62)
+        );
+        assert_eq!(
+            run_slot(src_hb03, "main_borrow_tgt")
+                .expect("R20-HB-03e: Borrow target of dyn_ty must erase cleanly"),
+            Value::Int(IntKind::U64, 63)
+        );
+
+        // 4. R20-HA-L2 / HB-07b: `eval_env_val_inner` normalizes `IntVal(U8, 257)` -> `1`!
+        let src_hal2 = r#"(:tx
+          (:abstract abs_eq : (:Eq :U64 0 0))
+          (:introduce main : :U64 = 1))"#;
+        let tx = parse_tx_sexpr(src_hal2).expect("parse tx");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let mut cache = CheckCache::new();
+        let rep = check_object(&mut store, &mut cache, &std_eval_env(), root).expect("check");
+        let ev = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+        // `(:let ($x : (:if (= (IntVal(U8, 257)) (IntVal(U8, 1))) :Prop :U64)) abs_eq 71)`
+        let cond_term = Term::prim(
+            glam_kernel::PrimOp::IntEq(IntKind::U8),
+            vec![Term::IntVal(IntKind::U8, 257), Term::IntVal(IntKind::U8, 1)],
+        );
+        let let_term = Term::let_in(
+            glam_kernel::Usage::Many,
+            Term::If {
+                cond: Box::new(cond_term),
+                then_br: Box::new(Term::prop()),
+                else_br: Box::new(Term::u64_ty()),
+            },
+            Term::Global(glam_kernel::GlobalKey::slot("abs_eq")),
+            Term::u64_val(71),
+        );
+        assert_eq!(
+            ev.eval_term(&let_term, &[])
+                .expect("R20-HA-L2: eval_env_val_inner must normalize IntVal(U8, 257) to 1"),
+            Value::Int(IntKind::U64, 71)
+        );
+    }
 }
