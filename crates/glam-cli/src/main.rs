@@ -1721,6 +1721,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out32);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn audit_r15_s5_verify_export_lean_symlink_guards() {
+        let home = temp_dir("r15_s5_02_home");
+        let work = temp_dir("r15_s5_02_work");
+        let victim_dir = work.join("victim_dir");
+        let victim_file = work.join("victim_file.txt");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::write(&victim_file, "ORIGINAL_CONTENT").unwrap();
+
+        let ctx = CliContext {
+            home: home.clone(),
+            projects: vec!["main".into()],
+            users: vec!["user".into()],
+            pure: false,
+            macro_stack: Vec::new(),
+        };
+        dispatch(&ctx, &["seed-demo".into()]).expect("seed-demo");
+
+        // 1. Symlink `<dir>` (with and without trailing slash) must be rejected.
+        let sym_dir = work.join("sym_lean_dir");
+        std::os::unix::fs::symlink(&victim_dir, &sym_dir).unwrap();
+        for suffix in ["", "/", "/."] {
+            let arg = format!("{}{}", sym_dir.display(), suffix);
+            let res = dispatch(
+                &ctx,
+                &["verify".into(), "--export-lean".into(), arg.clone()],
+            );
+            assert!(
+                res.is_err(),
+                "R15-S5-02: --export-lean must reject symlink dir '{arg}'"
+            );
+        }
+        assert!(
+            std::fs::read_dir(&victim_dir).unwrap().next().is_none(),
+            "R15-S5-02: victim_dir must remain empty"
+        );
+
+        // 2. Real dir containing a symlinked output file (`HoareVCs.lean`) must be rejected
+        //    without overwriting the target file or leaving partial siblings.
+        let poisoned_dir = work.join("poisoned_dir");
+        std::fs::create_dir_all(&poisoned_dir).unwrap();
+        std::os::unix::fs::symlink(&victim_file, poisoned_dir.join("HoareVCs.lean")).unwrap();
+        let res = dispatch(
+            &ctx,
+            &[
+                "verify".into(),
+                "--export-lean".into(),
+                poisoned_dir.to_string_lossy().into_owned(),
+            ],
+        );
+        assert!(
+            res.is_err(),
+            "R15-S5-02: --export-lean must reject symlinked destination file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_file).unwrap(),
+            "ORIGINAL_CONTENT",
+            "R15-S5-02: victim_file must not be overwritten"
+        );
+        assert!(
+            !poisoned_dir.join("lean-toolchain").exists(),
+            "R15-S5-02: preflight symlink check must fail before writing sibling files"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
     #[test]
     fn audit_h1_h2_h4_cli_regressions() {
         let home = temp_dir("audit_h1_h2_h4_cli");

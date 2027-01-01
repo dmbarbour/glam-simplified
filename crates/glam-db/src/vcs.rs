@@ -1744,11 +1744,17 @@ impl GlamDb {
 
         // Shared symlink- and traversal-safe destination builder for ALL extract paths
         // (`Value::Dir`, `Value::Bytes`, `fn_log_add`, AND `proofs/obligations.{cert,smt2}`, `R5-S5-03`)!
+        // Normalize `out_dir` via `components().collect()` BEFORE `symlink_metadata()` so trailing
+        // `/` or `/.` cannot bypass POSIX `lstat(2)` symlink detection (`R15-S5-03`).
+        let norm_out: PathBuf = out_dir.components().collect();
         let safe_dest = |segs: &[&str]| -> Result<PathBuf, DbError> {
             if segs.is_empty() {
                 return Err(DbError::InvalidInput("empty extract path".into()));
             }
-            if out_dir
+            if norm_out.as_os_str().is_empty() {
+                return Err(DbError::InvalidInput("empty output directory".into()));
+            }
+            if norm_out
                 .symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink())
             {
@@ -1757,8 +1763,8 @@ impl GlamDb {
                     out_dir.display()
                 )));
             }
-            fs::create_dir_all(out_dir)?;
-            let canon_out = fs::canonicalize(out_dir)?;
+            fs::create_dir_all(&norm_out)?;
+            let canon_out = fs::canonicalize(&norm_out)?;
             let mut cur = canon_out.clone();
             for (i, s) in segs.iter().enumerate() {
                 glam_eval::validate_dir_entry_name(s).map_err(DbError::InvalidInput)?;
@@ -2632,7 +2638,7 @@ impl GlamDb {
                     ref_name: target_ref.to_string(),
                     kind: target_entry.kind,
                     commit_hash: rebased_commit_h.clone(),
-                    base_commit: None,
+                    base_commit: target_entry.base_commit.clone(),
                     change_id: draft_entry.change_id.clone(),
                     updated_at: now_unix_s(),
                 },

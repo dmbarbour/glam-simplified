@@ -1131,26 +1131,66 @@ fn cmd_verify(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         let pkg = db
             .export_spec_lean_package(&resolved.root_spec_cas, proj, ref_name)
             .map_err(|e| e.to_string())?;
-        fs::create_dir_all(&dir)
+        // Normalize `<dir>` before `symlink_metadata()` so trailing `/` or `/.` cannot bypass
+        // POSIX `lstat(2)` symlink detection (`R15-S5-02`).
+        let norm_dir: PathBuf = dir.components().collect();
+        if norm_dir.as_os_str().is_empty() {
+            return Err("invalid empty --export-lean directory".into());
+        }
+        if norm_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!(
+                "refusing to traverse symlink at '{}'",
+                dir.display()
+            ));
+        }
+        fs::create_dir_all(&norm_dir)
             .map_err(|e| format!("create lean export dir '{}': {e}", dir.display()))?;
-        let tc_path = dir.join("lean-toolchain");
-        let vc_path = dir.join("HoareVCs.lean");
-        let obj_path = dir.join("ObjectTerms.lean");
-        let readme_path = dir.join("README.md");
-        fs::write(&tc_path, &pkg.toolchain)
-            .map_err(|e| format!("write '{}': {e}", tc_path.display()))?;
-        fs::write(&vc_path, &pkg.hoare_vcs.lean_source)
-            .map_err(|e| format!("write '{}': {e}", vc_path.display()))?;
-        fs::write(&obj_path, &pkg.object_terms.lean_source)
-            .map_err(|e| format!("write '{}': {e}", obj_path.display()))?;
-        fs::write(&readme_path, &pkg.readme)
-            .map_err(|e| format!("write '{}': {e}", readme_path.display()))?;
+        let canon_dir = fs::canonicalize(&norm_dir)
+            .map_err(|e| format!("canonicalize lean export dir '{}': {e}", dir.display()))?;
+        let files: [(&str, &str); 4] = [
+            ("lean-toolchain", &pkg.toolchain),
+            ("HoareVCs.lean", &pkg.hoare_vcs.lean_source),
+            ("ObjectTerms.lean", &pkg.object_terms.lean_source),
+            ("README.md", &pkg.readme),
+        ];
+        // Pre-validate every output file before writing any of them (fail-closed, zero partial writes).
+        let mut dest_paths = Vec::with_capacity(files.len());
+        for (name, _) in &files {
+            let p = canon_dir.join(name);
+            if p.symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "refusing to overwrite symlink at '{}'",
+                    p.display()
+                ));
+            }
+            if p.exists() {
+                let resolved_p = fs::canonicalize(&p)
+                    .map_err(|e| format!("canonicalize '{}': {e}", p.display()))?;
+                if !resolved_p.starts_with(&canon_dir) {
+                    return Err(format!(
+                        "export path escapes output directory: '{}'",
+                        p.display()
+                    ));
+                }
+            }
+            dest_paths.push(p);
+        }
+        for ((_, content), p) in files.iter().zip(dest_paths.iter()) {
+            fs::write(p, content).map_err(|e| format!("write '{}': {e}", p.display()))?;
+        }
+        let vc_path = norm_dir.join("HoareVCs.lean");
+        let obj_path = norm_dir.join("ObjectTerms.lean");
         let exported_slots = pkg.object_terms.exported_data.len()
             + pkg.object_terms.exported_structs.len()
             + pkg.object_terms.exported_abstracts.len()
             + pkg.object_terms.exported_terms.len();
         Some((
-            dir,
+            norm_dir,
             vc_path,
             obj_path,
             pkg.hoare_vcs.theorems.len(),
