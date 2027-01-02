@@ -1,7 +1,7 @@
 # Pre-Phase-5 Post-Overhaul Audit Plan (Paired V+H Convergence)
 
 - **Date:** 2027-01-02
-- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L); Round 2 (`R2-V` + `R2-H`) **CLOSED** (`35/35` C/H/M + `4/4` L); advancing to Round 3 Vertical (`R3-V`) (final quota round: 3 paired rounds = 6 alternating passes)
+- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L); Round 2 (`R2-V` + `R2-H`) **CLOSED** (`35/35` C/H/M + `4/4` L); Round 3 Vertical (`R3-V`) **CLOSED** (`9/9` C/H/M + `5/5` L, `0` Critical); advancing to Round 3 Horizontal (`R3-H`) — final quota pass (Pass 6 of 6)
 - **Baseline Commit:** `45f285d` (`origin/main` synced; post-`ErasedIr`, GADT+Quotient, Linear-State-Lenses, `FlatSlab`/`BytesCodec`, `AutoPar`, and Deterministic Concurrency C1–C5; `237/237` fast [`14.884s`], `27/27` stress incl. `shuttle`/`loom`, `9/9` guardrails, `kernel_loc = 6,013 <= 6,030`, Lean 4.37.1 `23/23` Lake jobs / `42` `#print axioms` theorems / `0 sorryAx`)
 - **Predecessor:** [`PrePhase5Audit-2026-12-30.md`](PrePhase5Audit-2026-12-30.md) *(Archived — R1–R20 `569/569` C/H/M closed at `5f5955f`)*
 
@@ -53,8 +53,9 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
 | **R1** | `R1-V` (S1–S5) | `45f285d` | 2 | 12 | 25 | 5 | **39** (+ 5 L) | **39/39** (+ 5/5 L) | `141d6ce` | 6 waves (`R1V-1..6`); `246/246` fast (`17.1s`), `28/28` stress, `9/9` guardrails, Lean `23/23` jobs + `24/24` exports checked live by Lean 4.37.1 |
 | **R1** | `R1-H` (HA–HC) | `141d6ce` | 1 | 10 | 9 | 2 | **20** (+ 2 L) | **20/20** (+ 2/2 L) | `68af951` | 5 waves (`R1H-1..5`); `252/252` fast (`17.1s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6171<=6175`), live Lean 4.37.1 verified |
 | **R2** | `R2-V` (S1–S5) | `68af951` | 5 | 8 | 9 | 2 | **22** (+ 2 L) | **22/22** (+ 2/2 L) | `e9e3a4e` | 5 waves (`R2V-1..5`); `259/259` fast (`19.0s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6173<=6175`), Lean `23/23` jobs (`48` `#print axioms`) + 7 exports live-checked by Lean 4.37.1 |
-| **R2** | `R2-H` (HA–HC) | `e9e3a4e` | 3 | 5 | 5 | 2 | **13** (+ 2 L) | **13/13** (+ 2/2 L) | Wave `R2H-3` merge | 3 waves (`R2H-1..3`, incl. structural `autopar` cluster fix); `0` C/H/M in Kernel TCB/Lean/Concurrency/DB/Solver; `264/264` fast (`16.55s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6170<=6175`), live Lean 4.37.1 verified |
-| **R3** | `R3-V` (S1–S5) | post-`R2H-3` | — | — | — | — | *(next)* | — | — | Round 3 vertical pass on clean post-`R2-H` `main` |
+| **R2** | `R2-H` (HA–HC) | `e9e3a4e` | 3 | 5 | 5 | 2 | **13** (+ 2 L) | **13/13** (+ 2/2 L) | `00181c4` | 3 waves (`R2H-1..3`, incl. structural `autopar` cluster fix); `0` C/H/M in Kernel TCB/Lean/Concurrency/DB/Solver; `264/264` fast (`16.55s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6170<=6175`), live Lean 4.37.1 verified |
+| **R3** | `R3-V` (S1–S5) | `00181c4` | 0 | 5 | 4 | 5 | **9** (+ 5 L) | **9/9** (+ 5/5 L) | `f2011b1` | 3 waves (`R3V-1..3`); `0` Critical workspace-wide, `0` C/H/M in DB/CLI/Hash/Solver/Lean/Scripts; `272/272` fast (`16.65s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6175<=6175`), live Lean 4.37.1 verified |
+| **R3** | `R3-H` (HA–HC) | post-`R3V-3` | — | — | — | — | *(in progress)* | — | — | Final quota pass (Pass 6 of 6) on clean post-`R3-V` `main` |
 
 ---
 
@@ -193,3 +194,23 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
   - `R2H-HA-02` (Medium): Extended `lean_export.rs::check_indices_disjoint` fail-closed guard to cover natively indexed inductives (`!decl.indices.is_empty()`), verified live with host Lean 4.37.1 (`3/3` exports clean, `0` warnings / `0 sorryAx`).
   - `R2H-HC-05` (Medium): Eliminated repeated bottom-up `O(D * N)` `.simplify()` re-traversal in `vc_value.rs` & `vc_sexpr.rs` (constructing raw `SymExpr`/`SymMem` and simplifying once per `Pred`/top-level boundary) and threaded one shared `total_nodes` budget across all forms in `parse_vc_spec`.
   - `R2H-HC-06` (Medium): Added UTF-8-safe caps (`MAX_VIEW_DOC_BYTES = 4 KiB`, `MAX_VIEW_HTML_BYTES = 256 KiB`) and single-pass `html_escape` / `html_attr_escape` builders in `http_server.rs::render_project_html`.
+
+### Pass `R3-V` (Vertical S1–S5 — Base `00181c4` — **9/9 C/H/M + 5/5 L Fixed, 0 Critical**)
+
+- **Wave `R3V-1` (`glam-kernel` + `glam-eval`, commit `7b5fc8a`, merged `e4c49fc`):**
+  - `R3V-S1-01` (Medium): Validated `ensure_sort(env, ctx, &inst)?` on `Usage::Zero` constructor fields during borrowed `Match` (`push_match_arm_fields`) and `ensure_sort(env, ctx, &exp)?` on dependent `exp_arm_ty` (`Term::Match`), restoring `CtxWf`/Type Regularity and exact `check()` vs `check_with_sorts()` equivalence (`kernel_loc = 6,175 <= 6,175`).
+  - `R3V-S3-01` (High): Threaded a strict per-element `rem_work = MAX_FLAT_LOGICAL_NODES (64)` node-visit budget through `FlatLayout::{infer_single, unify_with, infer_slice_nested, infer_slice}` and re-checked `layout.within_bounds(depth)` immediately whenever `*rem_ast` decreases on variant insertion, eliminating combinatorial `>2.36e8`-call unmetered `unify_with` DoS (`O(64 * vals.len())` worst case, zero false rejections on valid layouts).
+- **Wave `R3V-2` (`glam-obj`, commit `a53586c`, merged `b38d2b6`):**
+  - `R3V-S2-01` (High): Propagated `acc.has_barrier |= sum.has_barrier` unconditionally on `IrNode::Slot(_) | IrNode::Layer { .. }` (catching 1-hop forwarding aliases), parameterized `is_known_barrier_free_callback(&self, cb_id, expected_arity)` to fail closed on curried/under-arity `Lam`/`Rec`/`Slot`/`Layer` callbacks (splitting 1-arg `ArrayMap` from 2-arg `ArrayReduce`/`ArrayScan`), and added explicit `BuiltinId::DirTabulateLazy` handling in `eval_abs_builtin`.
+  - `R3V-S2-02` (High): Made `cache.rs::SlotDeclCache` `pub(crate)` and hoisted it outside the per-slot loops in `resolve.rs::compute_layer_and_impl_hashes` and `sexpr.rs::print_resolved_object` (with cumulative `prior_elab_nodes` cap in `print_resolved_slot_with_data`); added `SynthDeclCache` (`Arc<Decl>` + cached `Vec<BuiltinId>` + cached synthetic record names) to `infer.rs::insert_pending_impl_paths` and gated/budgeted/zero-cloned `@prior` elaboration in `infer.rs::try_synth_early_alias` on `ReadDep::PriorImpl` + `MAX_PRIOR_ELAB_NODES`.
+  - `R3V-S2-03` (Medium): Replaced full `acc.clone()` on every `Match` arm and `If`/`TryAlt` branch in `autopar.rs::eval_abs` with fresh `EffectAcc::with_work_from` + `merge_seq_branch` and added immediate `if branch_acc.budget_hit { break; }` in `Match`.
+  - `R3V-S2-L1` (Low): Rejected empty `FieldTrie::Node { fields: vec![], .. }` in `FieldTrie::check_independent_inner` (eliminating vacuous Rust-API `Ok(())`).
+- **Wave `R3V-3` (`glam-verify` + `stdlib/speculate_crdt_stress.glam` + `glam-db` + `glam-cli`, commit `fa76db0`, merged `f2011b1`):**
+  - `R3V-S4-01` (High): Validated constructor `c.ret_indices` in `lean_export.rs::emit_data_decl_lean` against instantiated `indices[j]` for both `Comp`/`Borrow`->`Prop` arity clashes and `check_no_promoted_universe_clash` (live-checked with host Lean 4.37.1, `0` errors / `0` warnings).
+  - `R3V-S4-02` (High): Preserved promoted Lean 4 universes across partially applied `(:Quot <PromotedType>)` in `lean_export.rs::effective_lean_universe_after_apps` (live-checked with host Lean 4.37.1).
+  - `R3V-S4-03` (Medium): Replaced eager recursive `Mul` re-simplification in `vc.rs::SymExpr::simplify` with a single-pass `LinearForm` (`O(1)` lazy constant scaling + small-to-large merge + 2-adic even-scale flushing, zero `Opaque` subtree cloning).
+  - `R3V-S4-04` (Medium): Added `SymExpr::select_ref` (used by `hoare.rs::load_stack`) and iterative `SymExpr::select_ref_presimplified` with metered `linear_const_diff_presimplified_metered` work charging in `vc_sexpr.rs::eval_hoare_prog` `"ld"|"load64"` (eliminating `st.mem.clone()` amplification).
+  - `R3V-S4-05` (Low): Fixed `PoolSlot.join` idempotence & associativity on `PConflict` (`va == lo`, `vb == la`, `la == lb`) in `stdlib/speculate_crdt_stress.glam` and added kernel-checked `law_pool_conflict_idem` and `law_pool_conflict_assoc` (`stress_test_10` green, `6/6` mutants killed).
+  - `R3V-S5-01` (Low): Escaped `c.backend` and `c.witness_trace` in `glam-db/src/vcs.rs::extract_spec_artifacts_entry` (`proofs/obligations.cert`) matching `hoare.rs::package_pcc_dir`.
+  - `R3V-S5-02` (Low): Stopped cleanly on `Err(DbError::UnknownCasNode(_))` for strictly pre-`base` ancestors in `glam-db/src/vcs.rs::collect_base_ancestors`, fixing `land_draft` on shallow bases with merge commits.
+  - `R3V-S5-03` (Low): Enforced `validate_ref_target` on both `proj` and `user` in `glam-cli/src/commands.rs::cmd_init`.
