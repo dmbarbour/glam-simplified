@@ -1,7 +1,7 @@
 # Pre-Phase-5 Post-Overhaul Audit Plan (Paired V+H Convergence)
 
 - **Date:** 2027-01-02
-- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L); Round 2 (`R2-V` + `R2-H`) **CLOSED** (`35/35` C/H/M + `4/4` L); Round 3 Vertical (`R3-V`) **CLOSED** (`9/9` C/H/M + `5/5` L, `0` Critical); advancing to Round 3 Horizontal (`R3-H`) — final quota pass (Pass 6 of 6)
+- **Status:** **PAUSED AT QUOTA (3 Paired Rounds = 6 Passes Complete)** — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L); Round 2 (`R2-V` + `R2-H`) **CLOSED** (`35/35` C/H/M + `4/4` L); Round 3 (`R3-V` + `R3-H`) **CLOSED** (`18/18` C/H/M + `5/5` L, `0` Critical across all 8 slices); **Total: `112/112` C/H/M + `16/16` L fixed (`0` Critical in Round 3)** — Ready for User Review & Next-Step Decision
 - **Baseline Commit:** `45f285d` (`origin/main` synced; post-`ErasedIr`, GADT+Quotient, Linear-State-Lenses, `FlatSlab`/`BytesCodec`, `AutoPar`, and Deterministic Concurrency C1–C5; `237/237` fast [`14.884s`], `27/27` stress incl. `shuttle`/`loom`, `9/9` guardrails, `kernel_loc = 6,013 <= 6,030`, Lean 4.37.1 `23/23` Lake jobs / `42` `#print axioms` theorems / `0 sorryAx`)
 - **Predecessor:** [`PrePhase5Audit-2026-12-30.md`](PrePhase5Audit-2026-12-30.md) *(Archived — R1–R20 `569/569` C/H/M closed at `5f5955f`)*
 
@@ -55,7 +55,8 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
 | **R2** | `R2-V` (S1–S5) | `68af951` | 5 | 8 | 9 | 2 | **22** (+ 2 L) | **22/22** (+ 2/2 L) | `e9e3a4e` | 5 waves (`R2V-1..5`); `259/259` fast (`19.0s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6173<=6175`), Lean `23/23` jobs (`48` `#print axioms`) + 7 exports live-checked by Lean 4.37.1 |
 | **R2** | `R2-H` (HA–HC) | `e9e3a4e` | 3 | 5 | 5 | 2 | **13** (+ 2 L) | **13/13** (+ 2/2 L) | `00181c4` | 3 waves (`R2H-1..3`, incl. structural `autopar` cluster fix); `0` C/H/M in Kernel TCB/Lean/Concurrency/DB/Solver; `264/264` fast (`16.55s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6170<=6175`), live Lean 4.37.1 verified |
 | **R3** | `R3-V` (S1–S5) | `00181c4` | 0 | 5 | 4 | 5 | **9** (+ 5 L) | **9/9** (+ 5/5 L) | `f2011b1` | 3 waves (`R3V-1..3`); `0` Critical workspace-wide, `0` C/H/M in DB/CLI/Hash/Solver/Lean/Scripts; `272/272` fast (`16.65s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6175<=6175`), live Lean 4.37.1 verified |
-| **R3** | `R3-H` (HA–HC) | post-`R3V-3` | — | — | — | — | *(in progress)* | — | — | Final quota pass (Pass 6 of 6) on clean post-`R3-V` `main` |
+| **R3** | `R3-H` (HA–HC) | `0594159` | 0 | 5 | 4 | 0 | **9** (+ 0 L) | **9/9** | `3bd9a19` | 3 waves (`R3H-1..3`); `0` Critical workspace-wide, `0` C/H/M in Kernel TCB/Lean/Concurrency/Cache-Poisoning/Wire/Solver/Hash/Eval; `279/279` fast (`16.74s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6172<=6175`), Lean `23/23` jobs (`48` `#print axioms`) + live Lean 4.37.1 export verified |
+| **Total** | **6 passes (3 pairs)** | `45f285d` → `3bd9a19` | **11** | **45** | **56** | **16** | **112** (+ 16 L) | **112/112** (+ 16/16 L) | `3bd9a19` | Quota reached; paused for user review & decision |
 
 ---
 
@@ -214,3 +215,27 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
   - `R3V-S5-01` (Low): Escaped `c.backend` and `c.witness_trace` in `glam-db/src/vcs.rs::extract_spec_artifacts_entry` (`proofs/obligations.cert`) matching `hoare.rs::package_pcc_dir`.
   - `R3V-S5-02` (Low): Stopped cleanly on `Err(DbError::UnknownCasNode(_))` for strictly pre-`base` ancestors in `glam-db/src/vcs.rs::collect_base_ancestors`, fixing `land_draft` on shallow bases with merge commits.
   - `R3V-S5-03` (Low): Enforced `validate_ref_target` on both `proj` and `user` in `glam-cli/src/commands.rs::cmd_init`.
+
+### Pass `R3-H` (Horizontal Cross-Cutting HA–HC — Base `0594159` — **9/9 C/H/M + 0/0 L Fixed, 0 Critical**)
+
+- **Zero-Finding Domains Verified Clean:** Kernel TCB soundness, Lean 4.37.1 `GlamKernel` metatheory, Concurrency / Atomicity / Lock-Order (`glam-eval`/`glam-verify`/`glam-db`), Cache-Key Completeness / Cache-Poisoning, Wire Codecs & Canonical Hashing, Trust Boundaries / Injection / Filesystem Safety, `glam-hash`, `glam-eval`, and `glam-solver`.
+- **Wave `R3H-1` (`glam-obj::autopar`, `glam-obj::cache`, `glam-obj::resolve`, `glam-db::vcs`, commit `0733326`, merged `792c950`):**
+  - `R3H-HB-01` (High): Tracked `EffectAcc.touched_paths` (field paths mutated by dead `ArraySet`, `ConfluentAccum`, or callee summaries even when the outer struct drops them) in `autopar.rs`, preventing `ProjPlan::Erase` from pruning live inputs of dead expressions.
+  - `R3H-HB-02` (Medium): Registered canonical synthetic records (`"{...}"`) inside `SlotDeclCache` (`cache.rs`) and `resolve.rs::{build_mode_env, compute_layer_and_impl_hashes}` so `prior_mult` inference never misclassifies record-typed cooperative overrides as linear.
+  - `R3H-HB-03` (Medium): Hardened `vcs.rs::{collect_intervening_changes, collect_draft_chain}` shallow-bundle cutoff fallbacks so missing pre-`base` ancestors never drop reachable sibling branches during `land_draft`.
+- **Wave `R3H-2` (`glam-kernel`, `glam-obj`, commit `b473353`, merged `2b09a24`):**
+  - `R3H-HC-01` (High): Split `resolve.rs::LowerCtx<'s, 'm>` lifetimes to eliminate all 11 `.cloned()` copies of `TraitInfo`/`RawStructInfo` and the per-match `BTreeMap` rebuild in `lower_match_data`.
+  - `R3H-HC-02` (High): Wrapped `glam_kernel::Env.inductives` in `Arc<BTreeMap<...>>` (`kernel_loc = 6,172 <= 6,175`), introduced RAII `EnvOverlayGuard<'a>` + `EnvSink` in `cache.rs` (replacing `O(N^2)` `Env::clone()` sites across `cache.rs`, `infer.rs`, and `sexpr.rs`), and added `strip_shadowed_base_slots` (`O(min(|env|, |obj.slots|))`) across `cache.rs`, `ir.rs`, and `autopar.rs`.
+  - `R3H-HC-03` (High): Replaced `O(L^2 * K)` lower-layer `PriorImpl` dependency sweeps with incremental `cum_prior_ifaces`/`cum_prior_impls` accumulation, `l.deps.len()` prefix metering, and `MAX_PRIOR_ELAB_NODES` enforcement across `cache.rs`, `resolve.rs`, `infer.rs`, and `sexpr.rs`.
+- **Wave `R3H-3` (`glam-verify`, `glam-obj`, `glam-cli`, commit `6e23088`, merged `3bd9a19`):**
+  - `R3H-HA-01` (High): Added bounded `whnf_unwrap_erased_ty` (peeling Lean-erased `LazyTy`/`BorrowTy` chains alongside `whnf`) across all expected-type/codomain analyzers in `lean_export.rs` (`sort_codomain_arity_and_sort`, `comp_borrow_codomain_arity`, `native_prop_codomain_arity`, `expr_may_produce_promoted_type`, `rewrite_pi_codomain_to_prop`, `rewrite_lean_prop_type_for_val`, `effective_lean_universe_of_type`, `effective_lean_universe_after_apps`, `check_no_promoted_universe_clash`, `emit_term` `Term::If`); live-verified with host Lean 4.37.1 (`0` errors, `0` warnings, `0` axioms).
+  - `R3H-HC-04` (Medium): Replaced the `O(N^2)` skip-propagation loop in `lean_export.rs::export_resolved_object_to_lean` with an `O(V + E)` reverse-adjacency `HashMap` + `VecDeque` worklist.
+  - `R3H-HA-02` (Medium): Exported lossless `print_resolved_slot_in_object` in `glam-obj/src/sexpr.rs` (sharing full schema/env/overlay setup with `print_resolved_object`), wired `glam view --src <slot>` in `glam-cli/src/commands.rs`, and replaced all 6 `SlotPath::new(s.split('.'))` sites with `SlotPath::from_dotted(s)` so root slot `.` is addressable across CLI commands.
+
+---
+
+## 5. End-of-Quota Summary & Gate Snapshot (`3bd9a19`)
+
+- **Convergence Shape:** `39` (`R1-V`) → `20` (`R1-H`) → `22` (`R2-V`) → `13` (`R2-H`) → `9` (`R3-V`, `0` Critical) → `9` (`R3-H`, `0` Critical).
+- **Hard Guardrails (`9/9 [OK]`):** `#![forbid(unsafe_code)]`, `0` default third-party deps in the 5 core crates, `0` clippy warnings, `kernel_loc = 6,172 <= 6,175`, warm `fast_gate_s = 16.736 s <= 30.0 s`, `279/279` fast tests, `28/28` stress tests (`--all-stress`, incl. `shuttle`, `loom`, external `z3`/`cvc5`), Lean 4.37.1 `23/23` Lake jobs (`48` `#print axioms` theorems, `0` warnings, `0 sorryAx`).
+- **Residual Concentration:** All 9 findings in `R3-H` fell into 3 localized areas (`glam-obj` `O(N^2)` scaling + `autopar` dead-expr projection, `lean_export.rs` `LazyTy`/`BorrowTy` unwrapping + skip worklist, and `glam-cli` single-slot printer/root-dot parsing); core TCB (`glam-kernel`), `glam-hash`, `glam-eval`, `glam-solver`, concurrency, wire codecs, and cache-key soundness were `0`-finding clean.
