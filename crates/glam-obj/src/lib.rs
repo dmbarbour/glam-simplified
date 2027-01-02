@@ -12116,4 +12116,102 @@ mod tests {
             Err(ObjError::KernelCheckFailed { .. })
         ));
     }
+
+    #[test]
+    fn audit_r1v_2_split_state_mixed_nominal_and_lens_metering() {
+        let env = builtin_runtime_env();
+
+        // 1. R1V-S2-10: `:split-state` with nominal Left (`:linear`) and structural Right (`:struct`)
+        //    MUST type-check AND reassemble the exact updated Right field (not Var(0) inside Left!).
+        {
+            let src = r#"(:tx
+              (:struct :linear Whole (a : :U64) (b : :U64) (c : :U64))
+              (:struct :linear LeftNom (a : :U64))
+              (:struct RightStruct (b : :U64))
+              (:introduce step : (:-> (! Whole) Whole) =
+                (:lam ((!w : Whole))
+                  (:split-state Whole !w LeftNom RightStruct ((!l) ($r))
+                    (:let (!l2 : LeftNom)
+                      (:match !l LeftNom LeftNom (:arm Mk ($av) (:ctor LeftNom.Mk (:u64.add.wrap $av 10))))
+                      (:let ($r2 : RightStruct)
+                        (:record (b (:u64.add.wrap (:proj $r b) 20)))
+                        (:pair (! !l2) $r2 : (:sigma (!x : LeftNom) RightStruct)))))))
+              (:introduce out : :U64 =
+                (:let (!w2 : Whole) (step (:ctor Whole.Mk 1 2 3))
+                  (:match !w2 Whole :U64
+                    (:arm Mk ($a $b $c)
+                      (:u64.add.wrap (:u64.mul.wrap $a 100) (:u64.add.wrap (:u64.mul.wrap $b 10) $c)))))))"#;
+            let doc = parse_tx_sexpr(src).expect("parse mixed split-state");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let rep = check_object(&mut store, &mut cache, &env, h)
+                .expect("R1V-S2-10: nominal Left + structural Right split-state must check");
+            let (mut kenv, term, _, _) =
+                ir::build_layer_kernel_env(&rep.resolved, &env, &SlotPath::single("out"), None)
+                    .expect("build env");
+            if let Some(ResolvedSlot::Term { layers, .. }) =
+                rep.resolved.slots.get(&SlotPath::single("step"))
+            {
+                let l = layers.last().unwrap();
+                kenv.insert_transparent(
+                    glam_kernel::GlobalKey::Slot("step".into()),
+                    l.contract.clone(),
+                    l.term.clone(),
+                );
+            }
+            let nf = glam_kernel::whnf(&kenv, &term, 50_000).expect("whnf");
+            // a = 1+10 = 11, b = 2+20 = 22, c = 3 -> 11*100 + 22*10 + 3 = 1323
+            assert_eq!(
+                nf,
+                glam_kernel::Term::u64_val(1323),
+                "R1V-S2-10: RightStruct field b must be preserved as 22 (total 1323)"
+            );
+        }
+
+        // 2. R1V-S2-12: Nested non-nominal `:struct` DAG amplified through `:focus` / `:zoom`
+        //    must hit `ResourceLimitExceeded` before exponential AST cloning OOMs!
+        {
+            let mut s = String::from("(:tx\n  (:struct S0 (a : :U64) (b : :U64))\n");
+            for i in 1..=11 {
+                s.push_str(&format!(
+                    "  (:struct S{i} (a : ^S{}) (b : ^S{}))\n",
+                    i - 1,
+                    i - 1
+                ));
+            }
+            s.push_str("  (:struct Big (x : ^S11) (y : :U64))\n");
+            s.push_str("  (:introduce bomb : (:-> ($ Big) Big) = (:lam (($b : Big)) ");
+            for i in 0..40 {
+                let prev = if i == 0 {
+                    "$b".to_string()
+                } else {
+                    format!("$b{}", i - 1)
+                };
+                s.push_str(&format!(
+                    "(:let ($b{i} : Big) (:focus Big {prev} y ($y) $y) "
+                ));
+            }
+            s.push_str("$b39");
+            for _ in 0..40 {
+                s.push(')');
+            }
+            s.push_str(")))");
+            let doc = parse_tx_sexpr(&s).expect("parse lens bomb");
+            let mut store = SpecStore::new();
+            let h = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let res = check_object(&mut store, &mut cache, &env, h);
+            assert!(
+                matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
+                "R1V-S2-12: repeated non-nominal :focus over DAG struct must hit ResourceLimitExceeded, got {res:?}"
+            );
+        }
+    }
 }
