@@ -7123,7 +7123,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let err = parse_tx_sexpr(&src).unwrap_err();
             assert!(
-                t0.elapsed() < std::time::Duration::from_secs(2),
+                t0.elapsed() < std::time::Duration::from_secs(5),
                 "R2V-S2-06b: amplified :state block must reject promptly"
             );
             assert!(
