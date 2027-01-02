@@ -37,7 +37,13 @@ pub const DEFAULT_MAX_TRIE_DEPTH: usize = 5;
 const MAX_INDEX_SET_TERMS: usize = 8;
 const MAX_FIXED_POINT_ROUNDS: usize = 16;
 const MAX_CHAIN_WINDOW: usize = 128;
-const MAX_AUTOPAR_REWRITE_DEPTH: usize = 256;
+const MAX_AUTOPAR_REWRITE_DEPTH: usize = 64;
+/// Cap total stored elements in `Rewriter::free_vars_cache` to prevent `O(N^2)` RAM blowup (`R1H-HC-05`).
+const MAX_FREE_VARS_CACHE_ELEMS: usize = 500_000;
+/// Cap innermost free-var candidates checked per chain-start step (`R1H-HC-05`).
+const MAX_CHAIN_CANDIDATES: usize = 16;
+/// Cap transitive layers checked per `ConfluentAccum` law cone (`R1H-HC-08`).
+const MAX_CONFLUENT_LAW_CONE_LAYERS: usize = 256;
 
 /// Configuration for static opportunistic auto-parallelism.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -842,33 +848,57 @@ pub fn extract_confluent_ops(obj: &ResolvedObject) -> Vec<ConfluentOpInfo> {
 }
 
 /// Returns `true` if `root_slot` or any slot transitively referenced by its proof terms/contracts
-/// is an unproven `ResolvedSlot::Abstract` or contains a `GlobalKey::Meta` (`R1V-S2-09`).
-fn slot_cone_has_abstract(obj: &ResolvedObject, root_slot: &SlotPath) -> bool {
+/// Collect the transitive `(SlotPath, layer_idx)` cone rooted at `roots`, returning `None` if
+/// any reached slot is `ResolvedSlot::Abstract`, contains `GlobalKey::Meta`, has an invalid
+/// `Prior` reference at layer 0, or exceeds `MAX_CONFLUENT_LAW_CONE_LAYERS` (`R1V-S2-09`, `R1H-HC-08`).
+fn collect_concrete_slot_cone(
+    obj: &ResolvedObject,
+    roots: &[SlotPath],
+) -> Option<Vec<(SlotPath, usize)>> {
     let mut visited: HashSet<(SlotPath, usize)> = HashSet::new();
     let mut worklist: Vec<(SlotPath, usize)> = Vec::new();
+    let mut ordered: Vec<(SlotPath, usize)> = Vec::new();
     let enqueue = |sp: SlotPath,
                    lidx: Option<usize>,
                    obj: &ResolvedObject,
                    visited: &mut HashSet<(SlotPath, usize)>,
-                   worklist: &mut Vec<(SlotPath, usize)>|
+                   worklist: &mut Vec<(SlotPath, usize)>,
+                   ordered: &mut Vec<(SlotPath, usize)>|
      -> bool {
         match obj.slots.get(&sp) {
-            Some(ResolvedSlot::Abstract { .. }) => true,
+            Some(ResolvedSlot::Abstract { .. }) => false,
             Some(ResolvedSlot::Term { layers, .. }) => {
                 if layers.is_empty() {
-                    return false;
+                    return true;
                 }
-                let li = lidx.unwrap_or(layers.len() - 1).min(layers.len() - 1);
+                let li = match lidx {
+                    Some(i) if i < layers.len() => i,
+                    Some(_) => return false,
+                    None => layers.len() - 1,
+                };
                 if visited.insert((sp.clone(), li)) {
+                    if ordered.len() >= MAX_CONFLUENT_LAW_CONE_LAYERS {
+                        return false;
+                    }
+                    ordered.push((sp.clone(), li));
                     worklist.push((sp, li));
                 }
-                false
+                true
             }
-            _ => false,
+            _ => true,
         }
     };
-    if enqueue(root_slot.clone(), None, obj, &mut visited, &mut worklist) {
-        return true;
+    for root in roots {
+        if !enqueue(
+            root.clone(),
+            None,
+            obj,
+            &mut visited,
+            &mut worklist,
+            &mut ordered,
+        ) {
+            return None;
+        }
     }
     while let Some((sp, li)) = worklist.pop() {
         let Some(ResolvedSlot::Term { layers, .. }) = obj.slots.get(&sp) else {
@@ -881,40 +911,43 @@ fn slot_cone_has_abstract(obj: &ResolvedObject, root_slot: &SlotPath) -> bool {
         while let Some(t) = tstack.pop() {
             match t {
                 Term::Global(GlobalKey::Slot(s)) => {
-                    if enqueue(
+                    if !enqueue(
                         SlotPath::from_dotted(s),
                         None,
                         obj,
                         &mut visited,
                         &mut worklist,
+                        &mut ordered,
                     ) {
-                        return true;
+                        return None;
                     }
                 }
                 Term::Global(GlobalKey::Layer { slot, idx }) => {
-                    if enqueue(
+                    if !enqueue(
                         SlotPath::from_dotted(slot),
                         Some(*idx as usize),
                         obj,
                         &mut visited,
                         &mut worklist,
+                        &mut ordered,
                     ) {
-                        return true;
+                        return None;
                     }
                 }
                 Term::Global(GlobalKey::Prior(s)) => {
-                    let prev = li.saturating_sub(1);
-                    if enqueue(
+                    let prev = li.checked_sub(1)?;
+                    if !enqueue(
                         SlotPath::from_dotted(s),
                         Some(prev),
                         obj,
                         &mut visited,
                         &mut worklist,
+                        &mut ordered,
                     ) {
-                        return true;
+                        return None;
                     }
                 }
-                Term::Global(GlobalKey::Meta(_)) => return true,
+                Term::Global(GlobalKey::Meta(_)) => return None,
                 _ => {}
             }
             let _ = t.try_visit_children(&mut |_, c| {
@@ -923,22 +956,40 @@ fn slot_cone_has_abstract(obj: &ResolvedObject, root_slot: &SlotPath) -> bool {
             });
         }
     }
-    false
+    Some(ordered)
 }
 
-/// Kernel-check all 4 `ConfluentAccum` law slots against `base_env` (`R1V-S2-09`) so unchecked
-/// `ResolvedObject`s cannot sneak forged commutativity/associativity proofs past `autopar`.
+fn slot_cone_has_abstract(obj: &ResolvedObject, root_slot: &SlotPath) -> bool {
+    collect_concrete_slot_cone(obj, std::slice::from_ref(root_slot)).is_none()
+}
+
+/// Kernel-check ALL transitive layers in the cone of all 4 `ConfluentAccum` law slots against
+/// `base_env` (`R1V-S2-09`, `R1H-HC-08`) so unchecked `ResolvedObject`s cannot sneak forged
+/// commutativity/associativity proofs through lower `prior` layers or opaque helper lemmas!
 fn verify_confluent_op_laws(obj: &ResolvedObject, base_env: &Env, cop: &ConfluentOpInfo) -> bool {
+    let mut roots = Vec::with_capacity(4);
     for leaf in ["law_id_left", "law_id_right", "law_assoc", "law_comm"] {
         let mut segs = cop.instance_prefix.0.clone();
         segs.push(leaf.to_string());
         let sp = SlotPath::new(segs);
-        let Ok((kenv, term, contract, _)) = build_layer_kernel_env(obj, base_env, &sp, None) else {
+        if !matches!(obj.slots.get(&sp), Some(ResolvedSlot::Term { .. })) {
+            return false;
+        }
+        roots.push(sp);
+    }
+    let Some(cone) = collect_concrete_slot_cone(obj, &roots) else {
+        return false;
+    };
+    let mut ind_cache = base_env.clone();
+    for (sp, li) in cone {
+        let Ok((kenv, term, contract, _)) = build_layer_kernel_env(obj, &ind_cache, &sp, Some(li))
+        else {
             return false;
         };
         if glam_kernel::check(&kenv, &term, &contract).is_err() {
             return false;
         }
+        ind_cache.merge_inductives_from(&kenv);
     }
     true
 }
@@ -1490,6 +1541,20 @@ impl EffectAcc {
 
     fn is_excl_overlapping(&self, path: &[usize]) -> bool {
         self.writes_excl.iter().any(|w| paths_overlap(w, path))
+    }
+
+    /// `R1H-HB-01`: true iff any `array_reads` entry overlaps `path` (exact, ancestor, or descendant).
+    fn is_array_read_overlapping(&self, path: &[usize]) -> bool {
+        self.array_reads
+            .iter()
+            .any(|(p, iset)| !iset.is_empty() && paths_overlap(p, path))
+    }
+
+    /// `R1H-HB-01`: true iff any strictly-different `array_reads` entry (ancestor/descendant) overlaps `path`.
+    fn is_array_read_overlapping_other(&self, path: &[usize]) -> bool {
+        self.array_reads
+            .iter()
+            .any(|(p, iset)| !iset.is_empty() && p.as_slice() != path && paths_overlap(p, path))
     }
 }
 
@@ -2524,7 +2589,9 @@ fn extract_trie_from_state_out(
         AbsVal::Origin(p) if p == path => {
             if acc.is_excl_overlapping(path) {
                 FieldTrie::Leaf(FieldAccess::ExclusiveWrite)
-            } else if acc.is_read_overlapping(path) {
+            } else if acc.is_read_overlapping(path) || acc.is_array_read_overlapping_other(path) {
+                // `R1H-HB-01`: descendant/ancestor `ArrayGet` reads (e.g. `s.inner.arr[0]` while
+                // returning `s.inner = Origin([0])`) MUST mark `path` ReadOnly, NEVER Untouched!
                 FieldTrie::Leaf(FieldAccess::ReadOnly)
             } else if let Some(ar) = acc.array_reads.get(path)
                 && !ar.is_empty()
@@ -2542,7 +2609,10 @@ fn extract_trie_from_state_out(
             }
         }
         AbsVal::Confluent { path: cp, op_id } if cp == path => {
-            if acc.is_excl_overlapping(path) || acc.is_read_overlapping(path) {
+            if acc.is_excl_overlapping(path)
+                || acc.is_read_overlapping(path)
+                || acc.is_array_read_overlapping(path)
+            {
                 FieldTrie::Leaf(FieldAccess::ExclusiveWrite)
             } else {
                 FieldTrie::Leaf(FieldAccess::ConfluentWrite(*op_id))
@@ -2553,7 +2623,11 @@ fn extract_trie_from_state_out(
             reads,
             writes,
         } if ap == path => {
-            if acc.is_excl_overlapping(path) || acc.is_read_overlapping(path) || writes.is_all() {
+            if acc.is_excl_overlapping(path)
+                || acc.is_read_overlapping(path)
+                || acc.is_array_read_overlapping_other(path)
+                || writes.is_all()
+            {
                 FieldTrie::Leaf(FieldAccess::ExclusiveWrite)
             } else {
                 let total_reads = match acc.array_reads.get(path) {
@@ -2638,9 +2712,22 @@ fn analyze_expr_footprint(
     state_env_pos: usize,
 ) -> (StateRetShape, FieldTrie, IrCost, bool) {
     let mut env = env_template.to_vec();
-    env[state_env_pos] = AbsVal::Origin(Vec::new());
+    analyze_expr_footprint_in_buf(ctx, expr, &mut env, state_env_pos)
+}
+
+/// Zero-allocation reusable-buffer variant of `analyze_expr_footprint` (`R1H-HC-05`).
+fn analyze_expr_footprint_in_buf(
+    ctx: &AnalyzerCtx<'_>,
+    expr: IrId,
+    env: &mut Vec<AbsVal>,
+    state_env_pos: usize,
+) -> (StateRetShape, FieldTrie, IrCost, bool) {
+    let orig_len = env.len();
+    let saved = std::mem::replace(&mut env[state_env_pos], AbsVal::Origin(Vec::new()));
     let mut acc = EffectAcc::new();
-    let ret_val = ctx.eval_abs(expr, &mut env, &mut acc, 0);
+    let ret_val = ctx.eval_abs(expr, env, &mut acc, 0);
+    env.truncate(orig_len);
+    env[state_env_pos] = saved;
     let (shape, st_out) = match ret_val {
         AbsVal::Pair(st, side) => {
             acc.mark_read(&side);
@@ -3353,6 +3440,7 @@ fn remap_ir_levels(
     remap_ir_levels_depth(arena, root, old_depth, new_depth, level_map, cutoff, 0)
 }
 
+#[inline(never)]
 fn remap_ir_levels_depth(
     arena: &mut IrArena,
     root: IrId,
@@ -3367,24 +3455,142 @@ fn remap_ir_levels_depth(
             "autopar remap_ir_levels depth limit exceeded".into(),
         ));
     }
-    // `R1V-S2-14`: peel `Let` spines iteratively so deep chains stay `O(1)` Rust stack!
-    if matches!(arena.node(root), IrNode::Let { .. }) {
-        let mut frames: Vec<(IrOwn, IrId)> = Vec::new();
+    // `R1V-S2-14` & `R1H-HC-05`: peel `Let`, `LetPair`, AND `ParState` spines iteratively so
+    // arbitrary sequential chains stay `O(1)` Rust stack!
+    enum RemapSpineFrame {
+        Let {
+            own: IrOwn,
+            val: IrId,
+        },
+        LetPair {
+            own1: IrOwn,
+            own2: IrOwn,
+            scrut: IrId,
+        },
+        ParState {
+            state_in: IrId,
+            state_in_linear: bool,
+            empty_slots: Vec<u32>,
+            branches: Vec<IrParBranch>,
+            join: JoinPlan,
+            state_own: IrOwn,
+            side_owns: Vec<IrOwn>,
+        },
+    }
+    if matches!(
+        arena.node(root),
+        IrNode::Let { .. } | IrNode::LetPair { .. } | IrNode::ParState { .. }
+    ) {
+        let mut frames: Vec<RemapSpineFrame> = Vec::new();
         let mut cur = root;
         let mut cur_cut = cutoff;
-        while let IrNode::Let { own, val, body } = arena.node(cur) {
-            let nv = remap_ir_levels_depth(
-                arena,
-                val,
-                old_depth,
-                new_depth,
-                level_map,
-                cur_cut,
-                rec_depth + 1,
-            )?;
-            frames.push((own, nv));
-            cur_cut += 1;
-            cur = body;
+        loop {
+            match arena.node(cur) {
+                IrNode::Let { own, val, body } => {
+                    let nv = remap_ir_levels_depth(
+                        arena,
+                        val,
+                        old_depth,
+                        new_depth,
+                        level_map,
+                        cur_cut,
+                        rec_depth + 1,
+                    )?;
+                    frames.push(RemapSpineFrame::Let { own, val: nv });
+                    cur_cut += 1;
+                    cur = body;
+                }
+                IrNode::LetPair {
+                    own1,
+                    own2,
+                    scrut,
+                    body,
+                } => {
+                    let ns = remap_ir_levels_depth(
+                        arena,
+                        scrut,
+                        old_depth,
+                        new_depth,
+                        level_map,
+                        cur_cut,
+                        rec_depth + 1,
+                    )?;
+                    frames.push(RemapSpineFrame::LetPair {
+                        own1,
+                        own2,
+                        scrut: ns,
+                    });
+                    cur_cut += u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
+                    cur = body;
+                }
+                IrNode::ParState { plan } => {
+                    let orig = arena.par_plan(plan).clone();
+                    let ns = remap_ir_levels_depth(
+                        arena,
+                        orig.state_in,
+                        old_depth,
+                        new_depth,
+                        level_map,
+                        cur_cut,
+                        rec_depth + 1,
+                    )?;
+                    let mut new_branches = Vec::with_capacity(orig.branches.len());
+                    for br in orig.branches {
+                        let ne = remap_ir_levels_depth(
+                            arena,
+                            br.expr,
+                            old_depth,
+                            new_depth,
+                            level_map,
+                            cur_cut + 1,
+                            rec_depth + 1,
+                        )?;
+                        let mut fset: Vec<u32> = collect_free_vars(arena, ne)
+                            .into_iter()
+                            .filter_map(|v| v.checked_sub(1))
+                            .collect();
+                        fset.sort_unstable();
+                        new_branches.push(IrParBranch {
+                            expr: ne,
+                            input_proj: br.input_proj,
+                            ret_shape: br.ret_shape,
+                            branch_state_own: br.branch_state_own,
+                            free_outer_vars: fset,
+                        });
+                    }
+                    // `R1H-HA-02` / `R1H-HB-02`: mirror `IrNode::Var` cutoff handling on nested
+                    // `ParState` `SymBound`s and fail closed if any level is missing!
+                    let remap_bound = |v: u32| -> Option<SymBound> {
+                        if v < cur_cut {
+                            return Some(SymBound::VarPlus {
+                                outer_db: v,
+                                off: 0,
+                            });
+                        }
+                        let rel = v - cur_cut;
+                        let old_lvl = old_depth.checked_sub(rel + 1)?;
+                        let new_lvl = *level_map.get(&old_lvl)?;
+                        Some(SymBound::VarPlus {
+                            outer_db: cur_cut + (new_depth - 1 - new_lvl),
+                            off: 0,
+                        })
+                    };
+                    let njoin = remap_join_plan(&orig.join, &remap_bound)?;
+                    let cont_add = 1 + orig.side_owns.len() as u32;
+                    frames.push(RemapSpineFrame::ParState {
+                        state_in: ns,
+                        state_in_linear: orig.state_in_linear,
+                        empty_slots: orig.empty_slots,
+                        branches: new_branches,
+                        join: njoin,
+                        state_own: orig.state_own,
+                        side_owns: orig.side_owns,
+                    });
+                    cur_cut += cont_add;
+                    cur = orig.cont;
+                }
+                _ => break,
+            }
         }
         let mut acc = remap_ir_levels_depth(
             arena,
@@ -3395,12 +3601,43 @@ fn remap_ir_levels_depth(
             cur_cut,
             rec_depth + 1,
         )?;
-        for (own, nv) in frames.into_iter().rev() {
-            acc = arena.push_node(IrNode::Let {
-                own,
-                val: nv,
-                body: acc,
-            })?;
+        for frame in frames.into_iter().rev() {
+            acc = match frame {
+                RemapSpineFrame::Let { own, val } => arena.push_node(IrNode::Let {
+                    own,
+                    val,
+                    body: acc,
+                })?,
+                RemapSpineFrame::LetPair { own1, own2, scrut } => {
+                    arena.push_node(IrNode::LetPair {
+                        own1,
+                        own2,
+                        scrut,
+                        body: acc,
+                    })?
+                }
+                RemapSpineFrame::ParState {
+                    state_in,
+                    state_in_linear,
+                    empty_slots,
+                    branches,
+                    join,
+                    state_own,
+                    side_owns,
+                } => {
+                    let pid = arena.push_par_plan(IrParPlan {
+                        state_in,
+                        state_in_linear,
+                        empty_slots,
+                        branches,
+                        join,
+                        cont: acc,
+                        state_own,
+                        side_owns,
+                    })?;
+                    arena.push_node(IrNode::ParState { plan: pid })?
+                }
+            };
         }
         return Ok(acc);
     }
@@ -3531,38 +3768,7 @@ fn remap_ir_levels_depth(
             )?;
             arena.push_node(IrNode::Pair { fst: nf, snd: ns })
         }
-        IrNode::LetPair {
-            own1,
-            own2,
-            scrut,
-            body,
-        } => {
-            let ns = remap_ir_levels_depth(
-                arena,
-                scrut,
-                old_depth,
-                new_depth,
-                level_map,
-                cutoff,
-                rec_depth + 1,
-            )?;
-            let add = u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
-            let nb = remap_ir_levels_depth(
-                arena,
-                body,
-                old_depth,
-                new_depth,
-                level_map,
-                cutoff + add,
-                rec_depth + 1,
-            )?;
-            arena.push_node(IrNode::LetPair {
-                own1,
-                own2,
-                scrut: ns,
-                body: nb,
-            })
-        }
+        IrNode::LetPair { .. } => unreachable!("handled iteratively above"),
         IrNode::Ctor {
             data,
             ctor_idx,
@@ -3758,80 +3964,15 @@ fn remap_ir_levels_depth(
                 fallback: nf,
             })
         }
-        IrNode::ParState { plan } => {
-            let orig = arena.par_plan(plan).clone();
-            let ns = remap_ir_levels_depth(
-                arena,
-                orig.state_in,
-                old_depth,
-                new_depth,
-                level_map,
-                cutoff,
-                rec_depth + 1,
-            )?;
-            let mut new_branches = Vec::with_capacity(orig.branches.len());
-            for br in orig.branches {
-                let ne = remap_ir_levels_depth(
-                    arena,
-                    br.expr,
-                    old_depth,
-                    new_depth,
-                    level_map,
-                    cutoff + 1,
-                    rec_depth + 1,
-                )?;
-                let mut fset: Vec<u32> = collect_free_vars(arena, ne)
-                    .into_iter()
-                    .filter_map(|v| v.checked_sub(1))
-                    .collect();
-                fset.sort_unstable();
-                new_branches.push(IrParBranch {
-                    expr: ne,
-                    input_proj: br.input_proj,
-                    ret_shape: br.ret_shape,
-                    branch_state_own: br.branch_state_own,
-                    free_outer_vars: fset,
-                });
-            }
-            let remap_bound = |v: u32| -> Option<SymBound> {
-                let old_lvl = old_depth.checked_sub(v + 1)?;
-                let new_lvl = *level_map.get(&old_lvl)?;
-                Some(SymBound::VarPlus {
-                    outer_db: new_depth - 1 - new_lvl,
-                    off: 0,
-                })
-            };
-            let njoin = remap_join_plan(&orig.join, &remap_bound);
-            let cont_add = 1 + orig.side_owns.len() as u32;
-            let nc = remap_ir_levels_depth(
-                arena,
-                orig.cont,
-                old_depth,
-                new_depth,
-                level_map,
-                cutoff + cont_add,
-                rec_depth + 1,
-            )?;
-            let pid = arena.push_par_plan(IrParPlan {
-                state_in: ns,
-                state_in_linear: orig.state_in_linear,
-                empty_slots: orig.empty_slots,
-                branches: new_branches,
-                join: njoin,
-                cont: nc,
-                state_own: orig.state_own,
-                side_owns: orig.side_owns,
-            })?;
-            arena.push_node(IrNode::ParState { plan: pid })
-        }
+        IrNode::ParState { .. } => unreachable!("handled iteratively above"),
     }
 }
 
-fn remap_join_plan<F>(jp: &JoinPlan, f: &F) -> JoinPlan
+fn remap_join_plan<F>(jp: &JoinPlan, f: &F) -> Result<JoinPlan, ObjError>
 where
     F: Fn(u32) -> Option<SymBound>,
 {
-    match jp {
+    Ok(match jp {
         JoinPlan::KeepInput => JoinPlan::KeepInput,
         JoinPlan::TakeBranch(b) => JoinPlan::TakeBranch(*b),
         JoinPlan::ConfluentFold { op_slot, branches } => JoinPlan::ConfluentFold {
@@ -3841,42 +3982,59 @@ where
         JoinPlan::ArrayDisjointMerge {
             base_branch,
             patches,
-        } => JoinPlan::ArrayDisjointMerge {
-            base_branch: *base_branch,
-            patches: patches
-                .iter()
-                .map(|(b, p)| (*b, remap_patch_spec(p, f)))
-                .collect(),
-        },
+        } => {
+            let mut np = Vec::with_capacity(patches.len());
+            for (b, p) in patches {
+                np.push((*b, remap_patch_spec(p, f)?));
+            }
+            JoinPlan::ArrayDisjointMerge {
+                base_branch: *base_branch,
+                patches: np,
+            }
+        }
         JoinPlan::StitchCtor {
             data,
             ctor_idx,
             fields,
-        } => JoinPlan::StitchCtor {
-            data: *data,
-            ctor_idx: *ctor_idx,
-            fields: fields.iter().map(|c| remap_join_plan(c, f)).collect(),
-        },
-    }
+        } => {
+            let mut nf = Vec::with_capacity(fields.len());
+            for c in fields {
+                nf.push(remap_join_plan(c, f)?);
+            }
+            JoinPlan::StitchCtor {
+                data: *data,
+                ctor_idx: *ctor_idx,
+                fields: nf,
+            }
+        }
+    })
 }
 
-fn remap_patch_spec<F>(ps: &ArrayPatchSpec, f: &F) -> ArrayPatchSpec
+fn remap_patch_spec<F>(ps: &ArrayPatchSpec, f: &F) -> Result<ArrayPatchSpec, ObjError>
 where
     F: Fn(u32) -> Option<SymBound>,
 {
-    match ps {
+    Ok(match ps {
         ArrayPatchSpec::Range { lo, hi } => ArrayPatchSpec::Range {
-            lo: remap_sym_bound(*lo, f).unwrap_or(*lo),
-            hi: remap_sym_bound(*hi, f).unwrap_or(*hi),
+            lo: remap_sym_bound(*lo, f).ok_or_else(|| {
+                ObjError::ResourceLimitExceeded("autopar remap missing symbolic bound (lo)".into())
+            })?,
+            hi: remap_sym_bound(*hi, f).ok_or_else(|| {
+                ObjError::ResourceLimitExceeded("autopar remap missing symbolic bound (hi)".into())
+            })?,
         },
         ArrayPatchSpec::Stride { stride, rem } => ArrayPatchSpec::Stride {
             stride: *stride,
             rem: *rem,
         },
         ArrayPatchSpec::Multi(v) => {
-            ArrayPatchSpec::Multi(v.iter().map(|x| remap_patch_spec(x, f)).collect())
+            let mut out = Vec::with_capacity(v.len());
+            for x in v {
+                out.push(remap_patch_spec(x, f)?);
+            }
+            ArrayPatchSpec::Multi(out)
         }
-    }
+    })
 }
 
 /// One step extracted from a sequential `Let`/`LetPair` chain.
@@ -3923,12 +4081,22 @@ struct Rewriter<'a> {
     stats: AutoParStats,
     /// Bottom-up memoized sorted free-var de Bruijn indices per immutable `IrId` (`R1V-S2-14`).
     free_vars_cache: HashMap<IrId, Vec<u32>>,
+    /// Total elements cached in `free_vars_cache` (`R1H-HC-05` `O(N^2)` RAM guard).
+    free_vars_cache_elems: usize,
+    free_vars_budget_hit: bool,
+    /// Amortized `O(1)` reusable `AbsVal::Idx(VarPlus)` template buffer (`R1H-HC-05`).
+    abs_env_buf: Vec<AbsVal>,
+    /// Amortized `O(1)` reusable `AbsVal::Unknown` barrier buffer (`R1H-HC-05`).
+    unknown_env_buf: Vec<AbsVal>,
 }
 
 impl<'a> Rewriter<'a> {
     /// Iterative post-order bottom-up computation of sorted free runtime de Bruijn indices for
-    /// `root`, cached per immutable `IrId` so deep `Let` spines run in `O(N)` instead of `O(N^2)`.
+    /// `root`, cached per immutable `IrId` with total element budget (`R1V-S2-14`, `R1H-HC-05`).
     fn free_vars_cached(&mut self, root: IrId) -> &[u32] {
+        if self.free_vars_budget_hit {
+            return &[];
+        }
         if !self.free_vars_cache.contains_key(&root) {
             let mut stack: Vec<(IrId, bool)> = vec![(root, false)];
             while let Some((id, expanded)) = stack.pop() {
@@ -4172,6 +4340,12 @@ impl<'a> Rewriter<'a> {
                 }
                 out.sort_unstable();
                 out.dedup();
+                self.free_vars_cache_elems =
+                    self.free_vars_cache_elems.saturating_add(out.len().max(1));
+                if self.free_vars_cache_elems > MAX_FREE_VARS_CACHE_ELEMS {
+                    self.free_vars_budget_hit = true;
+                    return &[];
+                }
                 self.free_vars_cache.insert(id, out);
             }
         }
@@ -4194,6 +4368,7 @@ impl<'a> Rewriter<'a> {
             .collect()
     }
 
+    #[inline(never)]
     fn rewrite(
         &mut self,
         id: IrId,
@@ -4467,15 +4642,24 @@ impl<'a> Rewriter<'a> {
     }
 
     fn analyze_step_at_depth(
-        &self,
+        &mut self,
         expr: IrId,
         depth: u32,
         state_lvl: u32,
     ) -> (StateRetShape, FieldTrie, IrCost, bool) {
-        let mut env_template = Vec::with_capacity(depth as usize);
-        for lvl in 0..depth {
-            // Store absolute level `lvl` in `VarPlus.var` so remapping after wave reordering is exact!
-            env_template.push(AbsVal::Idx(AbsIdx::VarPlus { var: lvl, off: 0 }));
+        // `R1H-HC-05`: lazily grow reusable `abs_env_buf` once so deep `Let` spines stay `O(1)`!
+        let target_len = depth as usize;
+        let cur_len = self.abs_env_buf.len();
+        if cur_len < target_len {
+            self.abs_env_buf.reserve(target_len - cur_len);
+            for lvl in cur_len..target_len {
+                self.abs_env_buf.push(AbsVal::Idx(AbsIdx::VarPlus {
+                    var: lvl as u32,
+                    off: 0,
+                }));
+            }
+        } else if cur_len > target_len {
+            self.abs_env_buf.truncate(target_len);
         }
         let ctx = AnalyzerCtx {
             arena: self.arena,
@@ -4484,11 +4668,16 @@ impl<'a> Rewriter<'a> {
             confluent_by_slot: self.confluent_by_slot,
             cfg: self.cfg,
         };
-        analyze_expr_footprint(&ctx, expr, &env_template, state_lvl as usize)
+        analyze_expr_footprint_in_buf(&ctx, expr, &mut self.abs_env_buf, state_lvl as usize)
     }
 
-    fn expr_has_barrier(&self, expr: IrId, depth: u32) -> bool {
-        let mut env = vec![AbsVal::Unknown; depth as usize];
+    fn expr_has_barrier(&mut self, expr: IrId, depth: u32) -> bool {
+        let target_len = depth as usize;
+        if self.unknown_env_buf.len() < target_len {
+            self.unknown_env_buf.resize(target_len, AbsVal::Unknown);
+        } else {
+            self.unknown_env_buf.truncate(target_len);
+        }
         let mut acc = EffectAcc::new();
         let ctx = AnalyzerCtx {
             arena: self.arena,
@@ -4497,18 +4686,23 @@ impl<'a> Rewriter<'a> {
             confluent_by_slot: self.confluent_by_slot,
             cfg: self.cfg,
         };
-        let _ = ctx.eval_abs(expr, &mut env, &mut acc, 0);
+        let _ = ctx.eval_abs(expr, &mut self.unknown_env_buf, &mut acc, 0);
+        self.unknown_env_buf.truncate(target_len);
         acc.has_barrier
     }
 
     /// Try to detect and rewrite a sequential state-threading `Let`/`LetPair` chain starting at
     /// `start_id` (returns `Ok(None)` if `start_id` does not begin a `>= 2`-step chain).
+    #[inline(never)]
     fn try_rewrite_chain(
         &mut self,
         start_id: IrId,
         lvl_owns: &mut Vec<IrOwn>,
         rw_depth: usize,
     ) -> Result<Option<IrId>, ObjError> {
+        if self.free_vars_budget_hit {
+            return Ok(None);
+        }
         let start_depth = lvl_owns.len() as u32;
         // Check if `start_id` begins a state-threading chain on some live variable `init_state_lvl`.
         let first_val = match self.arena.node(start_id) {
@@ -4522,8 +4716,12 @@ impl<'a> Rewriter<'a> {
                 .iter()
                 .filter_map(|&db| start_depth.checked_sub(db + 1))
                 .collect();
+            if self.free_vars_budget_hit {
+                return Ok(None);
+            }
             v.sort_unstable();
             v.reverse(); // prefer innermost bound candidate state var first
+            v.truncate(MAX_CHAIN_CANDIDATES);
             v
         };
         let expected_shape = match self.arena.node(start_id) {
@@ -5460,6 +5658,10 @@ pub fn autopar_ir_program(
         cfg,
         stats: AutoParStats::default(),
         free_vars_cache: HashMap::new(),
+        free_vars_cache_elems: 0,
+        free_vars_budget_hit: false,
+        abs_env_buf: Vec::new(),
+        unknown_env_buf: Vec::new(),
     };
 
     let mut slot_roots = HashMap::new();
@@ -5646,6 +5848,190 @@ mod tests {
                 t0.elapsed().as_secs_f64() < 5.0,
                 "R1V-S2-14: 2000-deep Let chain took {:.2}s (must be < 5s even under parallel load)",
                 t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    #[test]
+    fn audit_r1h_2_autopar_array_reads_overlap_parstate_cutoff_and_confluent_cone() {
+        // 1. R1H-HB-01: Overlapping `array_reads` at descendant `[0, 0]` MUST prevent `Origin([0])`
+        //    from collapsing to `Untouched`, and MUST widen `Confluent([0])` to `ExclusiveWrite`!
+        {
+            let mut acc = EffectAcc::new();
+            acc.array_reads.insert(
+                vec![0, 0],
+                IndexSet::singleton(IndexAccess::Range {
+                    lo: SymBound::Const(0),
+                    hi: SymBound::Const(1),
+                }),
+            );
+            let mut path = vec![0];
+            let t_origin =
+                extract_trie_from_state_out(&AbsVal::Origin(vec![0]), &acc, &mut path, 4);
+            assert_eq!(
+                t_origin,
+                FieldTrie::Leaf(FieldAccess::ReadOnly),
+                "R1H-HB-01: Origin([0]) with descendant array_reads[[0,0]] must be ReadOnly, NOT Untouched"
+            );
+            let t_conf = extract_trie_from_state_out(
+                &AbsVal::Confluent {
+                    path: vec![0],
+                    op_id: 0,
+                },
+                &acc,
+                &mut path,
+                4,
+            );
+            assert_eq!(
+                t_conf,
+                FieldTrie::Leaf(FieldAccess::ExclusiveWrite),
+                "R1H-HB-01: Confluent([0]) with overlapping array_reads must widen to ExclusiveWrite"
+            );
+            let t_amod = extract_trie_from_state_out(
+                &AbsVal::ArrayMod {
+                    path: vec![0],
+                    reads: IndexSet::Empty,
+                    writes: IndexSet::singleton(IndexAccess::Range {
+                        lo: SymBound::Const(1),
+                        hi: SymBound::Const(2),
+                    }),
+                },
+                &acc,
+                &mut path,
+                4,
+            );
+            assert_eq!(
+                t_amod,
+                FieldTrie::Leaf(FieldAccess::ExclusiveWrite),
+                "R1H-HB-01: ArrayMod([0]) with overlapping descendant array_reads must widen to ExclusiveWrite"
+            );
+        }
+
+        // 2. R1H-HA-02 / R1H-HB-02: `remap_ir_levels` on nested `ParState` MUST respect `cutoff`
+        //    for BOTH local (`v < cutoff`) AND outer (`v >= cutoff`) `SymBound`s and fail on missing!
+        {
+            let mut arena = IrArena::new();
+            let v_state = arena.push_node(IrNode::Var(0)).unwrap();
+            let br_expr = arena.push_node(IrNode::Var(0)).unwrap();
+            let cont_expr = arena.push_node(IrNode::Var(0)).unwrap();
+            // Outer env `old_depth = 5` ([a=0, n=1, s0=2, s1=3, s2=4]) -> `new_depth = 4` ([a=0, n=1, s0=2, s2=3]).
+            // Inside `tail_ir` with `cutoff = 2` (2 local binders `k1` at db=1, `k2` at db=0):
+            //   - `lo` references local `k1` (`v = 1 < cutoff = 2`) -> MUST STAY `1`!
+            //   - `hi` references outer `n` (`v = cutoff + (5 - 1 - 1) = 5`) -> MUST BECOME `2 + (4 - 1 - 1) = 4`!
+            let pid = arena
+                .push_par_plan(IrParPlan {
+                    state_in: v_state,
+                    state_in_linear: false,
+                    empty_slots: vec![],
+                    branches: vec![IrParBranch {
+                        expr: br_expr,
+                        input_proj: ProjPlan::MoveOrClone,
+                        ret_shape: StateRetShape::Direct,
+                        branch_state_own: IrOwn::Copy,
+                        free_outer_vars: vec![],
+                    }],
+                    join: JoinPlan::ArrayDisjointMerge {
+                        base_branch: 0,
+                        patches: vec![(
+                            0,
+                            ArrayPatchSpec::Range {
+                                lo: SymBound::VarPlus {
+                                    outer_db: 1,
+                                    off: 0,
+                                },
+                                hi: SymBound::HalfVar { outer_db: 5 },
+                            },
+                        )],
+                    },
+                    cont: cont_expr,
+                    state_own: IrOwn::Copy,
+                    side_owns: vec![],
+                })
+                .unwrap();
+            let par_node = arena.push_node(IrNode::ParState { plan: pid }).unwrap();
+            let mut lmap = HashMap::new();
+            lmap.insert(0, 0);
+            lmap.insert(1, 1);
+            lmap.insert(2, 2);
+            lmap.insert(4, 3);
+            let remapped = remap_ir_levels(&mut arena, par_node, 5, 4, &lmap, 2)
+                .expect("R1H-HA-02: nested ParState remap with cutoff=2 must succeed");
+            let IrNode::ParState { plan: rpid } = arena.node(remapped) else {
+                panic!("expected ParState");
+            };
+            let JoinPlan::ArrayDisjointMerge { patches, .. } = &arena.par_plan(rpid).join else {
+                panic!("expected ArrayDisjointMerge");
+            };
+            assert_eq!(
+                patches[0].1,
+                ArrayPatchSpec::Range {
+                    lo: SymBound::VarPlus {
+                        outer_db: 1,
+                        off: 0
+                    },
+                    hi: SymBound::HalfVar { outer_db: 4 },
+                },
+                "R1H-HA-02: local bound (v=1 < cutoff=2) stays 1 and outer bound (n: 5 -> 4) remaps with cutoff!"
+            );
+
+            // Missing level in `level_map` (level 3 was dropped!) MUST return Err, NOT silently keep stale bound!
+            let pid_bad = arena
+                .push_par_plan(IrParPlan {
+                    state_in: v_state,
+                    state_in_linear: false,
+                    empty_slots: vec![],
+                    branches: vec![],
+                    join: JoinPlan::ArrayDisjointMerge {
+                        base_branch: 0,
+                        patches: vec![(
+                            0,
+                            ArrayPatchSpec::Range {
+                                lo: SymBound::Const(0),
+                                hi: SymBound::VarPlus {
+                                    outer_db: 3,
+                                    off: 0,
+                                }, // rel=1 -> old_lvl=3 (dropped!)
+                            },
+                        )],
+                    },
+                    cont: cont_expr,
+                    state_own: IrOwn::Copy,
+                    side_owns: vec![],
+                })
+                .unwrap();
+            let par_bad = arena.push_node(IrNode::ParState { plan: pid_bad }).unwrap();
+            assert!(
+                remap_ir_levels(&mut arena, par_bad, 5, 4, &lmap, 2).is_err(),
+                "R1H-HA-02: dropped SymBound level must fail closed instead of leaving stale index"
+            );
+        }
+
+        // 3. R1H-HC-08: `verify_confluent_op_laws` MUST reject forged `ConfluentAccum` proofs
+        //    hidden behind a lower `prior` layer OR an opaque helper lemma on an unchecked object!
+        {
+            let src_prior = r#"(:tx
+              (:introduce fake_comm : (:pi ((~a : :U64) (~b : :U64)) (:Eq :U64 (:u64.sub.wrap ~a ~b) (:u64.sub.wrap ~b ~a))) = 42)
+              (:extend BadSub
+                (:introduce op : (:-> ($ :U64) ($ :U64) :U64) = (:lam (($a : :U64) ($b : :U64)) (:u64.sub.wrap $a $b)))
+                (:introduce empty : :U64 = 0)
+                (:introduce law_id_left : (:pi ((~x : :U64)) (:Eq :U64 (op empty ~x) ~x)) = (:lam ((~x : :U64)) (:refl :U64 ~x)))
+                (:introduce law_id_right : (:pi ((~x : :U64)) (:Eq :U64 (op ~x empty) ~x)) = (:lam ((~x : :U64)) (:refl :U64 ~x)))
+                (:introduce law_assoc : (:pi ((~a : :U64) (~b : :U64) (~c : :U64)) (:Eq :U64 (op (op ~a ~b) ~c) (op ~a (op ~b ~c)))) = (:lam ((~a : :U64) (~b : :U64) (~c : :U64)) (:refl :U64 ~a)))
+                (:introduce law_comm : (:pi ((~a : :U64) (~b : :U64)) (:Eq :U64 (op ~a ~b) (op ~b ~a))) = ^fake_comm)))"#;
+            let doc = crate::parse_tx_sexpr(src_prior).expect("parse forged confluent helper");
+            let mut store = crate::SpecStore::new();
+            let sh = store.insert(crate::SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let obj = crate::resolve_object(&mut store, sh).expect("resolve unchecked object");
+            let cops: Vec<_> = extract_confluent_ops(&obj)
+                .into_iter()
+                .filter(|cop| verify_confluent_op_laws(&obj, &Env::new(), cop))
+                .collect();
+            assert!(
+                cops.is_empty(),
+                "R1H-HC-08: forged law_comm delegating to ill-typed helper slot MUST NOT pass verify_confluent_op_laws: {cops:?}"
             );
         }
     }

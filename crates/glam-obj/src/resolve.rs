@@ -8032,16 +8032,18 @@ fn lower_focus_field(
         });
     };
     let base = lower_obj_term(base_raw, ctx)?;
+    let before_body = *ctx.lowered_nodes;
     let body = lower_obj_term(body_raw, ctx)?;
+    let body_cost = ctx.lowered_nodes.saturating_sub(before_body);
     let m = sinfo.fields.len();
-    ctx.charge(m.saturating_add(4))?;
+    ctx.charge(m.saturating_add(4).saturating_add(body_cost))?;
     charge_non_nominal_struct(&spath, &sinfo, 2, ctx)?;
     if sinfo.is_nominal() {
-        let focused_body = body.remap_var0_and_shift(m - 1 - t_idx, m);
+        let mut focused_body = Some(body.remap_var0_and_shift(m - 1 - t_idx, m));
         let mut ctor_fields = Vec::with_capacity(m);
         for i in 0..m {
             if i == t_idx {
-                ctor_fields.push(focused_body.clone());
+                ctor_fields.push(focused_body.take().unwrap());
             } else {
                 ctor_fields.push(ObjTerm::Var(m - 1 - i));
             }
@@ -8126,7 +8128,9 @@ fn lower_zoom_struct(
     }
 
     let base = lower_obj_term(base_raw, ctx)?;
+    let before_body = *ctx.lowered_nodes;
     let body = lower_obj_term(body_raw, ctx)?;
+    let body_cost = ctx.lowered_nodes.saturating_sub(before_body);
     let (res_ty, rty_cost) = match result_ty_raw {
         Some(rt) => {
             let before = *ctx.lowered_nodes;
@@ -8136,7 +8140,11 @@ fn lower_zoom_struct(
         }
         None => (None, 0),
     };
-    ctx.charge(m.saturating_add(k).saturating_add(8))?;
+    ctx.charge(
+        m.saturating_add(k)
+            .saturating_add(8)
+            .saturating_add(body_cost),
+    )?;
     // `R1V-S2-12`: charge extra cloned `rty` copies AND every emitted non-nominal `RecordTy`!
     if rty_cost > 0 {
         ctx.charge(rty_cost.saturating_mul(2))?;
@@ -8364,8 +8372,15 @@ fn lower_split_state(
     };
 
     let base = lower_obj_term(base_raw, ctx)?;
+    let before_body = *ctx.lowered_nodes;
     let body = lower_obj_term(body_raw, ctx)?;
-    ctx.charge(m.saturating_add(k1).saturating_add(k2).saturating_add(12))?;
+    let body_cost = ctx.lowered_nodes.saturating_sub(before_body);
+    ctx.charge(
+        m.saturating_add(k1)
+            .saturating_add(k2)
+            .saturating_add(12)
+            .saturating_add(body_cost),
+    )?;
     charge_non_nominal_struct(&opath, &oinfo, 3, ctx)?;
     charge_non_nominal_struct(&lpath, &linfo, 1, ctx)?;
     charge_non_nominal_struct(&rpath, &rinfo, 1, ctx)?;
