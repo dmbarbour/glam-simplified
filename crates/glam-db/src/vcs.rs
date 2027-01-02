@@ -442,6 +442,8 @@ impl GlamDb {
     }
 
     /// Initialize default `<project>/head` and `<user>/head` roots if they do not already exist.
+    /// Uses atomic `cas_put_envelopes_and_swap_ref(..., None, ...)` so concurrent initializers
+    /// never clobber an existing ref or leave orphan CAS envelopes (`R2V-S5-03`).
     pub fn init_defaults_for(&self, project: &str, user_profile: &str) -> Result<(), DbError> {
         if self.backend.get_ref(project, "head")?.is_none() {
             let empty_spec = SpecNode::new()
@@ -462,28 +464,38 @@ impl GlamDb {
                         body: SlotBody::term(ObjTerm::StrVal("init,empty".into()), vec![]),
                     },
                 ));
-            let spec_cas = self.put_single_spec(&empty_spec)?;
-            let commit_h = self.put_commit(&CommitNode {
-                parents: vec![],
-                root_spec: spec_cas,
-                delta: None,
-                read_set: FootprintSummary::default(),
-                write_set: vec![],
-                witnesses: vec![],
-                change_id: None,
-                author: "system".into(),
-                message: format!("Initialize empty {project} project"),
-                timestamp_s: now_unix_s(),
-            })?;
-            self.backend.upsert_ref(&RefEntry {
-                project: project.into(),
-                ref_name: "head".into(),
-                kind: RefKind::Head,
-                commit_hash: commit_h,
-                base_commit: None,
-                change_id: None,
-                updated_at: now_unix_s(),
-            })?;
+            let spec_env = empty_spec.to_envelope(HashAlg::Blake3_256);
+            let spec_cas = spec_env.content_hash();
+            let now = now_unix_s();
+            let commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: spec_cas,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "system".into(),
+                    message: format!("Initialize empty {project} project"),
+                    timestamp_s: now,
+                },
+                HashAlg::Blake3_256,
+            );
+            let commit_h = commit_env.content_hash();
+            let _ = self.backend.cas_put_envelopes_and_swap_ref(
+                &[spec_env, commit_env],
+                None,
+                &RefEntry {
+                    project: project.into(),
+                    ref_name: "head".into(),
+                    kind: RefKind::Head,
+                    commit_hash: commit_h,
+                    base_commit: None,
+                    change_id: None,
+                    updated_at: now,
+                },
+            )?;
         }
 
         if self.backend.get_ref(user_profile, "head")?.is_none() {
@@ -528,28 +540,38 @@ impl GlamDb {
                         body: SlotBody::term(ObjTerm::StrVal("view;query slots".into()), vec![]),
                     },
                 ));
-            let spec_cas = self.put_single_spec(&user_spec)?;
-            let commit_h = self.put_commit(&CommitNode {
-                parents: vec![],
-                root_spec: spec_cas,
-                delta: None,
-                read_set: FootprintSummary::default(),
-                write_set: vec![],
-                witnesses: vec![],
-                change_id: None,
-                author: "system".into(),
-                message: format!("Initialize default user profile '{user_profile}'"),
-                timestamp_s: now_unix_s(),
-            })?;
-            self.backend.upsert_ref(&RefEntry {
-                project: user_profile.into(),
-                ref_name: "head".into(),
-                kind: RefKind::Head,
-                commit_hash: commit_h,
-                base_commit: None,
-                change_id: None,
-                updated_at: now_unix_s(),
-            })?;
+            let spec_env = user_spec.to_envelope(HashAlg::Blake3_256);
+            let spec_cas = spec_env.content_hash();
+            let now = now_unix_s();
+            let commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: spec_cas,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "system".into(),
+                    message: format!("Initialize default user profile '{user_profile}'"),
+                    timestamp_s: now,
+                },
+                HashAlg::Blake3_256,
+            );
+            let commit_h = commit_env.content_hash();
+            let _ = self.backend.cas_put_envelopes_and_swap_ref(
+                &[spec_env, commit_env],
+                None,
+                &RefEntry {
+                    project: user_profile.into(),
+                    ref_name: "head".into(),
+                    kind: RefKind::Head,
+                    commit_hash: commit_h,
+                    base_commit: None,
+                    change_id: None,
+                    updated_at: now,
+                },
+            )?;
         }
         Ok(())
     }
@@ -4034,15 +4056,31 @@ fn term_uses_trait_bundle(root: &ObjTerm) -> bool {
 
 fn body_uses_trait_bundle(body: &SlotBody) -> bool {
     match body {
-        SlotBody::Term { term, .. } => term_uses_trait_bundle(term),
-        SlotBody::DataSchema { params, .. } => {
-            params.iter().any(|(_, ty)| term_uses_trait_bundle(ty))
-        }
-        SlotBody::CtorField { fields, .. } => {
+        SlotBody::Term { term, deps: _ } => term_uses_trait_bundle(term),
+        SlotBody::DataSchema {
+            params,
+            indices,
+            is_prop: _,
+            is_opaque: _,
+            mode: _,
+            deps: _,
+        } => params
+            .iter()
+            .chain(indices.iter())
+            .any(|(_, ty)| term_uses_trait_bundle(ty)),
+        SlotBody::CtorField {
+            fields,
+            ret_indices,
+            deps: _,
+        } => {
             fields.iter().any(|(_, ty)| term_uses_trait_bundle(ty))
+                || ret_indices.iter().any(term_uses_trait_bundle)
         }
-        SlotBody::StructField { field_ty, .. } => term_uses_trait_bundle(field_ty),
-        SlotBody::StructSchema { .. } => false,
+        SlotBody::StructField { field_ty, deps: _ } => term_uses_trait_bundle(field_ty),
+        SlotBody::StructSchema {
+            is_opaque: _,
+            mode: _,
+        } => false,
     }
 }
 
@@ -4065,7 +4103,7 @@ fn delta_uses_trait_bundles(delta: &SpecDelta) -> bool {
 
 /// Collect EVERY raw user-slot symbol referenced by `slot` (skipping disjoint `:`-prefixed
 /// runtime builtins, WITHOUT filtering out symbols absent from `obj.slots`, so newly introduced
-/// user slots are caught by OCC write-skew detection, `R4-S5-02`).
+/// user slots are caught by OCC write-skew detection, `R4-S5-02`, `R2V-S5-02`).
 fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
     for dep in slot.all_deps() {
         out.insert(dep.path().clone());
@@ -4073,22 +4111,35 @@ fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
     match slot {
         ResolvedSlot::DataDecl {
             params,
+            indices,
             ctors,
+            is_prop: _,
+            is_opaque: _,
+            mode: _,
             impl_deps,
-            ..
+            interface_hash: _,
+            impl_hash: _,
         } => {
             out.extend(impl_deps.iter().cloned());
-            for (_, pty) in params {
+            for (_, pty) in params.iter().chain(indices.iter()) {
                 collect_term_slot_refs(pty, out);
             }
             for ctor in ctors {
                 for (_, fty) in &ctor.fields {
                     collect_term_slot_refs(fty, out);
                 }
+                for ridx in &ctor.ret_indices {
+                    collect_term_slot_refs(ridx, out);
+                }
             }
         }
         ResolvedSlot::StructDecl {
-            fields, impl_deps, ..
+            fields,
+            is_opaque: _,
+            mode: _,
+            impl_deps,
+            interface_hash: _,
+            impl_hash: _,
         } => {
             out.extend(impl_deps.iter().cloned());
             for (_, fty) in fields {
@@ -4098,13 +4149,17 @@ fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
         ResolvedSlot::Abstract {
             contract,
             impl_deps,
-            ..
+            interface_hash: _,
         } => {
             out.extend(impl_deps.iter().cloned());
             collect_term_slot_refs(contract, out);
         }
         ResolvedSlot::Term {
-            contract, layers, ..
+            contract,
+            layers,
+            interface_hash: _,
+            impl_hash: _,
+            contract_replaced: _,
         } => {
             collect_term_slot_refs(contract, out);
             for layer in layers {
@@ -4116,19 +4171,19 @@ fn collect_slot_raw_refs(slot: &ResolvedSlot, out: &mut BTreeSet<SlotPath>) {
 
 /// Structural (non-transitive) equality check on a `ResolvedSlot`'s own definition, ignoring
 /// transitive `InterfaceHash`/`ImplHash` cascades from `(:unfold ...)` dependencies while
-/// faithfully tracking local `impl_deps` and `layer.deps` (`R2-S5-02`, `R10-S5-04`).
+/// faithfully tracking every schema/layer/index/prop field (`R2-S5-02`, `R10-S5-04`, `R2V-S5-01`).
 fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
     match (old, new) {
         (
             ResolvedSlot::Abstract {
                 contract: c1,
                 impl_deps: d1,
-                ..
+                interface_hash: _,
             },
             ResolvedSlot::Abstract {
                 contract: c2,
                 impl_deps: d2,
-                ..
+                interface_hash: _,
             },
         ) => c1 != c2 || d1 != d2,
         (
@@ -4136,13 +4191,15 @@ fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
                 contract: c1,
                 layers: l1,
                 contract_replaced: cr1,
-                ..
+                interface_hash: _,
+                impl_hash: _,
             },
             ResolvedSlot::Term {
                 contract: c2,
                 layers: l2,
                 contract_replaced: cr2,
-                ..
+                interface_hash: _,
+                impl_hash: _,
             },
         ) => {
             c1 != c2
@@ -4152,41 +4209,50 @@ fn slot_structurally_changed(old: &ResolvedSlot, new: &ResolvedSlot) -> bool {
                     a.term != b.term
                         || a.contract != b.contract
                         || a.uses_prior != b.uses_prior
+                        || a.prior_mult != b.prior_mult
                         || a.deps != b.deps
                 })
         }
         (
             ResolvedSlot::DataDecl {
                 params: p1,
+                indices: idx1,
                 ctors: c1,
+                is_prop: ip1,
                 is_opaque: o1,
                 mode: m1,
                 impl_deps: d1,
-                ..
+                interface_hash: _,
+                impl_hash: _,
             },
             ResolvedSlot::DataDecl {
                 params: p2,
+                indices: idx2,
                 ctors: c2,
+                is_prop: ip2,
                 is_opaque: o2,
                 mode: m2,
                 impl_deps: d2,
-                ..
+                interface_hash: _,
+                impl_hash: _,
             },
-        ) => p1 != p2 || c1 != c2 || o1 != o2 || m1 != m2 || d1 != d2,
+        ) => p1 != p2 || idx1 != idx2 || c1 != c2 || ip1 != ip2 || o1 != o2 || m1 != m2 || d1 != d2,
         (
             ResolvedSlot::StructDecl {
                 fields: f1,
                 is_opaque: o1,
                 mode: m1,
                 impl_deps: d1,
-                ..
+                interface_hash: _,
+                impl_hash: _,
             },
             ResolvedSlot::StructDecl {
                 fields: f2,
                 is_opaque: o2,
                 mode: m2,
                 impl_deps: d2,
-                ..
+                interface_hash: _,
+                impl_hash: _,
             },
         ) => f1 != f2 || o1 != o2 || m1 != m2 || d1 != d2,
         (
@@ -5040,23 +5106,40 @@ fn collect_store_late_bound_and_trait_deps(
         trait_pfxs: &mut BTreeSet<SlotPath>,
     ) {
         match body {
-            SlotBody::Term { term, .. } => {
+            SlotBody::Term { term, deps: _ } => {
                 collect_term_trait_pfxs(term, raw_prefix, edge_map, trait_pfxs);
             }
-            SlotBody::DataSchema { params, .. } => {
-                for (_, ty) in params {
+            SlotBody::DataSchema {
+                params,
+                indices,
+                is_prop: _,
+                is_opaque: _,
+                mode: _,
+                deps: _,
+            } => {
+                for (_, ty) in params.iter().chain(indices.iter()) {
                     collect_term_trait_pfxs(ty, raw_prefix, edge_map, trait_pfxs);
                 }
             }
-            SlotBody::CtorField { fields, .. } => {
+            SlotBody::CtorField {
+                fields,
+                ret_indices,
+                deps: _,
+            } => {
                 for (_, ty) in fields {
                     collect_term_trait_pfxs(ty, raw_prefix, edge_map, trait_pfxs);
                 }
+                for ridx in ret_indices {
+                    collect_term_trait_pfxs(ridx, raw_prefix, edge_map, trait_pfxs);
+                }
             }
-            SlotBody::StructField { field_ty, .. } => {
+            SlotBody::StructField { field_ty, deps: _ } => {
                 collect_term_trait_pfxs(field_ty, raw_prefix, edge_map, trait_pfxs);
             }
-            SlotBody::StructSchema { .. } => {}
+            SlotBody::StructSchema {
+                is_opaque: _,
+                mode: _,
+            } => {}
         }
     }
 

@@ -1,7 +1,7 @@
 # Pre-Phase-5 Post-Overhaul Audit Plan (Paired V+H Convergence)
 
 - **Date:** 2027-01-02
-- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L fixed across 11 waves); advancing to Round 2 Vertical (`R2-V`) (quota: up to **3 paired rounds** = 6 alternating passes)
+- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L); Round 2 Vertical (`R2-V`) **CLOSED** (`22/22` C/H/M + `2/2` L across 5 waves); advancing to Round 2 Horizontal (`R2-H`) (quota: up to **3 paired rounds** = 6 alternating passes)
 - **Baseline Commit:** `45f285d` (`origin/main` synced; post-`ErasedIr`, GADT+Quotient, Linear-State-Lenses, `FlatSlab`/`BytesCodec`, `AutoPar`, and Deterministic Concurrency C1–C5; `237/237` fast [`14.884s`], `27/27` stress incl. `shuttle`/`loom`, `9/9` guardrails, `kernel_loc = 6,013 <= 6,030`, Lean 4.37.1 `23/23` Lake jobs / `42` `#print axioms` theorems / `0 sorryAx`)
 - **Predecessor:** [`PrePhase5Audit-2026-12-30.md`](PrePhase5Audit-2026-12-30.md) *(Archived — R1–R20 `569/569` C/H/M closed at `5f5955f`)*
 
@@ -51,8 +51,9 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
 | Round | Pass | Base Commit | C | H | M | L | Confirmed Actionable (C/H/M) | Fixed | Post-Fix Commit | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|
 | **R1** | `R1-V` (S1–S5) | `45f285d` | 2 | 12 | 25 | 5 | **39** (+ 5 L) | **39/39** (+ 5/5 L) | `141d6ce` | 6 waves (`R1V-1..6`); `246/246` fast (`17.1s`), `28/28` stress, `9/9` guardrails, Lean `23/23` jobs + `24/24` exports checked live by Lean 4.37.1 |
-| **R1** | `R1-H` (HA–HC) | `141d6ce` | 1 | 10 | 9 | 2 | **20** (+ 2 L) | **20/20** (+ 2/2 L) | Wave `R1H-5` merge | 5 waves (`R1H-1..5`); `252/252` fast (`17.1s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6171<=6175`), live Lean 4.37.1 verified |
-| **R2** | `R2-V` (S1–S5) | post-`R1H-5` | — | — | — | — | *(in progress)* | — | — | Round 2 vertical pass on clean post-`R1-H` `main` |
+| **R1** | `R1-H` (HA–HC) | `141d6ce` | 1 | 10 | 9 | 2 | **20** (+ 2 L) | **20/20** (+ 2/2 L) | `68af951` | 5 waves (`R1H-1..5`); `252/252` fast (`17.1s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6171<=6175`), live Lean 4.37.1 verified |
+| **R2** | `R2-V` (S1–S5) | `68af951` | 5 | 8 | 9 | 2 | **22** (+ 2 L) | **22/22** (+ 2/2 L) | Wave `R2V-5` merge | 5 waves (`R2V-1..5`); `259/259` fast (`19.0s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6173<=6175`), Lean `23/23` jobs (`48` `#print axioms`) + 7 exports live-checked by Lean 4.37.1 |
+| **R2** | `R2-H` (HA–HC) | post-`R2V-5` | — | — | — | — | *(next)* | — | — | Round 2 horizontal pass on clean post-`R2-V` `main` |
 
 ---
 
@@ -139,3 +140,34 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
   - `R1H-HB-08` (Medium): Made `create_project` stage initial `Spec`+`Commit` envelopes atomically inside `cas_put_envelopes_and_swap_ref(None, ...)` and switched `open_draft` from `upsert_ref` to atomic `cas_swap_ref(None, ...)`.
   - `R1H-HC-11` (Medium): Unconditionally included `Cargo.lock` in `compute_cone_hash` and expanded `guardrails.toml` stress cones to full transitive crate `src/` directories (`glam-cli/src`, `glam-solver/src`, `glam-verify/src`, `glam-{hash,kernel,obj,eval}/src`).
   - *Test hardening:* Raised tight parallel-load timeout margins in `mutate.rs` (`25ms -> 150ms`) and `phase3_verified_elf64.rs` (`1500ms -> 5000ms`).
+
+### Pass `R2-V` (Vertical S1–S5 — Base `68af951` — **22/22 C/H/M + 2/2 L Fixed**)
+
+- **Wave `R2V-1` (`glam-kernel` + `formal/lean/`, commit `7e8c00d`, merged `ef51fcd`):**
+  - `R2V-S1-01` (Critical): Centralized `check_erased_node_capture` in `infer()` and `infer_let_chain()` immediately before `classify_and_record_node`, removing 7 subsumed per-site checks and narrowing `Match`'s `Usage::Zero` fallback to `declared: Usage::Zero` so `declared: One` errors are never swallowed.
+  - `R2V-S1-02` (Critical): Hardened `join_branch_usages` on `(true, false)`/`(false, true)` absurd-branch joins to reject `Usage::Zero` runtime usage, `Usage::One` duplication, and `Usage::One` hidden captures (`ul == Zero && ua != Zero`), merging with `a.max(b)` so `&T`/`Comp` captures never vanish; mirrored in `formal/lean/GlamKernel/IndexedInductive.lean` (`absurdCompatibleLive`, `joinBranchAbsurd`, + 3 `#print axioms` theorems -> `48` total, `0` warnings / `0 sorryAx`).
+  - `R2V-S1-03` (Medium): Hardened `Env::merge_inductives_from` to return `Result<(), (String, KernelError)>`, rejecting conflicting inductive overwrites and requiring monotonic declaration refinement (`sd.ty == od.ty && (sd.body.is_none() || sd.body == od.body)`); stripped shadowed `obj.slots` from `ind_cache` in `ir.rs` and `autopar.rs`.
+- **Wave `R2V-2` (`glam-obj`, commit `c8bc3df`, merged `1532610`):**
+  - `R2V-S2-01` (Critical): `AbsVal::join(&self, other, acc)` flushes discarded provenance via `acc.mark_read(self); acc.mark_read(other);` (+ `writes_excl` on `ArrayMod` widening); `ForRange` fallback flushes `acc.mark_read(&body_ret)`.
+  - `R2V-S2-02` (Critical): Non-inline `ForRange`/`ForRangeLin` step closures (`arg_ids[3]`) are analyzed via `eval_abs`, marked `excl`, and conservatively barriered unless a known barrier-free `Slot`/`Layer`.
+  - `R2V-S2-03` (Critical): `ArrayGet` on `ArrayMod`, `ArraySet` widening on `ArrayMod`, and `apply_trie_to_absval` on `ArrayMod` immediately merge `reads` into `acc.array_reads`.
+  - `R2V-S2-04` (High): `Rewriter::free_vars_cached` returns `Option<&[u32]>` (`None` on `free_vars_budget_hit`); `contains_free_lvl` fails closed (`true` on `None`); `free_lvls_set` returns `Option` and `try_rewrite_chain` aborts (`Ok(None)`) on any budget hit.
+  - `R2V-S2-05` (High): `SpecVal::Closure.applied: Arc<[SpecVal]>` + `depth: u8` (`MAX_SPEC_CLOSURE_DEPTH = 32`) + iterative `Drop` (via `Arc::get_mut`) + `charge_env_work` & `fuel` metering in `spec_apply`/`materialize_closure`/`residualize_closure`.
+  - `R2V-S2-06` (High): Rewrote `sexpr.rs::elab_state_block` iteratively (elaborating `StateTy` once, metering `ty_nodes` per step against `MAX_ELAB_NODES`, `O(1)` recursion depth without cloning `Sexpr` trees).
+  - `R2V-S2-07` (Medium): Metered `val_cost` before `uval.shift(...)` in `resolve.rs::lower_with_struct`.
+- **Wave `R2V-3` (`glam-eval`, commit `3edebd0`, merged `a5e4526`):**
+  - `R2V-S3-01` (High): `EnvSlot::Closure.applied: Arc<[EnvSlot]>` and `PartialBuiltin.args: Arc<[BuiltinArg]>` + iterative `Drop` + `prev.len() / 16` step metering.
+  - `R2V-S3-02` (High): Enforced `depth < MAX_EVAL_DEPTH` at entry of both `apply_sc_to_slot` and `eval_builtin_saturated`.
+  - `R2V-S3-03` & `R2V-S3-04` (Medium × 2): Leaf-level `ObjectEvaluator.cone_hashes: RwLock<HashMap<SlotPath, (Digest, usize)>>` (`slot_cone_hash_metered`), `in_progress: HashSet<IrId>` cycle detection in `hash_ir_subgraph`, and structural hashing of `unit.local_slots`/`unit.local_layers` overrides (ahead of `self.object.slots`, including `ParState.empty_slots` and `ConfluentFold.op_slot`, with deterministic back-edge tags for recursive local slots).
+  - `R2V-S3-05` (Medium): Bounds-checked all `branch_outs` accesses in `stitch_joined_state`, rejected `ProjPlan::ConfluentEmpty` alongside sibling `ProjPlan::Ctor` in `project_all_branches`, and enforced `depth < MAX_EVAL_DEPTH` across `project_all_branches`/`stitch_joined_state`/`apply_array_patch`.
+  - `R2V-S3-06` (Low): Added `ArrayBuf::flat_logical_nodes()` and scaled `Flat -> Generic` promotion steps and `arena.alloc_symbolic` in `ArraySet` & `ArrayDisjointMerge`.
+- **Wave `R2V-4` (`glam-verify` + `stdlib/*.glam`, commit `f6fde43`, merged `19fb7c5`):**
+  - `R2V-S4-01` (High): Replaced raw `usize` `injection` skip counts in `check_indices_disjoint` with typed `InjectStep::{StructField, PairField, InjectSkip}`: emits `congrArg (fun x => x.f{fi})` for `structure_inds` and `congrArg (fun x => x.fst/snd)` for non-dependent `PSigma` (100% immune to Lean 4 omitting `Prop` fields), and counts only verified non-`Prop` preceding non-dependent fields for non-structure `inductive`s (failing closed on `use_indices` or uninferred sorts, under exact omitted-arm `self.locals`).
+  - `R2V-S4-02` (Medium): Failed closed on dependent/indexed `Match` over demoted-index (`use_indices`, `n_idx_wildcards > 0`) inductives instead of emitting ill-typed Lean 4.
+  - `R2V-S4-03` (Medium): Enabled `needs_indexed_motive` for full-arm `motive_arity == 0` `Match` on indexed GADTs (`!d.indices.is_empty()`), verified live with host Lean 4.37.1 (`7/7` dumped exports clean, `0` warnings / `0 sorryAx`).
+  - `R2V-S4-04` (Medium): Added signed 12-bit bounds VCs (`rv64_arg_a_fits_imm12`, `rv64_arg_b_fits_imm12`, `rv64_msg_rel_fits_imm12`, `rv64_msg_len_fits_imm12`) and a 6th scoped mutant `META.mutant.arg_a_overflows_imm12` (`6/6` killed) in `stdlib/isa_rv64i.glam`.
+  - `R2V-S4-05` (Low): Wired `PackedWord.{pack, get_rd, get_rs1, set_rd, set_imm}` in `stdlib/refines_view_stress.glam` directly to `rd_shift`, `rs1_shift`, `rd_clear_mask`, `imm_clear_mask`, and `imm_field_mask` (single source of truth shared with QF_ABV LRAT proof).
+- **Wave `R2V-5` (`glam-db`):**
+  - `R2V-S5-01` (High): Removed `..` wildcards in `vcs.rs::slot_structurally_changed`, comparing `DataDecl.{indices, is_prop}` and `SlotLayer.prior_mult` exhaustively across `diff_resolved_slot_paths`, Tier 1 OCC, and bundle witness validation.
+  - `R2V-S5-02` (High): Exhaustively destructured `ResolvedSlot::DataDecl` in `vcs.rs::collect_slot_raw_refs` (traversing `indices` and `ctor.ret_indices`) and mirrored into `SlotBody::{DataSchema, CtorField}` in `body_uses_trait_bundle` and `scan_body`.
+  - `R2V-S5-03` (Medium): Rewrote `GlamDb::init_defaults_for` to construct `Spec`+`Commit` envelopes in memory and claim refs via atomic `cas_put_envelopes_and_swap_ref(..., None, ...)` (zero TOCTOU overwrite, zero orphan envelopes).

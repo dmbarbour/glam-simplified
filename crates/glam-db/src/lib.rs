@@ -9070,4 +9070,248 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
     }
+
+    #[test]
+    fn audit_r2v_5_datadecl_structural_diff_indices_deps_and_init_cas() {
+        use glam_obj::parse_tx_sexpr;
+        // 1. `R2V-S5-01`: Changing `DataDecl.is_prop` OR `DataDecl.indices` MUST be detected by
+        //    `slot_structurally_changed` (recorded in `CommitNode.write_set` AND triggering OCC!).
+        {
+            let home = temp_home("r2v5_datadecl_diff");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            let c1 = db
+                .commit_delta_on_ref(
+                    "p",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:data Tag () (A))
+                             (:data Box () : ((~t : ^Tag)) (Mk : ((:ctor ^Tag.A)))))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "alice",
+                    "init indexed Box",
+                )
+                .unwrap();
+
+            // Replace `Box` with `:prop Box` (same params/ctors, only `is_prop` flips!).
+            let c2 = db
+                .commit_delta_on_ref(
+                    "p",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:remove-tree Box)
+                             (:data :prop Box () : ((~t : ^Tag)) (Mk : ((:ctor ^Tag.A)))))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "alice",
+                    "flip Box is_prop",
+                )
+                .unwrap();
+            let n2 = db.get_commit(&c2).unwrap();
+            assert!(
+                n2.write_set.contains(&SlotPath::single("Box")),
+                "R2V-S5-01: flipping DataDecl.is_prop must appear in write_set; got {:?}",
+                n2.write_set
+            );
+
+            // Change `Box`'s index binder type (same params, only `indices` + `ret_indices` change).
+            let c3 = db
+                .commit_delta_on_ref(
+                    "p",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:remove-tree Box)
+                             (:data :prop Box () : ((~b : :Bool)) (Mk : (:true))))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "alice",
+                    "change Box indices",
+                )
+                .unwrap();
+            let n3 = db.get_commit(&c3).unwrap();
+            assert!(
+                n3.write_set.contains(&SlotPath::single("Box")),
+                "R2V-S5-01: changing DataDecl.indices must appear in write_set; got {:?}",
+                n3.write_set
+            );
+
+            // Verify Tier 1 OCC catches concurrent `is_prop` flip when draft reads `Box`!
+            let _ = c1;
+            db.open_draft("p", "reader", "head").unwrap();
+            db.commit_delta_on_ref(
+                "p",
+                "wip/reader",
+                parse_tx_sexpr(
+                    r#"(:tx
+                         (:introduce mk_box : (:Data Box :true) = (:ctor Box.Mk)))"#,
+                )
+                .unwrap()
+                .delta,
+                "bob",
+                "use Box",
+            )
+            .unwrap();
+            // Main flips `Box` back from `:prop` to `Type 0`!
+            db.commit_delta_on_ref(
+                "p",
+                "head",
+                parse_tx_sexpr(
+                    r#"(:tx
+                         (:remove-tree Box)
+                         (:data Box () : ((~b : :Bool)) (Mk : (:true))))"#,
+                )
+                .unwrap()
+                .delta,
+                "alice",
+                "flip Box back to Type",
+            )
+            .unwrap();
+            let land = db
+                .land_draft("p", "wip/reader", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                !matches!(land, LandOutcome::FastForward { .. }),
+                "R2V-S5-01: concurrent is_prop flip must never fast-forward; got {land:?}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 2. `R2V-S5-02`: Unfulfilled `:abstract` referenced ONLY inside `CtorDecl.ret_indices`
+        //    OR ONLY inside `DataDecl.indices` (not mentioned in `META.proof.*`, `params`, or
+        //    `ctor.fields`) MUST be discovered by `collect_slot_raw_refs` and REJECTED by
+        //    `verify_spec_hoare`!
+        {
+            let home = temp_home("r2v5_indices_raw_refs");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("q_ret", None).unwrap();
+            let c_ret = db
+                .commit_delta_on_ref(
+                    "q_ret",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:abstract hidden_ret_idx : :Bool)
+                             (:data GRet () : ((~b : :Bool))
+                               (MkR : (^hidden_ret_idx))
+                               (MkT : (:true)))
+                             (:introduce use_gret : (:pi (($g : (:Data GRet :true))) :U64) =
+                               (:lam (($g : (:Data GRet :true))) 0))
+                             (:introduce META.proof.ok : :Str =
+                               (:let ($u : :U64) (use_gret (:ctor GRet.MkT))
+                                 "(vc \"ok\" (goal (= 1 1)))")))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "alice",
+                    "hide abstract ONLY in CtorDecl.ret_indices",
+                )
+                .unwrap();
+            let spec_ret = db.get_commit(&c_ret).unwrap().root_spec;
+            let err_ret = db.verify_spec_hoare(&spec_ret, "q_ret").unwrap_err();
+            assert!(
+                err_ret.to_string().contains("hidden_ret_idx")
+                    || err_ret.to_string().contains("unfulfilled"),
+                "R2V-S5-02: verify_spec_hoare must reject unfulfilled :abstract hidden ONLY in CtorDecl.ret_indices: {err_ret}"
+            );
+
+            // Second case: `hidden_idx_val` appears ONLY in `DataDecl.indices` via `(const_u64 hidden_idx_val)`!
+            db.create_project("q_idx", None).unwrap();
+            let c_idx = db
+                .commit_delta_on_ref(
+                    "q_idx",
+                    "head",
+                    parse_tx_sexpr(
+                        r#"(:tx
+                             (:abstract hidden_idx_val : :Bool)
+                             (:introduce const_u64 : (:-> ($ :Bool) (:Type 0)) =
+                               (:lam (($b : :Bool)) :U64))
+                             (:data GIdx () : ((~n : (^const_u64 ^hidden_idx_val)))
+                               (Mk : (0)))
+                             (:introduce use_gidx : (:pi (($g : (:Data GIdx 0))) :U64) =
+                               (:lam (($g : (:Data GIdx 0))) 0))
+                             (:introduce META.proof.ok : :Str =
+                               (:let ($u : :U64) (use_gidx (:ctor GIdx.Mk))
+                                 "(vc \"ok\" (goal (= 1 1)))")))"#,
+                    )
+                    .unwrap()
+                    .delta,
+                    "alice",
+                    "hide abstract ONLY in DataDecl.indices",
+                )
+                .unwrap();
+            let spec_idx = db.get_commit(&c_idx).unwrap().root_spec;
+            let err_idx = db.verify_spec_hoare(&spec_idx, "q_idx").unwrap_err();
+            assert!(
+                err_idx.to_string().contains("hidden_idx_val")
+                    || err_idx.to_string().contains("unfulfilled"),
+                "R2V-S5-02: verify_spec_hoare must reject unfulfilled :abstract hidden ONLY in DataDecl.indices: {err_idx}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 3. `R2V-S5-03`: `init_defaults_for` is atomic, idempotent, non-clobbering, and leaves
+        //    ZERO orphan CAS envelopes even under concurrent initialization races!
+        {
+            let home = temp_home("r2v5_init_defaults_cas");
+            let db = GlamDb::open(&home).unwrap();
+            db.init_defaults_for("race_proj", "race_user").unwrap();
+            let advanced = db
+                .commit_delta_on_ref(
+                    "race_proj",
+                    "head",
+                    parse_tx_sexpr("(:tx (:introduce k : :U64 = 7))")
+                        .unwrap()
+                        .delta,
+                    "bob",
+                    "advance head",
+                )
+                .unwrap();
+            let cas_count = || -> i64 {
+                let conn = rusqlite::Connection::open(home.join("durable.sqlite")).unwrap();
+                conn.query_row("SELECT COUNT(*) FROM cas_nodes", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let before = cas_count();
+            db.init_defaults_for("race_proj", "race_user").unwrap();
+            assert_eq!(
+                db.get_ref("race_proj", "head")
+                    .unwrap()
+                    .unwrap()
+                    .commit_hash,
+                advanced,
+                "R2V-S5-03: repeated init_defaults_for must never clobber advanced head"
+            );
+            assert_eq!(
+                cas_count(),
+                before,
+                "R2V-S5-03: repeated init_defaults_for must write zero orphan CAS envelopes"
+            );
+
+            // Multi-threaded concurrent race on a fresh `(proj, user)` pair!
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let h_path = home.clone();
+                let b = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    let db_t = GlamDb::open(&h_path).unwrap();
+                    b.wait();
+                    db_t.init_defaults_for("conc_proj", "conc_user").unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert!(db.get_ref("conc_proj", "head").unwrap().is_some());
+            assert!(db.get_ref("conc_user", "head").unwrap().is_some());
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
 }
