@@ -1617,6 +1617,10 @@ pub fn build_layer_kernel_env(
     let contract = layer.contract.clone();
 
     let mut env = base_env.clone();
+    // `R1H-HC-01`: strip any `base_env` slot decls shadowed by `obj.slots`!
+    for sp in obj.slots.keys() {
+        env.remove(&GlobalKey::slot(sp.env_symbol()));
+    }
     let mut visited_impl: HashSet<SlotPath> = HashSet::new();
     let mut visited_iface: HashSet<SlotPath> = HashSet::new();
     let mut needed_inductives: BTreeSet<String> = BTreeSet::new();
@@ -1925,6 +1929,10 @@ pub fn build_slot_kernel_env(
 /// records, and inductives referenced by an arbitrary `term` inside `obj`.
 pub fn build_term_kernel_env(obj: &ResolvedObject, base_env: &Env, term: &Term) -> Env {
     let mut env = base_env.clone();
+    // `R1H-HC-01`: strip any `base_env` slot decls shadowed by `obj.slots`!
+    for sp in obj.slots.keys() {
+        env.remove(&GlobalKey::slot(sp.env_symbol()));
+    }
     let mut visited_impl: HashSet<SlotPath> = HashSet::new();
     let mut visited_iface: HashSet<SlotPath> = HashSet::new();
     let mut needed_inductives: BTreeSet<String> = BTreeSet::new();
@@ -2285,7 +2293,9 @@ pub struct SpecializeStats {
 /// Default unfolding fuel for `specialize_ir`.
 pub const DEFAULT_SPECIALIZE_FUEL: usize = 4_096;
 const MAX_SPECIALIZE_DEPTH: usize = 64;
-const MAX_RESIDUALIZE_DEPTH: usize = 256;
+const MAX_RESIDUALIZE_DEPTH: usize = 96;
+/// Cap cumulative `SpecVal` environment copy/capture work in `Specializer` (`R1H-HC-06`).
+const MAX_SPECIALIZE_ENV_WORK: usize = 2_000_000;
 const MAX_SPECIALIZE_ARENA_GROWTH: usize = 65_536;
 
 /// Static compile-time binding value (uses absolute residual de Bruijn **levels** so
@@ -2492,6 +2502,7 @@ struct Specializer<'a> {
     fuel: usize,
     soft_arena_nodes: usize,
     max_arena_nodes: usize,
+    env_work_budget: usize,
     stats: SpecializeStats,
 }
 
@@ -2522,8 +2533,27 @@ impl<'a> Specializer<'a> {
             fuel,
             soft_arena_nodes: start_nodes.saturating_add(MAX_SPECIALIZE_ARENA_GROWTH / 2),
             max_arena_nodes: start_nodes.saturating_add(MAX_SPECIALIZE_ARENA_GROWTH),
+            env_work_budget: MAX_SPECIALIZE_ENV_WORK,
             stats: SpecializeStats::default(),
         })
+    }
+
+    #[inline]
+    fn charge_env_work(&mut self, cost: usize) -> Result<(), ObjError> {
+        let c = cost.max(1);
+        if self.env_work_budget < c {
+            return Err(ObjError::ResourceLimitExceeded(
+                "specialize_ir environment capture/copy budget exceeded".into(),
+            ));
+        }
+        self.env_work_budget -= c;
+        Ok(())
+    }
+
+    #[inline]
+    fn clone_env(&mut self, env: &[SpecVal]) -> Result<Vec<SpecVal>, ObjError> {
+        self.charge_env_work(env.len())?;
+        Ok(env.to_vec())
     }
 
     #[inline]
@@ -2700,7 +2730,7 @@ impl<'a> Specializer<'a> {
         // Peel `Let` spines iteratively so deep chains never blow the Rust stack.
         if matches!(self.arena.node(id), IrNode::Let { .. }) {
             let mut frames: Vec<(IrOwn, IrId)> = Vec::new();
-            let mut cur_env = env.to_vec();
+            let mut cur_env = self.clone_env(env)?;
             let mut cur_depth = depth;
             let mut cur = id;
             while let IrNode::Let { own, val, body } = self.arena.node(cur) {
@@ -2778,7 +2808,7 @@ impl<'a> Specializer<'a> {
                 body,
             } => {
                 let ns = self.residualize_expr(scrut, env, depth, res_depth + 1)?;
-                let mut next_env = env.to_vec();
+                let mut next_env = self.clone_env(env)?;
                 let mut cur_depth = depth;
                 if own1 != IrOwn::Erased {
                     next_env.push(SpecVal::ResidualVar {
@@ -2825,7 +2855,7 @@ impl<'a> Specializer<'a> {
                 let mut out = Vec::with_capacity(arm_list.len());
                 for a in arm_list {
                     let fowns: Vec<IrOwn> = self.arena.own_slice(a.field_owns).to_vec();
-                    let mut next_env = env.to_vec();
+                    let mut next_env = self.clone_env(env)?;
                     let mut cur_depth = depth;
                     for &o in &fowns {
                         if o != IrOwn::Erased {
@@ -2872,14 +2902,14 @@ impl<'a> Specializer<'a> {
                 let no = if obs_erased {
                     IrId::ERASED
                 } else {
-                    let mut obs_env = env.to_vec();
+                    let mut obs_env = self.clone_env(env)?;
                     obs_env.push(SpecVal::ResidualVar {
                         level: depth,
                         own: IrOwn::Borrow,
                     });
                     self.residualize_expr(obs, &obs_env, depth + 1, res_depth + 1)?
                 };
-                let mut cont_env = env.to_vec();
+                let mut cont_env = self.clone_env(env)?;
                 cont_env.push(SpecVal::ResidualVar {
                     level: depth,
                     own: target_own,
@@ -3331,10 +3361,13 @@ impl<'a> Specializer<'a> {
             }
             IrNode::Slot(sym) => self.spec_slot(id, sym, spec_depth),
             IrNode::Prim { op, args } => self.spec_prim(op, args, env, depth, spec_depth),
-            IrNode::Lam { .. } | IrNode::Rec { .. } => Ok(SpecOut {
-                ir: id,
-                known: Some(SpecVal::closure(id, Arc::from(env), Vec::new())),
-            }),
+            IrNode::Lam { .. } | IrNode::Rec { .. } => {
+                self.charge_env_work(env.len())?;
+                Ok(SpecOut {
+                    ir: id,
+                    known: Some(SpecVal::closure(id, Arc::from(env), Vec::new())),
+                })
+            }
             IrNode::App { fun, args, .. } => {
                 self.spec_app(fun, args, env, depth, in_tail, spec_depth)
             }
@@ -3362,7 +3395,7 @@ impl<'a> Specializer<'a> {
         spec_depth: usize,
     ) -> Result<SpecOut, ObjError> {
         let mut frames: Vec<(IrOwn, IrId)> = Vec::new();
-        let mut cur_env = env.to_vec();
+        let mut cur_env = self.clone_env(env)?;
         let mut cur_depth = depth;
         let mut cur = id;
         while let IrNode::Let { own, val, body } = self.arena.node(cur) {
@@ -3564,7 +3597,7 @@ impl<'a> Specializer<'a> {
                 };
                 if let Some((v1, v2)) = known_halves {
                     self.stats.eliminated_let_pairs += 1;
-                    let mut next_env = env.to_vec();
+                    let mut next_env = self.clone_env(env)?;
                     if own1 != IrOwn::Erased {
                         next_env.push(v1);
                     }
@@ -3574,7 +3607,7 @@ impl<'a> Specializer<'a> {
                     return self.spec(body, &next_env, depth, in_tail, spec_depth + 1);
                 }
                 let sc_ir = self.finalize_out(sc_out, depth, spec_depth + 1)?;
-                let mut next_env = env.to_vec();
+                let mut next_env = self.clone_env(env)?;
                 let mut cur_depth = depth;
                 if own1 != IrOwn::Erased {
                     next_env.push(SpecVal::ResidualVar {
@@ -3687,7 +3720,7 @@ impl<'a> Specializer<'a> {
                     let fowns: Vec<IrOwn> = self.arena.own_slice(arm.field_owns).to_vec();
                     if fowns.len() == fields.len() {
                         self.stats.eliminated_matches += 1;
-                        let mut next_env = env.to_vec();
+                        let mut next_env = self.clone_env(env)?;
                         for (&o, fv) in fowns.iter().zip(fields) {
                             if o != IrOwn::Erased {
                                 next_env.push(fv);
@@ -3700,7 +3733,7 @@ impl<'a> Specializer<'a> {
                 let mut new_arms = Vec::with_capacity(arm_list.len());
                 for arm in arm_list {
                     let fowns: Vec<IrOwn> = self.arena.own_slice(arm.field_owns).to_vec();
-                    let mut next_env = env.to_vec();
+                    let mut next_env = self.clone_env(env)?;
                     let mut cur_depth = depth;
                     for &o in &fowns {
                         if o != IrOwn::Erased {
@@ -3779,7 +3812,7 @@ impl<'a> Specializer<'a> {
                 let o_ir = if obs_erased {
                     IrId::ERASED
                 } else {
-                    let mut obs_env = env.to_vec();
+                    let mut obs_env = self.clone_env(env)?;
                     obs_env.push(SpecVal::ResidualVar {
                         level: depth,
                         own: IrOwn::Borrow,
@@ -3787,7 +3820,7 @@ impl<'a> Specializer<'a> {
                     let o_out = self.spec(obs, &obs_env, depth + 1, false, spec_depth + 1)?;
                     self.finalize_out(o_out, depth + 1, spec_depth + 1)?
                 };
-                let mut cont_env = env.to_vec();
+                let mut cont_env = self.clone_env(env)?;
                 cont_env.push(SpecVal::ResidualVar {
                     level: depth,
                     own: target_own,
@@ -3997,7 +4030,7 @@ impl<'a> Specializer<'a> {
                     let a_ir = if shift_by == 0 {
                         raw_ir
                     } else {
-                        shift_ir_vars(self.arena, raw_ir, shift_by, 0)?
+                        shift_ir_vars(self.arena, raw_ir, shift_by, 0, self.max_arena_nodes)?
                     };
                     let_bindings.push((o, a_ir));
                     inner_env.push(SpecVal::ResidualVar {
@@ -4022,7 +4055,7 @@ impl<'a> Specializer<'a> {
                         let shifted_ir = if matches!(r.known, Some(SpecVal::Closure { .. })) {
                             r.ir
                         } else {
-                            shift_ir_vars(self.arena, r.ir, delta, 0)?
+                            shift_ir_vars(self.arena, r.ir, delta, 0, self.max_arena_nodes)?
                         };
                         out.push(SpecOut {
                             ir: shifted_ir,
@@ -4074,25 +4107,35 @@ impl<'a> Specializer<'a> {
     }
 }
 
-/// Shift all free runtime de Bruijn indices (`>= cutoff`) inside `root` by `+delta`.
+/// Shift all free runtime de Bruijn indices (`>= cutoff`) inside `root` by `+delta`, enforcing
+/// `max_arena_nodes` (`R1H-HC-06`).
 fn shift_ir_vars(
     arena: &mut IrArena,
     root: IrId,
     delta: u32,
     cutoff: u32,
+    max_arena_nodes: usize,
 ) -> Result<IrId, ObjError> {
-    shift_ir_vars_depth(arena, root, delta, cutoff, 0)
+    shift_ir_vars_depth(arena, root, delta, cutoff, 0, max_arena_nodes)
 }
 
+#[inline(never)]
 fn shift_ir_vars_depth(
     arena: &mut IrArena,
     root: IrId,
     delta: u32,
     cutoff: u32,
     depth: usize,
+    max_arena_nodes: usize,
 ) -> Result<IrId, ObjError> {
     if delta == 0 {
         return Ok(root);
+    }
+    if arena.nodes.len() > max_arena_nodes {
+        return Err(ObjError::ResourceLimitExceeded(format!(
+            "shift_ir_vars arena exceeded limit ({} > {max_arena_nodes})",
+            arena.nodes.len()
+        )));
     }
     if depth >= MAX_RESIDUALIZE_DEPTH {
         return Err(ObjError::ResourceLimitExceeded(
@@ -4104,12 +4147,12 @@ fn shift_ir_vars_depth(
         let mut cur = root;
         let mut cur_cut = cutoff;
         while let IrNode::Let { own, val, body } = arena.node(cur) {
-            let nv = shift_ir_vars_depth(arena, val, delta, cur_cut, depth + 1)?;
+            let nv = shift_ir_vars_depth(arena, val, delta, cur_cut, depth + 1, max_arena_nodes)?;
             frames.push((own, nv));
             cur_cut += 1;
             cur = body;
         }
-        let mut acc = shift_ir_vars_depth(arena, cur, delta, cur_cut, depth + 1)?;
+        let mut acc = shift_ir_vars_depth(arena, cur, delta, cur_cut, depth + 1, max_arena_nodes)?;
         for (own, nv) in frames.into_iter().rev() {
             acc = arena.push_node(IrNode::Let {
                 own,
@@ -4140,7 +4183,14 @@ fn shift_ir_vars_depth(
             let ids: Vec<IrId> = arena.id_slice(args).to_vec();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(shift_ir_vars_depth(arena, id, delta, cutoff, depth + 1)?);
+                out.push(shift_ir_vars_depth(
+                    arena,
+                    id,
+                    delta,
+                    cutoff,
+                    depth + 1,
+                    max_arena_nodes,
+                )?);
             }
             let r = arena.push_ids(&out)?;
             arena.push_node(IrNode::Prim { op, args: r })
@@ -4151,7 +4201,14 @@ fn shift_ir_vars_depth(
                 .iter()
                 .filter(|&&o| o != IrOwn::Erased)
                 .count() as u32;
-            let nb = shift_ir_vars_depth(arena, body, delta, cutoff + live, depth + 1)?;
+            let nb = shift_ir_vars_depth(
+                arena,
+                body,
+                delta,
+                cutoff + live,
+                depth + 1,
+                max_arena_nodes,
+            )?;
             arena.push_node(IrNode::Lam { params, body: nb })
         }
         IrNode::Rec { params, body } => {
@@ -4160,15 +4217,29 @@ fn shift_ir_vars_depth(
                 .iter()
                 .filter(|&&o| o != IrOwn::Erased)
                 .count() as u32;
-            let nb = shift_ir_vars_depth(arena, body, delta, cutoff + 1 + live, depth + 1)?;
+            let nb = shift_ir_vars_depth(
+                arena,
+                body,
+                delta,
+                cutoff + 1 + live,
+                depth + 1,
+                max_arena_nodes,
+            )?;
             arena.push_node(IrNode::Rec { params, body: nb })
         }
         IrNode::App { fun, args, is_tail } => {
-            let nf = shift_ir_vars_depth(arena, fun, delta, cutoff, depth + 1)?;
+            let nf = shift_ir_vars_depth(arena, fun, delta, cutoff, depth + 1, max_arena_nodes)?;
             let ids: Vec<IrId> = arena.id_slice(args).to_vec();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(shift_ir_vars_depth(arena, id, delta, cutoff, depth + 1)?);
+                out.push(shift_ir_vars_depth(
+                    arena,
+                    id,
+                    delta,
+                    cutoff,
+                    depth + 1,
+                    max_arena_nodes,
+                )?);
             }
             let r = arena.push_ids(&out)?;
             arena.push_node(IrNode::App {
@@ -4179,8 +4250,8 @@ fn shift_ir_vars_depth(
         }
         IrNode::Let { .. } => unreachable!("handled iteratively above"),
         IrNode::Pair { fst, snd } => {
-            let nf = shift_ir_vars_depth(arena, fst, delta, cutoff, depth + 1)?;
-            let ns = shift_ir_vars_depth(arena, snd, delta, cutoff, depth + 1)?;
+            let nf = shift_ir_vars_depth(arena, fst, delta, cutoff, depth + 1, max_arena_nodes)?;
+            let ns = shift_ir_vars_depth(arena, snd, delta, cutoff, depth + 1, max_arena_nodes)?;
             arena.push_node(IrNode::Pair { fst: nf, snd: ns })
         }
         IrNode::LetPair {
@@ -4189,9 +4260,10 @@ fn shift_ir_vars_depth(
             scrut,
             body,
         } => {
-            let ns = shift_ir_vars_depth(arena, scrut, delta, cutoff, depth + 1)?;
+            let ns = shift_ir_vars_depth(arena, scrut, delta, cutoff, depth + 1, max_arena_nodes)?;
             let add = u32::from(own1 != IrOwn::Erased) + u32::from(own2 != IrOwn::Erased);
-            let nb = shift_ir_vars_depth(arena, body, delta, cutoff + add, depth + 1)?;
+            let nb =
+                shift_ir_vars_depth(arena, body, delta, cutoff + add, depth + 1, max_arena_nodes)?;
             arena.push_node(IrNode::LetPair {
                 own1,
                 own2,
@@ -4207,7 +4279,14 @@ fn shift_ir_vars_depth(
             let ids: Vec<IrId> = arena.id_slice(fields).to_vec();
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                out.push(shift_ir_vars_depth(arena, id, delta, cutoff, depth + 1)?);
+                out.push(shift_ir_vars_depth(
+                    arena,
+                    id,
+                    delta,
+                    cutoff,
+                    depth + 1,
+                    max_arena_nodes,
+                )?);
             }
             let r = arena.push_ids(&out)?;
             arena.push_node(IrNode::Ctor {
@@ -4217,7 +4296,7 @@ fn shift_ir_vars_depth(
             })
         }
         IrNode::Match { scrut, arms } => {
-            let ns = shift_ir_vars_depth(arena, scrut, delta, cutoff, depth + 1)?;
+            let ns = shift_ir_vars_depth(arena, scrut, delta, cutoff, depth + 1, max_arena_nodes)?;
             let arm_list: Vec<IrArm> = arena.arm_slice(arms).to_vec();
             let mut out = Vec::with_capacity(arm_list.len());
             for a in arm_list {
@@ -4226,7 +4305,14 @@ fn shift_ir_vars_depth(
                     .iter()
                     .filter(|&&o| o != IrOwn::Erased)
                     .count() as u32;
-                let nb = shift_ir_vars_depth(arena, a.body, delta, cutoff + live, depth + 1)?;
+                let nb = shift_ir_vars_depth(
+                    arena,
+                    a.body,
+                    delta,
+                    cutoff + live,
+                    depth + 1,
+                    max_arena_nodes,
+                )?;
                 out.push(IrArm {
                     ctor_idx: a.ctor_idx,
                     field_owns: a.field_owns,
@@ -4241,9 +4327,11 @@ fn shift_ir_vars_depth(
             then_br,
             else_br,
         } => {
-            let nc = shift_ir_vars_depth(arena, cond, delta, cutoff, depth + 1)?;
-            let nt = shift_ir_vars_depth(arena, then_br, delta, cutoff, depth + 1)?;
-            let ne = shift_ir_vars_depth(arena, else_br, delta, cutoff, depth + 1)?;
+            let nc = shift_ir_vars_depth(arena, cond, delta, cutoff, depth + 1, max_arena_nodes)?;
+            let nt =
+                shift_ir_vars_depth(arena, then_br, delta, cutoff, depth + 1, max_arena_nodes)?;
+            let ne =
+                shift_ir_vars_depth(arena, else_br, delta, cutoff, depth + 1, max_arena_nodes)?;
             arena.push_node(IrNode::If {
                 cond: nc,
                 then_br: nt,
@@ -4258,11 +4346,11 @@ fn shift_ir_vars_depth(
             obs_own,
             obs_erased,
         } => {
-            let nt = shift_ir_vars_depth(arena, target, delta, cutoff, depth + 1)?;
+            let nt = shift_ir_vars_depth(arena, target, delta, cutoff, depth + 1, max_arena_nodes)?;
             let no = if obs_erased {
                 IrId::ERASED
             } else {
-                shift_ir_vars_depth(arena, obs, delta, cutoff + 1, depth + 1)?
+                shift_ir_vars_depth(arena, obs, delta, cutoff + 1, depth + 1, max_arena_nodes)?
             };
             let nc = shift_ir_vars_depth(
                 arena,
@@ -4270,6 +4358,7 @@ fn shift_ir_vars_depth(
                 delta,
                 cutoff + 1 + u32::from(!obs_erased),
                 depth + 1,
+                max_arena_nodes,
             )?;
             arena.push_node(IrNode::Borrow {
                 target: nt,
@@ -4281,16 +4370,18 @@ fn shift_ir_vars_depth(
             })
         }
         IrNode::Lazy { body } => {
-            let nb = shift_ir_vars_depth(arena, body, delta, cutoff, depth + 1)?;
+            let nb = shift_ir_vars_depth(arena, body, delta, cutoff, depth + 1, max_arena_nodes)?;
             arena.push_node(IrNode::Lazy { body: nb })
         }
         IrNode::Force(inner) => {
-            let ni = shift_ir_vars_depth(arena, inner, delta, cutoff, depth + 1)?;
+            let ni = shift_ir_vars_depth(arena, inner, delta, cutoff, depth + 1, max_arena_nodes)?;
             arena.push_node(IrNode::Force(ni))
         }
         IrNode::TryAlt { primary, fallback } => {
-            let np = shift_ir_vars_depth(arena, primary, delta, cutoff, depth + 1)?;
-            let nf = shift_ir_vars_depth(arena, fallback, delta, cutoff, depth + 1)?;
+            let np =
+                shift_ir_vars_depth(arena, primary, delta, cutoff, depth + 1, max_arena_nodes)?;
+            let nf =
+                shift_ir_vars_depth(arena, fallback, delta, cutoff, depth + 1, max_arena_nodes)?;
             arena.push_node(IrNode::TryAlt {
                 primary: np,
                 fallback: nf,
@@ -4298,10 +4389,24 @@ fn shift_ir_vars_depth(
         }
         IrNode::ParState { plan } => {
             let orig = arena.par_plan(plan).clone();
-            let ns = shift_ir_vars_depth(arena, orig.state_in, delta, cutoff, depth + 1)?;
+            let ns = shift_ir_vars_depth(
+                arena,
+                orig.state_in,
+                delta,
+                cutoff,
+                depth + 1,
+                max_arena_nodes,
+            )?;
             let mut new_branches = Vec::with_capacity(orig.branches.len());
             for br in orig.branches {
-                let ne = shift_ir_vars_depth(arena, br.expr, delta, cutoff + 1, depth + 1)?;
+                let ne = shift_ir_vars_depth(
+                    arena,
+                    br.expr,
+                    delta,
+                    cutoff + 1,
+                    depth + 1,
+                    max_arena_nodes,
+                )?;
                 let nf: Vec<u32> = br
                     .free_outer_vars
                     .into_iter()
@@ -4317,7 +4422,14 @@ fn shift_ir_vars_depth(
             }
             let njoin = orig.join.shift(delta, cutoff);
             let cont_add = 1 + orig.side_owns.len() as u32;
-            let nc = shift_ir_vars_depth(arena, orig.cont, delta, cutoff + cont_add, depth + 1)?;
+            let nc = shift_ir_vars_depth(
+                arena,
+                orig.cont,
+                delta,
+                cutoff + cont_add,
+                depth + 1,
+                max_arena_nodes,
+            )?;
             let pid = arena.push_par_plan(IrParPlan {
                 state_in: ns,
                 state_in_linear: orig.state_in_linear,
@@ -5345,6 +5457,43 @@ mod tests {
                 arm_owns.len(),
                 1,
                 "R1V-S2-13: untyped Match arm must ALSO strip Usage::Zero field -> 1 runtime field"
+            );
+        }
+
+        // 6. R1H-HC-06: 4,000-deep closure-capture `Let` chain MUST trip `env_work_budget`
+        //    (`ResourceLimitExceeded`) cleanly instead of allocating >1 GiB of `Arc<[SpecVal]>`!
+        {
+            let mut arena = IrArena::new();
+            let mut cur = arena.push_node(IrNode::Int(IntKind::U64, 0)).unwrap();
+            let lam_body = arena.push_node(IrNode::Var(0)).unwrap();
+            let lam_params = arena.push_owns(&[IrOwn::Copy]).unwrap();
+            let lam_node = arena
+                .push_node(IrNode::Lam {
+                    params: lam_params,
+                    body: lam_body,
+                })
+                .unwrap();
+            for _ in 0..3_000 {
+                cur = arena
+                    .push_node(IrNode::Let {
+                        own: IrOwn::Copy,
+                        val: lam_node,
+                        body: cur,
+                    })
+                    .unwrap();
+            }
+            let mut slots = BTreeMap::new();
+            slots.insert(SlotPath::single("closure_bomb"), cur);
+            let res = specialize_ir(
+                &mut arena,
+                cur,
+                &slots,
+                &HashSet::new(),
+                DEFAULT_SPECIALIZE_FUEL,
+            );
+            assert!(
+                matches!(res, Err(ObjError::ResourceLimitExceeded(_))),
+                "R1H-HC-06: 3000-deep closure capture chain must trip env_work_budget, got {res:?}"
             );
         }
     }
