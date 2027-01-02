@@ -8367,4 +8367,190 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
     }
+
+    #[test]
+    fn audit_r1v_6_db_merge_witness_import_dedup_and_atomic_cas() {
+        use crate::codec::pack_commit_envelope;
+        use glam_hash::{ArtifactHash, ContentHash};
+        use glam_obj::{SpecNode, parse_tx_sexpr};
+
+        // 1. `R1V-S5-01`: Multi-parent merge commit on a draft whose SECOND parent carries an
+        //    unverified/fake witness MUST be rejected by `land_draft` fast-forward!
+        {
+            let home = temp_home("r1v6_merge_witness");
+            let db = GlamDb::open(&home).unwrap();
+            let base = db.create_project("p", None).unwrap();
+            let base_c = db.get_commit(&base).unwrap();
+            let fake_witness = ContentHash::blake3(glam_hash::Digest::from_bytes([0xAB; 32]));
+            let side_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![base.clone()],
+                    root_spec: base_c.root_spec.clone(),
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![fake_witness],
+                    change_id: None,
+                    author: "mallory".into(),
+                    message: "side branch with bogus witness".into(),
+                    timestamp_s: 1,
+                },
+                HashAlg::Blake3_256,
+            );
+            let side_h = side_env.content_hash();
+            let merge_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![base.clone(), side_h.clone()],
+                    root_spec: base_c.root_spec.clone(),
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "mallory".into(),
+                    message: "merge hiding side witness".into(),
+                    timestamp_s: 2,
+                },
+                HashAlg::Blake3_256,
+            );
+            let merge_h = merge_env.content_hash();
+            db.backend()
+                .put_envelopes_and_refs_atomic(
+                    &[side_env, merge_env],
+                    &[RefEntry {
+                        project: "p".into(),
+                        ref_name: "wip/merge_w".into(),
+                        kind: RefKind::Draft,
+                        commit_hash: merge_h,
+                        base_commit: Some(base),
+                        change_id: None,
+                        updated_at: 2,
+                    }],
+                )
+                .unwrap();
+            let err = db
+                .land_draft("p", "merge_w", "head", LandPolicy::AutoRebase)
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidInput(ref m) if m.contains("unverified")),
+                "R1V-S5-01: fast-forward over merge with side-branch fake witness MUST fail: {err:?}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 2. `R1V-S5-02`: Bulk import with many distinct CommitNodes sharing ONE `root_spec`
+        //    deduplicates discovery resolution/evaluation by `root_spec` and caps total evals!
+        {
+            let home_src = temp_home("r1v6_import_src");
+            let home_dst = temp_home("r1v6_import_dst");
+            let src = GlamDb::open(&home_src).unwrap();
+            let dst = GlamDb::open(&home_dst).unwrap();
+            src.create_project("p", None).unwrap();
+            let d = parse_tx_sexpr(
+                r#"(:tx
+                  (:introduce META.doc.summary : :Str = "shared spec summary")
+                  (:introduce x : :U64 = 7))"#,
+            )
+            .unwrap()
+            .delta;
+            let c0 = src
+                .commit_delta_on_ref("p", "head", d, "alice", "init")
+                .unwrap();
+            let c0_node = src.get_commit(&c0).unwrap();
+            let mut envs = src
+                .collect_closure_topo(std::slice::from_ref(&c0_node.root_spec), false)
+                .unwrap();
+            let mut hints = Vec::new();
+            for i in 0..80u64 {
+                let ce = pack_commit_envelope(
+                    &CommitNode {
+                        parents: vec![],
+                        root_spec: c0_node.root_spec.clone(),
+                        delta: None,
+                        read_set: FootprintSummary::default(),
+                        write_set: vec![],
+                        witnesses: vec![],
+                        change_id: None,
+                        author: "alice".into(),
+                        message: format!("alias commit {i}"),
+                        timestamp_s: 100 + i,
+                    },
+                    HashAlg::Blake3_256,
+                );
+                let ch = ce.content_hash();
+                envs.push(ce);
+                hints.push((format!("proj_{i}"), "head".to_string(), ch));
+            }
+            let bundle = encode_bundle(&envs, &hints);
+            let sum = dst
+                .import_bundle(&bundle, None, &ProofImportMode::VerifyEager)
+                .unwrap();
+            assert_eq!(sum.ref_hints.len(), 80);
+            let hits = dst
+                .search_discovery("shared spec summary", Some("proj_79"))
+                .unwrap();
+            assert!(
+                !hits.is_empty(),
+                "R1V-S5-02: discovery must still populate all deduped refs"
+            );
+            let _ = std::fs::remove_dir_all(&home_src);
+            let _ = std::fs::remove_dir_all(&home_dst);
+        }
+
+        // 3. `R1V-S5-07` & `R1V-S5-08`: Missing disk blob returns `Ok(None)` without NotFound error,
+        //    and `cas_put_envelopes_and_swap_ref` writes ZERO orphan envelopes on CAS mismatch!
+        {
+            let home = temp_home("r1v6_blob_and_cas");
+            let db = GlamDb::open(&home).unwrap();
+            let base = db.create_project("p", None).unwrap();
+            let payload = vec![0x42u8; 96 * 1024];
+            let ah = {
+                let mut h = ArtifactHash::hasher();
+                h.write_bytes(&payload);
+                ArtifactHash::from_digest(h.finish())
+            };
+            db.backend().put_artifact_blob(ah, "p", &payload).unwrap();
+            let hex = ah.digest().to_hex();
+            let disk_path = home.join("blobs").join(&hex[..2]).join(&hex);
+            std::fs::remove_file(&disk_path).unwrap();
+            assert_eq!(
+                db.backend().get_artifact_blob(ah).unwrap(),
+                None,
+                "R1V-S5-07: vanished disk blob must return Ok(None)"
+            );
+
+            let mut distinct = SpecNode::new();
+            distinct.clauses.extend(
+                parse_tx_sexpr("(:tx (:introduce never_persisted : :U64 = 999))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let orphan_env = distinct.to_envelope(HashAlg::Blake3_256);
+            let orphan_h = orphan_env.content_hash();
+            let wrong_expected = ContentHash::blake3(glam_hash::Digest::from_bytes([0x11; 32]));
+            let outcome = db
+                .backend()
+                .cas_put_envelopes_and_swap_ref(
+                    &[orphan_env],
+                    Some(&wrong_expected),
+                    &RefEntry {
+                        project: "p".into(),
+                        ref_name: "head".into(),
+                        kind: RefKind::Head,
+                        commit_hash: base,
+                        base_commit: None,
+                        change_id: None,
+                        updated_at: 1,
+                    },
+                )
+                .unwrap();
+            assert!(matches!(outcome, CasSwapOutcome::Mismatch { .. }));
+            assert!(
+                !db.backend().has_envelope(&orphan_h).unwrap(),
+                "R1V-S5-08: mismatched CAS MUST NOT persist orphan envelopes into cas_nodes!"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
 }

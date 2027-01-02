@@ -534,6 +534,28 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
         "fetching SpecHash directly via /v1/cas/<alg>/<hex> must evaluate (f 7) = 17: {remote_spec_eval}"
     );
 
+    // `R1V-S5-03` & `R1V-S5-04`: `query autopar` MUST run full QTT `check_spec` (rejecting
+    // ill-typed inline layers!), and `--threshold` MUST be rejected on non-autopar queries.
+    let bad_autopar = run_glam_fail(
+        &home,
+        &[
+            "-p",
+            "(:tx (:introduce bad : :U64 = \"not_a_u64\"))",
+            "query",
+            "autopar",
+            "bad",
+        ],
+    );
+    assert!(
+        bad_autopar.contains("TypeMismatch") || bad_autopar.contains("KernelCheckFailed"),
+        "R1V-S5-03: query autopar must reject ill-typed QTT object: {bad_autopar}"
+    );
+    let bad_thresh = run_glam_fail(&home, &["query", "slots", "base/head", "--threshold", "10"]);
+    assert!(
+        bad_thresh.contains("--threshold is only valid for 'glam query autopar'"),
+        "R1V-S5-04: --threshold must be rejected on query slots: {bad_thresh}"
+    );
+
     // Cleanup temp dirs
     drop(_guard);
     let _ = fs::remove_dir_all(&home);

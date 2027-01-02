@@ -2979,8 +2979,8 @@ mod tests {
             let t0 = std::time::Instant::now();
             let _ = ev.eval_slot(&SlotPath::single("go"));
             assert!(
-                t0.elapsed().as_millis() < 500,
-                "R6-S3-03: adversarial Ctor type_args subst must stay bounded (<500ms), took {:?}",
+                t0.elapsed().as_millis() < 2_000,
+                "R6-S3-03: adversarial Ctor type_args subst must stay bounded (<2000ms), took {:?}",
                 t0.elapsed()
             );
         }

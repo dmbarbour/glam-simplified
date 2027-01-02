@@ -449,9 +449,16 @@ pub(crate) fn pull_cas_wavefront_checked(
             }
             if let Some(local_env) = db.backend().get_envelope(&h).map_err(|e| e.to_string())? {
                 already_local += 1;
-                // ALWAYS traverse `local_env.refs` so missing children/witnesses are fetched (`R2-S5-05`)!
+                // ALWAYS traverse `local_env.refs` so missing children/witnesses are fetched (`R2-S5-05`),
+                // capping `queued.len()` up front so a high-fanout node cannot bypass `MAX_PULL_ENVELOPES` (`R1V-S5-09`).
                 for child in &local_env.refs {
-                    if !seen.contains(child) && queued.insert(child.clone()) {
+                    if !seen.contains(child) && !queued.contains(child) {
+                        if queued.len() >= MAX_PULL_ENVELOPES {
+                            return Err(format!(
+                                "remote CAS closure exceeds {MAX_PULL_ENVELOPES} envelope safety cap"
+                            ));
+                        }
+                        queued.insert(child.clone());
                         frontier.push(child.clone());
                     }
                 }
@@ -501,7 +508,13 @@ pub(crate) fn pull_cas_wavefront_checked(
                     ));
                 }
                 for child in &env.refs {
-                    if !seen.contains(child) && queued.insert(child.clone()) {
+                    if !seen.contains(child) && !queued.contains(child) {
+                        if queued.len() >= MAX_PULL_ENVELOPES {
+                            return Err(format!(
+                                "remote CAS closure exceeds {MAX_PULL_ENVELOPES} envelope safety cap"
+                            ));
+                        }
+                        queued.insert(child.clone());
                         frontier.push(child.clone());
                     }
                 }
@@ -781,4 +794,41 @@ pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_r1v_6_http_pull_caps_high_fanout_refs_before_queuing() {
+        let dir = std::env::temp_dir().join(format!("glam_r1v6_pull_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = GlamDb::open(&dir).unwrap();
+        let mut refs = Vec::with_capacity(MAX_PULL_ENVELOPES + 2);
+        for i in 0..(MAX_PULL_ENVELOPES + 2) {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            refs.push(ContentHash::blake3(glam_hash::Digest::from_bytes(bytes)));
+        }
+        let fanout_env =
+            CasEnvelope::new(NodeKind::Spec, glam_hash::HashAlg::Blake3_256, refs, vec![]);
+        let root_h = fanout_env.content_hash();
+        db.backend().put_envelope(&fanout_env).unwrap();
+        let err = pull_cas_wavefront_checked(
+            &db,
+            "http://127.0.0.1:1",
+            &root_h,
+            "p",
+            &ProofImportMode::VerifyEager,
+            None,
+            MAX_PULL_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("envelope safety cap"),
+            "R1V-S5-09: high-fanout local/remote envelope must trip MAX_PULL_ENVELOPES immediately: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1496,6 +1496,9 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    if threshold.is_some() && pos.first().copied() != Some("autopar") {
+        return Err("--threshold is only valid for 'glam query autopar'".into());
+    }
     match pos.first().copied() {
         Some("spec-hash") => {
             if let Some(extra) = pos.get(2) {
@@ -1681,9 +1684,11 @@ fn cmd_query(ctx: &CliContext, args: &[String]) -> Result<(), String> {
                 .copied()
                 .ok_or("usage: glam query autopar <slot> [<ref>] [--threshold N] [--json]")?;
             let resolved = resolve_cli_layers(&db, &ctx.projects, pos.get(2).copied())?;
+            // `R1V-S5-03`: run full cached QTT `check_spec` before AutoPar analysis!
             let obj = db
-                .resolve_spec(&resolved.root_spec_cas)
-                .map_err(|e| e.to_string())?;
+                .check_spec(&resolved.root_spec_cas, &resolved.project_label, None)
+                .map_err(|e| e.to_string())?
+                .resolved;
             let sp = SlotPath::new(slot_str.split('.'));
             let mut cfg = glam_obj::AutoParConfig::default();
             if let Some(t) = threshold {
@@ -2736,6 +2741,7 @@ pub(crate) fn shell_target_spec(
             tok,
             "--timeout-ms"
                 | "--threads"
+                | "--threshold"
                 | "-t"
                 | "--target"
                 | "-o"

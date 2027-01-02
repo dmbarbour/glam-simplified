@@ -250,10 +250,16 @@ def cmd_check_guardrails(_args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-def compute_cone_hash(paths: list[str]) -> str:
+def compute_cone_hash(paths: list[str], features: list[str] | tuple[str, ...] = ()) -> str:
     h = hashlib.sha256()
+    sorted_feats = sorted(set(features))
+    if sorted_feats:
+        h.update(f"FEATURES:{','.join(sorted_feats)}\n".encode())
     files: list[Path] = []
-    for raw in paths:
+    effective_paths = list(paths)
+    if sorted_feats and "Cargo.lock" not in effective_paths:
+        effective_paths.append("Cargo.lock")
+    for raw in effective_paths:
         p = ROOT / raw
         if p.is_file():
             files.append(p)
@@ -262,7 +268,8 @@ def compute_cone_hash(paths: list[str]) -> str:
                 if child.is_file():
                     files.append(child)
         else:
-            h.update(f"MISSING:{raw}\n".encode())
+            # `R1V-S5-06`: fail loudly on missing cone paths instead of silently freezing a stale hash!
+            raise SystemExit(f"guardrails.toml stress cone path does not exist: {raw}")
     seen: set[Path] = set()
     for f in sorted(files):
         if f in seen:
@@ -281,7 +288,7 @@ def cmd_stress_plan(args: argparse.Namespace) -> int:
     plan = []
     for entry in g.get("stress_tests", []):
         name = entry["name"]
-        cone_hash = compute_cone_hash(entry.get("cone", []))
+        cone_hash = compute_cone_hash(entry.get("cone", []), entry.get("features", []))
         row = conn.execute(
             "SELECT cone_hash, git_rev, passed_utc FROM stress_runs WHERE test_name = ?",
             (name,),

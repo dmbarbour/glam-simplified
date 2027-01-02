@@ -281,7 +281,21 @@ def cmd_stress(args: argparse.Namespace) -> int:
     for (pkg, target, feats), items, r in sorted(results, key=lambda x: -x[2]["dur"]):
         feat_tag = f" [{','.join(feats)}]" if feats else ""
         label = f"{pkg}/{target}{feat_tag}"
-        if r["ok"]:
+        matches = RESULT_RE.findall(r["stdout"])
+        passed_n = sum(int(m[1]) for m in matches)
+        failed_n = sum(int(m[2]) for m in matches)
+        ignored_n = sum(int(m[3]) for m in matches)
+        expected_n = len(items)
+        # `R1V-S5-05`: fail closed if a renamed/missing/ignored `--exact` stress test exits 0
+        # with `0 passed` instead of falsely recording a passing stress run!
+        exact_ok = (
+            r["ok"]
+            and len(matches) > 0
+            and failed_n == 0
+            and ignored_n == 0
+            and passed_n == expected_n
+        )
+        if exact_ok:
             summary = summarize_result(r["stdout"])
             print(f"  [pass] {label:<40} {r['dur']:5.2f}s  ({summary})")
             for item in items:
@@ -301,7 +315,15 @@ def cmd_stress(args: argparse.Namespace) -> int:
                 )
         else:
             failed += 1
-            reason = "TIMEOUT" if r["timed_out"] else f"exit {r['rc']}"
+            if r["timed_out"]:
+                reason = "TIMEOUT"
+            elif not r["ok"]:
+                reason = f"exit {r['rc']}"
+            else:
+                reason = (
+                    f"expected {expected_n} passed (0 failed, 0 ignored), "
+                    f"got {passed_n} passed / {failed_n} failed / {ignored_n} ignored"
+                )
             print(f"  [FAIL] {label:<40} {r['dur']:5.2f}s  ({reason})")
             if r["stdout"].strip():
                 print(r["stdout"].rstrip())
