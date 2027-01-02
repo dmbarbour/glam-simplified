@@ -10191,4 +10191,127 @@ mod tests {
             "R3V-S3-01 negative control: valid multi-variant Data MUST still flatten"
         );
     }
+
+    #[test]
+    fn audit_r3h_hb_01_autopar_dead_array_set_and_helper_never_erase_live_field() {
+        use glam_obj::{
+            AutoParConfig, CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        // 1. Direct dead `:array-set` + 2. interprocedural dead `:array-set` helper:
+        //    previously `Origin([0])` stayed `Untouched` -> `ProjPlan::Erase` (`Value::Erased`)
+        //    -> runtime crash `EvalError::TypeError("array_set expected Array")`!
+        let src = r#"(:tx
+          (:data S () (Mk ($arr : (:Array 4 :U64)) ($b : :U64)))
+          (:introduce heavy : (:-> ($ :U64) :U64) =
+            (:lam (($n : :U64))
+              (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+          (:introduce dead_set : (:-> ($ (:Array 4 :U64)) :U64) =
+            (:lam (($a : (:Array 4 :U64)))
+              (:let ($unused : (:Array 4 :U64)) (:array-set :U64 4 $a 0 42)
+                (heavy 1))))
+          (:introduce run_direct : :U64 =
+            (:let ($s0 : S) (:ctor S.Mk (:array-tabulate :U64 4 (:lam (($i : :U64)) $i)) 10)
+              (:let ($s1 : S)
+                (:match $s0 S S
+                  (:arm Mk ($a $b)
+                    (:ctor S.Mk (:array-set :U64 4 $a 0 (heavy 1)) $b)))
+                (:let ($s2 : S)
+                  (:match $s1 S S
+                    (:arm Mk ($a $b)
+                      (:let ($unused : (:Array 4 :U64)) (:array-set :U64 4 $a 0 42)
+                        (:ctor S.Mk $a (heavy $b)))))
+                  (:match $s2 S :U64
+                    (:arm Mk ($a $b) (:u64.add.wrap (:array-get :U64 4 $a 0) $b)))))))
+          (:introduce run_helper : :U64 =
+            (:let ($s0 : S) (:ctor S.Mk (:array-tabulate :U64 4 (:lam (($i : :U64)) $i)) 10)
+              (:let ($s1 : S)
+                (:match $s0 S S
+                  (:arm Mk ($a $b)
+                    (:ctor S.Mk (:array-set :U64 4 $a 0 (heavy 1)) $b)))
+                (:let ($s2 : S)
+                  (:match $s1 S S
+                    (:arm Mk ($a $b)
+                      (:ctor S.Mk $a (:u64.add.wrap (dead_set $a) (heavy $b)))))
+                  (:match $s2 S :U64
+                    (:arm Mk ($a $b) (:u64.add.wrap (:array-get :U64 4 $a 0) $b)))))))
+          (:introduce run_disjoint_ok : :U64 =
+            (:let ($s0 : S) (:ctor S.Mk (:array-tabulate :U64 4 (:lam (($i : :U64)) $i)) 10)
+              (:let ($s1 : S)
+                (:match $s0 S S
+                  (:arm Mk ($a $b)
+                    (:ctor S.Mk (:array-set :U64 4 $a 0 (heavy 1)) $b)))
+                (:let ($s2 : S)
+                  (:match $s1 S S
+                    (:arm Mk ($a $b)
+                      (:ctor S.Mk (:array-set :U64 4 $a 1 (heavy 2)) $b)))
+                  (:match $s2 S :U64
+                    (:arm Mk ($a $b)
+                      (:u64.add.wrap (:array-get :U64 4 $a 0) (:array-get :U64 4 $a 1)))))))))"#;
+
+        let tx = parse_tx_sexpr(src).expect("parse R3H-HB-01");
+        let mut store = SpecStore::new();
+        let sh = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let rep = check_object(
+            &mut store,
+            &mut CheckCache::new(),
+            &crate::std_eval_env(),
+            sh,
+        )
+        .expect("check R3H-HB-01");
+
+        for (slot, expect_forks) in [
+            ("run_direct", false),
+            ("run_helper", false),
+            ("run_disjoint_ok", true),
+        ] {
+            let ev_1t = ObjectEvaluator::new(
+                rep.resolved.clone(),
+                EvalConfig {
+                    threads: 1,
+                    ..EvalConfig::default()
+                },
+            );
+            let v_1t = ev_1t
+                .eval_slot(&SlotPath::single(slot))
+                .expect("1T eval")
+                .as_u64()
+                .expect("U64");
+            let ev_par = ObjectEvaluator::new(
+                rep.resolved.clone(),
+                EvalConfig {
+                    threads: 4,
+                    ..EvalConfig::default()
+                },
+            );
+            let (v_par, stats) = ev_par
+                .eval_slot_autopar(
+                    &SlotPath::single(slot),
+                    AutoParConfig {
+                        par_cost_threshold: 1,
+                        ..AutoParConfig::default()
+                    },
+                )
+                .expect("R3H-HB-01: autopar eval MUST NOT crash with TypeError on erased field");
+            assert_eq!(
+                v_par.as_u64().expect("U64"),
+                v_1t,
+                "R3H-HB-01 ({slot}): 4T autopar must equal 1T"
+            );
+            if expect_forks {
+                assert!(
+                    stats.inferred_forks >= 1,
+                    "R3H-HB-01 negative control ({slot}): disjoint ArraySet MUST still parallelize: {stats:?}"
+                );
+            } else {
+                assert_eq!(
+                    stats.inferred_forks, 0,
+                    "R3H-HB-01 ({slot}): RAW on dead array_set MUST serialize (no ProjPlan::Erase): {stats:?}"
+                );
+            }
+        }
+    }
 }

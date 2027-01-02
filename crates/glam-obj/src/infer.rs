@@ -122,7 +122,7 @@ pub(crate) fn ensure_canonical_record_registered(env: &mut Env, name: &str) {
 
 /// Iteratively (`O(1)` stack) collect every canonical synthetic record inductive `"{...}"`
 /// referenced inside `term` into `out` (`R3V-S2-02`).
-fn collect_used_synthetic_records(term: &Term, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_used_synthetic_records(term: &Term, out: &mut BTreeSet<String>) {
     let mut stack = vec![term];
     while let Some(cur) = stack.pop() {
         match cur {

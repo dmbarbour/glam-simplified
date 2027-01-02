@@ -1546,6 +1546,10 @@ struct EffectAcc {
     reads: HashSet<FieldPath>,
     writes_excl: HashSet<FieldPath>,
     array_reads: HashMap<FieldPath, IndexSet>,
+    /// `R3H-HB-01`: paths dereferenced by `ArraySet` / `ConfluentAccum` / callee transforms whose
+    /// result may later be discarded (`let _dead = array_set(a, ...)`), ensuring an unchanged
+    /// `Origin(p)` return is classified `ReadOnly` rather than `Untouched` (`ProjPlan::Erase`)!
+    touched_paths: HashSet<FieldPath>,
     cost: IrCost,
     has_barrier: bool,
     work: usize,
@@ -1558,6 +1562,7 @@ impl EffectAcc {
             reads: HashSet::new(),
             writes_excl: HashSet::new(),
             array_reads: HashMap::new(),
+            touched_paths: HashSet::new(),
             cost: IrCost::ZERO,
             has_barrier: false,
             work: 0,
@@ -1570,6 +1575,7 @@ impl EffectAcc {
             reads: HashSet::new(),
             writes_excl: HashSet::new(),
             array_reads: HashMap::new(),
+            touched_paths: HashSet::new(),
             cost: IrCost::ZERO,
             has_barrier: false,
             work: parent.work,
@@ -1603,6 +1609,8 @@ impl EffectAcc {
                 .and_modify(|cur| *cur = cur.union(r))
                 .or_insert_with(|| r.clone());
         }
+        self.touched_paths
+            .extend(other.touched_paths.iter().cloned());
         self.cost = self.cost.join(other.cost);
         self.has_barrier |= other.has_barrier;
         self.work = self.work.max(other.work);
@@ -1683,6 +1691,18 @@ impl EffectAcc {
         self.array_reads
             .iter()
             .any(|(p, iset)| !iset.is_empty() && p.as_slice() != path && paths_overlap(p, path))
+    }
+
+    /// `R3H-HB-01`: true iff any `touched_paths` entry overlaps `path`.
+    fn is_touched_overlapping(&self, path: &[usize]) -> bool {
+        self.touched_paths.iter().any(|t| paths_overlap(t, path))
+    }
+
+    /// `R3H-HB-01`: true iff any strictly-different `touched_paths` entry overlaps `path`.
+    fn is_touched_overlapping_other(&self, path: &[usize]) -> bool {
+        self.touched_paths
+            .iter()
+            .any(|t| t.as_slice() != path && paths_overlap(t, path))
     }
 }
 
@@ -1990,6 +2010,7 @@ impl<'a> AnalyzerCtx<'a> {
                 }
                 acc.reads.extend(sub.reads);
                 acc.writes_excl.extend(sub.writes_excl);
+                acc.touched_paths.extend(sub.touched_paths);
                 for (p, r) in sub.array_reads {
                     acc.array_reads
                         .entry(p)
@@ -2024,6 +2045,7 @@ impl<'a> AnalyzerCtx<'a> {
                 }
                 acc.reads.extend(sub.reads);
                 acc.writes_excl.extend(sub.writes_excl);
+                acc.touched_paths.extend(sub.touched_paths);
                 for (p, r) in sub.array_reads {
                     acc.array_reads
                         .entry(p)
@@ -2297,6 +2319,7 @@ impl<'a> AnalyzerCtx<'a> {
                 sub.mark_read(&ret);
                 acc.reads.extend(sub.reads);
                 acc.writes_excl.extend(sub.writes_excl);
+                acc.touched_paths.extend(sub.touched_paths);
                 for (p, r) in sub.array_reads {
                     acc.array_reads
                         .entry(p)
@@ -2436,10 +2459,12 @@ impl<'a> AnalyzerCtx<'a> {
                 };
                 if let Some(p) = check_side(a, b) {
                     acc.mark_read(b);
+                    acc.touched_paths.insert(p.clone());
                     return AbsVal::Confluent { path: p, op_id };
                 }
                 if let Some(p) = check_side(b, a) {
                     acc.mark_read(a);
+                    acc.touched_paths.insert(p.clone());
                     return AbsVal::Confluent { path: p, op_id };
                 }
                 // Both operands depended on same path (e.g. `stats_merge(s, s)`): NOT confluent!
@@ -2599,6 +2624,7 @@ impl<'a> AnalyzerCtx<'a> {
                     let wset = IndexSet::singleton(ia);
                     match arr {
                         AbsVal::Origin(p) => {
+                            acc.touched_paths.insert(p.clone());
                             return AbsVal::ArrayMod {
                                 path: p,
                                 reads: IndexSet::Empty,
@@ -2610,6 +2636,7 @@ impl<'a> AnalyzerCtx<'a> {
                             reads,
                             writes,
                         } => {
+                            acc.touched_paths.insert(path.clone());
                             let nw = writes.union(&wset);
                             if !nw.is_all() {
                                 return AbsVal::ArrayMod {
@@ -2833,14 +2860,20 @@ fn apply_trie_to_absval(trie: &FieldTrie, val: &AbsVal, acc: &mut EffectAcc) -> 
             val.clone()
         }
         FieldTrie::Leaf(FieldAccess::ConfluentWrite(op_id)) => match val {
-            AbsVal::Origin(p) => AbsVal::Confluent {
-                path: p.clone(),
-                op_id: *op_id,
-            },
-            AbsVal::Confluent { path: p, op_id: o2 } if o2 == op_id => AbsVal::Confluent {
-                path: p.clone(),
-                op_id: *op_id,
-            },
+            AbsVal::Origin(p) => {
+                acc.touched_paths.insert(p.clone());
+                AbsVal::Confluent {
+                    path: p.clone(),
+                    op_id: *op_id,
+                }
+            }
+            AbsVal::Confluent { path: p, op_id: o2 } if o2 == op_id => {
+                acc.touched_paths.insert(p.clone());
+                AbsVal::Confluent {
+                    path: p.clone(),
+                    op_id: *op_id,
+                }
+            }
             other => {
                 acc.mark_excl(other);
                 AbsVal::Unknown
@@ -2857,6 +2890,7 @@ fn apply_trie_to_absval(trie: &FieldTrie, val: &AbsVal, acc: &mut EffectAcc) -> 
                 if writes.is_empty() {
                     AbsVal::Origin(p.clone())
                 } else {
+                    acc.touched_paths.insert(p.clone());
                     AbsVal::ArrayMod {
                         path: p.clone(),
                         reads: reads.clone(),
@@ -2877,6 +2911,9 @@ fn apply_trie_to_absval(trie: &FieldTrie, val: &AbsVal, acc: &mut EffectAcc) -> 
                         .entry(p.clone())
                         .and_modify(|cur| *cur = cur.union(&nr))
                         .or_insert_with(|| nr.clone());
+                }
+                if !writes.is_empty() {
+                    acc.touched_paths.insert(p.clone());
                 }
                 let nw = w0.union(writes);
                 if nw.is_all() {
@@ -2956,9 +2993,13 @@ fn extract_trie_from_state_out(
         AbsVal::Origin(p) if p == path => {
             if acc.is_excl_overlapping(path) {
                 FieldTrie::Leaf(FieldAccess::ExclusiveWrite)
-            } else if acc.is_read_overlapping(path) || acc.is_array_read_overlapping_other(path) {
-                // `R1H-HB-01`: descendant/ancestor `ArrayGet` reads (e.g. `s.inner.arr[0]` while
-                // returning `s.inner = Origin([0])`) MUST mark `path` ReadOnly, NEVER Untouched!
+            } else if acc.is_read_overlapping(path)
+                || acc.is_array_read_overlapping_other(path)
+                || acc.is_touched_overlapping(path)
+            {
+                // `R1H-HB-01` & `R3H-HB-01`: descendant/ancestor `ArrayGet` reads OR discarded
+                // `ArraySet`/`ConfluentAccum` dereferences MUST mark `path` ReadOnly, NEVER
+                // `Untouched` (which projects `Value::Erased` via `ProjPlan::Erase`)!
                 FieldTrie::Leaf(FieldAccess::ReadOnly)
             } else if let Some(ar) = acc.array_reads.get(path)
                 && !ar.is_empty()
@@ -2979,6 +3020,7 @@ fn extract_trie_from_state_out(
             if acc.is_excl_overlapping(path)
                 || acc.is_read_overlapping(path)
                 || acc.is_array_read_overlapping(path)
+                || acc.is_touched_overlapping_other(path)
             {
                 FieldTrie::Leaf(FieldAccess::ExclusiveWrite)
             } else {
@@ -2993,6 +3035,7 @@ fn extract_trie_from_state_out(
             if acc.is_excl_overlapping(path)
                 || acc.is_read_overlapping(path)
                 || acc.is_array_read_overlapping_other(path)
+                || acc.is_touched_overlapping_other(path)
                 || writes.is_all()
             {
                 FieldTrie::Leaf(FieldAccess::ExclusiveWrite)
@@ -3512,7 +3555,8 @@ fn analyze_one_callable(ctx: &AnalyzerCtx<'_>, key: CallKey, root: IrId) -> FnSu
             acc_chk.mark_read(&rv_chk);
             param_reads[p] = !acc_chk.reads.is_empty()
                 || !acc_chk.writes_excl.is_empty()
-                || !acc_chk.array_reads.is_empty();
+                || !acc_chk.array_reads.is_empty()
+                || !acc_chk.touched_paths.is_empty();
 
             // Record structured state transforms (not bare `ExclusiveWrite` unless a genuine state pass!).
             if !matches!(trie, FieldTrie::Leaf(FieldAccess::ExclusiveWrite)) {
