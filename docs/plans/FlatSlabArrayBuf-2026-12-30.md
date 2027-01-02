@@ -1,7 +1,7 @@
 # Plan: Safe Packed Little-Endian `FlatSlab` & Pluggable `BytesCodec` for `ArrayBuf`
 
-- **Date:** 2026-12-30 *(audited & refreshed 2027-01-01 after Canonical Record Desugaring `de79269`, GADTs/`Prop` Quotients, and Post-Check `ErasedIr` `eae7764`)*
-- **Status:** Active — Next Up (clean standalone refactor in `glam-eval`)
+- **Date:** 2026-12-30 *(audited, refreshed, and Phase F1 completed 2027-01-01)*
+- **Status:** Phase F1 Completed & Retired to `docs/DataAndAcceleration.md` (Phase F2 pure-`glam` verified `BytesCodec` bridge / GPU `Std430` alignment deferred as an additive Phase 6 two-way door)
 - **Primary Files:** `crates/glam-eval/src/value.rs`, `crates/glam-eval/src/eval.rs`, `crates/glam-eval/src/arena.rs`, `crates/glam-eval/src/artifact.rs`
 - **Core Constraints:** `#![forbid(unsafe_code)]`, zero third-party deps in `glam-eval`, **`0` kernel LOC change**, `AUD-067` representation-independent `PartialEq`/`content_hash`, `R2-S3-11`/`R4-S3-03` bounded `O(N)` symbolic accounting, `1T == 4T` determinism, zero regressions in `./scripts/check.sh --all-stress`.
 
@@ -124,20 +124,16 @@ pub struct FlatSlab {
 
 ## 3. Concrete Implementation Phases
 
-### Phase F1 — `FlatLayout`, `BytesCodec`, & `FlatSlab` Refactor in `glam-eval` (`0` kernel LOC)
-1. **Implement `BytesCodec`, `FlatLayout`, `FlatCodec`, and `FlatSlab` in `crates/glam-eval/src/value.rs`:**
-   - Support `Erased`, `Unit`, `Bool`, all 8 `IntKind`s (with exact signed normalization on `I8`/`I16`/`I32`/`I64`), `Pair`, single- & multi-ctor `Data` (covering all canonical desugared `:Record`/`:struct`s with `tag_bytes = 0`), and nested `FixedArray`.
-   - Implement single-pass `FlatLayout::infer_slice(vals: &[Value]) -> Option<FlatLayout>` (bounded recursion depth to stay stack-safe on adversarial nested values).
-   - Replace `ArrayBuf::{U8, U32, I32, U64, Generic}` with `ArrayBuf::{Flat(FlatSlab), Generic { items, sym_nodes, has_nested_array }}`.
-   - Preserve exact `AUD-067` `PartialEq` & `Value::encode_hash`, `cow_clone_step_cost` (`slab.data.len() / 64`), and `set_in_place` (fast in-place overwrite into `&mut data[off..off+stride]`, safe promotion to `Generic` only if a new element violates the inferred layout).
-   - Add `as_flat_bytes(&self, expected: &FlatLayout) -> Option<&[u8]>` fast accessor.
-2. **Update `crates/glam-eval/src/{eval,arena,artifact}.rs`:**
-   - `eval.rs`: simplify `ArrayU32ToBytesLe` to copy `slab.data` directly when `layout == FlatLayout::Int(IntKind::U32)`.
-   - `arena.rs`: simplify `ArrayBuf::U8(_) | ...` arms to `ArrayBuf::Flat(_) => {}` (`0` symbolic nodes for ALL flat arrays including `AoS` structs, `Fin`/`Range`, `Bool`, and all 8 int kinds!).
-   - `artifact.rs` & `value.rs` (`Drop`): `ArrayBuf::Flat(_)` has zero nested `Value`s or `Dir`s (`O(1)` drop!).
-3. **Tests & Verification:**
-   - Unit tests for all 8 `IntKind`s (including min/max negative signed roundtrips), `Erased`, `Unit`, `Bool`, `Fin`/`Range` `Pair(U64, Erased)`, canonical desugared struct `Data` (`tag_bytes = 0`), multi-ctor enum `Data` (`tag_bytes = 1`), nested `FixedArray`, empty arrays, `set_in_place` hit & mismatch-promotion, `AUD-067` `Flat == Generic` equality & `content_hash` parity, `symbolic_node_count == 0`, and a custom `BytesCodec` smoke test.
-   - Run `./scripts/check.sh --all-stress` and verify zero regressions across all 18 stress tests (especially Stressor 7 `AoS`/`SoA`/`Packed` and Stressor 5 `Fin`/`Range`).
+### Phase F1 — `FlatLayout`, `BytesCodec`, & `FlatSlab` Refactor in `glam-eval` (`0` kernel LOC) — **COMPLETED**
+1. **Implemented `BytesCodec`, `FlatLayout`, `FlatCodec`, and `FlatSlab` in `crates/glam-eval/src/value.rs`:**
+   - Covered `Erased`, `Unit`, `Bool`, all 8 `IntKind`s (with exact signed normalization on `I8`/`I16`/`I32`/`I64`), `Pair` (packing `Fin`/`Range` `Pair(U64, Erased)` to 8 B/elem), single- & multi-ctor `Data` (covering all canonical desugared `:Record`/`:struct`s with `tag_bytes = 0`, and multi-ctor enums with `tag_bytes = 1 | 2` + canonical zero-filled tail bytes), and nested `FixedArray`.
+   - Enforced `MAX_FLAT_LAYOUT_DEPTH = 8`, `MAX_FLAT_LOGICAL_NODES = 64`, `MAX_FLAT_DATA_VARIANTS = 64`, `MAX_FLAT_STRIDE = 65_536`, and `MAX_FLAT_SLAB_BYTES = 256 MiB` so recursive encode/decode/hash/drop stay strictly `O(1)` stack and flattening never erases `Arc` DAG sharing on deep/zero-stride structures (`dag40`, `dag1000`, `Array N (Array M Unit)`).
+   - Replaced `ArrayBuf::{U8, U32, I32, U64, Generic}` with `ArrayBuf::{Flat(FlatSlab), Generic { items, sym_nodes, has_nested_array }}`, with atomic `FlatSlab::set_in_place` (stack-buffered for `stride <= 64` so layout-mismatch promotion to `Generic` never corrupts slab bytes), zero-alloc `encode_hash_item` preserving `AUD-067` `Flat == Generic` equality & `content_hash`, and `as_flat_bytes` fast accessor.
+2. **Updated `crates/glam-eval/src/{eval,arena,lib}.rs` (`artifact.rs` & `Drop` already `O(1)`):**
+   - `eval.rs`: simplified `ArrayU32ToBytesLe` to copy `slab.data` directly via `as_flat_bytes(&FlatLayout::Int(IntKind::U32))`.
+   - `arena.rs`: collapsed per-scalar arms to `ArrayBuf::Flat(_) => {}` (`0` symbolic nodes for all flat arrays).
+   - `lib.rs` & `refines_view_stress.rs`: added unit coverage across all 8 `IntKind`s, `Erased`/`Unit`/`Bool`, `Fin`/`Range`, `AoS3`, multi-ctor shrink-overwrite zero-padding, nested `FixedArray`, zero-stride compression bombs, pluggable `BigEndianU32Codec` (`AUD-067` parity), and end-to-end `Array 64 InsnRec` (`64 × 7 = 448 B`, `0` symbolic nodes) verification in Stressor 7.
+3. **Verified:** `0` kernel LOC added (`kernel_loc = 6013`), `230/230` fast tests, `18/18` stress tests, and `9/9` guardrails green.
 
 ### Phase F2 (Future / Additive) — Pure-`glam` Verified `BytesCodec` Bridge & GPU Alignment Modes
 - Add a pure-`glam` second-class `BytesCodec` trait bundle (`stride`, `encode`, `decode`, `law_len`, `law_roundtrip`) in `stdlib/` and optional `AlignMode::{Packed, Std430}` / `Endian::{Little, Big}` on `FlatLayout` when Phase 6 SIMD/GPGPU or custom wire-format arrays demand it.

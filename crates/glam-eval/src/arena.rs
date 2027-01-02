@@ -180,7 +180,7 @@ fn symbolic_count_bounded_inner(
                 }
             }
             Value::Array(buf) => match buf.as_ref() {
-                ArrayBuf::U8(_) | ArrayBuf::U32(_) | ArrayBuf::I32(_) | ArrayBuf::U64(_) => {}
+                ArrayBuf::Flat(_) => {}
                 ArrayBuf::Generic { .. } => return None,
             },
         }
@@ -242,7 +242,7 @@ pub fn symbolic_node_count_with_work(v: &Value) -> (usize, usize) {
                 }
             }
             Value::Array(buf) => match buf.as_ref() {
-                ArrayBuf::U8(_) | ArrayBuf::U32(_) | ArrayBuf::I32(_) | ArrayBuf::U64(_) => {}
+                ArrayBuf::Flat(_) => {}
                 ArrayBuf::Generic {
                     items,
                     sym_nodes,
@@ -264,7 +264,7 @@ pub fn symbolic_node_count_with_work(v: &Value) -> (usize, usize) {
     (count, scanned)
 }
 
-/// Iteratively count unique retained symbolic heap nodes (`Data`, `Record`, `Pair`, `Lazy`)
+/// Iteratively count unique retained symbolic heap nodes (`Data`, `Pair`, `Lazy`)
 /// reachable from `v`.
 pub fn symbolic_node_count(v: &Value) -> usize {
     symbolic_node_count_with_work(v).0
