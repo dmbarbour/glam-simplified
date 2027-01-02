@@ -37,6 +37,8 @@ import GlamKernel.AutoPar
 #print axioms GlamKernel.IndexedInductive.pbox_param_not_recursive
 #print axioms GlamKernel.IndexedInductive.glam_acc_rec_beta
 #print axioms GlamKernel.IndexedInductive.zero_arm_discharge_joins_live
+#print axioms GlamKernel.IndexedInductive.absurd_forbids_linear_duplication
+#print axioms GlamKernel.IndexedInductive.non_absurd_forbids_linear_drop
 #print axioms GlamKernel.Quotient.substructural_cannot_quotient
 #print axioms GlamKernel.Quotient.quotLift_rejects_substructural
 #print axioms GlamKernel.Quotient.quot_lift_beta
@@ -49,5 +51,6 @@ import GlamKernel.AutoPar
 #print axioms GlamKernel.AutoPar.array_disjoint_commute
 #print axioms GlamKernel.AutoPar.confluent_leaf_noninterference
 #print axioms GlamKernel.AutoPar.tree_placeholder_noninterference
+#print axioms GlamKernel.AutoPar.example_cross_field_readonly_parallel
 #print axioms GlamKernel.AutoPar.wave_swap_invariance
 #print axioms GlamKernel.AutoPar.wave_reverse_invariance

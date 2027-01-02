@@ -731,6 +731,18 @@ fn check_mult(binder_depth: usize, declared: Usage, consumed: Usage) -> Result<(
     Ok(())
 }
 
+fn check_mult_absurd(
+    binder_depth: usize,
+    declared: Usage,
+    consumed: Usage,
+    absurd: bool,
+) -> Result<(), KernelError> {
+    if absurd && declared == Usage::One && consumed == Usage::Zero {
+        return Ok(());
+    }
+    check_mult(binder_depth, declared, consumed)
+}
+
 pub fn check(env: &Env, term: &Term, expected_ty: &Term) -> Result<(), KernelError> {
     let _guard = DepthGuard::enter()?;
     let mut ctx = Vec::new();
@@ -749,7 +761,7 @@ pub fn check_with_sorts(
     term: &Term,
     expected_ty: &Term,
 ) -> Result<KernelSortTable, KernelError> {
-    let mut rec = SortRecorderGuard::enter();
+    let mut rec = SortRecorderGuard::enter(&[term, expected_ty]);
     check(env, term, expected_ty)?;
     Ok(rec.take())
 }
@@ -761,7 +773,7 @@ pub fn infer_with_sorts(
     term: &Term,
     mode: Usage,
 ) -> Result<(Term, KernelSortTable), KernelError> {
-    let mut rec = SortRecorderGuard::enter();
+    let mut rec = SortRecorderGuard::enter(&[term]);
     let _guard = DepthGuard::enter()?;
     let (ty, _) = infer(env, &mut locals_ctx(locals), term, mode)?;
     Ok((ty, rec.take()))
@@ -1228,7 +1240,7 @@ fn check_expr_cbv(
         Usage::One
     };
     let u = check_expr(env, ctx, term, expected, Usage::One)?;
-    forbid_prop_runtime_capture(env, ctx, Usage::One, exp_s, &u, prop_lbl)?;
+    forbid_prop_runtime_capture(env, ctx, Usage::One, expected, exp_s, &u, prop_lbl)?;
     Ok(u.scale(sc))
 }
 
@@ -1474,7 +1486,7 @@ fn check_captured_ctx_entries(
     for_used_ctx_entries(
         env,
         ctx,
-        |i| u.0[i] != Usage::Zero,
+        |i| u.uses[i] != Usage::Zero,
         |i, e, es| {
             ensure_first_order(es, label, &e.ty)?;
             if forbid_sub {
@@ -1512,14 +1524,36 @@ fn forbid_prop_runtime_capture(
     env: &Env,
     ctx: &mut Vec<LocalEntry>,
     mode: Usage,
+    ty: &Term,
     sort: Sort,
     u: &UsageVec,
     label: &str,
 ) -> Result<(), KernelError> {
-    if mode == Usage::Zero || !sort.is_prop() {
+    if mode == Usage::Zero {
         return Ok(());
     }
-    check_captured_ctx_entries(env, ctx, u, true, label)
+    if sort.is_prop() {
+        return check_captured_ctx_entries(env, ctx, u, true, label);
+    }
+    if !is_erased_ty(env, ty, sort)? {
+        return Ok(());
+    }
+    // `R1V-S1-01`: non-`Prop` erased expressions (`Type u`, `... -> Type u`) lower to
+    // `IrId::ERASED` and are never evaluated at runtime, so they must not consume
+    // non-erased linear/unique locals (while allowing unrestricted second-class calls).
+    for_used_ctx_entries(
+        env,
+        ctx,
+        |i| u.uses[i] != Usage::Zero,
+        |i, e, es| {
+            if !is_erased_ty(env, &e.ty, es)?
+                && (e.mult == Usage::One || es.mode().is_substructural())
+            {
+                return check_mult(i, Usage::One, Usage::Zero);
+            }
+            Ok(())
+        },
+    )
 }
 
 fn shift_bounded(term: &Term, delta: isize, cutoff: usize) -> Result<Term, KernelError> {
@@ -2073,21 +2107,40 @@ impl KernelSortTable {
     }
 }
 
+struct SortRecorder {
+    tbl: KernelSortTable,
+    live: BTreeSet<usize>,
+}
+
 thread_local! {
     static INFER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INFER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SORT_TABLE_TLS: std::cell::RefCell<Option<KernelSortTable>> = const {
+    static SORT_TABLE_TLS: std::cell::RefCell<Option<SortRecorder>> = const {
         std::cell::RefCell::new(None)
     };
 }
 
-struct SortRecorderGuard(Option<KernelSortTable>);
+struct SortRecorderGuard(Option<SortRecorder>);
 impl SortRecorderGuard {
-    fn enter() -> Self {
-        Self(SORT_TABLE_TLS.with(|m| m.borrow_mut().replace(KernelSortTable::default())))
+    fn enter(roots: &[&Term]) -> Self {
+        let mut live = BTreeSet::new();
+        let mut stack: Vec<&Term> = roots.to_vec();
+        while let Some(t) = stack.pop() {
+            if live.insert(std::ptr::from_ref(t) as usize) {
+                let _ = t.try_visit_children(&mut |_, c| {
+                    stack.push(c);
+                    Ok::<(), ()>(())
+                });
+            }
+        }
+        let rec = SortRecorder {
+            tbl: KernelSortTable::default(),
+            live,
+        };
+        Self(SORT_TABLE_TLS.with(|m| m.borrow_mut().replace(rec)))
     }
     fn take(&mut self) -> KernelSortTable {
-        SORT_TABLE_TLS.with(|m| m.borrow_mut().take().unwrap_or_default())
+        SORT_TABLE_TLS.with(|m| m.borrow_mut().take().map(|r| r.tbl).unwrap_or_default())
     }
 }
 impl Drop for SortRecorderGuard {
@@ -2127,9 +2180,12 @@ fn record_flags(term: &Term, flags: u8) {
     if flags == 0 {
         return;
     }
+    let key = std::ptr::from_ref(term) as usize;
     SORT_TABLE_TLS.with(|m| {
-        if let Some(tbl) = m.borrow_mut().as_mut() {
-            add_flags_to(tbl, std::ptr::from_ref(term) as usize, flags);
+        if let Some(rec) = m.borrow_mut().as_mut()
+            && rec.live.contains(&key)
+        {
+            add_flags_to(&mut rec.tbl, key, flags);
         }
     });
 }
@@ -2144,27 +2200,38 @@ fn record_arg_flags(term: &Term, zero: bool, lin: bool, sort: Sort) {
 }
 
 fn record_match(term: &Term, data_name: &str, is_prop: bool, is_borrowed: bool) {
+    let key = std::ptr::from_ref(term) as usize;
     SORT_TABLE_TLS.with(|m| {
-        if let Some(tbl) = m.borrow_mut().as_mut() {
-            let key = std::ptr::from_ref(term) as usize;
+        if let Some(rec) = m.borrow_mut().as_mut()
+            && rec.live.contains(&key)
+        {
             add_flags_to(
-                tbl,
+                &mut rec.tbl,
                 key,
                 fbit(is_prop, NODE_FLAG_MATCH_PROP) | fbit(is_borrowed, NODE_FLAG_BORROWED),
             );
-            tbl.match_data.insert(key, data_name.to_string());
+            rec.tbl.match_data.insert(key, data_name.to_string());
         }
     });
 }
 
-fn type_has_sort_codomain(env: &Env, ty: &Term, depth: usize) -> bool {
-    depth > 0
-        && match whnf(env, ty, DEFAULT_FUEL) {
-            Ok(Term::Sort(_)) => true,
-            Ok(Term::Pi { ref body_ty, .. }) => type_has_sort_codomain(env, body_ty, depth - 1),
-            Ok(Term::BorrowTy(ref i)) => type_has_sort_codomain(env, i, depth - 1),
-            _ => false,
-        }
+fn type_has_sort_codomain(env: &Env, ty: &Term, depth: usize) -> Result<bool, KernelError> {
+    if depth == 0 {
+        return Err(KernelError::ReductionFuelExhausted);
+    }
+    match whnf(env, ty, DEFAULT_FUEL)? {
+        Term::Sort(_) => Ok(true),
+        Term::Pi { ref body_ty, .. } => type_has_sort_codomain(env, body_ty, depth - 1),
+        Term::BorrowTy(ref i) => type_has_sort_codomain(env, i, depth - 1),
+        _ => Ok(false),
+    }
+}
+
+fn is_erased_ty(env: &Env, ty: &Term, sort: Sort) -> Result<bool, KernelError> {
+    if sort.is_prop() || matches!(whnf(env, ty, DEFAULT_FUEL)?, Term::Sort(_)) {
+        return Ok(true);
+    }
+    Ok((sort.is_comp() || sort.is_borrow()) && type_has_sort_codomain(env, ty, 32)?)
 }
 
 fn classify_and_record_node(
@@ -2173,40 +2240,54 @@ fn classify_and_record_node(
     term: &Term,
     ty: &Term,
     mode: Usage,
-) {
-    let Some(mut tbl) = SORT_TABLE_TLS.with(|m| m.borrow_mut().take()) else {
-        return;
+) -> Result<(), KernelError> {
+    let key = std::ptr::from_ref(term) as usize;
+    let Some(mut rec) = SORT_TABLE_TLS.with(|m| {
+        let mut b = m.borrow_mut();
+        if b.as_ref().is_some_and(|r| r.live.contains(&key)) {
+            b.take()
+        } else {
+            None
+        }
+    }) else {
+        return Ok(());
     };
-    let info = match whnf(env, ty, DEFAULT_FUEL) {
-        Ok(Term::Sort(sort)) => NodeSortInfo {
-            sort,
-            is_type: true,
-            erased_value: true,
-            mode,
-            flags: 0,
-        },
-        _ => {
-            let sort = ensure_sort(env, ctx, ty).unwrap_or(Sort::TYPE0);
-            let erased_value = sort.is_prop() || type_has_sort_codomain(env, ty, 32);
-            NodeSortInfo {
+    let info_res = (|| -> Result<NodeSortInfo, KernelError> {
+        match whnf(env, ty, DEFAULT_FUEL)? {
+            Term::Sort(sort) => Ok(NodeSortInfo {
                 sort,
-                is_type: false,
-                erased_value,
+                is_type: true,
+                erased_value: true,
                 mode,
                 flags: 0,
+            }),
+            _ => {
+                let sort = ensure_sort(env, ctx, ty)?;
+                let erased_value = is_erased_ty(env, ty, sort)?;
+                Ok(NodeSortInfo {
+                    sort,
+                    is_type: false,
+                    erased_value,
+                    mode,
+                    flags: 0,
+                })
             }
         }
-    };
-    tbl.nodes
-        .entry(std::ptr::from_ref(term) as usize)
-        .and_modify(|e| {
-            *e = NodeSortInfo {
-                flags: e.flags,
-                ..info
-            }
-        })
-        .or_insert(info);
-    SORT_TABLE_TLS.with(|m| *m.borrow_mut() = Some(tbl));
+    })();
+    if let Ok(info) = info_res {
+        rec.tbl
+            .nodes
+            .entry(key)
+            .and_modify(|e| {
+                *e = NodeSortInfo {
+                    flags: e.flags,
+                    ..info
+                }
+            })
+            .or_insert(info);
+    }
+    SORT_TABLE_TLS.with(|m| *m.borrow_mut() = Some(rec));
+    info_res.map(|_| ())
 }
 
 fn charge_infer_steps(delta: usize) -> Result<(), KernelError> {
@@ -2257,7 +2338,7 @@ fn infer(
     mode: Usage,
 ) -> Result<(Term, UsageVec), KernelError> {
     let res = infer_dispatch(env, ctx, term, mode)?;
-    classify_and_record_node(env, ctx, term, &res.0, mode);
+    classify_and_record_node(env, ctx, term, &res.0, mode)?;
     Ok(res)
 }
 
@@ -2300,7 +2381,7 @@ fn infer_dispatch(
             let pos = n.checked_sub(shift).ok_or(KernelError::UnboundVar(*idx))?;
             let sd = isize::try_from(shift).map_err(|_| KernelError::UnboundVar(*idx))?;
             let mut u = z();
-            u.0[pos] = mode;
+            u.uses[pos] = mode;
             Ok((shift_bounded(&ctx[pos].ty, sd, 0)?, u))
         }
 
@@ -2350,18 +2431,19 @@ fn infer_dispatch(
                 ensure_no_borrow(s2, "Lam.return", &bt)?;
                 // `BUG-K1`: forbid runtime capture of non-Prop linear/unique vars (both outer vars
                 // under `Borrow -> Prop` `Comp(0)` lambdas and the param itself) inside a `Prop` body.
-                forbid_prop_runtime_capture(env, ctx, mode, s2, &bu, "Prop.Lam")?;
+                forbid_prop_runtime_capture(env, ctx, mode, &bt, s2, &bu, "Prop.Lam")?;
                 Ok((bt, s2, bu))
             })?;
             let param_used = body_u.pop_last();
-            check_mult(n, exp, param_used)?;
+            check_mult_absurd(n, exp, param_used, body_u.absurd)?;
+            body_u.absurd = false;
             // `R15-S1-02`: encode one-shot/unique closure capture discipline in `Pi.fn_mode`.
             let mut cap_mode = ResourceMode::UNRESTRICTED;
             if mode != Usage::Zero {
                 for_used_ctx_entries(
                     env,
                     ctx,
-                    |i| body_u.0[i] != Usage::Zero,
+                    |i| body_u.uses[i] != Usage::Zero,
                     |_, e, es| {
                         if !es.is_prop() && (e.mult == Usage::One || es.mode().is_substructural()) {
                             cap_mode = cap_mode.join(ResourceMode::LINEAR.join(es.mode()));
@@ -2521,11 +2603,12 @@ fn infer_let_chain(
             let bind_mode = mode * *mult;
             let val_u = check_expr_cbv(env, ctx, val, ty, mode, *mult, "Let.Prop")?;
             record_arg_flags(cur, *mult == Usage::Zero, bind_mode == Usage::One, s);
-            for (a, v) in acc_u.0.iter_mut().zip(val_u.0.iter()) {
+            for (a, v) in acc_u.uses.iter_mut().zip(val_u.uses.iter()) {
                 *a = *a + *v;
             }
+            acc_u.absurd |= val_u.absurd;
             frames.push((ctx.len(), bind_mode, val, cur));
-            acc_u.0.push(Usage::Zero);
+            acc_u.uses.push(Usage::Zero);
             ctx.push(LocalEntry {
                 mult: bind_mode,
                 ty: (**ty).clone(),
@@ -2533,19 +2616,20 @@ fn infer_let_chain(
             cur = body;
         }
         let (mut body_ty, body_u) = infer(env, ctx, cur, mode)?;
-        for (a, b) in acc_u.0.iter_mut().zip(body_u.0.iter()) {
+        for (a, b) in acc_u.uses.iter_mut().zip(body_u.uses.iter()) {
             *a = *a + *b;
         }
+        acc_u.absurd |= body_u.absurd;
         let mut body_ty_closed = is_base_closed(&body_ty);
         while let Some((n_idx, bind_mode, val, let_node)) = frames.pop() {
             ctx.pop();
-            check_mult(n_idx, bind_mode, acc_u.pop_last())?;
+            check_mult_absurd(n_idx, bind_mode, acc_u.pop_last(), acc_u.absurd)?;
             if !body_ty_closed {
                 let (next_ty, closed) = subst_top_bounded_with_fuel(&body_ty, val, 0, None)?;
                 body_ty = next_ty;
                 body_ty_closed = closed || is_base_closed(&body_ty);
             }
-            classify_and_record_node(env, ctx, let_node, &body_ty, mode);
+            classify_and_record_node(env, ctx, let_node, &body_ty, mode)?;
         }
         Ok((body_ty, acc_u))
     })();
@@ -2598,7 +2682,7 @@ fn infer_complex(
         Term::LetPair { pair, body } => {
             let (pair_ty, pair_u) = infer(env, ctx, pair, mode)?;
             let pair_s = ensure_sort(env, ctx, &pair_ty)?;
-            forbid_prop_runtime_capture(env, ctx, mode, pair_s, &pair_u, "LetPair.pair")?;
+            forbid_prop_runtime_capture(env, ctx, mode, &pair_ty, pair_s, &pair_u, "LetPair.pair")?;
             let (fst_mult, fst_ty, snd_ty) = expect_sigma(env, &pair_ty)?;
             let s1 = ensure_sort(env, ctx, &fst_ty)?;
             ensure_binding_mult(fst_mult, &fst_ty, s1)?;
@@ -2610,8 +2694,8 @@ fn infer_complex(
                     with_local(ctx, su, *snd_ty, |ctx| infer(env, ctx, body, mode))
                         .map(|(bt, bu)| (bt, bu, su, s2.is_prop()))
                 })?;
-            check_mult(n + 1, snd_use, body_u.pop_last())?;
-            check_mult(n, fst_use, body_u.pop_last())?;
+            check_mult_absurd(n + 1, snd_use, body_u.pop_last(), body_u.absurd)?;
+            check_mult_absurd(n, fst_use, body_u.pop_last(), body_u.absurd)?;
             let res_ty = pop_type(&body_ty, 2)?;
             // Forbid eliminating a `Prop`-sorted `Sigma` into non-`Prop` (`R14-S1-02`).
             if pair_s.is_prop() && !ensure_sort(env, ctx, &res_ty)?.is_prop() {
@@ -2678,11 +2762,12 @@ fn infer_complex(
         }
 
         Term::LazyVal(expr) => {
-            let (ty, u) = infer(env, ctx, expr, mode)?;
+            let (ty, mut u) = infer(env, ctx, expr, mode)?;
             let s = ensure_sort(env, ctx, &ty)?;
             ensure_first_order(s, "LazyVal", &ty)?;
-            forbid_prop_runtime_capture(env, ctx, mode, s, &u, "LazyVal.Prop")?;
+            forbid_prop_runtime_capture(env, ctx, mode, &ty, s, &u, "LazyVal.Prop")?;
             check_captured_ctx_entries(env, ctx, &u, false, "LazyVal.capture")?;
+            u.absurd = false;
             Ok((Term::lazy_ty(ty), u))
         }
 
@@ -2899,7 +2984,7 @@ fn infer_data_and_effects(
                     Ok((field_uses, arm_u))
                 })?;
                 for &exp in field_uses.iter().rev() {
-                    check_mult(n, exp, arm_u.pop_last())?;
+                    check_mult_absurd(n, exp, arm_u.pop_last(), arm_u.absurd)?;
                 }
                 joined_arms = Some(match joined_arms {
                     None => arm_u,
@@ -2931,19 +3016,10 @@ fn infer_data_and_effects(
             let arms_u = match joined_arms {
                 Some(u) => u,
                 None if mode == Usage::Zero => z(),
-                // Provably unreachable 0-arm match (e.g. `Empty` / refuted GADT): discharges outer
-                // linear obligations so absurd branches join cleanly with live sibling branches.
-                None => UsageVec(
-                    ctx.iter()
-                        .map(|e| {
-                            if e.mult == Usage::One {
-                                Usage::One
-                            } else {
-                                Usage::Zero
-                            }
-                        })
-                        .collect(),
-                ),
+                // Provably unreachable 0-arm match (e.g. `Empty` / refuted GADT): polymorphic
+                // absurd usage (`R1V-S1-04`) joins cleanly with live sibling branches and
+                // supports linear scrutinees without fabricating duplicate `One` uses.
+                None => UsageVec::absurd_zeros(n),
             };
             record_match(term, data_name, decl.is_prop, is_borrowed);
             Ok((result_ty, scrut_u.add(&arms_u)))
@@ -2973,18 +3049,22 @@ fn infer_data_and_effects(
                 };
                 Ok((name.clone(), a_s))
             })?;
-            let body_u = with_rec_locals(ctx, index_params, *mult, mode, arg_ty, ret_ty, |ctx| {
-                let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
-                let body_s = ensure_sort(env, ctx, &body_ty)?;
-                forbid_prop_runtime_capture(env, ctx, mode, body_s, &body_u, "Prop.Rec")?;
-                check_mult(n + 1 + q, mode * *mult, body_u.pop_last())?;
-                for (j, (im, _)) in index_params.iter().enumerate().rev() {
-                    check_mult(n + 1 + j, mode * *im, body_u.pop_last())?;
-                }
-                let _ = body_u.pop_last();
-                expect_sub(env, ctx, &body_ty, &shift_bounded(ret_ty, 1, q + 1)?)?;
-                Ok(body_u)
-            })?;
+            let mut body_u =
+                with_rec_locals(ctx, index_params, *mult, mode, arg_ty, ret_ty, |ctx| {
+                    let (body_ty, mut body_u) = infer(env, ctx, body, mode)?;
+                    let body_s = ensure_sort(env, ctx, &body_ty)?;
+                    forbid_prop_runtime_capture(
+                        env, ctx, mode, &body_ty, body_s, &body_u, "Prop.Rec",
+                    )?;
+                    check_mult_absurd(n + 1 + q, mode * *mult, body_u.pop_last(), body_u.absurd)?;
+                    for (j, (im, _)) in index_params.iter().enumerate().rev() {
+                        check_mult_absurd(n + 1 + j, mode * *im, body_u.pop_last(), body_u.absurd)?;
+                    }
+                    let _ = body_u.pop_last();
+                    expect_sub(env, ctx, &body_ty, &shift_bounded(ret_ty, 1, q + 1)?)?;
+                    Ok(body_u)
+                })?;
+            body_u.absurd = false;
             RecGuard {
                 env,
                 ind_name: &rec_ind_name,
@@ -2992,11 +3072,11 @@ fn infer_data_and_effects(
             }
             .check(body, q + 1, 0, &BTreeSet::new(), MAX_WHNF_DEPTH)?;
             for (i, e) in ctx.iter().enumerate() {
-                if body_u.0[i] != Usage::Zero {
+                if body_u.uses[i] != Usage::Zero {
                     check_mult(i, e.mult, Usage::Many)?;
                 }
             }
-            forbid_prop_runtime_capture(env, ctx, mode, fn_s, &body_u, "Prop.Rec")?;
+            forbid_prop_runtime_capture(env, ctx, mode, &fn_ty, fn_s, &body_u, "Prop.Rec")?;
             record_arg_flags(term, *mult == Usage::Zero, *mult == Usage::One, arg_s);
             Ok((fn_ty, body_u))
         }
@@ -3004,7 +3084,15 @@ fn infer_data_and_effects(
         Term::Borrow { target, obs, cont } => {
             let (target_ty, target_u) = infer(env, ctx, target, mode)?;
             let target_s = ensure_sort(env, ctx, &target_ty)?;
-            forbid_prop_runtime_capture(env, ctx, mode, target_s, &target_u, "Borrow.target")?;
+            forbid_prop_runtime_capture(
+                env,
+                ctx,
+                mode,
+                &target_ty,
+                target_s,
+                &target_u,
+                "Borrow.target",
+            )?;
             let borrow_ty = borrow_wrap(whnf(env, &target_ty, DEFAULT_FUEL)?);
             let (obs_ty, mut obs_u) = with_local(ctx, mode * Usage::Many, borrow_ty, |ctx| {
                 infer(env, ctx, obs, mode)
@@ -3019,7 +3107,15 @@ fn infer_data_and_effects(
             let obs_ty_outer = shift_bounded(&obs_ty, -1, 0)?;
             let obs_s = ensure_sort(env, ctx, &obs_ty_outer)?;
             ensure_first_order(obs_s, "Borrow.obs", &obs_ty_outer)?;
-            forbid_prop_runtime_capture(env, ctx, mode, obs_s, &obs_u, "Borrow.obs")?;
+            forbid_prop_runtime_capture(
+                env,
+                ctx,
+                mode,
+                &obs_ty_outer,
+                obs_s,
+                &obs_u,
+                "Borrow.obs",
+            )?;
             let target_use = if copy_status(env, ctx, &target_ty, target_s)?.is_copyable() {
                 mode * Usage::Many
             } else {
@@ -3044,8 +3140,8 @@ fn infer_data_and_effects(
                 (res_use, shift_bounded(&obs_ty_outer, 1, 0)?),
                 |ctx| infer(env, ctx, cont, mode),
             )?;
-            check_mult(n + 1, res_use, cont_u.pop_last())?;
-            check_mult(n, target_use, cont_u.pop_last())?;
+            check_mult_absurd(n + 1, res_use, cont_u.pop_last(), cont_u.absurd)?;
+            check_mult_absurd(n, target_use, cont_u.pop_last(), cont_u.absurd)?;
             Ok((pop_type(&cont_ty, 2)?, target_u.add(&obs_u).add(&cont_u)))
         }
 
@@ -3069,7 +3165,7 @@ fn infer_data_and_effects(
             for_used_ctx_entries(
                 env,
                 ctx,
-                |i| u1.0[i] != Usage::Zero || u2.0[i] != Usage::Zero,
+                |i| u1.uses[i] != Usage::Zero || u2.uses[i] != Usage::Zero,
                 |i, e, es| {
                     if es.mode().is_unique() || (e.mult == Usage::One && es.is_comp()) {
                         Err(KernelError::UniqueCapturedInSpeculation(i))
@@ -3102,27 +3198,60 @@ fn sigma_snd_usage(
     }
 }
 
+fn ensure_no_absurd_linear_dup(ctx: &[LocalEntry], u: &UsageVec) -> Result<(), KernelError> {
+    for (i, e) in ctx.iter().enumerate() {
+        if e.mult == Usage::One && u.uses[i] == Usage::Many {
+            return check_mult(i, Usage::One, Usage::Many);
+        }
+    }
+    Ok(())
+}
+
 fn join_branch_usages(
     ctx: &[LocalEntry],
     u1: &UsageVec,
     u2: &UsageVec,
 ) -> Result<UsageVec, KernelError> {
-    let joined = ctx
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let (a, b) = (u1.0[i], u2.0[i]);
-            if e.mult == Usage::One && a != b {
-                Err(KernelError::BranchMultiplicityMismatch {
-                    then_usage: u1.0.clone(),
-                    else_usage: u2.0.clone(),
+    match (u1.absurd, u2.absurd) {
+        (true, false) => {
+            ensure_no_absurd_linear_dup(ctx, u1)?;
+            Ok(u2.clone())
+        }
+        (false, true) => {
+            ensure_no_absurd_linear_dup(ctx, u2)?;
+            Ok(u1.clone())
+        }
+        (true, true) => Ok(UsageVec {
+            uses: u1
+                .uses
+                .iter()
+                .zip(&u2.uses)
+                .map(|(&a, &b)| a.max(b))
+                .collect(),
+            absurd: true,
+        }),
+        (false, false) => {
+            let joined = ctx
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let (a, b) = (u1.uses[i], u2.uses[i]);
+                    if e.mult == Usage::One && a != b {
+                        Err(KernelError::BranchMultiplicityMismatch {
+                            then_usage: u1.uses.clone(),
+                            else_usage: u2.uses.clone(),
+                        })
+                    } else {
+                        Ok(a.max(b))
+                    }
                 })
-            } else {
-                Ok(a.max(b))
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(UsageVec(joined))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(UsageVec {
+                uses: joined,
+                absurd: false,
+            })
+        }
+    }
 }
 
 fn charge_fuel_and_step(fuel: &mut usize, cost: usize) -> Result<(), KernelError> {

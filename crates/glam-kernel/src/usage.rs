@@ -76,30 +76,54 @@ impl fmt::Display for Usage {
     }
 }
 
-/// Per-binder usage vector aligned with the local typing context.
+/// Per-binder usage vector aligned with the local typing context (`absurd` tracks ex-falso paths).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UsageVec(pub Vec<Usage>);
+pub struct UsageVec {
+    pub uses: Vec<Usage>,
+    pub absurd: bool,
+}
 
 impl UsageVec {
     pub fn zeros(len: usize) -> Self {
-        Self(vec![Usage::Zero; len])
+        Self {
+            uses: vec![Usage::Zero; len],
+            absurd: false,
+        }
+    }
+
+    pub fn absurd_zeros(len: usize) -> Self {
+        Self {
+            uses: vec![Usage::Zero; len],
+            absurd: true,
+        }
     }
 
     pub fn add(&self, other: &Self) -> Self {
-        debug_assert_eq!(self.0.len(), other.0.len());
-        Self(self.0.iter().zip(&other.0).map(|(&a, &b)| a + b).collect())
+        debug_assert_eq!(self.uses.len(), other.uses.len());
+        Self {
+            uses: self
+                .uses
+                .iter()
+                .zip(&other.uses)
+                .map(|(&a, &b)| a + b)
+                .collect(),
+            absurd: self.absurd || other.absurd,
+        }
     }
 
     pub fn scale(&self, factor: Usage) -> Self {
-        if factor == Usage::One {
-            self.clone()
-        } else {
-            Self(self.0.iter().map(|&u| factor * u).collect())
+        match factor {
+            Usage::One => self.clone(),
+            Usage::Zero => Self::zeros(self.uses.len()),
+            Usage::Many => Self {
+                uses: self.uses.iter().map(|&u| factor * u).collect(),
+                absurd: self.absurd,
+            },
         }
     }
 
     pub fn pop_last(&mut self) -> Usage {
-        self.0.pop().unwrap_or(Usage::Zero)
+        self.uses.pop().unwrap_or(Usage::Zero)
     }
 }
 
