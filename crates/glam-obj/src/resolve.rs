@@ -6206,8 +6206,21 @@ fn collect_obj_refs(term: &ObjTerm, out: &mut BTreeSet<SlotPath>) {
             | ObjTerm::MatchData { data, .. } => {
                 out.insert(schema_path(data).clone());
             }
-            ObjTerm::NewStruct { schema, .. } | ObjTerm::WithStruct { schema, .. } => {
+            ObjTerm::NewStruct { schema, .. }
+            | ObjTerm::WithStruct { schema, .. }
+            | ObjTerm::FocusField { schema, .. } => {
                 out.insert(schema_path(schema).clone());
+            }
+            ObjTerm::ZoomStruct { outer, sub, .. } => {
+                out.insert(schema_path(outer).clone());
+                out.insert(schema_path(sub).clone());
+            }
+            ObjTerm::SplitState {
+                outer, left, right, ..
+            } => {
+                out.insert(schema_path(outer).clone());
+                out.insert(schema_path(left).clone());
+                out.insert(schema_path(right).clone());
             }
             ObjTerm::UsingPi { trait_ref, .. }
             | ObjTerm::UsingLam { trait_ref, .. }
@@ -6258,8 +6271,28 @@ pub(crate) fn collect_obj_final_slots(term: &ObjTerm, out: &mut BTreeSet<SlotPat
             | ObjTerm::WithStruct {
                 schema: SchemaRef::Final { depth: 0, path },
                 ..
+            }
+            | ObjTerm::FocusField {
+                schema: SchemaRef::Final { depth: 0, path },
+                ..
             } => {
                 out.insert(path.clone());
+            }
+            ObjTerm::ZoomStruct { outer, sub, .. } => {
+                for s in [outer, sub] {
+                    if let SchemaRef::Final { depth: 0, path } = s {
+                        out.insert(path.clone());
+                    }
+                }
+            }
+            ObjTerm::SplitState {
+                outer, left, right, ..
+            } => {
+                for s in [outer, left, right] {
+                    if let SchemaRef::Final { depth: 0, path } = s {
+                        out.insert(path.clone());
+                    }
+                }
             }
             _ => {}
         }
@@ -7266,6 +7299,27 @@ fn lower_obj_term(term: &ObjTerm, ctx: &mut LowerCtx<'_>) -> Result<ObjTerm, Obj
             base,
             updates,
         } => lower_with_struct(schema, base, updates, ctx),
+        ObjTerm::FocusField {
+            schema,
+            base,
+            field,
+            body,
+        } => lower_focus_field(schema, base, field, body, ctx),
+        ObjTerm::ZoomStruct {
+            outer,
+            sub,
+            base,
+            body,
+            result_ty,
+        } => lower_zoom_struct(outer, sub, base, body, result_ty.as_deref(), ctx),
+        ObjTerm::SplitState {
+            outer,
+            left,
+            right,
+            base,
+            borrow_field,
+            body,
+        } => lower_split_state(outer, left, right, base, borrow_field.as_deref(), body, ctx),
         ObjTerm::Auto { callee, args } => lower_auto(callee, args, ctx),
         ObjTerm::App { fun, arg } if matches!(&**arg, ObjTerm::Bundle { .. }) => {
             lower_bundle_app(fun, arg, ctx)
@@ -7869,6 +7923,556 @@ fn lower_with_struct(
         scrut,
         ObjTerm::RecordVal(out_fields),
     ))
+}
+
+fn struct_type_obj(spath: &SlotPath, sinfo: &RawStructInfo) -> ObjTerm {
+    if sinfo.is_nominal() {
+        ObjTerm::DataTy {
+            data: SchemaRef::final_at(0, spath.clone()),
+            args: Vec::new(),
+        }
+    } else {
+        ObjTerm::RecordTy(sinfo.fields.clone())
+    }
+}
+
+fn struct_build_obj(spath: &SlotPath, sinfo: &RawStructInfo, vals: Vec<ObjTerm>) -> ObjTerm {
+    if sinfo.is_nominal() {
+        ObjTerm::Ctor {
+            data: SchemaRef::final_at(0, spath.clone()),
+            ctor: ObjCtorRef::ByIdx(0),
+            type_args: Vec::new(),
+            fields: vals,
+        }
+    } else {
+        ObjTerm::RecordVal(
+            sinfo
+                .fields
+                .iter()
+                .zip(vals)
+                .map(|((k, _), v)| (k.clone(), v))
+                .collect(),
+        )
+    }
+}
+
+fn read_outer_field(sinfo: &RawStructInfo, field_idx: usize, extra_binders: usize) -> ObjTerm {
+    if sinfo.is_nominal() {
+        ObjTerm::Var(extra_binders + sinfo.fields.len() - 1 - field_idx)
+    } else {
+        ObjTerm::Proj {
+            expr: Box::new(ObjTerm::Var(extra_binders)),
+            field: sinfo.fields[field_idx].0.clone(),
+        }
+    }
+}
+
+fn wrap_outer_destruct(
+    sinfo: &RawStructInfo,
+    scrut: ObjTerm,
+    ret_ty: ObjTerm,
+    body: ObjTerm,
+) -> ObjTerm {
+    if sinfo.is_nominal() {
+        ObjTerm::Match {
+            scrutinee: Box::new(scrut),
+            motive_arity: 0,
+            ret_ty: Box::new(ret_ty),
+            arms: vec![ObjMatchArm {
+                ctor_idx: 0,
+                field_count: sinfo.fields.len(),
+                body,
+            }],
+        }
+    } else {
+        ObjTerm::let_in(
+            Usage::Many,
+            ObjTerm::RecordTy(sinfo.fields.clone()),
+            scrut,
+            body,
+        )
+    }
+}
+
+#[inline(never)]
+fn lower_focus_field(
+    schema: &SchemaRef,
+    base_raw: &ObjTerm,
+    field: &str,
+    body_raw: &ObjTerm,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<ObjTerm, ObjError> {
+    let spath = resolved_schema_path(schema, ":focus", ctx.caller)?.clone();
+    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+        return Err(ObjError::NotAStructSchema(spath));
+    };
+    check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
+    ctx.bundle_deps.push(spath.clone());
+    let Some(t_idx) = sinfo.fields.iter().position(|(k, _)| k == field) else {
+        return Err(ObjError::UnknownField {
+            schema: spath,
+            field: field.to_string(),
+        });
+    };
+    let base = lower_obj_term(base_raw, ctx)?;
+    let body = lower_obj_term(body_raw, ctx)?;
+    let m = sinfo.fields.len();
+    ctx.charge(m.saturating_add(4))?;
+    if sinfo.is_nominal() {
+        let focused_body = body.remap_var0_and_shift(m - 1 - t_idx, m);
+        let mut ctor_fields = Vec::with_capacity(m);
+        for i in 0..m {
+            if i == t_idx {
+                ctor_fields.push(focused_body.clone());
+            } else {
+                ctor_fields.push(ObjTerm::Var(m - 1 - i));
+            }
+        }
+        return Ok(ObjTerm::Match {
+            scrutinee: Box::new(base),
+            motive_arity: 0,
+            ret_ty: Box::new(struct_type_obj(&spath, &sinfo)),
+            arms: vec![ObjMatchArm {
+                ctor_idx: 0,
+                field_count: m,
+                body: struct_build_obj(&spath, &sinfo, ctor_fields),
+            }],
+        });
+    }
+    let field_ty = sinfo.fields[t_idx].1.shift(1, 0);
+    let mut rec_fields = Vec::with_capacity(m);
+    for (i, (fname, _)) in sinfo.fields.iter().enumerate() {
+        if i == t_idx {
+            rec_fields.push((fname.clone(), body.shift(1, 1)));
+        } else {
+            rec_fields.push((
+                fname.clone(),
+                ObjTerm::Proj {
+                    expr: Box::new(ObjTerm::Var(1)),
+                    field: fname.clone(),
+                },
+            ));
+        }
+    }
+    Ok(ObjTerm::let_in(
+        Usage::Many,
+        ObjTerm::RecordTy(sinfo.fields.clone()),
+        base,
+        ObjTerm::let_in(
+            Usage::Many,
+            field_ty,
+            ObjTerm::Proj {
+                expr: Box::new(ObjTerm::Var(0)),
+                field: field.to_string(),
+            },
+            ObjTerm::RecordVal(rec_fields),
+        ),
+    ))
+}
+
+#[inline(never)]
+fn lower_zoom_struct(
+    outer_ref: &SchemaRef,
+    sub_ref: &SchemaRef,
+    base_raw: &ObjTerm,
+    body_raw: &ObjTerm,
+    result_ty_raw: Option<&ObjTerm>,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<ObjTerm, ObjError> {
+    let opath = resolved_schema_path(outer_ref, ":zoom outer", ctx.caller)?.clone();
+    let spath = resolved_schema_path(sub_ref, ":zoom sub", ctx.caller)?.clone();
+    let Some(oinfo) = ctx.struct_schemas.get(&opath).cloned() else {
+        return Err(ObjError::NotAStructSchema(opath));
+    };
+    let Some(sinfo) = ctx.struct_schemas.get(&spath).cloned() else {
+        return Err(ObjError::NotAStructSchema(spath));
+    };
+    check_opaque_access(ctx.caller, &opath, oinfo.is_opaque, ctx.impl_deps)?;
+    check_opaque_access(ctx.caller, &spath, sinfo.is_opaque, ctx.impl_deps)?;
+    ctx.bundle_deps.push(opath.clone());
+    ctx.bundle_deps.push(spath.clone());
+
+    let m = oinfo.fields.len();
+    let k = sinfo.fields.len();
+    let mut sub_to_outer = Vec::with_capacity(k);
+    let mut outer_to_sub: Vec<Option<usize>> = vec![None; m];
+    for (j, (sf, _)) in sinfo.fields.iter().enumerate() {
+        let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == sf) else {
+            return Err(ObjError::UnknownField {
+                schema: opath,
+                field: sf.clone(),
+            });
+        };
+        sub_to_outer.push(oi);
+        outer_to_sub[oi] = Some(j);
+    }
+
+    let base = lower_obj_term(base_raw, ctx)?;
+    let body = lower_obj_term(body_raw, ctx)?;
+    let res_ty = match result_ty_raw {
+        Some(rt) => Some(lower_obj_term(rt, ctx)?),
+        None => None,
+    };
+    ctx.charge(m.saturating_add(k).saturating_add(8))?;
+
+    let outer_binders = if oinfo.is_nominal() { m } else { 1 };
+    let sub_mult = if sinfo.mode.is_substructural() {
+        Usage::One
+    } else {
+        Usage::Many
+    };
+    let outer_mult = if oinfo.mode.is_substructural() {
+        Usage::One
+    } else {
+        Usage::Many
+    };
+    let outer_ty = struct_type_obj(&opath, &oinfo);
+    let sub_ty = struct_type_obj(&spath, &sinfo);
+
+    let sub_init_vals: Vec<ObjTerm> = sub_to_outer
+        .iter()
+        .map(|&oi| read_outer_field(&oinfo, oi, 0))
+        .collect();
+    let sub_init = struct_build_obj(&spath, &sinfo, sub_init_vals);
+    let sub_call = ObjTerm::let_in(
+        sub_mult,
+        sub_ty.shift(outer_binders as isize, 0),
+        sub_init,
+        body.shift(outer_binders as isize, 1),
+    );
+
+    if let Some(rty) = res_ty {
+        let top_ret_ty = ObjTerm::sigma(outer_mult, outer_ty.clone(), rty.shift(1, 0));
+        let pair_ty_at_outer = top_ret_ty.shift(outer_binders as isize, 0);
+        let reassemble_in_pair = if sinfo.is_nominal() {
+            let mut vals = Vec::with_capacity(m);
+            for (i, sub_slot) in outer_to_sub.iter().enumerate() {
+                if let Some(j) = sub_slot {
+                    vals.push(ObjTerm::Var(k - 1 - j));
+                } else {
+                    vals.push(read_outer_field(&oinfo, i, 2 + k));
+                }
+            }
+            let outer_val = struct_build_obj(&opath, &oinfo, vals);
+            ObjTerm::Match {
+                scrutinee: Box::new(ObjTerm::Var(1)),
+                motive_arity: 0,
+                ret_ty: Box::new(pair_ty_at_outer.shift(2, 0)),
+                arms: vec![ObjMatchArm {
+                    ctor_idx: 0,
+                    field_count: k,
+                    body: ObjTerm::pair(
+                        outer_mult,
+                        outer_val,
+                        ObjTerm::Var(k),
+                        pair_ty_at_outer.shift((2 + k) as isize, 0),
+                    ),
+                }],
+            }
+        } else {
+            let mut vals = Vec::with_capacity(m);
+            for (i, sub_slot) in outer_to_sub.iter().enumerate() {
+                if let Some(j) = sub_slot {
+                    vals.push(ObjTerm::Proj {
+                        expr: Box::new(ObjTerm::Var(1)),
+                        field: sinfo.fields[*j].0.clone(),
+                    });
+                } else {
+                    vals.push(read_outer_field(&oinfo, i, 2));
+                }
+            }
+            let outer_val = struct_build_obj(&opath, &oinfo, vals);
+            ObjTerm::pair(
+                outer_mult,
+                outer_val,
+                ObjTerm::Var(0),
+                pair_ty_at_outer.shift(2, 0),
+            )
+        };
+        let lp = ObjTerm::let_pair(sub_call, reassemble_in_pair);
+        return Ok(wrap_outer_destruct(&oinfo, base, top_ret_ty, lp));
+    }
+
+    let reassembled = if sinfo.is_nominal() {
+        let mut vals = Vec::with_capacity(m);
+        for (i, sub_slot) in outer_to_sub.iter().enumerate() {
+            if let Some(j) = sub_slot {
+                vals.push(ObjTerm::Var(k - 1 - j));
+            } else {
+                vals.push(read_outer_field(&oinfo, i, k));
+            }
+        }
+        ObjTerm::Match {
+            scrutinee: Box::new(sub_call),
+            motive_arity: 0,
+            ret_ty: Box::new(outer_ty.shift(outer_binders as isize, 0)),
+            arms: vec![ObjMatchArm {
+                ctor_idx: 0,
+                field_count: k,
+                body: struct_build_obj(&opath, &oinfo, vals),
+            }],
+        }
+    } else {
+        let mut vals = Vec::with_capacity(m);
+        for (i, sub_slot) in outer_to_sub.iter().enumerate() {
+            if let Some(j) = sub_slot {
+                vals.push(ObjTerm::Proj {
+                    expr: Box::new(ObjTerm::Var(0)),
+                    field: sinfo.fields[*j].0.clone(),
+                });
+            } else {
+                vals.push(read_outer_field(&oinfo, i, 1));
+            }
+        }
+        ObjTerm::let_in(
+            Usage::Many,
+            sub_ty.shift(outer_binders as isize, 0),
+            sub_call,
+            struct_build_obj(&opath, &oinfo, vals),
+        )
+    };
+    Ok(wrap_outer_destruct(&oinfo, base, outer_ty, reassembled))
+}
+
+#[inline(never)]
+fn lower_split_state(
+    outer_ref: &SchemaRef,
+    left_ref: &SchemaRef,
+    right_ref: &SchemaRef,
+    base_raw: &ObjTerm,
+    borrow_field: Option<&str>,
+    body_raw: &ObjTerm,
+    ctx: &mut LowerCtx<'_>,
+) -> Result<ObjTerm, ObjError> {
+    let opath = resolved_schema_path(outer_ref, ":split-state outer", ctx.caller)?.clone();
+    let lpath = resolved_schema_path(left_ref, ":split-state left", ctx.caller)?.clone();
+    let rpath = resolved_schema_path(right_ref, ":split-state right", ctx.caller)?.clone();
+    let Some(oinfo) = ctx.struct_schemas.get(&opath).cloned() else {
+        return Err(ObjError::NotAStructSchema(opath));
+    };
+    let Some(linfo) = ctx.struct_schemas.get(&lpath).cloned() else {
+        return Err(ObjError::NotAStructSchema(lpath));
+    };
+    let Some(rinfo) = ctx.struct_schemas.get(&rpath).cloned() else {
+        return Err(ObjError::NotAStructSchema(rpath));
+    };
+    check_opaque_access(ctx.caller, &opath, oinfo.is_opaque, ctx.impl_deps)?;
+    check_opaque_access(ctx.caller, &lpath, linfo.is_opaque, ctx.impl_deps)?;
+    check_opaque_access(ctx.caller, &rpath, rinfo.is_opaque, ctx.impl_deps)?;
+    ctx.bundle_deps.push(opath.clone());
+    ctx.bundle_deps.push(lpath.clone());
+    ctx.bundle_deps.push(rpath.clone());
+
+    let m = oinfo.fields.len();
+    let k1 = linfo.fields.len();
+    let k2 = rinfo.fields.len();
+    #[derive(Clone, Copy)]
+    enum FieldOwner {
+        Frame,
+        Left(usize),
+        Right(usize),
+        Borrowed,
+    }
+    let mut owners = vec![FieldOwner::Frame; m];
+    let mut left_to_outer = Vec::with_capacity(k1);
+    for (j, (lf, _)) in linfo.fields.iter().enumerate() {
+        let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == lf) else {
+            return Err(ObjError::UnknownField {
+                schema: opath,
+                field: lf.clone(),
+            });
+        };
+        owners[oi] = FieldOwner::Left(j);
+        left_to_outer.push(oi);
+    }
+    let mut right_to_outer = Vec::with_capacity(k2);
+    for (j, (rf, _)) in rinfo.fields.iter().enumerate() {
+        let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == rf) else {
+            return Err(ObjError::UnknownField {
+                schema: opath,
+                field: rf.clone(),
+            });
+        };
+        if !matches!(owners[oi], FieldOwner::Frame) {
+            return Err(ObjError::InvalidStateLens {
+                slot: ctx.caller.clone(),
+                reason: format!(
+                    "`:split-state` on '{}' requires disjoint sub-rows, but field '{}' appears in both '{}' and '{}'",
+                    opath.to_dotted(),
+                    rf,
+                    lpath.to_dotted(),
+                    rpath.to_dotted()
+                ),
+            });
+        }
+        owners[oi] = FieldOwner::Right(j);
+        right_to_outer.push(oi);
+    }
+    let borrow_idx = match borrow_field {
+        Some(bf) => {
+            let Some(oi) = oinfo.fields.iter().position(|(of, _)| of == bf) else {
+                return Err(ObjError::UnknownField {
+                    schema: opath,
+                    field: bf.to_string(),
+                });
+            };
+            if !matches!(owners[oi], FieldOwner::Frame) {
+                return Err(ObjError::InvalidStateLens {
+                    slot: ctx.caller.clone(),
+                    reason: format!(
+                        "`:split-state` `:borrow` field '{}' on '{}' must be disjoint from owned sub-rows '{}' and '{}'",
+                        bf,
+                        opath.to_dotted(),
+                        lpath.to_dotted(),
+                        rpath.to_dotted()
+                    ),
+                });
+            }
+            owners[oi] = FieldOwner::Borrowed;
+            Some(oi)
+        }
+        None => None,
+    };
+
+    let base = lower_obj_term(base_raw, ctx)?;
+    let body = lower_obj_term(body_raw, ctx)?;
+    ctx.charge(m.saturating_add(k1).saturating_add(k2).saturating_add(12))?;
+
+    let outer_binders = if oinfo.is_nominal() { m } else { 1 };
+    let left_mult = if linfo.mode.is_substructural() {
+        Usage::One
+    } else {
+        Usage::Many
+    };
+    let right_mult = if rinfo.mode.is_substructural() {
+        Usage::One
+    } else {
+        Usage::Many
+    };
+    let outer_ty = struct_type_obj(&opath, &oinfo);
+    let left_ty = struct_type_obj(&lpath, &linfo);
+    let right_ty = struct_type_obj(&rpath, &rinfo);
+
+    let build_reassemble = |has_borrow: bool| -> ObjTerm {
+        let base_extra = if has_borrow { 4 } else { 2 }; // Borrow(2) + LetPair(2) vs LetPair(2)
+        let extra_l = if linfo.is_nominal() { k1 } else { 0 };
+        let extra_r = if rinfo.is_nominal() { k2 } else { 0 };
+        let total_extra = base_extra + extra_l + extra_r;
+
+        let mut outer_vals = Vec::with_capacity(m);
+        for (i, owner) in owners.iter().enumerate() {
+            let v = match *owner {
+                FieldOwner::Left(j) => {
+                    if linfo.is_nominal() {
+                        ObjTerm::Var(extra_r + k1 - 1 - j)
+                    } else {
+                        ObjTerm::Proj {
+                            expr: Box::new(ObjTerm::Var(extra_r + 1)),
+                            field: linfo.fields[j].0.clone(),
+                        }
+                    }
+                }
+                FieldOwner::Right(j) => {
+                    if rinfo.is_nominal() {
+                        ObjTerm::Var(k2 - 1 - j)
+                    } else {
+                        ObjTerm::Proj {
+                            expr: Box::new(ObjTerm::Var(0)),
+                            field: rinfo.fields[j].0.clone(),
+                        }
+                    }
+                }
+                FieldOwner::Borrowed => {
+                    // Restored borrow target sits at `Var(1)` in `Borrow.cont` -> `Var(3)` inside `LetPair`.
+                    ObjTerm::Var(3 + extra_l + extra_r)
+                }
+                FieldOwner::Frame => read_outer_field(&oinfo, i, total_extra),
+            };
+            outer_vals.push(v);
+        }
+        let mut inner = struct_build_obj(&opath, &oinfo, outer_vals);
+        if rinfo.is_nominal() {
+            // `r_new` is `Var(extra_l)` after unpacking `l_new` (`Var(0)` before unpacking `l_new`).
+            inner = ObjTerm::Match {
+                scrutinee: Box::new(ObjTerm::Var(extra_l)),
+                motive_arity: 0,
+                ret_ty: Box::new(
+                    outer_ty.shift((outer_binders + base_extra + extra_l) as isize, 0),
+                ),
+                arms: vec![ObjMatchArm {
+                    ctor_idx: 0,
+                    field_count: k2,
+                    body: inner,
+                }],
+            };
+        }
+        if linfo.is_nominal() {
+            // `l_new` is `Var(1)` directly inside `LetPair`.
+            inner = ObjTerm::Match {
+                scrutinee: Box::new(ObjTerm::Var(1)),
+                motive_arity: 0,
+                ret_ty: Box::new(outer_ty.shift((outer_binders + base_extra) as isize, 0)),
+                arms: vec![ObjMatchArm {
+                    ctor_idx: 0,
+                    field_count: k1,
+                    body: inner,
+                }],
+            };
+        }
+        inner
+    };
+
+    if let Some(bf_idx) = borrow_idx {
+        // Inside `obs`, `&rf` sits at `Var(0)`, so outer fields sit `1` deeper (`extra = 1`).
+        let left_init_vals: Vec<ObjTerm> = left_to_outer
+            .iter()
+            .map(|&oi| read_outer_field(&oinfo, oi, 1))
+            .collect();
+        let right_init_vals: Vec<ObjTerm> = right_to_outer
+            .iter()
+            .map(|&oi| read_outer_field(&oinfo, oi, 2))
+            .collect();
+        let left_init = struct_build_obj(&lpath, &linfo, left_init_vals);
+        let right_init = struct_build_obj(&rpath, &rinfo, right_init_vals);
+        let obs = ObjTerm::let_in(
+            left_mult,
+            left_ty.shift((outer_binders + 1) as isize, 0),
+            left_init,
+            ObjTerm::let_in(
+                right_mult,
+                right_ty.shift((outer_binders + 2) as isize, 0),
+                right_init,
+                body.shift(outer_binders as isize, 3),
+            ),
+        );
+        let cont = ObjTerm::let_pair(ObjTerm::Var(0), build_reassemble(true));
+        let borrowed = ObjTerm::borrow(read_outer_field(&oinfo, bf_idx, 0), obs, cont);
+        return Ok(wrap_outer_destruct(&oinfo, base, outer_ty, borrowed));
+    }
+
+    let left_init_vals: Vec<ObjTerm> = left_to_outer
+        .iter()
+        .map(|&oi| read_outer_field(&oinfo, oi, 0))
+        .collect();
+    let right_init_vals: Vec<ObjTerm> = right_to_outer
+        .iter()
+        .map(|&oi| read_outer_field(&oinfo, oi, 1))
+        .collect();
+    let left_init = struct_build_obj(&lpath, &linfo, left_init_vals);
+    let right_init = struct_build_obj(&rpath, &rinfo, right_init_vals);
+    let pair_call = ObjTerm::let_in(
+        left_mult,
+        left_ty.shift(outer_binders as isize, 0),
+        left_init,
+        ObjTerm::let_in(
+            right_mult,
+            right_ty.shift((outer_binders + 1) as isize, 0),
+            right_init,
+            body.shift(outer_binders as isize, 2),
+        ),
+    );
+    let lp = ObjTerm::let_pair(pair_call, build_reassemble(false));
+    Ok(wrap_outer_destruct(&oinfo, base, outer_ty, lp))
 }
 
 #[inline(never)]

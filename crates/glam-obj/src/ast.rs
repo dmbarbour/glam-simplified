@@ -274,6 +274,33 @@ pub enum ObjTerm {
         base: Box<ObjTerm>,
         updates: Vec<(String, ObjTerm)>,
     },
+    /// Compile-time single-field linear/unique lens (`(:focus S base field (!x) body)`).
+    /// `body` binds `Var(0)` = focused field and returns the updated field value.
+    FocusField {
+        schema: SchemaRef,
+        base: Box<ObjTerm>,
+        field: String,
+        body: Box<ObjTerm>,
+    },
+    /// Compile-time multi-field sub-row lens (`(:zoom Outer base Sub (!sub) body)` or
+    /// `(:zoom-pair Outer base Sub (!sub) ResTy body)`).
+    ZoomStruct {
+        outer: SchemaRef,
+        sub: SchemaRef,
+        base: Box<ObjTerm>,
+        body: Box<ObjTerm>,
+        result_ty: Option<Box<ObjTerm>>,
+    },
+    /// Compile-time disjoint linear state partition (`(:split-state Outer base Left Right ((!l) (!r)) [:borrow f &rf] body)`).
+    /// `body` binds `[!l, !r]` (or `[&rf, !l, !r]` when `borrow_field.is_some()`) and returns `(:sigma (! : Left) Right)`.
+    SplitState {
+        outer: SchemaRef,
+        left: SchemaRef,
+        right: SchemaRef,
+        base: Box<ObjTerm>,
+        borrow_field: Option<String>,
+        body: Box<ObjTerm>,
+    },
     /// Surface named pattern match (`(:match D scrut [(:motive (...) ret)] ((Ctor $x ...) body) ...)`).
     MatchData {
         data: SchemaRef,
@@ -515,6 +542,22 @@ impl core::fmt::Debug for ObjTerm {
                                 Auto { .. } => f.write_str("Auto(")?,
                                 NewStruct { schema, .. } => write!(f, "NewStruct({schema:?}, ")?,
                                 WithStruct { schema, .. } => write!(f, "WithStruct({schema:?}, ")?,
+                                FocusField { schema, field, .. } => {
+                                    write!(f, "FocusField({schema:?}.{field}, ")?
+                                }
+                                ZoomStruct { outer, sub, .. } => {
+                                    write!(f, "ZoomStruct({outer:?}->{sub:?}, ")?
+                                }
+                                SplitState {
+                                    outer,
+                                    left,
+                                    right,
+                                    borrow_field,
+                                    ..
+                                } => write!(
+                                    f,
+                                    "SplitState({outer:?}->{left:?}+{right:?}, borrow={borrow_field:?}, "
+                                )?,
                                 MatchData { data, .. } => write!(f, "MatchData({data:?}, ")?,
                                 UsingPi {
                                     trait_ref, fn_mode, ..
@@ -839,6 +882,25 @@ impl ObjTerm {
         })
     }
 
+    /// Replace free `Var(0)` with `Var(target_var)` and shift all outer free `Var(k >= 1)`
+    /// by `+outer_shift - 1` (`Var(k) -> Var(k - 1 + outer_shift)`), in `O(1)` Rust stack.
+    pub fn remap_var0_and_shift(&self, target_var: usize, outer_shift: usize) -> ObjTerm {
+        transform_iter(self, 0, |cut, t| match t {
+            ObjTerm::Var(i) if *i == cut => Some(ObjTerm::Var(cut.saturating_add(target_var))),
+            ObjTerm::Var(i) if *i > cut => Some(ObjTerm::Var((*i - 1).saturating_add(outer_shift))),
+            ObjTerm::BundleVar {
+                trait_ref,
+                var_idx,
+                guard_id,
+            } if *var_idx > cut => Some(ObjTerm::BundleVar {
+                trait_ref: trait_ref.clone(),
+                var_idx: (*var_idx - 1).saturating_add(outer_shift),
+                guard_id: guard_id.clone(),
+            }),
+            _ => clone_leaf(t),
+        })
+    }
+
     pub fn map_children<'a>(
         &'a self,
         f: &mut impl FnMut(usize, &'a ObjTerm) -> ObjTerm,
@@ -982,6 +1044,45 @@ impl ObjTerm {
                 base: f(0, base).into(),
                 updates: mf(f, updates),
             },
+            FocusField {
+                schema,
+                base,
+                field,
+                body,
+            } => FocusField {
+                schema: schema.clone(),
+                base: f(0, base).into(),
+                field: field.clone(),
+                body: f(1, body).into(),
+            },
+            ZoomStruct {
+                outer,
+                sub,
+                base,
+                body,
+                result_ty,
+            } => ZoomStruct {
+                outer: outer.clone(),
+                sub: sub.clone(),
+                base: f(0, base).into(),
+                body: f(1, body).into(),
+                result_ty: result_ty.as_ref().map(|r| f(0, r).into()),
+            },
+            SplitState {
+                outer,
+                left,
+                right,
+                base,
+                borrow_field,
+                body,
+            } => SplitState {
+                outer: outer.clone(),
+                left: left.clone(),
+                right: right.clone(),
+                base: f(0, base).into(),
+                borrow_field: borrow_field.clone(),
+                body: f(2 + usize::from(borrow_field.is_some()), body).into(),
+            },
             MatchData {
                 data,
                 scrutinee,
@@ -1109,6 +1210,32 @@ impl ObjTerm {
             WithStruct { base, updates, .. } => {
                 f(0, base)?;
                 updates.iter().try_for_each(|(_, v)| f(0, v))
+            }
+            FocusField { base, body, .. } => {
+                f(0, base)?;
+                f(1, body)
+            }
+            ZoomStruct {
+                base,
+                body,
+                result_ty,
+                ..
+            } => {
+                f(0, base)?;
+                f(1, body)?;
+                if let Some(r) = result_ty {
+                    f(0, r)?;
+                }
+                Ok(())
+            }
+            SplitState {
+                base,
+                borrow_field,
+                body,
+                ..
+            } => {
+                f(0, base)?;
+                f(2 + usize::from(borrow_field.is_some()), body)
             }
             Auto { callee, args } => {
                 f(0, callee)?;
@@ -1287,6 +1414,48 @@ impl ObjTerm {
                     && u1.iter().zip(u2).all(|((k1, _), (k2, _))| k1 == k2)
             }
             (
+                FocusField {
+                    schema: s1,
+                    field: f1,
+                    ..
+                },
+                FocusField {
+                    schema: s2,
+                    field: f2,
+                    ..
+                },
+            ) => s1 == s2 && f1 == f2,
+            (
+                ZoomStruct {
+                    outer: o1,
+                    sub: s1,
+                    result_ty: r1,
+                    ..
+                },
+                ZoomStruct {
+                    outer: o2,
+                    sub: s2,
+                    result_ty: r2,
+                    ..
+                },
+            ) => o1 == o2 && s1 == s2 && r1.is_some() == r2.is_some(),
+            (
+                SplitState {
+                    outer: o1,
+                    left: l1,
+                    right: r1,
+                    borrow_field: b1,
+                    ..
+                },
+                SplitState {
+                    outer: o2,
+                    left: l2,
+                    right: r2,
+                    borrow_field: b2,
+                    ..
+                },
+            ) => o1 == o2 && l1 == l2 && r1 == r2 && b1 == b2,
+            (
                 MatchData {
                     data: d1,
                     motive_arity: m1,
@@ -1458,6 +1627,22 @@ impl ObjTerm {
                 take(base);
                 out.extend(updates.drain(..).map(|(_, v)| v));
             }
+            FocusField { base, body, .. } | SplitState { base, body, .. } => {
+                take(base);
+                take(body);
+            }
+            ZoomStruct {
+                base,
+                body,
+                result_ty,
+                ..
+            } => {
+                take(base);
+                take(body);
+                if let Some(r) = result_ty {
+                    take(r);
+                }
+            }
             Ctor {
                 type_args, fields, ..
             } => {
@@ -1557,8 +1742,21 @@ impl ObjTerm {
                         | ObjTerm::MatchData { data, .. } => {
                             *data = on_schema(data)?;
                         }
-                        ObjTerm::NewStruct { schema, .. } | ObjTerm::WithStruct { schema, .. } => {
+                        ObjTerm::NewStruct { schema, .. }
+                        | ObjTerm::WithStruct { schema, .. }
+                        | ObjTerm::FocusField { schema, .. } => {
                             *schema = on_schema(schema)?;
+                        }
+                        ObjTerm::ZoomStruct { outer, sub, .. } => {
+                            *outer = on_schema(outer)?;
+                            *sub = on_schema(sub)?;
+                        }
+                        ObjTerm::SplitState {
+                            outer, left, right, ..
+                        } => {
+                            *outer = on_schema(outer)?;
+                            *left = on_schema(left)?;
+                            *right = on_schema(right)?;
                         }
                         ObjTerm::UsingPi {
                             trait_ref,
@@ -1719,6 +1917,57 @@ impl ObjTerm {
                         for (k, v) in updates.iter().rev() {
                             stack.extend([Enc::T(v), Enc::S(k)]);
                         }
+                        stack.push(Enc::T(base));
+                    }
+                    FocusField {
+                        schema,
+                        base,
+                        field,
+                        body,
+                    } => {
+                        h.write_u8(60);
+                        schema.encode(h);
+                        h.write_str(field);
+                        stack.push(Enc::T(body));
+                        stack.push(Enc::T(base));
+                    }
+                    ZoomStruct {
+                        outer,
+                        sub,
+                        base,
+                        body,
+                        result_ty,
+                    } => {
+                        h.write_u8(if result_ty.is_some() { 62 } else { 61 });
+                        outer.encode(h);
+                        sub.encode(h);
+                        if let Some(r) = result_ty {
+                            stack.push(Enc::T(r));
+                        }
+                        stack.push(Enc::T(body));
+                        stack.push(Enc::T(base));
+                    }
+                    SplitState {
+                        outer,
+                        left,
+                        right,
+                        base,
+                        borrow_field,
+                        body,
+                    } => {
+                        if let Some(bf) = borrow_field {
+                            h.write_u8(64);
+                            outer.encode(h);
+                            left.encode(h);
+                            right.encode(h);
+                            h.write_str(bf);
+                        } else {
+                            h.write_u8(63);
+                            outer.encode(h);
+                            left.encode(h);
+                            right.encode(h);
+                        }
+                        stack.push(Enc::T(body));
                         stack.push(Enc::T(base));
                     }
                     MatchData {
@@ -1923,6 +2172,9 @@ pub fn obj_term_to_kernel(root: &ObjTerm, caller: &SlotPath) -> Result<Term, Obj
                 }
                 ObjTerm::NewStruct { .. }
                 | ObjTerm::WithStruct { .. }
+                | ObjTerm::FocusField { .. }
+                | ObjTerm::ZoomStruct { .. }
+                | ObjTerm::SplitState { .. }
                 | ObjTerm::MatchData { .. }
                 | ObjTerm::RecordTy(_)
                 | ObjTerm::RecordVal(_)

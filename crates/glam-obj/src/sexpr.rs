@@ -538,6 +538,7 @@ fn map_builtin_global(kw: &str) -> Option<BuiltinId> {
         "for-range-lin" | "for_range_lin" => Some(BuiltinId::ForRangeLin),
         "iterate-until" | "iterate_until" => Some(BuiltinId::IterateUntil),
         "par-pair" | "par_pair" => Some(BuiltinId::ParPair),
+        "par-pair-lin" | "par_pair_lin" => Some(BuiltinId::ParPairLin),
         "eq-subst" | "eq_subst" => Some(BuiltinId::EqSubst),
         "eq-subst-prop" | "eq_subst_prop" => Some(BuiltinId::EqSubstProp),
         "Quot" => Some(BuiltinId::Quot),
@@ -574,6 +575,7 @@ fn format_builtin_id(b: BuiltinId) -> std::borrow::Cow<'static, str> {
         BuiltinId::ForRangeLin => Cow::Borrowed(":for_range_lin"),
         BuiltinId::IterateUntil => Cow::Borrowed(":iterate_until"),
         BuiltinId::ParPair => Cow::Borrowed(":par_pair"),
+        BuiltinId::ParPairLin => Cow::Borrowed(":par_pair_lin"),
         BuiltinId::EqSubst => Cow::Borrowed(":eq-subst"),
         BuiltinId::EqSubstProp => Cow::Borrowed(":eq-subst-prop"),
         BuiltinId::Quot => Cow::Borrowed(":Quot"),
@@ -890,6 +892,9 @@ impl ElabCtx {
                     return self.elab_kw_exprs(kw, items);
                 }
                 "Data" | "ctor" | "match" => return self.elab_kw_data_match(kw, items),
+                "focus" | "zoom" | "zoom-pair" | "split-state" | "state" => {
+                    return self.elab_kw_state_lenses(kw, items);
+                }
                 "str.concat" | "bytes.concat" => return self.elab_kw_concat(kw, items),
                 _ => {
                     if let Some(op) = try_parse_prim_op(kw) {
@@ -2180,6 +2185,390 @@ impl ElabCtx {
         self.pop_local();
         let cont = ObjTerm::let_pair(ObjTerm::Var(0), commit_body);
         Ok(ObjTerm::borrow(target, obs, cont))
+    }
+
+    #[inline(never)]
+    fn elab_kw_state_lenses(&mut self, kw: &str, items: &[Sexpr]) -> Result<ObjTerm, SexprError> {
+        let parse_untyped_binder = |s: &Sexpr, role: &str| -> Result<(Usage, String), SexprError> {
+            match s {
+                Sexpr::Atom(a) => parse_local_sigil(a),
+                Sexpr::List(ps) if ps.len() == 1 => parse_local_sigil(expect_atom(&ps[0], role)?),
+                _ => Err(SexprError::elab(format!(
+                    "{role} must be `(!x)` / `($x)` or a local sigil atom"
+                ))),
+            }
+        };
+        match kw {
+            "focus" => {
+                // `(:focus StructPath base field (!x) body)`
+                expect_len(":focus", items, 6)?;
+                let (depth, spath, is_unfold) =
+                    parse_type_target(&items[1], ":focus struct schema")?;
+                self.record_dep(false, depth, spath.clone(), is_unfold);
+                let base = Box::new(self.elab_term(&items[2])?);
+                let field = expect_atom(&items[3], ":focus field name")?.to_string();
+                if !crate::path::is_valid_slot_segment(&field) {
+                    return Err(SexprError::elab(format!(
+                        "invalid `:focus` field `{field}`"
+                    )));
+                }
+                let (bm, bname) = parse_untyped_binder(&items[4], ":focus binder")?;
+                self.push_local(bm, bname)?;
+                let body = self.elab_term(&items[5]);
+                self.pop_local();
+                Ok(ObjTerm::FocusField {
+                    schema: SchemaRef::Final { depth, path: spath },
+                    base,
+                    field,
+                    body: Box::new(body?),
+                })
+            }
+            "zoom" => {
+                // `(:zoom OuterStruct base SubStruct (!sub) body)`
+                expect_len(":zoom", items, 6)?;
+                let (od, opath, o_unf) = parse_type_target(&items[1], ":zoom outer schema")?;
+                self.record_dep(false, od, opath.clone(), o_unf);
+                let base = Box::new(self.elab_term(&items[2])?);
+                let (sd, spath, s_unf) = parse_type_target(&items[3], ":zoom sub schema")?;
+                self.record_dep(false, sd, spath.clone(), s_unf);
+                let (bm, bname) = parse_untyped_binder(&items[4], ":zoom binder")?;
+                self.push_local(bm, bname)?;
+                let body = self.elab_term(&items[5]);
+                self.pop_local();
+                Ok(ObjTerm::ZoomStruct {
+                    outer: SchemaRef::Final {
+                        depth: od,
+                        path: opath,
+                    },
+                    sub: SchemaRef::Final {
+                        depth: sd,
+                        path: spath,
+                    },
+                    base,
+                    body: Box::new(body?),
+                    result_ty: None,
+                })
+            }
+            "zoom-pair" => {
+                // `(:zoom-pair OuterStruct base SubStruct (!sub) ResTy body)`
+                expect_len(":zoom-pair", items, 7)?;
+                let (od, opath, o_unf) = parse_type_target(&items[1], ":zoom-pair outer schema")?;
+                self.record_dep(false, od, opath.clone(), o_unf);
+                let base = Box::new(self.elab_term(&items[2])?);
+                let (sd, spath, s_unf) = parse_type_target(&items[3], ":zoom-pair sub schema")?;
+                self.record_dep(false, sd, spath.clone(), s_unf);
+                let (bm, bname) = parse_untyped_binder(&items[4], ":zoom-pair binder")?;
+                let result_ty = Box::new(self.elab_term(&items[5])?);
+                self.push_local(bm, bname)?;
+                let body = self.elab_term(&items[6]);
+                self.pop_local();
+                Ok(ObjTerm::ZoomStruct {
+                    outer: SchemaRef::Final {
+                        depth: od,
+                        path: opath,
+                    },
+                    sub: SchemaRef::Final {
+                        depth: sd,
+                        path: spath,
+                    },
+                    base,
+                    body: Box::new(body?),
+                    result_ty: Some(result_ty),
+                })
+            }
+            "split-state" => {
+                // `(:split-state Outer base Left Right ((!l) (!r)) [:borrow field &rf] body)`
+                if items.len() != 7 && items.len() != 10 {
+                    return Err(SexprError::elab(
+                        "`:split-state` syntax: `(:split-state Outer base Left Right ((!l) (!r)) [:borrow field &rf] body)`",
+                    ));
+                }
+                let (od, opath, o_unf) = parse_type_target(&items[1], ":split-state outer schema")?;
+                self.record_dep(false, od, opath.clone(), o_unf);
+                let base = Box::new(self.elab_term(&items[2])?);
+                let (ld, lpath, l_unf) = parse_type_target(&items[3], ":split-state left schema")?;
+                self.record_dep(false, ld, lpath.clone(), l_unf);
+                let (rd, rpath, r_unf) = parse_type_target(&items[4], ":split-state right schema")?;
+                self.record_dep(false, rd, rpath.clone(), r_unf);
+                let Sexpr::List(lr) = &items[5] else {
+                    return Err(SexprError::elab(
+                        "`:split-state` binders must be `((!l) (!r))` or `(!l !r)`",
+                    ));
+                };
+                if lr.len() != 2 {
+                    return Err(SexprError::elab(
+                        "`:split-state` requires exactly 2 sub-row binders `(!l !r)`",
+                    ));
+                }
+                let (lm, lname) = parse_untyped_binder(&lr[0], ":split-state left binder")?;
+                let (rm, rname) = parse_untyped_binder(&lr[1], ":split-state right binder")?;
+
+                let (borrow_field, body_sexpr, borrow_binder) = if items.len() == 10 {
+                    if !matches!(&items[6], Sexpr::Atom(a) if a == ":borrow" || a == "borrow") {
+                        return Err(SexprError::elab(
+                            "`:split-state` optional borrow clause must be `:borrow field &rf`",
+                        ));
+                    }
+                    let bf = expect_atom(&items[7], ":split-state borrow field")?.to_string();
+                    if !crate::path::is_valid_slot_segment(&bf) {
+                        return Err(SexprError::elab(format!(
+                            "invalid `:split-state` borrow field `{bf}`"
+                        )));
+                    }
+                    let (bm, bname) = parse_untyped_binder(&items[8], ":split-state borrow alias")?;
+                    (Some(bf), &items[9], Some((bm, bname)))
+                } else {
+                    (None, &items[6], None)
+                };
+
+                if let Some((bm, bname)) = borrow_binder {
+                    self.push_local(bm, bname)?;
+                }
+                self.push_local(lm, lname)?;
+                self.push_local(rm, rname)?;
+                let body = self.elab_term(body_sexpr);
+                self.pop_local();
+                self.pop_local();
+                if borrow_field.is_some() {
+                    self.pop_local();
+                }
+                Ok(ObjTerm::SplitState {
+                    outer: SchemaRef::Final {
+                        depth: od,
+                        path: opath,
+                    },
+                    left: SchemaRef::Final {
+                        depth: ld,
+                        path: lpath,
+                    },
+                    right: SchemaRef::Final {
+                        depth: rd,
+                        path: rpath,
+                    },
+                    base,
+                    borrow_field,
+                    body: Box::new(body?),
+                })
+            }
+            "state" => self.elab_state_block(&items[1..]),
+            _ => unreachable!(),
+        }
+    }
+
+    fn elab_state_block(&mut self, args: &[Sexpr]) -> Result<ObjTerm, SexprError> {
+        // `(:state (!st : StateTy) step1 step2 ... final_expr)`
+        if args.len() < 2 {
+            return Err(SexprError::elab(
+                "`:state` syntax: `(:state (!st : StateTy) step... final_expr)`",
+            ));
+        }
+        let step_count = args.len() - 2;
+        if step_count > crate::envelope::MAX_LET_CHAIN {
+            return Err(SexprError::elab(format!(
+                "`:state` exceeds maximum chain length ({})",
+                crate::envelope::MAX_LET_CHAIN
+            )));
+        }
+        let Sexpr::List(hdr) = &args[0] else {
+            return Err(SexprError::elab(
+                "`:state` header must be `(!st : StateTy)`",
+            ));
+        };
+        if hdr.len() != 3 || !matches!(&hdr[1], Sexpr::Atom(a) if a == ":") {
+            return Err(SexprError::elab(
+                "`:state` header must be `(!st : StateTy)`",
+            ));
+        }
+        let var_atom = expect_atom(&hdr[0], ":state var")?.to_string();
+        let (st_mult, _) = parse_local_sigil(&var_atom)?;
+        if st_mult != Usage::One {
+            return Err(SexprError::elab(
+                "`:state` active state variable must carry linear `!` sigil (e.g. `(!st : StateTy)`)",
+            ));
+        }
+        let ty_sexpr = &hdr[2];
+        let inject_state = |call: &Sexpr| -> Sexpr {
+            match call {
+                Sexpr::List(parts)
+                    if parts.len() == 2 && matches!(&parts[0], Sexpr::Atom(a) if a == "=") =>
+                {
+                    parts[1].clone()
+                }
+                Sexpr::List(parts)
+                    if parts.len() >= 2 && matches!(&parts[0], Sexpr::Atom(a) if a == ":auto") =>
+                {
+                    let mut out = Vec::with_capacity(parts.len() + 1);
+                    out.push(parts[0].clone());
+                    out.push(parts[1].clone());
+                    out.push(Sexpr::Atom(var_atom.clone()));
+                    out.extend_from_slice(&parts[2..]);
+                    Sexpr::List(out)
+                }
+                Sexpr::List(parts) if !parts.is_empty() => {
+                    let mut out = Vec::with_capacity(parts.len() + 1);
+                    out.push(parts[0].clone());
+                    out.push(Sexpr::Atom(var_atom.clone()));
+                    out.extend_from_slice(&parts[1..]);
+                    Sexpr::List(out)
+                }
+                other => other.clone(),
+            }
+        };
+
+        let mut acc = args[args.len() - 1].clone();
+        let seed = self.locals.len();
+        for (step_idx, step) in args[1..args.len() - 1].iter().enumerate().rev() {
+            acc = match step {
+                // `(:let ($x : Ty) val)`
+                Sexpr::List(p)
+                    if p.len() == 3 && matches!(&p[0], Sexpr::Atom(a) if a == ":let") =>
+                {
+                    Sexpr::List(vec![
+                        Sexpr::Atom(":let".into()),
+                        p[1].clone(),
+                        p[2].clone(),
+                        acc,
+                    ])
+                }
+                // `(:peek ($x : Ty) (&s) obs)`
+                Sexpr::List(p)
+                    if p.len() == 4 && matches!(&p[0], Sexpr::Atom(a) if a == ":peek") =>
+                {
+                    let alias = match &p[2] {
+                        Sexpr::Atom(a) => Sexpr::Atom(a.clone()),
+                        Sexpr::List(al) if al.len() == 1 => al[0].clone(),
+                        _ => {
+                            return Err(SexprError::elab(
+                                "`:state` `:peek` borrow alias must be `(&s)` or `&s`",
+                            ));
+                        }
+                    };
+                    Sexpr::List(vec![
+                        Sexpr::Atom(":borrow".into()),
+                        Sexpr::Atom(var_atom.clone()),
+                        Sexpr::Atom("as".into()),
+                        alias,
+                        p[1].clone(),
+                        p[3].clone(),
+                        acc,
+                    ])
+                }
+                // `(:focus field (!x) body)`
+                Sexpr::List(p)
+                    if p.len() == 4 && matches!(&p[0], Sexpr::Atom(a) if a == ":focus") =>
+                {
+                    let rhs = Sexpr::List(vec![
+                        Sexpr::Atom(":focus".into()),
+                        ty_sexpr.clone(),
+                        Sexpr::Atom(var_atom.clone()),
+                        p[1].clone(),
+                        p[2].clone(),
+                        p[3].clone(),
+                    ]);
+                    Sexpr::List(vec![Sexpr::Atom(":let".into()), args[0].clone(), rhs, acc])
+                }
+                // `(:zoom Sub (!sub) body)`
+                Sexpr::List(p)
+                    if p.len() == 4 && matches!(&p[0], Sexpr::Atom(a) if a == ":zoom") =>
+                {
+                    let rhs = Sexpr::List(vec![
+                        Sexpr::Atom(":zoom".into()),
+                        ty_sexpr.clone(),
+                        Sexpr::Atom(var_atom.clone()),
+                        p[1].clone(),
+                        p[2].clone(),
+                        p[3].clone(),
+                    ]);
+                    Sexpr::List(vec![Sexpr::Atom(":let".into()), args[0].clone(), rhs, acc])
+                }
+                // `(:split Left Right ((!l) (!r)) [:borrow f &rf] body)`
+                Sexpr::List(p)
+                    if (p.len() == 5 || p.len() == 8)
+                        && matches!(&p[0], Sexpr::Atom(a) if a == ":split") =>
+                {
+                    let mut rhs_items = Vec::with_capacity(p.len() + 2);
+                    rhs_items.push(Sexpr::Atom(":split-state".into()));
+                    rhs_items.push(ty_sexpr.clone());
+                    rhs_items.push(Sexpr::Atom(var_atom.clone()));
+                    rhs_items.extend_from_slice(&p[1..]);
+                    Sexpr::List(vec![
+                        Sexpr::Atom(":let".into()),
+                        args[0].clone(),
+                        Sexpr::List(rhs_items),
+                        acc,
+                    ])
+                }
+                // `(($r : ResTy) <- rhs)` or `($r <- rhs)`
+                Sexpr::List(p) if p.len() == 3 && matches!(&p[1], Sexpr::Atom(a) if a == "<-") => {
+                    let rhs = match &p[2] {
+                        Sexpr::List(zp)
+                            if zp.len() == 5
+                                && matches!(&zp[0], Sexpr::Atom(a) if a == ":zoom-pair") =>
+                        {
+                            Sexpr::List(vec![
+                                Sexpr::Atom(":zoom-pair".into()),
+                                ty_sexpr.clone(),
+                                Sexpr::Atom(var_atom.clone()),
+                                zp[1].clone(),
+                                zp[2].clone(),
+                                zp[3].clone(),
+                                zp[4].clone(),
+                            ])
+                        }
+                        other => inject_state(other),
+                    };
+                    match &p[0] {
+                        Sexpr::Atom(ra) => Sexpr::List(vec![
+                            Sexpr::Atom(":let-pair".into()),
+                            Sexpr::List(vec![
+                                Sexpr::Atom(var_atom.clone()),
+                                Sexpr::Atom(ra.clone()),
+                            ]),
+                            rhs,
+                            acc,
+                        ]),
+                        Sexpr::List(tb)
+                            if tb.len() == 3 && matches!(&tb[1], Sexpr::Atom(a) if a == ":") =>
+                        {
+                            let raw = expect_atom(&tb[0], ":state <- binder")?;
+                            let (rm, _) = parse_local_sigil(raw)?;
+                            let sig = match rm {
+                                Usage::One => "!",
+                                Usage::Zero => "~",
+                                Usage::Many => "$",
+                            };
+                            let tmp_name = format!("{sig}__st_r_{seed}_{step_idx}");
+                            let wrapped = Sexpr::List(vec![
+                                Sexpr::Atom(":let".into()),
+                                p[0].clone(),
+                                Sexpr::Atom(tmp_name.clone()),
+                                acc,
+                            ]);
+                            Sexpr::List(vec![
+                                Sexpr::Atom(":let-pair".into()),
+                                Sexpr::List(vec![
+                                    Sexpr::Atom(var_atom.clone()),
+                                    Sexpr::Atom(tmp_name),
+                                ]),
+                                rhs,
+                                wrapped,
+                            ])
+                        }
+                        _ => {
+                            return Err(SexprError::elab(
+                                "`:state` `<-` LHS must be `$r` / `!r` or `($r : Ty)` / `(!r : Ty)`",
+                            ));
+                        }
+                    }
+                }
+                // Default: state-only step `(op args...)` -> `(:let (!st : StateTy) (op !st args...) acc)`
+                other => {
+                    let rhs = inject_state(other);
+                    Sexpr::List(vec![Sexpr::Atom(":let".into()), args[0].clone(), rhs, acc])
+                }
+            };
+        }
+        self.elab_term(&acc)
     }
 
     fn parse_value_binder(&mut self, s: &Sexpr) -> Result<(Usage, String, ObjTerm), SexprError> {
@@ -5508,6 +5897,11 @@ fn extract_inline_borrows(expr: &Sexpr, seed: usize) -> Option<(Vec<(String, Str
                 | ":rec"
                 | ":try-alt"
                 | ":seq"
+                | ":state"
+                | ":focus"
+                | ":zoom"
+                | ":zoom-pair"
+                | ":split-state"
                 | ":sigma"
         )
     {
