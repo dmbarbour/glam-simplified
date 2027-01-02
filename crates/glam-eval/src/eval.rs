@@ -492,6 +492,44 @@ impl ObjectEvaluator {
             .into_value()
     }
 
+    /// Evaluate a concrete (possibly function-typed) slot and apply it to first-order `args`.
+    pub fn eval_slot_apply(
+        self: &Arc<Self>,
+        path: &SlotPath,
+        args: Vec<Value>,
+    ) -> Result<Value, EvalError> {
+        let mut task_live = 0usize;
+        let slot = self.eval_slot_or_layer(path, None, 0, &mut task_live)?;
+        if args.is_empty() {
+            slot.into_value()
+        } else {
+            self.invoke_sc(&slot, args, 0, &mut task_live)
+        }
+    }
+
+    /// Execute a standalone (e.g. Phase T4 specialized) `IrArena` root, optionally applying `args`.
+    pub fn eval_ir_apply(
+        self: &Arc<Self>,
+        arena: IrArena,
+        root: IrId,
+        args: Vec<Value>,
+    ) -> Result<Value, EvalError> {
+        let unit = CompiledIr::new(arena);
+        let mut task_live = 0usize;
+        let mut frame = Vec::new();
+        let slot = self.eval_trampoline(unit, root, &mut frame, 0, true, 0, &mut task_live)?;
+        if args.is_empty() {
+            slot.into_value()
+        } else {
+            self.invoke_sc(&slot, args, 0, &mut task_live)
+        }
+    }
+
+    /// Execute a closed first-order `IrArena` root directly.
+    pub fn eval_ir_unit(self: &Arc<Self>, arena: IrArena, root: IrId) -> Result<Value, EvalError> {
+        self.eval_ir_apply(arena, root, Vec::new())
+    }
+
     /// Evaluate a slot (or explicit cooperative layer `Some(idx)`) returning an `EnvSlot`
     /// (so function slots return `EnvSlot::Closure` in `O(1)` without escaping as `Value`).
     fn eval_slot_or_layer(

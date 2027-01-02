@@ -32,11 +32,12 @@ pub use envelope::{
 };
 pub use infer::builtin_runtime_env;
 pub use ir::{
-    IrArena, IrArm, IrId, IrNode, IrOwn, IrRange, IrStatic, build_layer_kernel_env,
-    build_slot_kernel_env, build_term_kernel_env, compile_layer_to_ir,
-    compile_layer_to_ir_with_ind_cache, compile_object_to_ir, compile_slot_to_ir,
-    compile_term_to_ir, is_statically_erased_contract, layer_sort_table, lower_term_to_ir,
-    lower_untyped_layer_to_ir, lower_untyped_term_to_ir, slot_sort_table,
+    DEFAULT_SPECIALIZE_FUEL, IrArena, IrArm, IrId, IrNode, IrOwn, IrRange, IrStatic,
+    SpecializeStats, build_layer_kernel_env, build_slot_kernel_env, build_term_kernel_env,
+    compile_and_specialize_slot, compile_layer_to_ir, compile_layer_to_ir_with_ind_cache,
+    compile_object_to_ir, compile_slot_to_ir, compile_term_to_ir, is_statically_erased_contract,
+    layer_sort_table, lower_term_to_ir, lower_untyped_layer_to_ir, lower_untyped_term_to_ir,
+    slot_sort_table, specialize_ir,
 };
 pub use path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};

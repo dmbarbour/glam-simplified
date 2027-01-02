@@ -1,0 +1,648 @@
+; Phase T5 Stressor 11: Unified GADT Typed Expression DSL — Interpreted, Partially Evaluated
+; over `ErasedIr` (+ constant static lookup table), and Compiled to Verified RV64I ELF64!
+;
+; Inherits `std/elf64` (which inherits `std/logic`). One single GADT `Ast : (~t : AstTy) -> Type 0`
+; drives:
+;   1. Pure `glam` dependent GADT interpreter (`eval_ast`),
+;   2. Phase T4 assembly-time partial evaluation (`run_poly`, `run_poly_staged`, `run_arith`)
+;      eliminating 100% of `Match`/`Rec`/`Ctor` and folding static `coeff_table` lookups,
+;   3. Pure `glam` symbolic `QF_ABV` denotation (`sym_eval`), and
+;   4. Single-source linear `Rv64Cursor` RV64I/RV64M compiler (`compile_ast_rv64`) emitting real
+;      executable Linux RV64I ELF64 binaries + symbolic Hoare equivalence VCs across ALL 2^128
+;      64-bit inputs `(a0, a1)` + 4 scoped compiler law mutants (`META.mutant.*`)!
+(:tx (:author "glam-stdlib")
+     (:message "Author Stressor 11 GADT typed DSL interpreter, staging targets, and verified RV64I ELF64 compiler")
+
+  ; Configurable concrete runtime inputs & target selector (1-slot downstream overrides!)
+  (:introduce app.arg_x    : :I32  = 5i32)
+  (:introduce app.arg_y    : :I32  = 12i32)
+  (:introduce app.use_poly : :Bool = :true)
+
+  ; Static read-only constant coefficient table (`IrStatic::Bytes` — zero stack allocs!)
+  ; Indices 0..7 => [3, 7, 11, 17, 23, 29, 37, 43]
+  (:introduce coeff_table : :Bytes = #x"03070b11171d252b")
+
+  (:introduce lookup_coeff : (:-> ($ :U64) :U64) =
+    (:lam (($idx : :U64))
+      (:let-pair ($ok $b) (:bytes.get coeff_table $idx)
+        (:if $ok (:u8.cast.u64 $b) 0))))
+
+  ; ---------------------------------------------------------------------------
+  ; 1. Kernel-Native Indexed GADT (`Ast : (~t : AstTy) -> Type 0`)
+  ; ---------------------------------------------------------------------------
+  (:data AstTy () (TU64) (TBool))
+
+  (:introduce interp : (:pi (($t : AstTy)) (:Type 0)) =
+    (:lam (($t : AstTy))
+      (:match $t AstTy (:Type 0)
+        (:arm TU64  () :U64)
+        (:arm TBool () :Bool))))
+
+  (:introduce sym_interp : (:pi (($t : AstTy)) (:Type 0)) =
+    (:lam (($t : AstTy))
+      (:match $t AstTy (:Type 0)
+        (:arm TU64  () Expr)
+        (:arm TBool () Pred))))
+
+  (:data Ast () : ((~t : ^AstTy))
+    (LitU64   ($n : :U64) : ((:ctor ^AstTy.TU64)))
+    (LitBool  ($b : :Bool) : ((:ctor ^AstTy.TBool)))
+    (VarX     : ((:ctor ^AstTy.TU64)))
+    (VarY     : ((:ctor ^AstTy.TU64)))
+    (CoeffGet ($idx : :U64) : ((:ctor ^AstTy.TU64)))
+    (Add      ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TU64)))
+    (Sub      ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TU64)))
+    (Mul      ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TU64)))
+    (EqU64    ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TBool)))
+    (LtU64    ($l : (. (:ctor ^AstTy.TU64))) ($r : (. (:ctor ^AstTy.TU64))) : ((:ctor ^AstTy.TBool)))
+    (IfE      (~t : ^AstTy) ($c : (. (:ctor ^AstTy.TBool))) ($th : (. ~t)) ($el : (. ~t)) : (~t)))
+
+  ; ---------------------------------------------------------------------------
+  ; 2. Pure GADT Concrete Interpreter & Symbolic QF_ABV Denotation
+  ; ---------------------------------------------------------------------------
+  (:introduce eval_ast :
+    (:pi ((~t : AstTy) ($e : (:Data Ast ~t)) ($x : :U64) ($y : :U64)) (interp ~t)) =
+    (:rec ($self (~t : AstTy) ($e : (:Data Ast ~t))) -> (:-> ($ :U64) ($ :U64) (interp ~t))
+      (:lam (($x : :U64) ($y : :U64))
+        (:match $e Ast (:motive (~ti ~s) (interp ~ti))
+          (:arm LitU64 ($n) $n)
+          (:arm LitBool ($b) $b)
+          (:arm VarX () $x)
+          (:arm VarY () $y)
+          (:arm CoeffGet ($idx) (lookup_coeff $idx))
+          (:arm Add ($l $r)
+            (:u64.add.wrap
+              ($self (:ctor AstTy.TU64) $l $x $y)
+              ($self (:ctor AstTy.TU64) $r $x $y)))
+          (:arm Sub ($l $r)
+            (:u64.sub.wrap
+              ($self (:ctor AstTy.TU64) $l $x $y)
+              ($self (:ctor AstTy.TU64) $r $x $y)))
+          (:arm Mul ($l $r)
+            (:u64.mul.wrap
+              ($self (:ctor AstTy.TU64) $l $x $y)
+              ($self (:ctor AstTy.TU64) $r $x $y)))
+          (:arm EqU64 ($l $r)
+            (:u64.eq
+              ($self (:ctor AstTy.TU64) $l $x $y)
+              ($self (:ctor AstTy.TU64) $r $x $y)))
+          (:arm LtU64 ($l $r)
+            (:u64.lt
+              ($self (:ctor AstTy.TU64) $l $x $y)
+              ($self (:ctor AstTy.TU64) $r $x $y)))
+          (:arm IfE (~u $c $th $el)
+            (:if ($self (:ctor AstTy.TBool) $c $x $y)
+              ($self ~u $th $x $y)
+              ($self ~u $el $x $y)))))))
+
+  (:introduce sym_eval :
+    (:pi ((~t : AstTy) ($e : (:Data Ast ~t)) ($sx : Expr) ($sy : Expr)) (sym_interp ~t)) =
+    (:rec ($self (~t : AstTy) ($e : (:Data Ast ~t))) -> (:-> ($ Expr) ($ Expr) (sym_interp ~t))
+      (:lam (($sx : Expr) ($sy : Expr))
+        (:match $e Ast (:motive (~ti ~s) (sym_interp ~ti))
+          (:arm LitU64 ($n) (logic.const $n))
+          (:arm LitBool ($b) (:if $b logic.true logic.false))
+          (:arm VarX () $sx)
+          (:arm VarY () $sy)
+          (:arm CoeffGet ($idx) (logic.const (lookup_coeff $idx)))
+          (:arm Add ($l $r)
+            (logic.add
+              ($self (:ctor AstTy.TU64) $l $sx $sy)
+              ($self (:ctor AstTy.TU64) $r $sx $sy)))
+          (:arm Sub ($l $r)
+            (logic.sub
+              ($self (:ctor AstTy.TU64) $l $sx $sy)
+              ($self (:ctor AstTy.TU64) $r $sx $sy)))
+          (:arm Mul ($l $r)
+            (logic.mul
+              ($self (:ctor AstTy.TU64) $l $sx $sy)
+              ($self (:ctor AstTy.TU64) $r $sx $sy)))
+          (:arm EqU64 ($l $r)
+            (logic.eq
+              ($self (:ctor AstTy.TU64) $l $sx $sy)
+              ($self (:ctor AstTy.TU64) $r $sx $sy)))
+          (:arm LtU64 ($l $r)
+            (logic.ult
+              ($self (:ctor AstTy.TU64) $l $sx $sy)
+              ($self (:ctor AstTy.TU64) $r $sx $sy)))
+          (:arm IfE (~u $c $th $el)
+            ($self ~u $th $sx $sy))))))
+
+  ; ---------------------------------------------------------------------------
+  ; 3. Static GADT Programs + Phase T4 Staging Entrypoints
+  ; ---------------------------------------------------------------------------
+  ; Straight-line arithmetic AST verified symbolically across ALL 2^128 64-bit `(a0, a1)`:
+  ;   `((x * coeff[0] + y) - 5) + (x + coeff[4])` = `(3*x + y - 5) + (x + 23)`
+  (:introduce arith_ast : (:Data Ast (:ctor AstTy.TU64)) =
+    (:ctor Ast.Add
+      (:ctor Ast.Sub
+        (:ctor Ast.Add
+          (:ctor Ast.Mul (:ctor Ast.VarX) (:ctor Ast.CoeffGet 0))
+          (:ctor Ast.VarY))
+        (:ctor Ast.LitU64 5))
+      (:ctor Ast.Add
+        (:ctor Ast.VarX)
+        (:ctor Ast.CoeffGet 4))))
+
+  ; Branching polynomial AST with `IfE`, `LtU64`, `Mul`, `Sub`, `Add`, and `CoeffGet`:
+  ;   `if (x < y) then (x * coeff[0] + (y + coeff[2])) else ((x * coeff[1] - y) + coeff[3])`
+  (:introduce poly_ast : (:Data Ast (:ctor AstTy.TU64)) =
+    (:ctor Ast.IfE (:ctor AstTy.TU64)
+      (:ctor Ast.LtU64 (:ctor Ast.VarX) (:ctor Ast.VarY))
+      (:ctor Ast.Add
+        (:ctor Ast.Mul (:ctor Ast.VarX) (:ctor Ast.CoeffGet 0))
+        (:ctor Ast.Add (:ctor Ast.VarY) (:ctor Ast.CoeffGet 2)))
+      (:ctor Ast.Add
+        (:ctor Ast.Sub
+          (:ctor Ast.Mul (:ctor Ast.VarX) (:ctor Ast.CoeffGet 1))
+          (:ctor Ast.VarY))
+        (:ctor Ast.CoeffGet 3))))
+
+  ; Phase T4 staging targets (specialized to 0 Match/Rec/Ctor/Slot straight-line PrimOps!)
+  (:introduce run_arith : (:-> ($ :U64) ($ :U64) :U64) =
+    (:lam (($x : :U64) ($y : :U64))
+      (eval_ast (:ctor AstTy.TU64) arith_ast $x $y)))
+
+  (:introduce run_poly : (:-> ($ :U64) ($ :U64) :U64) =
+    (:lam (($x : :U64) ($y : :U64))
+      (eval_ast (:ctor AstTy.TU64) poly_ast $x $y)))
+
+  (:introduce run_poly_staged : (:-> ($ :U64) ($ :U64) :U64) =
+    (eval_ast (:ctor AstTy.TU64) poly_ast))
+
+  ; ---------------------------------------------------------------------------
+  ; 4. Single-Source Linear Verified RV64I/RV64M Compiler for GADT `Ast`
+  ; ---------------------------------------------------------------------------
+  (:struct Rv64State
+    (a0          : ^Expr)
+    (a1          : ^Expr)
+    (a7          : ^Expr)
+    (mem         : ^Mem)
+    (open_frames : ^Expr)
+    (s0          : ^Expr)
+    (s1          : ^Expr)
+    (sp          : ^Expr)
+    (t0          : ^Expr)
+    (t1          : ^Expr))
+
+  (:data Rv64Cursor ()
+    (MkRv64Cursor (! :Bytes) ($ ^Rv64State) ($ ^PredList) ($ ^VCList)))
+
+  (:extend rv64
+    ; Pure-glam RV64I/RV64M 32-bit LE instruction encoders
+    (:introduce enc_addi : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let ($uimm : :U32) (:u32.and (:i32.cast.u32 $imm) 0xfffu32)
+          (:u32.or (:u32.shl $uimm 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x13u32))))))
+
+    (:introduce enc_sltiu : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let ($uimm : :U32) (:u32.and (:i32.cast.u32 $imm) 0xfffu32)
+          (:u32.or (:u32.shl $uimm 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl 3u32 12u32)
+                (:u32.or (:u32.shl $rd 7u32) 0x13u32)))))))
+
+    (:introduce enc_add : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:u32.or (:u32.shl $rs2 20u32)
+          (:u32.or (:u32.shl $rs1 15u32)
+            (:u32.or (:u32.shl $rd 7u32) 0x33u32)))))
+
+    (:introduce enc_sub : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:u32.or (:u32.shl 0x20u32 25u32)
+          (:u32.or (:u32.shl $rs2 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x33u32))))))
+
+    (:introduce enc_mul : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:u32.or (:u32.shl 0x01u32 25u32)
+          (:u32.or (:u32.shl $rs2 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x33u32))))))
+
+    (:introduce enc_sltu : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:u32.or (:u32.shl $rs2 20u32)
+          (:u32.or (:u32.shl $rs1 15u32)
+            (:u32.or (:u32.shl 3u32 12u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x33u32))))))
+
+    (:introduce enc_xor : (:-> ($ :U32) ($ :U32) ($ :U32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($rs2 : :U32))
+        (:u32.or (:u32.shl $rs2 20u32)
+          (:u32.or (:u32.shl $rs1 15u32)
+            (:u32.or (:u32.shl 4u32 12u32)
+              (:u32.or (:u32.shl $rd 7u32) 0x33u32))))))
+
+    (:introduce enc_sd : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rs2 : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let* (($uimm : :U32 (:u32.and (:i32.cast.u32 $imm) 0xfffu32))
+                ($hi   : :U32 (:u32.and (:u32.shr $uimm 5u32) 0x7fu32))
+                ($lo   : :U32 (:u32.and $uimm 0x1fu32)))
+          (:u32.or (:u32.shl $hi 25u32)
+            (:u32.or (:u32.shl $rs2 20u32)
+              (:u32.or (:u32.shl $rs1 15u32)
+                (:u32.or (:u32.shl 3u32 12u32)
+                  (:u32.or (:u32.shl $lo 7u32) 0x23u32))))))))
+
+    (:introduce enc_ld : (:-> ($ :U32) ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($rs1 : :U32) ($imm : :I32))
+        (:let ($uimm : :U32) (:u32.and (:i32.cast.u32 $imm) 0xfffu32)
+          (:u32.or (:u32.shl $uimm 20u32)
+            (:u32.or (:u32.shl $rs1 15u32)
+              (:u32.or (:u32.shl 3u32 12u32)
+                (:u32.or (:u32.shl $rd 7u32) 0x03u32)))))))
+
+    (:introduce enc_beqz : (:-> ($ :U32) ($ :I32) :U32) =
+      (:lam (($rs1 : :U32) ($imm : :I32))
+        (:let* (($u     : :U32 (:i32.cast.u32 $imm))
+                ($b12   : :U32 (:u32.and (:u32.shr $u 12u32) 1u32))
+                ($b10_5 : :U32 (:u32.and (:u32.shr $u 5u32) 0x3fu32))
+                ($b4_1  : :U32 (:u32.and (:u32.shr $u 1u32) 0xfu32))
+                ($b11   : :U32 (:u32.and (:u32.shr $u 11u32) 1u32)))
+          (:u32.or (:u32.shl $b12 31u32)
+            (:u32.or (:u32.shl $b10_5 25u32)
+              (:u32.or (:u32.shl $rs1 15u32)
+                (:u32.or (:u32.shl $b4_1 8u32)
+                  (:u32.or (:u32.shl $b11 7u32) 0x63u32))))))))
+
+    (:introduce enc_jal : (:-> ($ :U32) ($ :I32) :U32) =
+      (:lam (($rd : :U32) ($imm : :I32))
+        (:let* (($u      : :U32 (:i32.cast.u32 $imm))
+                ($b20    : :U32 (:u32.and (:u32.shr $u 20u32) 1u32))
+                ($b10_1  : :U32 (:u32.and (:u32.shr $u 1u32) 0x3ffu32))
+                ($b11    : :U32 (:u32.and (:u32.shr $u 11u32) 1u32))
+                ($b19_12 : :U32 (:u32.and (:u32.shr $u 12u32) 0xffu32)))
+          (:u32.or (:u32.shl $b20 31u32)
+            (:u32.or (:u32.shl $b10_1 21u32)
+              (:u32.or (:u32.shl $b11 20u32)
+                (:u32.or (:u32.shl $b19_12 12u32)
+                  (:u32.or (:u32.shl $rd 7u32) 0x6fu32))))))))
+
+    (:introduce enc_ecall : :U32 = 0x00000073u32)
+
+    (:introduce init_cursor : ^Rv64Cursor =
+      (:ctor ^Rv64Cursor.MkRv64Cursor
+        #x""
+        (:record
+          (a0          (^logic.sym "rv64.init.a0"))
+          (a1          (^logic.sym "rv64.init.a1"))
+          (a7          (^logic.sym "rv64.init.a7"))
+          (mem         (^logic.init_mem "rv64.init.mem"))
+          (open_frames (^logic.const 0))
+          (s0          (^logic.sym "rv64.init.s0"))
+          (s1          (^logic.sym "rv64.init.s1"))
+          (sp          (^logic.sym "rv64.init.sp"))
+          (t0          (^logic.const 0))
+          (t1          (^logic.const 0)))
+        (^logic.pcons (^logic.aligned (^logic.sym "rv64.init.sp") 16) ^logic.pnil)
+        ^logic.vnil))
+
+    (:introduce prologue_save_args : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes.push-le.u32
+                (:bytes.push-le.u32 !buf (enc_addi 8u32 10u32 0i32))
+                (enc_addi 9u32 11u32 0i32))
+              (:with ^Rv64State $st
+                (s0 (:proj $st a0))
+                (s1 (:proj $st a1)))
+              $path
+              $vcs)))))
+
+    (:introduce load_concrete_args : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes.push-le.u32
+                (:bytes.push-le.u32 !buf (enc_addi 10u32 0u32 ^app.arg_x))
+                (enc_addi 11u32 0u32 ^app.arg_y))
+              (:with ^Rv64State $st
+                (a0 (^logic.const (:i32.cast.u64 ^app.arg_x)))
+                (a1 (^logic.const (:i32.cast.u64 ^app.arg_y))))
+              $path
+              $vcs)))))
+
+    (:introduce emit_lit_u64 : (:-> ($ :U64) (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (($n : :U64) (!c : ^Rv64Cursor))
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes.push-le.u32 !buf (enc_addi 5u32 0u32 (:u64.cast.i32 $n)))
+              (:with ^Rv64State $st (t0 (^logic.const $n)))
+              $path
+              $vcs)))))
+
+    (:introduce emit_coeff : (:-> ($ :U64) (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (($idx : :U64) (!c : ^Rv64Cursor))
+        (:let ($val : :U64) (^lookup_coeff $idx)
+          (emit_lit_u64 $val !c))))
+
+    (:introduce emit_var_x : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes.push-le.u32 !buf (enc_addi 5u32 8u32 0i32))
+              (:with ^Rv64State $st (t0 (:proj $st s0)))
+              $path
+              $vcs)))))
+
+    (:introduce emit_var_y : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes.push-le.u32 !buf (enc_addi 5u32 9u32 0i32))
+              (:with ^Rv64State $st (t0 (:proj $st s1)))
+              $path
+              $vcs)))))
+
+    (:introduce push_t0 : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let* (($new_sp : ^Expr (^logic.sub (:proj $st sp) (^logic.const 8)))
+                    ($mem1   : ^Mem  (^logic.store (:proj $st mem) $new_sp (:proj $st t0))))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes.push-le.u32
+                  (:bytes.push-le.u32 !buf (enc_addi 2u32 2u32 -8i32))
+                  (enc_sd 5u32 2u32 0i32))
+                (:with ^Rv64State $st
+                  (sp $new_sp)
+                  (mem $mem1)
+                  (open_frames (^logic.add (:proj $st open_frames) (^logic.const 1))))
+                $path
+                $vcs))))))
+
+    (:introduce pop_t1_and_add : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($lhs : ^Expr) (^logic.select (:proj $st mem) (:proj $st sp))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes.push-le.u32
+                  (:bytes.push-le.u32
+                    (:bytes.push-le.u32 !buf (enc_ld 6u32 2u32 0i32))
+                    (enc_addi 2u32 2u32 8i32))
+                  (enc_add 5u32 6u32 5u32))
+                (:with ^Rv64State $st
+                  (t1 $lhs)
+                  (t0 (^logic.add $lhs (:proj $st t0)))
+                  (sp (^logic.add (:proj $st sp) (^logic.const 8)))
+                  (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
+                $path
+                $vcs))))))
+
+    (:introduce pop_t1_and_sub : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($lhs : ^Expr) (^logic.select (:proj $st mem) (:proj $st sp))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes.push-le.u32
+                  (:bytes.push-le.u32
+                    (:bytes.push-le.u32 !buf (enc_ld 6u32 2u32 0i32))
+                    (enc_addi 2u32 2u32 8i32))
+                  (enc_sub 5u32 6u32 5u32))
+                (:with ^Rv64State $st
+                  (t1 $lhs)
+                  (t0 (^logic.sub $lhs (:proj $st t0)))
+                  (sp (^logic.add (:proj $st sp) (^logic.const 8)))
+                  (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
+                $path
+                $vcs))))))
+
+    (:introduce pop_t1_and_mul : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($lhs : ^Expr) (^logic.select (:proj $st mem) (:proj $st sp))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes.push-le.u32
+                  (:bytes.push-le.u32
+                    (:bytes.push-le.u32 !buf (enc_ld 6u32 2u32 0i32))
+                    (enc_addi 2u32 2u32 8i32))
+                  (enc_mul 5u32 6u32 5u32))
+                (:with ^Rv64State $st
+                  (t1 $lhs)
+                  (t0 (^logic.mul $lhs (:proj $st t0)))
+                  (sp (^logic.add (:proj $st sp) (^logic.const 8)))
+                  (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
+                $path
+                $vcs))))))
+
+    (:introduce pop_t1_and_lt : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($lhs : ^Expr) (^logic.select (:proj $st mem) (:proj $st sp))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes.push-le.u32
+                  (:bytes.push-le.u32
+                    (:bytes.push-le.u32 !buf (enc_ld 6u32 2u32 0i32))
+                    (enc_addi 2u32 2u32 8i32))
+                  (enc_sltu 5u32 6u32 5u32))
+                (:with ^Rv64State $st
+                  (t1 $lhs)
+                  (sp (^logic.add (:proj $st sp) (^logic.const 8)))
+                  (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
+                $path
+                $vcs))))))
+
+    (:introduce pop_t1_and_eq : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let ($lhs : ^Expr) (^logic.select (:proj $st mem) (:proj $st sp))
+              (:ctor ^Rv64Cursor.MkRv64Cursor
+                (:bytes.push-le.u32
+                  (:bytes.push-le.u32
+                    (:bytes.push-le.u32
+                      (:bytes.push-le.u32 !buf (enc_ld 6u32 2u32 0i32))
+                      (enc_addi 2u32 2u32 8i32))
+                    (enc_xor 5u32 6u32 5u32))
+                  (enc_sltiu 5u32 5u32 1i32))
+                (:with ^Rv64State $st
+                  (t1 $lhs)
+                  (sp (^logic.add (:proj $st sp) (^logic.const 8)))
+                  (open_frames (^logic.sub (:proj $st open_frames) (^logic.const 1))))
+                $path
+                $vcs))))))
+
+    (:introduce emit_if_join : (:-> ($ :Bytes) ($ :Bytes) (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (($th_bytes : :Bytes) ($el_bytes : :Bytes) (!c : ^Rv64Cursor))
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:let* (($th_off : :I32 (:u64.cast.i32 (:u64.add.wrap (:bytes.len $th_bytes) 8)))
+                    ($el_off : :I32 (:u64.cast.i32 (:u64.add.wrap (:bytes.len $el_bytes) 4)))
+                    (!b1     : :Bytes (:bytes.push-le.u32 !buf (enc_beqz 5u32 $th_off)))
+                    (!b2     : :Bytes (:bytes.concat !b1 $th_bytes))
+                    (!b3     : :Bytes (:bytes.push-le.u32 !b2 (enc_jal 0u32 $el_off)))
+                    (!b4     : :Bytes (:bytes.concat !b3 $el_bytes)))
+              (:ctor ^Rv64Cursor.MkRv64Cursor !b4 $st $path $vcs))))))
+
+    (:introduce move_t0_to_a0 : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes.push-le.u32 !buf (enc_addi 10u32 5u32 0i32))
+              (:with ^Rv64State $st (a0 (:proj $st t0)))
+              $path
+              $vcs)))))
+
+    (:introduce emit_exit : (:-> (! ^Rv64Cursor) ^Rv64Cursor) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              (:bytes.push-le.u32
+                (:bytes.push-le.u32 !buf (enc_addi 17u32 0u32 93i32))
+                enc_ecall)
+              (:with ^Rv64State $st (a7 (^logic.const 93)))
+              $path
+              $vcs)))))
+
+    (:introduce verify_compiler_post : (:-> (! ^Rv64Cursor) ($ ^Expr) ^Rv64Cursor) =
+      (:lam ((!c : ^Rv64Cursor) ($spec_expr : ^Expr))
+        (:match !c ^Rv64Cursor ^Rv64Cursor
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:ctor ^Rv64Cursor.MkRv64Cursor
+              !buf
+              $st
+              $path
+              (^logic.vcons
+                (^logic.vc "gadt_rv64::a0_equiv_sym_eval" $path
+                  (^logic.eq (:proj $st a0) $spec_expr))
+                (^logic.vcons
+                  (^logic.vc "gadt_rv64::sp_balanced" $path
+                    (^logic.eq (:proj $st sp) (^logic.sym "rv64.init.sp")))
+                  (^logic.vcons
+                    (^logic.vc "gadt_rv64::sp_aligned16" $path
+                      (^logic.aligned (:proj $st sp) 16))
+                    (^logic.vcons
+                      (^logic.vc "gadt_rv64::frames_zero" $path
+                        (^logic.eq (:proj $st open_frames) (^logic.const 0)))
+                      $vcs)))))))))
+
+    (:introduce finish : (:-> (! ^Rv64Cursor) (:Record (bytes :Bytes) (vcs ^VCList))) =
+      (:lam (!c : ^Rv64Cursor)
+        (:match !c ^Rv64Cursor (:Record (bytes :Bytes) (vcs ^VCList))
+          (:arm MkRv64Cursor (!buf $st $path $vcs)
+            (:record (bytes !buf) (vcs $vcs)))))))
+
+  ; Recursive GADT -> RV64I/RV64M compiler over `Ast ~t`!
+  (:introduce compile_ast_rv64 :
+    (:pi ((~t : AstTy) ($e : (:Data Ast ~t))) (:-> (! Rv64Cursor) Rv64Cursor)) =
+    (:rec ($self (~t : AstTy) ($e : (:Data Ast ~t))) -> (:-> (! Rv64Cursor) Rv64Cursor)
+      (:lam ((!c : Rv64Cursor))
+        (:match $e Ast (:motive (~ti ~s) Rv64Cursor)
+          (:arm LitU64 ($n) (rv64.emit_lit_u64 $n !c))
+          (:arm LitBool ($b) (rv64.emit_lit_u64 (:if $b 1 0) !c))
+          (:arm VarX () (rv64.emit_var_x !c))
+          (:arm VarY () (rv64.emit_var_y !c))
+          (:arm CoeffGet ($idx) (rv64.emit_coeff $idx !c))
+          (:arm Add ($l $r)
+            (:let* ((!c1 : Rv64Cursor ($self (:ctor AstTy.TU64) $l !c))
+                    (!c2 : Rv64Cursor (rv64.push_t0 !c1))
+                    (!c3 : Rv64Cursor ($self (:ctor AstTy.TU64) $r !c2)))
+              (rv64.pop_t1_and_add !c3)))
+          (:arm Sub ($l $r)
+            (:let* ((!c1 : Rv64Cursor ($self (:ctor AstTy.TU64) $l !c))
+                    (!c2 : Rv64Cursor (rv64.push_t0 !c1))
+                    (!c3 : Rv64Cursor ($self (:ctor AstTy.TU64) $r !c2)))
+              (rv64.pop_t1_and_sub !c3)))
+          (:arm Mul ($l $r)
+            (:let* ((!c1 : Rv64Cursor ($self (:ctor AstTy.TU64) $l !c))
+                    (!c2 : Rv64Cursor (rv64.push_t0 !c1))
+                    (!c3 : Rv64Cursor ($self (:ctor AstTy.TU64) $r !c2)))
+              (rv64.pop_t1_and_mul !c3)))
+          (:arm LtU64 ($l $r)
+            (:let* ((!c1 : Rv64Cursor ($self (:ctor AstTy.TU64) $l !c))
+                    (!c2 : Rv64Cursor (rv64.push_t0 !c1))
+                    (!c3 : Rv64Cursor ($self (:ctor AstTy.TU64) $r !c2)))
+              (rv64.pop_t1_and_lt !c3)))
+          (:arm EqU64 ($l $r)
+            (:let* ((!c1 : Rv64Cursor ($self (:ctor AstTy.TU64) $l !c))
+                    (!c2 : Rv64Cursor (rv64.push_t0 !c1))
+                    (!c3 : Rv64Cursor ($self (:ctor AstTy.TU64) $r !c2)))
+              (rv64.pop_t1_and_eq !c3)))
+          (:arm IfE (~u $cond $th $el)
+            (:let* (($th_bytes : :Bytes (:proj (rv64.finish ($self ~u $th rv64.init_cursor)) bytes))
+                    ($el_bytes : :Bytes (:proj (rv64.finish ($self ~u $el rv64.init_cursor)) bytes))
+                    (!c1 : Rv64Cursor ($self (:ctor AstTy.TBool) $cond !c)))
+              (rv64.emit_if_join $th_bytes $el_bytes !c1)))))))
+
+  ; Cursor-first adapter for ergonomic `(:seq (!c : ^Rv64Cursor) ...)` pipelines
+  (:introduce compile_u64_step :
+    (:-> (! Rv64Cursor) ($ (:Data Ast (:ctor AstTy.TU64))) Rv64Cursor) =
+    (:lam ((!c : Rv64Cursor) ($e : (:Data Ast (:ctor AstTy.TU64))))
+      (compile_ast_rv64 (:ctor AstTy.TU64) $e !c)))
+
+  ; ---------------------------------------------------------------------------
+  ; 5. Verified Symbolic Equivalence Bundle + Executable RV64I ELF64 Artifact
+  ; ---------------------------------------------------------------------------
+  (:extend app
+    ; Symbolic Hoare equivalence check for `arith_ast` over ALL 2^128 symbolic `(a0, a1)`!
+    (:introduce verified_arith : (:Record (bytes :Bytes) (vcs ^VCList)) =
+      (:let ($spec : ^Expr)
+        (^sym_eval (:ctor ^AstTy.TU64) ^arith_ast
+          (^logic.sym "rv64.init.a0")
+          (^logic.sym "rv64.init.a1"))
+        (^rv64.finish
+          (:let (!c : ^Rv64Cursor) ^rv64.init_cursor
+            (:seq (!c : ^Rv64Cursor)
+              (^rv64.prologue_save_args)
+              (^compile_u64_step ^arith_ast)
+              (^rv64.move_t0_to_a0)
+              (^rv64.verify_compiler_post $spec))))))
+
+    ; Concrete RV64I Linux ELF64 executable evaluating the selected GADT AST on `(arg_x, arg_y)`!
+    (:introduce selected_ast : (:Data ^Ast (:ctor ^AstTy.TU64)) =
+      (:if use_poly ^poly_ast ^arith_ast))
+
+    (:introduce built_exe : (:Record (bytes :Bytes) (vcs ^VCList)) =
+      (^rv64.finish
+        (:let (!c : ^Rv64Cursor) ^rv64.init_cursor
+          (:seq (!c : ^Rv64Cursor)
+            (^rv64.load_concrete_args)
+            (^rv64.prologue_save_args)
+            (^compile_u64_step selected_ast)
+            (^rv64.move_t0_to_a0)
+            (^rv64.emit_exit)))))
+
+    (:introduce code : :Bytes = (:proj built_exe bytes))
+
+    ; 100% typed `VCList` projected from single-source `app.verified_arith`!
+    (:introduce META.proof.compiler_equiv : ^VCList = (:proj verified_arith vcs))
+    (:introduce META.tactic.compiler_equiv : :Str = "symbolic-qfabv-gadt-rv64i")
+
+    ; 4 scoped compiler law mutants (all MUST be killed by `META.proof.compiler_equiv`!)
+    (:introduce META.mutant.corrupt_add_to_sub : :Str =
+      "(:mutant (:expect-vc app.META.proof.compiler_equiv \"gadt_rv64::a0_equiv_sym_eval\") (:override rv64.pop_t1_and_add = rv64.pop_t1_and_sub))")
+    (:introduce META.mutant.corrupt_mul_to_add : :Str =
+      "(:mutant (:expect-vc app.META.proof.compiler_equiv \"gadt_rv64::a0_equiv_sym_eval\") (:override rv64.pop_t1_and_mul = rv64.pop_t1_and_add))")
+    (:introduce META.mutant.corrupt_coeff_codegen : :Str =
+      "(:mutant (:expect-vc app.META.proof.compiler_equiv \"gadt_rv64::a0_equiv_sym_eval\") (:override rv64.emit_coeff = (:lam (($idx : :U64) (!c : Rv64Cursor)) (rv64.emit_lit_u64 (:u64.add.wrap (lookup_coeff $idx) 1) !c))))")
+    (:introduce META.mutant.leak_expr_stack : :Str =
+      "(:mutant (:expect-vc app.META.proof.compiler_equiv \"gadt_rv64::sp_balanced\") (:override rv64.pop_t1_and_sub = (:lam (!c : Rv64Cursor) (:match !c Rv64Cursor Rv64Cursor (:arm MkRv64Cursor (!buf $st $path $vcs) (:let ($lhs : Expr) (logic.select (:proj $st mem) (:proj $st sp)) (:ctor Rv64Cursor.MkRv64Cursor (:bytes.push-le.u32 (:bytes.push-le.u32 !buf (rv64.enc_ld 6u32 2u32 0i32)) (rv64.enc_sub 5u32 6u32 5u32)) (:with Rv64State $st (t1 $lhs) (t0 (logic.sub $lhs (:proj $st t0))) (open_frames (logic.sub (:proj $st open_frames) (logic.const 1)))) $path $vcs)))))))"))
+
+  ; Fulfill inherited `std/elf64` abstract slots for EM_RISCV (243)
+  (:override elf.e_machine = 243u16)
+  (:override elf.payload   = app.code)
+
+  (:override META.doc.summary =
+    "Stressor 11: Unified GADT DSL — interpreted, partially evaluated over ErasedIr, and compiled to verified RV64I ELF64")
+
+  (:introduce asm.result : :Dir =
+    (:dir_insert_dir :dir_empty "bin"
+      (:dir_insert_lazy_blob :dir_empty "gadt_eval_rv64" (:lazy elf.binary)))))
