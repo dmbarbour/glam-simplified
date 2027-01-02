@@ -481,7 +481,9 @@ impl FieldTrie {
         match self {
             FieldTrie::Leaf(FieldAccess::Untouched) => true,
             FieldTrie::Leaf(_) => false,
-            FieldTrie::Node { fields, .. } => fields.iter().all(FieldTrie::is_all_untouched),
+            FieldTrie::Node { fields, .. } => {
+                !fields.is_empty() && fields.iter().all(FieldTrie::is_all_untouched)
+            }
         }
     }
 
@@ -491,12 +493,13 @@ impl FieldTrie {
             FieldTrie::Leaf(FieldAccess::ArrayIndexed { writes, .. }) => writes.is_empty(),
             FieldTrie::Leaf(_) => false,
             FieldTrie::Node { fields, .. } => {
-                fields.iter().all(FieldTrie::is_all_readonly_or_untouched)
+                !fields.is_empty() && fields.iter().all(FieldTrie::is_all_readonly_or_untouched)
             }
         }
     }
 
     /// Collapse uniform `Untouched` / `ExclusiveWrite` subtrees while keeping structured `Node`s.
+    /// Empty `Node`s (0-field constructors) NEVER classify as `Untouched` (`R2H-HB-01`).
     pub fn normalize(self) -> Self {
         match self {
             FieldTrie::Leaf(a) => FieldTrie::Leaf(a),
@@ -506,6 +509,9 @@ impl FieldTrie {
                 fields,
             } => {
                 let norm: Vec<FieldTrie> = fields.into_iter().map(FieldTrie::normalize).collect();
+                if norm.is_empty() {
+                    return FieldTrie::Leaf(FieldAccess::ExclusiveWrite);
+                }
                 if norm
                     .iter()
                     .all(|f| matches!(f, FieldTrie::Leaf(FieldAccess::Untouched)))
@@ -692,6 +698,8 @@ pub struct ParamStateEffect {
 /// Bottom-up interprocedural summary for one callable (`Slot` or `Layer`) in `ErasedIr`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnSummary {
+    /// Exact parameter ownership slice from the callee's `IrNode::Lam`/`Rec` (`R2H-HB-02`).
+    pub param_owns: Vec<IrOwn>,
     pub runtime_arity: usize,
     pub cost: IrCost,
     pub has_barrier: bool,
@@ -1373,7 +1381,40 @@ enum AbsVal {
     Unknown,
 }
 
+/// Maximum `AbsVal` nesting depth before collapsing to `Unknown` (`R2H-HC-01`).
+const MAX_ABSVAL_DEPTH: usize = 12;
+/// Maximum cumulative abstract-evaluation work units per `eval_abs` pass (`R2H-HC-01`).
+const MAX_EVAL_ABS_WORK: usize = 16_384;
+
 impl AbsVal {
+    fn has_tracked_info(&self) -> bool {
+        match self {
+            AbsVal::Origin(_)
+            | AbsVal::Confluent { .. }
+            | AbsVal::ArrayMod { .. }
+            | AbsVal::Idx(_) => true,
+            AbsVal::Ctor { fields, .. } => fields.iter().any(AbsVal::has_tracked_info),
+            AbsVal::Pair(a, b) => a.has_tracked_info() || b.has_tracked_info(),
+            AbsVal::Unknown => false,
+        }
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            AbsVal::Ctor { fields, .. } => 1 + fields.iter().map(AbsVal::depth).max().unwrap_or(0),
+            AbsVal::Pair(a, b) => 1 + a.depth().max(b.depth()),
+            _ => 0,
+        }
+    }
+
+    fn node_count(&self) -> usize {
+        match self {
+            AbsVal::Ctor { fields, .. } => 1 + fields.iter().map(AbsVal::node_count).sum::<usize>(),
+            AbsVal::Pair(a, b) => 1 + a.node_count() + b.node_count(),
+            _ => 1,
+        }
+    }
+
     fn contains_path_overlap(&self, target: &[usize]) -> bool {
         match self {
             AbsVal::Origin(p)
@@ -1388,7 +1429,16 @@ impl AbsVal {
     }
 
     fn join(&self, other: &Self, acc: &mut EffectAcc) -> Self {
+        if !acc.charge_work(1) {
+            acc.mark_read(self);
+            acc.mark_read(other);
+            return AbsVal::Unknown;
+        }
         if self == other {
+            if !acc.charge_work(self.node_count()) {
+                acc.mark_read(self);
+                return AbsVal::Unknown;
+            }
             return self.clone();
         }
         match (self, other) {
@@ -1494,6 +1544,8 @@ struct EffectAcc {
     array_reads: HashMap<FieldPath, IndexSet>,
     cost: IrCost,
     has_barrier: bool,
+    work: usize,
+    budget_hit: bool,
 }
 
 impl EffectAcc {
@@ -1504,7 +1556,38 @@ impl EffectAcc {
             array_reads: HashMap::new(),
             cost: IrCost::ZERO,
             has_barrier: false,
+            work: 0,
+            budget_hit: false,
         }
+    }
+
+    fn with_work_from(parent: &EffectAcc) -> Self {
+        Self {
+            reads: HashSet::new(),
+            writes_excl: HashSet::new(),
+            array_reads: HashMap::new(),
+            cost: IrCost::ZERO,
+            has_barrier: false,
+            work: parent.work,
+            budget_hit: parent.budget_hit,
+        }
+    }
+
+    /// Charge abstract-evaluation work; when `MAX_EVAL_ABS_WORK` is exceeded, fail CLOSED by
+    /// marking the entire state root (`[]`) exclusively written and setting `has_barrier = true`
+    /// (`R2H-HC-01`).
+    fn charge_work(&mut self, units: usize) -> bool {
+        if self.budget_hit {
+            return false;
+        }
+        self.work = self.work.saturating_add(units);
+        if self.work > MAX_EVAL_ABS_WORK {
+            self.budget_hit = true;
+            self.has_barrier = true;
+            self.writes_excl.insert(Vec::new());
+            return false;
+        }
+        true
     }
 
     fn merge_from(&mut self, other: &EffectAcc) {
@@ -1518,6 +1601,12 @@ impl EffectAcc {
         }
         self.cost = self.cost.join(other.cost);
         self.has_barrier |= other.has_barrier;
+        self.work = self.work.max(other.work);
+        if other.budget_hit {
+            self.budget_hit = true;
+            self.has_barrier = true;
+            self.writes_excl.insert(Vec::new());
+        }
     }
 
     fn mark_read(&mut self, v: &AbsVal) {
@@ -1834,8 +1923,12 @@ impl<'a> AnalyzerCtx<'a> {
         acc: &mut EffectAcc,
         depth: usize,
     ) -> AbsVal {
+        if !acc.charge_work(1) {
+            return AbsVal::Unknown;
+        }
         if depth >= 64 {
             acc.has_barrier = true;
+            acc.writes_excl.insert(Vec::new());
             return AbsVal::Unknown;
         }
         acc.cost = acc.cost.seq_add(IrCost::Tiny(1));
@@ -1844,9 +1937,26 @@ impl<'a> AnalyzerCtx<'a> {
             | IrNode::Unit
             | IrNode::Bool(_)
             | IrNode::StaticRef(_)
-            | IrNode::Slot(_)
-            | IrNode::Layer { .. }
             | IrNode::Builtin(_) => AbsVal::Unknown,
+            // `R2H-HB-04`: propagate 0-arity slot/layer barriers & cost, and fail closed on
+            // un-summarized (`:abstract`/external) slots!
+            IrNode::Slot(_) | IrNode::Layer { .. } => {
+                match self
+                    .lookup_call_key(id)
+                    .and_then(|k| self.summaries.get(&k))
+                {
+                    Some(sum) => {
+                        if sum.param_owns.is_empty() {
+                            acc.cost = acc.cost.seq_add(sum.cost);
+                            acc.has_barrier |= sum.has_barrier;
+                        }
+                    }
+                    None => {
+                        acc.has_barrier = true;
+                    }
+                }
+                AbsVal::Unknown
+            }
             // `R1V-S2-05`: scan closure bodies conservatively so captured state reads/writes
             // and barriers inside unapplied/escaping `Lam`/`Rec` are NEVER dropped!
             IrNode::Lam { params, body } => {
@@ -1859,7 +1969,7 @@ impl<'a> AnalyzerCtx<'a> {
                 for _ in 0..live {
                     env.push(AbsVal::Unknown);
                 }
-                let mut sub = EffectAcc::new();
+                let mut sub = EffectAcc::with_work_from(acc);
                 let ret = self.eval_abs(body, env, &mut sub, depth + 1);
                 sub.mark_read(&ret);
                 for _ in 0..live {
@@ -1874,6 +1984,12 @@ impl<'a> AnalyzerCtx<'a> {
                         .or_insert(r);
                 }
                 acc.has_barrier |= sub.has_barrier;
+                acc.work = sub.work;
+                if sub.budget_hit {
+                    acc.budget_hit = true;
+                    acc.has_barrier = true;
+                    acc.writes_excl.insert(Vec::new());
+                }
                 AbsVal::Unknown
             }
             IrNode::Rec { params, body } => {
@@ -1887,7 +2003,7 @@ impl<'a> AnalyzerCtx<'a> {
                 for _ in 0..live {
                     env.push(AbsVal::Unknown);
                 }
-                let mut sub = EffectAcc::new();
+                let mut sub = EffectAcc::with_work_from(acc);
                 let ret = self.eval_abs(body, env, &mut sub, depth + 1);
                 sub.mark_read(&ret);
                 for _ in 0..(live + 1) {
@@ -1902,6 +2018,12 @@ impl<'a> AnalyzerCtx<'a> {
                         .or_insert(r);
                 }
                 acc.has_barrier |= sub.has_barrier;
+                acc.work = sub.work;
+                if sub.budget_hit {
+                    acc.budget_hit = true;
+                    acc.has_barrier = true;
+                    acc.writes_excl.insert(Vec::new());
+                }
                 AbsVal::Unknown
             }
             IrNode::Unreachable => {
@@ -1913,6 +2035,11 @@ impl<'a> AnalyzerCtx<'a> {
             IrNode::Var(db) => {
                 let idx = db as usize;
                 if let Some(pos) = env.len().checked_sub(idx + 1) {
+                    let cost = env[pos].node_count();
+                    if !acc.charge_work(cost) {
+                        acc.mark_excl(&env[pos]);
+                        return AbsVal::Unknown;
+                    }
                     env[pos].clone()
                 } else {
                     AbsVal::Unknown
@@ -1935,8 +2062,27 @@ impl<'a> AnalyzerCtx<'a> {
             } => {
                 let ids = self.arena.id_slice(fields);
                 let mut vals = Vec::with_capacity(ids.len());
+                let mut any_tracked = false;
+                let mut max_child_depth = 0usize;
                 for &fid in ids {
-                    vals.push(self.eval_abs(fid, env, acc, depth + 1));
+                    let fv = self.eval_abs(fid, env, acc, depth + 1);
+                    if fv.has_tracked_info() {
+                        any_tracked = true;
+                        max_child_depth = max_child_depth.max(fv.depth());
+                    }
+                    vals.push(fv);
+                }
+                // `R2H-HC-01` & `R2H-HB-01`: collapse 0-field or purely untracked constructors
+                // immediately to `Unknown`, and cap depth at `MAX_ABSVAL_DEPTH`!
+                if vals.is_empty() || !any_tracked {
+                    return AbsVal::Unknown;
+                }
+                if max_child_depth + 1 > MAX_ABSVAL_DEPTH || !acc.charge_work(vals.len()) {
+                    for v in &vals {
+                        acc.mark_read(v);
+                        acc.mark_excl(v);
+                    }
+                    return AbsVal::Unknown;
                 }
                 AbsVal::Ctor {
                     data,
@@ -1947,6 +2093,16 @@ impl<'a> AnalyzerCtx<'a> {
             IrNode::Pair { fst, snd } => {
                 let a = self.eval_abs(fst, env, acc, depth + 1);
                 let b = self.eval_abs(snd, env, acc, depth + 1);
+                if !a.has_tracked_info() && !b.has_tracked_info() {
+                    return AbsVal::Unknown;
+                }
+                if a.depth().max(b.depth()) + 1 > MAX_ABSVAL_DEPTH || !acc.charge_work(2) {
+                    acc.mark_read(&a);
+                    acc.mark_excl(&a);
+                    acc.mark_read(&b);
+                    acc.mark_excl(&b);
+                    return AbsVal::Unknown;
+                }
                 AbsVal::Pair(Box::new(a), Box::new(b))
             }
             IrNode::Let { val, body, .. } => {
@@ -2041,7 +2197,7 @@ impl<'a> AnalyzerCtx<'a> {
                 // General multi-arm match: scrutinee tag is read; join all arms!
                 acc.mark_read(&sv);
                 let mut joined_ret: Option<AbsVal> = None;
-                let mut branch_acc = EffectAcc::new();
+                let mut branch_acc = EffectAcc::with_work_from(acc);
                 for arm in arm_slice {
                     let live = self
                         .arena
@@ -2050,6 +2206,8 @@ impl<'a> AnalyzerCtx<'a> {
                         .filter(|&&o| o != IrOwn::Erased)
                         .count();
                     let mut a_acc = acc.clone();
+                    a_acc.work = branch_acc.work;
+                    a_acc.budget_hit = branch_acc.budget_hit;
                     for _ in 0..live {
                         env.push(AbsVal::Unknown);
                     }
@@ -2076,6 +2234,8 @@ impl<'a> AnalyzerCtx<'a> {
                 let mut t_acc = acc.clone();
                 let tv = self.eval_abs(then_br, env, &mut t_acc, depth + 1);
                 let mut e_acc = acc.clone();
+                e_acc.work = t_acc.work;
+                e_acc.budget_hit = t_acc.budget_hit;
                 let ev = self.eval_abs(else_br, env, &mut e_acc, depth + 1);
                 acc.merge_from(&t_acc);
                 acc.merge_from(&e_acc);
@@ -2090,7 +2250,13 @@ impl<'a> AnalyzerCtx<'a> {
             } => {
                 let tv = self.eval_abs(target, env, acc, depth + 1);
                 if !obs_erased {
-                    env.push(tv.clone());
+                    let obs_tv = if acc.charge_work(tv.node_count()) {
+                        tv.clone()
+                    } else {
+                        acc.mark_excl(&tv);
+                        AbsVal::Unknown
+                    };
+                    env.push(obs_tv);
                     let ov = self.eval_abs(obs, env, acc, depth + 1);
                     env.pop();
                     // Observing a field via `&` and returning it from `obs` is a ReadOnly observation!
@@ -2110,7 +2276,7 @@ impl<'a> AnalyzerCtx<'a> {
             IrNode::Lazy { body } => {
                 // Lazy thunk captures free vars read-only; conservatively propagate reads,
                 // writes, array_reads, return value, and barriers!
-                let mut sub = EffectAcc::new();
+                let mut sub = EffectAcc::with_work_from(acc);
                 let ret = self.eval_abs(body, env, &mut sub, depth + 1);
                 sub.mark_read(&ret);
                 acc.reads.extend(sub.reads);
@@ -2122,6 +2288,12 @@ impl<'a> AnalyzerCtx<'a> {
                         .or_insert(r);
                 }
                 acc.has_barrier |= sub.has_barrier;
+                acc.work = sub.work;
+                if sub.budget_hit {
+                    acc.budget_hit = true;
+                    acc.has_barrier = true;
+                    acc.writes_excl.insert(Vec::new());
+                }
                 AbsVal::Unknown
             }
             IrNode::Force(inner) => {
@@ -2135,16 +2307,35 @@ impl<'a> AnalyzerCtx<'a> {
                 let mut p_acc = acc.clone();
                 let pv = self.eval_abs(primary, env, &mut p_acc, depth + 1);
                 let mut f_acc = acc.clone();
+                f_acc.work = p_acc.work;
+                f_acc.budget_hit = p_acc.budget_hit;
                 let fv = self.eval_abs(fallback, env, &mut f_acc, depth + 1);
                 acc.merge_from(&p_acc);
                 acc.merge_from(&f_acc);
                 pv.join(&fv, acc)
             }
             IrNode::ParState { plan } => {
+                // `R2H-HB-06`/`HA-05`: conservatively mark barrier + scan branches & continuation!
                 let p = self.arena.par_plan(plan);
                 acc.cost = IrCost::Par;
+                acc.has_barrier = true;
                 let sv = self.eval_abs(p.state_in, env, acc, depth + 1);
                 acc.mark_excl(&sv);
+                for br in &p.branches {
+                    env.push(AbsVal::Unknown);
+                    let bv = self.eval_abs(br.expr, env, acc, depth + 1);
+                    acc.mark_read(&bv);
+                    env.pop();
+                }
+                let pushed = 1 + p.side_owns.len();
+                for _ in 0..pushed {
+                    env.push(AbsVal::Unknown);
+                }
+                let cv = self.eval_abs(p.cont, env, acc, depth + 1);
+                acc.mark_read(&cv);
+                for _ in 0..pushed {
+                    env.pop();
+                }
                 AbsVal::Unknown
             }
             IrNode::App { fun, args, .. } => self.eval_abs_app(fun, args, env, acc, depth),
@@ -2196,22 +2387,23 @@ impl<'a> AnalyzerCtx<'a> {
         }
 
         // 4. Kernel-proven `ConfluentAccum` binary combinator (`op(s, delta)` OR `op(delta, s)`!).
+        // `R2H-HB-02`: align strictly against `sum.param_owns` (NEVER filter `*aid != IrId::ERASED`).
         if let IrNode::Slot(sid) = self.arena.node(fun)
             && let Some(&op_id) = self.confluent_by_slot.get(&sid)
+            && let Some(key) = self.lookup_call_key(fun)
+            && let Some(sum) = self.summaries.get(&key)
+            && arg_ids.len() == sum.param_owns.len()
         {
-            let rt_args: Vec<&AbsVal> = arg_ids
+            let rt_args: Vec<&AbsVal> = sum
+                .param_owns
                 .iter()
                 .zip(arg_vals.iter())
-                .filter(|&(aid, _)| *aid != IrId::ERASED)
+                .filter(|&(&o, _)| o != IrOwn::Erased)
                 .map(|(_, v)| v)
                 .collect();
             if rt_args.len() == 2 {
-                if let Some(key) = self.lookup_call_key(fun)
-                    && let Some(sum) = self.summaries.get(&key)
-                {
-                    acc.cost = acc.cost.seq_add(sum.cost);
-                    acc.has_barrier |= sum.has_barrier;
-                }
+                acc.cost = acc.cost.seq_add(sum.cost);
+                acc.has_barrier |= sum.has_barrier;
                 let a = rt_args[0];
                 let b = rt_args[1];
                 let check_side = |state_arg: &AbsVal, delta_arg: &AbsVal| -> Option<FieldPath> {
@@ -2242,19 +2434,22 @@ impl<'a> AnalyzerCtx<'a> {
         }
 
         // 5. Summarized `Slot` or `Layer` call (interprocedural bottom-up propagation!).
+        // `R2H-HB-02`: require exact `arg_ids.len() == sum.param_owns.len()` and select runtime
+        // args by `sum.param_owns[i] != IrOwn::Erased` so non-Zero erased `Prop`/`Type` args
+        // never shift subsequent parameters out of alignment!
         if let Some(key) = self.lookup_call_key(fun)
             && let Some(sum) = self.summaries.get(&key)
         {
             acc.cost = acc.cost.seq_add(sum.cost);
             acc.has_barrier |= sum.has_barrier;
-            // Collect non-erased runtime arguments matching `sum.runtime_arity`.
-            let rt_args: Vec<&AbsVal> = arg_ids
-                .iter()
-                .zip(arg_vals.iter())
-                .filter(|&(aid, _)| *aid != IrId::ERASED)
-                .map(|(_, v)| v)
-                .collect();
-            if rt_args.len() == sum.runtime_arity {
+            if arg_ids.len() == sum.param_owns.len() {
+                let rt_args: Vec<&AbsVal> = sum
+                    .param_owns
+                    .iter()
+                    .zip(arg_vals.iter())
+                    .filter(|&(&o, _)| o != IrOwn::Erased)
+                    .map(|(_, v)| v)
+                    .collect();
                 // Build parameter-to-caller-SymBound remap for §2.6 symbolic array bounds!
                 let remap_param = |p_idx: u32| -> Option<SymBound> {
                     rt_args.get(p_idx as usize).and_then(|v| match v {
@@ -2284,7 +2479,7 @@ impl<'a> AnalyzerCtx<'a> {
                         let new_state = apply_trie_to_absval(&remapped_trie, state_arg, acc);
                         return match eff.ret_shape {
                             StateRetShape::Direct => new_state,
-                            StateRetShape::PairFst => {
+                            StateRetShape::PairFst | StateRetShape::PairFstErased => {
                                 AbsVal::Pair(Box::new(new_state), Box::new(AbsVal::Unknown))
                             }
                         };
@@ -2300,12 +2495,27 @@ impl<'a> AnalyzerCtx<'a> {
             }
         }
 
-        // Conservative fallback (unknown / dynamic callable): mark all args read/exclusive!
+        // Conservative fallback (unknown / dynamic / partial / over-applied callable):
+        // mark all args exclusive AND set serialization barrier (`R2H-HB-04`)!
         let _ = self.eval_abs(fun, env, acc, depth + 1);
         for v in &arg_vals {
             acc.mark_excl(v);
         }
+        acc.has_barrier = true;
         AbsVal::Unknown
+    }
+
+    /// True iff callback IR node `cb_id` has already had its barriers propagated (inline `Lam`/`Rec`)
+    /// or names a summarized `Slot`/`Layer` known to have `has_barrier == false` (`R2H-HB-04`).
+    fn is_known_barrier_free_callback(&self, cb_id: IrId) -> bool {
+        match self.arena.node(cb_id) {
+            IrNode::Lam { .. } | IrNode::Rec { .. } => true,
+            IrNode::Slot(_) | IrNode::Layer { .. } => self
+                .lookup_call_key(cb_id)
+                .and_then(|k| self.summaries.get(&k))
+                .is_some_and(|sum| !sum.has_barrier),
+            _ => false,
+        }
     }
 
     fn eval_abs_builtin(
@@ -2467,24 +2677,11 @@ impl<'a> AnalyzerCtx<'a> {
                     }
                 }
                 if !handled_inline {
-                    // `R2V-S2-02`: ALWAYS analyze non-inline step closures (`arg_ids[3]`) so
-                    // captured state reads, array accesses, and barriers are never dropped!
+                    // `R2V-S2-02` / `R2H-HB-04`: ALWAYS analyze non-inline step closures (`arg_ids[3]`)
+                    // and propagate barriers unless known barrier-free!
                     let step_v = self.eval_abs(arg_ids[3], env, acc, depth + 1);
                     acc.mark_excl(&step_v);
-                    // Conservatively propagate barrier unless step is a known barrier-free slot/layer.
-                    let known_pure_slot = match self.arena.node(arg_ids[3]) {
-                        IrNode::Slot(s) => self
-                            .top_layer_of_slot
-                            .get(&s)
-                            .and_then(|&l| self.summaries.get(&CallKey { slot: s, layer: l }))
-                            .is_some_and(|sum| !sum.has_barrier),
-                        IrNode::Layer { slot, layer } => self
-                            .summaries
-                            .get(&CallKey { slot, layer })
-                            .is_some_and(|sum| !sum.has_barrier),
-                        _ => false,
-                    };
-                    if !known_pure_slot {
+                    if !self.is_known_barrier_free_callback(arg_ids[3]) {
                         acc.has_barrier = true;
                     }
                 }
@@ -2497,12 +2694,12 @@ impl<'a> AnalyzerCtx<'a> {
                     let v = self.eval_abs(aid, env, acc, depth + 1);
                     acc.mark_excl(&v);
                 }
+                if !self.is_known_barrier_free_callback(arg_ids[3]) {
+                    acc.has_barrier = true;
+                }
                 AbsVal::Unknown
             }
-            BuiltinId::ArrayTabulate
-            | BuiltinId::ArrayMap
-            | BuiltinId::ArrayReduce
-            | BuiltinId::ArrayScan => {
+            BuiltinId::ArrayTabulate => {
                 acc.cost = acc.cost.seq_add(IrCost::Loop(0));
                 for &aid in arg_ids {
                     if aid != IrId::ERASED {
@@ -2510,12 +2707,50 @@ impl<'a> AnalyzerCtx<'a> {
                         acc.mark_read(&v);
                     }
                 }
+                if arg_ids.len() != 3 || !self.is_known_barrier_free_callback(arg_ids[2]) {
+                    acc.has_barrier = true;
+                }
+                AbsVal::Unknown
+            }
+            BuiltinId::ArrayMap | BuiltinId::ArrayReduce | BuiltinId::ArrayScan => {
+                acc.cost = acc.cost.seq_add(IrCost::Loop(0));
+                for &aid in arg_ids {
+                    if aid != IrId::ERASED {
+                        let v = self.eval_abs(aid, env, acc, depth + 1);
+                        acc.mark_read(&v);
+                    }
+                }
+                if arg_ids.len() != 5 || !self.is_known_barrier_free_callback(arg_ids[3]) {
+                    acc.has_barrier = true;
+                }
+                AbsVal::Unknown
+            }
+            BuiltinId::QuotLift => {
+                for &aid in arg_ids {
+                    if aid != IrId::ERASED {
+                        let v = self.eval_abs(aid, env, acc, depth + 1);
+                        acc.mark_read(&v);
+                    }
+                }
+                if arg_ids.len() != 6 || !self.is_known_barrier_free_callback(arg_ids[3]) {
+                    acc.has_barrier = true;
+                }
                 AbsVal::Unknown
             }
             BuiltinId::ParPair | BuiltinId::ParPairLin if arg_ids.len() == 4 => {
                 acc.cost = IrCost::Par;
                 let a = self.eval_abs(arg_ids[2], env, acc, depth + 1);
                 let b = self.eval_abs(arg_ids[3], env, acc, depth + 1);
+                if !a.has_tracked_info() && !b.has_tracked_info() {
+                    return AbsVal::Unknown;
+                }
+                if a.depth().max(b.depth()) + 1 > MAX_ABSVAL_DEPTH || !acc.charge_work(2) {
+                    acc.mark_read(&a);
+                    acc.mark_excl(&a);
+                    acc.mark_read(&b);
+                    acc.mark_excl(&b);
+                    return AbsVal::Unknown;
+                }
                 AbsVal::Pair(Box::new(a), Box::new(b))
             }
             _ => {
@@ -2524,6 +2759,12 @@ impl<'a> AnalyzerCtx<'a> {
                         let v = self.eval_abs(aid, env, acc, depth + 1);
                         acc.mark_read(&v);
                     }
+                }
+                if matches!(
+                    b,
+                    BuiltinId::ForRange | BuiltinId::ForRangeLin | BuiltinId::IterateUntil
+                ) {
+                    acc.has_barrier = true;
                 }
                 AbsVal::Unknown
             }
@@ -2718,7 +2959,7 @@ fn extract_trie_from_state_out(
             data,
             ctor_idx,
             fields,
-        } if path.len() < max_depth => {
+        } if !fields.is_empty() && path.len() < max_depth => {
             let mut children = Vec::with_capacity(fields.len());
             for (fi, f) in fields.iter().enumerate() {
                 path.push(fi);
@@ -2966,6 +3207,7 @@ fn tarjan_sccs_reverse_topo(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
 
 fn widen_summary_top(s: &FnSummary) -> FnSummary {
     FnSummary {
+        param_owns: s.param_owns.clone(),
         runtime_arity: s.runtime_arity,
         cost: s.cost.max(IrCost::Loop(0)),
         has_barrier: true,
@@ -3033,28 +3275,16 @@ fn compute_interprocedural_summaries(
     // Initialize bottom summaries (`Tiny(0)`, no barrier, `Untouched`).
     let mut summaries: HashMap<CallKey, FnSummary> = HashMap::new();
     for &(_, key, root) in &callables {
-        let (arity, is_rec) = match arena.node(root) {
-            IrNode::Lam { params, .. } => (
-                arena
-                    .own_slice(params)
-                    .iter()
-                    .filter(|&&o| o != IrOwn::Erased)
-                    .count(),
-                false,
-            ),
-            IrNode::Rec { params, .. } => (
-                arena
-                    .own_slice(params)
-                    .iter()
-                    .filter(|&&o| o != IrOwn::Erased)
-                    .count(),
-                true,
-            ),
-            _ => (0, false),
+        let (param_owns, is_rec) = match arena.node(root) {
+            IrNode::Lam { params, .. } => (arena.own_slice(params).to_vec(), false),
+            IrNode::Rec { params, .. } => (arena.own_slice(params).to_vec(), true),
+            _ => (Vec::new(), false),
         };
+        let arity = param_owns.iter().filter(|&&o| o != IrOwn::Erased).count();
         summaries.insert(
             key,
             FnSummary {
+                param_owns,
                 runtime_arity: arity,
                 cost: if is_rec {
                     IrCost::Loop(0)
@@ -3151,6 +3381,7 @@ fn compute_interprocedural_summaries(
                 v.push(s.clone());
             } else {
                 v.push(FnSummary {
+                    param_owns: Vec::new(),
                     runtime_arity: 0,
                     cost: IrCost::ZERO,
                     has_barrier: false,
@@ -3167,30 +3398,15 @@ fn compute_interprocedural_summaries(
 
 fn analyze_one_callable(ctx: &AnalyzerCtx<'_>, key: CallKey, root: IrId) -> FnSummary {
     let confluent_op_id = ctx.confluent_by_slot.get(&key.slot).copied();
-    let (body, runtime_arity, is_rec) = match ctx.arena.node(root) {
-        IrNode::Lam { params, body } => (
-            body,
-            ctx.arena
-                .own_slice(params)
-                .iter()
-                .filter(|&&o| o != IrOwn::Erased)
-                .count(),
-            false,
-        ),
-        IrNode::Rec { params, body } => (
-            body,
-            ctx.arena
-                .own_slice(params)
-                .iter()
-                .filter(|&&o| o != IrOwn::Erased)
-                .count(),
-            true,
-        ),
+    let (body, param_owns, is_rec) = match ctx.arena.node(root) {
+        IrNode::Lam { params, body } => (body, ctx.arena.own_slice(params).to_vec(), false),
+        IrNode::Rec { params, body } => (body, ctx.arena.own_slice(params).to_vec(), true),
         _ => {
             let mut env = Vec::new();
             let mut acc = EffectAcc::new();
             let _ = ctx.eval_abs(root, &mut env, &mut acc, 0);
             return FnSummary {
+                param_owns: Vec::new(),
                 runtime_arity: 0,
                 cost: acc.cost,
                 has_barrier: acc.has_barrier,
@@ -3200,6 +3416,7 @@ fn analyze_one_callable(ctx: &AnalyzerCtx<'_>, key: CallKey, root: IrId) -> FnSu
             };
         }
     };
+    let runtime_arity = param_owns.iter().filter(|&&o| o != IrOwn::Erased).count();
 
     // Build baseline env template: for `Rec`, slot 0 is `self_rec` (`Unknown`), followed by params `0..runtime_arity`.
     let base_offset = usize::from(is_rec);
@@ -3257,6 +3474,7 @@ fn analyze_one_callable(ctx: &AnalyzerCtx<'_>, key: CallKey, root: IrId) -> FnSu
     }
 
     FnSummary {
+        param_owns,
         runtime_arity,
         cost: total_cost,
         has_barrier: any_barrier,
@@ -4127,7 +4345,9 @@ enum ChainItem {
         out_state_lvl: u32,
         /// Ownership of the bound state variable.
         state_own: IrOwn,
-        /// Optional `(side_ret_lvl, side_own)` for `LetPair (state, side)`.
+        /// Exact return shape (`Direct`, `PairFst`, or `PairFstErased` for proof-carrying sigmas, `R2H-HB-03`/`HA-01`).
+        ret_shape: StateRetShape,
+        /// Optional `(side_ret_lvl, side_own)` for `LetPair (state, side)` with live `side`.
         side_ret: Option<(u32, IrOwn)>,
         /// Free variable levels (excluding `in_state_lvl`) referenced by `expr`.
         dep_levels: HashSet<u32>,
@@ -4880,6 +5100,7 @@ impl<'a> Rewriter<'a> {
                             in_state_lvl: cur_state_lvl,
                             out_state_lvl: out_lvl,
                             state_own: own,
+                            ret_shape: StateRetShape::Direct,
                             side_ret: None,
                             dep_levels: deps,
                             trie,
@@ -4931,10 +5152,10 @@ impl<'a> Rewriter<'a> {
                     let mut deps = dep_lvls;
                     deps.remove(&cur_state_lvl);
                     let out_state_lvl = cur_depth;
-                    let side_ret = if own2 != IrOwn::Erased {
-                        Some((cur_depth + 1, own2))
+                    let (ret_shape, side_ret) = if own2 != IrOwn::Erased {
+                        (StateRetShape::PairFst, Some((cur_depth + 1, own2)))
                     } else {
-                        None
+                        (StateRetShape::PairFstErased, None)
                     };
                     items.push(ChainItem::StateStep {
                         step_idx: state_step_count,
@@ -4943,6 +5164,7 @@ impl<'a> Rewriter<'a> {
                         in_state_lvl: cur_state_lvl,
                         out_state_lvl,
                         state_own: own1,
+                        ret_shape,
                         side_ret,
                         dep_levels: deps,
                         trie,
@@ -5013,6 +5235,7 @@ impl<'a> Rewriter<'a> {
                 indegree[v] += 1;
             }
         };
+        let mut last_barrier_idx: Option<usize> = None;
         for i in 0..n {
             let deps = match &items[i] {
                 ChainItem::PureLet { dep_levels, .. } | ChainItem::StateStep { dep_levels, .. } => {
@@ -5024,6 +5247,11 @@ impl<'a> Rewriter<'a> {
                     add_edge(j, i);
                 }
             }
+            // `R2H-HB-05`: enforce barrier dominance for BOTH `PureLet` and `StateStep` items
+            // so no `PureLet` after a barrier can ever be hoisted ahead of it!
+            if let Some(b_idx) = last_barrier_idx {
+                add_edge(b_idx, i);
+            }
             if let ChainItem::StateStep {
                 step_idx: si,
                 trie: trie_i,
@@ -5031,6 +5259,14 @@ impl<'a> Rewriter<'a> {
                 ..
             } = &items[i]
             {
+                if *bar_i {
+                    for (j, item_j) in items.iter().enumerate().take(i) {
+                        if matches!(item_j, ChainItem::PureLet { .. }) {
+                            add_edge(j, i);
+                        }
+                    }
+                    last_barrier_idx = Some(i);
+                }
                 for (j, item_j) in items.iter().enumerate().take(i) {
                     let ChainItem::StateStep {
                         step_idx: sj,
@@ -5230,6 +5466,7 @@ impl<'a> Rewriter<'a> {
                         in_state_lvl,
                         out_state_lvl,
                         state_own,
+                        ret_shape,
                         side_ret,
                         ..
                     } = &items[idx]
@@ -5244,20 +5481,31 @@ impl<'a> Rewriter<'a> {
                     new_lvl_owns.push(*state_own);
                     cur_new_state_lvl = new_depth;
                     new_depth += 1;
-                    if let Some((side_lvl, side_own)) = *side_ret {
-                        level_map.insert(side_lvl, new_depth);
-                        new_lvl_owns.push(side_own);
-                        new_depth += 1;
-                        built.push(BuiltWave::SeqLetPair {
-                            own1: *state_own,
-                            own2: side_own,
-                            scrut: remapped,
-                        });
-                    } else {
-                        built.push(BuiltWave::SeqLet {
-                            own: *state_own,
-                            val: remapped,
-                        });
+                    match *ret_shape {
+                        StateRetShape::Direct => {
+                            built.push(BuiltWave::SeqLet {
+                                own: *state_own,
+                                val: remapped,
+                            });
+                        }
+                        StateRetShape::PairFst => {
+                            let (side_lvl, side_own) = side_ret.expect("PairFst has side_ret");
+                            level_map.insert(side_lvl, new_depth);
+                            new_lvl_owns.push(side_own);
+                            new_depth += 1;
+                            built.push(BuiltWave::SeqLetPair {
+                                own1: *state_own,
+                                own2: side_own,
+                                scrut: remapped,
+                            });
+                        }
+                        StateRetShape::PairFstErased => {
+                            built.push(BuiltWave::SeqLetPair {
+                                own1: *state_own,
+                                own2: IrOwn::Erased,
+                                scrut: remapped,
+                            });
+                        }
                     }
                 }
                 ScheduledWave::ParWave(indices) => {
@@ -5337,6 +5585,7 @@ impl<'a> Rewriter<'a> {
                             orig_depth,
                             in_state_lvl,
                             out_state_lvl,
+                            ret_shape: step_ret_shape,
                             side_ret,
                             ..
                         } = &items[idx]
@@ -5368,13 +5617,11 @@ impl<'a> Rewriter<'a> {
                         free_outer.sort_unstable();
                         free_outer.dedup();
 
-                        let ret_shape = if let Some((slvl, sown)) = *side_ret {
+                        if let Some((slvl, sown)) = *side_ret {
                             side_owns.push(sown);
                             new_side_bindings.push((slvl, sown));
-                            StateRetShape::PairFst
-                        } else {
-                            StateRetShape::Direct
-                        };
+                        }
+                        let ret_shape = *step_ret_shape;
                         wave_out_state_lvls.push(*out_state_lvl);
 
                         branches.push(IrParBranch {
@@ -5479,7 +5726,7 @@ impl<'a> Rewriter<'a> {
                 ChainItem::StateStep {
                     expr,
                     state_own,
-                    side_ret: None,
+                    ret_shape: StateRetShape::Direct,
                     ..
                 } => self.arena.push_node(IrNode::Let {
                     own: *state_own,
@@ -5489,11 +5736,23 @@ impl<'a> Rewriter<'a> {
                 ChainItem::StateStep {
                     expr,
                     state_own,
+                    ret_shape: StateRetShape::PairFst,
                     side_ret: Some((_, own2)),
                     ..
                 } => self.arena.push_node(IrNode::LetPair {
                     own1: *state_own,
                     own2: *own2,
+                    scrut: *expr,
+                    body: acc,
+                })?,
+                ChainItem::StateStep {
+                    expr,
+                    state_own,
+                    ret_shape: StateRetShape::PairFstErased | StateRetShape::PairFst,
+                    ..
+                } => self.arena.push_node(IrNode::LetPair {
+                    own1: *state_own,
+                    own2: IrOwn::Erased,
                     scrut: *expr,
                     body: acc,
                 })?,
@@ -6280,5 +6539,227 @@ mod tests {
             );
             assert!(rw.free_lvls_set(v0, 2).is_none());
         }
+    }
+
+    #[test]
+    fn audit_r2h_1_autopar_cluster_soundness_barriers_and_dag_budget() {
+        let env = builtin_runtime_env();
+        let compile = |src: &str, slot: &str| {
+            let tx = crate::parse_tx_sexpr(src).expect("parse R2H-1");
+            let mut store = crate::SpecStore::new();
+            let sh = store.insert(crate::SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = crate::CheckCache::new();
+            let rep = crate::check_object(&mut store, &mut cache, &env, sh).expect("check R2H-1");
+            compile_and_autopar_slot(
+                &rep.resolved,
+                &env,
+                &SlotPath::single(slot),
+                AutoParConfig {
+                    par_cost_threshold: 1,
+                    ..AutoParConfig::default()
+                },
+            )
+            .expect("autopar R2H-1")
+        };
+
+        // 1. `R2H-HB-01`: Empty `FieldTrie::Node` must NEVER collapse to `Untouched`, and a
+        //    0-field substructural `:affine Flag` write must NEVER be dropped or parallelized with a reader!
+        assert_eq!(
+            FieldTrie::Node {
+                data: 0,
+                ctor_idx: 1,
+                fields: vec![],
+            }
+            .normalize(),
+            FieldTrie::Leaf(FieldAccess::ExclusiveWrite)
+        );
+        assert!(
+            !FieldTrie::Node {
+                data: 0,
+                ctor_idx: 1,
+                fields: vec![],
+            }
+            .is_all_untouched()
+        );
+        let prog_flag = compile(
+            r#"(:tx
+              (:data :linear Flag () (Off) (On))
+              (:struct :linear S (a : :U64) (b : :U64) (flag : ^Flag))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce run : (:-> (! S) S) =
+                (:lam ((!s0 : S))
+                  (:let (!s1 : S)
+                    (:match !s0 S S
+                      (:arm Mk ($a $b !f)
+                        (:let ($old : :U64)
+                          (:match !f Flag :U64 (:arm Off () 0) (:arm On () 1))
+                          (:ctor S.Mk (:u64.add.wrap (heavy $a) $old) $b (:ctor Flag.On)))))
+                    (:let (!s2 : S)
+                      (:match !s1 S S
+                        (:arm Mk ($a $b !f)
+                          (:let ($add : :U64)
+                            (:match !f Flag :U64
+                              (:arm Off () 1)
+                              (:arm On () 100))
+                            (:ctor S.Mk $a (:u64.add.wrap (heavy $b) $add) (:ctor Flag.Off)))))
+                      !s2)))))"#,
+            "run",
+        );
+        assert_eq!(
+            prog_flag.stats.inferred_forks, 0,
+            "R2H-HB-01: 0-field affine Flag write-then-read must NEVER parallelize!"
+        );
+
+        // 2. `R2H-HB-02`: Non-`Usage::Zero` `Prop` parameter lowered to `IrId::ERASED` at callsite
+        //    must NEVER misalign subsequent arguments in `eval_abs_app`!
+        let prog_prop_arg = compile(
+            r#"(:tx
+              (:struct :linear S (a : :U64) (b : :U64))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce read_a :
+                (:pi (($p : (:Eq :U64 0 0)) ($a : :U64)) (:-> ($ :U64) :U64)) =
+                (:lam (($p : (:Eq :U64 0 0)) ($a : :U64))
+                  (:let ($tmp : :U64) 1
+                    (:lam (($k : :U64)) (:u64.add.wrap $a $k)))))
+              (:introduce run : (:-> (! S) S) =
+                (:lam ((!s0 : S))
+                  (:let (!s1 : S) (:focus S !s0 a ($a) (heavy $a))
+                    (:let (!s2 : S)
+                      (:match !s1 S S
+                        (:arm Mk ($a $b)
+                          (:let ($v : :U64) (read_a (:refl :U64 0) $a (heavy $b))
+                            (:ctor S.Mk $a $v))))
+                      !s2)))))"#,
+            "run",
+        );
+        assert_eq!(
+            prog_prop_arg.stats.inferred_forks, 0,
+            "R2H-HB-02: over-applied non-Zero Prop param call reading s.a must NEVER parallelize!"
+        );
+
+        // 3. `R2H-HB-04`: 0-arity barrier slot, dynamic closure param, and ArrayMap barrier callback
+        //    must ALL propagate `has_barrier` and serialize!
+        let prog_bar_slot = compile(
+            r#"(:tx
+              (:struct :linear S (a : :U64) (b : :U64))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce bar0 : :U64 =
+                (:let-pair ($ok $v)
+                  (:try-alt
+                    (:pair :true 1 : (:sigma ($b : :Bool) :U64))
+                    (:pair :true 2 : (:sigma ($b : :Bool) :U64)))
+                  $v))
+              (:introduce run : (:-> (! S) S) =
+                (:lam ((!s0 : S))
+                  (:let (!s1 : S) (:focus S !s0 a ($a) (:u64.add.wrap (heavy $a) bar0))
+                    (:let (!s2 : S) (:focus S !s1 b ($b) (heavy $b))
+                      !s2)))))"#,
+            "run",
+        );
+        assert_eq!(
+            prog_bar_slot.stats.inferred_forks, 0,
+            "R2H-HB-04a: 0-arity TryAlt slot must propagate barrier!"
+        );
+
+        let prog_dyn_cb = compile(
+            r#"(:tx
+              (:struct :linear S (a : :U64) (b : :U64))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce run : (:-> (! S) ($ (:-> ($ :U64) :U64)) S) =
+                (:lam ((!s0 : S) ($cb : (:-> ($ :U64) :U64)))
+                  (:let (!s1 : S) (:focus S !s0 a ($a) ($cb (heavy $a)))
+                    (:let (!s2 : S) (:focus S !s1 b ($b) (heavy $b))
+                      !s2)))))"#,
+            "run",
+        );
+        assert_eq!(
+            prog_dyn_cb.stats.inferred_forks, 0,
+            "R2H-HB-04b: dynamic closure callback must propagate barrier!"
+        );
+
+        let prog_arr_cb = compile(
+            r#"(:tx
+              (:struct :linear S (a : (:Array 4 :U64)) (b : :U64))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce bar_fn : (:-> ($ :U64) :U64) =
+                (:lam (($x : :U64)) (:force (:lazy $x))))
+              (:introduce run : (:-> (! S) S) =
+                (:lam ((!s0 : S))
+                  (:let (!s1 : S) (:focus S !s0 a ($a) (:array-map :U64 :U64 4 bar_fn $a))
+                    (:let (!s2 : S) (:focus S !s1 b ($b) (heavy $b))
+                      !s2)))))"#,
+            "run",
+        );
+        assert_eq!(
+            prog_arr_cb.stats.inferred_forks, 0,
+            "R2H-HB-04c: ArrayMap with barrier-bearing named slot must propagate barrier!"
+        );
+
+        // 4. `R2H-HB-05`: `PureLet` appearing syntactically AFTER a barrier `StateStep` must NEVER
+        //    be hoisted ahead of the barrier step!
+        let prog_hoist = compile(
+            r#"(:tx
+              (:struct :linear S (a : :U64) (b : :U64))
+              (:introduce heavy : (:-> ($ :U64) :U64) =
+                (:lam (($n : :U64))
+                  (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+              (:introduce run : (:-> (! S) S) =
+                (:lam ((!s0 : S))
+                  (:let (!s1 : S) (:focus S !s0 a ($a) (:force (:lazy $a)))
+                    (:let ($pure_after : :U64) 777
+                      (:let (!s2 : S) (:focus S !s1 a ($a) (:u64.add.wrap (heavy $a) $pure_after))
+                        (:let (!s3 : S) (:focus S !s2 b ($b) (heavy $b))
+                          !s3)))))))"#,
+            "run",
+        );
+        // The outermost `Lam`'s body MUST begin with Step 0 (the `TryAlt` barrier), NOT `Let(777)`!
+        let body_root = match prog_hoist.arena.node(prog_hoist.entry_root) {
+            IrNode::Lam { body, .. } => body,
+            other => panic!("expected Lam root, got {other:?}"),
+        };
+        match prog_hoist.arena.node(body_root) {
+            IrNode::Let { val, .. } => {
+                assert!(
+                    !matches!(prog_hoist.arena.node(val), IrNode::Int(_, 777)),
+                    "R2H-HB-05: PureLet(777) after a TryAlt barrier step MUST NOT be hoisted ahead of it!"
+                );
+            }
+            other => panic!("expected Let root, got {other:?}"),
+        }
+
+        // 5. `R2H-HC-01`: 24-deep 4-way `Ctor` DAG (`4^24` logical nodes) MUST finish in << 1s!
+        let mut dag = String::from(
+            "(:tx\n  (:data Tree () (Leaf) (Node ($a : .) ($b : .) ($c : .) ($d : .)))\n  (:struct :linear S (a : :U64) (b : :U64))\n  (:introduce bomb : (:-> (! S) S) =\n    (:lam ((!s : S))\n      (:let* ((($t0 : Tree) (:ctor Tree.Leaf))\n",
+        );
+        for i in 1..=24 {
+            dag.push_str(&format!(
+                "              (($t{i} : Tree) (:ctor Tree.Node $t{} $t{} $t{} $t{}))\n",
+                i - 1,
+                i - 1,
+                i - 1,
+                i - 1
+            ));
+        }
+        dag.push_str("              (($u : :U64) 0))\n        !s))))\n");
+        let t0 = std::time::Instant::now();
+        let _ = compile(&dag, "bomb");
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "R2H-HC-01: 4^24 Ctor DAG bomb must stay bounded, took {:?}",
+            t0.elapsed()
+        );
     }
 }

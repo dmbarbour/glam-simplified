@@ -9876,4 +9876,118 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r2h_1_autopar_1t_eq_par_affine_flag_and_proof_carrying_letpair() {
+        use glam_obj::{
+            AutoParConfig, CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        // 1. `R2H-HB-01`: 0-field `:linear Flag` write in Step 0 MUST be preserved (NOT dropped to `Off`!)
+        let src_flag = r#"(:tx
+          (:data :linear Flag () (Off) (On))
+          (:struct :linear S (a : :U64) (b : :U64) (flag : ^Flag))
+          (:introduce heavy : (:-> ($ :U64) :U64) =
+            (:lam (($n : :U64))
+              (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+          (:introduce run : :U64 =
+            (:let (!s0 : S) (:ctor S.Mk 10 20 (:ctor Flag.Off))
+              (:let (!s1 : S)
+                (:match !s0 S S
+                  (:arm Mk ($a $b !f)
+                    (:let ($old : :U64)
+                      (:match !f Flag :U64 (:arm Off () 0) (:arm On () 1))
+                      (:ctor S.Mk (:u64.add.wrap (heavy $a) $old) $b (:ctor Flag.On)))))
+                (:let (!s2 : S) (:focus S !s1 b ($b) (heavy $b))
+                  (:match !s2 S :U64
+                    (:arm Mk ($a $b !f)
+                      (:match !f Flag :U64
+                        (:arm Off () 0)
+                        (:arm On () (:u64.add.wrap $a $b))))))))))"#;
+
+        // 2. `R2H-HB-03`/`HA-01`: Proof-carrying `LetPair { own1: Move, own2: Erased }`
+        //    tested on BOTH unchanged (`emitted_par == false`) AND parallelized (`emitted_par == true`)!
+        let src_lp = r#"(:tx
+          (:struct :linear S (a : :U64) (b : :U64))
+          (:introduce heavy : (:-> ($ :U64) :U64) =
+            (:lam (($n : :U64))
+              (:for-range :U64 20 $n (:lam (($i : :U64) ($acc : :U64)) (:u64.add.wrap $acc $i)))))
+          (:introduce step_a_pf : (:-> (! S) (:sigma (!s : S) (:Eq :U64 0 0))) =
+            (:lam ((!s : S))
+              (:pair (! (:focus S !s a ($a) (heavy $a))) (:refl :U64 0)
+                : (:sigma (!s2 : S) (:Eq :U64 0 0)))))
+          (:introduce step_b_pf : (:-> (! S) (:sigma (!s : S) (:Eq :U64 0 0))) =
+            (:lam ((!s : S))
+              (:pair (! (:focus S !s b ($b) (heavy $b))) (:refl :U64 0)
+                : (:sigma (!s2 : S) (:Eq :U64 0 0)))))
+          (:introduce run_par : :U64 =
+            (:let (!s0 : S) (:ctor S.Mk 10 20)
+              (:let-pair (!s1 ~pf1) (step_a_pf !s0)
+                (:let-pair (!s2 ~pf2) (step_b_pf !s1)
+                  (:match !s2 S :U64
+                    (:arm Mk ($a $b) (:u64.add.wrap $a $b)))))))
+          (:introduce run_seq_unchanged : :U64 =
+            (:let (!s0 : S) (:ctor S.Mk 10 20)
+              (:let-pair (!s1 ~pf1) (step_a_pf !s0)
+                (:let-pair (!s2 ~pf2) (step_a_pf !s1)
+                  (:match !s2 S :U64
+                    (:arm Mk ($a $b) (:u64.add.wrap $a $b))))))))"#;
+
+        for (label, src, slot, expect_par) in [
+            ("affine_flag", src_flag, "run", true),
+            ("letpair_erased_par", src_lp, "run_par", true),
+            ("letpair_erased_seq", src_lp, "run_seq_unchanged", false),
+        ] {
+            let tx = parse_tx_sexpr(src).expect(label);
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let mut cache = CheckCache::new();
+            let env = crate::std_eval_env();
+            let rep = check_object(&mut store, &mut cache, &env, sh).expect(label);
+            let ev_1t = ObjectEvaluator::new(
+                rep.resolved.clone(),
+                EvalConfig {
+                    threads: 1,
+                    ..EvalConfig::default()
+                },
+            );
+            let v_1t = ev_1t
+                .eval_slot(&SlotPath::single(slot))
+                .expect("1T eval")
+                .as_u64()
+                .expect("U64");
+            let ev_par = ObjectEvaluator::new(
+                rep.resolved,
+                EvalConfig {
+                    threads: 4,
+                    ..EvalConfig::default()
+                },
+            );
+            let (v_par, stats) = ev_par
+                .eval_slot_autopar(
+                    &SlotPath::single(slot),
+                    AutoParConfig {
+                        par_cost_threshold: 1,
+                        ..AutoParConfig::default()
+                    },
+                )
+                .expect("autopar eval");
+            assert_eq!(
+                v_par.as_u64().expect("U64"),
+                v_1t,
+                "R2H-1 ({label}): autopar MUST equal 1T! stats={stats:?}"
+            );
+            if expect_par {
+                assert!(
+                    stats.inferred_forks >= 1,
+                    "R2H-1 ({label}): expected >= 1 inferred fork; stats={stats:?}"
+                );
+            } else {
+                assert_eq!(stats.inferred_forks, 0, "R2H-1 ({label}): expected 0 forks");
+            }
+        }
+    }
 }
