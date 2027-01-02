@@ -9519,4 +9519,361 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn audit_r2v_3_envslot_arc_quotlift_depth_lazy_hash_parstate_and_flat_promo() {
+        use glam_kernel::{BuiltinId, IntKind};
+        use glam_obj::{
+            AutoParProgram, AutoParStats, CheckCache, IrArena, IrId, IrNode, IrOwn, IrParBranch,
+            IrParPlan, JoinPlan, ProjPlan, ResolvedObject, SlotPath, SpecNode, SpecStore,
+            StateRetShape, check_object, parse_tx_sexpr, resolve_object,
+        };
+        use std::collections::{BTreeMap, HashMap};
+
+        let empty_obj = || -> ResolvedObject {
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode::new());
+            resolve_object(&mut store, sh).unwrap()
+        };
+
+        // 1. `R2V-S3-01`: 28-deep doubling `EnvSlot::Closure.applied` chain executes in O(N) RAM/time!
+        {
+            let mut body = String::from("0");
+            for k in (1..=28).rev() {
+                body = format!(
+                    "(:let ($f{k} : (:-> ($ :U64) :U64)) (g $f{} $f{}) {body})",
+                    k - 1,
+                    k - 1
+                );
+            }
+            let src = format!(
+                r#"(:tx
+                  (:introduce g : (:-> ($ (:-> ($ :U64) :U64)) ($ (:-> ($ :U64) :U64)) ($ :U64) :U64) =
+                    (:lam (($a : (:-> ($ :U64) :U64)) ($b : (:-> ($ :U64) :U64)) ($x : :U64)) ($a ($b $x))))
+                  (:introduce bomb : :U64 =
+                    (:let ($f0 : (:-> ($ :U64) :U64)) (:lam (($x : :U64)) $x) {body})))"#
+            );
+            let doc = parse_tx_sexpr(&src).expect("parse R2V-S3-01");
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh)
+                .expect("check R2V-S3-01");
+            let t0 = std::time::Instant::now();
+            let ev = ObjectEvaluator::new(
+                rep.resolved,
+                EvalConfig {
+                    max_steps: 2_000,
+                    ..EvalConfig::default()
+                },
+            );
+            let v = ev.eval_slot(&SlotPath::single("bomb")).unwrap();
+            assert_eq!(v, Value::Int(IntKind::U64, 0));
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(2),
+                "R2V-S3-01: 28-deep doubling EnvSlot::Closure chain must finish in O(N) time"
+            );
+        }
+
+        // 2. `R2V-S3-02`: 100-deep chained `QuotLift` `PartialBuiltin` hits `MAX_EVAL_DEPTH` cleanly
+        //    instead of overflowing the native Rust stack!
+        {
+            let mut arena = IrArena::new();
+            let v0 = arena.push_node(IrNode::Var(0)).unwrap();
+            let p1 = arena.push_owns(&[IrOwn::Copy]).unwrap();
+            let id_lam = arena
+                .push_node(IrNode::Lam {
+                    params: p1,
+                    body: v0,
+                })
+                .unwrap();
+            let ql = arena
+                .push_node(IrNode::Builtin(BuiltinId::QuotLift))
+                .unwrap();
+            let er = IrId::ERASED;
+            let zero = arena.push_node(IrNode::Int(IntKind::U64, 0)).unwrap();
+            let app0_args = arena.push_ids(&[zero]).unwrap();
+            let mut body = arena
+                .push_node(IrNode::App {
+                    fun: v0,
+                    args: app0_args,
+                    is_tail: true,
+                })
+                .unwrap();
+            for _ in 0..100 {
+                // Bind `f_{k+1} = QuotLift(er, er, er, f_k, er)` (5 args -> PartialBuiltin of len 5!).
+                let args5 = arena.push_ids(&[er, er, er, v0, er]).unwrap();
+                let partial = arena
+                    .push_node(IrNode::App {
+                        fun: ql,
+                        args: args5,
+                        is_tail: false,
+                    })
+                    .unwrap();
+                body = arena
+                    .push_node(IrNode::Let {
+                        own: IrOwn::Copy,
+                        val: partial,
+                        body,
+                    })
+                    .unwrap();
+            }
+            let root = arena
+                .push_node(IrNode::Let {
+                    own: IrOwn::Copy,
+                    val: id_lam,
+                    body,
+                })
+                .unwrap();
+            let prog = AutoParProgram {
+                arena,
+                entry_root: root,
+                slot_roots: HashMap::new(),
+                layer_roots: HashMap::new(),
+                summaries: BTreeMap::new(),
+                stats: AutoParStats::default(),
+            };
+            let ev = ObjectEvaluator::new(
+                empty_obj(),
+                EvalConfig {
+                    max_steps: 100_000,
+                    ..EvalConfig::default()
+                },
+            );
+            let err = ev.eval_autopar_program(prog, vec![]).unwrap_err();
+            assert!(
+                matches!(err, EvalError::StepBudgetExhausted(_)),
+                "R2V-S3-02: 100-deep QuotLift chain must hit MAX_EVAL_DEPTH cleanly, got {err:?}"
+            );
+        }
+
+        // 3. `R2V-S3-03` & `R2V-S3-04`: `hash_ir_subgraph` caches+meters `cone_hashes`, structurally
+        //    hashes `local_slots` overrides (no raw `lid.0` collision), and rejects cyclic `IrArena`!
+        {
+            let mk_local_prog = |n: u64| -> AutoParProgram {
+                let mut arena = IrArena::new();
+                let sym = arena.intern_str("foo").unwrap();
+                let val_id = arena.push_node(IrNode::Int(IntKind::U64, n)).unwrap();
+                let slot_id = arena.push_node(IrNode::Slot(sym)).unwrap();
+                let lazy_id = arena.push_node(IrNode::Lazy { body: slot_id }).unwrap();
+                let mut slot_roots = HashMap::new();
+                slot_roots.insert("foo".to_string(), val_id);
+                AutoParProgram {
+                    arena,
+                    entry_root: lazy_id,
+                    slot_roots,
+                    layer_roots: HashMap::new(),
+                    summaries: BTreeMap::new(),
+                    stats: AutoParStats::default(),
+                }
+            };
+            let p1 = mk_local_prog(1);
+            let p2 = mk_local_prog(2);
+            let ev = ObjectEvaluator::new(empty_obj(), EvalConfig::default());
+            let v1 = ev.eval_autopar_program(p1, vec![]).unwrap();
+            let v2 = ev.eval_autopar_program(p2, vec![]).unwrap();
+            assert_ne!(
+                v1, v2,
+                "R2V-S3-04a: Lazy(Slot(foo)) with distinct local_slots values MUST NOT collide"
+            );
+            assert_ne!(v1.content_hash(), v2.content_hash());
+
+            // Cyclic synthetic `IrArena`: `IrId(next) = Force(IrId(next))` inside `Lazy` -> clean Err!
+            let mut cyc = IrArena::new();
+            let self_id = IrId(cyc.nodes.len() as u32);
+            let pushed = cyc.push_node(IrNode::Force(self_id)).unwrap();
+            assert_eq!(pushed, self_id);
+            let lazy_cyc = cyc.push_node(IrNode::Lazy { body: self_id }).unwrap();
+            let cyc_prog = AutoParProgram {
+                arena: cyc,
+                entry_root: lazy_cyc,
+                slot_roots: HashMap::new(),
+                layer_roots: HashMap::new(),
+                summaries: BTreeMap::new(),
+                stats: AutoParStats::default(),
+            };
+            let cyc_err = ev.eval_autopar_program(cyc_prog, vec![]).unwrap_err();
+            assert!(
+                matches!(cyc_err, EvalError::TypeError(_)),
+                "R2V-S3-04b: cyclic IrArena in Lazy hash must return TypeError, got {cyc_err:?}"
+            );
+
+            // `R2V-S3-03`: 80 distinct Lazy thunks referencing a 300-slot cone complete fast with
+            // cached cone hash and metered steps!
+            let mut clauses = String::from("(:introduce s0 : :U64 = 1)");
+            for i in 1..300 {
+                clauses.push_str(&format!(
+                    " (:introduce s{i} : :U64 = (:u64.add.wrap s{} 1))",
+                    i - 1
+                ));
+            }
+            let mut bindings = String::new();
+            for k in 0..80u64 {
+                bindings.push_str(&format!(
+                    " (($t{k} : (:Lazy :U64)) (:lazy (:u64.add.wrap s299 {k})))"
+                ));
+            }
+            let src = format!(
+                "(:tx {clauses} (:introduce main : (:Lazy :U64) = (:let* ({bindings}) (:lazy s299))))"
+            );
+            let doc = parse_tx_sexpr(&src).unwrap();
+            let mut store = SpecStore::new();
+            let sh = store.insert(SpecNode {
+                parents: doc.delta.add_parents,
+                clauses: doc.delta.clauses,
+            });
+            let rep =
+                check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), sh).unwrap();
+            let ev_tight = ObjectEvaluator::new(
+                rep.resolved.clone(),
+                EvalConfig {
+                    max_steps: 50,
+                    ..EvalConfig::default()
+                },
+            );
+            assert!(
+                matches!(
+                    ev_tight.eval_slot(&SlotPath::single("main")),
+                    Err(EvalError::StepBudgetExhausted(_))
+                ),
+                "R2V-S3-03: lazy cone hashing must charge steps and respect tight max_steps"
+            );
+            let ev_ok = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+            let _ = ev_ok.eval_slot(&SlotPath::single("main")).unwrap();
+            assert!(
+                ev_ok.steps_executed() < 500,
+                "R2V-S3-03: cone_hashes cache should keep 80 distinct lazy thunks cheap (steps={})",
+                ev_ok.steps_executed()
+            );
+        }
+
+        // 4. `R2V-S3-05`: Malformed `IrParPlan` (OOB `TakeBranch(5)` and `Ctor` vs `ConfluentEmpty`
+        //    sibling) MUST return `Err(EvalError::TypeError)` instead of panicking or corrupting!
+        {
+            let ev = ObjectEvaluator::new(empty_obj(), EvalConfig::default());
+            // (a) OOB TakeBranch(5)
+            let mut a1 = IrArena::new();
+            let u = a1.push_node(IrNode::Unit).unwrap();
+            let v0 = a1.push_node(IrNode::Var(0)).unwrap();
+            let p1 = a1
+                .push_par_plan(IrParPlan {
+                    state_in: u,
+                    state_in_linear: false,
+                    empty_slots: vec![],
+                    branches: vec![IrParBranch {
+                        expr: v0,
+                        input_proj: ProjPlan::MoveOrClone,
+                        ret_shape: StateRetShape::Direct,
+                        branch_state_own: IrOwn::Copy,
+                        free_outer_vars: vec![],
+                    }],
+                    join: JoinPlan::TakeBranch(5),
+                    cont: v0,
+                    state_own: IrOwn::Copy,
+                    side_owns: vec![],
+                })
+                .unwrap();
+            let r1 = a1.push_node(IrNode::ParState { plan: p1 }).unwrap();
+            let e1 = ev
+                .eval_autopar_program(
+                    AutoParProgram {
+                        arena: a1,
+                        entry_root: r1,
+                        slot_roots: HashMap::new(),
+                        layer_roots: HashMap::new(),
+                        summaries: BTreeMap::new(),
+                        stats: AutoParStats::default(),
+                    },
+                    vec![],
+                )
+                .unwrap_err();
+            assert!(
+                matches!(e1, EvalError::TypeError(_)),
+                "R2V-S3-05a: OOB TakeBranch(5) must return TypeError, got {e1:?}"
+            );
+
+            // (b) Incompatible sibling `ProjPlan::Ctor` + `ProjPlan::ConfluentEmpty(0)`
+            let mut a2 = IrArena::new();
+            let s_sym = a2.intern_str("S").unwrap();
+            let empty_sym = a2.intern_str("e0").unwrap();
+            let z = a2.push_node(IrNode::Int(IntKind::U64, 0)).unwrap();
+            let fs = a2.push_ids(&[z, z]).unwrap();
+            let ctor_in = a2
+                .push_node(IrNode::Ctor {
+                    data: s_sym,
+                    ctor_idx: 0,
+                    fields: fs,
+                })
+                .unwrap();
+            let v0 = a2.push_node(IrNode::Var(0)).unwrap();
+            let p2 = a2
+                .push_par_plan(IrParPlan {
+                    state_in: ctor_in,
+                    state_in_linear: false,
+                    empty_slots: vec![empty_sym],
+                    branches: vec![
+                        IrParBranch {
+                            expr: v0,
+                            input_proj: ProjPlan::Ctor {
+                                data: s_sym,
+                                ctor_idx: 0,
+                                fields: vec![ProjPlan::MoveOrClone, ProjPlan::Erase],
+                            },
+                            ret_shape: StateRetShape::Direct,
+                            branch_state_own: IrOwn::Copy,
+                            free_outer_vars: vec![],
+                        },
+                        IrParBranch {
+                            expr: v0,
+                            input_proj: ProjPlan::ConfluentEmpty(0),
+                            ret_shape: StateRetShape::Direct,
+                            branch_state_own: IrOwn::Copy,
+                            free_outer_vars: vec![],
+                        },
+                    ],
+                    join: JoinPlan::TakeBranch(1),
+                    cont: v0,
+                    state_own: IrOwn::Copy,
+                    side_owns: vec![],
+                })
+                .unwrap();
+            let r2 = a2.push_node(IrNode::ParState { plan: p2 }).unwrap();
+            let mut sr = HashMap::new();
+            sr.insert("e0".to_string(), z);
+            let e2 = ev
+                .eval_autopar_program(
+                    AutoParProgram {
+                        arena: a2,
+                        entry_root: r2,
+                        slot_roots: sr,
+                        layer_roots: HashMap::new(),
+                        summaries: BTreeMap::new(),
+                        stats: AutoParStats::default(),
+                    },
+                    vec![],
+                )
+                .unwrap_err();
+            assert!(
+                matches!(e2, EvalError::TypeError(_)),
+                "R2V-S3-05b: sibling Ctor + ConfluentEmpty must return TypeError, got {e2:?}"
+            );
+        }
+
+        // 5. `R2V-S3-06`: `ArrayBuf::flat_logical_nodes()` scales zero-stride `Flat -> Generic`
+        //    promotion metering accurately (~31x on depth-4 Pair tree of Units)!
+        {
+            let mut nested_unit = Value::Unit;
+            for _ in 0..4 {
+                nested_unit = Value::pair(nested_unit.clone(), nested_unit);
+            }
+            let buf = ArrayBuf::from_values(vec![nested_unit; 64]);
+            assert_eq!(
+                buf.flat_logical_nodes(),
+                31,
+                "R2V-S3-06: depth-4 Pair-tree of Units has 31 logical nodes per element"
+            );
+        }
+    }
 }
