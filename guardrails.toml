@@ -74,8 +74,11 @@ max_doubling_ratio = 2.6
 #  dependent `Term::Match { motive_arity }` + sound `indices_disjoint` absurd-branch refutation & 0-arm
 #  linear discharge, CIC subsingleton `allows_large_elim`, indexed higher-order `Acc` `RecGuard`, and
 #  Phase T3 Lean-style `Prop` Quotients (`Quot`/`QuotMk`/`QuotLift` O(1) reduction/`QuotInd`/`QuotSound`)
-#  + `FunExt`/`FunExtZero` (+34 LOC; `5,796` actual).)
-kernel_max_loc = 5800
+#  + `FunExt`/`FunExtZero` (+34 LOC; `5,796` actual), then to 6030 in `ErasedIr` Phase I1 for the
+#  zero-overhead thread-local `KernelSortTable` observer hook (`check_with_sorts` / `infer_with_sorts`
+#  + 8 `NODE_FLAG_*` bits; `~6,008` actual), which eliminated ~7,240 LOC of dynamic runtime erasure
+#  reconstruction in `glam-eval/src/eval.rs` and enabled `O(1)` sort lookup in `lean_export.rs`.)
+kernel_max_loc = 6030
 
 [drift]
 # Warn when a metric regresses by more than this percentage vs. its recorded baseline

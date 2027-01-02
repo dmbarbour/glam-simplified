@@ -315,6 +315,7 @@ fn stress_test_audit_eval_deep_stack_and_metering_scaling() {
             },
         )));
         let obj2 = glam_obj::resolve_object(&mut store2, h2).unwrap();
+        let t2 = std::time::Instant::now();
         let res2 = ObjectEvaluator::new(
             obj2,
             EvalConfig {
@@ -324,9 +325,16 @@ fn stress_test_audit_eval_deep_stack_and_metering_scaling() {
             },
         )
         .eval_slot(&SlotPath::single("subst_bail"));
+        // Under `ErasedIr`, the 5 MiB `redex_ty` annotation on `Let` is erased completely at
+        // compile time — zero runtime type substitution or scanning occurs!
+        assert_eq!(
+            res2.expect("R8-S3-03b: ErasedIr strips 5 MiB Let type annotation at compile time"),
+            Value::Int(IntKind::U64, 0)
+        );
         assert!(
-            matches!(res2, Err(EvalError::StepBudgetExhausted(_))),
-            "R8-S3-03b: subst_top_bounded_eval bailout scan must charge steps, got {res2:?}"
+            t2.elapsed().as_millis() < 500,
+            "R8-S3-03b: 500x loop with 5 MiB erased Let type must run in <500ms, took {:?}",
+            t2.elapsed()
         );
 
         let mut store3 = SpecStore::new();

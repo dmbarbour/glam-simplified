@@ -232,32 +232,39 @@ impl ArrayBuf {
     }
 }
 
-/// Per-slot bitflags preserved inside `LazyHandle::env_type_flags` and `Value::ErasedMeta`
-/// (`R11-S3-03`, `R11-S3-05`, `R17-S3-02`, `R20-HA-04`).
-pub const ENV_FLAG_PROP_FAMILY: u8 = 1;
-pub const ENV_FLAG_ERASED_TYPE_VAL: u8 = 2;
-pub const ENV_FLAG_BORROW_TYPE_VAL: u8 = 4;
-pub const ENV_FLAG_NON_PROP_SORT: u8 = 8;
+/// Compiled flat `IrArena` payload captured by an `IrNode::Lazy` thunk (`O(1)` clone & force).
+#[derive(Clone, Debug)]
+pub struct LazyIrPayload {
+    pub unit: Arc<crate::eval::CompiledIr>,
+    pub root: glam_obj::IrId,
+    /// Canonical structural hash of the reachable `ErasedIr` subgraph (for `PartialEq`/`content_hash`).
+    pub body_hash: Digest,
+}
+
+impl PartialEq for LazyIrPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.body_hash == other.body_hash
+    }
+}
+
+impl Eq for LazyIrPayload {}
 
 /// First-order latent data demand handle (`Lazy A` — NEVER represents a function closure).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LazyHandle {
     pub root_spec: Option<SpecHash>,
     pub slot: Option<SlotPath>,
+    /// Legacy raw `Term` body (used only when `ir` is `None`, e.g. manually constructed handles).
     pub expr: Term,
+    /// Compiled `ErasedIr` payload populated by the `ErasedIr` evaluator (`O(1)` clone & force).
+    pub ir: Option<LazyIrPayload>,
     /// First-order captured data values only (guaranteed closure-free!).
     pub env_data: Vec<Value>,
-    /// Optional per-slot type flags aligned with `env_data` (bit 0 = `prop_family`,
-    /// bit 1 = `erased_type_val`; empty when all captured slots are zero).
-    pub env_type_flags: Vec<u8>,
-    /// Optional per-slot small closed type hints aligned with `env_data`
-    /// (empty when all captured slots are `None`, `R12-S3-04`).
-    pub env_ty_hints: Vec<Option<Arc<Term>>>,
 }
 
 /// Pure first-order runtime value produced by `glam-eval`.
 ///
-/// All composite and variable-size heap payloads (`Str`, `Bytes`, `Record`, `Pair`,
+/// All composite and variable-size heap payloads (`Str`, `Bytes`, `Pair`,
 /// `Data.fields`, `Array`, `Lazy`) are `Arc`-shared so `Value::clone()` is strictly `O(1)`
 /// (preventing deep-clone OOM and stack overflow while preserving `O(log N)` persistent trees,
 /// `R3-S3-03`, `R3-S3-05`).
@@ -265,11 +272,6 @@ pub struct LazyHandle {
 pub enum Value {
     /// Erased (`0`-multiplicity) proof or type witness — zero runtime computation!
     Erased,
-    /// Internal erased value carrying `(prop_family, erased_type_val)` bitflags across
-    /// `Pair`/`Data`/`Array`/`Lazy` round-trips (`R16-HB-04`). Proof-irrelevant in `PartialEq`,
-    /// `content_hash`, `Display`, and `Debug` (identical to `Value::Erased`).
-    #[doc(hidden)]
-    ErasedMeta(u8),
     Unit,
     Bool(bool),
     Int(IntKind, u64),
@@ -295,8 +297,7 @@ impl PartialEq for Value {
         let mut seen: HashSet<(u8, usize, usize)> = HashSet::new();
         while let Some((lhs, rhs)) = stack.pop() {
             match (lhs, rhs) {
-                (Value::Erased | Value::ErasedMeta(_), Value::Erased | Value::ErasedMeta(_))
-                | (Value::Unit, Value::Unit) => {}
+                (Value::Erased, Value::Erased) | (Value::Unit, Value::Unit) => {}
                 (Value::Bool(a), Value::Bool(b)) => {
                     if a != b {
                         return false;
@@ -407,10 +408,9 @@ impl PartialEq for Value {
                     }
                     if a.root_spec != b.root_spec
                         || a.slot != b.slot
-                        || a.expr != b.expr
+                        || a.ir != b.ir
+                        || (a.ir.is_none() && a.expr != b.expr)
                         || a.env_data.len() != b.env_data.len()
-                        || a.env_type_flags != b.env_type_flags
-                        || a.env_ty_hints != b.env_ty_hints
                     {
                         return false;
                     }
@@ -627,40 +627,8 @@ impl Value {
     }
 
     #[inline]
-    pub(crate) fn erased_with_flags(
-        prop_family: bool,
-        erased_type_val: bool,
-        borrow_type_val: bool,
-        non_prop_sort_val: bool,
-    ) -> Self {
-        let bits = (u8::from(prop_family) * ENV_FLAG_PROP_FAMILY)
-            | (u8::from(erased_type_val || prop_family || non_prop_sort_val)
-                * ENV_FLAG_ERASED_TYPE_VAL)
-            | (u8::from(borrow_type_val) * ENV_FLAG_BORROW_TYPE_VAL)
-            | (u8::from(non_prop_sort_val) * ENV_FLAG_NON_PROP_SORT);
-        if bits == 0 {
-            Value::Erased
-        } else {
-            Value::ErasedMeta(bits)
-        }
-    }
-
-    #[inline]
     pub(crate) fn is_erased(&self) -> bool {
-        matches!(self, Value::Erased | Value::ErasedMeta(_))
-    }
-
-    #[inline]
-    pub(crate) fn erased_flags(&self) -> (bool, bool, bool, bool) {
-        match self {
-            Value::ErasedMeta(bits) => (
-                (*bits & ENV_FLAG_PROP_FAMILY) != 0,
-                (*bits & ENV_FLAG_ERASED_TYPE_VAL) != 0,
-                (*bits & ENV_FLAG_BORROW_TYPE_VAL) != 0,
-                (*bits & ENV_FLAG_NON_PROP_SORT) != 0,
-            ),
-            _ => (false, false, false, false),
-        }
+        matches!(self, Value::Erased)
     }
 
     pub fn into_dir(self) -> Option<Dir> {
@@ -692,7 +660,7 @@ impl Value {
                 Frame::Val(cur) => {
                     let h = hashers.last_mut().unwrap();
                     match cur {
-                        Value::Erased | Value::ErasedMeta(_) => {
+                        Value::Erased => {
                             h.write_u8(0);
                         }
                         Value::Unit => {
@@ -840,21 +808,13 @@ impl Value {
                                 } else {
                                     sh.write_u8(0);
                                 }
-                                lh.expr.encode(&mut sh);
+                                if let Some(ir) = &lh.ir {
+                                    sh.write_u8(1).write_digest(ir.body_hash);
+                                } else {
+                                    sh.write_u8(0);
+                                    lh.expr.encode(&mut sh);
+                                }
                                 sh.write_usize(lh.env_data.len());
-                                sh.write_usize(lh.env_type_flags.len());
-                                for &f in &lh.env_type_flags {
-                                    sh.write_u8(f);
-                                }
-                                sh.write_usize(lh.env_ty_hints.len());
-                                for hopt in &lh.env_ty_hints {
-                                    if let Some(t) = hopt {
-                                        sh.write_u8(1);
-                                        t.encode(&mut sh);
-                                    } else {
-                                        sh.write_u8(0);
-                                    }
-                                }
                                 hashers.push(sh);
                                 stack.push(Frame::FinishSub(key));
                                 for v in lh.env_data.iter().rev() {
@@ -944,7 +904,7 @@ impl fmt::Display for Value {
             }
             *rem -= 1;
             match v {
-                Value::Erased | Value::ErasedMeta(_) => w.write_str("<erased>"),
+                Value::Erased => w.write_str("<erased>"),
                 Value::Unit => w.write_str("()"),
                 Value::Bool(b) => write!(w, "{b}"),
                 Value::Int(k, v) => {
@@ -997,7 +957,7 @@ impl fmt::Debug for Value {
             }
             *rem -= 1;
             match v {
-                Value::Erased | Value::ErasedMeta(_) => w.write_str("Erased"),
+                Value::Erased => w.write_str("Erased"),
                 Value::Unit => w.write_str("Unit"),
                 Value::Bool(b) => write!(w, "Bool({b})"),
                 Value::Int(k, n) => write!(w, "Int({k:?}, {n})"),

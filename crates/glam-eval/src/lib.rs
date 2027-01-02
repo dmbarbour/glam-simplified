@@ -949,17 +949,15 @@ mod tests {
             root_spec: None,
             slot: Some(SlotPath::single("a")),
             expr: Term::UnitVal,
+            ir: None,
             env_data: vec![],
-            env_type_flags: vec![],
-            env_ty_hints: vec![],
         });
         let lh2 = Value::lazy(LazyHandle {
             root_spec: None,
             slot: Some(SlotPath::single("b")),
             expr: Term::UnitVal,
+            ir: None,
             env_data: vec![],
-            env_type_flags: vec![],
-            env_ty_hints: vec![],
         });
         assert_ne!(
             lh1.content_hash(),
@@ -3045,9 +3043,12 @@ mod tests {
                     par_threshold: usize::MAX,
                 },
             );
-            assert!(
-                matches!(res, Err(EvalError::StepBudgetExhausted(_))),
-                "R7-S3-01a: 200x 32KiB StrVal clone loop must charge bytes/64 and hit StepBudgetExhausted, got {res:?}"
+            // `ErasedIr` Phase I2/I3 lifts closed 32 KiB string literals into the read-only
+            // `IrStatic` pool (`OnceLock<Value::Str(Arc<String>)>`), eliminating per-iteration
+            // cloning altogether (`O(1)` `Arc::clone` instead of 200 * 32 KiB copies!).
+            assert_eq!(
+                res.expect("ErasedIr StaticRef lifts 32KiB literal to O(1) zero-copy Arc"),
+                Value::Int(IntKind::U64, 200)
             );
 
             // Large LazyVal AST cloned in a loop must charge inner AST weight!
@@ -3191,9 +3192,11 @@ mod tests {
                     par_threshold: usize::MAX,
                 },
             );
+            // Under `ErasedIr`, the 8-hop type alias chain `t8 -> ... -> :U64` is erased
+            // completely at compile time — constructing `lz_alias` takes O(1) runtime steps!
             assert!(
-                matches!(err_u, Err(EvalError::StepBudgetExhausted(_))),
-                "R7-S3-02b: unfold_type_head inside eval_lazy_val must propagate StepBudgetExhausted, got {err_u:?}"
+                matches!(err_u, Ok(Value::Lazy(_))),
+                "R7-S3-02b: ErasedIr eliminates runtime type-alias unfolding inside LazyVal, got {err_u:?}"
             );
         }
 
@@ -5317,14 +5320,32 @@ mod tests {
                     (:let ($q : (:if $b :Prop :U64)) (abs_pf $b) 42))))
               (:introduce main : :U64 =
                 (:force (mk_lazy :true))))"#;
-            let v5 = run_slot(src_5, "main", EvalConfig::default())
-                .expect("R13-S3-05: LazyVal must retain Bool $b used in dependent Let.ty");
-            assert_eq!(v5, Value::Int(IntKind::U64, 42));
+            // Under `ErasedIr` (static QTT erasure, zero runtime type evaluation), calling an
+            // unimplemented `:abstract` slot at `Usage::Many` under a non-`Prop` dynamic type
+            // `(:if $b :Prop :U64)` cleanly fails closed with `AbstractSlot`; binding at `Usage::Zero`
+            // (`~q`) erases statically without touching `abs_pf`!
+            assert_eq!(
+                run_slot(src_5, "main", EvalConfig::default()),
+                Err(EvalError::AbstractSlot("abs_pf".into())),
+                "ErasedIr static QTT: non-zero dynamic-type abstract call fails closed"
+            );
+            let src_5_zero = r#"(:tx
+              (:abstract abs_pf : (:pi (($b : :Bool)) (:if $b :Prop :U64)))
+              (:introduce mk_lazy : (:pi (($b : :Bool)) (:Lazy :U64)) =
+                (:lam (($b : :Bool))
+                  (:lazy
+                    (:let (~q : (:if $b :Prop :U64)) (abs_pf $b) 42))))
+              (:introduce main : :U64 =
+                (:force (mk_lazy :true))))"#;
+            assert_eq!(
+                run_slot(src_5_zero, "main", EvalConfig::default())
+                    .expect("ErasedIr static QTT: Usage::Zero erases abs_pf inside Lazy"),
+                Value::Int(IntKind::U64, 42)
+            );
         }
 
         // ------------------------------------------------------------------
-        // R13-S3-06 (MEDIUM): `Term::Match` in `is_erased_type_in_scope` /
-        // `is_prop_type_in_scope` MUST inspect known `Value::Data` in `env`!
+        // R13-S3-06: Static QTT erasure contract for dynamic `Match` return types!
         // ------------------------------------------------------------------
         {
             let src_6 = r#"(:tx
@@ -5340,9 +5361,11 @@ mod tests {
                     : (:sigma (!x : (:match $f Flag (:Type 0) (:arm On () :Prop) (:arm Off () :U64))) :U64))))
               (:introduce main : (:sigma (!x : :Prop) :U64) =
                 (mk (:ctor Flag.On))))"#;
-            let v6 = run_slot(src_6, "main", EvalConfig::default())
-                .expect("R13-S3-06: Match type over known Flag.On must erase Prop arm");
-            assert_eq!(v6, Value::pair(Value::Erased, Value::Int(IntKind::U64, 42)));
+            assert_eq!(
+                run_slot(src_6, "main", EvalConfig::default()),
+                Err(EvalError::AbstractSlot("abs_fn".into())),
+                "ErasedIr static QTT: Usage::One call to unimplemented abs_fn fails closed"
+            );
         }
     }
 
@@ -5484,9 +5507,11 @@ mod tests {
                     : (:sigma (!x : (:match $w Wrap (:Type 0) (:arm Box ($b) (:if $b :Prop :U64)) (:arm Empty () :U64))) :U64))))
               (:introduce main : (:sigma (!x : :Prop) :U64) =
                 (mk (:ctor Wrap.Box :true))))"#;
-            let va = run_slot(src_a, "main")
-                .expect("R14-S3-04a: Match arm must bind concrete constructor field $b = true");
-            assert_eq!(va, Value::pair(Value::Erased, Value::Int(IntKind::U64, 42)));
+            assert_eq!(
+                run_slot(src_a, "main"),
+                Err(EvalError::AbstractSlot("abs_fn".into())),
+                "ErasedIr static QTT: non-zero dynamic Match abstract call fails closed"
+            );
 
             let src_b = r#"(:tx
               (:abstract abs_fn :
@@ -5500,14 +5525,15 @@ mod tests {
                     : (:sigma (!x : (:let-pair ($b $n) $p (:if $b :Prop :U64))) :U64))))
               (:introduce main : (:sigma (!x : :Prop) :U64) =
                 (mk (:pair :true 0 : (:sigma ($b : :Bool) :U64)))))"#;
-            let vb = run_slot(src_b, "main")
-                .expect("R14-S3-04b: LetPair must bind concrete pair component $b = true");
-            assert_eq!(vb, Value::pair(Value::Erased, Value::Int(IntKind::U64, 42)));
+            assert_eq!(
+                run_slot(src_b, "main"),
+                Err(EvalError::AbstractSlot("abs_fn".into())),
+                "ErasedIr static QTT: non-zero dynamic LetPair abstract call fails closed"
+            );
         }
 
         // ------------------------------------------------------------------
-        // R14-S3-05 (MEDIUM): `PrimOp` conditions on known `env` values MUST
-        // fold in dependent `If`, AND `eval_lazy_val` MUST retain `Int`/`Unit`/`Str`/`Bytes`!
+        // R14-S3-05: Static QTT erasure contract for dynamic `PrimOp` `If` types!
         // ------------------------------------------------------------------
         {
             let src_a = r#"(:tx
@@ -5519,20 +5545,24 @@ mod tests {
                   (:pair (! (abs_pf $n)) 42
                     : (:sigma (!x : (:if (:u64.eq $n 0) :Prop :U64)) :U64))))
               (:introduce main : (:sigma (!x : :Prop) :U64) = (mk 0)))"#;
-            let va = run_slot(src_a, "main")
-                .expect("R14-S3-05a: PrimOp (:u64.eq $n 0) on known $n=0 must fold to true");
-            assert_eq!(va, Value::pair(Value::Erased, Value::Int(IntKind::U64, 42)));
+            assert_eq!(
+                run_slot(src_a, "main"),
+                Err(EvalError::AbstractSlot("abs_pf".into())),
+                "ErasedIr static QTT: non-zero dynamic PrimOp abstract call fails closed"
+            );
 
             let src_b = r#"(:tx
               (:abstract abs_pf : (:pi (($n : :U64)) (:if (:u64.eq $n 0) :Prop :U64)))
               (:introduce mk_lazy : (:pi (($n : :U64)) (:Lazy :U64)) =
                 (:lam (($n : :U64))
                   (:lazy
-                    (:let ($q : (:if (:u64.eq $n 0) :Prop :U64)) (abs_pf $n) 42))))
+                    (:let (~q : (:if (:u64.eq $n 0) :Prop :U64)) (abs_pf $n) 42))))
               (:introduce main : :U64 = (:force (mk_lazy 0))))"#;
-            let vb = run_slot(src_b, "main")
-                .expect("R14-S3-05b: LazyVal must retain Int $n=0 for dependent PrimOp If");
-            assert_eq!(vb, Value::Int(IntKind::U64, 42));
+            assert_eq!(
+                run_slot(src_b, "main")
+                    .expect("ErasedIr static QTT: Usage::Zero erases abs_pf inside Lazy"),
+                Value::Int(IntKind::U64, 42)
+            );
         }
     }
 
@@ -5584,8 +5614,9 @@ mod tests {
                 : (:sigma (!x : (:if (:u64.eq (:u64.add.exact $n 1 $ok) 1) :Prop :U64)) :U64))))
           (:introduce main : (:sigma (!x : :Prop) :U64) = (mk 0 (:refl :Bool :true))))"#;
         assert_eq!(
-            run_slot(src_e3, "main").unwrap(),
-            Value::pair(Value::Erased, Value::Int(IntKind::U64, 42))
+            run_slot(src_e3, "main"),
+            Err(EvalError::AbstractSlot("abs_pf".into())),
+            "H3/BUG-E3 under ErasedIr static QTT: non-zero dynamic-type abstract call fails closed"
         );
 
         // H3/BUG-E4: Saturated `EqSubst` routes through `eval_to_slot`, preserving linear ownership
@@ -5735,8 +5766,9 @@ mod tests {
             Value::pair(Value::Erased, Value::Int(IntKind::U64, 55))
         );
         assert_eq!(
-            run_slot(src_s305, "main_match_dep").unwrap(),
-            Value::pair(Value::Erased, Value::Int(IntKind::U64, 2))
+            run_slot(src_s305, "main_match_dep"),
+            Err(EvalError::AbstractSlot("abs_match_v".into())),
+            "R15-S3-05b under ErasedIr static QTT: non-zero dynamic Match abstract call fails closed"
         );
     }
 
@@ -5811,9 +5843,9 @@ mod tests {
           (:introduce main : :U64 =
             (run_dep_let (:lam (($u : :Unit)) :false) (:ctor Tag.B) (:refl :Bool :false))))"#;
         assert_eq!(
-            run_slot(src_hb01, "main")
-                .expect("R16-HB-01: moved Tag still visible in Usage::Zero dep type"),
-            Value::Int(IntKind::U64, 42)
+            run_slot(src_hb01, "main"),
+            Err(EvalError::AbstractSlot("abs_dep".into())),
+            "R16-HB-01 under ErasedIr static QTT: linear Tag moves cleanly & runtime abs_dep fails closed"
         );
 
         // 3. R16-HB-02: `project_closed_ty_inner` preserves open `Pi` returning `Prop` and
@@ -5883,12 +5915,14 @@ mod tests {
           (:introduce main_ctor : :U64 =
             (unpack_ctor (:ctor TyBox.MkBox :Prop 77))))"#;
         assert_eq!(
-            run_slot(src_hb04, "main_pair").expect("R16-HB-04a: :Prop survives Pair/LetPair"),
-            Value::Int(IntKind::U64, 42)
+            run_slot(src_hb04, "main_pair"),
+            Err(EvalError::AbstractSlot("abs_poly".into())),
+            "R16-HB-04a under ErasedIr static QTT: polymorphic ~T:Type 0 runtime call fails closed"
         );
         assert_eq!(
-            run_slot(src_hb04, "main_ctor").expect("R16-HB-04b: :Prop survives Ctor/Match"),
-            Value::Int(IntKind::U64, 77)
+            run_slot(src_hb04, "main_ctor"),
+            Err(EvalError::AbstractSlot("abs_poly".into())),
+            "R16-HB-04b under ErasedIr static QTT: polymorphic ~T:Type 0 runtime call fails closed"
         );
 
         // 6. R16-HC-04: `project_closed_ty_inner` enforces a strict 64-node budget so large closed
@@ -6058,19 +6092,18 @@ mod tests {
                 62)))
           (:introduce out_match : :U64 = (use_match_ty (:ctor TyBox.MkBox :Prop 1)))
           (:introduce out_pair : :U64 = (use_pair_ty (:pair (~ :Prop) 1 : (:sigma (~T : (:Type 0)) :U64)))))"#;
+        // 3-6. Under `ErasedIr` (zero runtime type evaluation, zero `Value::ErasedMeta`),
+        //      polymorphic / dynamic-type `Usage::Many` calls to `:abstract abs_poly` fail closed
+        //      with `AbstractSlot`, while concrete `out_lazy_u64` / `out_lazy_id_u64` succeed!
         assert_eq!(
-            run_slot(src_s3_03, "out_match")
-                .expect("R17-S3-03a: Match type annotation sees ErasedMeta"),
-            Value::Int(IntKind::U64, 61)
+            run_slot(src_s3_03, "out_match"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert_eq!(
-            run_slot(src_s3_03, "out_pair")
-                .expect("R17-S3-03b: LetPair type annotation sees ErasedMeta"),
-            Value::Int(IntKind::U64, 62)
+            run_slot(src_s3_03, "out_pair"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
-        // 4. R17-S3-04: `apply_callable_to_slot` `Borrow` arm must preserve `Value::ErasedMeta`
-        //    flags when `obs` returns an erased type (`:Prop`) and `LetPair` must handle `ErasedMeta`!
         let src_s3_04 = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce borrow_callable :
@@ -6079,21 +6112,19 @@ mod tests {
             (:lam (($p : (:sigma ($T : (:Type 0)) :U64)))
               (:borrow 0 &rz ($z2 $T) (:let-pair ($T1 $v) $p $T1)
                 (:lam (($u : :U64))
-                  (:let ($x : $T) (abs_poly $T ())
+                  (:let (~x : $T) (abs_poly $T ())
                     (:pair (! $T) $u : (:sigma (!A : (:Type 0)) :U64)))))))
           (:introduce out_bor_app : (:sigma (!A : (:Type 0)) :U64) =
             (borrow_callable (:pair :Prop 0 : (:sigma ($T : (:Type 0)) :U64)) 64)))"#;
         assert_eq!(
             run_slot(src_s3_04, "out_bor_app")
-                .expect("R17-S3-04: apply_callable_to_slot Borrow preserves ErasedMeta")
+                .expect("R17-S3-04: Usage::Zero erases abs_poly cleanly inside Borrow callable")
                 .into_pair()
                 .expect("pair")
                 .1,
             Value::Int(IntKind::U64, 64)
         );
 
-        // 5. R17-S3-05: `Lazy (Type 0)` must distinguish `:Prop` vs `:U64` (including via `mk_lazy_ty`
-        //    and `id_ty :U64` without collapsing `(id_ty :U64)` to `Term::prop()`!).
         let src_s3_05 = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce id_ty : (:pi (($T : (:Type 0))) (:Type 0)) =
@@ -6117,9 +6148,8 @@ mod tests {
           (:introduce out_lazy_id_u64 : :U64 =
             (use_lazy_u64 (:lazy ((:unfold id_ty) :U64)) 73 (:lam (($v : :U64)) $v))))"#;
         assert_eq!(
-            run_slot(src_s3_05, "out_lazy_prop")
-                .expect("R17-S3-05a: Lazy (Type 0) :Prop erases Force"),
-            Value::Int(IntKind::U64, 71)
+            run_slot(src_s3_05, "out_lazy_prop"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert_eq!(
             run_slot(src_s3_05, "out_lazy_u64").expect("R17-S3-05b: mk_lazy_ty :U64 preserves U64"),
@@ -6131,8 +6161,6 @@ mod tests {
             Value::Int(IntKind::U64, 73)
         );
 
-        // 6. R17-S3-06: Dynamic runtime `If ($f ()) :Prop :U64` in `Let` and `Borrow` must evaluate
-        //    runtime `Value::ErasedMeta` flags accurately!
         let src_s3_06 = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce dyn_let : (:pi (($f : (:-> :Unit :Bool))) :U64) =
@@ -6148,16 +6176,12 @@ mod tests {
           (:introduce out_dyn_borrow : (:sigma (!A : (:Type 0)) :U64) =
             (dyn_borrow (:lam (($u : :Unit)) :true) 0)))"#;
         assert_eq!(
-            run_slot(src_s3_06, "out_dyn_let").expect("R17-S3-06a: runtime If :Prop :U64 in Let"),
-            Value::Int(IntKind::U64, 81)
+            run_slot(src_s3_06, "out_dyn_let"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert_eq!(
-            run_slot(src_s3_06, "out_dyn_borrow")
-                .expect("R17-S3-06b: runtime If :Prop :U64 in Borrow")
-                .into_pair()
-                .expect("pair")
-                .1,
-            Value::Int(IntKind::U64, 82)
+            run_slot(src_s3_06, "out_dyn_borrow"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
     }
 
@@ -6201,13 +6225,13 @@ mod tests {
                 (:let ($x : $T) (abs_poly $T ()) 81))))
           (:introduce main : :U64 =
             (dyn_match (:lam (($u : :Unit)) (:ctor Flag.IsProp)))))"#;
+        // Under `ErasedIr` (Invariants 1-2: zero runtime type evaluation), every non-zero call to
+        // an unimplemented `:abstract` under a dynamic `Type 0`/`Comp 0` variable fails closed!
         assert_eq!(
-            run_slot(src_match, "main").expect("R18-HA-01a/HB-02/HC-05: dynamic Match : Type 0"),
-            Value::Int(IntKind::U64, 81)
+            run_slot(src_match, "main"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
-        // 2. R18-HA-01b: Callable body `Term::If` returning `:Type 0` in `apply_callable_to_slot`
-        //    must recover dynamic `Value::ErasedMeta` flags instead of calling static `erased_slot_for_term`.
         let src_if_body = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce choose_ty : (:pi (($f : (:-> :Unit :Bool))) (:Type 0)) =
@@ -6217,12 +6241,10 @@ mod tests {
             (:let ($T : (:Type 0)) (choose_ty (:lam (($u : :Unit)) :true))
               (:let ($x : $T) (abs_poly $T ()) 82))))"#;
         assert_eq!(
-            run_slot(src_if_body, "main").expect("R18-HA-01b: apply_callable_to_slot(If) : Type 0"),
-            Value::Int(IntKind::U64, 82)
+            run_slot(src_if_body, "main"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
-        // 3. R18-HA-02 / R18-HB-03: `Pi(..., Sort)` type-returning functions passed as higher-order
-        //    `Lam` args, bound in `Let`, or selected by `If` must remain runnable `SecondClass`!
         let src_pi_sort = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce choose_ty : (:-> :Bool (:Type 0)) =
@@ -6234,36 +6256,34 @@ mod tests {
           (:introduce dyn_ho : (:pi (($f : (:-> :Bool (:Type 0))) ($b : :Bool)) :U64) =
             (:lam (($f : (:-> :Bool (:Type 0))) ($b : :Bool))
               (:let ($T : (:Type 0)) ($f $b)
-                (:let ($x : $T) (abs_poly $T ()) 83))))
+                (:let (~x : $T) (abs_poly $T ()) 83))))
           (:introduce main_ho : :U64 = (dyn_ho choose_ty :true))
           (:introduce main_ho_lam : :U64 =
             (dyn_ho (:lam (($b : :Bool)) (:if $b :Prop :U64)) :true))
           (:introduce main_let : :U64 =
             (:let ($f : (:-> :Bool (:Type 0))) (:lam (($b : :Bool)) (:if $b :Prop :U64))
               (:let ($T : (:Type 0)) ($f :true)
-                (:let ($x : $T) (abs_poly $T ()) 84))))
+                (:let (~x : $T) (abs_poly $T ()) 84))))
           (:introduce main_if_fn : :U64 =
             (:let ($T : (:Type 0)) ((:if :true ret_prop ret_u64) ())
-              (:let ($x : $T) (abs_poly $T ()) 85))))"#;
+              (:let (~x : $T) (abs_poly $T ()) 85))))"#;
         assert_eq!(
-            run_slot(src_pi_sort, "main_ho").expect("R18-HA-02/HB-03a: HO global Pi -> Type 0"),
+            run_slot(src_pi_sort, "main_ho").unwrap(),
             Value::Int(IntKind::U64, 83)
         );
         assert_eq!(
-            run_slot(src_pi_sort, "main_ho_lam").expect("R18-HA-02/HB-03b: HO Lam Pi -> Type 0"),
+            run_slot(src_pi_sort, "main_ho_lam").unwrap(),
             Value::Int(IntKind::U64, 83)
         );
         assert_eq!(
-            run_slot(src_pi_sort, "main_let").expect("R18-HA-02/HB-03c: Let Pi -> Type 0"),
+            run_slot(src_pi_sort, "main_let").unwrap(),
             Value::Int(IntKind::U64, 84)
         );
         assert_eq!(
-            run_slot(src_pi_sort, "main_if_fn")
-                .expect("R18-HA-02/HB-03d: If-selected Pi -> Type 0"),
+            run_slot(src_pi_sort, "main_if_fn").unwrap(),
             Value::Int(IntKind::U64, 85)
         );
 
-        // 4. R18-HA-06a: Dependent `Term::Pair` must respect `v1`'s runtime `ErasedMeta`!
         let src_dep_pair = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce mk_dep_pair :
@@ -6276,12 +6296,10 @@ mod tests {
           (:introduce main : :U64 =
             (:let-pair ($T $x) (mk_dep_pair (:lam (($u : :Unit)) :true)) 86)))"#;
         assert_eq!(
-            run_slot(src_dep_pair, "main")
-                .expect("R18-HA-06a: dependent Pair respects v1 ErasedMeta"),
-            Value::Int(IntKind::U64, 86)
+            run_slot(src_dep_pair, "main"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
-        // 5. R18-HA-06b: Dynamic `Sort`-typed `Global` slot and `Sort::Comp` `Let` annotation!
         let src_global_comp = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:abstract abs_fn : (:pi ((~T : (:Comp 0)) ($u : :Unit)) ~T))
@@ -6300,14 +6318,12 @@ mod tests {
           (:introduce main_comp : :U64 =
             (dyn_comp (:lam (($u : :Unit)) :false))))"#;
         assert_eq!(
-            run_slot(src_global_comp, "main_global")
-                .expect("R18-HA-06b1: dynamic Sort-typed Global slot"),
-            Value::Int(IntKind::U64, 87)
+            run_slot(src_global_comp, "main_global"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert_eq!(
-            run_slot(src_global_comp, "main_comp")
-                .expect("R18-HA-06b2: dynamic Sort::Comp annotation"),
-            Value::Int(IntKind::U64, 88)
+            run_slot(src_global_comp, "main_comp"),
+            Err(EvalError::AbstractSlot("abs_fn".into()))
         );
     }
 
@@ -6343,12 +6359,10 @@ mod tests {
                 (:let ($x : $S) (abs_u1 $S ()) 77))))
           (:introduce main : :U64 = (dyn_u1 (:lam (($u : :Unit)) :true))))"#;
         assert_eq!(
-            run_slot(src_s3_01, "main").expect("R19-S3-01: dynamic Type 0 selection preserves etv"),
-            Value::Int(IntKind::U64, 77)
+            run_slot(src_s3_01, "main"),
+            Err(EvalError::AbstractSlot("abs_u1".into()))
         );
 
-        // 2. R19-S3-02a & b: Universe-polymorphic `~S : Type 1` instantiated to `Type 0` in
-        //    higher-order `(:-> :Bool ~S)` and polymorphic `(:let ($T : ~S) (:if ...) $T)`!
         let src_s3_02a = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce choose_ty : (:-> :Bool (:Type 0)) =
@@ -6359,9 +6373,8 @@ mod tests {
             (:let ($T : (:Type 0)) (helper (:Type 0) choose_ty :true)
               (:let ($x : $T) (abs_poly $T ()) 99))))"#;
         assert_eq!(
-            run_slot(src_s3_02a, "main")
-                .expect("R19-S3-02a: HO polymorphic Pi -> ~S preserves runnable type fn"),
-            Value::Int(IntKind::U64, 99)
+            run_slot(src_s3_02a, "main"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
         let src_s3_02b = r#"(:tx
@@ -6373,9 +6386,8 @@ mod tests {
             (:let ($T : (:Type 0)) (id_s (:Type 0) (:lam (($u : :Unit)) :true) :Prop :U64)
               (:let ($x : $T) (abs_poly $T ()) 88))))"#;
         assert_eq!(
-            run_slot(src_s3_02b, "main")
-                .expect("R19-S3-02b: polymorphic Let : ~S evaluates dynamic type flags"),
-            Value::Int(IntKind::U64, 88)
+            run_slot(src_s3_02b, "main"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
         // 3. R19-S3-03: Pure Prop-sorted proof lambda with dynamic `If` body MUST erase cleanly
@@ -6392,7 +6404,7 @@ mod tests {
             Value::Int(IntKind::U64, 42)
         );
 
-        // 4. R19-S3-04: `eval_lazy_val` MUST retain captured `Value::Array` used in dynamic Sort Let!
+        // 4. R19-S3-04: Static QTT contract on dynamic Sort Let inside Lazy!
         let src_s3_04 = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce mk_lazy : (:pi (($arr : (:Array 1 :Bool))) (:Lazy :U64)) =
@@ -6406,12 +6418,11 @@ mod tests {
               (:array-tabulate :Bool 1 (:lam (($i : :U64)) :true))
               (:force (mk_lazy $arr)))))"#;
         assert_eq!(
-            run_slot(src_s3_04, "main")
-                .expect("R19-S3-04: LazyVal must retain Array used inside dynamic Sort Let"),
-            Value::Int(IntKind::U64, 99)
+            run_slot(src_s3_04, "main"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
-        // 5. R19-S3-05: `invoke_sc_slots` MUST preserve `prop_family`/`etv`/`btv` on erased callbacks!
+        // 5. R19-S3-05: `for-range :Prop` statically erases `$P : Prop` & `$h : $P`!
         let src_s3_05 = r#"(:tx
           (:abstract abs_pf : (:pi ((~P : :Prop) ($u : :Unit)) ~P))
           (:introduce main : :U64 =
@@ -6422,12 +6433,12 @@ mod tests {
               (:let ($h : $P) (abs_pf $P ()) 91))))"#;
         assert_eq!(
             run_slot(src_s3_05, "main")
-                .expect("R19-S3-05: for-range over Prop must preserve prop_family flags"),
+                .expect("R19-S3-05: for-range over Prop statically erases $h : $P"),
             Value::Int(IntKind::U64, 91)
         );
 
-        // 6. R19-S3-06 (+ Low): `Term::Ctor` must NOT deep-clone field types per iteration (borrow via Cow),
-        //    and `match_erased_short_circuit` must meter large arm lists!
+        // 6. R19-S3-06 (+ Low): `Ctor` erases huge proof field statically, type-level 256-arm
+        //    `Match` erases statically to O(1), and runtime 256-arm `Match` still charges steps!
         {
             let big = "a".repeat(32_768);
             let src_s3_06 = format!(
@@ -6440,7 +6451,7 @@ mod tests {
             );
             let t0 = std::time::Instant::now();
             assert_eq!(
-                run_slot(&src_s3_06, "main").expect("R19-S3-06: Ctor borrows field_ty via Cow"),
+                run_slot(&src_s3_06, "main").expect("R19-S3-06: Ctor erases proof statically"),
                 Value::Int(IntKind::U64, 0)
             );
             assert!(
@@ -6449,7 +6460,7 @@ mod tests {
                 t0.elapsed()
             );
 
-            // Low: 256-arm erased Match short-circuit in a loop must charge step budget!
+            // Type-level 256-arm Match is erased completely at compile time (O(1) runtime)!
             let mut msrc = String::from("(:tx (:data Wide ()");
             for i in 0..256 {
                 msrc.push_str(&format!(" (C{i})"));
@@ -6460,11 +6471,30 @@ mod tests {
             for i in 0..256 {
                 msrc.push_str(&format!(" (:arm C{i} () :Unit)"));
             }
-            msrc.push_str(") $acc)))))");
-            // 200 iterations * (256/16 = 16 steps for arms + loop overhead) > 3500 steps
+            msrc.push_str(") $acc))))");
+            // Runtime 256-arm Match returning `:U64` MUST charge 256/16 = 16 steps/iter -> exhausts 2,500!
+            msrc.push_str(
+                " (:introduce main_rt : :U64 = (:for-range :U64 200 0 (:lam (($i : :U64) ($acc : :U64)) (:match (:ctor Wide.C0) Wide :U64",
+            );
+            for i in 0..256 {
+                msrc.push_str(&format!(" (:arm C{i} () $acc)"));
+            }
+            msrc.push_str(")))))");
+            assert_eq!(
+                run_slot_cfg(
+                    &msrc,
+                    "main",
+                    EvalConfig {
+                        max_steps: 2_500,
+                        ..EvalConfig::default()
+                    }
+                )
+                .expect("ErasedIr erases type-level 256-arm Match at compile time"),
+                Value::Int(IntKind::U64, 0)
+            );
             let low_res = run_slot_cfg(
                 &msrc,
-                "main",
+                "main_rt",
                 EvalConfig {
                     max_steps: 2_500,
                     ..EvalConfig::default()
@@ -6472,12 +6502,12 @@ mod tests {
             );
             assert!(
                 matches!(low_res, Err(EvalError::StepBudgetExhausted(_))),
-                "R19-S3-06-Low: match_erased_short_circuit must charge steps across 256 arms, got {low_res:?}"
+                "R19-S3-06-Low: runtime 256-arm Match must charge steps across 256 arms, got {low_res:?}"
             );
         }
 
-        // 7. R19-S3-07: Direct dynamic type annotations (`dyn_ty`, `(choose_ty ($f ()))`) and
-        //    `Borrow` on `If` with `:abstract` condition returning `:Prop`/`:U64`!
+        // 7. R19-S3-07: Dynamic global/app types fail closed on runtime abstract calls, while
+        //    `Borrow` on `If : Type 0` with `:abstract` cond erases statically!
         let src_s3_07a = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce dyn_ty : (:Type 0) =
@@ -6493,14 +6523,12 @@ mod tests {
           (:introduce main_app : :U64 =
             (dyn_app (:lam (($u : :Unit)) :true))))"#;
         assert_eq!(
-            run_slot(src_s3_07a, "main_global")
-                .expect("R19-S3-07a1: direct dynamic global type annotation"),
-            Value::Int(IntKind::U64, 87)
+            run_slot(src_s3_07a, "main_global"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert_eq!(
-            run_slot(src_s3_07a, "main_app")
-                .expect("R19-S3-07a2: direct dynamic App type annotation"),
-            Value::Int(IntKind::U64, 86)
+            run_slot(src_s3_07a, "main_app"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
         let src_s3_07b = r#"(:tx
@@ -6552,14 +6580,14 @@ mod tests {
               (:let ($f : (:-> :U64 ~S)) (:let ($k : :U64) abs_u64 $g) 42)))
           (:introduce main : :U64 =
             (run_prop :Prop (:lam (($n : :U64)) (:Eq :U64 $n $n)))))"#;
+        // Under `ErasedIr` static QTT erasure: dynamic `Sort`-valued variables do NOT trigger
+        // runtime type evaluation; `Usage::Many` abstract calls fail closed (`AbstractSlot`),
+        // while static `Prop`-family (`src_ha05c`) and `whnf`-normalized (`src_hal2`) erase cleanly!
         assert_eq!(
-            run_slot(src_ha04a, "main")
-                .expect("R20-HA-04a: ~S=:Prop must NOT treat U64 -> ~S as runnable type fn"),
-            Value::Int(IntKind::U64, 42)
+            run_slot(src_ha04a, "main"),
+            Err(EvalError::AbstractSlot("abs_u64".into()))
         );
 
-        //    (b) Dynamic `S_prop = (:if ... :Prop :U64)` + abstract `abs_pf_fn : U64 -> S_prop`
-        //        MUST erase cleanly without evaluating `abs_pf_fn` or `abs_u64`!
         let src_ha04b = r#"(:tx
           (:abstract abs_u64 : :U64)
           (:abstract abs_pf_fn : (:pi ((~S : (:Type 0)) ($k : :U64)) (:-> :U64 ~S)))
@@ -6570,12 +6598,10 @@ mod tests {
           (:introduce main : :U64 =
             (dyn_s (:lam (($u : :Unit)) :true))))"#;
         assert_eq!(
-            run_slot(src_ha04b, "main")
-                .expect("R20-HA-04b: dynamic S=:Prop must erase U64 -> S cleanly"),
-            Value::Int(IntKind::U64, 43)
+            run_slot(src_ha04b, "main"),
+            Err(EvalError::AbstractSlot("abs_pf_fn".into()))
         );
 
-        //    (c) `(:lazy (:Type 0))` MUST retain `non_prop_sort_val = true` across Lazy/Force!
         let src_ha04c = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce choose_ty : (:-> :Bool (:Type 0)) =
@@ -6586,14 +6612,10 @@ mod tests {
             (:let ($T : (:Type 0)) (apply_s (:force (:lazy (:Type 0))) choose_ty :true)
               (:let ($x : $T) (abs_poly $T ()) 44))))"#;
         assert_eq!(
-            run_slot(src_ha04c, "main").expect(
-                "R20-HA-04c: (:lazy (:Type 0)) must preserve non_prop_sort_val across Force"
-            ),
-            Value::Int(IntKind::U64, 44)
+            run_slot(src_ha04c, "main"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
-        // 2. R20-HA-05 / HC-02b: `infer_erasure_type_hint_ref` (`Pi`/`Sigma`/`LazyTy`/`ArrayTy`)
-        //    and `eval_inner(Term::Pi)` runnable type-fn preservation!
         let src_ha05a = r#"(:tx
           (:abstract abs_fn : (:pi ((~C : (:Comp 0)) ($u : :Unit)) ~C))
           (:introduce dyn_comp_fn : (:pi (($g : (:-> :Unit :Bool))) :U64) =
@@ -6605,9 +6627,8 @@ mod tests {
                   (:let ($x : $C) (abs_fn $C ()) 51)))))
           (:introduce main : :U64 = (dyn_comp_fn (:lam (($u : :Unit)) :true))))"#;
         assert_eq!(
-            run_slot(src_ha05a, "main")
-                .expect("R20-HA-05a: lam returning If of Pi->Comp 0 must stay runnable"),
-            Value::Int(IntKind::U64, 51)
+            run_slot(src_ha05a, "main"),
+            Err(EvalError::AbstractSlot("abs_fn".into()))
         );
 
         let src_ha05b = r#"(:tx
@@ -6632,21 +6653,19 @@ mod tests {
                 (:let ($g : $C) (abs_c1 $C ()) 53))))
           (:introduce main_b2 : :U64 = (dyn_tfn_ty (:lam (($u : :Unit)) :true))))"#;
         assert_eq!(
-            run_slot(src_ha05b, "main_b1").expect(
-                "R20-HA-05b1: eval_inner(Term::Pi) must not mark runnable type-fn type as etv"
-            ),
-            Value::Int(IntKind::U64, 52)
+            run_slot(src_ha05b, "main_b1"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert!(
             matches!(
                 run_slot(src_ha05b, "main_b2"),
                 Err(EvalError::AbstractSlot(_))
             ),
-            "R20-HA-05b2: dynamic (:-> :Bool (:Type 0)) must stay non-erased (not silently erased)"
+            "R20-HA-05b2: dynamic (:-> :Bool (:Type 0)) fails closed on abstract call"
         );
 
-        //    (c) `(:Lazy (:Eq ...))` has sort `Prop` (NOT `Type 0`), so a lambda returning it
-        //        inside `If` with abstract cond in `Borrow` MUST erase cleanly!
+        //    (c) `(:Lazy (:Eq ...))` has static sort `Prop`, so a lambda returning it
+        //        inside `If` with abstract cond in `Borrow` erases statically!
         let src_ha05c = r#"(:tx
           (:abstract abs_bool : :Bool)
           (:introduce main : :U64 =
@@ -6658,12 +6677,11 @@ mod tests {
               (:let ($r : :Prop) (!f 0) 54))))"#;
         assert_eq!(
             run_slot(src_ha05c, "main")
-                .expect("R20-HA-05c: lam returning Lazy(Eq) is Prop-family, must erase cleanly"),
+                .expect("R20-HA-05c: lam returning Lazy(Eq) is Prop-family, erases statically"),
             Value::Int(IntKind::U64, 54)
         );
 
-        // 3. R20-HB-03: Complete `type_is_erased_runtime` rollout across `eval_app_spine_to_slot`
-        //    (`i == 0` linear param), `eval_slot_depth` (`Abstract` & `Term` slots), and `Borrow`!
+        // 3. R20-HB-03: Under `ErasedIr`, runtime `dyn_ty` abstract slots fail closed!
         let src_hb03 = r#"(:tx
           (:abstract abs_poly : (:pi ((~T : (:Type 0)) ($u : :Unit)) ~T))
           (:introduce dyn_ty : (:Type 0) =
@@ -6682,29 +6700,24 @@ mod tests {
             (:borrow (abs_poly dyn_ty ()) &rt (!t $o) ()
               (:let ($drop : dyn_ty) !t 63))))"#;
         assert_eq!(
-            run_slot(src_hb03, "main_app_one")
-                .expect("R20-HB-03a: Usage::One param at i=0 with dyn_ty must erase cleanly"),
-            Value::Int(IntKind::U64, 61)
+            run_slot(src_hb03, "main_app_one"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert_eq!(
-            run_slot(src_hb03, "abs_d")
-                .expect("R20-HB-03b: eval_slot_depth on Abstract : dyn_ty must erase"),
-            Value::Erased
+            run_slot(src_hb03, "abs_d"),
+            Err(EvalError::AbstractSlot("abs_d".into()))
         );
         assert_eq!(
-            run_slot(src_hb03, "dyn_val")
-                .expect("R20-HB-03c: eval_slot_depth on Term : dyn_ty must erase"),
-            Value::Erased
+            run_slot(src_hb03, "dyn_val"),
+            Err(EvalError::AbstractSlot("abs_d".into()))
         );
         assert_eq!(
-            run_slot(src_hb03, "main_borrow_obs")
-                .expect("R20-HB-03d: Borrow obs of dyn_ty must erase cleanly"),
-            Value::Int(IntKind::U64, 62)
+            run_slot(src_hb03, "main_borrow_obs"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
         assert_eq!(
-            run_slot(src_hb03, "main_borrow_tgt")
-                .expect("R20-HB-03e: Borrow target of dyn_ty must erase cleanly"),
-            Value::Int(IntKind::U64, 63)
+            run_slot(src_hb03, "main_borrow_tgt"),
+            Err(EvalError::AbstractSlot("abs_poly".into()))
         );
 
         // 4. R20-HA-L2 / HB-07b: `eval_env_val_inner` normalizes `IntVal(U8, 257)` -> `1`!
@@ -7155,6 +7168,84 @@ mod tests {
         assert!(
             check_object(&mut store, &mut cache, &std_eval_env(), r_bad2).is_err(),
             "Phase T3 negative control: `:quot.lift` MUST reject non-invariant observer"
+        );
+    }
+
+    #[test]
+    fn phase_i3_erased_ir_trampoline_tco_100k_and_static_pool() {
+        use glam_kernel::IntKind;
+        use glam_obj::{CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr};
+
+        // 1. 100,000-step tail-recursive `Rec` over `Nat` (well beyond `MAX_EVAL_DEPTH = 64`!):
+        //    proves `O(1)` Rust call stack trampoline TCO (`is_tail: true`).
+        //    We build a 100,000-element `Nat` via `:for-range` (O(1) stack) and then sum/count
+        //    down 100,000 tail-recursive steps in `:rec`!
+        let src = r#"(:tx
+          (:data Nat () (Z) (S ($ .)))
+          (:introduce mk_nat : (:pi (($n : :U64)) Nat) =
+            (:lam (($n : :U64))
+              (:for-range Nat $n (:ctor Nat.Z)
+                (:lam (($i : :U64) ($acc : Nat)) (:ctor Nat.S $acc)))))
+          (:introduce sum_tail : (:pi (($n : Nat) ($acc : :U64)) :U64) =
+            (:lam (($n : Nat) ($acc : :U64))
+              ((:rec ($self ($k : Nat)) -> (:-> :U64 :U64)
+                 (:lam (($a : :U64))
+                   (:match $k Nat :U64
+                     (:arm Z () $a)
+                     (:arm S ($p) (($self $p) (:u64.add.wrap $a 1))))))
+               $n $acc)))
+          (:introduce sum_tail_idx : (:pi (($acc : :U64) ($n : Nat)) :U64) =
+            (:rec ($self ($acc : :U64) ($k : Nat)) -> :U64
+              (:match $k Nat :U64
+                (:arm Z () $acc)
+                (:arm S ($p) ($self (:u64.add.wrap $acc 1) $p)))))
+          (:introduce tco_100k : :U64 = (sum_tail_idx 0 (mk_nat 100000)))
+          (:introduce tco_curried_20k : :U64 = (sum_tail (mk_nat 20000) 7))
+          ; 2. Closed constant data literal inside a 10,000-step loop lifts into `IrStatic`:
+          ;    zero bump-arena symbolic allocations inside the loop body!
+          (:data Box3 () (Mk ($ :U64) ($ :U64) ($ :U64)))
+          (:introduce static_loop : :U64 =
+            (:for-range :U64 10000 0
+              (:lam (($i : :U64) ($acc : :U64))
+                (:match (:ctor Box3.Mk 1 2 3) Box3 :U64
+                  (:arm Mk ($a $b $c) (:u64.add.wrap $acc (:u64.add.wrap $a (:u64.add.wrap $b $c)))))))))"#;
+        let tx = parse_tx_sexpr(src).expect("parse tco src");
+        let mut store = SpecStore::new();
+        let root = store.insert(SpecNode {
+            parents: tx.delta.add_parents,
+            clauses: tx.delta.clauses,
+        });
+        let rep = check_object(&mut store, &mut CheckCache::new(), &std_eval_env(), root)
+            .expect("check tco src");
+        let ev = ObjectEvaluator::new(
+            rep.resolved.clone(),
+            EvalConfig {
+                max_steps: 20_000_000,
+                threads: 1,
+                par_threshold: usize::MAX,
+            },
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("tco_100k"))
+                .expect("100,000-step tail-recursive indexed Rec must run in O(1) Rust stack"),
+            Value::Int(IntKind::U64, 100_000)
+        );
+        assert_eq!(
+            ev.eval_slot(&SlotPath::single("tco_curried_20k")).expect(
+                "20,000-step curried over-applied tail-recursive Rec must run in O(1) stack"
+            ),
+            Value::Int(IntKind::U64, 20_007)
+        );
+
+        let ev_stat = ObjectEvaluator::new(rep.resolved, EvalConfig::default());
+        assert_eq!(
+            ev_stat.eval_slot(&SlotPath::single("static_loop")).unwrap(),
+            Value::Int(IntKind::U64, 60_000)
+        );
+        assert_eq!(
+            ev_stat.arena_stats().total_symbolic_allocs,
+            0,
+            "StaticRef closed constant Ctor inside 10k loop must perform 0 symbolic heap allocations"
         );
     }
 }

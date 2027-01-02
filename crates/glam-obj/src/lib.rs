@@ -10,6 +10,7 @@ pub mod c3;
 pub mod cache;
 pub mod envelope;
 pub mod infer;
+pub mod ir;
 pub mod path;
 pub mod resolve;
 pub mod sexpr;
@@ -30,6 +31,13 @@ pub use envelope::{
     collect_delta_refs, collect_spec_refs, pack_spec_envelope, unpack_spec_envelope,
 };
 pub use infer::builtin_runtime_env;
+pub use ir::{
+    IrArena, IrArm, IrId, IrNode, IrOwn, IrRange, IrStatic, build_layer_kernel_env,
+    build_slot_kernel_env, build_term_kernel_env, compile_layer_to_ir,
+    compile_layer_to_ir_with_ind_cache, compile_object_to_ir, compile_slot_to_ir,
+    compile_term_to_ir, is_statically_erased_contract, layer_sort_table, lower_term_to_ir,
+    lower_untyped_layer_to_ir, lower_untyped_term_to_ir, slot_sort_table,
+};
 pub use path::{EdgeMap, ForbiddenPath, PathMap, SlotPath};
 pub use resolve::{ResolvedObject, ResolvedSlot, SlotLayer, resolve_object};
 pub use sexpr::{

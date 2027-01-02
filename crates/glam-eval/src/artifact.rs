@@ -416,12 +416,7 @@ impl LazyArtifact {
                 Some(LazyThunk::Generic(f)) => f(),
                 Some(LazyThunk::EvalLazyBlob { ev, handle }) => {
                     let res = match &handle {
-                        Value::Lazy(lh) => match ev.eval_term_with_flags(
-                            &lh.expr,
-                            &lh.env_data,
-                            &lh.env_type_flags,
-                            &lh.env_ty_hints,
-                        ) {
+                        Value::Lazy(lh) => match ev.force_lazy_handle(lh) {
                             Ok(v) if matches!(v, Value::Bytes(_)) => Ok(Artifact::Blob(
                                 BlobRope::from_arc_bytes(v.into_bytes_arc().unwrap()),
                             )),
