@@ -1,7 +1,7 @@
 # Pre-Phase-5 Post-Overhaul Audit Plan (Paired V+H Convergence)
 
 - **Date:** 2027-01-02
-- **Status:** Active — Round 1 Vertical (`R1-V`) **CLOSED** (`39/39` C/H/M + `5/5` L fixed across Waves `R1V-1..6`); Round 1 Horizontal (`R1-H`) starting (quota: up to **3 paired rounds** = 6 alternating passes)
+- **Status:** Active — Round 1 (`R1-V` + `R1-H`) **CLOSED** (`59/59` C/H/M + `7/7` L fixed across 11 waves); advancing to Round 2 Vertical (`R2-V`) (quota: up to **3 paired rounds** = 6 alternating passes)
 - **Baseline Commit:** `45f285d` (`origin/main` synced; post-`ErasedIr`, GADT+Quotient, Linear-State-Lenses, `FlatSlab`/`BytesCodec`, `AutoPar`, and Deterministic Concurrency C1–C5; `237/237` fast [`14.884s`], `27/27` stress incl. `shuttle`/`loom`, `9/9` guardrails, `kernel_loc = 6,013 <= 6,030`, Lean 4.37.1 `23/23` Lake jobs / `42` `#print axioms` theorems / `0 sorryAx`)
 - **Predecessor:** [`PrePhase5Audit-2026-12-30.md`](PrePhase5Audit-2026-12-30.md) *(Archived — R1–R20 `569/569` C/H/M closed at `5f5955f`)*
 
@@ -50,8 +50,9 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
 
 | Round | Pass | Base Commit | C | H | M | L | Confirmed Actionable (C/H/M) | Fixed | Post-Fix Commit | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **R1** | `R1-V` (S1–S5) | `45f285d` | 2 | 12 | 25 | 5 | **39** (+ 5 L) | **39/39** (+ 5/5 L) | Wave `R1V-6` merge | 6 waves (`R1V-1..6`); `246/246` fast (`17.1s`), `28/28` stress, `9/9` guardrails, Lean `23/23` jobs + `24/24` exports checked live by Lean 4.37.1 |
-| **R1** | `R1-H` (HA–HC) | post-`R1V-6` | — | — | — | — | *(in progress)* | — | — | Cross-cutting horizontal pass on post-`R1-V` `main` |
+| **R1** | `R1-V` (S1–S5) | `45f285d` | 2 | 12 | 25 | 5 | **39** (+ 5 L) | **39/39** (+ 5/5 L) | `141d6ce` | 6 waves (`R1V-1..6`); `246/246` fast (`17.1s`), `28/28` stress, `9/9` guardrails, Lean `23/23` jobs + `24/24` exports checked live by Lean 4.37.1 |
+| **R1** | `R1-H` (HA–HC) | `141d6ce` | 1 | 10 | 9 | 2 | **20** (+ 2 L) | **20/20** (+ 2/2 L) | Wave `R1H-5` merge | 5 waves (`R1H-1..5`); `252/252` fast (`17.1s`), `28/28` stress, `9/9` guardrails (`kernel_loc=6171<=6175`), live Lean 4.37.1 verified |
+| **R2** | `R2-V` (S1–S5) | post-`R1H-5` | — | — | — | — | *(in progress)* | — | — | Round 2 vertical pass on clean post-`R1-H` `main` |
 
 ---
 
@@ -108,3 +109,33 @@ Of the 8 Lows kept deferred at the end of `PrePhase5Audit-2026-12-30.md`, **2 we
   - `R1V-S5-07` (Low): Cleaned up `.tmp.*` on `fs::write` error in `put_artifact_blob` and eliminated `exists()`/`read()` TOCTOU in `get_artifact_blob`.
   - `R1V-S5-08` (Low): Added atomic `cas_put_envelopes_and_swap_ref` (`BEGIN IMMEDIATE`) so mismatched OCC swaps leave zero orphan CAS envelopes.
   - `R1V-S5-09` (Low): Enforced `MAX_PULL_ENVELOPES` before enqueuing high-fanout `refs` in `pull_cas_wavefront_checked`.
+
+### Pass `R1-H` (Horizontal Cross-Cutting HA–HC — Base `141d6ce` — **20/20 C/H/M + 2/2 L Fixed**)
+
+- **Wave `R1H-1` (`glam-kernel` + `glam-obj::cache`, commit `3fb748a`, merged `214c56d`):**
+  - `R1H-HC-01` (High): Froze `InductiveDecl.allows_large_elim: bool` at `register_inductive_group` time, hashed it into `hash_base_env`/`data_digest`, added `Env::remove`, and stripped shadowed `base_env` slot declarations from `env_with_data`/`schema_env` (`cache.rs`, completed in `ir.rs` in Wave `R1H-2`).
+  - `R1H-HB-04` (High): Replaced destructive `Env::copy_inductives_from` with non-destructive `Env::merge_inductives_from` across `check.rs`, `cache.rs`, `ir.rs`, `autopar.rs`, and `eval.rs`.
+  - `R1H-HB-09` (Medium): Enforced `forbid_prop_runtime_capture(..., "Match.Prop")` before zeroing `scrut_u` in `glam-kernel/src/check.rs` `Term::Match`.
+- **Wave `R1H-2` (`glam-obj::autopar`, `ir.rs`, `resolve.rs`, commit `3267858`, merged `fc043a3`):**
+  - `R1H-HB-01` (Critical): Checked overlapping `array_reads` across `Origin`/`Confluent`/`ArrayMod` in `autopar.rs::extract_trie_from_state_out`.
+  - `R1H-HA-02` / `R1H-HB-02` (High): Fixed `autopar.rs::remap_ir_levels_depth` `IrNode::ParState` `remap_bound` cutoff handling and made `remap_join_plan`/`remap_patch_spec` fail closed on unmapped levels.
+  - `R1H-HC-05` (High): Added reusable `abs_env_buf`/`unknown_env_buf`, `MAX_FREE_VARS_CACHE_ELEMS`, `MAX_CHAIN_CANDIDATES`, iterative `Let`/`LetPair`/`ParState` spine peeling, and `MAX_AUTOPAR_REWRITE_DEPTH` + `#[inline(never)]` in `autopar.rs`.
+  - `R1H-HC-06` (High): Added `MAX_SPECIALIZE_ENV_WORK` env-copy metering, `max_arena_nodes` check in `shift_ir_vars_depth`, and lowered `MAX_RESIDUALIZE_DEPTH = 96` in `ir.rs`.
+  - `R1H-HC-08` (Medium): `verify_confluent_op_laws` now walks and kernel-checks the full transitive concrete `(SlotPath, usize)` layer cone (rejecting `Abstract`/`Meta`/`Prior` at layer 0).
+  - `R1H-HC-09` (Medium): Metered `body_cost` and removed redundant `focused_body.clone()` in `resolve.rs` lens lowerings.
+- **Wave `R1H-3` (`glam-eval`, commit `eb838e4`, merged `68e2c63`):**
+  - `R1H-HA-01` / `R1H-HB-03` (High): Split `apply_sc_to_slot -> Result<EnvSlot, EvalError>` so curried `QuotLift` preserves `Comp(0, UNR)` second-class functions without `FirstClassFunctionEscaped`.
+  - `R1H-HC-02` (High): Bound `glam_obj::eval_cone_hash` on `IrNode::{Slot, Layer}`, `ParState::empty_slots`, and `ConfluentFold::op_slot` in `hash_ir_subgraph`.
+  - `R1H-HC-07` (Medium): Skipped `CompiledIr::local_cache` insertion when values contain `Value::Lazy(ir: Some(..))` (or `Value::Dir`), breaking `Arc<CompiledIr>` reference cycles.
+  - `R1H-HB-10` (Low): Added `LazyThunk::Panicked` sentinel in `LazyArtifact::try_get` so post-panic retries fail cleanly while preserving initial unwind semantics.
+- **Wave `R1H-4` (`glam-verify::lean_export`, commit `f572150`, merged `07b8b78`):**
+  - `R1H-HA-03` / `R1H-HB-06` / `R1H-HC-04` (High): Hardened `check_indices_disjoint` with `!d.is_prop` guard, `work_budget` + identical-DAG short-circuit, `ByteArray` `data.toList` `decide`/`injection`, `TopDecide`/`NestedInject` for `BitVec`, `Prop` `Sigma`/`PSigma` skip, and `build_export_env` opacity parity with `cache.rs` (live-checked with Lean 4.37.1).
+  - `R1H-HA-05` (Low): Computed per-field substructural `StructDecl` usages in `lean_export.rs::build_export_env` via `glam_obj::infer::type_resource_mode`.
+- **Wave `R1H-5` (`glam-db`, `glam-cli`, `scripts/metrics.py`, `guardrails.toml`):**
+  - `R1H-HC-03` (High): `eval_spec_slot` / `eval_spec_slot_in_project` and `glam eval` now run cached QTT `check_spec` before evaluating `ErasedIr`.
+  - `R1H-HB-05` (High): Tier 2 `land_draft` runs `verify_resolved_hoare_inner(..., local_only=true, persist_envelopes=false)` — ignoring `TrustedExternally` certs, rejecting `external:*` backends, and staging `Witness` envelopes into the same atomic `cas_put_envelopes_and_swap_ref` transaction as the rebased commit (zero orphan witnesses on CAS mismatch).
+  - `R1H-HA-04` (Medium): Made `vcs.rs::push_term_reads` exhaustive over `ObjTerm` (no `_ => {}`), capturing `FocusField`, `ZoomStruct`, `SplitState`, `UsingPi`, `UsingLam`, `Bundle`, and `BundleVar` schema/trait refs.
+  - `R1H-HB-07` & `R1H-HC-10` (Medium × 2): Added bounded `collect_base_ancestors` pruning to both `collect_draft_chain` (preventing pre-`base` historical witness sweep on merge drafts) and full-parent BFS `collect_intervening_changes` (capturing merge side-branch `RemoveTree`, `has_parent_mut`, `writes`, and `reads`).
+  - `R1H-HB-08` (Medium): Made `create_project` stage initial `Spec`+`Commit` envelopes atomically inside `cas_put_envelopes_and_swap_ref(None, ...)` and switched `open_draft` from `upsert_ref` to atomic `cas_swap_ref(None, ...)`.
+  - `R1H-HC-11` (Medium): Unconditionally included `Cargo.lock` in `compute_cone_hash` and expanded `guardrails.toml` stress cones to full transitive crate `src/` directories (`glam-cli/src`, `glam-solver/src`, `glam-verify/src`, `glam-{hash,kernel,obj,eval}/src`).
+  - *Test hardening:* Raised tight parallel-load timeout margins in `mutate.rs` (`25ms -> 150ms`) and `phase3_verified_elf64.rs` (`1500ms -> 5000ms`).

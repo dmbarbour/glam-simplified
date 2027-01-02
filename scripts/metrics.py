@@ -257,7 +257,8 @@ def compute_cone_hash(paths: list[str], features: list[str] | tuple[str, ...] = 
         h.update(f"FEATURES:{','.join(sorted_feats)}\n".encode())
     files: list[Path] = []
     effective_paths = list(paths)
-    if sorted_feats and "Cargo.lock" not in effective_paths:
+    # `R1H-HC-11`: always include `Cargo.lock` so dependency/solver upgrades invalidate every stress cone.
+    if "Cargo.lock" not in effective_paths:
         effective_paths.append("Cargo.lock")
     for raw in effective_paths:
         p = ROOT / raw

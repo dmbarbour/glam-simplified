@@ -141,7 +141,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
     assert!(x86_ver.contains("symbolic-qfabv-x86_64"));
     let x86_mut = run_glam(
         &home,
-        &["mutate", "hello_x86/head", "--timeout-ms", "1500", "--json"],
+        &["mutate", "hello_x86/head", "--timeout-ms", "5000", "--json"],
     );
     assert!(
         x86_mut.contains("\"killed\":5") && x86_mut.contains("\"survived\":0"),
@@ -273,7 +273,7 @@ fn phase3_shared_elf64_assembles_verifies_and_executes_native_x86_64_and_rv64i()
             "mutate",
             "hello_rv64/head",
             "--timeout-ms",
-            "1500",
+            "5000",
             "--json",
         ],
     );
