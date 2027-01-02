@@ -49,7 +49,12 @@ Guardrails are concrete, measured budgets configured in [`guardrails.toml`](../g
 ### D. Runtime Throughput, Scaling & Determinism
 - **Direct-style emission throughput (`LinearBuilder` + `ParallelAccum`)**: target **`<= 200` CPU instructions per emitted op** (measured via `perf` / microbenchmarks; >5,000x faster than the legacy ~1M instructions/op freer-monad overhead).
 - **Asymptotic scaling check (`n`, `2n`, `4n`)**: Benchmark core passes (C3 linearization, footprint caching, Merkle rope slicing, parallel pool merge) at `n`, `2n`, `4n` to catch accidental `O(n^2)` superlinear creep early (`<= O(n log n)` target).
-- **Parallel determinism invariant**: Every parallel pass asserts bit-identical BLAKE3 output hashes between `1` worker thread and `N` worker threads (`1-core == N-core`).
+- **Parallel determinism & five-layer concurrency assurance:** Every parallel pass asserts bit-identical BLAKE3 output hashes between `1` worker thread and `N` worker threads (`1-core == N-core`), reinforced by five red-green concurrency layers:
+  1. Zero-dep `#[cfg(test)]` adversarial schedules (`SchedulePolicy`: skewed chunk splits, reverse/exhaustive `k!` branch permutations, yield skew, step-budget cliffs) and seeded `autopar` differential fuzzing (`glam-eval`, `glam-verify`).
+  2. Zero-dep deterministic `#[cfg(test)]` rendezvous barriers forcing exact multi-connection OCC collision windows (`FF→Tier1/Tier2/Tier3`, double-retry cascade, CAS rename races), mutant cancel/panic handshakes, and lock-free `ConnGuard` cap saturation without `thread::sleep` flakiness (`glam-db`, `glam-verify`, `glam-cli`).
+  3. Feature-gated `shuttle` PCT randomized interleaving (`--features shuttle`, depth 3, with `shuttle::replay` base64 schedule pinning) routed via zero-cost `sync.rs` shims (`0` default third-party deps).
+  4. Feature-gated `loom` exhaustive DPOR (`--features loom`) verifying weak-memory orderings and deadlock freedom across `LazyArtifact`, `MultiThreadSlotGuard`, `ArenaTracker`, and `ObjectEvaluator`'s 4-`RwLock` hierarchy; both `shuttle` and `loom` targets are cone-gated in `guardrails.toml`.
+  5. Zero-dependency Lean 4.37.1 (`--trust=0`) non-interference and order-invariance proofs for `autopar` (`formal/lean/GlamKernel/AutoPar.lean`).
 
 ### E. Tiny Trusted Computing Base (TCB)
 - **`glam-kernel` size budget**: target **`<= 3,000` LOC** (kept tight to preserve manual auditability and post-bootstrap Lean 4 verification), zero unsafe code, zero IO, zero heavy dependencies.

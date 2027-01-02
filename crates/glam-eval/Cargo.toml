@@ -4,10 +4,25 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+shuttle = ["dep:shuttle"]
+loom = ["dep:loom"]
+
 [dependencies]
 glam-hash = { path = "../glam-hash" }
 glam-kernel = { path = "../glam-kernel" }
 glam-obj = { path = "../glam-obj" }
+shuttle = { version = "0.9", optional = true }
+loom = { version = "0.7", optional = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "shuttle_concurrency_stress"
+required-features = ["shuttle"]
+
+[[test]]
+name = "loom_sync_stress"
+required-features = ["loom"]

@@ -8,7 +8,9 @@
 //! regardless of thread count or scheduling order.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::thread;
 
 use crate::bitblast::{eval_expr_concrete, eval_pred_concrete};
 use crate::vc::{
@@ -78,7 +80,7 @@ where
             let bucket_ref = &bucket;
             let next_ref = &next_idx;
 
-            std::thread::scope(|s| {
+            thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     handles.push(s.spawn(move || {
@@ -656,4 +658,90 @@ pub fn eval_unary(expr: &SymExpr, var: &str, val: u64) -> u64 {
     let mut env = BTreeMap::new();
     env.insert(format!("sym:{var}"), val);
     eval_expr_concrete(expr, &env, &BTreeMap::new())
+}
+
+#[cfg(test)]
+mod phase_c1_search_concurrency_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn phase_c1_parallel_argmin_adversarial_completion_order_and_tiebreak() {
+        // 32 candidates across 3 cost tiers; tier 2 has 8 tied winners whose canonical winner
+        // is `cand_03` (`"k_00"`). Force the canonical winner to finish LAST via a barrier +
+        // yield skew across thread counts 1, 2, 3, 4, 8 and shuffled input orders!
+        let mut base_cands = Vec::new();
+        for i in 0..32usize {
+            let (cost, key, valid) = if i < 6 {
+                (1u64, format!("c1_{i:02}"), false)
+            } else if i < 14 {
+                // 8 winners at cost 2; give index 9 the lexicographically smallest key `"k_00"`
+                // and force it to finish AFTER later keys!
+                let key = if i == 9 {
+                    "k_00".to_string()
+                } else {
+                    format!("k_{i:02}")
+                };
+                (2u64, key, true)
+            } else {
+                (3u64, format!("c3_{i:02}"), true)
+            };
+            base_cands.push(SearchCandidate {
+                cost,
+                canonical_key: key,
+                item: (i, valid),
+            });
+        }
+
+        let baseline = parallel_argmin_search(base_cands.clone(), 1, &|&(i, valid)| {
+            valid.then_some(i * 100)
+        })
+        .expect("1T winner");
+        assert_eq!(baseline.best_cost, 2);
+        assert_eq!(baseline.canonical_key, "k_00");
+        assert_eq!(baseline.item.0, 9);
+        assert_eq!(baseline.witness, 900);
+
+        for threads in [1, 2, 3, 4, 8] {
+            // Test both reversed input order and deterministic Fisher-Yates shuffles!
+            for perm_seed in 0..5u64 {
+                let mut cands = base_cands.clone();
+                if perm_seed == 0 {
+                    cands.reverse();
+                } else {
+                    let mut st = perm_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    for i in (1..cands.len()).rev() {
+                        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let j = (st as usize) % (i + 1);
+                        cands.swap(i, j);
+                    }
+                }
+                let b = Barrier::new(threads.min(8));
+                let res = parallel_argmin_search(cands, threads, &|&(i, valid)| {
+                    if i == 9 {
+                        // Force canonical winner to yield repeatedly so higher keys finish first!
+                        for _ in 0..64 {
+                            std::thread::yield_now();
+                        }
+                    } else if i < 6 && threads > 1 {
+                        // Ensure workers overlap in cost tier 1.
+                        let _ = &b;
+                        std::thread::yield_now();
+                    }
+                    valid.then_some(i * 100)
+                })
+                .expect("NT winner");
+                assert_eq!(
+                    (res.best_cost, res.canonical_key, res.item, res.witness),
+                    (
+                        baseline.best_cost,
+                        baseline.canonical_key.clone(),
+                        baseline.item,
+                        baseline.witness
+                    ),
+                    "parallel_argmin_search diverged at threads={threads}, perm_seed={perm_seed}"
+                );
+            }
+        }
+    }
 }

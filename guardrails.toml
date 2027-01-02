@@ -402,3 +402,108 @@ cone = [
   "crates/glam-db/src",
   "crates/glam-cli/tests/track8_concentric_scaling.rs",
 ]
+
+[[stress_tests]]
+name = "stress_test_shuttle_lazy_artifact_and_blob_rope_races"
+package = "glam-eval"
+target = "shuttle_concurrency_stress"
+features = ["shuttle"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-eval/src",
+  "crates/glam-eval/tests/shuttle_concurrency_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_shuttle_object_evaluator_locks_and_parallel_combinators"
+package = "glam-eval"
+target = "shuttle_concurrency_stress"
+features = ["shuttle"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-obj/src/autopar.rs",
+  "crates/glam-obj/src/ir.rs",
+  "crates/glam-eval/src",
+  "crates/glam-eval/tests/shuttle_concurrency_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_shuttle_arena_tracker_and_slot_guard_invariants"
+package = "glam-eval"
+target = "shuttle_concurrency_stress"
+features = ["shuttle"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-eval/src/arena.rs",
+  "crates/glam-eval/src/eval.rs",
+  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/tests/shuttle_concurrency_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_shuttle_parallel_argmin_search"
+package = "glam-verify"
+target = "shuttle_search_stress"
+features = ["shuttle"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-verify/Cargo.toml",
+  "crates/glam-verify/src/search.rs",
+  "crates/glam-verify/src/sync.rs",
+  "crates/glam-verify/tests/shuttle_search_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_loom_lazy_artifact_single_init_and_error_propagation"
+package = "glam-eval"
+target = "loom_sync_stress"
+features = ["loom"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-eval/src/artifact.rs",
+  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/tests/loom_sync_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_loom_worker_slot_guard_cap_and_drop"
+package = "glam-eval"
+target = "loom_sync_stress"
+features = ["loom"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-eval/src/eval.rs",
+  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/tests/loom_sync_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_loom_arena_tracker_concurrent_alloc_rewind_and_ping_pong"
+package = "glam-eval"
+target = "loom_sync_stress"
+features = ["loom"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-eval/src/arena.rs",
+  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/tests/loom_sync_stress.rs",
+]
+
+[[stress_tests]]
+name = "stress_test_loom_object_evaluator_4_rwlock_deadlock_freedom"
+package = "glam-eval"
+target = "loom_sync_stress"
+features = ["loom"]
+cone = [
+  "Cargo.toml",
+  "crates/glam-eval/Cargo.toml",
+  "crates/glam-eval/src/eval.rs",
+  "crates/glam-eval/src/sync.rs",
+  "crates/glam-eval/tests/loom_sync_stress.rs",
+]

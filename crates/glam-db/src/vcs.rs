@@ -8,6 +8,49 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Deterministic test-only rendezvous points inside `GlamDb::land_draft` (`Phase C2`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OccHookPoint {
+    FastForward,
+    Tier1,
+    Tier2,
+}
+
+#[cfg(test)]
+type OccHookFn = Box<dyn Fn(OccHookPoint, usize)>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OCC_HOOK: std::cell::RefCell<Option<OccHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn with_occ_hook<R>(
+    hook: impl Fn(OccHookPoint, usize) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<OccHookFn>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_OCC_HOOK.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_OCC_HOOK.with(|c| c.borrow_mut().replace(Box::new(hook)));
+    let _g = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+fn fire_occ_hook(pt: OccHookPoint, attempt: usize) {
+    TEST_OCC_HOOK.with(|c| {
+        if let Some(ref h) = *c.borrow() {
+            h(pt, attempt);
+        }
+    });
+}
+
 use glam_eval::{Artifact, EvalConfig, EvalError, ObjectEvaluator, Value, std_eval_env};
 use glam_hash::{
     ArtifactHash, CasEnvelope, ContentHash, Digest, FactHash, GoalHash, HashAlg, NodeKind, SpecHash,
@@ -2322,6 +2365,8 @@ impl GlamDb {
         let mut verified_delta_matches_root = false;
 
         for _attempt in 0..16 {
+            #[cfg(test)]
+            let attempt = _attempt;
             let target_entry =
                 self.backend
                     .get_ref(project, target_ref)?
@@ -2351,6 +2396,8 @@ impl GlamDb {
                     )?;
                     verified_delta_matches_root = true;
                 }
+                #[cfg(test)]
+                fire_occ_hook(OccHookPoint::FastForward, attempt);
                 match self.backend.cas_swap_ref(
                     Some(&target_head),
                     &RefEntry {
@@ -2740,6 +2787,8 @@ impl GlamDb {
                     &draft_commit.message,
                     "commuted",
                 )?;
+                #[cfg(test)]
+                fire_occ_hook(OccHookPoint::Tier1, attempt);
                 match self.backend.cas_swap_ref(
                     Some(&target_head),
                     &RefEntry {
@@ -2885,6 +2934,8 @@ impl GlamDb {
                 "tier-2 re-verified",
             )?;
 
+            #[cfg(test)]
+            fire_occ_hook(OccHookPoint::Tier2, attempt);
             match self.backend.cas_swap_ref(
                 Some(&target_head),
                 &RefEntry {

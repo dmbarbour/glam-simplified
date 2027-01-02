@@ -6,6 +6,7 @@ import GlamKernel.Typing
 import GlamKernel.Metatheory
 import GlamKernel.IndexedInductive
 import GlamKernel.Quotient
+import GlamKernel.AutoPar
 
 -- Verify zero `sorryAx` and zero custom axioms on every flagship metatheory theorem.
 #print axioms GlamKernel.GlamSort.mode_mono
@@ -41,3 +42,12 @@ import GlamKernel.Quotient
 #print axioms GlamKernel.Quotient.quot_lift_beta
 #print axioms GlamKernel.Quotient.quot_erasure_adequacy
 #print axioms GlamKernel.Quotient.quotLift2_beta
+#print axioms GlamKernel.AutoPar.indexAtom_isDisjoint_sound
+#print axioms GlamKernel.AutoPar.indexSet_isDisjoint_sound
+#print axioms GlamKernel.AutoPar.fieldAccess_independent_symm
+#print axioms GlamKernel.AutoPar.array_disjoint_merge_sound
+#print axioms GlamKernel.AutoPar.array_disjoint_commute
+#print axioms GlamKernel.AutoPar.confluent_leaf_noninterference
+#print axioms GlamKernel.AutoPar.tree_placeholder_noninterference
+#print axioms GlamKernel.AutoPar.wave_swap_invariance
+#print axioms GlamKernel.AutoPar.wave_reverse_invariance

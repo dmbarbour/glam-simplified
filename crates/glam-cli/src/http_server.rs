@@ -140,6 +140,15 @@ impl Drop for ConnGuard {
     }
 }
 
+fn try_acquire_conn(active_conns: &Arc<AtomicUsize>, limit: usize) -> Option<ConnGuard> {
+    active_conns
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < limit).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| ConnGuard(Arc::clone(active_conns)))
+}
+
 /// Start the concurrent WAL-backed HTTP server on `bind_addr` (bounded connections + timeouts).
 pub fn serve_forever(
     home: PathBuf,
@@ -165,9 +174,7 @@ pub fn serve_forever(
         let Ok(mut stream) = incoming else {
             continue;
         };
-        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_CONCURRENT_CONNS {
-            active_conns.fetch_sub(1, Ordering::AcqRel);
+        let Some(guard) = try_acquire_conn(&active_conns, MAX_CONCURRENT_CONNS) else {
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let _ = HttpResponse::err(
                 503,
@@ -176,8 +183,7 @@ pub fn serve_forever(
             )
             .write_to(&mut stream);
             continue;
-        }
-        let guard = ConnGuard(Arc::clone(&active_conns));
+        };
         let home_clone = home.clone();
         let user_clone = user_specs.clone();
         thread::spawn(move || {
@@ -791,4 +797,77 @@ fn url_path_encode(s: &str, allow_slash: bool) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod phase_c2_http_concurrency_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn phase_c2_conn_guard_exact_cap_saturation_and_drop_restoration() {
+        let cap = 8usize;
+        let total = cap + 12;
+        let active = Arc::new(AtomicUsize::new(0));
+        let start_bar = Arc::new(Barrier::new(total));
+        let attempted_bar = Arc::new(Barrier::new(total + 1));
+        let release_bar = Arc::new(Barrier::new(cap + 1));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(total);
+        for _ in 0..total {
+            let a = Arc::clone(&active);
+            let sb = Arc::clone(&start_bar);
+            let ab = Arc::clone(&attempted_bar);
+            let rb = Arc::clone(&release_bar);
+            let pk = Arc::clone(&peak);
+            let adm = Arc::clone(&admitted);
+            let rej = Arc::clone(&rejected);
+            handles.push(thread::spawn(move || {
+                sb.wait();
+                if let Some(_guard) = try_acquire_conn(&a, cap) {
+                    let cur = a.load(Ordering::Acquire);
+                    pk.fetch_max(cur, Ordering::AcqRel);
+                    adm.fetch_add(1, Ordering::AcqRel);
+                    // Wait until ALL `total` threads have finished their attempt before dropping `_guard`!
+                    ab.wait();
+                    rb.wait();
+                } else {
+                    rej.fetch_add(1, Ordering::AcqRel);
+                    ab.wait();
+                }
+            }));
+        }
+
+        // All `total` workers have completed `try_acquire_conn`; exactly `cap` are holding guards!
+        attempted_bar.wait();
+        assert_eq!(active.load(Ordering::SeqCst), cap);
+        assert!(
+            try_acquire_conn(&active, cap).is_none(),
+            "must deterministically reject at exact saturation"
+        );
+        // Release all `cap` held guards and verify restoration to 0.
+        release_bar.wait();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(admitted.load(Ordering::SeqCst), cap);
+        assert_eq!(rejected.load(Ordering::SeqCst), total - cap);
+        assert!(
+            peak.load(Ordering::SeqCst) <= cap,
+            "try_update CAS cap MUST never overshoot {cap}, observed peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert!(
+            active.load(Ordering::SeqCst) == 0,
+            "ConnGuard Drop must restore active_conns to 0"
+        );
+        // Immediately reusable after drop!
+        let g = try_acquire_conn(&active, cap).expect("must admit after all guards dropped");
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        drop(g);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
 }

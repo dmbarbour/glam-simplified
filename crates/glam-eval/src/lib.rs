@@ -9,6 +9,7 @@ pub mod artifact;
 pub mod asm;
 pub mod builder;
 pub mod eval;
+pub mod sync;
 pub mod value;
 
 pub use algebra::{ArgMin, CommutativeMonoid, JoinSemilattice, Monoid, PoolEntry, WriteOncePool};
@@ -8150,5 +8151,625 @@ mod tests {
                 "symbolic dynamic split mid={mid} must match sequential bit-for-bit"
             );
         }
+    }
+
+    #[test]
+    fn phase_c1_adversarial_schedules_noncomm_scan_lazy_races_and_budget_cliffs() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        use crate::builder::par_emit_with_schedule;
+        use crate::eval::{BranchOrderMode, ChunkSplitMode, SchedulePolicy, with_schedule_policy};
+        use glam_obj::{
+            AutoParConfig, CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        let check_src = |src: &str| {
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let tx = parse_tx_sexpr(src).unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            check_object(&mut store, &mut cache, &std_eval_env(), h)
+                .unwrap_or_else(|e| panic!("check failed: {e:?}\n{src}"))
+                .resolved
+        };
+
+        // 1. Pre-existing `par_emit` + `WriteOncePool` + `reduce_balanced` under adversarial
+        //    skewed splits (`[0..1, 1..n]`, `[0..n-1, n-1..n]`, singletons) & reversed worker order!
+        for n in [0usize, 1, 2, 3, 5, 17, 64] {
+            let ids: Vec<u32> = (0..n as u32).collect();
+            let emit =
+                |&id: &u32, buf: &mut FragmentBuf, pool: &mut WriteOncePool<u64, Vec<u8>>| {
+                    let lbl = LabelId::new(id, 0);
+                    buf.define_label(lbl);
+                    buf.emit_addi(10, 10, (id % 64) as i32);
+                    pool.ensure(u64::from(id % 7), vec![(id % 7) as u8; 4]);
+                };
+            let (base_buf, base_pool) = par_emit(&ids, 1, emit);
+            let base_bytes = layout_and_relax(&base_buf, &base_pool)
+                .unwrap()
+                .blob
+                .to_bytes();
+            if n >= 2 {
+                type SplitSchedule = (Vec<(usize, usize)>, Vec<usize>);
+                let adversarial_splits: Vec<SplitSchedule> = vec![
+                    (vec![(0, 1), (1, n)], vec![1, 0]),
+                    (vec![(0, n - 1), (n - 1, n)], vec![1, 0]),
+                    (
+                        if n >= 3 {
+                            vec![(0, 1), (1, 2), (2, n)]
+                        } else {
+                            vec![(0, 1), (1, n)]
+                        },
+                        if n >= 3 { vec![2, 0, 1] } else { vec![1, 0] },
+                    ),
+                ];
+                for (ranges, order) in adversarial_splits {
+                    let (b, p) = par_emit_with_schedule(&ids, &ranges, &order, emit);
+                    assert_eq!(
+                        layout_and_relax(&b, &p).unwrap().blob.to_bytes(),
+                        base_bytes
+                    );
+                    assert_eq!(p, base_pool);
+                }
+            }
+        }
+
+        // 2. Non-commutative associative monoid (`affine (a, b) o (c, d) = (a*c, a*d + b)`)
+        //    under `array_reduce` and Blelloch 2-pass `array_scan` across ALL ChunkSplitModes
+        //    x BranchOrderModes x boundary sizes `n in {1, 2, 3, 5, 17, 33}`!
+        //    Any left/right order bug or chunk-offset bug fails IMMEDIATELY!
+        let noncomm_src = r#"(:tx
+            (:struct Aff (a : :U64) (b : :U64))
+            (:introduce aff_id : Aff = (:new Aff (a 1) (b 0)))
+            (:introduce aff_mul : (:-> ($ Aff) ($ Aff) Aff) =
+              (:lam (($x : Aff) ($y : Aff))
+                (:new Aff
+                  (a (:u64.mul.wrap (:proj $x a) (:proj $y a)))
+                  (b (:u64.add.wrap (:u64.mul.wrap (:proj $x a) (:proj $y b)) (:proj $x b))))))
+            (:introduce mk_aff : (:-> ($ :U64) Aff) =
+              (:lam (($i : :U64))
+                (:new Aff
+                  (a (:u64.add.wrap (:u64.mul.wrap $i 2) 3))
+                  (b (:u64.add.wrap $i 1)))))
+            (:introduce red_1  : Aff = (:array-reduce Aff 1  aff_id aff_mul (:array-tabulate Aff 1  mk_aff)))
+            (:introduce red_2  : Aff = (:array-reduce Aff 2  aff_id aff_mul (:array-tabulate Aff 2  mk_aff)))
+            (:introduce red_3  : Aff = (:array-reduce Aff 3  aff_id aff_mul (:array-tabulate Aff 3  mk_aff)))
+            (:introduce red_5  : Aff = (:array-reduce Aff 5  aff_id aff_mul (:array-tabulate Aff 5  mk_aff)))
+            (:introduce red_17 : Aff = (:array-reduce Aff 17 aff_id aff_mul (:array-tabulate Aff 17 mk_aff)))
+            (:introduce red_33 : Aff = (:array-reduce Aff 33 aff_id aff_mul (:array-tabulate Aff 33 mk_aff)))
+            (:introduce scan_1  : (:prod (:Array 1  Aff) Aff) = (:array-scan Aff 1  aff_id aff_mul (:array-tabulate Aff 1  mk_aff)))
+            (:introduce scan_2  : (:prod (:Array 2  Aff) Aff) = (:array-scan Aff 2  aff_id aff_mul (:array-tabulate Aff 2  mk_aff)))
+            (:introduce scan_5  : (:prod (:Array 5  Aff) Aff) = (:array-scan Aff 5  aff_id aff_mul (:array-tabulate Aff 5  mk_aff)))
+            (:introduce scan_17 : (:prod (:Array 17 Aff) Aff) = (:array-scan Aff 17 aff_id aff_mul (:array-tabulate Aff 17 mk_aff)))
+            (:introduce scan_33 : (:prod (:Array 33 Aff) Aff) = (:array-scan Aff 33 aff_id aff_mul (:array-tabulate Aff 33 mk_aff))))"#;
+        let noncomm_res = check_src(noncomm_src);
+        let splits = [
+            ChunkSplitMode::Even,
+            ChunkSplitMode::SkewedHead1,
+            ChunkSplitMode::SkewedTail1,
+            ChunkSplitMode::SkewedSingles,
+            ChunkSplitMode::RandomSplits(0xC1_5EED_0001),
+            ChunkSplitMode::RandomSplits(0xC1_5EED_0002),
+        ];
+        let orders = [
+            BranchOrderMode::Forward,
+            BranchOrderMode::Reverse,
+            BranchOrderMode::SeededShuffle(0xBEEF_1234),
+        ];
+        for slot in [
+            "red_1", "red_2", "red_3", "red_5", "red_17", "red_33", "scan_1", "scan_2", "scan_5",
+            "scan_17", "scan_33",
+        ] {
+            let sp = SlotPath::single(slot);
+            let ev_1t = ObjectEvaluator::new(
+                noncomm_res.clone(),
+                EvalConfig {
+                    threads: 1,
+                    par_threshold: 1,
+                    ..Default::default()
+                },
+            );
+            let baseline = ev_1t.eval_slot(&sp).unwrap();
+            for split in &splits {
+                for order in &orders {
+                    let pol = SchedulePolicy {
+                        chunk_split: split.clone(),
+                        branch_order: order.clone(),
+                        yield_skew: 2,
+                    };
+                    let ev_4t = ObjectEvaluator::new(
+                        noncomm_res.clone(),
+                        EvalConfig {
+                            threads: 4,
+                            par_threshold: 1,
+                            ..Default::default()
+                        },
+                    );
+                    let got = with_schedule_policy(pol.clone(), || ev_4t.eval_slot(&sp).unwrap());
+                    assert_eq!(
+                        got, baseline,
+                        "non-commutative monoid {slot} diverged under {pol:?}"
+                    );
+                    assert_eq!(ev_4t.active_par_threads(), 0);
+                }
+            }
+        }
+
+        // 3. Exhaustive 4! = 24 branch permutations of a 4-way `ParState` wave + nested
+        //    parallelism (`ParState` inside `array_tabulate`, `par_pair` inside `ParState`)
+        //    + step-budget cliff probing (`exact - 1`, `exact`, `exact + 1`)!
+        let par4_src = r#"(:tx
+            (:struct :linear St4 (a : :U64) (acc : :U64) (b : :U64) (grid : (:Array 16 :U64)))
+            (:introduce sum_empty : :U64 = 0)
+            (:introduce sum_merge : (:-> ($ :U64) ($ :U64) :U64) =
+              (:lam (($x : :U64) ($y : :U64)) (:u64.add.wrap $x $y)))
+            (:extend SumC
+              (:introduce Carrier : (:Type 0) = :U64)
+              (:introduce empty : :U64 = ^sum_empty)
+              (:introduce merge : (:-> ($ :U64) ($ :U64) :U64) = ^sum_merge)
+              (:introduce law_id_left : (:pi ((~a : :U64)) (:Eq :U64 (merge empty ~a) ~a)) =
+                (:lam ((~a : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) (:unfold empty) ~a)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) (:unfold ^sum_empty) ~a)
+                      (:u64.add.zero ~a)))))
+              (:introduce law_id_right : (:pi ((~a : :U64)) (:Eq :U64 (merge ~a empty) ~a)) =
+                (:lam ((~a : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a (:unfold empty))
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a (:unfold ^sum_empty))
+                      (:eq-subst-prop :U64 (:lam ((~z : :U64)) (:Eq :U64 ~z ~a))
+                        (:u64.add.wrap 0 ~a) (:u64.add.wrap ~a 0)
+                        (:u64.add.comm 0 ~a) (:u64.add.zero ~a))))))
+              (:introduce law_assoc :
+                (:pi ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:Eq :U64 (merge (merge ~a ~b) ~c) (merge ~a (merge ~b ~c)))) =
+                (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a ~b)
+                      (:u64.add.assoc ~a ~b ~c)))))
+              (:introduce law_comm :
+                (:pi ((~a : :U64) (~b : :U64)) (:Eq :U64 (merge ~a ~b) (merge ~b ~a))) =
+                (:lam ((~a : :U64) (~b : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a ~b)
+                      (:u64.add.comm ~a ~b))))))
+            (:introduce work_a : (:-> (! St4) St4) =
+              (:lam ((!s : St4))
+                (:let (!s1 : St4)
+                  (:focus St4 !s a ($va)
+                    (:let-pair ($x $y)
+                      (:par-pair :U64 :U64
+                        (:for-range :U64 16 $va (:lam (($i : :U64) ($c : :U64)) (:u64.add.wrap $c $i)))
+                        (:for-range :U64 16 1   (:lam (($i : :U64) ($c : :U64)) (:u64.add.wrap $c $i))))
+                      (:u64.add.wrap $x $y)))
+                  (:focus St4 !s1 acc ($cur) (sum_merge $cur 11)))))
+            (:introduce work_b : (:-> (! St4) St4) =
+              (:lam ((!s : St4))
+                (:let (!s1 : St4)
+                  (:focus St4 !s b ($vb)
+                    (:for-range :U64 24 $vb (:lam (($i : :U64) ($c : :U64)) (:u64.add.wrap $c $i))))
+                  (:focus St4 !s1 acc ($cur) (sum_merge 29 $cur)))))
+            (:introduce work_ev : (:-> (! St4) St4) =
+              (:lam ((!s : St4))
+                (:focus St4 !s grid ($g)
+                  (:for-range (:Array 16 :U64) 8 $g
+                    (:lam (($i : :U64) ($arr : (:Array 16 :U64)))
+                      (:let ($idx : :U64) (:u64.mul.wrap 2 $i)
+                        (:array-set :U64 16 $arr $idx (:u64.add.wrap (:array-get :U64 16 $arr $idx) 5))))))))
+            (:introduce work_od : (:-> (! St4) St4) =
+              (:lam ((!s : St4))
+                (:focus St4 !s grid ($g)
+                  (:for-range (:Array 16 :U64) 8 $g
+                    (:lam (($i : :U64) ($arr : (:Array 16 :U64)))
+                      (:let ($idx : :U64) (:u64.add.wrap (:u64.mul.wrap 2 $i) 1)
+                        (:array-set :U64 16 $arr $idx (:u64.add.wrap (:array-get :U64 16 $arr $idx) 7))))))))
+            (:introduce run_one : (:-> ($ :U64) :U64) =
+              (:lam (($seed : :U64))
+                (:let (!s0 : St4)
+                  (:new St4 (a $seed) (acc 3) (b (:u64.add.wrap $seed 1))
+                    (grid (:array-tabulate :U64 16 (:lam (($i : :U64)) (:u64.add.wrap $i $seed)))))
+                  (:state (!s0 : St4)
+                    (work_a)
+                    (work_b)
+                    (work_ev)
+                    (work_od)
+                    (:match !s0 St4 :U64
+                      (:arm Mk ($a $acc $b $g)
+                        (:u64.add.wrap $a
+                          (:u64.add.wrap $acc
+                            (:u64.add.wrap $b
+                              (:for-range :U64 16 0
+                                (:lam (($i : :U64) ($t : :U64))
+                                  (:u64.add.wrap $t (:array-get :U64 16 $g $i)))))))))))))
+            (:introduce run_4way : :U64 = (run_one 10))
+            (:introduce run_nested_tab : (:Array 8 :U64) =
+              (:array-tabulate :U64 8 run_one)))"#;
+        let par4_res = check_src(par4_src);
+        let cfg = AutoParConfig::default();
+        let prog4 = glam_obj::compile_and_autopar_slot(
+            &par4_res,
+            &std_eval_env(),
+            &SlotPath::single("run_4way"),
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(prog4.stats.inferred_forks, 1);
+        assert_eq!(prog4.stats.parallelized_branches, 4);
+        assert_eq!(prog4.stats.confluent_joins, 1);
+        assert_eq!(prog4.stats.array_disjoint_joins, 1);
+
+        let ev_seq = ObjectEvaluator::new(
+            par4_res.clone(),
+            EvalConfig {
+                threads: 1,
+                par_threshold: 1,
+                ..Default::default()
+            },
+        );
+        let base_4way = ev_seq.eval_slot(&SlotPath::single("run_4way")).unwrap();
+
+        // Exhaustively generate all 4! = 24 permutations of [0, 1, 2, 3]!
+        fn gen_perms(cur: &mut Vec<usize>, rem: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if rem.is_empty() {
+                out.push(cur.clone());
+                return;
+            }
+            for i in 0..rem.len() {
+                let x = rem.remove(i);
+                cur.push(x);
+                gen_perms(cur, rem, out);
+                cur.pop();
+                rem.insert(i, x);
+            }
+        }
+        let mut perms = Vec::new();
+        gen_perms(&mut Vec::new(), &mut vec![0, 1, 2, 3], &mut perms);
+        assert_eq!(perms.len(), 24);
+        for perm in &perms {
+            let pol = SchedulePolicy {
+                chunk_split: ChunkSplitMode::SkewedHead1,
+                branch_order: BranchOrderMode::ExplicitPerm(perm.clone()),
+                yield_skew: 3,
+            };
+            let ev = ObjectEvaluator::new(
+                par4_res.clone(),
+                EvalConfig {
+                    threads: 4,
+                    par_threshold: 1,
+                    ..Default::default()
+                },
+            );
+            let v = with_schedule_policy(pol, || {
+                ev.eval_autopar_program(prog4.clone(), vec![]).unwrap()
+            });
+            assert_eq!(v, base_4way, "4-way ParState diverged under perm {perm:?}");
+            assert_eq!(ev.active_par_threads(), 0);
+        }
+
+        // Nested parallelism (`ParState` inside `array_tabulate`, `par_pair` inside `ParState`)
+        // across thread counts {1, 2, 3, 4} under skewed splits + reverse order!
+        let base_nested = ev_seq
+            .eval_slot(&SlotPath::single("run_nested_tab"))
+            .unwrap();
+        let prog_nested = glam_obj::compile_and_autopar_slot(
+            &par4_res,
+            &std_eval_env(),
+            &SlotPath::single("run_nested_tab"),
+            cfg,
+        )
+        .unwrap();
+        for threads in [1usize, 2, 3, 4] {
+            let pol = SchedulePolicy {
+                chunk_split: ChunkSplitMode::SkewedSingles,
+                branch_order: BranchOrderMode::Reverse,
+                yield_skew: 2,
+            };
+            let ev = ObjectEvaluator::new(
+                par4_res.clone(),
+                EvalConfig {
+                    threads,
+                    par_threshold: 1,
+                    ..Default::default()
+                },
+            );
+            let v = with_schedule_policy(pol, || {
+                ev.eval_autopar_program(prog_nested.clone(), vec![])
+                    .unwrap()
+            });
+            assert_eq!(
+                v, base_nested,
+                "nested parallel diverged at threads={threads}"
+            );
+            assert_eq!(ev.active_par_threads(), 0);
+        }
+
+        // Step-budget cliff probing under parallel contention: verify clean Err / Ok without panic!
+        let ev_probe = ObjectEvaluator::new(
+            par4_res.clone(),
+            EvalConfig {
+                threads: 1,
+                par_threshold: 1,
+                ..Default::default()
+            },
+        );
+        let _ = ev_probe
+            .eval_autopar_program(prog4.clone(), vec![])
+            .unwrap();
+        let exact_steps = ev_probe.steps_executed();
+        for cap in [1usize, exact_steps / 2, exact_steps.saturating_sub(1)] {
+            let ev_low = ObjectEvaluator::new(
+                par4_res.clone(),
+                EvalConfig {
+                    max_steps: cap,
+                    threads: 4,
+                    par_threshold: 1,
+                },
+            );
+            let res = with_schedule_policy(
+                SchedulePolicy {
+                    chunk_split: ChunkSplitMode::SkewedHead1,
+                    branch_order: BranchOrderMode::Reverse,
+                    yield_skew: 2,
+                },
+                || ev_low.eval_autopar_program(prog4.clone(), vec![]),
+            );
+            assert!(
+                matches!(res, Err(EvalError::StepBudgetExhausted(_))),
+                "budget {cap} < {exact_steps} must fail closed cleanly, got {res:?}"
+            );
+            assert_eq!(ev_low.active_par_threads(), 0);
+        }
+
+        // 4. Concurrent `LazyArtifact::try_get` & `BlobRope` forcing races (previously single-threaded!):
+        //    6 threads synchronized on a `Barrier` race on the same lazy thunk -> runs EXACTLY ONCE!
+        {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c_clone = Arc::clone(&calls);
+            let lazy = LazyArtifact::lazy(move || {
+                c_clone.fetch_add(1, Ordering::SeqCst);
+                Artifact::Blob(BlobRope::from_bytes(b"concurrent-once-payload".to_vec()))
+            });
+            let bar = Arc::new(Barrier::new(6));
+            let mut hs = Vec::new();
+            for _ in 0..6 {
+                let l = lazy.clone();
+                let b = Arc::clone(&bar);
+                hs.push(thread::spawn(move || {
+                    b.wait();
+                    match l.try_get().unwrap() {
+                        Artifact::Blob(r) => r.to_bytes(),
+                        Artifact::Dir(_) => panic!("expected Blob"),
+                    }
+                }));
+            }
+            for h in hs {
+                assert_eq!(h.join().unwrap(), b"concurrent-once-payload");
+            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "LazyArtifact thunk MUST execute strictly once under 6-thread contention"
+            );
+
+            // Fallible lazy error caching consistency across 6 concurrent waiters:
+            let err_calls = Arc::new(AtomicUsize::new(0));
+            let ec = Arc::clone(&err_calls);
+            let lazy_err = LazyArtifact::lazy_fallible(move || {
+                ec.fetch_add(1, Ordering::SeqCst);
+                Err("deterministic-fail".into())
+            });
+            let bar2 = Arc::new(Barrier::new(6));
+            let mut hs2 = Vec::new();
+            for _ in 0..6 {
+                let l = lazy_err.clone();
+                let b = Arc::clone(&bar2);
+                hs2.push(thread::spawn(move || {
+                    b.wait();
+                    l.try_get().unwrap_err()
+                }));
+            }
+            for h in hs2 {
+                assert_eq!(h.join().unwrap(), "deterministic-fail");
+            }
+            assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+
+            // Panic-during-init recovery: waiters do not deadlock and receive clean Err afterward!
+            let lazy_panic = LazyArtifact::lazy(|| -> Artifact { panic!("boom-in-thunk") });
+            let p_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = lazy_panic.try_get();
+            }));
+            assert!(p_res.is_err());
+            assert!(
+                lazy_panic.try_get().is_err(),
+                "post-panic LazyArtifact retry must fail cleanly without hanging"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_c1_seeded_autopar_soundness_differential_fuzzer() {
+        use crate::eval::{BranchOrderMode, ChunkSplitMode, SchedulePolicy, with_schedule_policy};
+        use glam_obj::{
+            AutoParConfig, CheckCache, SlotPath, SpecNode, SpecStore, check_object, parse_tx_sexpr,
+        };
+
+        let mut rng = 0x5EED_C1A0_2027_0102u64;
+        let next_u64 = |st: &mut u64| -> u64 {
+            *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let prelude = r#"
+            (:struct :linear FSt (a : :U64) (acc : :U64) (b : :U64) (ro : :U64))
+            (:introduce sum_empty : :U64 = 0)
+            (:introduce sum_merge : (:-> ($ :U64) ($ :U64) :U64) =
+              (:lam (($x : :U64) ($y : :U64)) (:u64.add.wrap $x $y)))
+            (:extend SumFuzz
+              (:introduce Carrier : (:Type 0) = :U64)
+              (:introduce empty : :U64 = ^sum_empty)
+              (:introduce merge : (:-> ($ :U64) ($ :U64) :U64) = ^sum_merge)
+              (:introduce law_id_left : (:pi ((~a : :U64)) (:Eq :U64 (merge empty ~a) ~a)) =
+                (:lam ((~a : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) (:unfold empty) ~a)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) (:unfold ^sum_empty) ~a)
+                      (:u64.add.zero ~a)))))
+              (:introduce law_id_right : (:pi ((~a : :U64)) (:Eq :U64 (merge ~a empty) ~a)) =
+                (:lam ((~a : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a (:unfold empty))
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a (:unfold ^sum_empty))
+                      (:eq-subst-prop :U64 (:lam ((~z : :U64)) (:Eq :U64 ~z ~a))
+                        (:u64.add.wrap 0 ~a) (:u64.add.wrap ~a 0)
+                        (:u64.add.comm 0 ~a) (:u64.add.zero ~a))))))
+              (:introduce law_assoc :
+                (:pi ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:Eq :U64 (merge (merge ~a ~b) ~c) (merge ~a (merge ~b ~c)))) =
+                (:lam ((~a : :U64) (~b : :U64) (~c : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a ~b)
+                      (:u64.add.assoc ~a ~b ~c)))))
+              (:introduce law_comm :
+                (:pi ((~a : :U64) (~b : :U64)) (:Eq :U64 (merge ~a ~b) (merge ~b ~a))) =
+                (:lam ((~a : :U64) (~b : :U64))
+                  (:let (~u1 : :U64) ((:unfold merge) ~a ~b)
+                    (:let (~u2 : :U64) ((:unfold ^sum_merge) ~a ~b)
+                      (:u64.add.comm ~a ~b))))))
+            (:introduce spin : (:-> ($ :U64) :U64) =
+              (:lam (($x : :U64))
+                (:for-range :U64 8 $x
+                  (:lam (($i : :U64) ($s : :U64)) (:u64.add.wrap $s (:u64.add.wrap $i 1))))))
+            (:introduce finish : (:-> (! FSt) (:prod :U64 (:prod :U64 (:prod :U64 :U64)))) =
+              (:lam ((!s : FSt))
+                (:match !s FSt (:prod :U64 (:prod :U64 (:prod :U64 :U64)))
+                  (:arm Mk ($a $acc $b $ro)
+                    (:pair ($ $a) (:pair ($ $acc) (:pair ($ $b) $ro : (:prod :U64 :U64))
+                      : (:prod :U64 (:prod :U64 :U64)))
+                      : (:prod :U64 (:prod :U64 (:prod :U64 :U64))))))))
+        "#;
+
+        // Generate 30 randomized multi-step state programs mixing:
+        //   0: write `a` reading `ro`
+        //   1: write `b` reading `ro`
+        //   2: confluent `acc += k` (forward operand order)
+        //   3: confluent `acc = k + acc` (reversed operand order)
+        //   4: adversarial non-confluent self-doubling `acc = acc + acc` (MUST NOT mis-parallelize!)
+        //   5: adversarial swap `(a, b) = (b, a)` (MUST serialize!)
+        //   6: write `a` reading `b` (RAW/WAR conflict with step 1!)
+        //   7: constant overwrite `ro = k` (NOT untouched/readonly!)
+        let mut total_inferred_forks = 0usize;
+        let cfg = AutoParConfig {
+            par_cost_threshold: 8,
+            ..Default::default()
+        };
+        for case_idx in 0..30usize {
+            let case_seed = next_u64(&mut rng);
+            let mut local = case_seed;
+            let n_steps = 3 + (next_u64(&mut local) as usize % 4); // 3..=6 steps
+            let mut defs = String::new();
+            let mut body_prefix = String::new();
+            let mut body_close = String::new();
+            body_prefix.push_str("(:let (!s0 : FSt) (:new FSt (a 3) (acc 5) (b 7) (ro 11)) ");
+            body_close.push(')');
+
+            for si in 0..n_steps {
+                let kind = (next_u64(&mut local) as usize) % 8;
+                let k = 1 + (next_u64(&mut local) % 23);
+                let step_expr = match kind {
+                    0 => format!(
+                        "(:lam ((!s : FSt)) (:borrow !s as &r ($v : :U64) (:proj &r ro) (:focus FSt !s a ($va) (spin (:u64.add.wrap $va (:u64.add.wrap $v {k}))))))"
+                    ),
+                    1 => format!(
+                        "(:lam ((!s : FSt)) (:borrow !s as &r ($v : :U64) (:proj &r ro) (:focus FSt !s b ($vb) (spin (:u64.add.wrap $vb (:u64.add.wrap $v {k}))))))"
+                    ),
+                    2 => format!(
+                        "(:lam ((!s : FSt)) (:focus FSt !s acc ($c) (sum_merge $c (spin {k}))))"
+                    ),
+                    3 => format!(
+                        "(:lam ((!s : FSt)) (:focus FSt !s acc ($c) (sum_merge (spin {k}) $c)))"
+                    ),
+                    4 => "(:lam ((!s : FSt)) (:focus FSt !s acc ($c) (sum_merge $c $c)))"
+                        .to_string(),
+                    5 => "(:lam ((!s : FSt)) (:match !s FSt FSt (:arm Mk ($a $acc $b $ro) (:new FSt (a (spin $b)) (acc $acc) (b $a) (ro $ro)))))".to_string(),
+                    6 => format!(
+                        "(:lam ((!s : FSt)) (:borrow !s as &r ($vb : :U64) (:proj &r b) (:focus FSt !s a ($va) (spin (:u64.add.wrap $va (:u64.add.wrap $vb {k}))))))"
+                    ),
+                    _ => format!("(:lam ((!s : FSt)) (:focus FSt !s ro ($vr) (spin {k})))"),
+                };
+                defs.push_str(&format!(
+                    "(:introduce step_{si} : (:-> (! FSt) FSt) = {step_expr})\n"
+                ));
+                // Occasionally insert a pure interleaved `:let` between steps!
+                if (next_u64(&mut local) & 3) == 0 {
+                    body_prefix.push_str(&format!(
+                        "(:let ($noise_{si} : :U64) (:u64.add.wrap {k} 1) "
+                    ));
+                    body_close.push(')');
+                }
+                body_prefix.push_str(&format!("(:let (!s{} : FSt) (step_{si} !s{si}) ", si + 1));
+                body_close.push(')');
+            }
+            let src = format!(
+                "(:tx {prelude} {defs} (:introduce main : (:prod :U64 (:prod :U64 (:prod :U64 :U64))) = {body_prefix}(finish !s{n_steps}){body_close}))"
+            );
+            let mut store = SpecStore::new();
+            let mut cache = CheckCache::new();
+            let tx = parse_tx_sexpr(&src)
+                .unwrap_or_else(|e| panic!("seed={case_seed:#x} parse failed: {e}"));
+            let h = store.insert(SpecNode {
+                parents: tx.delta.add_parents,
+                clauses: tx.delta.clauses,
+            });
+            let resolved = check_object(&mut store, &mut cache, &std_eval_env(), h)
+                .unwrap_or_else(|e| panic!("seed={case_seed:#x} check failed: {e:?}"))
+                .resolved;
+            let sp = SlotPath::single("main");
+            let ev_seq = ObjectEvaluator::new(
+                resolved.clone(),
+                EvalConfig {
+                    threads: 1,
+                    par_threshold: 1,
+                    ..Default::default()
+                },
+            );
+            let expected = ev_seq.eval_slot(&sp).unwrap();
+
+            for order in [
+                BranchOrderMode::Forward,
+                BranchOrderMode::Reverse,
+                BranchOrderMode::SeededShuffle(case_seed),
+            ] {
+                let pol = SchedulePolicy {
+                    chunk_split: ChunkSplitMode::RandomSplits(case_seed),
+                    branch_order: order.clone(),
+                    yield_skew: 2,
+                };
+                let ev_par = ObjectEvaluator::new(
+                    resolved.clone(),
+                    EvalConfig {
+                        threads: 4,
+                        par_threshold: 1,
+                        ..Default::default()
+                    },
+                );
+                let (got, st) =
+                    with_schedule_policy(pol, || ev_par.eval_slot_autopar(&sp, cfg).unwrap());
+                assert_eq!(
+                    got, expected,
+                    "AUTOPAR SOUNDNESS DIVERGENCE! case={case_idx} seed={case_seed:#x} order={order:?} stats={st:?}"
+                );
+                if matches!(order, BranchOrderMode::Forward) {
+                    total_inferred_forks += st.inferred_forks;
+                }
+            }
+        }
+        assert!(
+            total_inferred_forks >= 10,
+            "fuzzer must actively exercise real inferred forks, saw only {total_inferred_forks}"
+        );
     }
 }

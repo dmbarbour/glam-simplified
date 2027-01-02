@@ -4,9 +4,8 @@
 //! Uses zero-dependency `std::thread::scope` for deterministic fork-join
 //! parallelism with zero lock contention during emission.
 
-use std::thread;
-
 use crate::algebra::{CommutativeMonoid, Monoid};
+use crate::sync::thread;
 
 /// Linearly-owned builder over any proven `Monoid`.
 ///
@@ -121,6 +120,54 @@ where
     }
     let total_l = reduce_balanced(ls);
     (total_m, total_l)
+}
+
+/// Test-only adversarial fork-join `par_emit` allowing explicit chunk partitions and
+/// permuted worker execution order (`Phase C1`).
+#[cfg(test)]
+pub(crate) fn par_emit_with_schedule<T, M, L, F>(
+    items: &[T],
+    ranges: &[(usize, usize)],
+    spawn_order: &[usize],
+    emit_one: F,
+) -> (M, L)
+where
+    T: Sync,
+    M: Monoid,
+    L: CommutativeMonoid,
+    F: Fn(&T, &mut M, &mut L) + Sync,
+{
+    let k = ranges.len();
+    let mut ordered: Vec<Option<(M, L)>> = (0..k).map(|_| None).collect();
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(k);
+        for &ci in spawn_order {
+            let (start, end) = ranges[ci];
+            let slice = &items[start..end];
+            let f = &emit_one;
+            handles.push((
+                ci,
+                s.spawn(move || {
+                    let mut local_m = M::empty();
+                    let mut local_l = L::empty();
+                    for item in slice {
+                        f(item, &mut local_m, &mut local_l);
+                    }
+                    (local_m, local_l)
+                }),
+            ));
+        }
+        for (ci, h) in handles {
+            ordered[ci] = Some(h.join().expect("par_emit_with_schedule worker panicked"));
+        }
+    });
+    let mut total_m = M::empty();
+    let mut ls = Vec::with_capacity(k);
+    for (m, l) in ordered.into_iter().map(Option::unwrap) {
+        total_m = total_m.combine(m);
+        ls.push(l);
+    }
+    (total_m, reduce_balanced(ls))
 }
 
 /// Balanced pairwise tree reduction for any `Monoid` / `CommutativeMonoid`.

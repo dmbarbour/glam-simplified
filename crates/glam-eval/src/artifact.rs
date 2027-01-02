@@ -6,12 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
 
 use glam_hash::ArtifactHash;
 
 use crate::algebra::Monoid;
 use crate::eval::ObjectEvaluator;
+use crate::sync::{Arc, Mutex, OnceLock};
 use crate::value::{ArrayBuf, Value};
 
 /// Maximum number of blob entries materialized by `Dir::try_collect_blobs` to defeat

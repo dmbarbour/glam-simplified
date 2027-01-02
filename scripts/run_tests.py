@@ -204,32 +204,44 @@ def cmd_stress(args: argparse.Namespace) -> int:
         plan_cmd.append("--all")
     plan = json.loads(subprocess.check_output(plan_cmd, cwd=ROOT).decode())
 
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: dict[tuple[str, str, tuple[str, ...]], list[dict]] = {}
     for item in plan:
         if not item["run"]:
             print(f"  [skip] {item['name']} ({item['reason']}, cone={item['cone_hash'][:12]})")
         else:
-            groups.setdefault((item["package"], item["target"]), []).append(item)
+            feats = tuple(item.get("features", []))
+            groups.setdefault((item["package"], item["target"], feats), []).append(item)
 
     if not groups:
         return 0
 
-    pkgs = sorted({pkg for (pkg, _t) in groups})
-    targets = sorted({t for (_pkg, t) in groups})
-    cargo_args: list[str] = []
-    for p in pkgs:
-        cargo_args.extend(["-p", p])
-    for t in targets:
-        cargo_args.extend(["--test", t])
-
     manifest_to_pkg = {p["manifest_path"]: p["name"] for p in workspace_packages()}
-    build_s, bins = build_test_binaries(cargo_args, manifest_to_pkg, profile="stress")
-    by_key = {(b["pkg"], b["target"]): b for b in bins}
-    print(f"  compile due stress targets ({len(groups)} binaries, profile=stress): {build_s:.2f}s")
+    by_feat: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+    for pkg, target, feats in groups:
+        by_feat.setdefault(feats, []).append((pkg, target))
 
-    for (pkg, target), items in sorted(groups.items()):
+    by_key: dict[tuple[str, str, tuple[str, ...]], dict] = {}
+    total_build_s = 0.0
+    for feats, pairs in sorted(by_feat.items()):
+        pkgs = sorted({p for p, _t in pairs})
+        targets = sorted({t for _p, t in pairs})
+        cargo_args: list[str] = []
+        for p in pkgs:
+            cargo_args.extend(["-p", p])
+        if feats:
+            cargo_args.extend(["--features", ",".join(feats)])
+        for t in targets:
+            cargo_args.extend(["--test", t])
+        build_s, bins = build_test_binaries(cargo_args, manifest_to_pkg, profile="stress")
+        total_build_s += build_s
+        for b in bins:
+            by_key[(b["pkg"], b["target"], feats)] = b
+    print(f"  compile due stress targets ({len(groups)} binaries, profile=stress): {total_build_s:.2f}s")
+
+    for (pkg, target, feats), items in sorted(groups.items()):
         names = ", ".join(i["name"] for i in items)
-        print(f"  [run ] {pkg}/{target}: {names} ({items[0]['reason']})")
+        feat_tag = f" [features={','.join(feats)}]" if feats else ""
+        print(f"  [run ] {pkg}/{target}{feat_tag}: {names} ({items[0]['reason']})")
 
     parallel_groups = {
         k: v for k, v in groups.items() if not any(i.get("exclusive") for i in v)
@@ -266,8 +278,9 @@ def cmd_stress(args: argparse.Namespace) -> int:
         results.append((key, items, run_one_binary(entry, ["--exact", *test_names], args.timeout)))
 
     failed = 0
-    for (pkg, target), items, r in sorted(results, key=lambda x: -x[2]["dur"]):
-        label = f"{pkg}/{target}"
+    for (pkg, target, feats), items, r in sorted(results, key=lambda x: -x[2]["dur"]):
+        feat_tag = f" [{','.join(feats)}]" if feats else ""
+        label = f"{pkg}/{target}{feat_tag}"
         if r["ok"]:
             summary = summarize_result(r["stdout"])
             print(f"  [pass] {label:<40} {r['dur']:5.2f}s  ({summary})")
