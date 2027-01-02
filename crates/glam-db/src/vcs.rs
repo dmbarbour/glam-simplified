@@ -799,6 +799,7 @@ impl GlamDb {
                 "project '{name}' already exists"
             )));
         }
+        let mut pending_envs: Vec<CasEnvelope> = Vec::new();
         let commit_h = if let Some(src) = from_commit {
             // Validate `from_commit` exists, is a valid `Commit`, and has a complete transitive
             // `NodeKind::Spec` closure (`R5-S5-L3`, `R6-S5-L2`).
@@ -816,6 +817,9 @@ impl GlamDb {
             self.validate_spec_closure(&c.root_spec)?;
             src
         } else {
+            // `R1H-HB-08`: build initial `Spec` and `Commit` envelopes in memory and commit them
+            // atomically alongside the `(name, "head")` CAS swap so colliding `create_project`
+            // calls leave zero orphan envelopes in `cas_nodes`.
             let empty_spec = SpecNode::new().with_clause(SlotClause::new(
                 SlotPath::new(["META", "doc", "summary"]),
                 ClauseKind::Default {
@@ -826,23 +830,32 @@ impl GlamDb {
                     ),
                 },
             ));
-            let spec_cas = self.put_single_spec(&empty_spec)?;
-            self.put_commit(&CommitNode {
-                parents: vec![],
-                root_spec: spec_cas,
-                delta: None,
-                read_set: FootprintSummary::default(),
-                write_set: vec![],
-                witnesses: vec![],
-                change_id: None,
-                author: "user".into(),
-                message: format!("Create project {name}"),
-                timestamp_s: now_unix_s(),
-            })?
+            let spec_env = empty_spec.to_envelope(HashAlg::Blake3_256);
+            let spec_cas = spec_env.content_hash();
+            let commit_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![],
+                    root_spec: spec_cas,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "user".into(),
+                    message: format!("Create project {name}"),
+                    timestamp_s: now_unix_s(),
+                },
+                HashAlg::Blake3_256,
+            );
+            let ch = commit_env.content_hash();
+            pending_envs.push(spec_env);
+            pending_envs.push(commit_env);
+            ch
         };
-        // `R12-S5-L2`: atomically claim `(name, "head")` with `cas_swap_ref(None, ...)` so concurrent
-        // `create_project` processes cannot silently overwrite an already-created project head!
-        match self.backend.cas_swap_ref(
+        // `R12-S5-L2` & `R1H-HB-08`: atomically store initial envelopes (if any) and claim
+        // `(name, "head")` with `cas_put_envelopes_and_swap_ref(..., None, ...)`.
+        match self.backend.cas_put_envelopes_and_swap_ref(
+            &pending_envs,
             None,
             &RefEntry {
                 project: name.to_string(),
@@ -888,8 +901,15 @@ impl GlamDb {
             change_id: Some(format!("chg-{draft_name}-{}", now_unix_s())),
             updated_at: now_unix_s(),
         };
-        self.backend.upsert_ref(&entry)?;
-        Ok(entry)
+        // `R1H-HB-08`: atomically claim the draft ref with `cas_swap_ref(None, ...)` so
+        // concurrent/duplicate `open_draft` never silently clobbers an existing draft ref.
+        match self.backend.cas_swap_ref(None, &entry)? {
+            CasSwapOutcome::Swapped => Ok(entry),
+            CasSwapOutcome::Mismatch { .. } => Err(DbError::InvalidInput(format!(
+                "draft '{}/{}' already exists",
+                project, entry.ref_name
+            ))),
+        }
     }
 
     pub fn drop_draft(&self, project: &str, draft_name: &str) -> Result<bool, DbError> {
@@ -1001,17 +1021,30 @@ impl GlamDb {
         }
     }
 
-    /// Evaluate any slot on `root_spec_cas` using `glam-eval`'s staged `ObjectEvaluator`.
+    /// QTT-check (cached) and evaluate any slot on `root_spec_cas` using `glam-eval`'s staged
+    /// `ObjectEvaluator` (`R1H-HC-03`: never execute unchecked/ill-typed `ErasedIr` or AutoPar!).
+    pub fn eval_spec_slot_in_project(
+        &self,
+        root_spec_cas: &ContentHash,
+        project: &str,
+        path: &SlotPath,
+        cfg: EvalConfig,
+    ) -> Result<Value, DbError> {
+        let obj = self.check_spec(root_spec_cas, project, None)?.resolved;
+        let ev = ObjectEvaluator::new(obj, cfg);
+        ev.eval_slot(path)
+            .map_err(|e| DbError::InvalidInput(format!("eval {}: {e}", path.to_dotted())))
+    }
+
+    /// Evaluate any slot on `root_spec_cas` using `glam-eval`'s staged `ObjectEvaluator` after
+    /// cached QTT type-checking (`R1H-HC-03`).
     pub fn eval_spec_slot(
         &self,
         root_spec_cas: &ContentHash,
         path: &SlotPath,
         cfg: EvalConfig,
     ) -> Result<Value, DbError> {
-        let obj = self.resolve_spec(root_spec_cas)?;
-        let ev = ObjectEvaluator::new(obj, cfg);
-        ev.eval_slot(path)
-            .map_err(|e| DbError::InvalidInput(format!("eval {}: {e}", path.to_dotted())))
+        self.eval_spec_slot_in_project(root_spec_cas, "eval", path, cfg)
     }
 
     /// Evaluate any slot on `commit_hash` using `glam-eval`'s staged `ObjectEvaluator`.
@@ -1099,19 +1132,29 @@ impl GlamDb {
 
     /// Verify all object-declared `*.META.proof.*` obligations (and Scenario A `fn_log_add`
     /// Hoare VCs when present) on an already QTT-checked `ResolvedObject`, backed by
-    /// `cache.sqlite`, persisting `NodeKind::Witness` envelopes ONLY after every VC succeeds
-    /// (`R20-HC-05`).
-    fn verify_resolved_hoare(
+    /// `cache.sqlite`.
+    /// - When `local_only` is `true` (used by `land_draft` Tier 2, `R1H-HB-05`), `TrustedExternally`
+    ///   certs are NOT seeded into `VerifyCache` and any `external:*` backend certificate is
+    ///   rejected so Tier 2 auto-landing never trusts unverified `--trust-proofs` witnesses.
+    /// - When `persist_envelopes` is `true`, all `NodeKind::Witness` envelopes are persisted in
+    ///   ONE atomic batch; when `false`, the envelopes are returned so the caller (`land_draft`
+    ///   Tier 2) commits them atomically with the rebased commit + CAS ref swap (zero orphans!).
+    fn verify_resolved_hoare_inner(
         &self,
         obj: &ResolvedObject,
         project: &str,
-    ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
+        local_only: bool,
+        persist_envelopes: bool,
+    ) -> Result<(VerifyReport, Vec<ContentHash>, Vec<CasEnvelope>, u64), DbError> {
         let (all_vcs, tactics, stack_align) =
             Self::collect_resolved_verification_bundle(obj, true)?;
 
         let mut verify_cache = VerifyCache::new();
         let mut cached_by_goal = BTreeMap::new();
         for c in self.backend.load_verified_proof_certs()? {
+            if local_only && c.status != VerificationStatus::VerifiedLocally {
+                continue;
+            }
             verify_cache.insert_cert(to_verify_cert(&c));
             cached_by_goal.insert(c.goal_hash, c);
         }
@@ -1119,6 +1162,20 @@ impl GlamDb {
         let solver = glam_solver::default_tiered_solver(Duration::from_secs(15));
         let mut report = verify_vc_set(&solver, &mut verify_cache, &all_vcs)
             .map_err(|(goal, reason)| DbError::ProofVerificationFailed { goal, reason })?;
+
+        if local_only {
+            for cert in &report.certificates {
+                if cert.backend.starts_with("external:") {
+                    return Err(DbError::ProofVerificationFailed {
+                        goal: cert.goal_hash.digest().to_hex(),
+                        reason: format!(
+                            "local-only verification rejects external solver backend '{}'",
+                            cert.backend
+                        ),
+                    });
+                }
+            }
+        }
 
         let tactic_tag = if tactics.is_empty() {
             String::new()
@@ -1145,7 +1202,6 @@ impl GlamDb {
             }
         };
 
-        let mut witness_hashes = Vec::new();
         for cert in &mut report.certificates {
             cert.witness_trace = append_tactic(&cert.witness_trace);
             if cached_by_goal.contains_key(&cert.goal_hash) {
@@ -1177,6 +1233,9 @@ impl GlamDb {
                 project: project.to_string(),
             })?;
         }
+
+        let mut witness_hashes = Vec::new();
+        let mut witness_envs = Vec::new();
         for (gh, vc) in all_vcs.iter() {
             if let Some(cert) = verify_cache.get_cert(gh) {
                 let wit_env = pack_witness_envelope(
@@ -1188,10 +1247,25 @@ impl GlamDb {
                     },
                     HashAlg::Blake3_256,
                 );
-                let wh = self.backend.put_envelope(&wit_env)?;
-                witness_hashes.push(wh);
+                witness_hashes.push(wit_env.content_hash());
+                witness_envs.push(wit_env);
             }
         }
+        if persist_envelopes && !witness_envs.is_empty() {
+            self.backend
+                .put_envelopes_and_refs_atomic(&witness_envs, &[])?;
+            witness_envs.clear();
+        }
+        Ok((report, witness_hashes, witness_envs, stack_align))
+    }
+
+    fn verify_resolved_hoare(
+        &self,
+        obj: &ResolvedObject,
+        project: &str,
+    ) -> Result<(VerifyReport, Vec<ContentHash>, u64), DbError> {
+        let (report, witness_hashes, _envs, stack_align) =
+            self.verify_resolved_hoare_inner(obj, project, false, true)?;
         Ok((report, witness_hashes, stack_align))
     }
 
@@ -2908,9 +2982,15 @@ impl GlamDb {
                 })
             });
 
-            let verified_witnesses = if fn_log_add_affected || any_meta_proof_affected {
-                match self.verify_resolved_hoare(&check_report.resolved, project) {
-                    Ok((_, wits, _)) => wits,
+            let (verified_witnesses, mut tier2_envs) = if fn_log_add_affected
+                || any_meta_proof_affected
+            {
+                // `R1H-HB-05`: Tier 2 requires locally verified witnesses (ignoring `TrustedExternally`)
+                // and stages `Witness` envelopes into the same atomic CAS transaction as the rebased commit
+                // so a CAS retry/conflict persists zero orphan `Witness` envelopes.
+                match self.verify_resolved_hoare_inner(&check_report.resolved, project, true, false)
+                {
+                    Ok((_, wits, wit_envs, _)) => (wits, wit_envs),
                     Err(e) => {
                         return Ok(LandOutcome::Tier2VerificationFailed {
                             target_head,
@@ -2920,7 +3000,7 @@ impl GlamDb {
                     }
                 }
             } else {
-                verified_draft_witnesses.clone()
+                (verified_draft_witnesses.clone(), Vec::new())
             };
 
             let (rebased_commit_h, rebased_envs) = self.build_rebased_specs_and_commit_envelopes(
@@ -2937,11 +3017,12 @@ impl GlamDb {
                 &draft_commit.message,
                 "tier-2 re-verified",
             );
+            tier2_envs.extend(rebased_envs);
 
             #[cfg(test)]
             fire_occ_hook(OccHookPoint::Tier2, attempt);
             match self.backend.cas_put_envelopes_and_swap_ref(
-                &rebased_envs,
+                &tier2_envs,
                 Some(&target_head),
                 &RefEntry {
                     project: project.to_string(),
@@ -3186,24 +3267,58 @@ impl GlamDb {
         Ok(())
     }
 
+    /// Bounded BFS collecting `base` and up to `limit` ancestors of `base` so merge-commit DAG
+    /// traversals stop cleanly at pre-`base` ancestors without sweeping historical commits
+    /// (`R1H-HB-07`, `R1H-HC-10`).
+    fn collect_base_ancestors(
+        &self,
+        base: &ContentHash,
+        limit: usize,
+    ) -> Result<HashSet<ContentHash>, DbError> {
+        let mut ancestors: HashSet<ContentHash> = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        ancestors.insert(base.clone());
+        queue.push_back(base.clone());
+        while let Some(cur) = queue.pop_front() {
+            if ancestors.len() >= limit {
+                break;
+            }
+            let c = self.get_commit(&cur)?;
+            for p in &c.parents {
+                if ancestors.len() >= limit {
+                    break;
+                }
+                if ancestors.insert(p.clone()) {
+                    queue.push_back(p.clone());
+                }
+            }
+        }
+        Ok(ancestors)
+    }
+
     fn collect_draft_chain(
         &self,
         base: &ContentHash,
         tip: &ContentHash,
     ) -> Result<DraftChain, DbError> {
-        // `R1V-S5-01`: BFS ALL parents stopping at `base` (bounded at 4096 commits) so multi-parent
-        // merge side-branches are always parsed/validated and their witnesses are never dropped!
+        // `R1V-S5-01` & `R1H-HC-10`: BFS ALL parents stopping at `base` (and at any pre-`base`
+        // ancestor when a merge commit is encountered, bounded at 4096 commits) so multi-parent
+        // merge side-branches are validated without sweeping pre-`base` history!
         let mut queue = std::collections::VecDeque::new();
         let mut visited: HashSet<ContentHash> = HashSet::new();
         let mut nodes: Vec<(ContentHash, CommitNode)> = Vec::new();
         let mut reached_base = tip == base;
         let mut has_merge_commit = false;
+        let mut base_ancestors: Option<HashSet<ContentHash>> = None;
 
         if !reached_base {
             visited.insert(tip.clone());
             queue.push_back(tip.clone());
         }
         while let Some(cur) = queue.pop_front() {
+            if base_ancestors.as_ref().is_some_and(|s| s.contains(&cur)) {
+                continue;
+            }
             if nodes.len() >= 4096 {
                 return Err(DbError::InvalidInput(format!(
                     "draft DAG from {} to {} exceeds 4096 commit bound",
@@ -3214,10 +3329,15 @@ impl GlamDb {
             let c = self.get_commit(&cur)?;
             if c.parents.len() > 1 {
                 has_merge_commit = true;
+                if base_ancestors.is_none() {
+                    base_ancestors = Some(self.collect_base_ancestors(base, 4096)?);
+                }
             }
             for p in &c.parents {
                 if p == base {
                     reached_base = true;
+                } else if base_ancestors.as_ref().is_some_and(|s| s.contains(p)) {
+                    // Pre-`base` ancestor reached via a merge side-branch: stop cleanly.
                 } else if visited.insert(p.clone()) {
                     queue.push_back(p.clone());
                 }
@@ -3312,24 +3432,43 @@ impl GlamDb {
         base: &ContentHash,
         target_head: &ContentHash,
     ) -> Result<InterveningChanges, DbError> {
+        // `R1H-HB-07`: full-parent bounded BFS (4096 commits) with lazy `base_ancestors` pruning
+        // so `remove_trees`, `has_parent_mut`, `writes`, and `reads` on merge side-branches are
+        // never silently dropped while `trusted_linear_chain = false` still forces `semantic_diff`
+        // and escalates out of Tier 1!
         let mut writes = BTreeSet::new();
         let mut remove_trees = BTreeSet::new();
         let mut reads = FootprintSummary::default();
         let mut has_parent_mut = false;
-        let mut cur = target_head.clone();
-        let mut reached_base = false;
+        let mut reached_base = target_head == base;
         let mut trusted_linear_chain = true;
-        for _ in 0..1024 {
-            if &cur == base {
-                reached_base = true;
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited: HashSet<ContentHash> = HashSet::new();
+        let mut base_ancestors: Option<HashSet<ContentHash>> = None;
+        let mut steps = 0usize;
+
+        if !reached_base {
+            visited.insert(target_head.clone());
+            queue.push_back(target_head.clone());
+        }
+        while let Some(cur) = queue.pop_front() {
+            if base_ancestors.as_ref().is_some_and(|s| s.contains(&cur)) {
+                continue;
+            }
+            if steps >= 4096 {
+                trusted_linear_chain = false;
                 break;
             }
+            steps += 1;
             let c = self.get_commit(&cur)?;
             // Multi-parent merge commits or `delta: None` commits that modified `root_spec`
             // cannot rely solely on recorded `write_set`/`read_set`; fall back to `semantic_diff`
             // and escalate out of Tier 1 (`R4-S5-04`).
             if c.parents.len() > 1 {
                 trusted_linear_chain = false;
+                if base_ancestors.is_none() {
+                    base_ancestors = Some(self.collect_base_ancestors(base, 4096)?);
+                }
             }
             if let Some(d) = &c.delta {
                 if delta_has_parent_mut(d) {
@@ -3369,9 +3508,14 @@ impl GlamDb {
             if c.read_set.artifact_guard.is_some() {
                 reads.artifact_guard = c.read_set.artifact_guard;
             }
-            match c.parents.first() {
-                Some(p) => cur = p.clone(),
-                None => break,
+            for p in &c.parents {
+                if p == base {
+                    reached_base = true;
+                } else if base_ancestors.as_ref().is_some_and(|s| s.contains(p)) {
+                    // Pre-`base` ancestor reached via merge side-branch: stop cleanly.
+                } else if visited.insert(p.clone()) {
+                    queue.push_back(p.clone());
+                }
             }
         }
         let fully_tracked = reached_base && trusted_linear_chain;
@@ -4196,7 +4340,7 @@ fn collect_clause_writes(prefix: &SlotPath, clauses: &[SlotClause], out: &mut Ve
 
 /// Collect every user `SlotPath` referenced via `ReadDep` OR raw term global/data/ctor
 /// references (skipping disjoint `:`-prefixed runtime builtins) inside a `SpecDelta`'s clauses.
-fn collect_delta_reads(delta: &SpecDelta) -> Vec<SlotPath> {
+pub(crate) fn collect_delta_reads(delta: &SpecDelta) -> Vec<SlotPath> {
     let mut out = Vec::new();
     collect_clause_reads(&SlotPath(vec![]), &delta.clauses, &mut out);
     out.sort();
@@ -4221,8 +4365,14 @@ fn push_term_reads(prefix: &SlotPath, root: &ObjTerm, out: &mut Vec<SlotPath>) {
             Ok(p) => out.push(p),
             Err((_, rel)) => out.push(rel),
         };
+    let push_schema = |schema: &SchemaRef, out: &mut Vec<SlotPath>| match schema {
+        SchemaRef::Final { depth, path } => push_rel(*depth, path, out),
+        SchemaRef::RootAnchored(path) => out.push(path.clone()),
+    };
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
+        // `R1H-HA-04`: exhaustive match (no `_ => {}`) so every future `ObjTerm` variant carrying
+        // `SlotRef` or `SchemaRef` is enforced at compile time!
         match t {
             ObjTerm::Slot(SlotRef::Final { depth, path } | SlotRef::Prior { depth, path }) => {
                 push_rel(*depth, path, out);
@@ -4230,17 +4380,72 @@ fn push_term_reads(prefix: &SlotPath, root: &ObjTerm, out: &mut Vec<SlotPath>) {
             ObjTerm::Slot(SlotRef::RootAnchored { path, .. }) => out.push(path.clone()),
             ObjTerm::DataTy { data, .. }
             | ObjTerm::Ctor { data, .. }
-            | ObjTerm::MatchData { data, .. } => match data {
-                SchemaRef::Final { depth, path } => push_rel(*depth, path, out),
-                SchemaRef::RootAnchored(path) => out.push(path.clone()),
-            },
-            ObjTerm::NewStruct { schema, .. } | ObjTerm::WithStruct { schema, .. } => {
-                match schema {
-                    SchemaRef::Final { depth, path } => push_rel(*depth, path, out),
-                    SchemaRef::RootAnchored(path) => out.push(path.clone()),
-                }
+            | ObjTerm::MatchData { data, .. } => push_schema(data, out),
+            ObjTerm::NewStruct { schema, .. }
+            | ObjTerm::WithStruct { schema, .. }
+            | ObjTerm::FocusField { schema, .. } => push_schema(schema, out),
+            ObjTerm::ZoomStruct { outer, sub, .. } => {
+                push_schema(outer, out);
+                push_schema(sub, out);
             }
-            _ => {}
+            ObjTerm::SplitState {
+                outer, left, right, ..
+            } => {
+                push_schema(outer, out);
+                push_schema(left, out);
+                push_schema(right, out);
+            }
+            ObjTerm::UsingPi { trait_ref, .. }
+            | ObjTerm::UsingLam { trait_ref, .. }
+            | ObjTerm::BundleVar { trait_ref, .. } => push_schema(trait_ref, out),
+            ObjTerm::Bundle {
+                trait_ref,
+                inst_ref,
+                ..
+            } => {
+                push_schema(trait_ref, out);
+                push_schema(inst_ref, out);
+            }
+            ObjTerm::Sort(_)
+            | ObjTerm::Var(_)
+            | ObjTerm::Builtin(_)
+            | ObjTerm::Pi { .. }
+            | ObjTerm::Lam { .. }
+            | ObjTerm::App { .. }
+            | ObjTerm::Let { .. }
+            | ObjTerm::Sigma { .. }
+            | ObjTerm::Pair { .. }
+            | ObjTerm::LetPair { .. }
+            | ObjTerm::UnitTy
+            | ObjTerm::UnitVal
+            | ObjTerm::BoolTy
+            | ObjTerm::BoolVal(_)
+            | ObjTerm::If { .. }
+            | ObjTerm::IntTy(_)
+            | ObjTerm::IntVal(_, _)
+            | ObjTerm::StrTy
+            | ObjTerm::StrVal(_)
+            | ObjTerm::BytesTy
+            | ObjTerm::BytesVal(_)
+            | ObjTerm::PrimOp { .. }
+            | ObjTerm::RecordTy(_)
+            | ObjTerm::RecordVal(_)
+            | ObjTerm::Proj { .. }
+            | ObjTerm::ArrayTy { .. }
+            | ObjTerm::LazyTy(_)
+            | ObjTerm::LazyVal(_)
+            | ObjTerm::Force(_)
+            | ObjTerm::IsFlat(_)
+            | ObjTerm::FlatProof(_)
+            | ObjTerm::Match { .. }
+            | ObjTerm::Rec { .. }
+            | ObjTerm::Eq { .. }
+            | ObjTerm::Refl { .. }
+            | ObjTerm::BorrowTy(_)
+            | ObjTerm::Borrow { .. }
+            | ObjTerm::TryAlt { .. }
+            | ObjTerm::Infer
+            | ObjTerm::Auto { .. } => {}
         }
         let _ = t.try_visit_children(&mut |_, child| -> Result<(), ()> {
             stack.push(child);

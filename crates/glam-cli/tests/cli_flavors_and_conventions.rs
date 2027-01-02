@@ -556,6 +556,17 @@ fn composable_cli_flavors_asm_result_target_and_conf_namespace() {
         "R1V-S5-04: --threshold must be rejected on query slots: {bad_thresh}"
     );
 
+    // `R1H-HC-03`: `glam eval` MUST run cached QTT `check_spec` before evaluating `ErasedIr`,
+    // rejecting ill-typed inline layers instead of executing unchecked terms!
+    let bad_eval = run_glam_fail(
+        &home,
+        &["-p", "(:tx (:introduce bad : :Bool = 42))", "eval", "bad"],
+    );
+    assert!(
+        bad_eval.contains("TypeMismatch") || bad_eval.contains("KernelCheckFailed"),
+        "R1H-HC-03: glam eval must reject ill-typed QTT slot: {bad_eval}"
+    );
+
     // Cleanup temp dirs
     drop(_guard);
     let _ = fs::remove_dir_all(&home);

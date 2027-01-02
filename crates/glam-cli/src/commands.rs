@@ -1038,7 +1038,7 @@ fn cmd_eval(ctx: &CliContext, args: &[String]) -> Result<(), String> {
         cfg.threads = t.max(1);
     }
     let sp = SlotPath::from_dotted(slot_arg);
-    let val = match db.eval_spec_slot(&resolved.root_spec_cas, &sp, cfg) {
+    let val = match db.eval_spec_slot_in_project(&resolved.root_spec_cas, proj, &sp, cfg) {
         Ok(v) => v,
         Err(e) => {
             if json_mode {

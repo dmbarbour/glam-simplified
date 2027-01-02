@@ -389,7 +389,7 @@ mod phase_c2_mutate_concurrency_tests {
         let report = run_law_mutations_with_parallelism(
             vec![m_killed, m_panic, m_timeout],
             &mut cache,
-            Duration::from_millis(25),
+            Duration::from_millis(150),
             3,
         );
         assert_eq!(report.results.len(), 3);

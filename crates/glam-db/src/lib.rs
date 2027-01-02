@@ -8553,4 +8553,521 @@ mod tests {
             let _ = std::fs::remove_dir_all(&home);
         }
     }
+
+    #[test]
+    fn audit_r1h_5_tier2_local_only_merge_bfs_open_draft_and_lens_reads() {
+        use crate::codec::pack_commit_envelope;
+        use crate::vcs::{OccHookPoint, with_occ_hook};
+        use glam_eval::EvalConfig;
+        use glam_hash::ContentHash;
+        use glam_obj::{SpecNode, parse_tx_sexpr};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. `R1H-HC-03`: `eval_spec_slot` MUST run cached QTT `check_spec` and reject ill-typed slots.
+        {
+            let home = temp_home("r1h5_eval_qtt");
+            let db = GlamDb::open(&home).unwrap();
+            let mut bad_spec = SpecNode::new();
+            bad_spec.clauses.extend(
+                parse_tx_sexpr("(:tx (:introduce bad : :Bool = 42))")
+                    .unwrap()
+                    .delta
+                    .clauses,
+            );
+            let bad_h = db.put_single_spec(&bad_spec).unwrap();
+            let err = db
+                .eval_spec_slot(&bad_h, &SlotPath::single("bad"), EvalConfig::default())
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("TypeMismatch")
+                    || err.to_string().contains("KernelCheckFailed"),
+                "R1H-HC-03: eval_spec_slot must reject ill-typed spec: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 2. `R1H-HB-05`: Tier 2 MUST reject forged `TrustedExternally` proof certs AND leave
+        //    zero orphan `Witness` envelopes in `durable.sqlite` when the Tier 2 CAS swap collides!
+        {
+            let home = temp_home("r1h5_tier2_local_and_atomic");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            let init_d = parse_tx_sexpr(
+                r#"(:tx
+                  (:introduce x : :U64 = 1)
+                  (:introduce META.proof.chk : :Str =
+                    (:if (:u64.eq x 1)
+                      "(vc \"r1h5_chk\" (goal (= 0 0)))"
+                      "(vc \"r1h5_chk\" (goal (= 1 2)))")))"#,
+            )
+            .unwrap()
+            .delta;
+            db.commit_delta_on_ref("p", "head", init_d, "alice", "init")
+                .unwrap();
+
+            // Poison `cache.sqlite` with a forged `TrustedExternally` cert for the FALSE VC `(= 1 2)`.
+            let bogus_vcs =
+                glam_verify::parse_vc_spec(r#"(vc "r1h5_chk" (goal (= 1 2)))"#).unwrap();
+            let (bogus_gh, _) = bogus_vcs.iter().next().unwrap();
+            db.backend()
+                .put_proof_cert(&StoredProofCert {
+                    goal_hash: *bogus_gh,
+                    checker_ver: CHECKER_VERSION.into(),
+                    status: VerificationStatus::TrustedExternally,
+                    trust_source: Some("external:forged".into()),
+                    backend: "external:z3".into(),
+                    witness_trace: "forged".into(),
+                    project: "p".into(),
+                })
+                .unwrap();
+
+            // Draft reads `x`, head mutates `x = 2` -> Tier 2 re-verifies `META.proof.chk`.
+            db.open_draft("p", "d", "head").unwrap();
+            let d_delta = parse_tx_sexpr("(:tx (:introduce z : :U64 = (:u64.add.wrap x 10)))")
+                .unwrap()
+                .delta;
+            db.commit_delta_on_ref("p", "wip/d", d_delta, "bob", "read x")
+                .unwrap();
+            let h_delta = parse_tx_sexpr("(:tx (:override x = 2))").unwrap().delta;
+            db.commit_delta_on_ref("p", "head", h_delta, "alice", "x=2")
+                .unwrap();
+
+            let out = db
+                .land_draft("p", "wip/d", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(out, LandOutcome::Tier2VerificationFailed { .. }),
+                "R1H-HB-05: Tier 2 must ignore TrustedExternally and reject false VC, got {out:?}"
+            );
+
+            // Part B: On a VALID Tier 2 proof whose CAS swap collides and escalates to Tier 3,
+            // ZERO orphan `Witness` envelopes may be persisted in `durable.sqlite`!
+            let fix_d = parse_tx_sexpr(
+                r#"(:tx
+                  (:override META.proof.chk =
+                    (:if (:u64.eq x 3)
+                      "(vc \"r1h5_cas_atomic\" (goal (= 7 7)))"
+                      "(vc \"r1h5_cas_atomic\" (goal (= 0 0)))")))"#,
+            )
+            .unwrap()
+            .delta;
+            db.commit_delta_on_ref("p", "head", fix_d, "alice", "valid proof")
+                .unwrap();
+            db.open_draft("p", "d2", "head").unwrap();
+            let d2_delta = parse_tx_sexpr("(:tx (:introduce w : :U64 = (:u64.add.wrap x 1)))")
+                .unwrap()
+                .delta;
+            db.commit_delta_on_ref("p", "wip/d2", d2_delta, "bob", "read x")
+                .unwrap();
+            let h_x3 = parse_tx_sexpr("(:tx (:override x = 3))").unwrap().delta;
+            db.commit_delta_on_ref("p", "head", h_x3, "alice", "x=3")
+                .unwrap();
+
+            let count_witnesses = || -> i64 {
+                let conn = rusqlite::Connection::open(home.join("durable.sqlite")).unwrap();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM cas_nodes WHERE kind = 'witness'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            let wits_before = count_witnesses();
+            let home_for_hook = home.clone();
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_c = Arc::clone(&fired);
+            let out2 = with_occ_hook(
+                move |pt, attempt| {
+                    if pt == OccHookPoint::Tier2
+                        && attempt == 0
+                        && !fired_c.swap(true, Ordering::SeqCst)
+                    {
+                        // Race `head` by introducing conflicting slot `w` so retry hits Tier3Conflict.
+                        let db2 = GlamDb::open(&home_for_hook).unwrap();
+                        let conflict = parse_tx_sexpr("(:tx (:introduce w : :U64 = 99))")
+                            .unwrap()
+                            .delta;
+                        db2.commit_delta_on_ref("p", "head", conflict, "racer", "race w")
+                            .unwrap();
+                    }
+                },
+                || db.land_draft("p", "wip/d2", "head", LandPolicy::AutoRebase),
+            )
+            .unwrap();
+            assert!(fired.load(Ordering::SeqCst), "Tier2 OCC hook must fire");
+            assert!(
+                matches!(out2, LandOutcome::Tier3WriteConflict { .. }),
+                "expected Tier3WriteConflict after racer wrote `w`, got {out2:?}"
+            );
+            assert_eq!(
+                count_witnesses(),
+                wits_before,
+                "R1H-HB-05: collided Tier 2 CAS swap must persist ZERO orphan Witness envelopes!"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 3. `R1H-HA-04`: `push_term_reads` captures `FocusField`, `ZoomStruct`, `SplitState`, `Bundle`.
+        {
+            let delta = SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("lens_user"),
+                    ClauseKind::Introduce {
+                        contract: ObjTerm::u64_ty(),
+                        body: SlotBody::term(
+                            ObjTerm::FocusField {
+                                schema: SchemaRef::Final {
+                                    depth: 0,
+                                    path: SlotPath::single("SFocus"),
+                                },
+                                base: Box::new(ObjTerm::ZoomStruct {
+                                    outer: SchemaRef::Final {
+                                        depth: 0,
+                                        path: SlotPath::single("SOuter"),
+                                    },
+                                    sub: SchemaRef::Final {
+                                        depth: 0,
+                                        path: SlotPath::single("SSub"),
+                                    },
+                                    base: Box::new(ObjTerm::SplitState {
+                                        outer: SchemaRef::Final {
+                                            depth: 0,
+                                            path: SlotPath::single("SSplitOuter"),
+                                        },
+                                        left: SchemaRef::Final {
+                                            depth: 0,
+                                            path: SlotPath::single("SLeft"),
+                                        },
+                                        right: SchemaRef::Final {
+                                            depth: 0,
+                                            path: SlotPath::single("SRight"),
+                                        },
+                                        base: Box::new(ObjTerm::Bundle {
+                                            trait_ref: SchemaRef::Final {
+                                                depth: 0,
+                                                path: SlotPath::single("TTrait"),
+                                            },
+                                            inst_ref: SchemaRef::Final {
+                                                depth: 0,
+                                                path: SlotPath::single("TInst"),
+                                            },
+                                            guard_id: None,
+                                            trait_guard_id: None,
+                                        }),
+                                        borrow_field: None,
+                                        body: Box::new(ObjTerm::UsingLam {
+                                            trait_ref: SchemaRef::Final {
+                                                depth: 0,
+                                                path: SlotPath::single("TUsing"),
+                                            },
+                                            body: Box::new(ObjTerm::BundleVar {
+                                                trait_ref: SchemaRef::Final {
+                                                    depth: 0,
+                                                    path: SlotPath::single("TForward"),
+                                                },
+                                                var_idx: 0,
+                                                guard_id: None,
+                                            }),
+                                            guard_id: None,
+                                        }),
+                                    }),
+                                    body: Box::new(ObjTerm::UnitVal),
+                                    result_ty: None,
+                                }),
+                                field: "f".into(),
+                                body: Box::new(ObjTerm::UnitVal),
+                            },
+                            vec![],
+                        ),
+                    },
+                )],
+                ..Default::default()
+            };
+            let reads = crate::vcs::collect_delta_reads(&delta);
+            for expected in [
+                "SFocus",
+                "SOuter",
+                "SSub",
+                "SSplitOuter",
+                "SLeft",
+                "SRight",
+                "TTrait",
+                "TInst",
+                "TUsing",
+                "TForward",
+            ] {
+                assert!(
+                    reads.contains(&SlotPath::single(expected)),
+                    "R1H-HA-04: collect_delta_reads missing lens/bundle schema '{expected}': {reads:?}"
+                );
+            }
+        }
+
+        // 4. `R1H-HB-07` & `R1H-HC-10`: Merge side-branch `RemoveTree` triggers Tier-3 conflict,
+        //    and merge draft branching from pre-`base` ancestor does NOT sweep historical witnesses!
+        {
+            let home = temp_home("r1h5_merge_bfs");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            let d0 = parse_tx_sexpr("(:tx (:introduce sub.keep : :U64 = 1))")
+                .unwrap()
+                .delta;
+            let c0 = db
+                .commit_delta_on_ref("p", "head", d0, "alice", "c0")
+                .unwrap();
+            let c0_node = db.get_commit(&c0).unwrap();
+
+            // Draft adds `sub.added` relative to `c0`.
+            db.open_draft("p", "add_under_sub", "head").unwrap();
+            let d_add = parse_tx_sexpr("(:tx (:introduce sub.added : :U64 = 2))")
+                .unwrap()
+                .delta;
+            db.commit_delta_on_ref("p", "wip/add_under_sub", d_add, "bob", "add sub.added")
+                .unwrap();
+
+            // Mainline creates `c1` (unrelated `other = 10`) AND side-branch `s1` (`RemoveTree(sub)`),
+            // then merges `[c1, s1]` into `head` via a `delta: None` merge commit!
+            let d_other = parse_tx_sexpr("(:tx (:introduce other : :U64 = 10))")
+                .unwrap()
+                .delta;
+            let c1 = db
+                .commit_delta_on_ref("p", "head", d_other, "alice", "c1")
+                .unwrap();
+            let c1_node = db.get_commit(&c1).unwrap();
+
+            let d_rm = SpecDelta {
+                clauses: vec![SlotClause::new(
+                    SlotPath::single("sub"),
+                    ClauseKind::RemoveTree,
+                )],
+                ..Default::default()
+            };
+            let s1_spec = SpecNode {
+                parents: vec![glam_obj::ParentEdge::static_parent(
+                    glam_hash::SpecHash::from_content_hash(c0_node.root_spec.clone()),
+                )],
+                clauses: d_rm.clauses.clone(),
+            };
+            let s1_spec_h = db.put_single_spec(&s1_spec).unwrap();
+            let s1_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![c0.clone()],
+                    root_spec: s1_spec_h,
+                    delta: Some(d_rm.clone()),
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![SlotPath::single("sub")],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "carol".into(),
+                    message: "remove sub".into(),
+                    timestamp_s: 100,
+                },
+                HashAlg::Blake3_256,
+            );
+            let s1 = db.backend().put_envelope(&s1_env).unwrap();
+
+            let merged_spec = SpecNode {
+                parents: vec![glam_obj::ParentEdge::static_parent(
+                    glam_hash::SpecHash::from_content_hash(c1_node.root_spec),
+                )],
+                clauses: d_rm.clauses,
+            };
+            let merged_spec_h = db.put_single_spec(&merged_spec).unwrap();
+            let m_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![c1, s1],
+                    root_spec: merged_spec_h,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "alice".into(),
+                    message: "merge remove sub".into(),
+                    timestamp_s: 101,
+                },
+                HashAlg::Blake3_256,
+            );
+            let m_h = db.backend().put_envelope(&m_env).unwrap();
+            db.backend()
+                .upsert_ref(&RefEntry {
+                    project: "p".into(),
+                    ref_name: "head".into(),
+                    kind: RefKind::Head,
+                    commit_hash: m_h,
+                    base_commit: None,
+                    change_id: None,
+                    updated_at: 101,
+                })
+                .unwrap();
+
+            let out = db
+                .land_draft("p", "wip/add_under_sub", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(out, LandOutcome::Tier3WriteConflict { .. }),
+                "R1H-HB-07: merge side-branch RemoveTree(sub) must trigger Tier3WriteConflict, got {out:?}"
+            );
+
+            // Part B (`R1H-HC-10`): Merge draft whose side-branch forks from a pre-`base` ancestor
+            // carrying a historical unverified witness MUST NOT sweep that pre-`base` witness!
+            db.create_project("q", None).unwrap();
+            let q0 = db.get_ref("q", "head").unwrap().unwrap().commit_hash;
+            let q0_spec = db.get_commit(&q0).unwrap().root_spec;
+            let bogus_old_wit = ContentHash::blake3(glam_hash::Digest::from_bytes([0xEE; 32]));
+            let c_old_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![q0],
+                    root_spec: q0_spec.clone(),
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![bogus_old_wit],
+                    change_id: None,
+                    author: "old".into(),
+                    message: "pre-base with old witness".into(),
+                    timestamp_s: 10,
+                },
+                HashAlg::Blake3_256,
+            );
+            let c_old = db.backend().put_envelope(&c_old_env).unwrap();
+            let c_base_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![c_old.clone()],
+                    root_spec: q0_spec.clone(),
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "base".into(),
+                    message: "base commit".into(),
+                    timestamp_s: 11,
+                },
+                HashAlg::Blake3_256,
+            );
+            let c_base = db.backend().put_envelope(&c_base_env).unwrap();
+            db.backend()
+                .upsert_ref(&RefEntry {
+                    project: "q".into(),
+                    ref_name: "head".into(),
+                    kind: RefKind::Head,
+                    commit_hash: c_base.clone(),
+                    base_commit: None,
+                    change_id: None,
+                    updated_at: 11,
+                })
+                .unwrap();
+
+            db.open_draft("q", "merge_prebase", "head").unwrap();
+            let c_draft = db
+                .commit_delta_on_ref(
+                    "q",
+                    "wip/merge_prebase",
+                    parse_tx_sexpr("(:tx (:introduce k : :U64 = 5))")
+                        .unwrap()
+                        .delta,
+                    "bob",
+                    "draft commit",
+                )
+                .unwrap();
+            let c_draft_spec = db.get_commit(&c_draft).unwrap().root_spec;
+            let s_old_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![c_old],
+                    root_spec: q0_spec,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "side".into(),
+                    message: "side from pre-base".into(),
+                    timestamp_s: 12,
+                },
+                HashAlg::Blake3_256,
+            );
+            let s_old = db.backend().put_envelope(&s_old_env).unwrap();
+            let m_draft_env = pack_commit_envelope(
+                &CommitNode {
+                    parents: vec![c_draft, s_old],
+                    root_spec: c_draft_spec,
+                    delta: None,
+                    read_set: FootprintSummary::default(),
+                    write_set: vec![],
+                    witnesses: vec![],
+                    change_id: None,
+                    author: "bob".into(),
+                    message: "merge side".into(),
+                    timestamp_s: 13,
+                },
+                HashAlg::Blake3_256,
+            );
+            let m_draft = db.backend().put_envelope(&m_draft_env).unwrap();
+            db.backend()
+                .upsert_ref(&RefEntry {
+                    project: "q".into(),
+                    ref_name: "wip/merge_prebase".into(),
+                    kind: RefKind::Draft,
+                    commit_hash: m_draft.clone(),
+                    base_commit: Some(c_base),
+                    change_id: Some("chg-merge".into()),
+                    updated_at: 13,
+                })
+                .unwrap();
+            let ff_out = db
+                .land_draft("q", "wip/merge_prebase", "head", LandPolicy::AutoRebase)
+                .unwrap();
+            assert!(
+                matches!(ff_out, LandOutcome::FastForward { ref new_commit } if *new_commit == m_draft),
+                "R1H-HC-10: merge draft must stop at pre-base ancestor without sweeping historical witnesses: {ff_out:?}"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        // 5. `R1H-HB-08`: Duplicate `open_draft` fails without clobbering, and duplicate
+        //    `create_project` leaves zero orphan envelopes in `cas_nodes`!
+        {
+            let home = temp_home("r1h5_open_draft_and_create");
+            let db = GlamDb::open(&home).unwrap();
+            db.create_project("p", None).unwrap();
+            db.open_draft("p", "dup", "head").unwrap();
+            let advanced = db
+                .commit_delta_on_ref(
+                    "p",
+                    "wip/dup",
+                    parse_tx_sexpr("(:tx (:introduce v : :U64 = 42))")
+                        .unwrap()
+                        .delta,
+                    "bob",
+                    "work",
+                )
+                .unwrap();
+            let dup_err = db.open_draft("p", "dup", "head").unwrap_err();
+            assert!(
+                dup_err.to_string().contains("already exists"),
+                "R1H-HB-08: duplicate open_draft must fail cleanly: {dup_err}"
+            );
+            assert_eq!(
+                db.get_ref("p", "wip/dup").unwrap().unwrap().commit_hash,
+                advanced,
+                "R1H-HB-08: failed duplicate open_draft must not clobber existing draft commit"
+            );
+
+            let cas_count = || -> i64 {
+                let conn = rusqlite::Connection::open(home.join("durable.sqlite")).unwrap();
+                conn.query_row("SELECT COUNT(*) FROM cas_nodes", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let before = cas_count();
+            assert!(db.create_project("p", None).is_err());
+            assert_eq!(
+                cas_count(),
+                before,
+                "R1H-HB-08: failed create_project must write zero orphan CAS envelopes"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
 }
