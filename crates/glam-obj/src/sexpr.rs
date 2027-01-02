@@ -5628,7 +5628,15 @@ pub fn print_resolved_slot(
         shift_carets: None,
     };
     let mut decl_cache = crate::cache::SlotDeclCache::default();
-    print_resolved_slot_with_data(path, slot, known_slots, &lookup, None, &mut decl_cache)
+    print_resolved_slot_with_data(
+        path,
+        slot,
+        known_slots,
+        &lookup,
+        None,
+        None,
+        &mut decl_cache,
+    )
 }
 
 fn print_resolved_slot_with_data(
@@ -5636,6 +5644,7 @@ fn print_resolved_slot_with_data(
     slot: &ResolvedSlot,
     known_slots: &BTreeSet<SlotPath>,
     known_data: &PrintLookup<'_>,
+    mut print_env_mut: Option<&mut glam_kernel::Env>,
     obj_opt: Option<&ResolvedObject>,
     decl_cache: &mut crate::cache::SlotDeclCache,
 ) -> String {
@@ -5665,6 +5674,8 @@ fn print_resolved_slot_with_data(
             let mut out = String::new();
             let mut prefix_cost = 0usize;
             let mut prior_elab_nodes = 0usize;
+            let mut cum_prior_impls: BTreeSet<SlotPath> = BTreeSet::new();
+            let mut cum_seeded_up_to: usize = 0;
             for (i, layer) in layers.iter().enumerate() {
                 let mut impl_deps = BTreeSet::new();
                 let mut prior_impl_deps = BTreeSet::new();
@@ -5679,54 +5690,149 @@ fn print_resolved_slot_with_data(
                         _ => {}
                     }
                 }
+                let print_with_env = |env_opt: Option<&glam_kernel::Env>| {
+                    let layer_lookup = PrintLookup {
+                        data: known_data.data,
+                        env: env_opt,
+                        own_schema: known_data.own_schema,
+                        shift_carets: known_data.shift_carets,
+                    };
+                    let contract_s = print_term_with_lookup(
+                        contract,
+                        &impl_deps,
+                        &prior_impl_deps,
+                        known_slots,
+                        &layer_lookup,
+                    );
+                    let body_s = print_term_with_lookup(
+                        &layer.term,
+                        &impl_deps,
+                        &prior_impl_deps,
+                        known_slots,
+                        &layer_lookup,
+                    );
+                    (contract_s, body_s)
+                };
                 // Per-layer `@prior.<path>` binding: for `i > 0`, bind `GlobalKey::Prior` to the
                 // exact prefix `layers[..i]` (transparent whenever layer `i` unfolds `_self` via
                 // `ReadDep::PriorImpl` or is a multi-layer type alias) plus lower layers' transitive
-                // `ReadDep::Impl`s (`R15-S2-08`, `R3V-S2-02`: cached via `SlotDeclCache` + cumulative cap)!
-                let layer_env_owned = if i > 0
-                    && layer.uses_prior
-                    && let Some(base_env) = known_data.env
-                {
-                    let mut env = base_env.clone();
+                // `ReadDep::Impl`s (`R15-S2-08`, `R3V-S2-02`, `R3H-HC-02`, `R3H-HC-03`:
+                // `EnvOverlayGuard` + incremental `cum_prior_impls` + pre-walk `prior_elab_nodes` cap)!
+                let (contract_s, body_s) = if i > 0 && layer.uses_prior {
                     let prev = &layers[i - 1];
                     let transparent_prior = prior_impl_deps.contains(path)
                         || crate::infer::is_type_alias_contract(&prev.contract);
-                    if transparent_prior {
-                        if let Some(obj) = obj_opt {
-                            let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
-                            let mut stack: Vec<SlotPath> = Vec::new();
-                            for lower in &layers[..i] {
-                                for d in &lower.deps {
-                                    if let ReadDep::Impl { path: dp, .. } = d {
-                                        stack.push(dp.clone());
-                                    }
-                                }
-                            }
-                            while let Some(dp) = stack.pop() {
-                                if !visited.insert(dp.clone()) {
-                                    continue;
-                                }
-                                if let Some(ResolvedSlot::Term {
-                                    contract: dct,
-                                    layers: dlayers,
-                                    ..
-                                }) = obj.slots.get(&dp)
-                                {
-                                    for dl in dlayers {
-                                        for d in &dl.deps {
-                                            if let ReadDep::Impl { path: sub, .. } = d
-                                                && !visited.contains(sub)
-                                            {
-                                                stack.push(sub.clone());
-                                            }
+                    if let Some(env_ref) = print_env_mut.as_deref_mut() {
+                        let mut guard = crate::cache::EnvOverlayGuard::new(env_ref);
+                        let allow_transparent = if transparent_prior {
+                            prior_elab_nodes = prior_elab_nodes.saturating_add(prefix_cost);
+                            prior_elab_nodes <= crate::resolve::MAX_PRIOR_ELAB_NODES / 4
+                        } else {
+                            false
+                        };
+                        if allow_transparent {
+                            if let Some(obj) = obj_opt {
+                                while cum_seeded_up_to < i {
+                                    for d in &layers[cum_seeded_up_to].deps {
+                                        if let ReadDep::Impl { path: dp, .. } = d {
+                                            cum_prior_impls.insert(dp.clone());
                                         }
                                     }
-                                    decl_cache.insert_transparent(&mut env, &dp, dct, dlayers);
+                                    cum_seeded_up_to += 1;
+                                }
+                                let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
+                                let mut stack: Vec<SlotPath> =
+                                    cum_prior_impls.iter().cloned().collect();
+                                while let Some(dp) = stack.pop() {
+                                    if !visited.insert(dp.clone()) {
+                                        continue;
+                                    }
+                                    if let Some(ResolvedSlot::Term {
+                                        contract: dct,
+                                        layers: dlayers,
+                                        ..
+                                    }) = obj.slots.get(&dp)
+                                    {
+                                        for dl in dlayers {
+                                            for d in &dl.deps {
+                                                if let ReadDep::Impl { path: sub, .. } = d
+                                                    && !visited.contains(sub)
+                                                {
+                                                    stack.push(sub.clone());
+                                                }
+                                            }
+                                        }
+                                        decl_cache
+                                            .insert_transparent(&mut guard, &dp, dct, dlayers);
+                                    }
                                 }
                             }
+                            let prev_body = crate::resolve::elaborate_layers(path, &layers[..i]);
+                            crate::abelian::insert_used_proof_builtins(
+                                guard.env_mut(),
+                                &prev.contract,
+                            );
+                            crate::abelian::insert_used_proof_builtins(guard.env_mut(), &prev_body);
+                            guard.insert_transparent(
+                                GlobalKey::Prior(path.env_symbol()),
+                                prev.contract.clone(),
+                                prev_body,
+                            );
+                        } else {
+                            crate::abelian::insert_used_proof_builtins(
+                                guard.env_mut(),
+                                &prev.contract,
+                            );
+                            guard.insert_opaque(
+                                GlobalKey::Prior(path.env_symbol()),
+                                prev.contract.clone(),
+                            );
                         }
-                        prior_elab_nodes = prior_elab_nodes.saturating_add(prefix_cost);
-                        if prior_elab_nodes <= crate::resolve::MAX_PRIOR_ELAB_NODES / 4 {
+                        print_with_env(Some(guard.env()))
+                    } else if let Some(base_env) = known_data.env {
+                        let mut env = base_env.clone();
+                        let allow_transparent = if transparent_prior {
+                            prior_elab_nodes = prior_elab_nodes.saturating_add(prefix_cost);
+                            prior_elab_nodes <= crate::resolve::MAX_PRIOR_ELAB_NODES / 4
+                        } else {
+                            false
+                        };
+                        if allow_transparent {
+                            if let Some(obj) = obj_opt {
+                                while cum_seeded_up_to < i {
+                                    for d in &layers[cum_seeded_up_to].deps {
+                                        if let ReadDep::Impl { path: dp, .. } = d {
+                                            cum_prior_impls.insert(dp.clone());
+                                        }
+                                    }
+                                    cum_seeded_up_to += 1;
+                                }
+                                let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
+                                let mut stack: Vec<SlotPath> =
+                                    cum_prior_impls.iter().cloned().collect();
+                                while let Some(dp) = stack.pop() {
+                                    if !visited.insert(dp.clone()) {
+                                        continue;
+                                    }
+                                    if let Some(ResolvedSlot::Term {
+                                        contract: dct,
+                                        layers: dlayers,
+                                        ..
+                                    }) = obj.slots.get(&dp)
+                                    {
+                                        for dl in dlayers {
+                                            for d in &dl.deps {
+                                                if let ReadDep::Impl { path: sub, .. } = d
+                                                    && !visited.contains(sub)
+                                                {
+                                                    stack.push(sub.clone());
+                                                }
+                                            }
+                                        }
+                                        decl_cache.insert_transparent(&mut env, &dp, dct, dlayers);
+                                    }
+                                }
+                            }
                             let prev_body = crate::resolve::elaborate_layers(path, &layers[..i]);
                             crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
                             crate::abelian::insert_used_proof_builtins(&mut env, &prev_body);
@@ -5742,41 +5848,19 @@ fn print_resolved_slot_with_data(
                                 prev.contract.clone(),
                             );
                         }
+                        print_with_env(Some(&env))
                     } else {
-                        crate::abelian::insert_used_proof_builtins(&mut env, &prev.contract);
-                        env.insert_opaque(
-                            GlobalKey::Prior(path.env_symbol()),
-                            prev.contract.clone(),
-                        );
+                        print_with_env(None)
                     }
-                    Some(env)
                 } else {
-                    None
+                    print_with_env(print_env_mut.as_deref().or(known_data.env))
                 };
-                prefix_cost = prefix_cost.saturating_add(crate::resolve::count_term_nodes_capped(
-                    &layer.term,
-                    crate::resolve::MAX_PRIOR_ELAB_NODES,
-                ));
-                let layer_lookup = PrintLookup {
-                    data: known_data.data,
-                    env: layer_env_owned.as_ref().or(known_data.env),
-                    own_schema: known_data.own_schema,
-                    shift_carets: known_data.shift_carets,
-                };
-                let contract_s = print_term_with_lookup(
-                    contract,
-                    &impl_deps,
-                    &prior_impl_deps,
-                    known_slots,
-                    &layer_lookup,
-                );
-                let body_s = print_term_with_lookup(
-                    &layer.term,
-                    &impl_deps,
-                    &prior_impl_deps,
-                    known_slots,
-                    &layer_lookup,
-                );
+                prefix_cost = prefix_cost
+                    .saturating_add(crate::resolve::count_term_nodes_capped(
+                        &layer.term,
+                        crate::resolve::MAX_PRIOR_ELAB_NODES,
+                    ))
+                    .saturating_add(layer.deps.len());
                 if i > 0 {
                     out.push('\n');
                 }
@@ -5974,7 +6058,7 @@ fn fmt_term_shifted(
 /// Render an entire `ResolvedObject` into lossless canonical S-expression source (`glam view --src`).
 pub fn print_resolved_object(obj: &ResolvedObject) -> String {
     let known: BTreeSet<SlotPath> = obj.slots.keys().cloned().collect();
-    let (print_env, known_data) = build_print_env_and_data(obj);
+    let (mut print_env, known_data) = build_print_env_and_data(obj);
     let mut decl_cache = crate::cache::SlotDeclCache::default();
     let mut lines = Vec::new();
     for (p, slot) in &obj.slots {
@@ -6004,8 +6088,9 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
                     if !crate::infer::is_type_alias_contract(contract)
             )
         });
-        let custom_env = if needs_unfold_env {
-            let mut env = print_env.clone();
+        let mut slot_guard;
+        let slot_env_mut: &mut glam_kernel::Env = if needs_unfold_env {
+            let mut guard = crate::cache::EnvOverlayGuard::new(&mut print_env);
             let mut visited: BTreeSet<SlotPath> = BTreeSet::new();
             let mut stack: Vec<SlotPath> = slot_impls.into_iter().collect();
             while let Some(dp) = stack.pop() {
@@ -6025,16 +6110,17 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
                             }
                         }
                     }
-                    decl_cache.insert_transparent(&mut env, &dp, contract, layers);
+                    decl_cache.insert_transparent(&mut guard, &dp, contract, layers);
                 }
             }
-            Some(env)
+            slot_guard = guard;
+            slot_guard.env_mut()
         } else {
-            None
+            &mut print_env
         };
         let lookup = PrintLookup {
             data: &known_data,
-            env: Some(custom_env.as_ref().unwrap_or(&print_env)),
+            env: None,
             own_schema: None,
             shift_carets: None,
         };
@@ -6043,6 +6129,7 @@ pub fn print_resolved_object(obj: &ResolvedObject) -> String {
             slot,
             &known,
             &lookup,
+            Some(slot_env_mut),
             Some(obj),
             &mut decl_cache,
         ));

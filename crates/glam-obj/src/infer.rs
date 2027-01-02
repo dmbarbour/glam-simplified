@@ -630,7 +630,12 @@ pub(crate) fn synthesize_object_implicits(
             self.opaque.remove(dp);
             self.transparent.remove(dp);
         }
-        fn insert_opaque(&mut self, env: &mut Env, dp: &SlotPath, ct: &Term) {
+        fn insert_opaque(
+            &mut self,
+            env: &mut impl crate::cache::EnvSink,
+            dp: &SlotPath,
+            ct: &Term,
+        ) {
             let (decl, builtins, recs) = self.opaque.entry(dp.clone()).or_insert_with(|| {
                 let mut bset = BTreeSet::new();
                 crate::abelian::collect_used_proof_builtins(ct, &mut bset);
@@ -646,14 +651,14 @@ pub(crate) fn synthesize_object_implicits(
                 )
             });
             for r in recs {
-                ensure_canonical_record_registered(env, r);
+                ensure_canonical_record_registered(env.env_mut(), r);
             }
-            crate::abelian::insert_proof_builtins(env, builtins);
-            env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
+            crate::abelian::insert_proof_builtins(env.env_mut(), builtins);
+            env.put_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
         }
         fn insert_transparent_or_opaque<F>(
             &mut self,
-            env: &mut Env,
+            env: &mut impl crate::cache::EnvSink,
             dp: &SlotPath,
             ct: &Term,
             pt: &PendingObjTermSlot,
@@ -664,10 +669,10 @@ pub(crate) fn synthesize_object_implicits(
         {
             if let Some((decl, builtins, recs)) = self.transparent.get(dp) {
                 for r in recs {
-                    ensure_canonical_record_registered(env, r);
+                    ensure_canonical_record_registered(env.env_mut(), r);
                 }
-                crate::abelian::insert_proof_builtins(env, builtins);
-                env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
+                crate::abelian::insert_proof_builtins(env.env_mut(), builtins);
+                env.put_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(decl));
                 return;
             }
             if let Some(body) = elab_fn(dp, pt, dt, pt.layers.len()) {
@@ -684,10 +689,10 @@ pub(crate) fn synthesize_object_implicits(
                     body: Some(body),
                 });
                 for r in &recs {
-                    ensure_canonical_record_registered(env, r);
+                    ensure_canonical_record_registered(env.env_mut(), r);
                 }
-                crate::abelian::insert_proof_builtins(env, &builtins);
-                env.insert_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(&decl));
+                crate::abelian::insert_proof_builtins(env.env_mut(), &builtins);
+                env.put_decl_arc(GlobalKey::slot(dp.env_symbol()), Arc::clone(&decl));
                 self.transparent.insert(dp.clone(), (decl, builtins, recs));
             } else {
                 self.insert_opaque(env, dp, ct);
@@ -697,7 +702,7 @@ pub(crate) fn synthesize_object_implicits(
     let mut synth_decl_cache = SynthDeclCache::default();
 
     let insert_pending_impl_paths =
-        |env: &mut Env,
+        |env: &mut crate::cache::EnvOverlayGuard<'_>,
          impl_paths: &BTreeSet<SlotPath>,
          lowered_obj_terms: &BTreeMap<SlotPath, PendingObjTermSlot>,
          done_terms: &BTreeMap<SlotPath, PartialTermSlot>,
@@ -745,6 +750,7 @@ pub(crate) fn synthesize_object_implicits(
                                             if acyclic_aliases.contains(sub) {
                                                 stack.push(Step::Enter(sub.clone()));
                                             } else if env
+                                                .env()
                                                 .get(&GlobalKey::slot(sub.env_symbol()))
                                                 .is_none()
                                             {
@@ -795,50 +801,53 @@ pub(crate) fn synthesize_object_implicits(
         if data_params_ready.contains_key(dp) {
             continue;
         }
-        let mut cloned_env;
-        let env_ref: &mut Env = if info.impl_deps.is_empty() {
-            for (_, pty) in info.params.iter().chain(info.indices.iter()) {
-                crate::abelian::insert_used_obj_proof_builtins(&mut base_env, pty);
+        let (k_params, k_indices) = {
+            let mut overlay_guard;
+            let env_ref: &mut Env = if info.impl_deps.is_empty() {
+                for (_, pty) in info.params.iter().chain(info.indices.iter()) {
+                    crate::abelian::insert_used_obj_proof_builtins(&mut base_env, pty);
+                }
+                &mut base_env
+            } else {
+                overlay_guard = crate::cache::EnvOverlayGuard::new(&mut base_env);
+                insert_pending_impl_paths(
+                    &mut overlay_guard,
+                    &info.impl_deps,
+                    &lowered_obj_terms,
+                    &done_terms,
+                    &done_abstracts,
+                    &mut synth_decl_cache,
+                );
+                for (_, pty) in info.params.iter().chain(info.indices.iter()) {
+                    crate::abelian::insert_used_obj_proof_builtins(overlay_guard.env_mut(), pty);
+                }
+                overlay_guard.env_mut()
+            };
+            let mut locals = Vec::new();
+            let mut k_params = Vec::with_capacity(info.params.len());
+            let mut k_indices = Vec::with_capacity(info.indices.len());
+            let mut synth = SynthCtx {
+                env: env_ref,
+                data: &done_data,
+                structs: &done_structs,
+                impl_deps: &info.impl_deps,
+                slot: dp,
+                next_meta: 0,
+                subst_budget: MAX_SYNTH_SUBST_NODES,
+                strict_record_sort: false,
+            };
+            for (u, pty) in &info.params {
+                let sp = synth.synth_term(&mut locals, pty, None)?;
+                locals.push((*u, sp.clone()));
+                k_params.push((*u, sp));
             }
-            &mut base_env
-        } else {
-            cloned_env = base_env.clone();
-            insert_pending_impl_paths(
-                &mut cloned_env,
-                &info.impl_deps,
-                &lowered_obj_terms,
-                &done_terms,
-                &done_abstracts,
-                &mut synth_decl_cache,
-            );
-            for (_, pty) in info.params.iter().chain(info.indices.iter()) {
-                crate::abelian::insert_used_obj_proof_builtins(&mut cloned_env, pty);
+            for (u, ity) in &info.indices {
+                let si = synth.synth_term(&mut locals, ity, None)?;
+                locals.push((*u, si.clone()));
+                k_indices.push((*u, si));
             }
-            &mut cloned_env
+            (k_params, k_indices)
         };
-        let mut locals = Vec::new();
-        let mut k_params = Vec::with_capacity(info.params.len());
-        let mut k_indices = Vec::with_capacity(info.indices.len());
-        let mut synth = SynthCtx {
-            env: env_ref,
-            data: &done_data,
-            structs: &done_structs,
-            impl_deps: &info.impl_deps,
-            slot: dp,
-            next_meta: 0,
-            subst_budget: MAX_SYNTH_SUBST_NODES,
-            strict_record_sort: false,
-        };
-        for (u, pty) in &info.params {
-            let sp = synth.synth_term(&mut locals, pty, None)?;
-            locals.push((*u, sp.clone()));
-            k_params.push((*u, sp));
-        }
-        for (u, ity) in &info.indices {
-            let si = synth.synth_term(&mut locals, ity, None)?;
-            locals.push((*u, si.clone()));
-            k_indices.push((*u, si));
-        }
         if !info.impl_deps.is_empty() {
             for (_, sp) in k_params.iter().chain(k_indices.iter()) {
                 register_used_synthetic_records(&mut base_env, sp);
@@ -973,13 +982,16 @@ pub(crate) fn synthesize_object_implicits(
         let mut extra_layer_deps: Vec<(usize, BTreeSet<String>)> = Vec::new();
         let mut prior_elab_nodes = 0usize;
         let mut layer_prefix_nodes: Vec<usize> = vec![0usize];
+        let mut cum_prior_impls: BTreeSet<SlotPath> = BTreeSet::new();
+        let mut cum_seeded_up_to: usize = 0;
         for idx in 0..layer_count {
             if let Some(ref existing) = trial_terms[idx] {
                 let prev_sum = *layer_prefix_nodes.last().unwrap_or(&0);
                 let lc = crate::resolve::count_term_nodes_capped(
                     existing,
                     crate::resolve::MAX_PRIOR_ELAB_NODES,
-                );
+                )
+                .saturating_add(lowered_obj_terms[path].layers[idx].deps.len());
                 layer_prefix_nodes.push(prev_sum.saturating_add(lc));
                 continue;
             }
@@ -1012,28 +1024,30 @@ pub(crate) fn synthesize_object_implicits(
                     _ => None,
                 })
                 .collect();
-            // Match Pass 2 (`R5-S2-L3b`, `R20-HB-04`, `R3V-S2-02`): expose lower layers'
-            // `ReadDep::Impl` callees ONLY when this layer transparently unfolds `@prior` via `PriorImpl`!
+            // Match Pass 2 (`R5-S2-L3b`, `R20-HB-04`, `R3V-S2-02`, `R3H-HC-03`): incrementally
+            // expose lower layers' `ReadDep::Impl` callees ONLY when unfolding `@prior` via `PriorImpl`!
             if need_prior_impl {
-                for lower in &pt.layers[..idx] {
-                    for d in &lower.deps {
+                while cum_seeded_up_to < idx {
+                    for d in &pt.layers[cum_seeded_up_to].deps {
                         if let ReadDep::Impl { path: dp, .. } = d {
-                            ideps.insert(dp.clone());
+                            cum_prior_impls.insert(dp.clone());
                         }
                     }
+                    cum_seeded_up_to += 1;
                 }
+                ideps.extend(cum_prior_impls.iter().cloned());
             }
             let resolved_ct = trial_cts[idx].as_ref().unwrap();
-            let mut cloned_env;
+            let mut overlay_guard;
             let env_ref: &mut Env = if ideps.is_empty() && !(l.uses_prior && idx > 0) {
                 register_used_synthetic_records(base_env, resolved_ct);
                 crate::abelian::insert_used_obj_proof_builtins(base_env, &l.term);
                 crate::abelian::insert_used_proof_builtins(base_env, resolved_ct);
                 base_env
             } else {
-                cloned_env = base_env.clone();
+                overlay_guard = crate::cache::EnvOverlayGuard::new(base_env);
                 insert_pending_impl_paths(
-                    &mut cloned_env,
+                    &mut overlay_guard,
                     &ideps,
                     lowered_obj_terms,
                     done_terms,
@@ -1042,28 +1056,28 @@ pub(crate) fn synthesize_object_implicits(
                 );
                 if l.uses_prior && idx > 0 {
                     let prev_ct = trial_cts[idx - 1].as_ref().unwrap();
-                    register_used_synthetic_records(&mut cloned_env, prev_ct);
-                    crate::abelian::insert_used_proof_builtins(&mut cloned_env, prev_ct);
+                    register_used_synthetic_records(overlay_guard.env_mut(), prev_ct);
+                    crate::abelian::insert_used_proof_builtins(overlay_guard.env_mut(), prev_ct);
                     if need_prior_impl
                         && let Some(pb) =
                             elaborate_slice_layers(path, &pt.layers, &trial_cts, &trial_terms, idx)
                     {
-                        register_used_synthetic_records(&mut cloned_env, &pb);
-                        crate::abelian::insert_used_proof_builtins(&mut cloned_env, &pb);
-                        cloned_env.insert_transparent(
+                        register_used_synthetic_records(overlay_guard.env_mut(), &pb);
+                        crate::abelian::insert_used_proof_builtins(overlay_guard.env_mut(), &pb);
+                        overlay_guard.insert_transparent(
                             GlobalKey::Prior(path.env_symbol()),
                             prev_ct.clone(),
                             pb,
                         );
                     } else {
-                        cloned_env
+                        overlay_guard
                             .insert_opaque(GlobalKey::Prior(path.env_symbol()), prev_ct.clone());
                     }
                 }
-                register_used_synthetic_records(&mut cloned_env, resolved_ct);
-                crate::abelian::insert_used_obj_proof_builtins(&mut cloned_env, &l.term);
-                crate::abelian::insert_used_proof_builtins(&mut cloned_env, resolved_ct);
-                &mut cloned_env
+                register_used_synthetic_records(overlay_guard.env_mut(), resolved_ct);
+                crate::abelian::insert_used_obj_proof_builtins(overlay_guard.env_mut(), &l.term);
+                crate::abelian::insert_used_proof_builtins(overlay_guard.env_mut(), resolved_ct);
+                overlay_guard.env_mut()
             };
             let mut locals = Vec::new();
             let mut synth = SynthCtx {
@@ -1085,7 +1099,8 @@ pub(crate) fn synthesize_object_implicits(
                     let lc = crate::resolve::count_term_nodes_capped(
                         &rt,
                         crate::resolve::MAX_PRIOR_ELAB_NODES,
-                    );
+                    )
+                    .saturating_add(l.deps.len());
                     layer_prefix_nodes.push(prev_sum.saturating_add(lc));
                     trial_terms[idx] = Some(rt);
                 }
@@ -1852,70 +1867,77 @@ pub(crate) fn synthesize_object_implicits(
                             }
                             _ => &info.impl_deps,
                         };
-                        let mut cloned_env;
-                        let env_ref: &mut Env = if eff_impl_deps.is_empty() {
-                            &mut base_env
-                        } else {
-                            cloned_env = base_env.clone();
-                            insert_pending_impl_paths(
-                                &mut cloned_env,
-                                eff_impl_deps,
-                                &lowered_obj_terms,
-                                &done_terms,
-                                &done_abstracts,
-                                &mut synth_decl_cache,
-                            );
-                            &mut cloned_env
-                        };
-                        let mut locals = Vec::new();
-                        let mut k_params = Vec::with_capacity(info.params.len());
-                        let mut k_indices = Vec::with_capacity(info.indices.len());
-                        let mut k_ctors = Vec::with_capacity(info.ctors.len());
-                        let mut synth = SynthCtx {
-                            env: env_ref,
-                            data: &done_data,
-                            structs: &done_structs,
-                            impl_deps: &info.impl_deps,
-                            slot: p,
-                            next_meta: 0,
-                            subst_budget: MAX_SYNTH_SUBST_NODES,
-                            strict_record_sort: false,
-                        };
-                        for (u, pty) in &info.params {
-                            let sp = synth.synth_term(&mut locals, pty, None)?;
-                            locals.push((*u, sp.clone()));
-                            k_params.push((*u, sp));
-                        }
-                        let p_len = locals.len();
-                        for (u, ity) in &info.indices {
-                            let si = synth.synth_term(&mut locals, ity, None)?;
-                            locals.push((*u, si.clone()));
-                            k_indices.push((*u, si));
-                        }
-                        locals.truncate(p_len);
-                        for (cname, cfields, ret_indices) in &info.ctors {
-                            let mut kf = Vec::with_capacity(cfields.len());
-                            for (u, fty) in cfields {
-                                let sf = synth.synth_term(&mut locals, fty, None)?;
-                                locals.push((*u, sf.clone()));
-                                kf.push((*u, sf));
+                        let (k_params, k_indices, k_ctors) = {
+                            let mut overlay_guard;
+                            let env_ref: &mut Env = if eff_impl_deps.is_empty() {
+                                &mut base_env
+                            } else {
+                                overlay_guard = crate::cache::EnvOverlayGuard::new(&mut base_env);
+                                insert_pending_impl_paths(
+                                    &mut overlay_guard,
+                                    eff_impl_deps,
+                                    &lowered_obj_terms,
+                                    &done_terms,
+                                    &done_abstracts,
+                                    &mut synth_decl_cache,
+                                );
+                                overlay_guard.env_mut()
+                            };
+                            let mut locals = Vec::new();
+                            let mut k_params = Vec::with_capacity(info.params.len());
+                            let mut k_indices = Vec::with_capacity(info.indices.len());
+                            let mut k_ctors = Vec::with_capacity(info.ctors.len());
+                            let mut synth = SynthCtx {
+                                env: env_ref,
+                                data: &done_data,
+                                structs: &done_structs,
+                                impl_deps: &info.impl_deps,
+                                slot: p,
+                                next_meta: 0,
+                                subst_budget: MAX_SYNTH_SUBST_NODES,
+                                strict_record_sort: false,
+                            };
+                            for (u, pty) in &info.params {
+                                let sp = synth.synth_term(&mut locals, pty, None)?;
+                                locals.push((*u, sp.clone()));
+                                k_params.push((*u, sp));
                             }
-                            let k = kf.len();
-                            let mut kr = Vec::with_capacity(ret_indices.len());
-                            for (j, ridx) in ret_indices.iter().enumerate() {
-                                let exp_ity = k_indices.get(j).and_then(|(_, ity)| {
-                                    let sh = ity.shift(k as isize, j);
-                                    synth.subst_params_bounded(&sh, &kr[..j]).ok()
-                                });
-                                kr.push(synth.synth_term(&mut locals, ridx, exp_ity.as_ref())?);
+                            let p_len = locals.len();
+                            for (u, ity) in &info.indices {
+                                let si = synth.synth_term(&mut locals, ity, None)?;
+                                locals.push((*u, si.clone()));
+                                k_indices.push((*u, si));
                             }
                             locals.truncate(p_len);
-                            k_ctors.push(CtorDecl {
-                                name: cname.clone(),
-                                fields: kf,
-                                ret_indices: kr,
-                            });
-                        }
+                            for (cname, cfields, ret_indices) in &info.ctors {
+                                let mut kf = Vec::with_capacity(cfields.len());
+                                for (u, fty) in cfields {
+                                    let sf = synth.synth_term(&mut locals, fty, None)?;
+                                    locals.push((*u, sf.clone()));
+                                    kf.push((*u, sf));
+                                }
+                                let k = kf.len();
+                                let mut kr = Vec::with_capacity(ret_indices.len());
+                                for (j, ridx) in ret_indices.iter().enumerate() {
+                                    let exp_ity = k_indices.get(j).and_then(|(_, ity)| {
+                                        let sh = ity.shift(k as isize, j);
+                                        synth.subst_params_bounded(&sh, &kr[..j]).ok()
+                                    });
+                                    kr.push(synth.synth_term(
+                                        &mut locals,
+                                        ridx,
+                                        exp_ity.as_ref(),
+                                    )?);
+                                }
+                                locals.truncate(p_len);
+                                k_ctors.push(CtorDecl {
+                                    name: cname.clone(),
+                                    fields: kf,
+                                    ret_indices: kr,
+                                });
+                            }
+                            (k_params, k_indices, k_ctors)
+                        };
                         if !eff_impl_deps.is_empty() {
                             for (_, pty) in k_params.iter().chain(k_indices.iter()) {
                                 register_used_synthetic_records(&mut base_env, pty);
@@ -1972,37 +1994,42 @@ pub(crate) fn synthesize_object_implicits(
                             }
                             _ => &info.impl_deps,
                         };
-                        let mut cloned_env;
-                        let env_ref: &mut Env = if eff_impl_deps.is_empty() {
-                            &mut base_env
-                        } else {
-                            cloned_env = base_env.clone();
-                            insert_pending_impl_paths(
-                                &mut cloned_env,
-                                eff_impl_deps,
-                                &lowered_obj_terms,
-                                &done_terms,
-                                &done_abstracts,
-                                &mut synth_decl_cache,
-                            );
-                            &mut cloned_env
-                        };
-                        let mut locals = Vec::new();
-                        let mut k_fields = Vec::with_capacity(info.fields.len());
-                        let mut synth = SynthCtx {
-                            env: env_ref,
-                            data: &done_data,
-                            structs: &done_structs,
-                            impl_deps: &info.impl_deps,
-                            slot: p,
-                            next_meta: 0,
-                            subst_budget: MAX_SYNTH_SUBST_NODES,
-                            strict_record_sort: false,
-                        };
-                        for (fname, fty) in &info.fields {
+                        let k_fields = {
+                            let mut overlay_guard;
+                            let env_ref: &mut Env = if eff_impl_deps.is_empty() {
+                                &mut base_env
+                            } else {
+                                overlay_guard = crate::cache::EnvOverlayGuard::new(&mut base_env);
+                                insert_pending_impl_paths(
+                                    &mut overlay_guard,
+                                    eff_impl_deps,
+                                    &lowered_obj_terms,
+                                    &done_terms,
+                                    &done_abstracts,
+                                    &mut synth_decl_cache,
+                                );
+                                overlay_guard.env_mut()
+                            };
+                            let mut locals = Vec::new();
+                            let mut k_fields = Vec::with_capacity(info.fields.len());
+                            let mut synth = SynthCtx {
+                                env: env_ref,
+                                data: &done_data,
+                                structs: &done_structs,
+                                impl_deps: &info.impl_deps,
+                                slot: p,
+                                next_meta: 0,
+                                subst_budget: MAX_SYNTH_SUBST_NODES,
+                                strict_record_sort: false,
+                            };
+                            for (fname, fty) in &info.fields {
+                                k_fields.push((
+                                    fname.clone(),
+                                    synth.synth_term(&mut locals, fty, None)?,
+                                ));
+                            }
                             k_fields
-                                .push((fname.clone(), synth.synth_term(&mut locals, fty, None)?));
-                        }
+                        };
                         if !eff_impl_deps.is_empty() {
                             for (_, fty) in &k_fields {
                                 register_used_synthetic_records(&mut base_env, fty);
@@ -2459,35 +2486,40 @@ pub(crate) fn synthesize_object_implicits(
                     } else {
                         ideps
                     };
-                let mut cloned_env;
-                let env_ref: &mut Env = if eff_ideps.is_empty() {
-                    crate::abelian::insert_used_obj_proof_builtins(&mut base_env, raw_ct);
-                    &mut base_env
-                } else {
-                    cloned_env = base_env.clone();
-                    insert_pending_impl_paths(
-                        &mut cloned_env,
-                        eff_ideps,
-                        &lowered_obj_terms,
-                        &done_terms,
-                        &done_abstracts,
-                        &mut synth_decl_cache,
-                    );
-                    crate::abelian::insert_used_obj_proof_builtins(&mut cloned_env, raw_ct);
-                    &mut cloned_env
+                let resolved_ct = {
+                    let mut overlay_guard;
+                    let env_ref: &mut Env = if eff_ideps.is_empty() {
+                        crate::abelian::insert_used_obj_proof_builtins(&mut base_env, raw_ct);
+                        &mut base_env
+                    } else {
+                        overlay_guard = crate::cache::EnvOverlayGuard::new(&mut base_env);
+                        insert_pending_impl_paths(
+                            &mut overlay_guard,
+                            eff_ideps,
+                            &lowered_obj_terms,
+                            &done_terms,
+                            &done_abstracts,
+                            &mut synth_decl_cache,
+                        );
+                        crate::abelian::insert_used_obj_proof_builtins(
+                            overlay_guard.env_mut(),
+                            raw_ct,
+                        );
+                        overlay_guard.env_mut()
+                    };
+                    let mut locals = Vec::new();
+                    let mut synth = SynthCtx {
+                        env: env_ref,
+                        data: &done_data,
+                        structs: &done_structs,
+                        impl_deps: ideps,
+                        slot: &ap,
+                        next_meta: 0,
+                        subst_budget: MAX_SYNTH_SUBST_NODES,
+                        strict_record_sort: false,
+                    };
+                    synth.synth_term(&mut locals, raw_ct, None)?
                 };
-                let mut locals = Vec::new();
-                let mut synth = SynthCtx {
-                    env: env_ref,
-                    data: &done_data,
-                    structs: &done_structs,
-                    impl_deps: ideps,
-                    slot: &ap,
-                    next_meta: 0,
-                    subst_budget: MAX_SYNTH_SUBST_NODES,
-                    strict_record_sort: false,
-                };
-                let resolved_ct = synth.synth_term(&mut locals, raw_ct, None)?;
                 if !eff_ideps.is_empty() {
                     register_used_synthetic_records(&mut base_env, &resolved_ct);
                 }
@@ -2515,41 +2547,43 @@ pub(crate) fn synthesize_object_implicits(
                             .collect();
                         (l.contract.clone(), ideps)
                     };
-                    let mut cloned_env;
-                    let env_ref: &mut Env = if impl_deps.is_empty() {
-                        crate::abelian::insert_used_obj_proof_builtins(
-                            &mut base_env,
-                            &raw_contract,
-                        );
-                        &mut base_env
-                    } else {
-                        cloned_env = base_env.clone();
-                        insert_pending_impl_paths(
-                            &mut cloned_env,
-                            &impl_deps,
-                            &lowered_obj_terms,
-                            &done_terms,
-                            &done_abstracts,
-                            &mut synth_decl_cache,
-                        );
-                        crate::abelian::insert_used_obj_proof_builtins(
-                            &mut cloned_env,
-                            &raw_contract,
-                        );
-                        &mut cloned_env
+                    let resolved_ct = {
+                        let mut overlay_guard;
+                        let env_ref: &mut Env = if impl_deps.is_empty() {
+                            crate::abelian::insert_used_obj_proof_builtins(
+                                &mut base_env,
+                                &raw_contract,
+                            );
+                            &mut base_env
+                        } else {
+                            overlay_guard = crate::cache::EnvOverlayGuard::new(&mut base_env);
+                            insert_pending_impl_paths(
+                                &mut overlay_guard,
+                                &impl_deps,
+                                &lowered_obj_terms,
+                                &done_terms,
+                                &done_abstracts,
+                                &mut synth_decl_cache,
+                            );
+                            crate::abelian::insert_used_obj_proof_builtins(
+                                overlay_guard.env_mut(),
+                                &raw_contract,
+                            );
+                            overlay_guard.env_mut()
+                        };
+                        let mut locals = Vec::new();
+                        let mut synth = SynthCtx {
+                            env: env_ref,
+                            data: &done_data,
+                            structs: &done_structs,
+                            impl_deps: &impl_deps,
+                            slot: &path,
+                            next_meta: 0,
+                            subst_budget: MAX_SYNTH_SUBST_NODES,
+                            strict_record_sort: false,
+                        };
+                        synth.synth_term(&mut locals, &raw_contract, None)?
                     };
-                    let mut locals = Vec::new();
-                    let mut synth = SynthCtx {
-                        env: env_ref,
-                        data: &done_data,
-                        structs: &done_structs,
-                        impl_deps: &impl_deps,
-                        slot: &path,
-                        next_meta: 0,
-                        subst_budget: MAX_SYNTH_SUBST_NODES,
-                        strict_record_sort: false,
-                    };
-                    let resolved_ct = synth.synth_term(&mut locals, &raw_contract, None)?;
                     if !impl_deps.is_empty() {
                         register_used_synthetic_records(&mut base_env, &resolved_ct);
                     }
@@ -2624,6 +2658,8 @@ pub(crate) fn synthesize_object_implicits(
         let mut updated_alias = false;
         let mut prior_elab_nodes = 0usize;
         let mut layer_prefix_nodes: Vec<usize> = vec![0usize];
+        let mut cum_prior_impls: BTreeSet<SlotPath> = BTreeSet::new();
+        let mut cum_seeded_up_to: usize = 0;
         for idx in 0..layer_count {
             if done_terms[&path].layer_terms[idx].is_some() {
                 if let Some(ref t) = done_terms[&path].layer_terms[idx] {
@@ -2631,7 +2667,8 @@ pub(crate) fn synthesize_object_implicits(
                     let lc = crate::resolve::count_term_nodes_capped(
                         t,
                         crate::resolve::MAX_PRIOR_ELAB_NODES,
-                    );
+                    )
+                    .saturating_add(lowered_obj_terms[&path].layers[idx].deps.len());
                     layer_prefix_nodes.push(prev_sum.saturating_add(lc));
                 }
                 continue;
@@ -2673,15 +2710,18 @@ pub(crate) fn synthesize_object_implicits(
                         _ => None,
                     })
                     .collect();
-                // `R5-S2-L3b`: when unfolding transparent `PriorImpl`, also expose lower layers' `ReadDep::Impl`.
+                // `R5-S2-L3b` & `R3H-HC-03`: incrementally expose lower layers' `ReadDep::Impl`
+                // when unfolding transparent `PriorImpl` (`O(L * K)` instead of `O(L^2 * K)`).
                 if pb.is_some() {
-                    for lower in &pt.layers[..idx] {
-                        for d in &lower.deps {
+                    while cum_seeded_up_to < idx {
+                        for d in &pt.layers[cum_seeded_up_to].deps {
                             if let ReadDep::Impl { path: dp, .. } = d {
-                                ideps.insert(dp.clone());
+                                cum_prior_impls.insert(dp.clone());
                             }
                         }
+                        cum_seeded_up_to += 1;
                     }
+                    ideps.extend(cum_prior_impls.iter().cloned());
                 }
                 (
                     l.uses_prior,
@@ -2695,51 +2735,65 @@ pub(crate) fn synthesize_object_implicits(
                 )
             };
             let need_prior_clone = uses_prior && prev_contract.is_some();
-            let mut cloned_env;
-            let env_ref: &mut Env = if impl_deps.is_empty() && !need_prior_clone {
-                crate::abelian::insert_used_obj_proof_builtins(&mut base_env, &raw_term);
-                crate::abelian::insert_used_proof_builtins(&mut base_env, &resolved_contract);
-                register_used_synthetic_records(&mut base_env, &resolved_contract);
-                &mut base_env
-            } else {
-                cloned_env = base_env.clone();
-                insert_pending_impl_paths(
-                    &mut cloned_env,
-                    &impl_deps,
-                    &lowered_obj_terms,
-                    &done_terms,
-                    &done_abstracts,
-                    &mut synth_decl_cache,
-                );
-                if uses_prior && let Some(pc) = prev_contract {
-                    register_used_synthetic_records(&mut cloned_env, &pc);
-                    crate::abelian::insert_used_proof_builtins(&mut cloned_env, &pc);
-                    if let Some(pb) = prev_body {
-                        register_used_synthetic_records(&mut cloned_env, &pb);
-                        crate::abelian::insert_used_proof_builtins(&mut cloned_env, &pb);
-                        cloned_env.insert_transparent(GlobalKey::Prior(path.env_symbol()), pc, pb);
-                    } else {
-                        cloned_env.insert_opaque(GlobalKey::Prior(path.env_symbol()), pc);
+            let resolved_term = {
+                let mut overlay_guard;
+                let env_ref: &mut Env = if impl_deps.is_empty() && !need_prior_clone {
+                    crate::abelian::insert_used_obj_proof_builtins(&mut base_env, &raw_term);
+                    crate::abelian::insert_used_proof_builtins(&mut base_env, &resolved_contract);
+                    register_used_synthetic_records(&mut base_env, &resolved_contract);
+                    &mut base_env
+                } else {
+                    overlay_guard = crate::cache::EnvOverlayGuard::new(&mut base_env);
+                    insert_pending_impl_paths(
+                        &mut overlay_guard,
+                        &impl_deps,
+                        &lowered_obj_terms,
+                        &done_terms,
+                        &done_abstracts,
+                        &mut synth_decl_cache,
+                    );
+                    if uses_prior && let Some(pc) = prev_contract {
+                        register_used_synthetic_records(overlay_guard.env_mut(), &pc);
+                        crate::abelian::insert_used_proof_builtins(overlay_guard.env_mut(), &pc);
+                        if let Some(pb) = prev_body {
+                            register_used_synthetic_records(overlay_guard.env_mut(), &pb);
+                            crate::abelian::insert_used_proof_builtins(
+                                overlay_guard.env_mut(),
+                                &pb,
+                            );
+                            overlay_guard.insert_transparent(
+                                GlobalKey::Prior(path.env_symbol()),
+                                pc,
+                                pb,
+                            );
+                        } else {
+                            overlay_guard.insert_opaque(GlobalKey::Prior(path.env_symbol()), pc);
+                        }
                     }
-                }
-                crate::abelian::insert_used_obj_proof_builtins(&mut cloned_env, &raw_term);
-                crate::abelian::insert_used_proof_builtins(&mut cloned_env, &resolved_contract);
-                register_used_synthetic_records(&mut cloned_env, &resolved_contract);
-                &mut cloned_env
+                    crate::abelian::insert_used_obj_proof_builtins(
+                        overlay_guard.env_mut(),
+                        &raw_term,
+                    );
+                    crate::abelian::insert_used_proof_builtins(
+                        overlay_guard.env_mut(),
+                        &resolved_contract,
+                    );
+                    register_used_synthetic_records(overlay_guard.env_mut(), &resolved_contract);
+                    overlay_guard.env_mut()
+                };
+                let mut locals = Vec::new();
+                let mut synth = SynthCtx {
+                    env: env_ref,
+                    data: &done_data,
+                    structs: &done_structs,
+                    impl_deps: &impl_deps,
+                    slot: &path,
+                    next_meta: 0,
+                    subst_budget: MAX_SYNTH_SUBST_NODES,
+                    strict_record_sort: false,
+                };
+                synth.synth_term(&mut locals, &raw_term, Some(&resolved_contract))?
             };
-            let mut locals = Vec::new();
-            let mut synth = SynthCtx {
-                env: env_ref,
-                data: &done_data,
-                structs: &done_structs,
-                impl_deps: &impl_deps,
-                slot: &path,
-                next_meta: 0,
-                subst_budget: MAX_SYNTH_SUBST_NODES,
-                strict_record_sort: false,
-            };
-            let resolved_term =
-                synth.synth_term(&mut locals, &raw_term, Some(&resolved_contract))?;
             register_used_synthetic_records(&mut base_env, &resolved_term);
             crate::abelian::insert_used_proof_builtins(&mut base_env, &resolved_term);
 
@@ -2768,7 +2822,8 @@ pub(crate) fn synthesize_object_implicits(
             let lc = crate::resolve::count_term_nodes_capped(
                 &resolved_term,
                 crate::resolve::MAX_PRIOR_ELAB_NODES,
-            );
+            )
+            .saturating_add(layer.deps.len());
             layer_prefix_nodes.push(prev_sum.saturating_add(lc));
             let dt = done_terms.get_mut(&path).unwrap();
             dt.layer_terms[idx] = Some(resolved_term);

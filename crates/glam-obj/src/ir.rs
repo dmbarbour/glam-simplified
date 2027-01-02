@@ -1619,10 +1619,8 @@ pub fn build_layer_kernel_env(
     let contract = layer.contract.clone();
 
     let mut env = base_env.clone();
-    // `R1H-HC-01`: strip any `base_env` slot decls shadowed by `obj.slots`!
-    for sp in obj.slots.keys() {
-        env.remove(&GlobalKey::slot(sp.env_symbol()));
-    }
+    // `R1H-HC-01` & `R3H-HC-02`: strip any `base_env` slot decls shadowed by `obj.slots` in `O(|base_env.decls|)`!
+    crate::cache::strip_shadowed_base_slots(&mut env, obj);
     let mut visited_impl: HashSet<SlotPath> = HashSet::new();
     let mut visited_iface: HashSet<SlotPath> = HashSet::new();
     let mut needed_inductives: BTreeSet<String> = BTreeSet::new();
@@ -1961,10 +1959,8 @@ pub fn build_slot_kernel_env(
 /// records, and inductives referenced by an arbitrary `term` inside `obj`.
 pub fn build_term_kernel_env(obj: &ResolvedObject, base_env: &Env, term: &Term) -> Env {
     let mut env = base_env.clone();
-    // `R1H-HC-01`: strip any `base_env` slot decls shadowed by `obj.slots`!
-    for sp in obj.slots.keys() {
-        env.remove(&GlobalKey::slot(sp.env_symbol()));
-    }
+    // `R1H-HC-01` & `R3H-HC-02`: strip any `base_env` slot decls shadowed by `obj.slots` in `O(|base_env.decls|)`!
+    crate::cache::strip_shadowed_base_slots(&mut env, obj);
     let mut visited_impl: HashSet<SlotPath> = HashSet::new();
     let mut visited_iface: HashSet<SlotPath> = HashSet::new();
     let mut needed_inductives: BTreeSet<String> = BTreeSet::new();
@@ -2299,9 +2295,7 @@ pub fn compile_object_to_ir(
     let mut arena = IrArena::new();
     let mut roots = BTreeMap::new();
     let mut ind_cache = base_env.clone();
-    for path in obj.slots.keys() {
-        ind_cache.remove(&GlobalKey::slot(path.env_symbol()));
-    }
+    crate::cache::strip_shadowed_base_slots(&mut ind_cache, obj);
     for path in obj.slots.keys() {
         let mut new_inds = Env::new();
         if let Some(root) = compile_layer_to_ir_with_ind_cache(

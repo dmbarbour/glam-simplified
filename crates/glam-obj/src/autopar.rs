@@ -993,9 +993,7 @@ fn verify_confluent_op_laws(obj: &ResolvedObject, base_env: &Env, cop: &Confluen
         return false;
     };
     let mut ind_cache = base_env.clone();
-    for path in obj.slots.keys() {
-        ind_cache.remove(&GlobalKey::slot(path.env_symbol()));
-    }
+    crate::cache::strip_shadowed_base_slots(&mut ind_cache, obj);
     for (sp, li) in cone {
         let Ok((kenv, term, contract, _)) = build_layer_kernel_env(obj, &ind_cache, &sp, Some(li))
         else {
@@ -1128,9 +1126,7 @@ pub fn compile_cone_layers_to_ir(
         .collect();
     let mut arena = IrArena::new();
     let mut ind_cache = base_env.clone();
-    for path in obj.slots.keys() {
-        ind_cache.remove(&GlobalKey::slot(path.env_symbol()));
-    }
+    crate::cache::strip_shadowed_base_slots(&mut ind_cache, obj);
     let mut compiled: BTreeMap<(SlotPath, usize), IrId> = BTreeMap::new();
     let mut queued: HashSet<(SlotPath, usize)> = HashSet::new();
     let mut worklist: Vec<(SlotPath, usize)> = Vec::new();
