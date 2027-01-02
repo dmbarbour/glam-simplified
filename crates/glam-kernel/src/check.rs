@@ -1320,11 +1320,13 @@ fn push_match_arm_fields(
     let res = (|| -> Result<(), KernelError> {
         for (fi, (fm, ft)) in ctor.fields.iter().enumerate() {
             let inst = subst_params_under_binders(ft, type_args, fi, &mut fuel)?;
-            let (u, bt) = if is_borrowed && *fm != Usage::Zero {
-                let b_raw = borrow_field_ty(env, ctx, true, inst)?;
-                (mode * Usage::Many, b_raw)
-            } else {
+            let (u, bt) = if !is_borrowed {
                 (mode * *fm, inst)
+            } else if *fm != Usage::Zero {
+                (mode * Usage::Many, borrow_field_ty(env, ctx, true, inst)?)
+            } else {
+                ensure_sort(env, ctx, &inst)?;
+                (Usage::Zero, inst)
             };
             uses.push(u);
             ctx.push(LocalEntry { mult: u, ty: bt });
@@ -3012,19 +3014,22 @@ fn infer_data_and_effects(
                                 &mut afuel,
                             )?);
                         }
-                        let mut targs_k = Vec::with_capacity(p);
-                        for a in type_args {
-                            targs_k.push(shift_bounded(a, fk, 0)?);
-                        }
-                        let ctor_val = Term::Ctor {
+                        let targs_k = type_args
+                            .iter()
+                            .map(|a| shift_bounded(a, fk, 0))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        mvals.push(Term::Ctor {
                             data_name: data_name.clone(),
                             ctor_idx: arm.ctor_idx,
                             type_args: targs_k,
                             fields: (0..arm.field_count).rev().map(Term::Var).collect(),
-                        };
-                        mvals.push(ctor_val);
+                        });
                         let ret_shifted = shift_bounded(ret_ty, fk, q + 1)?;
-                        subst_params_bounded(&ret_shifted, &mvals, &mut afuel)?
+                        let exp = subst_params_bounded(&ret_shifted, &mvals, &mut afuel)?;
+                        if is_borrowed {
+                            ensure_sort(env, ctx, &exp)?;
+                        }
+                        exp
                     };
                     expect_sub(env, ctx, &arm_ty, &exp_arm_ty)?;
                     Ok((field_uses, arm_u))
